@@ -33,8 +33,8 @@ use aster_device::{
 use device_id::{DeviceId, MajorId, MinorId};
 use file::MemFile;
 pub(crate) use file::{getrandom, geturandom};
-#[cfg(target_arch = "x86_64")]
-pub(crate) use file::{publish_wal_frame, wal_stage_ids};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use file::{publish_wal_bytes, wal_stage_config};
 use spin::Once;
 
 use super::{
@@ -58,7 +58,7 @@ pub(super) fn init_in_first_kthread() {
     add_device(MemFile::Random).unwrap();
     add_device(MemFile::Urandom).unwrap();
     add_device(MemFile::Zero).unwrap();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if ostd::boot::boot_info()
         .kernel_cmdline
         .split_ascii_whitespace()
@@ -66,7 +66,7 @@ pub(super) fn init_in_first_kthread() {
         .any(|arg| arg == "pvisor_wal_window=1")
     {
         let result = file::init_wal_window().and_then(|()| {
-            if wal_stage_ids().is_some() {
+            if wal_stage_config().is_some() {
                 Ok(())
             } else {
                 add_device(MemFile::Wal)

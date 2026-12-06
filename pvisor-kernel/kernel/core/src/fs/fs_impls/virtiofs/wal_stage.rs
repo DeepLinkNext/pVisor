@@ -6,6 +6,7 @@ use aster_fuse::{
     ops::read_index::ReaddirplusOperation,
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
+use ostd::mm::io::util::HasVmReaderWriter;
 
 use super::{
     fs::VirtioFs,
@@ -25,7 +26,7 @@ use crate::{
     prelude::*,
     process::posix_thread::AsPosixThread,
     time::clocks::RealTimeCoarseClock,
-    vm::page_cache::{Vmo, VmoOptions},
+    vm::page_cache::{PageCache, Vmo},
 };
 
 const ROOT: u64 = 1;
@@ -34,20 +35,19 @@ const CAPACITY: usize = 1024 * 1024;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
-pub(super) fn ids() -> Option<(u64, u64)> {
-    #[cfg(target_arch = "x86_64")]
-    return crate::device::wal_stage_ids();
-    #[cfg(not(target_arch = "x86_64"))]
+pub(super) fn config() -> Option<(u64, u64, bool)> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    return crate::device::wal_stage_config();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     None
 }
 
 pub(super) struct WalStage {
     writer: Writer,
+    checkpoint: bool,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
-    local_data: BTreeMap<u64, Vec<u8>>,
     local_capacity: usize,
     baseline_objects: BTreeMap<u64, u64>,
-    clean: BTreeMap<u64, CleanPages>,
     directories: BTreeMap<u64, Directory>,
     metadata: BTreeMap<u64, Metadata>,
 }
@@ -60,14 +60,135 @@ struct Directory {
 struct CleanPages {
     /// Baseline bytes beyond a published truncation can never reappear.
     end: usize,
-    loaded: BTreeSet<usize>,
+    loaded: u64,
+}
+
+const _: () = assert!(MAX_FILE_BYTES.div_ceil(PAGE_SIZE as u64) <= u64::BITS as u64);
+
+impl CleanPages {
+    fn loaded(&self, page: usize) -> bool {
+        self.loaded & (1 << page) != 0
+    }
+
+    fn mark_loaded(&mut self, pages: core::ops::Range<usize>) {
+        for page in pages {
+            self.loaded |= 1 << page;
+        }
+    }
+}
+
+pub(super) struct WalPages {
+    cache: PageCache,
+    reserved: usize,
+    clean: CleanPages,
+}
+
+impl WalPages {
+    pub(super) fn new(size: usize) -> Result<Self> {
+        Ok(Self {
+            cache: PageCache::new_anon(size)?,
+            reserved: 0,
+            clean: CleanPages {
+                end: size,
+                loaded: 0,
+            },
+        })
+    }
+
+    /// Once covered, the whole baseline remains local: truncation can only lower clean.end.
+    pub(super) fn is_resident(&self) -> bool {
+        self.clean.loaded.trailing_ones() as usize >= self.clean.end.div_ceil(PAGE_SIZE)
+    }
+
+    pub(super) fn read_immutable_file(
+        &mut self,
+        inode: &VirtioFsInode,
+        size: usize,
+        credentials: (u32, u32, u32),
+    ) -> Result<bool> {
+        if size == 0 || size > PAGE_SIZE || self.clean.end != size || self.clean.loaded != 0 {
+            return Ok(false);
+        }
+        let fs = inode.fs_ref();
+        let session = fs.session();
+        let buf = session.alloc_read_buf(size)?;
+        session.read_immutable_file(inode.nodeid(), size as u32, buf.clone(), credentials)?;
+        let mut reader = buf.reader()?.to_fallible();
+        self.cache.as_vmo().write(0, reader.limit(size))?;
+        self.clean.mark_loaded(0..1);
+        Ok(true)
+    }
+
+    pub(super) fn vmo(&self) -> Arc<Vmo> {
+        self.cache.as_vmo().clone()
+    }
+
+    fn load_clean_pages(
+        &mut self,
+        inode: &VirtioFsInode,
+        handle: FuseFileHandle,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let clean = &mut self.clean;
+        let end = end.min(clean.end);
+        if start >= end {
+            return Ok(());
+        }
+        let fs = inode.fs_ref();
+        let mut page = start / PAGE_SIZE;
+        let last = end.div_ceil(PAGE_SIZE);
+        while page < last {
+            if clean.loaded(page) {
+                page += 1;
+                continue;
+            }
+            let mut next = page + 1;
+            while next < last && next - page < CHUNK_BYTES / PAGE_SIZE && !clean.loaded(next) {
+                next += 1;
+            }
+            let mut offset = page * PAGE_SIZE;
+            let limit = (next * PAGE_SIZE).min(clean.end);
+            while offset < limit {
+                let len = limit - offset;
+                let session = fs.session();
+                let buf = session.alloc_read_buf(len)?;
+                let read = session.read(
+                    inode.nodeid(),
+                    ReadReq::new(handle, offset as u64, len as u32, 0),
+                    buf.clone(),
+                )?;
+                if read == 0 {
+                    return_errno!(Errno::EIO);
+                }
+                let mut reader = buf.reader()?.to_fallible();
+                self.cache.as_vmo().write(offset, reader.limit(read))?;
+                offset += read;
+            }
+            clean.mark_loaded(page..next);
+            page = next;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, size: usize, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let length = size.saturating_sub(offset).min(writer.avail());
+        let mut limited = writer.clone_exclusive();
+        let result = self.cache.as_vmo().read(offset, limited.limit(length));
+        let copied = length - limited.avail();
+        writer.skip(copied);
+        if copied == 0 {
+            result?;
+        }
+        Ok(copied)
+    }
 }
 
 impl WalStage {
     pub(super) fn load(
         fs: &Arc<VirtioFs>,
         root: &Arc<VirtioFsInode>,
-        ids: (u64, u64),
+        (baseline, generation, checkpoint): (u64, u64, bool),
     ) -> Result<Self> {
         let mut entries = Vec::new();
         let mut objects: BTreeMap<u64, Arc<dyn Inode>> = BTreeMap::new();
@@ -119,8 +240,8 @@ impl WalStage {
             }
         }
         let mut namespace = Namespace::new(
-            ids.0,
-            ids.1,
+            baseline,
+            generation,
             directories.values().map(|dir| dir.id).collect(),
             entries,
             CAPACITY,
@@ -129,11 +250,10 @@ impl WalStage {
         namespace.admit_baseline_writes(baseline_objects.values().copied());
         Ok(Self {
             writer: Writer::new(namespace, CAPACITY),
+            checkpoint,
             objects,
-            local_data: BTreeMap::new(),
             local_capacity: 0,
             baseline_objects,
-            clean: BTreeMap::new(),
             directories,
             metadata,
         })
@@ -276,122 +396,11 @@ impl WalStage {
         self.baseline_objects.contains_key(&ino)
     }
 
-    pub(super) fn copied_object(&self, ino: u64) -> Option<u64> {
-        let object = *self.baseline_objects.get(&ino)?;
-        self.local_data.contains_key(&object).then_some(object)
-    }
-
     fn baseline_object(&self, ino: u64) -> Result<u64> {
         self.baseline_objects
             .get(&ino)
             .copied()
             .ok_or_else(|| Error::new(Errno::EROFS))
-    }
-
-    fn begin_copy_up(&mut self, inode: &VirtioFsInode, object: u64) -> Result<()> {
-        if self.local_data.contains_key(&object) {
-            return Ok(());
-        }
-        let size = self.metadata(inode.ino())?.size;
-        if size > CAPACITY.saturating_sub(self.local_capacity) {
-            return_errno!(Errno::ENOSPC);
-        }
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| Error::new(Errno::ENOMEM))?;
-        data.resize(size, 0);
-        self.local_capacity += data.capacity();
-        self.local_data.insert(object, data);
-        self.clean.insert(
-            object,
-            CleanPages {
-                end: size,
-                loaded: BTreeSet::new(),
-            },
-        );
-        Ok(())
-    }
-
-    fn load_clean_pages(
-        &mut self,
-        inode: &VirtioFsInode,
-        handle: FuseFileHandle,
-        object: u64,
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
-        let Some(clean) = self.clean.get_mut(&object) else {
-            return Ok(());
-        };
-        let end = end.min(clean.end);
-        if start >= end {
-            return Ok(());
-        }
-        let data = self.local_data.get_mut(&object).unwrap();
-        let mut page = start / PAGE_SIZE;
-        let last = end.div_ceil(PAGE_SIZE);
-        while page < last {
-            if clean.loaded.contains(&page) {
-                page += 1;
-                continue;
-            }
-            let mut next = page + 1;
-            while next < last
-                && next - page < CHUNK_BYTES / PAGE_SIZE
-                && !clean.loaded.contains(&next)
-            {
-                next += 1;
-            }
-            let mut offset = page * PAGE_SIZE;
-            let limit = (next * PAGE_SIZE).min(clean.end);
-            while offset < limit {
-                let mut writer = VmWriter::from(&mut data[offset..limit]).to_fallible();
-                let read = inode.direct_read_at(offset, &mut writer, handle, 0)?;
-                if read == 0 {
-                    return_errno!(Errno::EIO);
-                }
-                offset += read;
-            }
-            clean.loaded.extend(page..next);
-            page = next;
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_baseline(
-        &mut self,
-        inode: &VirtioFsInode,
-        handle: FuseFileHandle,
-        object: u64,
-        offset: usize,
-        writer: &mut VmWriter,
-    ) -> Result<usize> {
-        self.load_clean_pages(
-            inode,
-            handle,
-            object,
-            offset,
-            offset.saturating_add(writer.avail()),
-        )?;
-        self.read(object, offset, writer)
-    }
-
-    pub(super) fn snapshot_baseline(
-        &mut self,
-        inode: &VirtioFsInode,
-        handle: FuseFileHandle,
-        object: u64,
-    ) -> Result<Arc<Vmo>> {
-        let size = self.metadata(inode.ino())?.size;
-        self.load_clean_pages(inode, handle, object, 0, size)?;
-        self.snapshot(object)
-    }
-
-    pub(super) fn snapshot(&self, object: u64) -> Result<Arc<Vmo>> {
-        let data = &self.local_data[&object];
-        let vmo = VmoOptions::new(data.len()).alloc()?;
-        vmo.write(0, &mut VmReader::from(data.as_slice()).to_fallible())?;
-        Ok(vmo)
     }
 
     pub(super) fn write_baseline(
@@ -406,29 +415,46 @@ impl WalStage {
             return Ok(0);
         }
         let object = self.baseline_object(inode.ino())?;
-        self.begin_copy_up(inode, object)?;
-        self.write_data(object, offset, append, reader, Some((inode, handle)))
+        let old_size = self.metadata(inode.ino())?.size;
+        let mut pages = inode.wal_pages(old_size)?.lock();
+        self.write(
+            object,
+            &mut pages,
+            offset,
+            append,
+            reader,
+            Some((inode, handle)),
+        )
     }
 
     pub(super) fn resize_baseline(&mut self, inode: &VirtioFsInode, size: usize) -> Result<()> {
         let object = self.baseline_object(inode.ino())?;
-        if size as u64 > MAX_FILE_BYTES {
-            return_errno!(Errno::EFBIG);
-        }
-        if self.metadata(inode.ino())?.size == size {
-            return Ok(());
-        }
-        if self.local_data.contains_key(&object) {
-            return self.resize(object, size);
-        }
-        if size == 0 {
-            self.commit(Operation::Resize { object, size: 0 })?;
-            self.local_data.insert(object, Vec::new());
-            self.update_size(object, 0);
-            return Ok(());
-        }
-        self.begin_copy_up(inode, object)?;
-        self.resize(object, size)
+        let old_size = self.metadata(inode.ino())?.size;
+        self.resize(object, &mut inode.wal_pages(old_size)?.lock(), size)
+    }
+
+    pub(super) fn read_baseline(
+        &self,
+        inode: &VirtioFsInode,
+        handle: FuseFileHandle,
+        offset: usize,
+        writer: &mut VmWriter,
+    ) -> Result<usize> {
+        let size = self.metadata(inode.ino())?.size;
+        let mut pages = inode.wal_pages(size)?.lock();
+        pages.load_clean_pages(inode, handle, offset, offset.saturating_add(writer.avail()))?;
+        pages.read(size, offset, writer)
+    }
+
+    pub(super) fn map_baseline(
+        &self,
+        inode: &VirtioFsInode,
+        handle: FuseFileHandle,
+    ) -> Result<Arc<Vmo>> {
+        let size = self.metadata(inode.ino())?.size;
+        let mut pages = inode.wal_pages(size)?.lock();
+        pages.load_clean_pages(inode, handle, 0, size)?;
+        Ok(pages.vmo())
     }
 
     pub(super) fn create(
@@ -452,6 +478,7 @@ impl WalStage {
         } else {
             credentials.fsgid()
         };
+        let pages = WalPages::new(0)?;
         let Outcome::Created(object) = self.commit(Operation::Create {
             directory,
             name: name.as_bytes().to_vec(),
@@ -460,39 +487,19 @@ impl WalStage {
         else {
             unreachable!();
         };
-        let file = Arc::new(WalFile::new(fs, object));
+        let file = Arc::new(WalFile::new(fs, object, pages));
         let mut attrs = Metadata::new_file(file.ino(), mode, PAGE_SIZE, fs.container_device_id());
         attrs.uid = owner;
         attrs.gid = group;
         self.metadata.insert(file.ino(), attrs);
-        self.local_data.insert(object, Vec::new());
         self.objects.insert(object, file.clone());
         Ok(file)
-    }
-
-    pub(super) fn read(&self, object: u64, offset: usize, writer: &mut VmWriter) -> Result<usize> {
-        let data = &self.local_data[&object];
-        let available = data.get(offset..).unwrap_or_default();
-        let length = available.len().min(writer.avail());
-        match writer.write_fallible(&mut VmReader::from(&available[..length]).to_fallible()) {
-            Ok(copied) | Err((_, copied @ 1..)) => Ok(copied),
-            Err((error, 0)) => Err(error.into()),
-        }
     }
 
     pub(super) fn write(
         &mut self,
         object: u64,
-        offset: usize,
-        append: bool,
-        reader: &mut VmReader,
-    ) -> Result<usize> {
-        self.write_data(object, offset, append, reader, None)
-    }
-
-    fn write_data(
-        &mut self,
-        object: u64,
+        pages: &mut WalPages,
         offset: usize,
         append: bool,
         reader: &mut VmReader,
@@ -501,7 +508,7 @@ impl WalStage {
         if !reader.has_remain() {
             return Ok(0);
         }
-        let old_len = self.local_data[&object].len();
+        let old_len = self.metadata(self.objects[&object].ino())?.size;
         let offset = if append { old_len } else { offset };
         let length = reader
             .remain()
@@ -526,19 +533,19 @@ impl WalStage {
         if let Some((inode, handle)) = backing {
             // Only boundary pages can contain bytes the write does not replace.
             if offset % PAGE_SIZE != 0 {
-                self.load_clean_pages(
+                pages.load_clean_pages(
                     inode,
                     handle,
-                    object,
                     offset,
                     end.min(offset.div_ceil(PAGE_SIZE) * PAGE_SIZE),
                 )?;
             }
             if end % PAGE_SIZE != 0 {
-                self.load_clean_pages(inode, handle, object, (end / PAGE_SIZE) * PAGE_SIZE, end)?;
+                pages.load_clean_pages(inode, handle, (end / PAGE_SIZE) * PAGE_SIZE, end)?;
             }
         }
-        self.reserve_data(object, end)?;
+        let reserve = self.additional_capacity(pages, old_len.max(end))?;
+        let apply = pages.cache.prepare_anon_write(offset..end, old_len)?;
         self.commit(Operation::Write {
             object,
             offset: offset as u64,
@@ -550,52 +557,45 @@ impl WalStage {
         else {
             unreachable!();
         };
-        let target = self.local_data.get_mut(&object).unwrap();
-        target.resize(old_len.max(end), 0);
-        target[offset..end].copy_from_slice(data);
-        if let Some(clean) = self.clean.get_mut(&object) {
-            clean
-                .loaded
-                .extend(offset.div_ceil(PAGE_SIZE)..end / PAGE_SIZE);
-        }
+        apply(data);
+        pages.reserved += reserve;
+        self.local_capacity += reserve;
+        pages.clean.mark_loaded(
+            offset.div_ceil(PAGE_SIZE)..(end / PAGE_SIZE).min(pages.clean.end.div_ceil(PAGE_SIZE)),
+        );
         self.update_size(object, old_len.max(end));
         Ok(copied)
     }
 
-    pub(super) fn resize(&mut self, object: u64, size: usize) -> Result<()> {
+    pub(super) fn resize(&mut self, object: u64, pages: &mut WalPages, size: usize) -> Result<()> {
         if size as u64 > MAX_FILE_BYTES {
             return_errno!(Errno::EFBIG);
         }
-        let old_len = self.local_data[&object].len();
+        let old_len = self.metadata(self.objects[&object].ino())?.size;
         if old_len == size {
             return Ok(());
         }
-        self.reserve_data(object, size)?;
+        let reserve =
+            self.additional_capacity(pages, if size == 0 { 0 } else { old_len.max(size) })?;
         self.commit(Operation::Resize {
             object,
             size: size as u64,
         })?;
-        self.local_data.get_mut(&object).unwrap().resize(size, 0);
-        if let Some(clean) = self.clean.get_mut(&object) {
-            clean.end = clean.end.min(size);
-        }
+        // An anonymous cache discards pages and clears a resident tail without allocating.
+        pages.cache.resize(size, old_len).unwrap();
+        pages.clean.end = pages.clean.end.min(size);
+        pages.reserved += reserve;
+        self.local_capacity += reserve;
         self.update_size(object, size);
         Ok(())
     }
 
-    fn reserve_data(&mut self, object: u64, end: usize) -> Result<()> {
-        let data = self.local_data.get_mut(&object).unwrap();
-        let old_capacity = data.capacity();
-        if end <= old_capacity {
-            return Ok(());
-        }
-        if end - old_capacity > CAPACITY.saturating_sub(self.local_capacity) {
+    fn additional_capacity(&self, pages: &WalPages, size: usize) -> Result<usize> {
+        let additional = size.saturating_sub(pages.reserved);
+        if additional > CAPACITY.saturating_sub(self.local_capacity) {
             return_errno!(Errno::ENOSPC);
         }
-        data.try_reserve_exact(end - data.len())
-            .map_err(|_| Error::new(Errno::ENOMEM))?;
-        self.local_capacity += data.capacity() - old_capacity;
-        Ok(())
+        Ok(additional)
     }
 
     fn update_size(&mut self, object: u64, size: usize) {
@@ -678,23 +678,37 @@ impl WalStage {
         .map(|_| ())
     }
 
+    pub(super) fn sync_file(&self) -> Result<()> {
+        if !self.checkpoint {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_fs(&mut self) -> Result<()> {
+        self.sync_file()?;
+        self.writer.checkpoint(publish)
+    }
+
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
-        let outcome = self
-            .writer
-            .commit_with(op, publish)
-            .map_err(|err| match err {
-                StageError::Kernel(error) => error,
-                StageError::Wire(WireError::Capacity | WireError::State(NamespaceError::Full)) => {
-                    Error::new(Errno::ENOSPC)
-                }
-                StageError::Wire(WireError::State(NamespaceError::Missing)) => {
-                    Error::new(Errno::ENOENT)
-                }
-                StageError::Wire(WireError::State(NamespaceError::Exists)) => {
-                    Error::new(Errno::EEXIST)
-                }
-                StageError::Wire(_) => Error::new(Errno::EINVAL),
-            })?;
+        let result = if self.checkpoint {
+            self.writer.commit(op).map_err(StageError::Wire)
+        } else {
+            self.writer.commit_with(op, |offset, bytes| {
+                publish(offset, bytes).map_err(StageError::Kernel)
+            })
+        };
+        let outcome = result.map_err(|err| match err {
+            StageError::Kernel(error) => error,
+            StageError::Wire(WireError::Capacity | WireError::State(NamespaceError::Full)) => {
+                Error::new(Errno::ENOSPC)
+            }
+            StageError::Wire(WireError::State(NamespaceError::Missing)) => {
+                Error::new(Errno::ENOENT)
+            }
+            StageError::Wire(WireError::State(NamespaceError::Exists)) => Error::new(Errno::EEXIST),
+            StageError::Wire(_) => Error::new(Errno::EINVAL),
+        })?;
         if let Outcome::Unlinked(object)
         | Outcome::Renamed {
             replaced: Some(object),
@@ -721,13 +735,12 @@ impl From<WireError> for StageError {
     }
 }
 
-fn publish(offset: usize, frame: &[u8]) -> core::result::Result<(), StageError> {
-    #[cfg(target_arch = "x86_64")]
-    let result = crate::device::publish_wal_frame(offset, frame);
-    #[cfg(not(target_arch = "x86_64"))]
-    let result = {
-        let _ = (offset, frame);
+fn publish(offset: usize, bytes: &[u8]) -> Result<()> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    return crate::device::publish_wal_bytes(offset, bytes);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (offset, bytes);
         Err(Error::new(Errno::EOPNOTSUPP))
-    };
-    result.map_err(StageError::Kernel)
+    }
 }

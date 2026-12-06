@@ -483,6 +483,21 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
+    /// Authorizes a plain read-only open and returns the complete immutable file.
+    fn read_immutable_file(
+        &self,
+        _ctx: Context,
+        _inode: Self::Inode,
+        _size: usize,
+    ) -> io::Result<Vec<u8>> {
+        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
+    }
+
+    /// Verifies that a root child name identifies this directory without acquiring a reference.
+    fn check_mountpoint(&self, _inode: Self::Inode, _name: &CStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
+    }
+
     /// Forget about an inode.
     ///
     /// Called when the kernel removes an inode from its internal caches. `count` indicates the

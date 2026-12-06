@@ -85,6 +85,10 @@ impl VmConfiguration for VmBuilder {
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
         self.inner.filesystem(tag, path, 0, true)
     }
+    fn immutable_cached_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
+        let _ = (tag, path);
+        Err(unsupported("immutable cached virtio-fs"))
+    }
     fn managed_filesystem(&mut self, tag: &str, path: &Path, read_only: bool) -> io::Result<()> {
         Err(unsupported("managed_filesystem"))
     }

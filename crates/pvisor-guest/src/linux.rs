@@ -978,7 +978,7 @@ fn sync_virtiofs_mounts() -> io::Result<()> {
         .take((1 << 20) + 1)
         .read_to_end(&mut mounts)?;
     let skip_volatile_wal = fs::read_to_string("/proc/cmdline")
-        .is_ok_and(|cmdline| crate::mounts::volatile_wal_stage(&cmdline));
+        .is_ok_and(|cmdline| crate::mounts::skip_wal_sync(&cmdline));
     let mut failed = None;
     for path in crate::mounts::virtiofs_mounts(&mounts, skip_volatile_wal)? {
         let result =

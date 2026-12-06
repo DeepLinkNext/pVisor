@@ -798,6 +798,10 @@ pub enum Opcode {
     Statx = 52,
     /// Import one directory page into the guest metadata cache.
     ReadIndex = 53,
+    /// Validate a pinned root child by name without acquiring a lookup reference.
+    CheckMountpoint = 0x5056_0001,
+    /// Authorize an open and return a complete single-page immutable file.
+    ReadImmutableFile = 0x5056_0002,
 }
 
 #[repr(u32)]
@@ -1002,6 +1006,9 @@ pub struct FlushIn {
     pub lock_owner: u64,
 }
 unsafe impl ByteValued for FlushIn {}
+
+/// Maximum payload returned by the negotiated single-page immutable read.
+pub(super) const IMMUTABLE_READ_BYTES: u32 = 4096;
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

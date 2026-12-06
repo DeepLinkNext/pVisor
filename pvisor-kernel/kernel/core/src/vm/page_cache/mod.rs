@@ -104,7 +104,7 @@ use core::{ops::Range, sync::atomic::Ordering};
 
 use align_ext::AlignExt;
 use io_util::batch::IoBatch;
-use ostd::mm::VmIo;
+use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 
 use crate::prelude::*;
 
@@ -292,6 +292,49 @@ impl PageCache {
         }
 
         Ok(())
+    }
+
+    /// Reserves frames before a fallible filesystem transaction. Dropping the
+    /// returned write leaves EOF and file bytes unchanged. The cache must be
+    /// anonymous, with shared writable mappings excluded by the filesystem.
+    pub(crate) fn prepare_anon_write(
+        &mut self,
+        range: Range<usize>,
+        old_size: usize,
+    ) -> Result<impl FnOnce(&[u8]) + '_> {
+        assert!(self.0.backend.is_none() && !range.is_empty());
+        let first = range.start / PAGE_SIZE;
+        let indices = first..range.end.div_ceil(PAGE_SIZE);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(indices.len())
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
+        let existing = self.size() / PAGE_SIZE;
+        for idx in indices {
+            let page = if idx < existing {
+                self.0.commit_on_anonymous(idx)?
+            } else {
+                CachePage::alloc_zero()?
+            };
+            frames.push(page);
+        }
+
+        Ok(move |data: &[u8]| {
+            assert_eq!(data.len(), range.len());
+            let mut reader = VmReader::from(data);
+            for (idx, page) in (first..).zip(frames) {
+                let offset = range.start.saturating_sub(idx * PAGE_SIZE);
+                page.writer().skip(offset).write(&mut reader);
+                if idx >= existing {
+                    // An out-of-range frame cannot be faulted in before EOF grows.
+                    self.0.pages.lock().cursor_mut(idx as u64).store(page);
+                }
+            }
+            if range.end > old_size {
+                // Anonymous holes and the discarded tail of a truncated page are zero.
+                self.resize_from_backing(range.end, old_size).unwrap();
+            }
+        })
     }
 
     /// Flushes dirty pages in the specified range to the backend storage.

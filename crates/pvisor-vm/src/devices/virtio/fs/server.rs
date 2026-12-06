@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use vm_memory::ByteValued;
 
@@ -135,6 +136,7 @@ pub struct Server<F: FileSystem + Sync> {
     profile: pvisor_overlay_core::profile::Profile,
     dispatch_profile: pvisor_overlay_core::profile::Profile,
     profile_scope: Option<String>,
+    negative_entry_ttl: Duration,
     fs: F,
     guest_cache: bool,
     options: AtomicU64,
@@ -166,12 +168,18 @@ impl<F: FileSystem + Sync> Server<F> {
             profile: pvisor_overlay_core::profile::Profile::from_env("virtio-fs-protocol"),
             dispatch_profile: pvisor_overlay_core::profile::Profile::from_env("virtio-fs-dispatch"),
             profile_scope: None,
+            negative_entry_ttl: Duration::ZERO,
             fs,
             guest_cache,
             options: AtomicU64::new(FsOptions::empty().bits()),
             guest_exit_enabled: false,
             guest_exit: Mutex::new(Default::default()),
         }
+    }
+
+    pub(super) fn with_negative_entry_ttl(mut self, ttl: Duration) -> Self {
+        self.negative_entry_ttl = ttl;
+        self
     }
 
     pub(super) fn configure_profile_scope(&mut self, scope: &str) {
@@ -289,6 +297,8 @@ impl<F: FileSystem + Sync> Server<F> {
         let (in_header, r) = message;
 
         let label = match in_header.opcode {
+            x if x == Opcode::ReadImmutableFile as u32 => "READ_IMMUTABLE_FILE",
+            x if x == Opcode::CheckMountpoint as u32 => "CHECK_MOUNTPOINT",
             x if x == Opcode::Lookup as u32 => "LOOKUP",
             x if x == Opcode::Getattr as u32 => "GETATTR",
             x if x == Opcode::Open as u32 => "OPEN",
@@ -334,8 +344,13 @@ impl<F: FileSystem + Sync> Server<F> {
                 w,
             );
         }
-        debug!("opcode: {}", in_header.opcode);
+        debug!(
+            "opcode: {} scope={:?} node={} unique={}",
+            in_header.opcode, self.profile_scope, in_header.nodeid, in_header.unique
+        );
         match in_header.opcode {
+            x if x == Opcode::ReadImmutableFile as u32 => self.read_immutable_file(in_header, r, w),
+            x if x == Opcode::CheckMountpoint as u32 => self.check_mountpoint(in_header, r, w),
             x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
             x if x == Opcode::Forget as u32 => self.forget(in_header, r), // No reply.
             x if x == Opcode::Getattr as u32 => self.getattr(in_header, r, w),
@@ -423,6 +438,55 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
+    fn read_immutable_file(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        if header.len as usize != size_of::<InHeader>() + size_of::<ReadIn>() {
+            return reply_error(io::Error::from_raw_os_error(libc::EINVAL), header.unique, w);
+        }
+        let arg: ReadIn = r.read_obj().map_err(Error::DecodeMessage)?;
+        if arg.size == 0
+            || arg.size > super::fuse::IMMUTABLE_READ_BYTES
+            || arg.offset != 0
+            || arg.fh != 0
+            || arg.flags != 0
+            || arg.read_flags != 0
+            || arg.lock_owner != 0
+            || arg.padding != 0
+        {
+            return reply_error(io::Error::from_raw_os_error(libc::EINVAL), header.unique, w);
+        }
+        match self.fs.read_immutable_file(
+            Context::from(header),
+            header.nodeid.into(),
+            arg.size as usize,
+        ) {
+            Ok(bytes) => reply_ok(None::<u8>, Some(&bytes), header.unique, w),
+            Err(error) => reply_error(error, header.unique, w),
+        }
+    }
+
+    fn check_mountpoint(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        let len = (header.len as usize).saturating_sub(size_of::<InHeader>());
+        let mut buf = [0u8; 256];
+        if !(2..=buf.len()).contains(&len) {
+            return Err(Error::InvalidHeaderLength);
+        }
+        r.read_exact(&mut buf[..len])
+            .map_err(Error::DecodeMessage)?;
+        let name = bytes_to_cstr(&buf[..len])?;
+        if name.to_bytes().contains(&b'/') || name == c"." || name == c".." {
+            return reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::EINVAL)),
+                header.unique,
+                w,
+            );
+        }
+        debug!("check_mountpoint unique={} name={name:?}", header.unique);
+        match self.fs.check_mountpoint(header.nodeid.into(), name) {
+            Ok(()) => reply_ok(None::<u8>, None, header.unique, w),
+            Err(e) => reply_error(e, header.unique, w),
+        }
+    }
+
     fn lookup(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
@@ -439,18 +503,19 @@ impl<F: FileSystem + Sync> Server<F> {
             in_header.unique, in_header.nodeid
         );
 
-        match self
-            .fs
-            .lookup(Context::from(in_header), in_header.nodeid.into(), name)
-        {
-            Ok(entry) => {
-                debug!("lookup unique={} inode={}", in_header.unique, entry.inode);
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
+        let out = match self.fs.lookup(Context::from(in_header), in_header.nodeid.into(), name) {
+            Ok(entry) => EntryOut::from(entry),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) && !self.negative_entry_ttl.is_zero() => {
+                EntryOut {
+                    entry_valid: self.negative_entry_ttl.as_secs(),
+                    entry_valid_nsec: self.negative_entry_ttl.subsec_nanos(),
+                    ..Default::default()
+                }
             }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+        debug!("lookup unique={} inode={}", in_header.unique, out.nodeid);
+        reply_ok(Some(out), None, in_header.unique, w)
     }
 
     fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
@@ -2956,6 +3021,26 @@ mod guest_cache_tests {
         body: &[u8],
     ) -> (OutHeader, Vec<u8>) {
         try_request(server, opcode, body, body.len()).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::live(Duration::ZERO)]
+    #[case::private(Duration::new(1, 234))]
+    fn lookup_absence_uses_declared_validity(#[case] ttl: Duration) {
+        let server = Server::new(NullFs, false).with_negative_entry_ttl(ttl);
+        let (header, payload) = request(&server, Opcode::Lookup, b"missing\0");
+        if ttl.is_zero() {
+            assert_eq!(header.error, -libc::ENOENT);
+            assert!(payload.is_empty());
+        } else {
+            assert_eq!(header.error, 0);
+            let expected = EntryOut {
+                entry_valid: ttl.as_secs(),
+                entry_valid_nsec: ttl.subsec_nanos(),
+                ..Default::default()
+            };
+            assert_eq!(payload, expected.as_slice());
+        }
     }
 
     #[test]

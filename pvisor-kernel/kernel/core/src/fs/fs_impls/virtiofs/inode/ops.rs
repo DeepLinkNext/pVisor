@@ -23,7 +23,7 @@ use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 use super::{
     super::{
         dir::VirtioFsDir,
-        file::{CachePolicy, LazyReadOnlyFile, VirtioFsFile},
+        file::{CachePolicy, LazyReadOnlyFile, ResidentWalFile, VirtioFsFile},
         open_handle::VirtioFsOpenHandle,
     },
     InodeInner, TimeField, VirtioFsInode, WriteOffset,
@@ -33,7 +33,7 @@ use crate::{
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags},
         utils::DirentVisitor,
-        vfs::inode::Metadata,
+        vfs::inode::{Inode, Metadata},
     },
     prelude::*,
     time::clocks::MonotonicCoarseClock,
@@ -408,14 +408,54 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
-        if self.fs_ref().wal_stage().is_some() {
-            // The retained host descriptor can only read the frozen baseline.
-            return Ok(Box::new(self.open_bound(
-                inode,
-                AccessMode::O_RDONLY,
-                StatusFlags::empty(),
-                None,
-            )?));
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let opener = if access_mode == AccessMode::O_RDONLY
+                && status_flags.is_empty()
+                && stage.lock().can_write_baseline(self.ino())
+            {
+                fs.session().wal_resident_open_credentials()
+            } else {
+                None
+            };
+            if let Some((uid, gid, _)) = opener
+                && self
+                    .readonly_open_proof
+                    .lock()
+                    .is_some_and(|p| (p.0, p.1) == (uid, gid))
+                && self.wal_pages.get().is_some_and(|p| p.lock().is_resident())
+            {
+                return Ok(Box::new(ResidentWalFile(inode)));
+            }
+            if let Some(credentials) = opener
+                && fs.session().supports_immutable_file_read()
+            {
+                let baseline = {
+                    let stage = stage.lock();
+                    stage.metadata(self.ino()).ok().and_then(|metadata| {
+                        let size = metadata.size;
+                        if !(1..=PAGE_SIZE).contains(&size) {
+                            return None;
+                        }
+                        self.wal_pages(size).ok().map(|pages| (pages, size))
+                    })
+                };
+                if let Some((pages, size)) = baseline
+                    && pages
+                        .lock()
+                        .read_immutable_file(self, size, credentials)
+                        .unwrap_or(false)
+                {
+                    *self.readonly_open_proof.lock() = Some(credentials);
+                    return Ok(Box::new(ResidentWalFile(inode)));
+                }
+            }
+            let file =
+                self.open_bound(inode, AccessMode::O_RDONLY, StatusFlags::empty(), opener)?;
+            if opener.is_some() && file.supports_lazy_open() {
+                *self.readonly_open_proof.lock() = opener;
+            }
+            return Ok(Box::new(file));
         }
         let opener = if access_mode == AccessMode::O_RDONLY && status_flags.is_empty() {
             self.fs_ref().session().immutable_open_credentials()
@@ -423,7 +463,7 @@ impl VirtioFsInode {
             None
         };
         if let Some(credentials) = opener
-            && *self.immutable_open_proof.lock() == Some(credentials)
+            && *self.readonly_open_proof.lock() == Some(credentials)
         {
             return Ok(Box::new(LazyReadOnlyFile::new(inode, credentials)));
         }
@@ -431,7 +471,7 @@ impl VirtioFsInode {
         if let Some(credentials) = opener
             && file.supports_lazy_open()
         {
-            *self.immutable_open_proof.lock() = Some(credentials);
+            *self.readonly_open_proof.lock() = Some(credentials);
         }
         Ok(Box::new(file))
     }
@@ -704,6 +744,9 @@ impl VirtioFsInode {
         }
         let (lookup_reply, request_attr_version) = fs.dir_index().lookup(parent_nodeid, name)?;
 
+        if lookup_reply.nodeid().as_u64() == 0 {
+            return_errno!(Errno::ENOENT);
+        }
         if lookup_reply.nodeid() != old_nodeid || lookup_reply.generation() != self.generation() {
             if let Err(err) = fs.session().forget(lookup_reply.nodeid(), 1) {
                 warn!(

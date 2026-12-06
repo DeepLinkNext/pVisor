@@ -3,6 +3,7 @@
 use core::{
     ops::Deref,
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 use hashbrown::hash_map::DefaultHashBuilder;
@@ -15,13 +16,14 @@ use crate::{
         self,
         file::{InodeMode, InodeType},
         vfs::{
-            inode::{Inode, Metadata, MknodType, RevalidationPolicy},
+            inode::{Inode, LookupObservation, Metadata, MknodType, RevalidationPolicy},
             inode_ext::InodeExt,
         },
     },
     prelude::*,
     process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
     security::lsm::hooks as lsm_hooks,
+    time::{Clock, clocks::MonotonicCoarseClock},
 };
 
 /// A `Dentry` represents a cached filesystem node in the VFS tree.
@@ -403,7 +405,7 @@ impl DirDentry<'_> {
     ) -> Result<Arc<Dentry>> {
         let children = self.validate_child_absent(name)?;
         let inode = create_inode_fn()?;
-        Ok(self.publish_created_child(name, inode, children))
+        Ok(self.publish_child(name, inode, children))
     }
 
     pub(super) fn try_atomic_create_child<T>(
@@ -421,12 +423,12 @@ impl DirDentry<'_> {
         };
         let (inode, extra) = result?;
         Ok(Some((
-            self.publish_created_child(name, inode, children),
+            self.publish_child(name, inode, children),
             extra,
         )))
     }
 
-    fn publish_created_child(
+    fn publish_child(
         &self,
         name: &str,
         inode: Arc<dyn Inode>,
@@ -454,7 +456,7 @@ impl DirDentry<'_> {
                     CachedDentry::Positive { .. } => {
                         return_errno_with_message!(Errno::EEXIST, "the dentry already exists")
                     }
-                    CachedDentry::Negative => Ok(children),
+                    CachedDentry::Negative { .. } => Ok(children),
                 };
             }
 
@@ -532,7 +534,7 @@ impl DirDentry<'_> {
             } else {
                 return match cached_entry {
                     CachedDentry::Positive { dentry } => Ok(dentry),
-                    CachedDentry::Negative => {
+                    CachedDentry::Negative { .. } => {
                         return_errno_with_message!(Errno::ENOENT, "found a negative dentry")
                     }
                 };
@@ -569,12 +571,13 @@ impl DirDentry<'_> {
     /// full path-component semantics should use
     /// [`super::PathResolver::lookup_at_path`].
     pub(in crate::fs) fn lookup_child(&self, name: &str) -> Result<Arc<Dentry>> {
-        self.lookup_child_observed(name).map(|(dentry, _)| dentry)
+        self.lookup_child_observed(name, None).map(|(dentry, _)| dentry)
     }
 
     pub(super) fn lookup_child_observed(
         &self,
         name: &str,
+        mount: Option<&super::Mount>,
     ) -> Result<(Arc<Dentry>, Option<Metadata>)> {
         debug_assert!(!is_dot_or_dotdot(name));
 
@@ -582,10 +585,17 @@ impl DirDentry<'_> {
 
         // Looks up via the dentry cache.
         if let Some(cached_entry) = children.find(name) {
+            if let CachedDentry::Positive { dentry } = &cached_entry
+                && dentry.is_mountpoint()
+                && mount.is_some_and(|mount| mount.get(dentry).is_some())
+                && self.inode.confirms_mountpoint(name, dentry.inode().as_ref())
+            {
+                return Ok((dentry.clone(), None));
+            }
             if let Some(observed) = self.revalidate_cached_entry_observed(name, &cached_entry) {
                 return match cached_entry {
                     CachedDentry::Positive { dentry } => Ok((dentry, observed)),
-                    CachedDentry::Negative => {
+                    CachedDentry::Negative { .. } => {
                         return_errno_with_message!(Errno::ENOENT, "found a negative dentry")
                     }
                 };
@@ -596,27 +606,19 @@ impl DirDentry<'_> {
             children = children_for_update.downgrade();
         }
 
-        // Looks up via the file system.
-
-        let (inode, observed) = match self.inode.lookup_observed(name) {
-            Ok(result) => result,
-            Err(error) if error.error() == Errno::ENOENT => {
-                let mut children = children.upgrade();
-                children.insert_negative(name.to_string());
-                self.prune_child_cache(&mut children);
-                return Err(error);
+        let (error, valid_until) = match self.inode.lookup_observed(name) {
+            Ok(LookupObservation::Present(inode, observed)) => {
+                let child = self.publish_child(name, inode, children);
+                return Ok((child, observed));
             }
+            Ok(LookupObservation::AbsentUntil(until)) => (Error::new(Errno::ENOENT), Some(until)),
+            Err(error) if error.error() == Errno::ENOENT => (error, None),
             Err(error) => return Err(error),
         };
-
-        let target = Dentry::new(
-            inode,
-            DentryOptions::Named((String::from(name), self.this())),
-        );
         let mut children = children.upgrade();
-
-        let dentry = self.insert_positive_child(&mut children, name, target);
-        Ok((dentry, observed))
+        children.insert_negative(name.to_string(), valid_until);
+        self.prune_child_cache(&mut children);
+        Err(error)
     }
 
     /// Creates a `Dentry` by making an inode of the `type_` with the `mode`.
@@ -750,7 +752,7 @@ impl DirDentry<'_> {
 
                 match cached_entry {
                     CachedDentry::Positive { dentry } => Some(dentry),
-                    CachedDentry::Negative => {
+                    CachedDentry::Negative { .. } => {
                         return_errno_with_message!(Errno::ENOENT, "found a negative dentry")
                     }
                 }
@@ -979,8 +981,14 @@ impl DirDentry<'_> {
                 .revalidate_exists_observed(name, dentry.inode().as_ref());
         }
 
+        if let CachedDentry::Negative {
+            valid_until: Some(until),
+        } = cached_entry
+        {
+            return (MonotonicCoarseClock::get().read_time() < *until).then_some(None);
+        }
         if policy.contains(RevalidationPolicy::REVALIDATE_ABSENT)
-            && let CachedDentry::Negative = cached_entry
+            && let CachedDentry::Negative { .. } = cached_entry
         {
             return self.inode.revalidate_absent(name).then_some(None);
         }
@@ -1080,7 +1088,7 @@ struct DentryChildren {
 #[derive(Clone, Debug)]
 enum CachedDentry {
     Positive { dentry: Arc<Dentry> },
-    Negative,
+    Negative { valid_until: Option<Duration> },
 }
 
 impl CachedDentry {
@@ -1088,21 +1096,21 @@ impl CachedDentry {
         Self::Positive { dentry }
     }
 
-    fn new_negative() -> Self {
-        Self::Negative
+    fn new_negative(valid_until: Option<Duration>) -> Self {
+        Self::Negative { valid_until }
     }
 
     fn into_dentry(self) -> Option<Arc<Dentry>> {
         match self {
             Self::Positive { dentry } => Some(dentry),
-            Self::Negative => None,
+            Self::Negative { .. } => None,
         }
     }
 
     fn is_mountpoint(&self) -> bool {
         match self {
             Self::Positive { dentry } => dentry.is_mountpoint(),
-            Self::Negative => false,
+            Self::Negative { .. } => false,
         }
     }
 
@@ -1144,7 +1152,7 @@ impl DentryChildren {
             .insert(name, CachedDentry::new_positive(dentry));
 
         #[cfg(debug_assertions)]
-        if matches!(_prev, Some(CachedDentry::Negative)) {
+        if matches!(_prev, Some(CachedDentry::Negative { .. })) {
             NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -1152,8 +1160,8 @@ impl DentryChildren {
     /// Inserts a negative dentry.
     ///
     /// This operation should not overwrite an existing entry.
-    fn insert_negative(&mut self, name: String) {
-        let prev = self.entries.insert(name, CachedDentry::new_negative());
+    fn insert_negative(&mut self, name: String, valid_until: Option<Duration>) {
+        let prev = self.entries.insert(name, CachedDentry::new_negative(valid_until));
         debug_assert!(
             prev.is_none(),
             "insert_negative overwrote an existing entry",
@@ -1181,7 +1189,7 @@ impl DentryChildren {
                     warn!("number of negative dentries has reached {}", new_count);
                 }
             }
-            *exist_entry = CachedDentry::new_negative()
+            *exist_entry = CachedDentry::new_negative(None)
         }
     }
 
@@ -1189,7 +1197,7 @@ impl DentryChildren {
     fn remove(&mut self, name: &str) -> Option<Arc<Dentry>> {
         let removed_entry = self.entries.swap_remove(name);
         #[cfg(debug_assertions)]
-        if matches!(removed_entry, Some(CachedDentry::Negative)) {
+        if matches!(removed_entry, Some(CachedDentry::Negative { .. })) {
             NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
         }
 
@@ -1208,7 +1216,7 @@ impl DentryChildren {
             let index = self.prune_cursor / Self::COLD_INSERTIONS_PER_SLOT;
             let (name, entry) = self.entries.get_index(index).unwrap();
             let discard = match entry {
-                CachedDentry::Negative => true,
+                CachedDentry::Negative { .. } => true,
                 CachedDentry::Positive { dentry } => {
                     // Open paths and cached descendants pin the dentry's identity across rename.
                     Arc::strong_count(dentry) == 1
@@ -1221,7 +1229,7 @@ impl DentryChildren {
                 self.prune_cursor += 1;
                 let _removed = self.entries.swap_remove_index(index).unwrap();
                 #[cfg(debug_assertions)]
-                if matches!(_removed.1, CachedDentry::Negative) {
+                if matches!(_removed.1, CachedDentry::Negative { .. }) {
                     NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
                 }
             } else {
@@ -1237,7 +1245,7 @@ impl Drop for DentryChildren {
         let negative_count = self
             .entries
             .values()
-            .filter(|entry| matches!(entry, CachedDentry::Negative))
+            .filter(|entry| matches!(entry, CachedDentry::Negative { .. }))
             .count();
 
         NEGATIVE_ENTRY_COUNTER.fetch_sub(negative_count as u64, Ordering::Relaxed);
@@ -1261,7 +1269,7 @@ mod tests {
         cache.insert_positive("pinned".into(), pinned.clone());
         let target = DentryChildren::PRUNE_TARGET;
         for i in 1..target + 4 {
-            cache.insert_negative(i.to_string());
+            cache.insert_negative(i.to_string(), None);
         }
         cache.prune(&*parent);
         assert_eq!(cache.entries.len(), target + 3); // one pinned, one removed
@@ -1270,7 +1278,7 @@ mod tests {
         cache.prune(&*parent);
         assert_eq!(cache.entries.len(), target);
         for i in target + 4..4 * target {
-            cache.insert_negative(i.to_string());
+            cache.insert_negative(i.to_string(), None);
             cache.prune(&*parent);
             assert_eq!(cache.entries.len(), target);
         }
@@ -1294,7 +1302,7 @@ mod tests {
                 if cache.find(&name).is_some() {
                     hits += 1;
                 } else {
-                    cache.insert_negative(name);
+                    cache.insert_negative(name, None);
                     cache.prune(&*parent);
                 }
                 assert!(cache.entries.len() <= target);

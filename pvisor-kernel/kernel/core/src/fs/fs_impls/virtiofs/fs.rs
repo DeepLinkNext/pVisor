@@ -120,8 +120,8 @@ impl PendingForgets {
 
 impl VirtioFs {
     fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
-        let wal_ids = (tag == wal_stage::TAG).then(wal_stage::ids).flatten();
-        let session = FuseSession::new(device, wal_ids.is_some())
+        let wal_config = (tag == wal_stage::TAG).then(wal_stage::config).flatten();
+        let session = FuseSession::new(device, wal_config.is_some())
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
 
         let anon_device_id =
@@ -164,8 +164,8 @@ impl VirtioFs {
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
         });
-        if let Some(ids) = wal_ids {
-            let stage = WalStage::load(&fs, &fs.root, ids)?;
+        if let Some(config) = wal_config {
+            let stage = WalStage::load(&fs, &fs.root, config)?;
             fs.wal_stage.call_once(|| Mutex::new(stage));
         }
         Ok(fs)
@@ -268,8 +268,8 @@ impl FileSystem for VirtioFs {
     }
 
     fn sync(&self) -> Result<()> {
-        if self.wal_stage.get().is_some() {
-            return_errno!(Errno::EOPNOTSUPP);
+        if let Some(stage) = self.wal_stage() {
+            return stage.lock().sync_fs();
         }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not

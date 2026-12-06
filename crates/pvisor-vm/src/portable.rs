@@ -388,7 +388,18 @@ impl VmConfiguration for VmBuilder {
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
         {
-            self.inner.read_only_filesystem(tag, path)
+            self.inner.read_only_filesystem(tag, path, false)
+        }
+        #[cfg(any(feature = "tee", feature = "aws-nitro"))]
+        {
+            let _ = (tag, path);
+            Err(unsupported("read-only virtio-fs"))
+        }
+    }
+    fn immutable_cached_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        {
+            self.inner.read_only_filesystem(tag, path, true)
         }
         #[cfg(any(feature = "tee", feature = "aws-nitro"))]
         {

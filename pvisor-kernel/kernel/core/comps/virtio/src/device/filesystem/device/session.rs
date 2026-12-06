@@ -190,6 +190,27 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Captures the opener on a host-certified frozen baseline whose plain reads
+    /// can share authorization across processes with the same filesystem UID/GID.
+    pub fn wal_resident_open_credentials(&self) -> Option<(u32, u32, u32)> {
+        if !self
+            .device
+            .features
+            .contains(FileSystemFeatures::PVISOR_WAL_RESIDENT_OPEN)
+        {
+            return None;
+        }
+        let credentials = request_credentials();
+        (credentials.2 != 0).then_some(credentials)
+    }
+
+    /// Whether root mountpoint identity checks are available.
+    pub fn can_check_mountpoint(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_CHECK_MOUNTPOINT)
+    }
+
     /// Returns the opener's wire credentials on a host-certified immutable
     /// read-only share. Other mounts must open eagerly.
     pub fn immutable_open_credentials(&self) -> Option<(u32, u32, u32)> {
@@ -248,6 +269,35 @@ impl FuseSession {
         data_buf: FuseReplyBuf,
     ) -> Result<usize, FuseError> {
         self.read_buffers(nodeid, read_request, smallvec![data_buf])
+    }
+
+    /// Returns whether this mount can authorize and read a whole immutable file at once.
+    pub fn supports_immutable_file_read(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMMUTABLE_FILE_READ)
+    }
+
+    /// Reads an entire small immutable file with the opener's credentials.
+    pub fn read_immutable_file(
+        &self,
+        nodeid: FuseNodeId,
+        size: u32,
+        data: FuseReplyBuf,
+        credentials: (u32, u32, u32),
+    ) -> Result<(), FuseError> {
+        let mut operation = ReadOperation::immutable_file(size);
+        let waiter = self.device.submit_fuse_op_as(
+            nodeid,
+            &mut operation,
+            Some(FuseDataBuf::Read(smallvec![data])),
+            None,
+            credentials,
+        )?;
+        if waiter.wait().payload_len()? != size as usize {
+            return Err(FuseError::MalformedResponse);
+        }
+        Ok(())
     }
 
     /// Reads into one or more DMA buffers and returns the validated byte count.

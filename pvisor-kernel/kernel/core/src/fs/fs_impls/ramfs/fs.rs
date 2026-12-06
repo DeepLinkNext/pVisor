@@ -21,7 +21,7 @@ use crate::{
         file::{AccessMode, InodeMode, InodeType, PerOpenFileOps, StatusFlags, mkmod},
         pipe::Pipe,
         pseudofs::AnonDeviceId,
-        utils::{CStr256, DirentVisitor},
+        utils::{CStr256, DirentRef, DirentVisitor},
         vfs::{
             file_system::{FileSystem, FsEventSubscriberStats, SuperBlock},
             inode::{
@@ -491,12 +491,16 @@ impl DirEntry {
                 *idx += 1;
             }
             let start_slot = *idx - NUM_SPECIAL_ENTRIES;
-            for (slot, (name, child)) in self.children.idxes_and_items_from(start_slot) {
-                let offset = slot + NUM_SPECIAL_ENTRIES;
-                visitor.visit(name.as_str().unwrap(), child.ino, child.typ, offset)?;
-                *idx = offset + 1;
-            }
-            Ok(())
+            let mut entries =
+                self.children
+                    .idxes_and_items_from(start_slot)
+                    .map(|(slot, (name, child))| DirentRef {
+                        name: name.as_str().unwrap(),
+                        ino: child.ino,
+                        type_: child.typ,
+                        offset: slot + NUM_SPECIAL_ENTRIES,
+                    });
+            visitor.visit_slots(&mut entries, idx)
         };
 
         let mut iterate_idx = idx;

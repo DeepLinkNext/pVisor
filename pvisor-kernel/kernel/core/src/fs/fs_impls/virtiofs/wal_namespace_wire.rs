@@ -9,7 +9,6 @@ const MAGIC: &[u8; 4] = b"GWN2";
 const SEAL: &[u8; 8] = b"COMMIT01";
 const HEADER: usize = 32;
 const FOOTER: usize = 16;
-const NAMESPACE_FRAME: usize = HEADER + 1 + 2 * (8 + 1 + 255) + 1 + 8 + 1 + 8 + FOOTER;
 const DATA_OVERHEAD: usize = HEADER + 1 + 8 + 8 + FOOTER;
 const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
@@ -31,6 +30,7 @@ impl From<Error> for WireError {
 pub struct Writer {
     view: Namespace,
     bytes: Vec<u8>,
+    published: usize,
     capacity: usize,
 }
 
@@ -39,6 +39,7 @@ impl Writer {
         Self {
             view,
             bytes: Vec::new(),
+            published: 0,
             capacity,
         }
     }
@@ -52,7 +53,7 @@ impl Writer {
     }
 
     pub fn commit(&mut self, operation: Operation) -> Result<Outcome, WireError> {
-        self.commit_with(operation, |_, _| Ok(()))
+        self.append(operation, |_| Ok(()))
     }
 
     /// Publish the encoded transaction after admission, before mutating the namespace.
@@ -60,6 +61,27 @@ impl Writer {
         &mut self,
         operation: Operation,
         publish: impl FnOnce(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<Outcome, E> {
+        self.append(operation, |writer| writer.checkpoint(publish))
+    }
+
+    /// Publish all admitted frames since the last successful checkpoint as one prefix.
+    pub fn checkpoint<E>(
+        &mut self,
+        publish: impl FnOnce(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let pending = &self.bytes[self.published..];
+        if !pending.is_empty() {
+            publish(self.published, pending)?;
+            self.published = self.bytes.len();
+        }
+        Ok(())
+    }
+
+    fn append<E: From<WireError>>(
+        &mut self,
+        operation: Operation,
+        before_apply: impl FnOnce(&mut Self) -> Result<(), E>,
     ) -> Result<Outcome, E> {
         let outcome = self.view.outcome(&operation).map_err(WireError::from)?;
         if outcome == Outcome::NoChange {
@@ -72,17 +94,16 @@ impl Writer {
             operation,
             outcome,
         };
-        let encoded = encode(&record)?;
-        if encoded.len() > self.capacity.saturating_sub(self.bytes.len()) {
-            return Err(WireError::Capacity.into());
-        }
-        self.bytes
-            .try_reserve(encoded.len())
-            .map_err(|_| WireError::Capacity)?;
+        let start = self.bytes.len();
         self.view.reserve().map_err(WireError::from)?;
-        publish(self.bytes.len(), &encoded)?;
+        let result = encode(&record, &mut self.bytes, self.capacity)
+            .map_err(E::from)
+            .and_then(|()| before_apply(self));
+        if let Err(error) = result {
+            self.bytes.truncate(start);
+            return Err(error);
+        }
         self.view.apply_reserved(record);
-        self.bytes.extend_from_slice(&encoded);
         Ok(outcome)
     }
 }
@@ -120,18 +141,27 @@ fn put_key(bytes: &mut Vec<u8>, directory: u64, name: &[u8]) -> Result<(), WireE
     Ok(())
 }
 
-fn encode(record: &Record) -> Result<Vec<u8>, WireError> {
-    let capacity = match &record.operation {
-        Operation::Write { data, .. } => DATA_OVERHEAD + data.len(),
-        Operation::Resize { .. } => DATA_OVERHEAD,
-        _ => NAMESPACE_FRAME,
+fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), WireError> {
+    let payload = match &record.operation {
+        Operation::Create { name, .. } => 9 + name.len() + 8 + 2,
+        Operation::Unlink { name, .. } => 9 + name.len() + 8,
+        Operation::Rename { from, to, .. } => {
+            let Outcome::Renamed { replaced, .. } = record.outcome else {
+                return Err(WireError::Invalid);
+            };
+            9 + from.len() + 9 + to.len() + 1 + 8 + 1 + 8 * usize::from(replaced.is_some())
+        }
+        Operation::Write { data, .. } => 16 + data.len(),
+        Operation::Resize { .. } => 16,
     };
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| WireError::Capacity)?;
+    let length = HEADER + 1 + payload + FOOTER;
+    let start = bytes.len();
+    if length > capacity.saturating_sub(start) {
+        return Err(WireError::Capacity);
+    }
+    bytes.try_reserve(length).map_err(|_| WireError::Capacity)?;
     bytes.extend_from_slice(MAGIC);
-    bytes.extend([0; 4]);
+    bytes.extend((length as u32).to_le_bytes());
     bytes.extend(record.baseline.to_le_bytes());
     bytes.extend(record.generation.to_le_bytes());
     let sequence = u64::try_from(record.sequence).map_err(|_| WireError::Invalid)?;
@@ -146,13 +176,13 @@ fn encode(record: &Record) -> Result<Vec<u8>, WireError> {
             Outcome::Created(object),
         ) => {
             bytes.push(1);
-            put_key(&mut bytes, *directory, name)?;
+            put_key(bytes, *directory, name)?;
             bytes.extend(object.to_le_bytes());
             bytes.extend(mode.to_le_bytes());
         }
         (Operation::Unlink { directory, name }, Outcome::Unlinked(object)) => {
             bytes.push(2);
-            put_key(&mut bytes, *directory, name)?;
+            put_key(bytes, *directory, name)?;
             bytes.extend(object.to_le_bytes());
         }
         (
@@ -166,8 +196,8 @@ fn encode(record: &Record) -> Result<Vec<u8>, WireError> {
             Outcome::Renamed { object, replaced },
         ) => {
             bytes.push(3);
-            put_key(&mut bytes, *from_directory, from)?;
-            put_key(&mut bytes, *to_directory, to)?;
+            put_key(bytes, *from_directory, from)?;
+            put_key(bytes, *to_directory, to)?;
             bytes.push(u8::from(*replace));
             bytes.extend(object.to_le_bytes());
             bytes.push(u8::from(replaced.is_some()));
@@ -195,12 +225,11 @@ fn encode(record: &Record) -> Result<Vec<u8>, WireError> {
         }
         _ => return Err(WireError::Invalid),
     }
-    let length = (bytes.len() + FOOTER) as u32;
-    bytes[4..8].copy_from_slice(&length.to_le_bytes());
-    let checksum = checksum(&bytes);
+    debug_assert_eq!(bytes.len() - start + FOOTER, length);
+    let checksum = checksum(&bytes[start..]);
     bytes.extend_from_slice(SEAL);
     bytes.extend(checksum.to_le_bytes());
-    Ok(bytes)
+    Ok(())
 }
 
 fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], WireError> {
@@ -365,6 +394,65 @@ mod tests {
         assert_eq!(guest.view().lookup(1, b"source"), Ok(Some(10)));
         guest.commit(rename()).unwrap();
         assert_eq!(guest.view().records()[0].sequence, 0);
+    }
+
+    #[test]
+    fn checkpoints_batch_frames_and_retry_only_the_unpublished_tail() {
+        let mut guest = Writer::new(baseline(), MAX_FRAME);
+        let mut host = baseline();
+        let mut cursor = 0;
+        let mut window = Vec::new();
+        let idle = |_, _: &[u8]| -> Result<(), WireError> { panic!("empty publication") };
+        guest.checkpoint(idle).unwrap();
+        guest.commit(rename()).unwrap();
+        guest
+            .commit(Operation::Create {
+                directory: 1,
+                name: b"next".to_vec(),
+                mode: 0o600,
+            })
+            .unwrap();
+        assert_eq!(guest.view().lookup(2, b"target"), Ok(Some(10)));
+        assert_eq!(host.lookup(2, b"target"), Ok(Some(20)));
+        guest
+            .checkpoint(|offset, frames| {
+                assert_eq!(offset, 0);
+                window.extend_from_slice(frames);
+                Ok::<_, WireError>(())
+            })
+            .unwrap();
+        replay_prefix(&mut host, &window, &mut cursor).unwrap();
+        assert_eq!(host.records(), guest.view().records());
+        assert_eq!(host.records().len(), 2);
+
+        guest
+            .commit(Operation::Unlink {
+                directory: 1,
+                name: b"next".to_vec(),
+            })
+            .unwrap();
+        let mut failed_tail = Vec::new();
+        assert_eq!(
+            guest.checkpoint(|offset, frames| {
+                assert_eq!(offset, cursor);
+                failed_tail.extend_from_slice(frames);
+                Err(WireError::Invalid)
+            }),
+            Err(WireError::Invalid)
+        );
+        assert_eq!(host.lookup(1, b"next"), Ok(Some(21)));
+        assert_eq!(guest.view().lookup(1, b"next"), Ok(None));
+        guest
+            .checkpoint(|offset, frames| {
+                assert_eq!(offset, cursor);
+                assert_eq!(frames, failed_tail);
+                window.extend_from_slice(frames);
+                Ok::<_, WireError>(())
+            })
+            .unwrap();
+        guest.checkpoint(idle).unwrap();
+        replay_prefix(&mut host, &window, &mut cursor).unwrap();
+        assert_eq!(host.records(), guest.view().records());
     }
 
     #[test]

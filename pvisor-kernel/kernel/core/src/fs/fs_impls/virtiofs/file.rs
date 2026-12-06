@@ -135,10 +135,10 @@ impl FileOps for VirtioFsFile {
             if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
-            let mut stage = stage.lock();
-            if let Some(object) = stage.copied_object(self.inode.ino()) {
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.inode.ino()) {
                 return read_segments(writers, |done, writer| {
-                    stage.read_baseline(&self.inode, fh, object, offset + done, writer)
+                    stage.read_baseline(&self.inode, fh, offset + done, writer)
                 });
             }
         }
@@ -211,13 +211,11 @@ impl PerOpenFileOps for VirtioFsFile {
             if request.is_shared() {
                 return_errno!(Errno::ENODEV);
             }
-            let mut stage = stage.lock();
-            if let Some(object) = stage.copied_object(self.inode.ino()) {
-                return Ok(MappableObject::ImmutableFile(stage.snapshot_baseline(
-                    &self.inode,
-                    self.open_handle.fh(),
-                    object,
-                )?));
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.inode.ino()) {
+                return Ok(MappableObject::PrivateFile(
+                    stage.map_baseline(&self.inode, self.open_handle.fh())?,
+                ));
             }
             drop(stage);
             let vmo = match &self.cache_policy {
@@ -282,8 +280,8 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
-        if self.inode.fs_ref().wal_stage().is_some() {
-            return_errno!(Errno::EOPNOTSUPP);
+        if let Some(stage) = self.inode.fs_ref().wal_stage() {
+            return stage.lock().sync_file();
         }
         if !matches!(self.cache_policy, CachePolicy::Lower(_)) {
             self.inode.sync(mode)?;
@@ -301,6 +299,70 @@ impl PerOpenFileOps for VirtioFsFile {
         )?;
 
         Ok(())
+    }
+}
+
+/// A read-only open on fully materialized WAL pages. The VFS checked this opener.
+pub(super) struct ResidentWalFile(pub(super) Arc<VirtioFsInode>);
+
+impl Pollable for ResidentWalFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for ResidentWalFile {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, flags: StatusFlags) -> Result<usize> {
+        self.read_vectored_at(offset, core::slice::from_mut(writer), flags)
+    }
+
+    fn read_vectored_at(
+        &self,
+        offset: usize,
+        writers: &mut [VmWriter],
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        if flags.contains(StatusFlags::O_DIRECT) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let fs = self.0.fs_ref();
+        let stage = fs.wal_stage().unwrap().lock();
+        let size = stage.metadata(self.0.ino())?.size;
+        let pages = self.0.wal_pages(size)?.lock();
+        read_segments(writers, |done, writer| {
+            pages.read(size, offset + done, writer)
+        })
+    }
+
+    fn write_at(&self, _: usize, _: &mut VmReader, _: StatusFlags) -> Result<usize> {
+        return_errno!(Errno::EBADF);
+    }
+}
+
+impl PerOpenFileOps for ResidentWalFile {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+
+    fn seek_end(&self) -> Result<Option<usize>> {
+        Ok(Some(self.0.metadata()?.size))
+    }
+
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        if request.is_shared() {
+            return_errno!(Errno::ENODEV);
+        }
+        Ok(MappableObject::PrivateFile(
+            self.0.wal_pages(self.0.metadata()?.size)?.lock().vmo(),
+        ))
+    }
+
+    fn sync(&self, _: SyncMode) -> Result<()> {
+        self.0.fs_ref().wal_stage().unwrap().lock().sync_file()
     }
 }
 

@@ -1,12 +1,12 @@
 //! Decode the kernel mount table for the final guest-to-host writeback barrier.
 use std::{ffi::OsString, io, os::unix::ffi::OsStringExt, path::PathBuf};
 
-pub(crate) fn volatile_wal_stage(cmdline: &str) -> bool {
+pub(crate) fn skip_wal_sync(cmdline: &str) -> bool {
     cmdline
         .split_ascii_whitespace()
         .take_while(|arg| *arg != "--")
-        .filter_map(|arg| arg.strip_prefix("pvisor_wal_stage="))
-        .any(|value| {
+        .find_map(|arg| arg.strip_prefix("pvisor_wal_stage="))
+        .is_some_and(|value| {
             value.split_once(',').is_some_and(|(baseline, generation)| {
                 baseline.parse::<u64>().is_ok() && generation.parse::<u64>().is_ok()
             })
@@ -95,23 +95,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_only_the_explicit_volatile_wal_source() {
+    fn skips_only_the_immediate_wal_stage_at_exit() {
         let table = b"root / virtiofs rw 0 0\npvisor-wal-stage /stage virtiofs rw 0 0\nother /work virtiofs rw 0 0\n";
         for args in [
             "",
             "pvisor_wal_stage=bad",
+            "pvisor_wal_stage=41,31,checkpoint",
+            "pvisor_wal_stage=41,31,checkpoint pvisor_wal_stage=41,31",
             "root=/dev/root -- pvisor_wal_stage=1,2",
         ] {
             assert_eq!(
-                virtiofs_mounts(table, volatile_wal_stage(args))
-                    .unwrap()
-                    .len(),
+                virtiofs_mounts(table, skip_wal_sync(args)).unwrap().len(),
                 3
             );
         }
         let paths = virtiofs_mounts(
             table,
-            volatile_wal_stage("root=/dev/root pvisor_wal_stage=41,31 --"),
+            skip_wal_sync("root=/dev/root pvisor_wal_stage=41,31 --"),
         )
         .unwrap();
         assert_eq!(paths, [PathBuf::from("/"), PathBuf::from("/work")]);

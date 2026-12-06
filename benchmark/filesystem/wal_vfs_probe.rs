@@ -37,7 +37,7 @@ fn name(kind: &str, i: usize) -> String {
     format!("{kind}-{i:03}")
 }
 
-fn guest(wal: bool) -> io::Result<()> {
+fn guest(wal: bool, checkpoint: bool) -> io::Result<()> {
     let root = Path::new("/stage");
     let old_source = File::open(root.join(name("src", 0)))?;
     let old_target = File::open(root.join(name("dst", 0)))?;
@@ -85,9 +85,19 @@ fn guest(wal: bool) -> io::Result<()> {
     assert!(!root.join(name("src", 1)).try_exists()?);
     if wal {
         let directory = File::open(root)?;
-        assert_eq!(directory.sync_all().unwrap_err().raw_os_error(), Some(95));
-        assert_eq!(unsafe { syncfs(directory.as_raw_fd()) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(95));
+        if checkpoint {
+            old_source.sync_data()?;
+            directory.sync_all()?;
+            println!("WAL_VFS_BUFFERED");
+            wait()?;
+            if unsafe { syncfs(directory.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            assert_eq!(directory.sync_all().unwrap_err().raw_os_error(), Some(95));
+            assert_eq!(unsafe { syncfs(directory.as_raw_fd()) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(95));
+        }
     }
     println!("WAL_VFS_DONE {elapsed}");
     wait()
@@ -125,8 +135,8 @@ fn observe(path: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode, _] if mode == "vfs-wal" => guest(true),
-        [mode, _] if mode == "vfs-control" => guest(false),
+        [mode, nonce] if mode == "vfs-wal" => guest(true, nonce == "checkpoint"),
+        [mode, _] if mode == "vfs-control" => guest(false, false),
         [mode, path] if mode == "verify" => observe(path),
         _ => Err(io::Error::other(
             "expected vfs-wal|vfs-control or verify PATH",

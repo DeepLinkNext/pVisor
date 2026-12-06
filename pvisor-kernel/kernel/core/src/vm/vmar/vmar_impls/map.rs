@@ -2,6 +2,7 @@
 
 use core::num::NonZeroUsize;
 
+use super::super::vm_mapping::FileEof;
 use super::{MappedMemory, MappedVmo, RssDelta, VmMapping, Vmar};
 use crate::{
     fs::{
@@ -357,7 +358,15 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
                     may_perms.remove(VmPerms::MAY_WRITE);
                 }
                 let mut mapped = MappedVmo::new(vmo, vmo_offset, false)?;
-                mapped.fixed_eof = true;
+                mapped.file_eof = Some(FileEof::Immutable);
+                (MappedMemory::Vmo(mapped), None)
+            }
+            Some(MappableObject::PrivateFile(vmo)) => {
+                if map_mode.is_shared() {
+                    return_errno!(Errno::ENODEV);
+                }
+                let mut mapped = MappedVmo::new(vmo, vmo_offset, false)?;
+                mapped.file_eof = Some(FileEof::Resizable);
                 (MappedMemory::Vmo(mapped), None)
             }
             Some(MappableObject::Device(mappable)) => {

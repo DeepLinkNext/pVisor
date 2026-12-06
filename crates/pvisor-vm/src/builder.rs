@@ -390,7 +390,8 @@ impl<B: Backend> Builder<B> {
         let wal_stage = std::env::var("PVISOR_DIAG_NATIVE_WAL_STAGE").ok();
         if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_STAGE").is_some()
             && wal_stage.as_deref().is_none_or(|value| {
-                !value.split_once(',').is_some_and(|(baseline, generation)| {
+                let ids = value.strip_suffix(",checkpoint").unwrap_or(value);
+                !ids.split_once(',').is_some_and(|(baseline, generation)| {
                     baseline.parse::<u64>().is_ok() && generation.parse::<u64>().is_ok()
                 }) || std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_none()
                     || !self.resources.fs.iter().any(|fs| {
@@ -402,21 +403,25 @@ impl<B: Backend> Builder<B> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "WAL stage requires baseline,generation, a WAL window and the read-only pvisor-wal-stage share",
+                "WAL stage requires baseline,generation[,checkpoint], a WAL window and the read-only pvisor-wal-stage share",
             ));
         }
         if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_some() {
             if !self.resources.rust_native_kernel
-                || !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                || !cfg!(any(
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))
                 || cfg!(any(feature = "tee", feature = "aws-nitro"))
                 || self.resources.snapshot_profile
                 || self.resources.ram_backing.is_some()
+                || self.resources.shared_kernel_base.is_some()
                 || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
                 || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "WAL window requires Linux x86_64 RNGK with private RAM and no other shared windows",
+                    "WAL window requires Linux x86_64 or Apple Silicon RNGK with private RAM and no other shared windows",
                 ));
             }
             self.resources.wal_window = Some(crate::vmm::ram::open_diagnostic_window(
@@ -792,6 +797,7 @@ impl<B: Backend> Builder<B> {
             shm_size: (shm_size != 0).then_some(shm_size),
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -801,6 +807,7 @@ impl<B: Backend> Builder<B> {
         &mut self,
         tag: &str,
         path: &std::path::Path,
+        keep_file_pages: bool,
     ) -> io::Result<()> {
         if !path.is_absolute() || !path.is_dir() {
             return Err(io::Error::new(
@@ -821,7 +828,12 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only: true,
             managed: false,
-            metadata_ttl: Duration::ZERO,
+            keep_file_pages,
+            metadata_ttl: if keep_file_pages {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            },
             overlay: None,
             virtual_entries: Vec::new(),
         })
@@ -862,6 +874,7 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only,
             managed: true,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -904,6 +917,7 @@ impl<B: Backend> Builder<B> {
             shm_size: Some(window),
             read_only: true,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -934,6 +948,7 @@ impl<B: Backend> Builder<B> {
             shm_size: (shm_size != 0).then_some(shm_size),
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: Some(OverlaySource::Config(Box::new(overlay))),
             virtual_entries: Vec::new(),
@@ -979,6 +994,7 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay,
             virtual_entries,

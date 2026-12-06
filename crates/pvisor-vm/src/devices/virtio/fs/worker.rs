@@ -705,6 +705,10 @@ pub(super) struct FsWorkerConfig {
     pub mem: GuestMemoryMmap,
     pub allow_idmap: bool,
     pub shm_region: Option<VirtioShmRegion>,
+    #[cfg(target_os = "macos")]
+    pub immutable_reads: bool,
+    pub check_mountpoint: bool,
+    pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
     pub overlay_cfg: Option<OverlaySource>,
     pub read_only: bool,
@@ -727,6 +731,10 @@ impl FsWorker {
             mem,
             allow_idmap,
             shm_region,
+            #[cfg(target_os = "macos")]
+            immutable_reads,
+            check_mountpoint,
+            negative_entry_ttl,
             passthrough_cfg,
             overlay_cfg,
             read_only,
@@ -780,6 +788,8 @@ impl FsWorker {
                     }
                 }
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+                #[cfg(target_os = "macos")]
+                let inner = inner.with_immutable_reads(immutable_reads);
                 #[cfg(target_os = "linux")]
                 let inner = {
                     let mut inner = inner;
@@ -788,17 +798,21 @@ impl FsWorker {
                     }
                     inner
                 };
-                FsServer::ReadOnly(Server::new(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries),
-                    guest_cache,
-                ))
+                FsServer::ReadOnly(
+                    Server::new(AugmentFs::new(inner, &inode_alloc, virtual_entries), guest_cache)
+                        .with_negative_entry_ttl(negative_entry_ttl),
+                )
             }
             (None, Some(cfg)) => {
                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
-                FsServer::ReadWrite(Server::new(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries),
-                    guest_cache,
-                ))
+                #[cfg(target_os = "macos")]
+                let inner = inner.with_mountpoint_checks(check_mountpoint);
+                #[cfg(not(target_os = "macos"))]
+                let _ = check_mountpoint;
+                FsServer::ReadWrite(
+                    Server::new(AugmentFs::new(inner, &inode_alloc, virtual_entries), guest_cache)
+                        .with_negative_entry_ttl(negative_entry_ttl),
+                )
             }
             (None, None) => FsServer::Null(Server::new(
                 AugmentFs::new(NullFs, &inode_alloc, virtual_entries),
@@ -1198,6 +1212,10 @@ mod tests {
             mem,
             allow_idmap: false,
             shm_region: None,
+            #[cfg(target_os = "macos")]
+            immutable_reads: false,
+            check_mountpoint: false,
+            negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,
             overlay_cfg: None,
             read_only: false,

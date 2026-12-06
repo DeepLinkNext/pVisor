@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::sync::atomic::{Ordering, fence};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use ostd::{
     io::IoMem,
     mm::{CachePolicy, VmIoOnce},
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use spin::Once;
 
 use crate::{
@@ -22,12 +22,12 @@ use crate::{
     util::random,
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const WAL_CAPACITY: usize = 1024 * 1024;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static WAL_WINDOW: Once<Mutex<IoMem>> = Once::new();
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn init_wal_window() -> Result<()> {
     const GPA: usize = 1 << 32;
     let memory = IoMem::acquire_with_cache_policy(
@@ -38,19 +38,24 @@ pub(super) fn init_wal_window() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn wal_stage_ids() -> Option<(u64, u64)> {
-    let (baseline, generation) = ostd::boot::boot_info()
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn wal_stage_config() -> Option<(u64, u64, bool)> {
+    let value = ostd::boot::boot_info()
         .kernel_cmdline
         .split_ascii_whitespace()
         .take_while(|arg| *arg != "--")
-        .find_map(|arg| arg.strip_prefix("pvisor_wal_stage="))?
-        .split_once(',')?;
-    Some((baseline.parse().ok()?, generation.parse().ok()?))
+        .find_map(|arg| arg.strip_prefix("pvisor_wal_stage="))?;
+    let ids = value.strip_suffix(",checkpoint");
+    let (baseline, generation) = ids.unwrap_or(value).split_once(',')?;
+    Some((
+        baseline.parse().ok()?,
+        generation.parse().ok()?,
+        ids.is_some(),
+    ))
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn publish_wal_frame(cursor: usize, frame: &[u8]) -> Result<()> {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn publish_wal_bytes(cursor: usize, bytes: &[u8]) -> Result<()> {
     let memory = WAL_WINDOW
         .get()
         .ok_or_else(|| Error::new(Errno::ENODEV))?
@@ -58,22 +63,22 @@ pub(crate) fn publish_wal_frame(cursor: usize, frame: &[u8]) -> Result<()> {
     if memory.read_once::<u64>(0)? != cursor as u64 {
         return_errno!(Errno::EIO);
     }
-    if frame.len() > WAL_CAPACITY.saturating_sub(cursor) {
+    if bytes.len() > WAL_CAPACITY.saturating_sub(cursor) {
         return_errno!(Errno::ENOSPC);
     }
     memory
         .write_prefix_fallible(
             PAGE_SIZE + cursor,
-            &mut VmReader::from(frame).to_fallible(),
-            frame.len(),
+            &mut VmReader::from(bytes).to_fallible(),
+            bytes.len(),
         )
         .map_err(|(error, _)| Error::from(error))?;
     fence(Ordering::Release);
-    memory.write_once(0, &((cursor + frame.len()) as u64))?;
+    memory.write_once(0, &((cursor + bytes.len()) as u64))?;
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn write_wal(offset: usize, reader: &mut VmReader) -> Result<usize> {
     let memory = WAL_WINDOW
         .get()
@@ -216,7 +221,7 @@ impl FileOps for MemFile {
         _status_flags: StatusFlags,
     ) -> Result<usize> {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             MemFile::Wal => write_wal(_offset, reader),
             MemFile::Null | MemFile::Random | MemFile::Urandom | MemFile::Zero => {
                 let len = reader.remain();

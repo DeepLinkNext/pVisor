@@ -35,6 +35,8 @@ pub struct FsDeviceConfig {
     pub shm_size: Option<usize>,
     pub read_only: bool,
     pub managed: bool,
+    /// Physically immutable file data on an explicitly read-only attachment.
+    pub keep_file_pages: bool,
     /// Caller-declared entry/attribute validity; zero for shared trees.
     pub metadata_ttl: Duration,
     #[cfg(not(feature = "aws-nitro"))]

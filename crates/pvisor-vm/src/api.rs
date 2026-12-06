@@ -292,8 +292,10 @@ pub trait VmConfiguration: Sized {
     /// the guest cache metadata replies for that long and is valid only when the
     /// caller keeps the directory private to this VM for the attachment lifetime:
     /// no other mount, VM or host writer may change its contents, metadata or
-    /// namespace. Data retains close-to-open caching and mmap support; already-open
-    /// mappings across VMs still require caller synchronization. On Linux, a
+    /// namespace. Supporting guests can cache missing names on plain attachments
+    /// for the same interval. A restored VM requires the matching private
+    /// directory snapshot. Data retains close-to-open caching and mmap support.
+    /// Already-open mappings across VMs require caller synchronization. On Linux, a
     /// writable attachment with nonzero validity also reports close-time FLUSH
     /// as unsupported; writes remain synchronous and explicit fsync still
     /// synchronizes. Use `filesystem`
@@ -317,6 +319,35 @@ pub trait VmConfiguration: Sized {
     /// return Unsupported. This does not enable immutable-data caching or add
     /// the DAX profile's snapshot restrictions.
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()>;
+    /// Attach an immutable tool directory through host-enforced read-only virtio-fs.
+    /// The guest may reuse file data across opens. Names and attributes are
+    /// valid for 60 seconds. Guests that negotiate negative entries may also
+    /// cache misses for that period. The caller must keep the backing files,
+    /// namespace, ancestors and hardlink aliases stable for the attachment
+    /// lifetime, including through snapshot restore.
+    /// Requires a unique nonempty tag and an absolute existing UTF-8 directory.
+    /// Linux and macOS support this attachment without a DAX window. Windows,
+    /// TEE and Nitro return Unsupported. Failure preserves existing attachments.
+    ///
+    /// ```
+    /// use pvisor_vm::api::{VmBuilder, VmConfiguration};
+    /// use std::{io, path::Path};
+    ///
+    /// let tools = tempfile::tempdir()?;
+    /// std::fs::write(tools.path().join("tool"), b"version 1")?;
+    /// let mut vm = VmBuilder::new(1, 128)?;
+    /// if cfg!(any(windows, feature = "tee", feature = "aws-nitro")) {
+    ///     assert_eq!(vm.immutable_cached_filesystem("tools", tools.path()).unwrap_err().kind(),
+    ///                io::ErrorKind::Unsupported);
+    /// } else {
+    ///     assert_eq!(vm.immutable_cached_filesystem("tools", Path::new("relative")).unwrap_err().kind(),
+    ///                io::ErrorKind::InvalidInput);
+    ///     vm.immutable_cached_filesystem("tools", tools.path())?;
+    ///     assert!(vm.read_only_filesystem("tools", tools.path()).is_err());
+    /// }
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    fn immutable_cached_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()>;
     /// Attach a caller-owned private directory with persistent guest identities.
     /// The caller retains its root/mount identity, owns every backing inode and
     /// excludes host authority and external writers for the attachment lifetime.

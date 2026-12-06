@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use super::fs::VirtioFs;
+use super::{fs::VirtioFs, wal_stage::WalPages};
 use crate::{
     fs::{
         file::{InodeMode, InodeType, MappableObject, StatusFlags, SyncMode},
@@ -14,7 +14,7 @@ use crate::{
     },
     prelude::*,
     process::{Gid, Uid},
-    vm::vmar::FileMmapRequest,
+    vm::{page_cache::Vmo, vmar::FileMmapRequest},
 };
 
 pub(super) const LOCAL_INO: u64 = 1 << 63;
@@ -22,14 +22,16 @@ pub(super) const LOCAL_INO: u64 = 1 << 63;
 pub(super) struct WalFile {
     fs: Weak<VirtioFs>,
     object: u64,
+    pages: Mutex<WalPages>,
     extension: Extension,
 }
 
 impl WalFile {
-    pub(super) fn new(fs: &Arc<VirtioFs>, object: u64) -> Self {
+    pub(super) fn new(fs: &Arc<VirtioFs>, object: u64, pages: WalPages) -> Self {
         Self {
             fs: Arc::downgrade(fs),
             object,
+            pages: Mutex::new(pages),
             extension: Extension::new(),
         }
     }
@@ -44,11 +46,11 @@ impl FileOps for WalFile {
         if flags.contains(StatusFlags::O_DIRECT) {
             return_errno!(Errno::EOPNOTSUPP);
         }
-        self.fs_ref()
-            .wal_stage()
-            .unwrap()
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().unwrap().lock();
+        self.pages
             .lock()
-            .read(self.object, offset, writer)
+            .read(stage.metadata(self.ino())?.size, offset, writer)
     }
 
     fn write_at(&self, offset: usize, reader: &mut VmReader, flags: StatusFlags) -> Result<usize> {
@@ -57,9 +59,11 @@ impl FileOps for WalFile {
         }
         self.fs_ref().wal_stage().unwrap().lock().write(
             self.object,
+            &mut self.pages.lock(),
             offset,
             flags.contains(StatusFlags::O_APPEND),
             reader,
+            None,
         )
     }
 }
@@ -74,7 +78,7 @@ impl Inode for WalFile {
             .wal_stage()
             .unwrap()
             .lock()
-            .resize(self.object, size)
+            .resize(self.object, &mut self.pages.lock(), size)
     }
 
     fn metadata(&self) -> Result<Metadata> {
@@ -136,16 +140,18 @@ impl Inode for WalFile {
     fn set_ctime(&self, _dentry: &Dentry, _time: Duration) {}
 
     fn sync(&self, _mode: SyncMode) -> Result<()> {
-        return_errno!(Errno::EOPNOTSUPP);
+        self.fs_ref().wal_stage().unwrap().lock().sync_file()
     }
 
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
         if request.is_shared() {
             return_errno!(Errno::ENODEV);
         }
-        let fs = self.fs_ref();
-        let snapshot = fs.wal_stage().unwrap().lock().snapshot(self.object)?;
-        Ok(MappableObject::ImmutableFile(snapshot))
+        Ok(MappableObject::PrivateFile(self.pages.lock().vmo()))
+    }
+
+    fn page_cache(&self) -> Option<Arc<Vmo>> {
+        Some(self.pages.lock().vmo())
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {

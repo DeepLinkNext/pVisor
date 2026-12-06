@@ -129,10 +129,11 @@ decoded from the bounded kernel mount table; a failure on one mount does not
 skip tries to drain the others. The host stage must be consumed after this
 completion boundary, rather than after a guest close or a host-queue drain.
 
-The explicitly configured volatile RNGK WAL diagnostic is an exception:
-PID 1 does not request persistence from its `pvisor-wal-stage` mount.
-Other virtio-fs mounts still synchronize before exit. Applications cannot
-use `syncfs` on the diagnostic mount to claim durable WAL contents.
+The RNGK diagnostic mount `pvisor-wal-stage` uses a volatile WAL. In
+immediate mode PID 1 skips its unsupported persistence barrier. With
+`PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION,checkpoint`, PID 1
+calls `syncfs` before reporting exit. This publishes outstanding frames to
+the host window. The host receiver validates and materializes them separately.
 
 ## Private temporary filesystem
 

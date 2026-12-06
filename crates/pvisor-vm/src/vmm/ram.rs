@@ -11,7 +11,12 @@ pub use crate::api::RamReclaim;
 
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
-pub(crate) const WAL_WINDOW_SIZE: usize = 4096 + 1024 * 1024;
+// HVF maps whole 16 KiB host pages. The payload still starts at byte 4096.
+pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16 * 1024 + 1024 * 1024
+} else {
+    4096 + 1024 * 1024
+};
 
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
     open_diagnostic_window("PVISOR_DIAG_NATIVE_DIRECT_RING", DIRECT_RING_SIZE)
@@ -37,7 +42,31 @@ pub(crate) fn open_diagnostic_window(setting: &str, size: usize) -> std::io::Res
         }
         Ok(Arc::new(file))
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+        if setting != "PVISOR_DIAG_NATIVE_WAL_WINDOW" {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let path = PathBuf::from(
+            std::env::var_os(setting).ok_or(std::io::ErrorKind::InvalidInput)?,
+        );
+        if !path.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected absolute WAL window path",
+            ));
+        }
+        let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let pending = tempfile::NamedTempFile::new_in(parent)?;
+        pending.as_file().set_len(size as u64)?;
+        pending.as_file().set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        Ok(Arc::new(pending.persist_noclobber(path)?))
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
     {
         let _ = (setting, size);
         Err(std::io::ErrorKind::Unsupported.into())
