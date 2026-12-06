@@ -271,17 +271,25 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
                 .join("control.sock")
         )
     );
-    let status = command(root.path())
-        .args(["status", "last", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        status.status.success(),
-        "{}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let observed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(observed["live"], true);
+    // The child can print READY before its owner publishes the running state.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let observed = loop {
+        let status = command(root.path())
+            .args(["status", "last", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let observed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(observed["live"], true);
+        if observed["state"] != "starting" || Instant::now() >= deadline {
+            break observed;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(observed["state"], "running");
     assert!(!observed["execution_progress"]["applied"].is_null());
     for operation in ["apply", "drop"] {

@@ -1177,6 +1177,11 @@ The index is bounded by the existing per-connection reference limit and is remov
 with the last local reference. Live cross-session counts remain approximate under
 concurrent activity in other connections, as before.
 
+Once a physical client has negotiated its mapping, STATS reads the global
+object count atomically and derives payload bytes from the native page size.
+Statistics can therefore be served while the owner is reclaiming slots. Session
+reference counts still come from the connection serving the request.
+
 The `pool_memory_case` engineering helper runs the same static guest byte oracle
 as the Firecracker memory control through `pvisor-vm::api`. Its parent owns the
 four-VM resource budget and sampling. It selects off/KSM/physical/sealed/local
@@ -2731,7 +2736,7 @@ do not establish equivalent improvements in end-to-end startup latency.
 
 Physical-pool candidate retirement uses serialized cleanup passes with at most
 256 candidates under the shared pool lock per batch. Live page and statistics
-requests can run between batches; the five-second RPC deadline is unchanged.
+requests can run between batches.
 Actual shared references remain pinned until peer-exit proof, as before.
 
 ### Physical-pool publication backpressure candidate
@@ -2739,8 +2744,16 @@ Actual shared references remain pinned until peer-exit proof, as before.
 Duplicate-page publication is optional: when the shared owner lock is busy,
 return a complete rejection before changing slots or references. The caller
 keeps the original page and the existing session remains valid. Required
-restore/release operations and the five-second absolute RPC deadline are
-unchanged. Transport failure still terminates a dependent runner.
+restores keep their ordinary deadline. For a fully sent physical duplicate,
+release, or stats request, a late first reply byte can be received on the same
+connection for up to 30 seconds from the start (with the default five-second
+timeout). A duplicate request that times out before sending any bytes leaves the
+page private and defers the next scan publication. A partially sent maintenance
+request and a required release can finish writing on the same stream within that
+same deadline. Only the unsent suffix is written. After a delayed response it
+defers optional duplicate publication for one ordinary timeout. A partial frame
+cannot renew its deadline. Disconnects, invalid replies and expiry of the final
+deadline still terminate a dependent runner.
 
 Slow publication/owner-lock diagnostics and RPC error opcode/byte counters
 identify contention without logging page contents. This is a targeted candidate
