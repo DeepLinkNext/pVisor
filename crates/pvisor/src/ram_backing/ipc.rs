@@ -537,7 +537,7 @@ fn serve_inner(mut stream: UnixStream, mut pool: Owner, max_references: usize) -
                     let (payload, objects) = pool.stats()?;
                     let values = [payload, objects, references.len() as u64, cross_session];
                     let mut reply = [0; 33];
-                    for (out, value) in reply[1..].chunks_exact_mut(8).zip(values) {
+                    for (out, value) in reply[1..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
                         out.copy_from_slice(&value.to_le_bytes());
                     }
                     stream.write_all(&reply)?;
