@@ -27,6 +27,7 @@ jobs:
           shared-key: wal-scan
       - name: Build the candidate and static guest
         run: |
+          /usr/bin/python3 -c 'import fcntl, os; assert callable(os.memfd_create) and fcntl.F_ADD_SEALS'
           native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
           rustup target add x86_64-unknown-linux-musl
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release \
@@ -64,6 +65,7 @@ jobs:
           git -c user.name=Benchmark -c user.email=bench@localhost commit -qm baseline
           git gc --prune=now
           find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/scan-output/input.sha256"
+          find . -mindepth 1 -printf ".\n" | wc -l > "$RUNNER_TEMP/scan-output/entries.txt"
           findmnt -T . > "$RUNNER_TEMP/scan-output/mount.txt"
           echo "SCAN_TREE=$PWD" >> "$GITHUB_ENV"
           echo "SCAN_OUTPUT=$RUNNER_TEMP/scan-output" >> "$GITHUB_ENV"
@@ -77,8 +79,8 @@ jobs:
           expected="$(find "$SCAN_TREE" -name .git -prune -o -type f -printf '%s\n' | awk '{sum+=$1} END {print NR, sum}')"
           target/release/wal-scan-bench "$SCAN_OUTPUT" "$expected"
           for arm in native vfs-control vfs-wal; do
-            timeout 90 strace -ff -ttt -T -y -e trace=open,openat -o "$SCAN_OUTPUT/trace-$arm" \
-              python3 benchmark/filesystem/wal_scan_launch.py "$arm"
+            timeout 90 strace -ff -ttt -T -y -s 0 -e trace=open,openat,read,readv,pread64,preadv,preadv2 -o "$SCAN_OUTPUT/trace-$arm" \
+              /usr/bin/python3 benchmark/filesystem/wal_scan_launch.py "$arm"
           done
           (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
           python3 benchmark/filesystem/wal_scan_report.py | tee "$SCAN_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"

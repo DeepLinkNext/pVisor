@@ -37,7 +37,7 @@ fn main() {
                     let result = Command::new("timeout")
                         .args([
                             "90",
-                            "python3",
+                            "/usr/bin/python3",
                             "benchmark/filesystem/wal_scan_launch.py",
                             arm,
                         ])
