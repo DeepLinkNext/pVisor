@@ -4,6 +4,7 @@
 
 use aster_fuse::{FsyncFlags, FuseFileHandle, FuseOpenFlags, ops::init::FuseInitFlags2};
 use ostd::warn;
+use spin::Once;
 
 use super::{
     data_object::LowerObject,
@@ -38,6 +39,13 @@ pub(super) struct VirtioFsFile {
 }
 
 impl VirtioFsFile {
+    pub(super) fn supports_lazy_open(&self) -> bool {
+        matches!(self.cache_policy, CachePolicy::Cached)
+            && (self.open_handle.open_flags()
+                - (FuseOpenFlags::FOPEN_KEEP_CACHE | FuseOpenFlags::FOPEN_NOFLUSH))
+                .is_empty()
+    }
+
     pub(super) fn lower_handle(&self) -> Option<FuseFileHandle> {
         matches!(self.cache_policy, CachePolicy::Lower(_)).then(|| self.open_handle.fh())
     }
@@ -122,6 +130,18 @@ impl FileOps for VirtioFsFile {
         status_flags: StatusFlags,
     ) -> Result<usize> {
         let fh = self.open_handle.fh();
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if status_flags.contains(StatusFlags::O_DIRECT) {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.inode.ino()) {
+                return read_segments(writers, |done, writer| {
+                    stage.read_baseline(&self.inode, fh, offset + done, writer)
+                });
+            }
+        }
         if !status_flags.contains(StatusFlags::O_DIRECT) {
             match &self.cache_policy {
                 CachePolicy::Lower(object) => return object.read_at(offset, writers),
@@ -143,6 +163,21 @@ impl FileOps for VirtioFsFile {
         status_flags: StatusFlags,
     ) -> Result<usize> {
         let fh = self.open_handle.fh();
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if status_flags
+                .intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC)
+            {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            return stage.lock().write_baseline(
+                &self.inode,
+                fh,
+                offset,
+                status_flags.contains(StatusFlags::O_APPEND),
+                reader,
+            );
+        }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
         let write_offset = if status_flags.contains(StatusFlags::O_APPEND) {
@@ -171,6 +206,24 @@ impl FileOps for VirtioFsFile {
 
 impl PerOpenFileOps for VirtioFsFile {
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if request.is_shared() {
+                return_errno!(Errno::ENODEV);
+            }
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.inode.ino()) {
+                return Ok(MappableObject::PrivateFile(
+                    stage.map_baseline(&self.inode, self.open_handle.fh())?,
+                ));
+            }
+            drop(stage);
+            let vmo = match &self.cache_policy {
+                CachePolicy::Lower(object) => object.pages.as_vmo().clone(),
+                _ => self.inode.expose_page_cache()?,
+            };
+            return Ok(MappableObject::ImmutableFile(vmo));
+        }
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(MappableObject::ImmutableFile(object.pages.as_vmo().clone()));
         }
@@ -212,6 +265,10 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn seek_end(&self) -> Result<Option<usize>> {
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return Ok(Some(stage.lock().metadata(self.inode.ino())?.size));
+        }
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(Some(object.size()));
         }
@@ -223,6 +280,9 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
+        if let Some(stage) = self.inode.fs_ref().wal_stage() {
+            return stage.lock().sync_file();
+        }
         if !matches!(self.cache_policy, CachePolicy::Lower(_)) {
             self.inode.sync(mode)?;
         }
@@ -239,6 +299,155 @@ impl PerOpenFileOps for VirtioFsFile {
         )?;
 
         Ok(())
+    }
+}
+
+/// A read-only open on fully materialized WAL pages. The VFS checked this opener.
+pub(super) struct ResidentWalFile(pub(super) Arc<VirtioFsInode>);
+
+impl Pollable for ResidentWalFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for ResidentWalFile {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, flags: StatusFlags) -> Result<usize> {
+        self.read_vectored_at(offset, core::slice::from_mut(writer), flags)
+    }
+
+    fn read_vectored_at(
+        &self,
+        offset: usize,
+        writers: &mut [VmWriter],
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        if flags.contains(StatusFlags::O_DIRECT) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let fs = self.0.fs_ref();
+        let stage = fs.wal_stage().unwrap().lock();
+        let size = stage.metadata(self.0.ino())?.size;
+        let pages = self.0.wal_pages(size)?.lock();
+        read_segments(writers, |done, writer| {
+            pages.read(size, offset + done, writer)
+        })
+    }
+
+    fn write_at(&self, _: usize, _: &mut VmReader, _: StatusFlags) -> Result<usize> {
+        return_errno!(Errno::EBADF);
+    }
+}
+
+impl PerOpenFileOps for ResidentWalFile {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+
+    fn seek_end(&self) -> Result<Option<usize>> {
+        Ok(Some(self.0.metadata()?.size))
+    }
+
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        if request.is_shared() {
+            return_errno!(Errno::ENODEV);
+        }
+        Ok(MappableObject::PrivateFile(
+            self.0.wal_pages(self.0.metadata()?.size)?.lock().vmo(),
+        ))
+    }
+
+    fn sync(&self, _: SyncMode) -> Result<()> {
+        self.0.fs_ref().wal_stage().unwrap().lock().sync_file()
+    }
+}
+
+/// A previously authorized open of a regular file on an immutable share.
+/// The inode stays alive while unbound, retaining its server lookup reference.
+pub(super) struct LazyReadOnlyFile {
+    inode: Arc<VirtioFsInode>,
+    opener: (u32, u32, u32),
+    bind_lock: Mutex<()>,
+    bound: Once<VirtioFsFile>,
+}
+
+impl LazyReadOnlyFile {
+    pub(super) fn new(inode: Arc<VirtioFsInode>, opener: (u32, u32, u32)) -> Self {
+        Self {
+            inode,
+            opener,
+            bind_lock: Mutex::new(()),
+            bound: Once::new(),
+        }
+    }
+
+    fn bind(&self) -> Result<&VirtioFsFile> {
+        if let Some(file) = self.bound.get() {
+            return Ok(file);
+        }
+        let _guard = self.bind_lock.lock();
+        if let Some(file) = self.bound.get() {
+            return Ok(file);
+        }
+        // OPEN can sleep; never do it inside the spin::Once initializer.
+        let file = self.inode.bind_readonly(self.opener)?;
+        Ok(self.bound.call_once(|| file))
+    }
+}
+
+impl Pollable for LazyReadOnlyFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for LazyReadOnlyFile {
+    fn read_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        status_flags: StatusFlags,
+    ) -> Result<usize> {
+        self.bind()?.read_at(offset, writer, status_flags)
+    }
+
+    fn read_vectored_at(
+        &self,
+        offset: usize,
+        writers: &mut [VmWriter],
+        status_flags: StatusFlags,
+    ) -> Result<usize> {
+        self.bind()?.read_vectored_at(offset, writers, status_flags)
+    }
+
+    fn write_at(&self, _: usize, _: &mut VmReader, _: StatusFlags) -> Result<usize> {
+        return_errno_with_message!(Errno::EBADF, "file is open for reading only");
+    }
+}
+
+impl PerOpenFileOps for LazyReadOnlyFile {
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        self.bind()?.mappable(request)
+    }
+
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+
+    fn seek_end(&self) -> Result<Option<usize>> {
+        self.bind()?.seek_end()
+    }
+
+    fn sync(&self, mode: SyncMode) -> Result<()> {
+        self.bind()?.sync(mode)
     }
 }
 

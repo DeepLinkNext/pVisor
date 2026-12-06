@@ -206,6 +206,13 @@ or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
 Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
+The same bit is available on Apple Silicon/HVF for ordinary zero-TTL
+APFS passthrough roots. A path walk checks each live mountpoint name on
+the host before following its cached dentry. Directory search by a task
+with effective `CAP_DAC_OVERRIDE` uses the inode type directly. Explicit
+stat requests and mode-dependent permission checks still observe the
+directory attributes according to the mount's TTL.
+
 On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
 defaults to `auto`. A request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
@@ -253,6 +260,11 @@ or immediately past a protected entry. A stream of one-use names therefore
 does not cycle through the entire resident set on every pass.
 Virtio-fs drops negative entries or unused metadata-only entries
 with expired entry TTLs; it does not issue sibling `LOOKUP`s to prune.
+A zero-node FUSE entry grants its absence TTL to that parent/name pair.
+The guest advertises support with virtio-fs feature bit 18
+(`PVISOR_NEGATIVE_ENTRY`) on passthrough mounts offering the feature.
+Expiry triggers another lookup. A plain `ENOENT` grants no TTL.
+Neither kind of miss acquires a lookup reference.
 Live paths, mountpoints, page caches and inode extensions such as watches
 can keep a directory above the target. Lookup of the requested name still
 uses the filesystem's normal revalidation rules. Dropped inodes release
@@ -275,6 +287,50 @@ permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
+
+### Volatile WAL window diagnostic
+
+On x86_64/KVM and Apple Silicon/HVF, an opt-in VMM window is exposed as `/dev/pvisor-wal` to the guest
+root producer. Positional writes at and above 4096 copy payload into the
+shared window without a virtio request. An eight-byte positional write at
+offset zero publishes the committed payload length after the payload copy.
+The length cannot decrease or exceed 1 MiB, and writes cannot overlap the
+published prefix. The observer validates the log format separately. This
+device does not offer `mmap`, persistence, or VFS namespace integration.
+
+With the separate WAL-stage opt-in, RNGK enrolls the root of one
+`pvisor-wal-stage` virtio-fs share. It imports up to 4,096 directory and
+regular-file entries (no aliases or special files). The import uses
+negotiated `READDIRPLUS` pages to acquire names, attributes and backing
+references together; peers without the feature use ordinary directory
+reads and lookups. Nested lookup, listing, and inode attributes come from
+that guest snapshot after import. A
+successful mutation appends one sealed namespace transaction without a FUSE
+mutation. Immediate mode publishes each frame to the shared window.
+Open guest descriptors retain the same inode across rename and unlink.
+File moves between enrolled directories work.
+New regular files support exclusive creation, buffered reads and writes,
+and truncation. Data frames carry an object ID and offset, at most 16 KiB
+at a time. The diagnostic caps writable objects at 256 KiB and their
+aggregate logical reservation at 1 MiB. Eligible baseline files with the
+owner write bit and no set-ID bits use bounded copy-up through a
+read-only host handle.
+On write, only partially overwritten pages need baseline reads. Later
+reads fetch missing clean pages; a truncation cannot expose discarded bytes
+again. The WAL records only changed bytes and sizes. Each writable inode
+owns an anonymous page cache for reads, writes and private mappings.
+Mapping a baseline file fills its remaining clean pages
+from the read-only host handle. Private stores copy the affected page and
+never enter WAL. Later descriptor writes remain visible on unmodified
+mapped pages. Shared mappings, directory mutations and durable
+sync are not supported on this diagnostic mount.
+
+With the `,checkpoint` stage suffix, mutations accumulate in guest RAM.
+Regular-file and directory `fsync` and `fdatasync` complete locally. A
+filesystem sync publishes all pending frames under the stage lock with one
+window copy and cursor update. A failed publication retains the batch for
+retry. If the VM stops before a checkpoint, the host can consume only the
+previously published prefix while its window still exists.
 
 ### Immutable lower data in the Rust guest
 
@@ -299,6 +355,21 @@ retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or
 total VM memory. `PVISOR_VM_FS_LOWER_DATA_CACHE=0` disables the automatic
 data policy. Plain mutable passthrough and unqualified bind mounts are unchanged.
+
+### Lazy read-only open on immutable shares
+
+On an explicit `immutable_filesystem` attachment without synthetic entries,
+pVisor can advertise the native guest's immutable-open capability. The first
+plain read-only open of a regular inode still needs a successful host `OPEN`.
+With the same wire credentials and flags, later opens can stay guest-local.
+Read, `mmap`, `SEEK_END`, and sync bind once with the opener's saved
+credentials. Closing an unbound file does not issue `RELEASE`.
+
+The inode remains referenced while the file is open. The optimization relies
+on the caller keeping the share's bytes, metadata, ancestors and aliases
+unchanged. Ordinary read-only passthrough, overlays, and older hosts keep
+eager opens. `PVISOR_VM_GUEST_CACHE=0` disables the capability.
+See the [KVM contract and request counts](../benchmark/evidence/native-lazy-open.md).
 
 ### Wall-clock deadline diagnostic
 
@@ -664,6 +735,23 @@ separate stderr, shared-rootfs contents and exit status in fresh two-vCPU VMs.
 It also checks that graphical devices are absent, a PTY pair can transfer data,
 and a block-special inode can be created but cannot open a character device
 with the same major and minor numbers.
+
+### AArch64 userspace cache maintenance
+
+AArch64 JIT runtimes read `CTR_EL0` and synchronize generated instructions
+from userspace. Build [the cache maintenance probe](tests/arm_cache_maintenance.c)
+for aarch64-linux-musl and run it in the native guest. It checks the register
+read and the data and instruction cache operations on a mapped line. Success
+prints `ARM_USER_CACHE_OK`.
+
+### Exec argument and environment vectors
+
+Build the [exec vector probe](tests/exec_vectors.c) as a static guest
+executable at `/probe` and run it there. It re-execs itself to check the
+received strings and their order for empty, multi-batch and unaligned
+vectors. Guard pages check null terminators at page boundaries, unreadable
+required slots and error ordering for overlong strings. A successful run
+prints `EXEC_VECTORS_OK`.
 
 ### Signal delivery on syscall return
 

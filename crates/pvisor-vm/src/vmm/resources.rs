@@ -133,6 +133,7 @@ pub struct VmResources {
     /// Live MAP_SHARED RAM backing, supplied by the owning supervisor.
     pub ram_backing: Option<Arc<File>>,
     pub(crate) direct_ring: Option<Arc<File>>,
+    pub(crate) wal_window: Option<Arc<File>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) direct_ring_bells: Option<super::direct_ring_bells::DirectRingBells>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -395,6 +396,7 @@ mod tests {
             shared_kernel_base: None,
             ram_backing: None,
             direct_ring: None,
+            wal_window: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_ring_bells: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

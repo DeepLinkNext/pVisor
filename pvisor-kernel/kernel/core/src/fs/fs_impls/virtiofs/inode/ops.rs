@@ -23,7 +23,7 @@ use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 use super::{
     super::{
         dir::VirtioFsDir,
-        file::{CachePolicy, VirtioFsFile},
+        file::{CachePolicy, LazyReadOnlyFile, ResidentWalFile, VirtioFsFile},
         open_handle::VirtioFsOpenHandle,
     },
     InodeInner, TimeField, VirtioFsInode, WriteOffset,
@@ -33,7 +33,7 @@ use crate::{
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags},
         utils::DirentVisitor,
-        vfs::inode::Metadata,
+        vfs::inode::{Inode, Metadata},
     },
     prelude::*,
     time::clocks::MonotonicCoarseClock,
@@ -41,6 +41,11 @@ use crate::{
 };
 
 const MAX_READDIR_BYTES: usize = 32 * 1024;
+type OpenedHandle = (
+    Arc<VirtioFsOpenHandle>,
+    Option<(u32, usize)>,
+    Option<FuseAttrReply>,
+);
 
 pub(in virtiofs) fn read_cached(
     pages: &crate::vm::page_cache::PageCache,
@@ -242,17 +247,34 @@ impl VirtioFsInode {
         access_mode: AccessMode,
         status_flags: StatusFlags,
         release_flags: ReleaseFlags,
-    ) -> Result<(Arc<VirtioFsOpenHandle>, Option<(u32, usize)>)> {
+        opener: Option<(u32, u32, u32)>,
+        request_attributes: bool,
+    ) -> Result<OpenedHandle> {
         let fs = self.fs_ref();
         let flags = access_mode as u32 | status_flags.bits();
         let extended = fs
             .session()
             .negotiated_flags2()
             .contains(FuseInitFlags2::PVISOR_DATA_OBJECT);
-        let (open_out, size) = fs.session().do_fuse_op(
-            self.nodeid(),
-            OpenOperation::new(OpenReq::new(flags), extended),
-        )?;
+        let operation = OpenOperation::new(OpenReq::new(flags), extended);
+        let request_attributes = request_attributes
+            && access_mode == AccessMode::O_RDONLY
+            && extended
+            && fs
+                .session()
+                .negotiated_flags2()
+                .contains(FuseInitFlags2::PVISOR_OPEN_ATTR);
+        let operation = if request_attributes {
+            operation.with_attributes()
+        } else {
+            operation
+        };
+        let (open_out, size, attributes) = if let Some(credentials) = opener {
+            fs.session()
+                .open_as(self.nodeid(), operation, credentials)?
+        } else {
+            fs.session().do_fuse_op(self.nodeid(), operation)?
+        };
         let handle = VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
@@ -263,21 +285,30 @@ impl VirtioFsInode {
             ReleaseOptions::new(ReleaseKind::File, release_flags),
         );
         let object = open_out.data_object(size)?;
+        if attributes.is_some() && (!request_attributes || object.is_some()) {
+            return_errno_with_message!(Errno::EIO, "unexpected attributes on open");
+        }
         if object.is_some()
             && (access_mode != AccessMode::O_RDONLY
                 || status_flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_PATH))
         {
             return_errno_with_message!(Errno::EIO, "unexpected immutable object on open");
         }
-        Ok((handle, object))
+        Ok((handle, object, attributes))
     }
 
     pub(super) fn open_transient_handle(
         &self,
         access_mode: AccessMode,
     ) -> Result<Arc<VirtioFsOpenHandle>> {
-        self.open_handle(access_mode, StatusFlags::empty(), ReleaseFlags::empty())
-            .map(|(handle, _)| handle)
+        self.open_handle(
+            access_mode,
+            StatusFlags::empty(),
+            ReleaseFlags::empty(),
+            None,
+            false,
+        )
+        .map(|(handle, _, _)| handle)
     }
 
     fn do_direct_write(
@@ -377,19 +408,112 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
-        let (open_handle, receipt) =
-            self.open_handle(access_mode, status_flags, ReleaseFlags::RELEASE_FLUSH)?;
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let opener = if access_mode == AccessMode::O_RDONLY
+                && status_flags.is_empty()
+                && stage.lock().can_write_baseline(self.ino())
+            {
+                fs.session().wal_resident_open_credentials()
+            } else {
+                None
+            };
+            if let Some((uid, gid, _)) = opener
+                && self
+                    .readonly_open_proof
+                    .lock()
+                    .is_some_and(|p| (p.0, p.1) == (uid, gid))
+                && self.wal_pages.get().is_some_and(|p| p.lock().is_resident())
+            {
+                return Ok(Box::new(ResidentWalFile(inode)));
+            }
+            if let Some(credentials) = opener
+                && fs.session().supports_immutable_file_read()
+            {
+                let baseline = {
+                    let stage = stage.lock();
+                    stage.metadata(self.ino()).ok().and_then(|metadata| {
+                        let size = metadata.size;
+                        if !(1..=PAGE_SIZE).contains(&size) {
+                            return None;
+                        }
+                        self.wal_pages(size).ok().map(|pages| (pages, size))
+                    })
+                };
+                if let Some((pages, size)) = baseline
+                    && pages
+                        .lock()
+                        .read_immutable_file(self, size, credentials)
+                        .unwrap_or(false)
+                {
+                    *self.readonly_open_proof.lock() = Some(credentials);
+                    return Ok(Box::new(ResidentWalFile(inode)));
+                }
+            }
+            let file =
+                self.open_bound(inode, AccessMode::O_RDONLY, StatusFlags::empty(), opener)?;
+            if opener.is_some() && file.supports_lazy_open() {
+                *self.readonly_open_proof.lock() = opener;
+            }
+            return Ok(Box::new(file));
+        }
+        let opener = if access_mode == AccessMode::O_RDONLY && status_flags.is_empty() {
+            self.fs_ref().session().immutable_open_credentials()
+        } else {
+            None
+        };
+        if let Some(credentials) = opener
+            && *self.readonly_open_proof.lock() == Some(credentials)
+        {
+            return Ok(Box::new(LazyReadOnlyFile::new(inode, credentials)));
+        }
+        let file = self.open_bound(inode, access_mode, status_flags, None)?;
+        if let Some(credentials) = opener
+            && file.supports_lazy_open()
+        {
+            *self.readonly_open_proof.lock() = Some(credentials);
+        }
+        Ok(Box::new(file))
+    }
+
+    pub(in virtiofs) fn bind_readonly(
+        self: &Arc<Self>,
+        opener: (u32, u32, u32),
+    ) -> Result<VirtioFsFile> {
+        self.open_bound(
+            self.clone(),
+            AccessMode::O_RDONLY,
+            StatusFlags::empty(),
+            Some(opener),
+        )
+    }
+
+    fn open_bound(
+        &self,
+        inode: Arc<Self>,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        opener: Option<(u32, u32, u32)>,
+    ) -> Result<VirtioFsFile> {
+        let attr_version = self.fs_ref().session().snapshot_attr_version();
+        let (open_handle, receipt, attributes) = self.open_handle(
+            access_mode,
+            status_flags,
+            ReleaseFlags::RELEASE_FLUSH,
+            opener,
+            true,
+        )?;
         if let Some(receipt) = receipt {
             let fs = self.fs_ref();
             let object = fs
                 .lower_objects()
                 .lock()
                 .bind(receipt, fs.session(), &open_handle)?;
-            return Ok(Box::new(VirtioFsFile::new(
+            return Ok(VirtioFsFile::new(
                 inode,
                 open_handle,
                 CachePolicy::Lower(object),
-            )));
+            ));
         }
         let cache_policy = if !status_flags.contains(StatusFlags::O_DIRECT)
             && !open_handle
@@ -405,14 +529,23 @@ impl VirtioFsInode {
             .contains(FuseOpenFlags::FOPEN_KEEP_CACHE)
         {
             self.invalidate_whole_page_cache()?;
-            if self
-                .fs_ref()
-                .session()
-                .negotiated_flags2()
-                .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
+            let fs = self.fs_ref();
+            if fs.wal_stage().is_none()
+                && fs
+                    .session()
+                    .negotiated_flags2()
+                    .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
             {
-                // A fallback OPEN can bind a different layer while the lookup size is still valid.
-                self.refresh_attr(Some(open_handle.fh()))?;
+                let accepted = match attributes {
+                    Some(attrs) => self
+                        .commit_attr_reply(attrs, attr_version, StaleAttrAction::Open)?
+                        .is_some(),
+                    None => false,
+                };
+                if !accepted {
+                    // Fallback OPEN can bind a different layer before the lookup TTL expires.
+                    self.refresh_attr(Some(open_handle.fh()))?;
+                }
             }
         }
 
@@ -421,11 +554,7 @@ impl VirtioFsInode {
             self.open_handles.insert(&open_handle);
         }
 
-        Ok(Box::new(VirtioFsFile::new(
-            inode,
-            open_handle,
-            cache_policy,
-        )))
+        Ok(VirtioFsFile::new(inode, open_handle, cache_policy))
     }
 
     pub(super) fn open_directory(
@@ -437,12 +566,21 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
+        let open_handle = self.open_directory_handle(access_mode, status_flags)?;
+        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+    }
+
+    pub(in crate::fs::fs_impls::virtiofs) fn open_directory_handle(
+        &self,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Arc<VirtioFsOpenHandle>> {
         let fs = self.fs_ref();
 
         let open_out = fs
             .session()
             .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
-        let open_handle = VirtioFsOpenHandle::new(
+        Ok(VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -450,9 +588,7 @@ impl VirtioFsInode {
             open_out.open_flags(),
             self.fs.clone(),
             ReleaseOptions::new(ReleaseKind::Directory, ReleaseFlags::empty()),
-        );
-
-        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+        ))
     }
 
     /// Commits an `EntryReply` reply for this cached inode.
@@ -539,6 +675,9 @@ impl VirtioFsInode {
     /// return an error. Failures are logged and the cached metadata is left to be
     /// repaired by a later revalidation.
     pub(super) fn set_time(&self, field: TimeField, time: Duration) {
+        if self.fs_ref().wal_stage().is_some() {
+            return;
+        }
         let setattr_req = match field {
             TimeField::Access => SetattrReq::new(SetattrValid::empty())
                 .set_atime(time.as_secs(), time.subsec_nanos()),
@@ -561,6 +700,9 @@ impl VirtioFsInode {
     /// If the reply loses the attr-version race, only fields selected by the
     /// request's `SetattrValid` mask remain safe to merge into cached metadata.
     pub(super) fn setattr(&self, setattr_req: SetattrReq) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return_errno!(Errno::EROFS);
+        }
         let fs = self.fs_ref();
         let request_attr_version = fs.session().snapshot_attr_version();
         let valid = setattr_req.valid();
@@ -602,6 +744,9 @@ impl VirtioFsInode {
         }
         let (lookup_reply, request_attr_version) = fs.dir_index().lookup(parent_nodeid, name)?;
 
+        if lookup_reply.nodeid().as_u64() == 0 {
+            return_errno!(Errno::ENOENT);
+        }
         if lookup_reply.nodeid() != old_nodeid || lookup_reply.generation() != self.generation() {
             if let Err(err) = fs.session().forget(lookup_reply.nodeid(), 1) {
                 warn!(
@@ -634,6 +779,9 @@ impl VirtioFsInode {
     /// refresh is needed, the supplied FUSE file handle is passed to `GETATTR`
     /// so the server may return handle-specific attributes.
     pub(in virtiofs) fn revalidate_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return Ok(());
+        }
         let now = MonotonicCoarseClock::get().read_time();
         if self.inner.read().is_attr_valid(now) {
             return Ok(());

@@ -9,12 +9,14 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aster_fuse::{
-    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCompleteFn, FuseCompletion,
-    FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation, MIN_MAX_WRITE,
+    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseAttrReply, FuseCompleteFn,
+    FuseCompletion, FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation,
+    MIN_MAX_WRITE,
     ops::{
         forget::{BatchForgetOperation, ForgetOperation, ForgetReq},
         fsync::{FsyncFlags, FsyncOperation, FsyncdirOperation, SyncFsOperation},
         init::{FuseInitFlags, FuseInitFlags2, InitOperation, InitReq},
+        open::{OpenOperation, OpenReply},
         read::{ReadOperation, ReadReq},
         readdir::ReaddirOperation,
         readlink::{MAX_READLINK_LEN, ReadlinkOperation},
@@ -54,8 +56,14 @@ pub struct FuseSession {
 impl FuseSession {
     /// Creates a new FUSE session by performing `FUSE_INIT` negotiation with
     /// the server.
-    pub fn new(device: Arc<FileSystemDevice>) -> Result<Arc<Self>, FuseError> {
-        let requested_flags = Self::init_flags();
+    pub fn new(
+        device: Arc<FileSystemDevice>,
+        bulk_directory_import: bool,
+    ) -> Result<Arc<Self>, FuseError> {
+        let mut requested_flags = Self::init_flags();
+        if bulk_directory_import {
+            requested_flags.insert(FuseInitFlags::DO_READDIRPLUS);
+        }
         let mut requested_flags2 = FuseInitFlags2::empty();
         if device
             .features
@@ -67,7 +75,8 @@ impl FuseSession {
             .features
             .contains(FileSystemFeatures::PVISOR_DATA_OBJECT)
         {
-            requested_flags2 |= FuseInitFlags2::PVISOR_DATA_OBJECT;
+            requested_flags2 |=
+                FuseInitFlags2::PVISOR_DATA_OBJECT | FuseInitFlags2::PVISOR_OPEN_ATTR;
         }
         let mut operation = InitOperation::new(InitReq::new(
             FUSE_KERNEL_VERSION,
@@ -181,6 +190,50 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Captures the opener on a host-certified frozen baseline whose plain reads
+    /// can share authorization across processes with the same filesystem UID/GID.
+    pub fn wal_resident_open_credentials(&self) -> Option<(u32, u32, u32)> {
+        if !self
+            .device
+            .features
+            .contains(FileSystemFeatures::PVISOR_WAL_RESIDENT_OPEN)
+        {
+            return None;
+        }
+        let credentials = request_credentials();
+        (credentials.2 != 0).then_some(credentials)
+    }
+
+    /// Whether root mountpoint identity checks are available.
+    pub fn can_check_mountpoint(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_CHECK_MOUNTPOINT)
+    }
+
+    /// Returns the opener's wire credentials on a host-certified immutable
+    /// read-only share. Other mounts must open eagerly.
+    pub fn immutable_open_credentials(&self) -> Option<(u32, u32, u32)> {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMMUTABLE_LAZY_OPEN)
+            .then(request_credentials)
+    }
+
+    /// Materializes a delayed OPEN with the credentials captured at open time.
+    pub fn open_as(
+        &self,
+        nodeid: FuseNodeId,
+        mut operation: OpenOperation,
+        credentials: (u32, u32, u32),
+    ) -> Result<(OpenReply, Option<u64>, Option<FuseAttrReply>), FuseError> {
+        let waiter =
+            self.device
+                .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials)?;
+        let payload_len = waiter.wait().payload_len()?;
+        waiter.parse_reply::<OpenOperation>(payload_len)
+    }
+
     /// Returns the directory-image generation and request credentials if the
     /// protocol is negotiated and no invalidating request is in flight.
     pub fn read_index_scope(&self) -> Option<(u64, (u32, u32, u32))> {
@@ -216,6 +269,35 @@ impl FuseSession {
         data_buf: FuseReplyBuf,
     ) -> Result<usize, FuseError> {
         self.read_buffers(nodeid, read_request, smallvec![data_buf])
+    }
+
+    /// Returns whether this mount can authorize and read a whole immutable file at once.
+    pub fn supports_immutable_file_read(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMMUTABLE_FILE_READ)
+    }
+
+    /// Reads an entire small immutable file with the opener's credentials.
+    pub fn read_immutable_file(
+        &self,
+        nodeid: FuseNodeId,
+        size: u32,
+        data: FuseReplyBuf,
+        credentials: (u32, u32, u32),
+    ) -> Result<(), FuseError> {
+        let mut operation = ReadOperation::immutable_file(size);
+        let waiter = self.device.submit_fuse_op_as(
+            nodeid,
+            &mut operation,
+            Some(FuseDataBuf::Read(smallvec![data])),
+            None,
+            credentials,
+        )?;
+        if waiter.wait().payload_len()? != size as usize {
+            return Err(FuseError::MalformedResponse);
+        }
+        Ok(())
     }
 
     /// Reads into one or more DMA buffers and returns the validated byte count.
@@ -343,9 +425,13 @@ impl FuseSession {
         }
 
         let mut operation = ForgetOperation::new(ForgetReq::new(nlookup));
-        let request = self
-            .device
-            .prepare_request(nodeid, &mut operation, None, None)?;
+        let request = self.device.prepare_request(
+            nodeid,
+            &mut operation,
+            None,
+            None,
+            request_credentials(),
+        )?;
         self.device
             .hiprio_queue
             .add_request(request, operation.opcode(), false)?;
@@ -367,9 +453,13 @@ impl FuseSession {
                 continue;
             }
             let mut operation = BatchForgetOperation(batch);
-            let request = self
-                .device
-                .prepare_request(FUSE_ROOT_ID, &mut operation, None, None)?;
+            let request = self.device.prepare_request(
+                FUSE_ROOT_ID,
+                &mut operation,
+                None,
+                None,
+                request_credentials(),
+            )?;
             self.device
                 .hiprio_queue
                 .add_request(request, operation.opcode(), false)?;

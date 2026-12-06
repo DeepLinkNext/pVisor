@@ -1173,12 +1173,21 @@ guest 属性与 entry TTL 保持原值；本实验不修改内核、KEEP_CACHE�
 通过 `VmConfiguration::filesystem_with_metadata_ttl` 为它独占的 `/dev/root`
 任务根文件系统显式选择 1 秒 TTL（与 virtiofsd `--cache=auto` 默认一致），
 共享目录、卷、只读目录和 managed share 仍为零。该显式选择要求调用方保证
-目录在 attachment 生命周期内不被其他挂载、VM 或宿主写入改变。数据保留
+目录在 attachment 生命周期内不被其他挂载、VM 或宿主写入改变。协商
+`PVISOR_NEGATIVE_ENTRY`（virtio-fs bit 18）的直通目录在有效期内可以缓存查空的名字。
+旧 guest 仍收到普通 `ENOENT`。通过同一 guest VFS 创建、删除或重命名时更新目录缓存。
+恢复时沿用快照的能力位，并使用与 VM 匹配的私有目录快照。数据保留
 close-to-open 策略与 mmap 支持；这不提供跨 VM 已打开映射的一致性协议，
 并发写与映射仍由调用方同步。该独占 root 还会协商同步 killpriv：guest
 省略每次写前的 `security.capability` 查询，backing write 同步清除 file
 capabilities，suid/sgid 仍由 guest 的 `file_remove_privs` 处理；共享目录、
 managed share、overlay 和 writeback 不启用。Overlay 的缓存策略不受此影响。
+
+macOS 上，普通可写零 TTL 根挂载可以与 native guest 协商 `CHECK_MOUNTPOINT`。
+guest 跨入根下已挂载的目录时，宿主用根目录描述符和不跟随符号链接的
+`fstatat` 核对目录身份。匹配时复用 dentry，省去完整属性回复和额外的
+lookup 引用。身份由打开的目录描述符固定；无法固定、名字消失或指向其他
+对象时，guest 执行普通查找。每次穿越仍同步访问宿主。
 
 `VmConfiguration::read_only_filesystem(tag, path)` 在宿主适配器拒绝所有
 文件系统修改请求，供容器只读 bind mount 使用。所有平台使用同一声明；
@@ -1191,6 +1200,18 @@ TEE/Nitro 返回 `Unsupported`。目录必须存在、绝对且可表达为 UTF-
 检查始终使用 Linux wire 的 TRUNC/APPEND/TMPFILE 标志，不能使用 macOS
 本地标志解释 guest 请求。外部 API 测试验证输入、重复 tag 和快照兼容；
 私有协议测试覆盖读写打开标志。
+
+`VmConfiguration::immutable_cached_filesystem(tag, path)` 在 macOS 和 Linux
+上挂载调用方保证物理内容稳定的只读工具目录。普通文件的 `OPEN` 返回
+`FOPEN_KEEP_CACHE`，后续进程可以复用 guest inode 的文件页。目录项和属性可缓存
+60 秒，支持负目录项的 guest 也可在此期间复用已确认的查空结果。
+该挂载无需 DAX 窗口。调用方须在整个附件生命周期和快照恢复期间
+保持文件、命名空间、祖先目录及硬链接别名稳定。
+
+在 macOS 的物理不可变只读附件上，宿主可以协商 WAL 基线的驻留页打开优化。
+启用该优化时，调用方在会话内冻结基线的内容、命名空间和访问策略。guest VFS
+在每次打开时检查权限。对于已完整载入 WAL 页缓存的小普通文件，guest 可在
+相同 fsuid/fsgid 下复用一次成功的普通只读打开；凭据变化时重新向宿主打开。
 
 ## Linux 受管理目录
 
@@ -1349,8 +1370,11 @@ upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
 pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
 逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
-下面的完整目录、负项、`readdir` 和惰性 `OPEN`
-行为仍是 Linux FW 的能力。
+下面的完整目录、负项、`readdir` 和 OverlayFS 惰性 `OPEN`
+行为仍是 Linux FW 的能力。对于未注入虚拟条目的显式 `immutable_filesystem` 共享，
+Linux x86_64/KVM 上的 Rust native guest 也支持[惰性只读 open](../../pvisor-kernel/README.md#lazy-read-only-open-on-immutable-shares)：
+同一 inode 和凭据须先通过普通 `OPEN`，后续普通只读打开才延迟绑定。
+可变工作区和普通只读共享不使用此资格。
 
 已导入且完整的目录上，lookup、getattr 所依赖的
 dentry、readdir，以及普通文件和目录的只读 open，都在 guest 内核内完成。
@@ -1531,6 +1555,12 @@ Rust native 单 vCPU 或旧单普通队列路径支持 `LOOKUP` / `GETATTR`；�
 （含其他 worker 认领的请求）。当前宿主 vCPU 线程在 MMIO 和 ring 锁之外做 I/O；
 成功时不发 IRQ，不能认领时唤醒普通 worker，不重新提交请求。旧 guest/host
 组合保留已协商的旧行为。共享文件的属性仍按原 TTL 校验；打开的 fd 不构成独占权。
+
+在 Apple Silicon/HVF 上，Rust native guest 的普通 APFS 直通 `/dev/root`
+也可协商 bit 23。根挂载的 entry/attribute TTL 为零时，路径遍历仍在宿主
+核对挂载点名字与 inode 的绑定。空闲队列可在发起请求的 vCPU 线程上完成
+这次核对，忙队列交给普通 worker。此开关也受 `PVISOR_VM_FS_INLINE_METADATA`
+控制。
 
 Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在一个 guest CPU
 在线时使用。内联过程不改变宿主队列数或共享文件可见性。宿主文件系统类型检查不是
@@ -2266,6 +2296,42 @@ eventfds. KVM routes each guest's doorbell write directly to the other guest's
 interrupt. The client waits up to five seconds for the listener's offer;
 missing or already paired offers fail startup without a notification fallback.
 Shared ring requires the in-kernel irqchip and no DAX/device memory windows.
+
+#### Guest WAL window diagnostic
+
+On Linux x86_64/KVM with RNGK, `PVISOR_DIAG_NATIVE_WAL_WINDOW` names a fresh,
+zero-filled, writable memfd of `4096 + 1048576` bytes, sealed against growing,
+shrinking and adding seals. Keep it private to one VM and its read-only
+observer. The VMM maps it at 4 GiB without scanning guest RAM. This window
+cannot coexist with the direct ring, caller-backed RAM, a virtio-fs device
+window, or the snapshot profile. It is volatile and is not a workspace mount
+or a durability API.
+
+On Apple Silicon/HVF, give `PVISOR_DIAG_NATIVE_WAL_WINDOW` a fresh absolute
+pathname in a caller-owned directory outside the guest shares. The VMM creates
+a zero-filled file, retains its writable descriptor and publishes the name with
+read-only permissions. Keep that file at its original size for the lifetime of
+the VM and its observer. The mapping uses 16 KiB host-page alignment, with the
+same cursor at byte 0, payload at byte 4096, and 1 MiB log budget as KVM.
+Run the aarch64 native guest with one vCPU and at least 256 MiB RAM.
+
+`PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION` additionally enrolls one
+`pvisor-wal-stage` read-only host share as an RNGK namespace experiment. Use
+a frozen tree of directories and regular files without hard links. Mount the
+guest view without `MS_RDONLY` so namespace mutations can run in RNGK;
+physical file contents remain read-only. The guest's WAL producer is the
+VFS adapter in this mode, so `/dev/pvisor-wal` is not exposed. Do not reuse
+the backing or change the baseline during the session.
+The switch does not start a production stage writer or change the writeback
+contract of ordinary shares.
+
+Append `,checkpoint` to the stage setting to batch mutations in guest RAM.
+File and directory `fsync` complete locally. A successful `syncfs` on this
+mount publishes the batch to the volatile host window. PID 1 performs this
+checkpoint before reporting exit. The 1 MiB log limit covers the entire
+session, including previously published batches. See the
+[stage receiver protocol](../../benchmark/filesystem/GUEST_WAL_DESIGN.md#volatile-checkpoints)
+for materializing a completed prefix.
 
 ### Framed virtio-net transport
 

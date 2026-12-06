@@ -28,6 +28,11 @@ use crate::devices::virtio::InterruptTransport;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const IMMUTABLE_FILE_READ_FEATURE: u64 = 1 << 15;
+const WAL_RESIDENT_OPEN_FEATURE: u64 = 1 << 16;
+const CHECK_MOUNTPOINT_FEATURE: u64 = 1 << 17;
+// Older native guests interpret a zero-node LOOKUP as a positive inode.
+const NEGATIVE_ENTRY_FEATURE: u64 = 1 << 18;
 const DATA_OBJECT_FEATURE: u64 = 1 << 19;
 const AUTO_HANDOFF_FEATURE: u64 = 1 << 20;
 const QUEUE_HANDOFF_FEATURE: u64 = 1 << 21;
@@ -36,6 +41,7 @@ const INLINE_METADATA_FEATURE: u64 = 1 << 23;
 const READ_INDEX_FEATURE: u64 = 1 << 24;
 const SMP_INLINE_GETATTR_FEATURE: u64 = 1 << 25;
 const SMP_INLINE_LOOKUP_FEATURE: u64 = 1 << 26;
+const IMMUTABLE_LAZY_OPEN_FEATURE: u64 = 1 << 27;
 const SMP_INLINE_FEATURES: u64 = SMP_INLINE_GETATTR_FEATURE | SMP_INLINE_LOOKUP_FEATURE;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -138,6 +144,7 @@ impl Fs {
                 overlay: overlay_cfg.map(|config| OverlaySource::Config(Box::new(config))),
                 shm_size: None,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
             },
             exit_code,
@@ -151,6 +158,35 @@ impl Fs {
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        // Plain read-only physical opens on this backend have no per-PID policy.
+        if cfg!(target_os = "macos")
+            && device_config.read_only
+            && device_config.keep_file_pages
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && !device_config.managed
+            && device_config.virtual_entries.is_empty()
+        {
+            avail_features |= WAL_RESIDENT_OPEN_FEATURE | IMMUTABLE_FILE_READ_FEATURE;
+        }
+        if cfg!(target_os = "macos")
+            && device_config.fs_id == "/dev/root"
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && !device_config.managed
+            && !device_config.read_only
+            && device_config.metadata_ttl.is_zero()
+        {
+            avail_features |= CHECK_MOUNTPOINT_FEATURE;
+        }
+        if !device_config.metadata_ttl.is_zero()
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && !device_config.managed
+            && device_config.virtual_entries.is_empty()
+        {
+            avail_features |= NEGATIVE_ENTRY_FEATURE;
+        }
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) && profile.irq_read_ack {
             avail_features |= super::super::FS_IRQ_READ_ACK;
             if profile.queue_handoff != QueueHandoff::Off
@@ -184,18 +220,32 @@ impl Fs {
             .map(|root_dir| passthrough::Config {
                 root_dir,
                 semantics: device_config.semantics,
+                cache_policy: if device_config.read_only && device_config.keep_file_pages {
+                    passthrough::CachePolicy::ImmutableFiles
+                } else {
+                    passthrough::CachePolicy::Auto
+                },
                 attr_timeout: metadata_timeout,
                 entry_timeout: metadata_timeout,
                 // A nonzero TTL is the caller's exclusive-ownership promise;
                 // synchronous writes then need no close-time FLUSH round trip.
                 #[cfg(target_os = "linux")]
-                no_flush: !metadata_timeout.is_zero(),
+                no_flush: !metadata_timeout.is_zero() && !device_config.read_only,
                 ..Default::default()
             });
 
         let allow_idmap = matches!(device_config.semantics, PermissionSemantics::LinuxComplete);
 
-        let inline_dispatch = (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let inline_platform = profile.rust_native_guest
+            && device_config.fs_id == "/dev/root"
+            && device_config.metadata_ttl.is_zero()
+            && device_config.shared_dir.as_deref().is_some_and(|path| {
+                nix::sys::statfs::statfs(path).is_ok_and(|fs| fs.filesystem_type_name() == "apfs")
+            });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let inline_platform = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let inline_dispatch = (inline_platform
             && profile.inline_metadata
             && !device_config.managed
             && device_config.overlay.is_none()
@@ -260,7 +310,13 @@ impl Fs {
         // Preserve the source's optional doorbells and vendor ID even before DRIVER_OK.
         // Never add a capability disallowed by this host; MMIO checks exact equality.
         self.avail_features &= offered
-            | !(super::super::FS_IRQ_READ_ACK | HANDOFF_FEATURES | SMP_INLINE_FEATURES);
+            | !(super::super::FS_IRQ_READ_ACK
+                | HANDOFF_FEATURES
+                | SMP_INLINE_FEATURES
+                | NEGATIVE_ENTRY_FEATURE
+                | CHECK_MOUNTPOINT_FEATURE
+                | WAL_RESIDENT_OPEN_FEATURE
+                | IMMUTABLE_FILE_READ_FEATURE);
         if offered & INLINE_METADATA_FEATURE == 0 {
             self.inline_dispatch = None;
         }
@@ -452,6 +508,17 @@ impl VirtioDevice for Fs {
             && !self.profile.host_writeback
             && self.overlay_cfg.is_some()
             && self.shm_region.is_none();
+        // Only immutable_filesystem creates a read-only passthrough window.
+        // Synthetic entries can have independent authorization and lifetimes.
+        let immutable_lazy_open = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && self.profile.rust_native_guest
+            && self.profile.guest_cache
+            && self.read_only
+            && self.allow_idmap
+            && self.shm_region.is_some()
+            && self.overlay_cfg.is_none()
+            && self.passthrough_cfg.is_some()
+            && self.virtual_entries.is_empty();
         let offered = if inline {
             self.avail_features | INLINE_METADATA_FEATURE
         } else {
@@ -460,6 +527,11 @@ impl VirtioDevice for Fs {
         offered
             | if read_index { READ_INDEX_FEATURE } else { 0 }
             | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
+            | if immutable_lazy_open {
+                IMMUTABLE_LAZY_OPEN_FEATURE
+            } else {
+                0
+            }
     }
 
     fn acked_features(&self) -> u64 {
@@ -530,6 +602,19 @@ impl VirtioDevice for Fs {
             mem: mem.clone(),
             allow_idmap: self.allow_idmap,
             shm_region: self.shm_region.clone(),
+            #[cfg(target_os = "macos")]
+            immutable_reads: self.avail_features
+                & self.acked_features
+                & IMMUTABLE_FILE_READ_FEATURE
+                != 0,
+            check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
+            negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
+                self.passthrough_cfg
+                    .as_ref()
+                    .map_or(Duration::ZERO, |cfg| cfg.entry_timeout)
+            } else {
+                Duration::ZERO
+            },
             passthrough_cfg: self.passthrough_cfg.clone(),
             overlay_cfg: self.overlay_cfg.clone(),
             read_only: self.read_only,
@@ -589,6 +674,51 @@ impl VirtioDevice for Fs {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::immutable(true, true, true, true, true)]
+    #[case::ordinary_readonly(true, true, false, true, false)]
+    #[case::writable(true, false, true, true, false)]
+    #[case::linux_firmware(false, true, true, true, false)]
+    #[case::disabled(true, true, true, false, false)]
+    fn immutable_lazy_open_offer(
+        #[case] native: bool,
+        #[case] read_only: bool,
+        #[case] window: bool,
+        #[case] cache: bool,
+        #[case] offered: bool,
+    ) {
+        let profile = crate::env::fs::FsProfile::parse_for_guest(native, |key| {
+            (key == crate::env::fs::GUEST_CACHE).then(|| if cache { "1" } else { "0" }.into())
+        })
+        .unwrap();
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "share".into(),
+                semantics: PermissionSemantics::LinuxComplete,
+                shared_dir: Some("/shared".into()),
+                shm_size: window.then_some(2 << 20),
+                read_only,
+                managed: false,
+                keep_file_pages: false,
+                metadata_ttl: Duration::ZERO,
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        if window {
+            fs.set_shm_region(VirtioShmRegion {
+                host_addr: 0,
+                guest_addr: 0,
+                size: 2 << 20,
+            });
+        }
+        assert_eq!(fs.avail_features() & IMMUTABLE_LAZY_OPEN_FEATURE != 0, offered);
+    }
+
     #[rstest::rstest]
     #[case::physical(Some(true), &[], true)]
     #[case::mutable_without_opt_in(Some(false), &[], false)]
@@ -618,6 +748,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: overlay.map(|immutable| {
@@ -643,6 +774,45 @@ mod tests {
         assert_eq!(fs.avail_features() & READ_INDEX_FEATURE != 0, offered);
     }
 
+    #[rstest::rstest]
+    #[case::immutable(true, true, true)]
+    #[case::ordinary_read_only(true, false, false)]
+    #[case::writable(false, false, false)]
+    fn wal_resident_open_requires_certified_backing(
+        #[case] read_only: bool,
+        #[case] keep_file_pages: bool,
+        #[case] eligible: bool,
+    ) {
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "baseline".into(),
+                semantics: PermissionSemantics::LinuxComplete,
+                shared_dir: Some("/shared".into()),
+                shm_size: None,
+                read_only,
+                managed: false,
+                keep_file_pages,
+                metadata_ttl: Duration::from_secs(60),
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(crate::env::fs::FsProfile::parse(|_| None).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs.avail_features() & WAL_RESIDENT_OPEN_FEATURE != 0,
+            eligible && cfg!(target_os = "macos"),
+        );
+        assert_eq!(
+            fs.avail_features() & IMMUTABLE_FILE_READ_FEATURE != 0,
+            eligible && cfg!(target_os = "macos"),
+        );
+        let old_offer = fs.avail_features() & !(WAL_RESIDENT_OPEN_FEATURE | IMMUTABLE_FILE_READ_FEATURE);
+        fs.restore_transport(1, old_offer).unwrap();
+        assert_eq!(fs.avail_features(), old_offer);
+    }
+
     #[test]
     fn caller_declared_metadata_ttl_applies_to_passthrough() {
         for semantics in [
@@ -650,7 +820,7 @@ mod tests {
             PermissionSemantics::LinuxSimplified,
         ] {
             let profile = Arc::new(crate::env::fs::FsProfile::parse(|_| None).unwrap());
-            let fs = Fs::new_with_profile(
+            let mut fs = Fs::new_with_profile(
                 &crate::vmm::vmm_config::fs::FsDeviceConfig {
                     fs_id: "/dev/root".into(),
                     semantics,
@@ -658,6 +828,7 @@ mod tests {
                     shm_size: None,
                     read_only: false,
                     managed: false,
+                    keep_file_pages: false,
                     metadata_ttl: Duration::from_secs(1),
                     virtual_entries: vec![],
                     overlay: None,
@@ -666,6 +837,10 @@ mod tests {
                 profile,
             )
             .unwrap();
+            assert_ne!(fs.avail_features() & NEGATIVE_ENTRY_FEATURE, 0);
+            let older_offer = fs.avail_features() & !NEGATIVE_ENTRY_FEATURE;
+            fs.restore_transport(1, older_offer).unwrap();
+            assert_eq!(fs.avail_features(), older_offer);
             let cfg = fs.passthrough_cfg.unwrap();
             assert_eq!(cfg.attr_timeout, Duration::from_secs(1));
             assert_eq!(cfg.entry_timeout, Duration::from_secs(1));
@@ -692,6 +867,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                assert_eq!(fs.avail_features() & NEGATIVE_ENTRY_FEATURE, 0);
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
@@ -713,6 +889,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: true,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,
@@ -755,6 +932,49 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[rstest::rstest]
+    #[case::ordinary_root(true, "/dev/root", Duration::ZERO, true)]
+    #[case::linux_guest(false, "/dev/root", Duration::ZERO, false)]
+    #[case::other_share(true, "share", Duration::ZERO, false)]
+    #[case::exclusive_root(true, "/dev/root", Duration::from_secs(1), false)]
+    fn hvf_root_inline_offer(
+        #[case] native: bool,
+        #[case] tag: &str,
+        #[case] ttl: Duration,
+        #[case] eligible: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let apfs = nix::sys::statfs::statfs(root.path())
+            .unwrap()
+            .filesystem_type_name() == "apfs";
+        let profile = crate::env::fs::FsProfile::parse_for_guest(native, |_| None).unwrap();
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: tag.into(),
+                shared_dir: Some(root.path().to_str().unwrap().into()),
+                semantics: PermissionSemantics::LinuxComplete,
+                shm_size: None,
+                read_only: false,
+                managed: false,
+                keep_file_pages: false,
+                metadata_ttl: ttl,
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        assert_eq!(
+            fs.avail_features() & INLINE_METADATA_FEATURE != 0,
+            eligible && apfs
+        );
+        fs.restore_transport(1, fs.avail_features() & !INLINE_METADATA_FEATURE)
+            .unwrap();
+        assert_eq!(fs.avail_features() & INLINE_METADATA_FEATURE, 0);
+    }
+
     #[rstest::rstest]
     #[case::new_multiqueue(4, None, true, true, true)]
     #[case::old_single_queue(1, Some(INLINE_METADATA_FEATURE), true, true, false)]
@@ -791,6 +1011,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,
@@ -866,6 +1087,7 @@ mod tests {
             shm_size: None,
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             virtual_entries: vec![],
             overlay: None,
@@ -917,6 +1139,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,

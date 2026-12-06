@@ -151,7 +151,7 @@ impl FsRequestQueue {
             }
 
             let alone = inner.in_flight_requests.is_empty();
-            let metadata = matches!(opcode, FuseOpcode::Lookup | FuseOpcode::Getattr);
+            let metadata = matches!(opcode, FuseOpcode::Lookup | FuseOpcode::Getattr | FuseOpcode::CheckMountpoint);
             let eligible = alone && (metadata || opcode == FuseOpcode::Write);
             let (inline_metadata, poll) = match self.mode {
                 SubmitMode::Interrupt => (false, false),

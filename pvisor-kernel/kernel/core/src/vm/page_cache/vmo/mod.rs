@@ -304,7 +304,7 @@ impl Vmo {
         self.commit_on_anonymous(page_idx)
     }
 
-    fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
+    pub(super) fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
         let mut locked_pages = self.pages.lock();
         if page_idx >= self.size().div_ceil(PAGE_SIZE) {
             return_errno_with_message!(Errno::EINVAL, "the offset is outside the VMO");

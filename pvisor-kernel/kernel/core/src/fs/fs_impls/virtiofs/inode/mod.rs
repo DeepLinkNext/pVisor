@@ -23,7 +23,6 @@ use aster_fuse::{
         link::{LinkOperation, LinkReq},
         mkdir::{MkdirOperation, MkdirReq},
         mknod::{MknodOperation, MknodReq},
-        open::{OpenReq, OpendirOperation},
         release::ReleaseOptions,
         rename::{RenameOperation, RenameReq},
         rmdir::RmdirOperation,
@@ -41,6 +40,7 @@ use super::{
     fs::VirtioFs,
     open_handle::{OpenHandles, VirtioFsOpenHandle},
     valid_until,
+    wal_stage::WalPages,
 };
 use crate::{
     fs::{
@@ -51,7 +51,8 @@ use crate::{
         vfs::{
             file_system::FileSystem,
             inode::{
-                Extension, FileOps, Inode, Metadata, RenameMode, RevalidationPolicy, SymbolicLink,
+                Extension, FileOps, Inode, LookupObservation, Metadata, RenameMode,
+                RevalidationPolicy, SymbolicLink,
             },
             path::Dentry,
         },
@@ -88,12 +89,26 @@ pub(super) struct VirtioFsInode {
     inner: RwMutex<InodeInner>,
     entry_valid_until: Mutex<Duration>,
     open_handles: OpenHandles,
+    wal_pages: spin::Once<Box<Mutex<WalPages>>>,
+    readonly_open_proof: Mutex<Option<(u32, u32, u32)>>,
     fs: Weak<VirtioFs>,
     extension: Extension,
     weak_self: Weak<Self>,
 }
 
 impl VirtioFsInode {
+    pub(super) fn wal_pages(&self, size: usize) -> Result<&Mutex<WalPages>> {
+        if let Some(pages) = self.wal_pages.get() {
+            return Ok(pages);
+        }
+        let pages = Box::new(Mutex::new(WalPages::new(size)?));
+        Ok(self.wal_pages.call_once(|| pages))
+    }
+
+    pub(super) fn cached_metadata(&self) -> Metadata {
+        self.inner.read().metadata
+    }
+
     /// Creates the root inode.
     pub(super) fn new_root(
         root_attr: aster_fuse::FuseAttrReply,
@@ -149,6 +164,8 @@ impl VirtioFsInode {
             }),
             entry_valid_until: Mutex::new(entry_valid_until),
             open_handles: OpenHandles::new(),
+            wal_pages: spin::Once::new(),
+            readonly_open_proof: Mutex::new(None),
             fs,
             extension: Extension::new(),
             weak_self: weak_self.clone(),
@@ -322,10 +339,20 @@ mod tests {
 
 impl Inode for VirtioFsInode {
     fn size(&self) -> usize {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage()
+            && let Ok(metadata) = stage.lock().metadata(self.ino())
+        {
+            return metadata.size;
+        }
         self.size()
     }
 
     fn resize(&self, _self_dentry: &Dentry, new_size: usize) -> Result<()> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().resize_baseline(self, new_size);
+        }
         if self.type_() != InodeType::File {
             return_errno_with_message!(Errno::EISDIR, "resize on non-regular file");
         }
@@ -338,11 +365,19 @@ impl Inode for VirtioFsInode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().metadata(self.ino());
+        }
         self.revalidate_attr(None)?;
-        Ok(self.inner.read().metadata)
+        Ok(self.cached_metadata())
     }
 
     fn open_metadata(&self, open: Option<&dyn PerOpenFileOps>) -> Result<Metadata> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().metadata(self.ino());
+        }
         if let Some(fh) = open
             .and_then(|open| (open as &dyn Any).downcast_ref::<super::file::VirtioFsFile>())
             .and_then(super::file::VirtioFsFile::lower_handle)
@@ -430,6 +465,9 @@ impl Inode for VirtioFsInode {
         if !self.type_.is_regular_file() {
             return None;
         }
+        if let Some(pages) = self.wal_pages.get() {
+            return Some(pages.lock().vmo());
+        }
         self.expose_page_cache().ok()
     }
 
@@ -439,6 +477,21 @@ impl Inode for VirtioFsInode {
         access_mode: AccessMode,
         status_flags: StatusFlags,
     ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if self.type_ == InodeType::Dir {
+                // Use inode readdir and the per-fd VFS cursor.
+                return None;
+            }
+            if status_flags
+                .intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC)
+            {
+                return Some(Err(Error::new(Errno::EOPNOTSUPP)));
+            }
+            if access_mode.is_writable() && !stage.lock().can_write_baseline(self.ino()) {
+                return Some(Err(Error::new(Errno::EROFS)));
+            }
+        }
         match self.type_ {
             InodeType::File => Some(self.open_file(access_mode, status_flags)),
             InodeType::Dir => Some(self.open_directory(access_mode, status_flags)),
@@ -451,15 +504,30 @@ impl Inode for VirtioFsInode {
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
-        self.lookup_observed(name).map(|(inode, _)| inode)
+        match self.lookup_observed(name)? {
+            LookupObservation::Present(inode, _) => Ok(inode),
+            LookupObservation::AbsentUntil(_) => Err(Error::new(Errno::ENOENT)),
+        }
     }
 
-    fn lookup_observed(&self, name: &str) -> Result<(Arc<dyn Inode>, Option<Metadata>)> {
+    fn lookup_observed(&self, name: &str) -> Result<LookupObservation> {
         let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let stage = stage.lock();
+            let inode = stage.lookup(self.ino(), name)?;
+            let metadata = stage.metadata(inode.ino())?;
+            return Ok(LookupObservation::Present(inode, Some(metadata)));
+        }
         let (lookup_reply, request_attr_version) = fs.dir_index().lookup(self.nodeid(), name)?;
 
+        if lookup_reply.nodeid().as_u64() == 0 {
+            return Ok(LookupObservation::AbsentUntil(valid_until(
+                lookup_reply.entry_valid(),
+                lookup_reply.entry_valid_nsec(),
+            )));
+        }
         let (inode, observed) = fs.lookup_inode_observed(lookup_reply, request_attr_version)?;
-        Ok((inode, observed))
+        Ok(LookupObservation::Present(inode, observed))
     }
 
     fn create(
@@ -470,6 +538,12 @@ impl Inode for VirtioFsInode {
         mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
         let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if type_ != InodeType::File {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            return stage.lock().create(&fs, self.ino(), name, mode);
+        }
         let parent_nodeid = self.nodeid();
         let create_reply = match type_ {
             InodeType::File => fs.session().do_fuse_op(
@@ -515,6 +589,10 @@ impl Inode for VirtioFsInode {
         flags: StatusFlags,
     ) -> Option<Result<(Arc<dyn Inode>, Box<dyn PerOpenFileOps>)>> {
         let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            // Use the ordinary VFS create path, not remote open handles.
+            return None;
+        }
         let wire_flags =
             access as u32 | flags.bits() | (CreationFlags::O_CREAT | CreationFlags::O_EXCL).bits();
         let mode = InodeType::File as u32 | u32::from(mode.bits());
@@ -565,6 +643,9 @@ impl Inode for VirtioFsInode {
         _mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
         let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         let child = {
             let entry_reply = fs
                 .session()
@@ -577,6 +658,9 @@ impl Inode for VirtioFsInode {
     }
 
     fn link(&self, _self_dentry: &Dentry, old_dentry: &Dentry, name: &str) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         let old = old_dentry.inode().downcast_ref::<VirtioFsInode>().unwrap();
 
         let fs = self.fs_ref();
@@ -597,6 +681,9 @@ impl Inode for VirtioFsInode {
     fn unlink(&self, child_dentry: &Dentry) -> Result<()> {
         let fs = self.fs_ref();
         let name = child_dentry.name();
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().unlink(self.ino(), &name);
+        }
         let child = child_dentry
             .inode()
             .downcast_ref::<VirtioFsInode>()
@@ -613,6 +700,9 @@ impl Inode for VirtioFsInode {
 
     fn rmdir(&self, child_dentry: &Dentry) -> Result<()> {
         let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         let name = child_dentry.name();
         let child = child_dentry
             .inode()
@@ -647,6 +737,23 @@ impl Inode for VirtioFsInode {
             .inode()
             .downcast_ref::<VirtioFsInode>()
             .unwrap();
+        let fs = self.fs_ref();
+        let new_fs = new_dir_inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if !Arc::ptr_eq(&fs, &new_fs) {
+                return_errno!(Errno::EXDEV);
+            }
+            return stage.lock().rename(
+                self.ino(),
+                &old_child_dentry.name(),
+                new_dir_inode.ino(),
+                new_name,
+                mode == RenameMode::Replace,
+            );
+        }
+        if new_fs.wal_stage().is_some() {
+            return_errno!(Errno::EXDEV);
+        }
         let old_inode = old_child_dentry
             .inode()
             .downcast_ref::<VirtioFsInode>()
@@ -654,8 +761,6 @@ impl Inode for VirtioFsInode {
         let replaced_inode =
             replaced_inode.map(|inode| inode.downcast_ref::<VirtioFsInode>().unwrap());
         let old_name = old_child_dentry.name();
-
-        let fs = self.fs_ref();
 
         // TODO: Invalidate the stale positive dentry for `old_name`
         // when encountering `ENOENT` once the rename interface can
@@ -678,6 +783,11 @@ impl Inode for VirtioFsInode {
     }
 
     fn sync(&self, _mode: SyncMode) -> Result<()> {
+        if self.type_ == InodeType::Dir
+            && let Some(stage) = self.fs_ref().wal_stage()
+        {
+            return stage.lock().sync_file();
+        }
         let mut inner = self.inner.write();
         let Some(page_cache) = inner.writeback_cache() else {
             return Ok(());
@@ -703,6 +813,23 @@ impl Inode for VirtioFsInode {
         }
     }
 
+    fn confirms_mountpoint(&self, name: &str, child: &dyn Inode) -> bool {
+        let fs = self.fs_ref();
+        let Some(child) = child.downcast_ref::<Self>() else {
+            return false;
+        };
+        self.nodeid() == FUSE_ROOT_ID
+            && fs.session().can_check_mountpoint()
+            && child.type_ == InodeType::Dir
+            && fs
+                .session()
+                .do_fuse_op(
+                    child.nodeid(),
+                    aster_fuse::ops::lookup::CheckMountpointOperation::new(name),
+                )
+                .is_ok()
+    }
+
     fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
         self.revalidate_exists_observed(name, child).is_some()
     }
@@ -712,6 +839,12 @@ impl Inode for VirtioFsInode {
         name: &str,
         child: &dyn Inode,
     ) -> Option<Option<Metadata>> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let stage = stage.lock();
+            let current = stage.lookup(self.ino(), name).ok()?;
+            return (current.ino() == child.ino()).then(|| stage.metadata(child.ino()).ok());
+        }
         let child = child.downcast_ref::<VirtioFsInode>()?;
         child.revalidate_lookup(self.nodeid(), name).ok()
     }
@@ -731,9 +864,15 @@ impl Inode for VirtioFsInode {
                 .is_some_and(|inner| inner.page_cache.is_none())
     }
 
-    fn revalidate_absent(&self, _name: &str) -> bool {
-        // FIXME: FUSE negative-entry caching is not implemented yet.
-        // Force a fresh `FUSE_LOOKUP` for each negative lookup.
+    fn revalidate_absent(&self, name: &str) -> bool {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return stage
+                .lock()
+                .lookup(self.ino(), name)
+                .is_err_and(|err| err.error() == Errno::ENOENT);
+        }
+        // A plain ENOENT reply grants no validity interval.
         false
     }
 
@@ -793,19 +932,10 @@ impl FileOps for VirtioFsInode {
 
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         let fs = self.fs_ref();
-        let open_out = fs
-            .session()
-            .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
-
-        let dir_handle = VirtioFsOpenHandle::new(
-            open_out.fh(),
-            self.nodeid(),
-            AccessMode::O_RDONLY,
-            StatusFlags::empty(),
-            open_out.open_flags(),
-            self.fs.clone(),
-            ReleaseOptions::new(ReleaseKind::Directory, ReleaseFlags::empty()),
-        );
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().readdir(self.ino(), offset, visitor);
+        }
+        let dir_handle = self.open_directory_handle(AccessMode::O_RDONLY, StatusFlags::empty())?;
 
         if !dir_handle
             .open_flags()

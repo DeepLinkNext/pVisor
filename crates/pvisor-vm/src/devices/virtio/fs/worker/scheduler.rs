@@ -254,7 +254,9 @@ impl Runtime {
             return false;
         };
         if header.opcode != Opcode::Getattr as u32
-            && (getattr_only || header.opcode != Opcode::Lookup as u32)
+            && (getattr_only
+                || (header.opcode != Opcode::Lookup as u32
+                    && header.opcode != Opcode::CheckMountpoint as u32))
         {
             ring.undo_pop();
             return false;

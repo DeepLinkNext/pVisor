@@ -367,6 +367,8 @@ pub enum MappableObject<'a> {
     Vmo(Arc<Vmo>),
     /// The read-only, fixed-EOF backing of this open description, not the namespace inode.
     ImmutableFile(Arc<Vmo>),
+    /// A private COW mapping of inode pages whose EOF follows file truncation.
+    PrivateFile(Arc<Vmo>),
     /// A device mapping.
     Device(&'a dyn Mappable),
 }

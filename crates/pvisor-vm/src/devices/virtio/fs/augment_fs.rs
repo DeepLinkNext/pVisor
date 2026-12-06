@@ -311,6 +311,24 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         self.inner.syncfs(ctx)
     }
 
+    fn read_immutable_file(&self, ctx: Context, inode: Inode, size: usize) -> io::Result<Vec<u8>> {
+        if self.is_virtual(inode) {
+            return Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS));
+        }
+        self.inner.read_immutable_file(ctx, inode, size)
+    }
+
+    fn check_mountpoint(&self, inode: Inode, name: &CStr) -> io::Result<()> {
+        let names = self.name_to_inode.read().unwrap();
+        if names
+            .get(&fuse::ROOT_ID)
+            .is_some_and(|entries| entries.contains_key(name))
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        self.inner.check_mountpoint(inode, name)
+    }
+
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let found = self.virtual_lookup(&self.name_to_inode.read().unwrap(), parent, name);
         if let Some((entry, one_shot)) = found {

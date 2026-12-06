@@ -129,6 +129,12 @@ decoded from the bounded kernel mount table; a failure on one mount does not
 skip tries to drain the others. The host stage must be consumed after this
 completion boundary, rather than after a guest close or a host-queue drain.
 
+The RNGK diagnostic mount `pvisor-wal-stage` uses a volatile WAL. In
+immediate mode PID 1 skips its unsupported persistence barrier. With
+`PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION,checkpoint`, PID 1
+calls `syncfs` before reporting exit. This publishes outstanding frames to
+the host window. The host receiver validates and materializes them separately.
+
 ## Private temporary filesystem
 
 `GuestConfig.temporary_filesystem` optionally requests a tmpfs before the workload starts. The contract is independent of CPU architecture:

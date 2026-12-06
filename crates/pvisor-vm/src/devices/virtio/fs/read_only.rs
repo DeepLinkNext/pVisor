@@ -54,7 +54,10 @@ fn read_only_open_flags(flags: u32) -> io::Result<u32> {
 }
 
 pub struct PassthroughFsRo {
+    #[cfg(target_os = "macos")]
+    ahead: Option<super::macos::read_ahead::ReadAhead>,
     inner: PassthroughFs,
+    keep_file_pages: bool,
     #[cfg(target_os = "linux")]
     dax: Option<super::dax::ReadOnlyDax>,
 }
@@ -62,11 +65,22 @@ pub struct PassthroughFsRo {
 impl PassthroughFsRo {
     pub fn new(cfg: passthrough::Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<Self> {
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            ahead: None,
+            keep_file_pages: cfg.cache_policy == passthrough::CachePolicy::ImmutableFiles,
             inner: PassthroughFs::new(cfg, inode_alloc)?,
             #[cfg(target_os = "linux")]
             dax: None,
         })
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_immutable_reads(mut self, negotiated: bool) -> Self {
+        if negotiated && self.keep_file_pages {
+            self.ahead = Some(Default::default());
+        }
+        self
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn enable_dax(
         &mut self,
@@ -112,6 +126,10 @@ impl FileSystem for PassthroughFsRo {
                 "read-only filesystem type mismatch",
             ));
         };
+        #[cfg(target_os = "macos")]
+        if let Some(ahead) = &self.ahead {
+            ahead.clear();
+        }
         self.inner.restore_state(inner)
     }
 
@@ -139,6 +157,10 @@ impl FileSystem for PassthroughFsRo {
                 log::error!("clear DAX window: {error}");
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(ahead) = &self.ahead {
+            ahead.clear();
+        }
         self.inner.destroy()
     }
 
@@ -153,10 +175,18 @@ impl FileSystem for PassthroughFsRo {
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
+        #[cfg(target_os = "macos")]
+        if let Some(ahead) = &self.ahead {
+            ahead.forget(std::iter::once(inode));
+        }
         self.inner.forget(ctx, inode, count)
     }
 
     fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
+        #[cfg(target_os = "macos")]
+        if let Some(ahead) = &self.ahead {
+            ahead.forget(requests.iter().map(|r| r.0));
+        }
         self.inner.batch_forget(ctx, requests)
     }
 
@@ -167,6 +197,17 @@ impl FileSystem for PassthroughFsRo {
         handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
         self.inner.getattr(ctx, inode, handle)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_immutable_file(&self, ctx: Context, inode: Inode, size: usize) -> io::Result<Vec<u8>> {
+        let ahead = self
+            .ahead
+            .as_ref()
+            .ok_or_else(|| io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))?;
+        ahead.read(ctx.uid, ctx.gid, inode, size, |node, len| {
+            self.inner.read_immutable_file_data(node, len)
+        })
     }
 
     fn readlink(&self, ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
@@ -181,7 +222,11 @@ impl FileSystem for PassthroughFsRo {
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let ro_flags = read_only_open_flags(flags)?;
-        self.inner.open(ctx, inode, kill_priv, ro_flags)
+        let (handle, mut options) = self.inner.open(ctx, inode, kill_priv, ro_flags)?;
+        if self.keep_file_pages {
+            options |= OpenOptions::KEEP_CACHE;
+        }
+        Ok((handle, options))
     }
 
     fn read<W: io::Write + ZeroCopyWriter>(
@@ -285,11 +330,30 @@ impl FileSystem for PassthroughFsRo {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
+        #[cfg(target_os = "macos")]
+        let mut files = Vec::new();
         self.inner
             .readdirplus(ctx, inode, handle, size, offset, |dir, mut entry| {
                 entry.attr_flags |= self.dax_attr_flags(&entry.attr);
-                add_entry(dir, entry)
-            })
+                #[cfg(target_os = "macos")]
+                let item = (self.ahead.is_some()
+                    && dir.type_ == libc::DT_REG as u32
+                    && (1..=i64::from(fuse::IMMUTABLE_READ_BYTES)).contains(&entry.attr.st_size))
+                .then(|| (dir.name.to_vec(), entry.inode, entry.attr.st_size as usize));
+                let n = add_entry(dir, entry)?;
+                #[cfg(target_os = "macos")]
+                if n > 0 {
+                    if let Some(item) = item {
+                        files.push(item);
+                    }
+                }
+                Ok(n)
+            })?;
+        #[cfg(target_os = "macos")]
+        if let Some(ahead) = &self.ahead {
+            ahead.register(files);
+        }
+        Ok(())
     }
 
     fn fsyncdir(
@@ -570,7 +634,49 @@ impl FileSystem for PassthroughFsRo {
 
 #[cfg(test)]
 mod tests {
-    use super::read_only_open_flags;
+    use super::{passthrough::CachePolicy, read_only_open_flags};
+
+    #[rstest::rstest]
+    #[case::live(CachePolicy::Auto, false)]
+    #[case::immutable(CachePolicy::ImmutableFiles, true)]
+    fn file_reopen_policy(#[case] policy: CachePolicy, #[case] keep: bool) {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("tool"), b"tool").unwrap();
+        let share = PassthroughFsRo::new(
+            passthrough::Config {
+                root_dir: directory.path().to_str().unwrap().to_owned(),
+                cache_policy: policy,
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        share.init(FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: 0,
+        };
+        let inode = share.lookup(ctx, fuse::ROOT_ID, c"tool").unwrap().inode;
+        for _ in 0..2 {
+            let (fh, opts) = share.open(ctx, inode, false, 0).unwrap();
+            assert_eq!(opts.contains(OpenOptions::KEEP_CACHE), keep);
+            share
+                .release(ctx, inode, 0, fh.unwrap(), false, false, None)
+                .unwrap();
+        }
+        assert_eq!(
+            share
+                .open(ctx, inode, false, libc::O_RDWR as u32)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        let (fh, opts) = share.opendir(ctx, fuse::ROOT_ID, 0).unwrap();
+        assert!(!opts.intersects(OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR));
+        share.releasedir(ctx, fuse::ROOT_ID, 0, fh.unwrap()).unwrap();
+    }
 
     #[test]
     fn read_only_open_flags_allow_append() {

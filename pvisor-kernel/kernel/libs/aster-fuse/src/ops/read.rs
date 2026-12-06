@@ -60,12 +60,24 @@ bitflags! {
 }
 
 pub struct ReadOperation {
+    opcode: FuseOpcode,
     read_req: ReadReq,
 }
 
 impl ReadOperation {
     pub fn new(read_req: ReadReq) -> Self {
-        Self { read_req }
+        Self {
+            opcode: FuseOpcode::Read,
+            read_req,
+        }
+    }
+
+    /// Requests a checked read-only open and a complete file in one reply.
+    pub fn immutable_file(size: u32) -> Self {
+        Self {
+            opcode: FuseOpcode::ReadImmutableFile,
+            read_req: ReadReq::new(FuseFileHandle::new(0), 0, size, 0),
+        }
     }
 }
 
@@ -73,7 +85,7 @@ impl FuseOperation for ReadOperation {
     type Output = usize;
 
     fn opcode(&self) -> FuseOpcode {
-        FuseOpcode::Read
+        self.opcode
     }
 
     fn body_len(&self) -> usize {

@@ -121,26 +121,35 @@ fn read_cstring_vec(
 
     let mut res = Vec::new();
     let mut read_addr = array_ptr;
-
+    let mut pointers = [0usize; 16];
     let user_space = ctx.user_space();
-    for _ in 0..max_string_number {
-        let cstring_ptr = user_space.read_val::<usize>(read_addr)?;
-        read_addr += 8;
-
-        if cstring_ptr == 0 {
-            return Ok(res);
+    while res.len() < max_string_number {
+        // Only a required, unaligned pointer may span two pages.
+        let page_slots = (PAGE_SIZE - read_addr % PAGE_SIZE) / size_of::<Vaddr>();
+        let count = page_slots
+            .max(1)
+            .min(pointers.len())
+            .min(max_string_number - res.len());
+        user_space.read_slice(read_addr, &mut pointers[..count])?;
+        for &ptr in &pointers[..count] {
+            if ptr == 0 {
+                return Ok(res);
+            }
+            let cstring = user_space
+                .read_cstring(ptr, max_string_len)
+                .map_err(|err| {
+                    if err.error() == Errno::ENAMETOOLONG {
+                        Error::with_message(
+                            Errno::E2BIG,
+                            "there are too many bytes in the argument",
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+            res.push(cstring);
         }
-
-        let cstring = user_space
-            .read_cstring(cstring_ptr, max_string_len)
-            .map_err(|err| {
-                if err.error() == Errno::ENAMETOOLONG {
-                    Error::with_message(Errno::E2BIG, "there are too many bytes in the argument")
-                } else {
-                    err
-                }
-            })?;
-        res.push(cstring);
+        read_addr += count * size_of::<Vaddr>();
     }
 
     return_errno_with_message!(Errno::E2BIG, "there are too many arguments");

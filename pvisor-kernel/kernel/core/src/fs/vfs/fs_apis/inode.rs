@@ -17,7 +17,8 @@ use crate::{
     device::{Device, DeviceType},
     fs::{
         file::{
-            AccessMode, InodeMode, InodeType, PerOpenFileOps, Permission, StatusFlags, SyncMode,
+            AccessMode, InodeMode, InodeType, MappableObject, PerOpenFileOps, Permission,
+            StatusFlags, SyncMode,
         },
         utils::DirentVisitor,
         vfs::path::{Dentry, Path},
@@ -31,8 +32,14 @@ use crate::{
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
     util::read_segments,
-    vm::page_cache::Vmo,
+    vm::{page_cache::Vmo, vmar::FileMmapRequest},
 };
+
+/// A filesystem lookup may grant a name-specific absence deadline on the monotonic clock.
+pub(crate) enum LookupObservation {
+    Present(Arc<dyn Inode>, Option<Metadata>),
+    AbsentUntil(Duration),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metadata {
@@ -464,6 +471,13 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         None
     }
 
+    /// Selects the backing for a memory mapping made without per-open state.
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        self.page_cache()
+            .map(MappableObject::Vmo)
+            .ok_or_else(|| Error::with_message(Errno::ENODEV, "the file is not mappable"))
+    }
+
     /// Creates a child inode.
     ///
     /// Use [`Inode::create_symlink`] to create symbolic links and
@@ -552,8 +566,8 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     }
 
     /// Looks up a child and returns attributes obtained by that lookup, if any.
-    fn lookup_observed(&self, name: &str) -> Result<(Arc<dyn Inode>, Option<Metadata>)> {
-        Ok((self.lookup(name)?, None))
+    fn lookup_observed(&self, name: &str) -> Result<LookupObservation> {
+        Ok(LookupObservation::Present(self.lookup(name)?, None))
     }
 
     /// Renames or moves a child entry, optionally replacing an existing inode.
@@ -612,6 +626,11 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Otherwise, the return value is considered garbage.
     fn revalidate_exists(&self, _name: &str, _child: &dyn Inode) -> bool {
         true
+    }
+
+    /// Confirms a cached directory binding before crossing into a mounted filesystem.
+    fn confirms_mountpoint(&self, _name: &str, _child: &dyn Inode) -> bool {
+        false
     }
 
     /// Returns `None` for an invalid child; a valid child may carry observed attributes.
@@ -713,6 +732,11 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             return Ok(());
         };
 
+        let dac_override = has_dac_override_capability(&task, posix_thread);
+        if perm == Permission::MAY_EXEC && self.type_() == InodeType::Dir && dac_override {
+            // Directory search with DAC_OVERRIDE is independent of mode and ownership.
+            return Ok(());
+        }
         let creds = posix_thread.credentials();
         let metadata = match observed {
             Some(metadata) => metadata,
@@ -721,7 +745,7 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         let mode = metadata.mode;
 
         // With DAC_OVERRIDE capability, the user can bypass some permission checks.
-        if has_dac_override_capability(&task, posix_thread) {
+        if dac_override {
             if metadata.type_ == InodeType::Dir {
                 // DACs are overridable for directories, including the search permission
                 // even when the directory has no execute bits set.

@@ -92,3 +92,12 @@ path = "src/observer_contract_tests.rs"
 [patch.crates-io]
 fuser = { path = "../../vendor/fuser" }
 hyper = { path = "../../vendor/hyper" }
+
+[[bin]]
+name = "wal-scan-bench"
+path = "../filesystem/wal_scan_bench.rs"
+
+[[bin]]
+name = "wal-scan-driver"
+path = "../filesystem/guest_wal_ram_driver.rs"
+required-features = ["vm-probes"]

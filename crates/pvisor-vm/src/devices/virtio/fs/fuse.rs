@@ -231,6 +231,8 @@ const PVISOR_DATA_OBJECT: u64 = 1 << 44;
 /// guest keeps suid/sgid and mapping-error handling but may omit its
 /// `security.capability` query before writing.
 const PVISOR_SYNC_KILLPRIV: u64 = 1 << 46;
+/// An extended OPEN may append attributes of its opened handle.
+const PVISOR_OPEN_ATTR: u64 = 1 << 47;
 
 /// `ReadIndexOut.flags`: no further directory pages exist.
 pub const READINDEX_COMPLETE: u32 = 1;
@@ -515,6 +517,7 @@ bitflags! {
         /// guest may skip its own `security.capability` query. Only granted
         /// with HANDLE_KILLPRIV_V2 and without writeback.
         const PVISOR_SYNC_KILLPRIV = PVISOR_SYNC_KILLPRIV;
+        const PVISOR_OPEN_ATTR = PVISOR_OPEN_ATTR;
     }
 }
 
@@ -611,6 +614,7 @@ pub const ATTR_SUBMOUNT: u32 = 1;
 
 /// Kill suid and sgid if executable
 pub const OPEN_KILL_SUIDGID: u32 = 1;
+pub const OPEN_PVISOR_WANT_ATTR: u32 = 1 << 31;
 
 // Message definitions follow.  It is safe to implement ByteValued for all of these
 // because they are POD types.
@@ -794,6 +798,10 @@ pub enum Opcode {
     Statx = 52,
     /// Import one directory page into the guest metadata cache.
     ReadIndex = 53,
+    /// Validate a pinned root child by name without acquiring a lookup reference.
+    CheckMountpoint = 0x5056_0001,
+    /// Authorize an open and return a complete single-page immutable file.
+    ReadImmutableFile = 0x5056_0002,
 }
 
 #[repr(u32)]
@@ -998,6 +1006,9 @@ pub struct FlushIn {
     pub lock_owner: u64,
 }
 unsafe impl ByteValued for FlushIn {}
+
+/// Maximum payload returned by the negotiated single-page immutable read.
+pub(super) const IMMUTABLE_READ_BYTES: u32 = 4096;
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
