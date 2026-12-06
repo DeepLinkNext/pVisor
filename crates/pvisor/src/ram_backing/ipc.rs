@@ -110,7 +110,14 @@ pub fn serve_shared(
     pool: Arc<Mutex<super::shared::SharedPool>>,
     max_references: usize,
 ) -> io::Result<()> {
-    serve_inner(stream, Owner::Shared(pool), max_references)
+    serve_inner(
+        stream,
+        Owner::Shared {
+            pool,
+            mapped_count: None,
+        },
+        max_references,
+    )
 }
 
 /// Serve immutable compressed objects to authorized Linux clients. Outstanding
@@ -128,7 +135,10 @@ pub fn serve_sealed(
 enum Owner {
     Compressed(Arc<Mutex<CompressedPool>>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Shared(Arc<Mutex<super::shared::SharedPool>>),
+    Shared {
+        pool: Arc<Mutex<super::shared::SharedPool>>,
+        mapped_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    },
     #[cfg(target_os = "linux")]
     Sealed(Arc<Mutex<super::sealed::SealedPool>>),
 }
@@ -215,7 +225,7 @@ impl Owner {
         match self {
             Self::Compressed(_) => false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(_) => true,
+            Self::Shared { .. } => true,
             #[cfg(target_os = "linux")]
             Self::Sealed(_) => false,
         }
@@ -237,7 +247,7 @@ impl Owner {
                 .intern(bytes)
                 .map(Reference::Compressed),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, .. } => {
                 // Duplicate publication is optional: on contention keep the VM's
                 // original page instead of queueing another scan behind the owner.
                 // No reference or slot has been created when this rejection returns.
@@ -294,7 +304,7 @@ impl Owner {
                 Ok(())
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, .. } => {
                 let mut pool = timed_pool_lock(pool, "collect")?;
                 if let Some(id) = id {
                     pool.collect_one(id)
@@ -316,7 +326,14 @@ impl Owner {
                 Ok((pool.encoded_bytes() as u64, pool.object_count() as u64))
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, mapped_count } => {
+                if let Some(count) = mapped_count {
+                    if pool.is_poisoned() {
+                        return Err(io::Error::other("pool poisoned"));
+                    }
+                    let objects = count.load(std::sync::atomic::Ordering::Relaxed) as u64;
+                    return Ok((objects * super::shared::PAGE as u64, objects));
+                }
                 let pool = timed_pool_lock(pool, "stats")?;
                 Ok((pool.payload_bytes() as u64, pool.object_count() as u64))
             }
@@ -368,7 +385,7 @@ fn timed_pool_lock<'a, T>(
         operation,
     })
 }
-fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io::Result<()> {
+fn serve_inner(mut stream: UnixStream, mut pool: Owner, max_references: usize) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let peer = if pool.is_shared() || pool.is_sealed() {
         Some(super::shared::peer_pidfd(&stream)?)
@@ -463,11 +480,13 @@ fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io
                 }
                 MAPPING => {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if let Owner::Shared(owner) = &pool {
-                        let file = owner
-                            .lock()
-                            .map_err(|_| io::Error::other("pool poisoned"))?
-                            .readonly_file();
+                    if let Owner::Shared { pool, mapped_count } = &mut pool {
+                        let file = {
+                            let owner =
+                                pool.lock().map_err(|_| io::Error::other("pool poisoned"))?;
+                            *mapped_count = Some(owner.published_objects());
+                            owner.readonly_file()
+                        };
                         stream.write_all(&[0])?;
                         send_mapping_fd(&stream, file.as_raw_fd())?;
                         continue;
@@ -514,17 +533,18 @@ fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io
                         .count() as u64;
                     let (payload, objects) = pool.stats()?;
                     let values = [payload, objects, references.len() as u64, cross_session];
-                    stream.write_all(&[0])?;
-                    for value in values {
-                        stream.write_all(&value.to_le_bytes())?;
+                    let mut reply = [0; 33];
+                    for (out, value) in reply[1..].chunks_exact_mut(8).zip(values) {
+                        out.copy_from_slice(&value.to_le_bytes());
                     }
+                    stream.write_all(&reply)?;
                 }
                 _ => return Err(invalid("unknown pool operation")),
             }
         }
     })();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Owner::Shared(owner) = &pool {
+    if let Owner::Shared { pool: owner, .. } = &pool {
         // Only cleanup passes serialize here; this gate never blocks live RPCs.
         // Preserve one rotation's scope while releasing the shared pool between
         // bounded batches. Concurrent publication may evict candidates, but cannot
@@ -989,6 +1009,42 @@ impl PoolClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mapped_stats_progress_while_owner_is_locked() {
+        use super::super::shared::{PAGE, SharedPool};
+        let pool = Arc::new(Mutex::new(SharedPool::new(PAGE * 2, 2).unwrap()));
+        let (socket, server) = UnixStream::pair().unwrap();
+        let owner = pool.clone();
+        let worker = std::thread::spawn(move || serve_shared(server, owner, 8));
+        let mut client = PoolClient::new(socket, Duration::from_secs(2)).unwrap();
+        client.enable_shared_mapping().unwrap();
+        let reference = client.put(&[7; PAGE]).unwrap();
+        {
+            let mut locked = pool.lock().unwrap();
+            let other = locked.intern(&[8; PAGE]).unwrap();
+            let both = client.stats().unwrap();
+            assert_eq!((both.objects, both.encoded_bytes), (2, 2 * PAGE as u64));
+            assert_eq!(
+                (both.session_references, both.cross_session_objects),
+                (1, 0)
+            );
+            let id = other.id();
+            drop(other);
+            locked.collect_one(id).unwrap();
+            let one = client.stats().unwrap();
+            assert_eq!((one.objects, one.encoded_bytes), (1, PAGE as u64));
+        }
+        client.release(reference).unwrap();
+        let empty = client.stats().unwrap();
+        assert_eq!(
+            (empty.objects, empty.encoded_bytes, empty.session_references),
+            (0, 0, 0)
+        );
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn busy_duplicate_rejects_without_poisoning_existing_reference() {
