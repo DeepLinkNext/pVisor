@@ -10,6 +10,8 @@ mod virtio_ports;
 
 use device_id::DeviceId;
 pub(crate) use mem::{getrandom, geturandom};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use mem::{publish_wal_frame, wal_stage_ids};
 pub(crate) use pty::{PtyMaster, PtySlave, new_pty_pair};
 pub(crate) use registry::lookup;
 

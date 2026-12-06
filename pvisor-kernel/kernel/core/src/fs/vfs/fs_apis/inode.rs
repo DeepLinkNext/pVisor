@@ -17,7 +17,8 @@ use crate::{
     device::{Device, DeviceType},
     fs::{
         file::{
-            AccessMode, InodeMode, InodeType, PerOpenFileOps, Permission, StatusFlags, SyncMode,
+            AccessMode, InodeMode, InodeType, MappableObject, PerOpenFileOps, Permission,
+            StatusFlags, SyncMode,
         },
         utils::DirentVisitor,
         vfs::path::{Dentry, Path},
@@ -31,7 +32,7 @@ use crate::{
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
     util::read_segments,
-    vm::page_cache::Vmo,
+    vm::{page_cache::Vmo, vmar::FileMmapRequest},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -462,6 +463,13 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Returns the inode's page cache, if it has one.
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         None
+    }
+
+    /// Selects the backing for a memory mapping made without per-open state.
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        self.page_cache()
+            .map(MappableObject::Vmo)
+            .ok_or_else(|| Error::with_message(Errno::ENODEV, "the file is not mappable"))
     }
 
     /// Creates a child inode.

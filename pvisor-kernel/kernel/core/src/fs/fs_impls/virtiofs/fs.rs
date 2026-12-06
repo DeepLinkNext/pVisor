@@ -15,6 +15,7 @@ use super::{
     data_object::LowerObjects,
     dir_index::DirIndex,
     inode::{InodeCache, VirtioFsInode},
+    wal_stage::{self, WalStage},
 };
 use crate::{
     fs::{
@@ -87,6 +88,7 @@ pub(super) struct VirtioFs {
     dir_index: DirIndex,
     inode_cache: InodeCache,
     lower_objects: spin::Once<Mutex<LowerObjects>>,
+    wal_stage: spin::Once<Mutex<WalStage>>,
     pending_forgets: Mutex<PendingForgets>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
 }
@@ -118,7 +120,8 @@ impl PendingForgets {
 
 impl VirtioFs {
     fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
-        let session = FuseSession::new(device)
+        let wal_ids = (tag == wal_stage::TAG).then(wal_stage::ids).flatten();
+        let session = FuseSession::new(device, wal_ids.is_some())
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
 
         let anon_device_id =
@@ -139,7 +142,7 @@ impl VirtioFs {
             )),
         )?;
 
-        Ok(Arc::new_cyclic(|weak_fs| {
+        let fs = Arc::new_cyclic(|weak_fs| {
             let root = VirtioFsInode::new_root(
                 root_attr,
                 weak_fs.clone(),
@@ -156,10 +159,20 @@ impl VirtioFs {
                 session,
                 inode_cache,
                 lower_objects: spin::Once::new(),
+                wal_stage: spin::Once::new(),
                 pending_forgets: Mutex::new(PendingForgets::default()),
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
-        }))
+        });
+        if let Some(ids) = wal_ids {
+            let stage = WalStage::load(&fs, &fs.root, ids)?;
+            fs.wal_stage.call_once(|| Mutex::new(stage));
+        }
+        Ok(fs)
+    }
+
+    pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
+        self.wal_stage.get()
     }
 
     pub(super) fn session(&self) -> &Arc<FuseSession> {
@@ -255,6 +268,9 @@ impl FileSystem for VirtioFs {
     }
 
     fn sync(&self) -> Result<()> {
+        if self.wal_stage.get().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not
             // an acknowledgement of durable host state.

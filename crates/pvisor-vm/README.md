@@ -2270,6 +2270,26 @@ interrupt. The client waits up to five seconds for the listener's offer;
 missing or already paired offers fail startup without a notification fallback.
 Shared ring requires the in-kernel irqchip and no DAX/device memory windows.
 
+#### Guest WAL window diagnostic
+
+On Linux x86_64/KVM with RNGK, `PVISOR_DIAG_NATIVE_WAL_WINDOW` names a fresh,
+zero-filled, writable memfd of `4096 + 1048576` bytes, sealed against growing,
+shrinking and adding seals. Keep it private to one VM and its read-only
+observer. The VMM maps it at 4 GiB without scanning guest RAM. This window
+cannot coexist with the direct ring, caller-backed RAM, a virtio-fs device
+window, or the snapshot profile. It is volatile and is not a workspace mount
+or a durability API.
+
+`PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION` additionally enrolls one
+`pvisor-wal-stage` read-only host share as an RNGK namespace experiment. Use
+a frozen tree of directories and regular files without hard links. Mount the
+guest view without `MS_RDONLY` so namespace mutations can run in RNGK;
+physical file contents remain read-only. The guest's WAL producer is the
+VFS adapter in this mode, so `/dev/pvisor-wal` is not exposed. Do not reuse
+the backing or change the baseline during the session.
+The switch does not start a production stage writer or change the writeback
+contract of ordinary shares.
+
 ### Framed virtio-net transport
 
 The connected stream is configured with `O_NONBLOCK` before the backend is

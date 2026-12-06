@@ -129,6 +129,11 @@ decoded from the bounded kernel mount table; a failure on one mount does not
 skip tries to drain the others. The host stage must be consumed after this
 completion boundary, rather than after a guest close or a host-queue drain.
 
+The explicitly configured volatile RNGK WAL diagnostic is an exception:
+PID 1 does not request persistence from its `pvisor-wal-stage` mount.
+Other virtio-fs mounts still synchronize before exit. Applications cannot
+use `syncfs` on the diagnostic mount to claim durable WAL contents.
+
 ## Private temporary filesystem
 
 `GuestConfig.temporary_filesystem` optionally requests a tmpfs before the workload starts. The contract is independent of CPU architecture:

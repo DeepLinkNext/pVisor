@@ -130,6 +130,18 @@ impl FileOps for VirtioFsFile {
         status_flags: StatusFlags,
     ) -> Result<usize> {
         let fh = self.open_handle.fh();
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if status_flags.contains(StatusFlags::O_DIRECT) {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            let mut stage = stage.lock();
+            if let Some(object) = stage.copied_object(self.inode.ino()) {
+                return read_segments(writers, |done, writer| {
+                    stage.read_baseline(&self.inode, fh, object, offset + done, writer)
+                });
+            }
+        }
         if !status_flags.contains(StatusFlags::O_DIRECT) {
             match &self.cache_policy {
                 CachePolicy::Lower(object) => return object.read_at(offset, writers),
@@ -151,6 +163,21 @@ impl FileOps for VirtioFsFile {
         status_flags: StatusFlags,
     ) -> Result<usize> {
         let fh = self.open_handle.fh();
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if status_flags
+                .intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC)
+            {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            return stage.lock().write_baseline(
+                &self.inode,
+                fh,
+                offset,
+                status_flags.contains(StatusFlags::O_APPEND),
+                reader,
+            );
+        }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
         let write_offset = if status_flags.contains(StatusFlags::O_APPEND) {
@@ -179,6 +206,26 @@ impl FileOps for VirtioFsFile {
 
 impl PerOpenFileOps for VirtioFsFile {
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            if request.is_shared() {
+                return_errno!(Errno::ENODEV);
+            }
+            let mut stage = stage.lock();
+            if let Some(object) = stage.copied_object(self.inode.ino()) {
+                return Ok(MappableObject::ImmutableFile(stage.snapshot_baseline(
+                    &self.inode,
+                    self.open_handle.fh(),
+                    object,
+                )?));
+            }
+            drop(stage);
+            let vmo = match &self.cache_policy {
+                CachePolicy::Lower(object) => object.pages.as_vmo().clone(),
+                _ => self.inode.expose_page_cache()?,
+            };
+            return Ok(MappableObject::ImmutableFile(vmo));
+        }
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(MappableObject::ImmutableFile(object.pages.as_vmo().clone()));
         }
@@ -220,6 +267,10 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn seek_end(&self) -> Result<Option<usize>> {
+        let fs = self.inode.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return Ok(Some(stage.lock().metadata(self.inode.ino())?.size));
+        }
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(Some(object.size()));
         }
@@ -231,6 +282,9 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
+        if self.inode.fs_ref().wal_stage().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         if !matches!(self.cache_policy, CachePolicy::Lower(_)) {
             self.inode.sync(mode)?;
         }

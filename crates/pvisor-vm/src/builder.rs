@@ -387,6 +387,49 @@ impl<B: Backend> Builder<B> {
             )
             .expect("writing to String");
         }
+        let wal_stage = std::env::var("PVISOR_DIAG_NATIVE_WAL_STAGE").ok();
+        if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_STAGE").is_some()
+            && wal_stage.as_deref().is_none_or(|value| {
+                !value.split_once(',').is_some_and(|(baseline, generation)| {
+                    baseline.parse::<u64>().is_ok() && generation.parse::<u64>().is_ok()
+                }) || std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_none()
+                    || !self.resources.fs.iter().any(|fs| {
+                        fs.fs_id == "pvisor-wal-stage"
+                            && fs.read_only
+                            && fs.shared_dir.is_some()
+                    })
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL stage requires baseline,generation, a WAL window and the read-only pvisor-wal-stage share",
+            ));
+        }
+        if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_some() {
+            if !self.resources.rust_native_kernel
+                || !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                || cfg!(any(feature = "tee", feature = "aws-nitro"))
+                || self.resources.snapshot_profile
+                || self.resources.ram_backing.is_some()
+                || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
+                || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "WAL window requires Linux x86_64 RNGK with private RAM and no other shared windows",
+                ));
+            }
+            self.resources.wal_window = Some(crate::vmm::ram::open_diagnostic_window(
+                "PVISOR_DIAG_NATIVE_WAL_WINDOW",
+                crate::vmm::ram::WAL_WINDOW_SIZE,
+            )?);
+            let prolog = command.prolog.get_or_insert_with(String::new);
+            prolog.push_str(" pvisor_wal_window=1");
+            if let Some(stage) = wal_stage {
+                use std::fmt::Write as _;
+                write!(prolog, " pvisor_wal_stage={stage}").unwrap();
+            }
+        }
         if self.resources.rust_native_kernel {
             let prolog = command.prolog.get_or_insert_with(String::new);
             prolog.push_str(" root=/dev/root earlycon");

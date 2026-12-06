@@ -118,3 +118,46 @@ the original fd), repeated reads of the shadow, and staged copy-up with
 selective apply/drop. Raw records and SDK driver:
 `benchmark/.data/rngk-open-attrs/` (`mixed-pairs.json`, `mutable-pairs.json`,
 `*-profile-*/stderr`, and `transition-official/`).
+
+## Run S01 on guest-private files
+
+This diagnostic keeps the same RNGK bundle and explicit mixed-lower SDK
+mount in every arm. Compare the existing shared paths, importing just the
+repository into guest tmpfs, and importing the repository plus Git and its
+ELF loader and three shared libraries. The last arm invokes that same loader
+explicitly with the local library path; it is not a full local rootfs.
+Archives are prepared afresh on the host and streamed through ordinary
+virtio-fs into a dedicated guest tmpfs; `/dev/shm` stays noexec. The repository
+pack was 4,550,258 bytes and the tool pack 9,379,257 bytes.
+
+Nine randomized complete blocks on Linux x86_64/KVM, affinity 0–1,
+2 vCPUs/512 MiB per fresh VM and a 2 CPU/2 GiB/no-swap parent scope.
+All 27 timing VMs passed the three S01 rounds (real Git status and grep,
+exact paths and bytes for 1,024 files), plus the independent host source
+oracle. Source-file digests matched before and after. An earlier batch
+stopped on an interleaved console warning; the table uses only the full
+rerun with a parser that recognizes the machine marker in that case.
+
+| Files in guest tmpfs | Host pack, ms | Guest import, ms | Three S01 rounds, ms | Host start through VM exit, ms |
+| --- | ---: | ---: | ---: | ---: |
+| None | 0 | 0 | 1,447.81 | 1,568.75 |
+| Repository | 125.71 | 28.00 | 374.38 | 642.33 |
+| Repository + Git and libraries | 127.80 | 98.99 | 120.46 | 489.66 |
+
+Each column is independently the median of that clock. The last starts
+before pack creation (or immediately before launch preparation for the
+shared arm) and excludes the post-exit host oracle. Pack creation closes
+the file but does not `fsync`; this is not a durability test.
+
+| Standalone profile VM | `OPEN` | `READ` | `GETATTR` |
+| --- | ---: | ---: | ---: |
+| Shared | 9,323 | 14,732 | 3,452 |
+| Local repository | 36 | 8,550 | 42 |
+| Local repository + Git and libraries | 7 | 2,639 | 17 |
+
+Counters cover the merged device over the entire VM, including boot and
+archive transfer. They are FUSE requests, not VM exits. This read-oriented
+S01 test does not measure exporting changes, WAL durability, or recovery.
+It is not a product configuration or a fresh Firecracker comparison.
+Raw evidence and frozen local harness: `benchmark/.data/rngk-git-local.mVVPXm/`,
+with the accepted per-VM records in `repeat/`.

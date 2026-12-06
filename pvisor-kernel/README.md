@@ -276,6 +276,40 @@ userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
 
+### Volatile WAL window diagnostic
+
+On x86_64, an opt-in VMM window is exposed as `/dev/pvisor-wal` to the guest
+root producer. Positional writes at and above 4096 copy payload into the
+shared window without a virtio request. An eight-byte positional write at
+offset zero publishes the committed payload length after the payload copy.
+The length cannot decrease or exceed 1 MiB, and writes cannot overlap the
+published prefix. The observer validates the log format separately. This
+device does not offer `mmap`, persistence, or VFS namespace integration.
+
+With the separate WAL-stage opt-in, RNGK enrolls the root of one
+`pvisor-wal-stage` virtio-fs share. It imports up to 4,096 directory and
+regular-file entries (no aliases or special files). The import uses
+negotiated `READDIRPLUS` pages to acquire names, attributes and backing
+references together; peers without the feature use ordinary directory
+reads and lookups. Nested lookup, listing, and inode attributes come from
+that guest snapshot after import. A
+successful mutation appends one sealed namespace transaction to the shared
+window without a FUSE mutation. Existing file handles still refer to the
+same immutable host data. File moves between enrolled directories work.
+New regular files support exclusive creation, buffered reads and writes,
+and truncation. Data frames carry an object ID and offset, at most 16 KiB
+at a time; the diagnostic caps writable objects at 256 KiB and reserves a
+bounded aggregate data buffer. Eligible baseline files with the owner write
+bit and no set-ID bits use bounded copy-up through a read-only host handle.
+On write, only partially overwritten pages need baseline reads. Later
+reads fetch missing clean pages; a truncation cannot expose discarded bytes
+again. The WAL records only changed bytes and sizes. Private mappings use
+an immutable baseline or a point-in-time copy of the local object; private
+writes do not enter WAL. Shared mappings, directory mutations and durable
+sync are not supported on this diagnostic mount.
+The ordinary virtio-fs path
+is unchanged for unenrolled mounts.
+
 ### Immutable lower data in the Rust guest
 
 Linux-hosted Rust guests automatically use the

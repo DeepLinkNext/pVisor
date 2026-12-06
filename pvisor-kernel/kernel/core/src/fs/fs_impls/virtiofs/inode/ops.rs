@@ -408,6 +408,15 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
+        if self.fs_ref().wal_stage().is_some() {
+            // The retained host descriptor can only read the frozen baseline.
+            return Ok(Box::new(self.open_bound(
+                inode,
+                AccessMode::O_RDONLY,
+                StatusFlags::empty(),
+                None,
+            )?));
+        }
         let opener = if access_mode == AccessMode::O_RDONLY && status_flags.is_empty() {
             self.fs_ref().session().immutable_open_credentials()
         } else {
@@ -480,11 +489,12 @@ impl VirtioFsInode {
             .contains(FuseOpenFlags::FOPEN_KEEP_CACHE)
         {
             self.invalidate_whole_page_cache()?;
-            if self
-                .fs_ref()
-                .session()
-                .negotiated_flags2()
-                .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
+            let fs = self.fs_ref();
+            if fs.wal_stage().is_none()
+                && fs
+                    .session()
+                    .negotiated_flags2()
+                    .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
             {
                 let accepted = match attributes {
                     Some(attrs) => self
@@ -516,12 +526,21 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
+        let open_handle = self.open_directory_handle(access_mode, status_flags)?;
+        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+    }
+
+    pub(in crate::fs::fs_impls::virtiofs) fn open_directory_handle(
+        &self,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Arc<VirtioFsOpenHandle>> {
         let fs = self.fs_ref();
 
         let open_out = fs
             .session()
             .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
-        let open_handle = VirtioFsOpenHandle::new(
+        Ok(VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -529,9 +548,7 @@ impl VirtioFsInode {
             open_out.open_flags(),
             self.fs.clone(),
             ReleaseOptions::new(ReleaseKind::Directory, ReleaseFlags::empty()),
-        );
-
-        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+        ))
     }
 
     /// Commits an `EntryReply` reply for this cached inode.
@@ -618,6 +635,9 @@ impl VirtioFsInode {
     /// return an error. Failures are logged and the cached metadata is left to be
     /// repaired by a later revalidation.
     pub(super) fn set_time(&self, field: TimeField, time: Duration) {
+        if self.fs_ref().wal_stage().is_some() {
+            return;
+        }
         let setattr_req = match field {
             TimeField::Access => SetattrReq::new(SetattrValid::empty())
                 .set_atime(time.as_secs(), time.subsec_nanos()),
@@ -640,6 +660,9 @@ impl VirtioFsInode {
     /// If the reply loses the attr-version race, only fields selected by the
     /// request's `SetattrValid` mask remain safe to merge into cached metadata.
     pub(super) fn setattr(&self, setattr_req: SetattrReq) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return_errno!(Errno::EROFS);
+        }
         let fs = self.fs_ref();
         let request_attr_version = fs.session().snapshot_attr_version();
         let valid = setattr_req.valid();
@@ -713,6 +736,9 @@ impl VirtioFsInode {
     /// refresh is needed, the supplied FUSE file handle is passed to `GETATTR`
     /// so the server may return handle-specific attributes.
     pub(in virtiofs) fn revalidate_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return Ok(());
+        }
         let now = MonotonicCoarseClock::get().read_time();
         if self.inner.read().is_attr_valid(now) {
             return Ok(());

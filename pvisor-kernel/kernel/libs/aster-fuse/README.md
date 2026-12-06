@@ -11,6 +11,9 @@ The pVisor `READINDEX` extension decodes bounded directory pages. The caller
 owns lookup references from decoded backing records and releases unused
 references with `BATCH_FORGET`. The extension requires pVisor device negotiation
 because its FUSE INIT bit overlaps the standard io_uring capability.
+Standard `READDIRPLUS` shares the aligned-record decoder, but uses opaque
+directory cookies, transfers lookups independently of attribute TTL, and
+does not transfer lookup references for `.` or `..`.
 
 Negotiating `PVISOR_DATA_OBJECT` extends only `OPEN` replies from 16 to 24
 bytes. A qualified read-only open returns a nonzero object ID and a fixed

@@ -33,6 +33,8 @@ use aster_device::{
 use device_id::{DeviceId, MajorId, MinorId};
 use file::MemFile;
 pub(crate) use file::{getrandom, geturandom};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use file::{publish_wal_frame, wal_stage_ids};
 use spin::Once;
 
 use super::{
@@ -56,6 +58,24 @@ pub(super) fn init_in_first_kthread() {
     add_device(MemFile::Random).unwrap();
     add_device(MemFile::Urandom).unwrap();
     add_device(MemFile::Zero).unwrap();
+    #[cfg(target_arch = "x86_64")]
+    if ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "pvisor_wal_window=1")
+    {
+        let result = file::init_wal_window().and_then(|()| {
+            if wal_stage_ids().is_some() {
+                Ok(())
+            } else {
+                add_device(MemFile::Wal)
+            }
+        });
+        if let Err(error) = result {
+            warn!("WAL diagnostic device unavailable: {:?}", error);
+        }
+    }
 }
 
 /// The `mem` class: memory devices such as `/dev/null`.
@@ -69,9 +89,10 @@ impl Class for MemClass {
         // Reference: <https://elixir.bootlin.com/linux/v6.18/source/drivers/char/mem.c#L685-L705>.
         let mode = match dev.payload() {
             MemFile::Full | MemFile::Null | MemFile::Random | MemFile::Urandom | MemFile::Zero => {
-                mkmod!(a+rw)
+                mkmod!(a + rw)
             }
-            MemFile::Kmsg => mkmod!(a+r, u+w),
+            MemFile::Kmsg => mkmod!(a + r, u + w),
+            MemFile::Wal => mkmod!(u + w),
             _ => return None,
         };
         Some(DevNode {

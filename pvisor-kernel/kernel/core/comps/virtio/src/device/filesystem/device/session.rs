@@ -56,8 +56,14 @@ pub struct FuseSession {
 impl FuseSession {
     /// Creates a new FUSE session by performing `FUSE_INIT` negotiation with
     /// the server.
-    pub fn new(device: Arc<FileSystemDevice>) -> Result<Arc<Self>, FuseError> {
-        let requested_flags = Self::init_flags();
+    pub fn new(
+        device: Arc<FileSystemDevice>,
+        bulk_directory_import: bool,
+    ) -> Result<Arc<Self>, FuseError> {
+        let mut requested_flags = Self::init_flags();
+        if bulk_directory_import {
+            requested_flags.insert(FuseInitFlags::DO_READDIRPLUS);
+        }
         let mut requested_flags2 = FuseInitFlags2::empty();
         if device
             .features

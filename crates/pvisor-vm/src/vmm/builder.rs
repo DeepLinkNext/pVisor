@@ -1881,6 +1881,13 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
     let guest_mem = if let Some(file) = &vm_resources.direct_ring {
         crate::vmm::ram::map_direct_ring(guest_mem, file.clone())
             .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
+    } else if let Some(file) = &vm_resources.wal_window {
+        crate::vmm::ram::map_diagnostic_window(
+            guest_mem,
+            file.clone(),
+            crate::vmm::ram::WAL_WINDOW_SIZE,
+        )
+        .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
     } else {
         guest_mem
     };
