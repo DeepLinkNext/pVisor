@@ -31,10 +31,17 @@ struct Stage {
     files: BTreeMap<u64, File>,
     baseline_paths: BTreeMap<u64, PathBuf>,
     view: Namespace,
+    new_files_only: bool,
 }
 
 impl Stage {
-    fn create(source: &Path, stage: &Path, baseline: u64, generation: u64) -> io::Result<Self> {
+    fn create(
+        source: &Path,
+        stage: &Path,
+        baseline: u64,
+        generation: u64,
+        new_files_only: bool,
+    ) -> io::Result<Self> {
         let source = source.canonicalize()?;
         let parent = stage
             .parent()
@@ -63,20 +70,26 @@ impl Stage {
                 if entries.len() == MAX_ENTRIES || std::str::from_utf8(key).is_err() {
                     return Err(invalid("unsupported baseline size or name"));
                 }
-                let attrs = entry.path().symlink_metadata()?;
                 let object = entries.len() as u64 + 1;
                 let destination = target.join(&name);
-                if attrs.is_dir() {
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
                     fs::create_dir(&destination)?;
                     directories.insert(object + 1, destination);
                     pending.push_back((object + 1, entry.path()));
-                } else if attrs.is_file() && attrs.nlink() == 1 {
-                    fs::copy(entry.path(), &destination)?;
-                    if attrs.len() <= MAX_FILE_BYTES
-                        && attrs.mode() & 0o200 != 0
-                        && attrs.mode() & 0o6000 == 0
-                    {
-                        baseline_paths.insert(object, destination);
+                } else if kind.is_file() {
+                    if !new_files_only {
+                        let attrs = entry.path().symlink_metadata()?;
+                        if attrs.nlink() != 1 {
+                            return Err(invalid("unsupported baseline alias"));
+                        }
+                        fs::copy(entry.path(), &destination)?;
+                        if attrs.len() <= MAX_FILE_BYTES
+                            && attrs.mode() & 0o200 != 0
+                            && attrs.mode() & 0o6000 == 0
+                        {
+                            baseline_paths.insert(object, destination);
+                        }
                     }
                 } else {
                     return Err(invalid("unsupported baseline type"));
@@ -98,6 +111,7 @@ impl Stage {
             files: BTreeMap::new(),
             baseline_paths,
             view,
+            new_files_only,
         })
     }
 
@@ -119,7 +133,23 @@ impl Stage {
         files: &mut BTreeMap<u64, File>,
         paths: &mut BTreeMap<u64, PathBuf>,
         record: &Record,
+        new_files_only: bool,
     ) -> io::Result<()> {
+        if new_files_only {
+            let supported = match record.result() {
+                Outcome::Unlinked(object) => files.contains_key(&object),
+                Outcome::Renamed { object, replaced } => {
+                    files.contains_key(&object)
+                        && replaced.is_none_or(|other| files.contains_key(&other))
+                }
+                _ => true,
+            };
+            if !supported {
+                return Err(invalid(
+                    "new-files-only stage cannot detach a baseline name",
+                ));
+            }
+        }
         let path = |directory, name: &[u8]| directories[&directory].join(OsStr::from_bytes(name));
         let regular = |path: &Path| -> io::Result<()> {
             if !path.symlink_metadata()?.is_file() {
@@ -239,6 +269,7 @@ impl Stage {
                         &mut self.files,
                         &mut self.baseline_paths,
                         record,
+                        self.new_files_only,
                     )?;
                     materialized += 1;
                 }
@@ -256,10 +287,24 @@ impl Stage {
 
 fn main() -> io::Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let [baseline, stage, window, version, generation, expected] = args.as_slice() else {
+    let [
+        baseline,
+        stage,
+        window,
+        version,
+        generation,
+        expected,
+        options @ ..,
+    ] = args.as_slice()
+    else {
         return Err(invalid(
-            "expected BASELINE NEW_STAGE WINDOW VERSION GENERATION EXPECTED_COUNT",
+            "expected BASELINE NEW_STAGE WINDOW VERSION GENERATION EXPECTED_COUNT [--new-files-only]",
         ));
+    };
+    let new_files_only = match options {
+        [] => false,
+        [option] if option == "--new-files-only" => true,
+        _ => return Err(invalid("unknown stage layout option")),
     };
     let number = |value: &OsStr| {
         value
@@ -274,6 +319,7 @@ fn main() -> io::Result<()> {
         Path::new(stage),
         number(version)?,
         number(generation)?,
+        new_files_only,
     )?
     .follow(&window, expected)
 }

@@ -587,3 +587,64 @@ could remove that per-entry work; this change does not implement one.
 
 Raw timing, profiles and harnesses: `benchmark/.data/rngk-wal-bulk.FSaUnu/`
 (`git-pairs/`, separate `git-smoke/`, `smoke/` and `invalid-trees/`).
+
+## Sparse host staging and mixed Git sessions
+
+The full receiver creates a complete private copy of the baseline.
+`--new-files-only` instead validates the baseline namespace and stages
+only objects created by the guest. It never copies baseline file bytes
+and rejects any transaction that writes, moves, removes, or replaces a
+baseline object. The receiver still opens the WAL read-only. This mode
+does not provide a stand-alone copy of the worktree; it is a private
+delta over the identical frozen baseline.
+
+The short, write-only 12-`git add` workload did not establish a speedup.
+Overlapping full-stage materialization with boot improved on serialized
+WAL materialization in 7/9 KVM blocks but was faster than ordinary
+virtio-fs in only 3/9 (paired median +14.846 ms). Starting a sparse
+receiver at guest ready also improved on serialized WAL in 7/9 but
+was faster than ordinary virtio-fs in only 1/9 (+14.643 ms). A separate
+bounded parallel `READDIRPLUS` candidate also failed to improve on the
+serial importer and was withdrawn. These are distinct cohorts; none is
+merged into the user-facing filesystem table.
+
+Local raw records: `benchmark/.data/rngk-wal-overlap.R54tpM/`,
+`benchmark/.data/rngk-wal-sparse.xvpU8D/`, and
+`benchmark/.data/rngk-wal-parallel.UFbHw1/`.
+
+The mixed workload adds one clean `git status --porcelain
+--untracked-files=all` on the primary index before the same 12 real
+`git add` calls against the initially absent alternate index. All arms
+run the same commands with optional locks and `core.fsync` disabled and
+verify the same final index using host Git. The control uses ordinary
+virtio-fs; the existing WAL arm materializes a complete scratch stage
+after the guest result; the sparse arm starts its receiver at guest
+ready and materializes only the new index. Both WAL arms validate the
+same 48 records and unchanged baseline. Negative receiver checks
+separately confirmed that baseline write, unlink, and rename-over fail
+without changing the source or reporting successful materialization.
+
+Two independently randomized blocks of nine paired observations ran
+under the same x86_64/KVM 2-vCPU/256-MiB VM and two-CPU/2-GiB/no-swap
+host scope, with independent profile runs. All 54 timed VMs verified
+the index and exited normally. The clock starts before launching the
+VM, includes the receiver, and ends after independent host verification.
+
+| Launch through host index validation | Ordinary virtio-fs | Full WAL stage | Sparse WAL stage |
+| --- | ---: | ---: | ---: |
+| First nine blocks, median | 892.236 ms | 796.435 ms | **776.265 ms** |
+| Confirmation nine blocks, median | 908.603 ms | 790.830 ms | **789.161 ms** |
+
+Sparse WAL beat ordinary virtio-fs in **18/18** blocks, with paired
+median changes of −115.167 ms and −120.914 ms respectively. Against
+full-stage WAL, it won in 11/18 blocks (paired medians −13.293 ms and
+−3.426 ms); the larger benefit comes from keeping the status metadata
+work in the guest, not from a large reduction in index write cost.
+Separate profiles showed worktree `LOOKUP` 3,207 → 0, `GETATTR`
+4,363 → 1, and `CREATE` / `WRITE` / `RENAME` all dropping to zero.
+The paired results do not show a win for the shorter write-only
+workload, and they do not measure durable writes, a fully WAL-hosted
+`.git`, or the ordinary CLI.
+
+Frozen artifacts and records: `benchmark/.data/rngk-wal-mixed.MTrOSw/`
+(`git-pairs/`, `git-confirm/`, separate `git-smoke/`, and `sparse-negative/`).

@@ -126,7 +126,10 @@ lock. A publication error does not advance the local view. The
 asynchronously and applies namespace records and data chunks to
 a scratch stage, not the baseline or user working tree. The receiver
 tracks writable objects by descriptor, including after rename or unlink.
-Bulk directory import, a production receiver, chunk acknowledgements,
+Its optional new-files-only layout materializes a private delta instead
+of cloning baseline bytes. It rejects mutations that require baseline
+copy-up or tombstones; those use the full scratch-stage receiver.
+A prebuilt metadata manifest, production receiver, chunk acknowledgements,
 space reuse and durable replay remain future work.
 
 ```sh
