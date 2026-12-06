@@ -1,0 +1,90 @@
+name: WAL repository first scan
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/wal-cold-scan.yml"
+      - "benchmark/filesystem/wal_scan_*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    defaults:
+      run:
+        shell: bash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          static-musl: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmark/criterion -> ../../target
+          shared-key: wal-scan
+      - name: Build the candidate and static guest
+        run: |
+          native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
+          rustup target add x86_64-unknown-linux-musl
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release \
+            --manifest-path benchmark/criterion/Cargo.toml --target-dir target --no-default-features \
+            --features vm-probes --bin wal-scan-bench --bin wal-scan-driver
+          mkdir -p "$RUNNER_TEMP/scan-root/stage" "$RUNNER_TEMP/scan-output"
+          rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
+            benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/scan-root/probe"
+          cp "$native/kernel.json" "$RUNNER_TEMP/scan-output/"
+          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP/scan-root/probe" > "$RUNNER_TEMP/scan-output/binaries.sha256"
+      - name: Prepare frozen zlib worktree on ext4
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          truncate -s 128M scan.ext4
+          mkfs.ext4 -q -F scan.ext4
+          mkdir scan-mount
+          sudo mount -o loop scan.ext4 scan-mount
+          sudo chown "$(id -u):$(id -g)" scan-mount
+          curl -fsSL --retry 3 https://zlib.net/fossils/zlib-1.3.1.tar.gz -o zlib.tar.gz
+          echo '9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  zlib.tar.gz' | sha256sum -c -
+          tar -xzf zlib.tar.gz -C scan-mount
+          cd scan-mount/zlib-1.3.1
+          make -f Makefile.in CC=gcc 'CFLAGS=-O2 -DHAVE_UNISTD_H' ARFLAGS=rcD libz.a
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("README").read_bytes()[:1024]
+          for i in range(2048):
+              path = Path(f"doc/corpus/part-{i//64:02}/example-{i:04}.txt")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(data)
+          PY
+          git init -q --template= -b main
+          git add -f . ':!*.o' ':!libz.a'
+          git -c user.name=Benchmark -c user.email=bench@localhost commit -qm baseline
+          git gc --prune=now
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/scan-output/input.sha256"
+          findmnt -T . > "$RUNNER_TEMP/scan-output/mount.txt"
+          echo "SCAN_TREE=$PWD" >> "$GITHUB_ENV"
+          echo "SCAN_OUTPUT=$RUNNER_TEMP/scan-output" >> "$GITHUB_ENV"
+          echo "SCAN_ROOT=$RUNNER_TEMP/scan-root" >> "$GITHUB_ENV"
+          echo "SCAN_DRIVER=$GITHUB_WORKSPACE/target/release/wal-scan-driver" >> "$GITHUB_ENV"
+      - name: Measure first scans and profile separate invocations
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          expected="$(find "$SCAN_TREE" -name .git -prune -o -type f -printf '%s\n' | awk '{sum+=$1} END {print NR, sum}')"
+          target/release/wal-scan-bench "$SCAN_OUTPUT" "$expected"
+          for arm in native vfs-control vfs-wal; do
+            timeout 90 strace -ff -ttt -T -y -e trace=open,openat -o "$SCAN_OUTPUT/trace-$arm" \
+              python3 benchmark/filesystem/wal_scan_launch.py "$arm"
+          done
+          (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
+          python3 benchmark/filesystem/wal_scan_report.py | tee "$SCAN_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wal-cold-scan-${{ github.run_id }}
+          path: ${{ runner.temp }}/scan-output
+          retention-days: 14
