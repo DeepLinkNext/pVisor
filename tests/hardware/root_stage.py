@@ -2,11 +2,11 @@
 
 import argparse
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 
 def setup(root, guest):
