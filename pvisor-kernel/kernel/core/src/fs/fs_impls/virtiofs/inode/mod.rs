@@ -16,8 +16,8 @@ use core::{
 };
 
 use aster_fuse::{
-    DirentType, EntryReply, FUSE_ROOT_ID, FuseGeneration, FuseNodeId, FuseOpenFlags, LookupCount,
-    ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid,
+    DirentType, EntryReply, FUSE_ROOT_ID, FuseFileHandle, FuseGeneration, FuseNodeId,
+    FuseOpenFlags, LookupCount, ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid,
     ops::{
         create::{CreateOperation, CreateReq},
         link::{LinkOperation, LinkReq},
@@ -70,6 +70,7 @@ pub(super) struct VirtioFsInode {
     generation: FuseGeneration,
     type_: InodeType,
     lookup_count: LookupCount,
+    public_image_file: bool,
     /// The size of this inode.
     ///
     /// This field is intentionally kept outside `inner` to avoid deadlocks.
@@ -128,6 +129,7 @@ impl VirtioFsInode {
         Self::new(
             FUSE_ROOT_ID,
             FuseGeneration::new(0),
+            false,
             metadata_from_attr(root_attr.attr(), container_device_id),
             fs,
             Duration::MAX,
@@ -141,6 +143,7 @@ impl VirtioFsInode {
         Self::new(
             entry_reply.nodeid(),
             entry_reply.generation(),
+            fs.session().supports_image_read() && entry_reply.attr().public_image_file(),
             metadata_from_attr(entry_reply.attr(), fs.container_device_id()),
             Arc::downgrade(fs),
             valid_until(entry_reply.entry_valid(), entry_reply.entry_valid_nsec()),
@@ -152,6 +155,7 @@ impl VirtioFsInode {
     fn new(
         nodeid: FuseNodeId,
         generation: FuseGeneration,
+        public_image_file: bool,
         metadata: Metadata,
         fs: Weak<VirtioFs>,
         entry_valid_until: Duration,
@@ -163,6 +167,7 @@ impl VirtioFsInode {
             generation,
             type_: metadata.type_,
             lookup_count: LookupCount::initial(),
+            public_image_file,
             size: AtomicUsize::new(metadata.size),
             inner: RwMutex::new(InodeInner {
                 page_cache: None,
@@ -979,6 +984,25 @@ impl FileOps for VirtioFsInode {
                 Errno::EBADF,
                 "virtiofs inode I/O requires an open file handle"
             );
+        }
+
+        if self.public_image_file && (status_flags - StatusFlags::O_NOATIME).is_empty() {
+            if offset >= self.size() || writer.avail() == 0 {
+                return Ok(0);
+            }
+            return self.read_inode_pages(offset, core::slice::from_mut(writer));
+        }
+
+        let fs = self.fs_ref();
+        if fs.session().supports_image_read()
+            && (status_flags - StatusFlags::O_NOATIME).is_empty()
+            && writer.avail() <= fs.session().max_write() as usize
+        {
+            // The server authorizes FH zero for each immutable image range.
+            match self.direct_read_at(offset, writer, FuseFileHandle::new(0), 0) {
+                Err(error) if error.error() == Errno::ENOSYS => {}
+                result => return result,
+            }
         }
 
         // `execve` may call `read_at` on the inode directly, bypassing the

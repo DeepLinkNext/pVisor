@@ -4,7 +4,7 @@
 
 use core::ops::Deref;
 
-use aster_fuse::{FuseCompletion, FuseNodeId, ReadReq, WriteFlags, WriteReq};
+use aster_fuse::{FuseCompletion, FuseFileHandle, FuseNodeId, ReadReq, WriteFlags, WriteReq};
 use aster_virtio::device::filesystem::{
     device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST, MAX_WRITE_DATA_PAGES_PER_REQUEST},
     pool::{FuseReplyBuf, FuseReplyBufs, FuseRequestBuf, FuseRequestBufs},
@@ -20,6 +20,22 @@ use crate::{
     vm::page_cache::{CachePage, CachePageExt, LockedCachePage, PageCacheBackend, PageRun},
 };
 
+#[derive(Clone)]
+enum PageReadSource {
+    Image,
+    Open(Arc<VirtioFsOpenHandle>),
+}
+
+impl PageReadSource {
+    fn request(&self, offset: usize, size: usize) -> ReadReq {
+        let (fh, flags) = match self {
+            Self::Image => (FuseFileHandle::new(0), 0),
+            Self::Open(handle) => (handle.fh(), handle.file_flags()),
+        };
+        ReadReq::new(fh, offset as u64, size as u32, flags)
+    }
+}
+
 impl PageCacheBackend for VirtioFsInode {
     fn read_page_async(
         &self,
@@ -29,23 +45,13 @@ impl PageCacheBackend for VirtioFsInode {
     ) -> Result<()> {
         validate_page_range(idx, 1, self.size())?;
 
-        let handle = self.readable_page_handle()?;
+        let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
         let session = self.fs_ref().session().clone();
         let read_offset = idx * PAGE_SIZE;
         let mut chunk = ReadChunk::with_capacity(1);
         chunk.push(locked_page)?;
-        // FIXME: Page-cache I/O should use the current `InodeHandle` status
-        // flags instead of the flags captured in the cached FUSE handle. The
-        // page-cache backend currently receives only the inode, so it cannot
-        // observe per-open status flag changes.
-        let read_req = ReadReq::new(
-            handle.fh(),
-            read_offset as u64,
-            PAGE_SIZE as u32,
-            handle.file_flags(),
-        );
-
+        let read_req = handle.request(read_offset, PAGE_SIZE);
         submit_read_chunk(&session, nodeid, handle, read_req, chunk, io_batch)
     }
 
@@ -53,7 +59,7 @@ impl PageCacheBackend for VirtioFsInode {
         let start_idx = pages.start_idx();
         validate_page_range(start_idx, pages.len(), self.size())?;
 
-        let handle = self.readable_page_handle()?;
+        let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
         let session = self.fs_ref().session().clone();
 
@@ -70,13 +76,7 @@ impl PageCacheBackend for VirtioFsInode {
                 chunk.push(locked_page)?;
             }
 
-            let read_req = ReadReq::new(
-                handle.fh(),
-                read_offset as u64,
-                read_len as u32,
-                handle.file_flags(),
-            );
-
+            let read_req = handle.request(read_offset, read_len);
             submit_read_chunk(&session, nodeid, handle.clone(), read_req, chunk, io_batch)?;
         }
 
@@ -234,12 +234,15 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
-    fn readable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
+    fn page_read_source(&self) -> Result<PageReadSource> {
         if let Some(open_handle) = self.open_handles.find_readable_handle() {
-            return Ok(open_handle);
+            return Ok(PageReadSource::Open(open_handle));
         }
-
+        if self.public_image_file {
+            return Ok(PageReadSource::Image);
+        }
         self.open_transient_handle(AccessMode::O_RDONLY)
+            .map(PageReadSource::Open)
     }
 
     fn writable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
@@ -284,7 +287,7 @@ fn prepare_write_page(
 fn submit_read_chunk(
     session: &FuseSession,
     nodeid: FuseNodeId,
-    handle: Arc<VirtioFsOpenHandle>,
+    handle: PageReadSource,
     read_req: ReadReq,
     chunk: ReadChunk,
     io_batch: &mut IoBatch,

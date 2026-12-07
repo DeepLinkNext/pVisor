@@ -277,6 +277,80 @@ fn copy_up_materializes_bytes_and_preserves_remote_hard_links() {
 }
 
 #[test]
+fn image_directory_attributes_stay_lazy_and_yield_to_upper_namespace_changes() {
+    let (temp, server, client, digest) = fixture();
+    let original = temp
+        .path()
+        .join("store/rootfs-v3/sha256")
+        .join(&digest[7..]);
+    let dir = original.join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("old"), b"lower").unwrap();
+    fs::write(dir.join("kept"), b"keep").unwrap();
+    fs::set_permissions(dir.join("kept"), fs::Permissions::from_mode(0o640)).unwrap();
+    let root = temp.path().join("projection");
+    let objects = temp.path().join("objects");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&objects).unwrap();
+    let source = RemoteFs::new(client, digest, temp.path().join("blocks"), None, false).unwrap();
+    let projection = Arc::new(Projection {
+        root: root.clone(),
+        objects,
+        reader: source.reader.clone(),
+        source: Mutex::new(source),
+        snapshot_owner: Default::default(),
+        projected: Mutex::default(),
+        complete: Mutex::default(),
+        reuse_resolved_nodes: false,
+        stream_reads: false,
+        direct_copy: false,
+    });
+    let owner = BackendAttachment::new_stable_namespace(&root, projection).unwrap();
+    let lease = backend::stable_namespace(&root).unwrap().unwrap();
+    drop(owner);
+    let upper = temp.path().join("upper");
+    let service =
+        FilesystemService::new(OverlayCore::new(vec![root.clone()], upper.clone(), None).unwrap());
+    let rel = Path::new("dir");
+    assert!(service.image_directory(rel, &lease, 1).unwrap().is_none());
+    let entries = service.image_directory(rel, &lease, 2).unwrap().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(n, a)| (n.as_os_str(), a.size))
+            .collect::<Vec<_>>(),
+        [(OsStr::new("kept"), 4), (OsStr::new("old"), 5)]
+    );
+    assert_eq!(entries[0].1.perm & 0o777, 0o640);
+    assert!(!root.join("dir/kept").exists());
+    assert_eq!(server.reads.load(Ordering::Relaxed), 0);
+
+    fs::write(upper.join(".wh.dir"), b"").unwrap();
+    assert!(service.image_directory(rel, &lease, 2).unwrap().is_none());
+    fs::remove_file(upper.join(".wh.dir")).unwrap();
+    fs::create_dir(upper.join("dir")).unwrap();
+    fs::write(upper.join("dir/.wh.old"), b"").unwrap();
+    fs::write(upper.join("dir/kept"), b"overridden").unwrap();
+    fs::write(upper.join("dir/new"), b"upper").unwrap();
+    assert!(service.image_directory(rel, &lease, 2).unwrap().is_none());
+    assert_eq!(
+        service
+            .directory_candidates(rel)
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.as_os_str())
+            .collect::<Vec<_>>(),
+        [OsStr::new("kept"), OsStr::new("new")]
+    );
+    fs::remove_file(upper.join("dir/kept")).unwrap();
+    fs::write(upper.join("dir/.wh..wh..opq"), b"").unwrap();
+    assert_eq!(
+        service.directory_candidates(rel).unwrap(),
+        [(OsString::from("new"), libc::DT_REG as u32)]
+    );
+}
+
+#[test]
 fn direct_copy_fills_upper_without_materializing_lower_in_both_copy_paths() {
     for prepared in [false, true] {
         let (temp, server, client, digest) = fixture();

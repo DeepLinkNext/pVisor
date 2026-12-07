@@ -20,7 +20,7 @@ use pvisor_overlay_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io,
     os::unix::{
@@ -232,6 +232,16 @@ impl ReadOnlyBackend for Projection {
     }
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr> {
         self.node(relative).map(|node| node.attr)
+    }
+    fn directory_entries(
+        &self,
+        relative: &Path,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        let directory = self.node(relative)?;
+        self.source()?
+            .directory_attributes(directory.attr.ino, limit)
+            .map_err(io_error)
     }
     fn prepare_directory(&self, relative: &Path) -> io::Result<()> {
         let node = self.project(relative)?;

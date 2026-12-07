@@ -271,6 +271,13 @@ impl FuseSession {
         self.read_buffers(nodeid, read_request, smallvec![data_buf])
     }
 
+    /// This mount can authorize a positional image read without an open handle.
+    pub fn supports_image_read(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
+    }
+
     /// Returns whether this mount can authorize and read a whole immutable file at once.
     pub fn supports_immutable_file_read(&self) -> bool {
         self.device

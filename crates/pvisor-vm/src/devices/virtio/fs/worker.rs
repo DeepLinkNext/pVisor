@@ -91,7 +91,7 @@ impl DeferredServer {
             config,
             &self.inode_alloc,
             &self.profile,
-            true,
+            OverlayRole::Root,
             false,
             false,
             vec![launch],
@@ -639,11 +639,17 @@ fn object_read_barriers_setting_defaults_off_and_is_strict() {
     assert!(object_read_barriers_enabled(Some(OsStr::new("true"))).is_err());
 }
 
+enum OverlayRole {
+    Root,
+    WalImageLower { image_reads: bool },
+    Mount,
+}
+
 fn overlay_server(
     config: OverlayConfig,
     inode_alloc: &Arc<InodeAllocator>,
     profile: &FsProfile,
-    root: bool,
+    role: OverlayRole,
     restoring: bool,
     shared_memory: bool,
     virtual_entries: Vec<VirtualDirEntry>,
@@ -655,9 +661,14 @@ fn overlay_server(
         profile.host_writeback_config.options()?,
     )?;
     inner.configure_object_read_barriers(profile.object_read_barriers);
-    inner.configure_immutable_data_cache(profile.root_data_cache && root);
+    inner.configure_immutable_data_cache(
+        profile.root_data_cache && matches!(role, OverlayRole::Root),
+    );
     inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
     inner.configure_directory_names_cache(profile.directory_names_cache);
+    if let OverlayRole::WalImageLower { image_reads } = role {
+        inner.enable_image_directory(image_reads)?;
+    }
     inner.configure_prepared_copy_up(profile.prepared_copy_up);
     inner.configure_logical_directory_cache(profile.logical_directory_cache, restoring)?;
     inner.configure_logical_data_cache(
@@ -703,6 +714,7 @@ pub(super) struct FsWorkerConfig {
     pub shm_region: Option<VirtioShmRegion>,
     #[cfg(target_os = "macos")]
     pub immutable_reads: bool,
+    pub image_reads: bool,
     pub check_mountpoint: bool,
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
@@ -730,6 +742,7 @@ impl FsWorker {
             shm_region,
             #[cfg(target_os = "macos")]
             immutable_reads,
+            image_reads,
             check_mountpoint,
             negative_entry_ttl,
             passthrough_cfg,
@@ -750,7 +763,11 @@ impl FsWorker {
                 *cfg,
                 &inode_alloc,
                 &profile,
-                fs_tag == "/dev/root",
+                match (fs_tag.as_str(), read_only) {
+                    ("/dev/root", _) => OverlayRole::Root,
+                    ("pvisor-root-lower", true) => OverlayRole::WalImageLower { image_reads },
+                    _ => OverlayRole::Mount,
+                },
                 restoring,
                 shm_region.is_some(),
                 virtual_entries,
@@ -1216,6 +1233,7 @@ mod tests {
             shm_region: None,
             #[cfg(target_os = "macos")]
             immutable_reads: false,
+            image_reads: false,
             check_mountpoint: false,
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,

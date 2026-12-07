@@ -80,7 +80,14 @@ impl VirtioFsInode {
         fh: FuseFileHandle,
     ) -> Result<usize> {
         self.revalidate_attr(Some(fh))?;
+        self.read_inode_pages(offset, writers)
+    }
 
+    pub(super) fn read_inode_pages(
+        &self,
+        offset: usize,
+        writers: &mut [VmWriter],
+    ) -> Result<usize> {
         let mut inner = self.inner.read();
         if inner.page_cache().is_none() {
             drop(inner);

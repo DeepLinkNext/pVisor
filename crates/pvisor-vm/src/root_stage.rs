@@ -6,21 +6,48 @@ include!("root_stage/replay.rs");
 #[path = "root_stage/batch.rs"]
 mod batch;
 use batch::Replica;
+use std::{sync::Arc, thread};
 
 #[derive(Default)]
 struct Publication {
     end: usize,
-    mapped: Vec<u8>,
+    mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
-    spare: Option<Replica>,
+    refresh: Option<thread::JoinHandle<io::Result<Replica>>>,
+}
+
+impl Publication {
+    fn take_spare(&mut self) -> Option<Replica> {
+        match self.refresh.take()?.join() {
+            Ok(Ok(spare)) => Some(spare),
+            Ok(Err(err)) => {
+                log::warn!("root WAL refresh failed: {err}");
+                None
+            }
+            Err(_) => {
+                log::warn!("root WAL refresh thread panicked");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        self.take_spare();
+    }
+}
+
+struct ReplicaTemplate {
+    scratch: tempfile::TempDir,
+    mask: Option<String>,
+    baseline: u64,
+    generation: u64,
 }
 
 pub(crate) struct RootStage {
-    scratch: tempfile::TempDir,
-    mask: Option<String>,
+    template: Arc<ReplicaTemplate>,
     target: PathBuf,
-    baseline: u64,
-    generation: u64,
     cursor: std::sync::Mutex<Publication>,
 }
 
@@ -33,17 +60,19 @@ impl RootStage {
         mask: Option<String>,
     ) -> Self {
         Self {
-            scratch,
-            mask,
+            template: Arc::new(ReplicaTemplate {
+                scratch,
+                mask,
+                baseline,
+                generation,
+            }),
             target,
-            baseline,
-            generation,
             cursor: Default::default(),
         }
     }
 
     pub(crate) fn write_masks(&self, window: &File) -> io::Result<()> {
-        if let Some(mask) = &self.mask {
+        if let Some(mask) = &self.template.mask {
             window.write_all_at(mask.as_bytes(), model::ROOT_MASK_OFFSET as u64 + 8)?;
             window.write_all_at(
                 &(mask.len() as u64).to_le_bytes(),
@@ -79,61 +108,59 @@ impl RootStage {
     }
 
     pub(crate) fn cleanup(&self) {
-        let _guard = self.cursor.lock().unwrap();
-        if let Err(err) = fs::remove_dir_all(self.scratch.path()) {
+        let mut publication = self.cursor.lock().unwrap();
+        publication.take_spare();
+        if let Err(err) = fs::remove_dir_all(self.template.scratch.path()) {
             log::warn!("remove root WAL scratch: {err}");
         }
     }
 
-    pub(crate) fn commit_batch(&self, window: &File) -> io::Result<()> {
+    pub(crate) fn commit_batch(&self, window: &Arc<File>) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end, true)?;
         if last.end == end {
             return Ok(());
         }
-        let mut candidate = match last.spare.take() {
+        let mut candidate = match last.take_spare() {
             Some(spare) => spare,
-            None => Replica::new(self)?,
+            None => Replica::new(&self.template)?,
         };
         // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
-        let old_len = last.mapped.len();
+        let mapped = Arc::make_mut(&mut last.mapped);
+        let old_len = mapped.len();
         let size = end.min(crate::vmm::ram::WAL_WINDOW_SIZE - 4096);
-        last.mapped.resize(size, 0);
-        let apply = |replica: &mut Replica, mapped: &[u8]| {
-            replica.advance(end, |buf, offset| {
-                let copied = buf.len().min(mapped.len().saturating_sub(offset));
-                if copied > 0 {
-                    buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
-                }
-                window.read_exact_at(&mut buf[copied..], 4096 + (offset + copied) as u64)
-            })
-        };
+        mapped.resize(size, 0);
         let result = window
-            .read_exact_at(&mut last.mapped[old_len..], 4096 + old_len as u64)
-            .and_then(|()| apply(&mut candidate, &last.mapped))
+            .read_exact_at(&mut mapped[old_len..], 4096 + old_len as u64)
+            .and_then(|()| candidate.apply_batch(end, mapped, window))
             .and_then(|()| exchange(&candidate.upper(), &self.target));
         if let Err(err) = result {
-            last.mapped.truncate(old_len);
+            mapped.truncate(old_len);
             return Err(err);
         }
         last.end = end;
-        // The retired upper is now private. Bring it to the same cursor before the next batch.
+        let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
-        let refresh = || -> io::Result<Replica> {
-            let mut spare = match retired {
-                Some(spare) => {
-                    exchange(&last.active.as_ref().unwrap().upper(), &spare.upper())?;
-                    spare
-                }
-                None => Replica::new(self)?,
-            };
-            apply(&mut spare, &last.mapped)?;
-            Ok(spare)
-        };
-        match refresh() {
-            Ok(spare) => last.spare = Some(spare),
+        let template = Arc::clone(&self.template);
+        let mapped = Arc::clone(&last.mapped);
+        let window = Arc::clone(window);
+        let refresh = thread::Builder::new()
+            .name("root-wal-refresh".into())
+            .spawn(move || {
+                let mut spare = match retired {
+                    Some(spare) => {
+                        exchange(&retired_slot, &spare.upper())?;
+                        spare
+                    }
+                    None => Replica::new(&template)?,
+                };
+                spare.apply_batch(end, &mapped, &window)?;
+                Ok(spare)
+            });
+        match refresh {
+            Ok(worker) => last.refresh = Some(worker),
             Err(err) => {
-                log::warn!("root WAL committed; rebuild private replica on next batch: {err}")
+                log::warn!("root WAL committed; could not start private replica refresh: {err}")
             }
         }
         Ok(())
@@ -199,7 +226,7 @@ mod tests {
                 to: b"tmp".to_vec(),
             })
             .unwrap();
-        let file = tempfile::tempfile()?;
+        let file = Arc::new(tempfile::tempfile()?);
         file.write_all_at(writer.bytes(), 4096)?;
         let first = writer.bytes().len();
         file.write_all_at(&(first as u64).to_le_bytes(), 0)?;
@@ -233,7 +260,7 @@ mod tests {
     #[rstest::rstest]
     fn alternating_batches_reuse_uppers_and_retry_after_partial_application() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
-        let window = tempfile::tempfile()?;
+        let window = Arc::new(tempfile::tempfile()?);
         let publish = |bytes: &[u8]| -> io::Result<()> {
             window.write_all_at(bytes, 4096)?;
             window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
@@ -304,9 +331,68 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn replay_writes_follow_the_object_across_name_replacement() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut create = |name: &[u8]| {
+            let Outcome::Created(id) = writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: name.to_vec(),
+                    mode: 0o644,
+                    owner: None,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            id
+        };
+        let old = create(b"target");
+        let new = create(b"source");
+        for op in [
+            Operation::Link {
+                object: old,
+                directory: 2,
+                name: b"alias".to_vec(),
+            },
+            Operation::Write {
+                object: old,
+                offset: 0,
+                data: b"prior".to_vec(),
+            },
+            Operation::Rename {
+                from_directory: 2,
+                from: b"source".to_vec(),
+                to_directory: 2,
+                to: b"target".to_vec(),
+                replace: true,
+            },
+            Operation::Resize {
+                object: old,
+                size: 1,
+            },
+            Operation::Write {
+                object: new,
+                offset: 0,
+                data: b"new".to_vec(),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(writer.bytes(), 4096)?;
+        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        root.commit_batch(&window)?;
+        assert_eq!(fs::read(root.target.join("target"))?, b"new");
+        assert_eq!(fs::read(root.target.join("alias"))?, b"p");
+        assert!(!root.target.join("source").exists());
+        Ok(())
+    }
+
+    #[rstest::rstest]
     fn advanced_replica_reads_only_new_frames() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
-        let mut replica = Replica::new(&root)?;
+        let mut replica = Replica::new(&root.template)?;
         let mut start = 0;
         for byte in b'a'..=b'f' {
             writer
@@ -333,7 +419,7 @@ mod tests {
     #[rstest::rstest]
     fn retired_tree_failure_cannot_uncommit_a_batch() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
-        let window = tempfile::tempfile()?;
+        let window = Arc::new(tempfile::tempfile()?);
         for (i, &name) in b"abc".iter().enumerate() {
             writer
                 .commit(Operation::Mkdir {
@@ -352,17 +438,86 @@ mod tests {
             }
             root.commit_batch(&window)?;
             assert_eq!(fs::read_dir(&root.target)?.count(), i + 1);
-            let state = root.cursor.lock().unwrap();
+            let mut state = root.cursor.lock().unwrap();
             assert_eq!(state.end, writer.bytes().len());
-            assert_eq!(state.spare.is_none(), i == 1);
+            if i == 1 {
+                assert!(state.take_spare().is_none());
+            }
         }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::changed_batch(false)]
+    #[case::cleanup(true)]
+    fn pending_refresh_allows_unchanged_sync_and_serializes_reuse(
+        #[case] cleanup: bool,
+    ) -> io::Result<()> {
+        use std::{sync::mpsc, time::Duration};
+        let timeout = Duration::from_secs(5);
+        let (_temp, root, mut writer) = fixture()?;
+        let target = root.target.clone();
+        let scratch = root.template.scratch.path().to_owned();
+        let window = Arc::new(tempfile::tempfile()?);
+        let mut append = |name: &[u8]| -> io::Result<()> {
+            writer
+                .commit(Operation::Mkdir {
+                    directory: 2,
+                    name: name.to_vec(),
+                    mode: 0o755,
+                    owner: None,
+                })
+                .unwrap();
+            window.write_all_at(writer.bytes(), 4096)?;
+            window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)
+        };
+        append(b"first")?;
+        root.commit_batch(&window)?;
+        let (release, gate) = mpsc::channel();
+        {
+            let mut state = root.cursor.lock().unwrap();
+            let worker = state.refresh.take().unwrap();
+            state.refresh = Some(thread::spawn(move || {
+                gate.recv_timeout(timeout).expect("refresh gate timed out");
+                worker.join().unwrap()
+            }));
+        }
+        root.commit_batch(&window)?;
+        assert!(root.cursor.lock().unwrap().refresh.is_some());
+        append(b"next")?;
+        let (started, entered) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                let result = if cleanup {
+                    root.cleanup();
+                    Ok(())
+                } else {
+                    root.commit_batch(&window)
+                };
+                done.send(result).unwrap();
+            });
+            entered.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                finished.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(target.join("first").is_dir());
+            assert!(!target.join("next").exists());
+            assert!(scratch.is_dir());
+            release.send(()).unwrap();
+            finished.recv_timeout(timeout).unwrap()
+        })?;
+        assert_eq!(target.join("next").is_dir(), !cleanup);
+        assert_eq!(scratch.is_dir(), !cleanup);
         Ok(())
     }
 
     #[rstest::rstest]
     fn moving_an_opaque_subtree_between_work_and_upper_updates_markers() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
-        let window = tempfile::tempfile()?;
+        let window = Arc::new(tempfile::tempfile()?);
         let publish = |bytes: &[u8]| -> io::Result<()> {
             window.write_all_at(bytes, 4096)?;
             window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;

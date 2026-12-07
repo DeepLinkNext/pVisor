@@ -520,6 +520,7 @@ impl<B: Backend> Builder<B> {
         let observer = self.checkpoint_workspace(&baseline)?;
         let mut lower = self.resources.fs[index].clone();
         lower.fs_id = "pvisor-root-lower".into();
+        lower.read_only = true;
         lower.virtual_entries.clear();
         let Some(OverlaySource::Config(cfg)) = &mut lower.overlay else {
             unreachable!()

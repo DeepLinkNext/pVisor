@@ -28,6 +28,7 @@ use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const IMAGE_READ_FEATURE: u64 = 1 << 14;
 const IMMUTABLE_FILE_READ_FEATURE: u64 = 1 << 15;
 const WAL_RESIDENT_OPEN_FEATURE: u64 = 1 << 16;
 const CHECK_MOUNTPOINT_FEATURE: u64 = 1 << 17;
@@ -169,6 +170,21 @@ impl Fs {
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        if device_config.fs_id == "pvisor-root-lower" && device_config.read_only {
+            if let Some(OverlaySource::Config(cfg)) = &device_config.overlay {
+                let eligible = cfg.preimage_dir.is_none()
+                    && cfg.semantics == PermissionSemantics::LinuxComplete
+                    && cfg.access_policy.same_rules(&Default::default());
+                if eligible
+                    && cfg.lower_dirs.iter().any(|root| {
+                        pvisor_overlay_core::backend::stable_namespace(std::path::Path::new(root))
+                            .is_ok_and(|lease| lease.is_some())
+                    })
+                {
+                    avail_features |= IMAGE_READ_FEATURE;
+                }
+            }
+        }
         // Plain read-only physical opens on this backend have no per-PID policy.
         if cfg!(target_os = "macos")
             && device_config.read_only
@@ -328,7 +344,8 @@ impl Fs {
                 | NEGATIVE_ENTRY_FEATURE
                 | CHECK_MOUNTPOINT_FEATURE
                 | WAL_RESIDENT_OPEN_FEATURE
-                | IMMUTABLE_FILE_READ_FEATURE);
+                | IMMUTABLE_FILE_READ_FEATURE
+                | IMAGE_READ_FEATURE);
         if offered & INLINE_METADATA_FEATURE == 0 {
             self.inline_dispatch = None;
         }
@@ -619,6 +636,7 @@ impl VirtioDevice for Fs {
                 & self.acked_features
                 & IMMUTABLE_FILE_READ_FEATURE
                 != 0,
+            image_reads: self.acked_features & self.avail_features & IMAGE_READ_FEATURE != 0,
             check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
             negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
                 self.passthrough_cfg

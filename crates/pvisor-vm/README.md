@@ -2310,11 +2310,26 @@ The guest and the host receiver enforce the same relative exclusion prefixes.
 The launcher passes them in the private WAL header. A list too large for the
 header selects the host overlay.
 
+The private image lower can enumerate a directory from its pinned image metadata.
+One bounded listing supplies names, types and single-link regular file attributes
+for subsequent lookups. Merged directories use the ordinary overlay merge.
+The guest still resolves upper overrides, whiteouts and opaque directories.
+A negotiated range read on this private, read-only device resolves the inode
+against the selected lower and reads the pinned image content at the requested
+offset. The server checks the caller’s read permission or uses an ordinary
+open when the mode and request credentials cannot prove access. Only regular
+image files readable by all three permission classes advertise reusable guest
+pages. Ordinary reads and private mappings of those files use the inode page
+cache. Custom access policies and preimage capture retain ordinary opens.
+
 Root `syncfs` commits a batch of guest mutations. The host alternates two
 independent upper trees, each with its own validated WAL position. It applies
 the missing records to the private tree and atomically exchanges that upper
-with the visible one. The host then applies the same batch to the retired tree,
-so both copies start the next commit at the acknowledged cursor. An unchanged cursor needs no replay or swap.
+with the visible one. That exchange acknowledges the guest commit. A background
+thread catches up the retired tree using the frozen mapped prefix and append-only
+host spool. An unchanged cursor returns immediately. A later commit with new
+records waits for the previous refresh before reusing its private upper. VM
+cleanup waits for the worker before removing scratch storage.
 The second tree consumes additional stage storage; it shares no writable inodes
 with the visible tree. A failure before the exchange discards the candidate
 and leaves the last committed upper intact. If refreshing the retired tree fails,

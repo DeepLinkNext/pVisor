@@ -5,6 +5,7 @@
 //! backend and materialized only for copy-up or an owned snapshot export.
 
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -81,6 +82,16 @@ pub trait ReadOnlyBackend: Send + Sync {
     /// Populate only native metadata for a checked relative path.
     fn prepare_metadata(&self, relative: &Path) -> io::Result<()>;
     fn prepare_directory(&self, relative: &Path) -> io::Result<()>;
+    /// Complete immediate children of a pinned directory, without projecting them.
+    /// Omit dot entries. Return None if unsupported or the inventory exceeds `limit`.
+    /// Returned names, types and attributes must belong to the same stable revision.
+    fn directory_entries(
+        &self,
+        _relative: &Path,
+        _limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        Ok(None)
+    }
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr>;
     fn read_at(&self, relative: &Path, offset: u64, size: u32) -> io::Result<Vec<u8>>;
     /// Deliver at most `size` verified bytes to this call's borrowed sink.
@@ -234,6 +245,18 @@ pub struct StableContentIdentity {
 }
 
 impl StableNamespaceLease {
+    pub(crate) fn directory_entries_at(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        let Ok(relative) = path.strip_prefix(&self.attachment.root) else {
+            return Ok(None);
+        };
+        crate::OverlayCore::validate_rel(relative)?;
+        self.attachment.backend.directory_entries(relative, limit)
+    }
+
     /// Resolve a regular file's immutable content identity within this revision.
     /// Validates a relative no-parent path, propagates backend/traversal errors,
     /// and returns None for nonregular files. Object IDs are meaningful only

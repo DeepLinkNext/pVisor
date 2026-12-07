@@ -13,6 +13,8 @@ pub(super) struct Replica {
 
 #[derive(Default)]
 struct Changes {
+    // A descriptor never crosses publication of its private upper.
+    writable: Option<(u64, File)>,
     dirs: BTreeSet<u64>,
     owners: BTreeSet<u64>,
     whiteouts: BTreeSet<u64>,
@@ -31,7 +33,7 @@ fn marker(name: &OsStr) -> OsString {
 }
 
 impl Replica {
-    pub(super) fn new(root: &RootStage) -> io::Result<Self> {
+    pub(super) fn new(root: &ReplicaTemplate) -> io::Result<Self> {
         let scratch = tempfile::tempdir_in(root.scratch.path())?;
         let mut stage = Stage::create(
             &root.scratch.path().join("wal"),
@@ -79,6 +81,21 @@ impl Replica {
 
     pub(super) fn upper(&self) -> PathBuf {
         self.scratch.path().join("tree/upper")
+    }
+
+    pub(super) fn apply_batch(
+        &mut self,
+        end: usize,
+        mapped: &[u8],
+        window: &File,
+    ) -> io::Result<()> {
+        self.advance(end, |buf, offset| {
+            let copied = buf.len().min(mapped.len().saturating_sub(offset));
+            if copied > 0 {
+                buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
+            }
+            window.read_exact_at(&mut buf[copied..], 4096 + (offset + copied) as u64)
+        })
     }
 
     pub(super) fn advance(
@@ -185,21 +202,25 @@ impl Replica {
         use Operation::*;
         match record.operation() {
             Write { object, .. } | Resize { object, .. } => {
-                self.open_object(*object, changes)?;
-                let Some(path) = self.stage.tree.file_path(*object) else {
-                    return Ok(());
-                };
-                let perms = path.symlink_metadata()?.permissions();
-                if perms.mode() & 0o200 == 0 {
-                    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+                if changes.writable.as_ref().map(|(id, _)| id) != Some(object) {
+                    self.open_object(*object, changes)?;
+                    let Some(path) = self.stage.tree.file_path(*object) else {
+                        return Ok(());
+                    };
+                    let perms = path.symlink_metadata()?.permissions();
+                    if perms.mode() & 0o200 == 0 {
+                        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+                    }
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(path)?;
+                    if perms.mode() & 0o200 == 0 {
+                        file.set_permissions(perms)?;
+                    }
+                    changes.writable = Some((*object, file));
                 }
-                let file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)?;
-                if perms.mode() & 0o200 == 0 {
-                    file.set_permissions(perms)?;
-                }
+                let (_, file) = changes.writable.as_ref().unwrap();
                 return match record.operation() {
                     Write { offset, data, .. } => file.write_all_at(data, *offset),
                     Resize { size, .. } => file.set_len(*size),
@@ -286,6 +307,13 @@ impl Replica {
             self.parents.remove(&(id + 1));
         }
         self.stage.tree.apply(record)?;
+        if let Some(id) = removed {
+            if changes.writable.as_ref().is_some_and(|(key, _)| *key == id)
+                && self.stage.tree.file_path(id).is_none()
+            {
+                changes.writable = None;
+            }
+        }
         match (record.operation(), record.result()) {
             (Mkdir { directory, .. }, Outcome::Created(id)) => {
                 self.parents.insert(id + 1, *directory);
@@ -293,7 +321,7 @@ impl Replica {
                 changes.owners.insert(id);
             }
             (Create { .. }, Outcome::Created(id)) => {
-                self.stage.tree.files.remove(&id);
+                changes.writable = self.stage.tree.files.remove(&id).map(|file| (id, file));
                 changes.owners.insert(id);
             }
             (Whiteout { .. }, Outcome::Created(id)) => {
