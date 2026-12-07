@@ -397,7 +397,7 @@ impl StageTree {
                     .mode(0o600)
                     .open(&target)?;
                 guest_stat::write_named(&target, c"user.pvisor.virtual_node", b"c:0:0")?;
-                file.set_permissions(Permissions::from_mode(0))?;
+                file.set_permissions(Permissions::from_mode(0o000))?;
                 let Outcome::Created(object) = record.result() else {
                     return Err(invalid("missing whiteout object"));
                 };
