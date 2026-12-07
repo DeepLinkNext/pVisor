@@ -1059,6 +1059,17 @@ impl Store {
         self.find(selector)?
             .with_context(|| format!("No such container: {selector}"))
     }
+
+    /// Resolve a start selector. A present full ID is read directly; names and
+    /// prefixes still use the catalog's exact-name/prefix semantics.
+    fn resolve_start(&self, selector: &str) -> anyhow::Result<Instance> {
+        if valid_container_id(selector)
+            && let Some(instance) = self.observe_instance_by_id(selector)?
+        {
+            return Ok(instance);
+        }
+        self.resolve(selector)
+    }
     /// Find a Session/container without treating a missing selector as an error.
     /// Exact names/IDs precede prefixes. Ambiguity, corrupt records and unsupported
     /// schemas remain errors; callers must not fall back to another backend then.
@@ -1455,7 +1466,7 @@ impl Store {
         let mut output = None;
         {
             let _guard = self.lock_for_start(deadline)?;
-            instance = self.resolve(selector)?;
+            instance = self.resolve_start(selector)?;
             ensure!(
                 instance
                     .compose
@@ -4848,7 +4859,7 @@ mod tests {
         assert_eq!(completed.exit_code, Some(17));
         assert!(!store.directory(&instance.id).join("owner.lock").exists());
     }
-    #[rstest::rstest]
+    #[test]
     fn docker_startup_observes_only_its_instance() {
         let (_temporary, store, _) = fixture();
         let target = store.create(request()).unwrap();
@@ -4872,6 +4883,45 @@ mod tests {
             .join(crate::runtime::session_execution::STATE);
         fs::write(state, b"invalid").unwrap();
         assert!(store.observe_instance_by_id(&target.id).is_err());
+    }
+
+    #[test]
+    fn docker_startup_ignores_malformed_unrelated_session() {
+        let (_temporary, store, _) = fixture();
+        let target = store.create(request()).unwrap();
+        let unrelated = store.directory(&"c".repeat(64));
+        fs::create_dir(&unrelated).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(unrelated.join(crate::runtime::session_execution::STATE))
+            .unwrap()
+            .write_all(b"invalid")
+            .unwrap();
+
+        let observed = store.observe_instance_by_id(&target.id).unwrap().unwrap();
+        assert_eq!(observed.id, target.id);
+        assert_eq!(observed.generation, target.generation);
+        assert!(store.resolve(&target.id).is_err());
+    }
+
+    #[test]
+    fn docker_start_resolves_full_ids_directly_and_names_through_the_catalog() {
+        let (_temporary, store, _) = fixture();
+        let mut config = request();
+        config.name = Some("e".repeat(64));
+        let named = store.create(config).unwrap();
+        assert_eq!(store.resolve_start(&named.name).unwrap().id, named.id);
+
+        let target = store.create(request()).unwrap();
+        let unrelated = store.directory(&"d".repeat(64));
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("instance.json"), b"invalid").unwrap();
+
+        assert_eq!(store.resolve_start(&target.id).unwrap().id, target.id);
+        assert!(store.resolve_start(&target.name).is_err());
     }
 
     #[test]

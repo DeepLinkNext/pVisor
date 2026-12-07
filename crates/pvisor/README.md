@@ -139,7 +139,8 @@ before spawning the next generation and stops streaming at that generation's
 completion boundary.
 The detached container owner and VM process load their Session directly by its full ID
 during startup. Both check the requested execution generation. The owner also checks
-the starting phase under the store lock before supervising the VM.
+the starting phase under the store lock before supervising the VM. A start selected
+by full ID uses the same direct read; name and prefix selects still scan the catalog.
 Container stop-signal names/numbers use `pvisor-guest::control::parse_signal`,
 shared with the Windows frontend; host signal numbering does not select the
 Linux guest signal.
