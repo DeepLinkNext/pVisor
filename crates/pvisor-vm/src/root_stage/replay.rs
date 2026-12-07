@@ -234,28 +234,59 @@ mod guest_stat {
 }
 
 fn exchange(source: &Path, target: &Path) -> io::Result<()> {
-    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::ffi::CString;
     let from = CString::new(source.as_os_str().as_bytes())?;
     let to = CString::new(target.as_os_str().as_bytes())?;
     #[cfg(target_os = "macos")]
-    unsafe extern "C" {
-        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
-    }
-    #[cfg(target_os = "linux")]
-    unsafe extern "C" {
-        fn renameat2(
-            fromfd: c_int,
-            from: *const c_char,
-            tofd: c_int,
-            to: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
-    // Both platforms use flag 2 for an atomic swap. Paths refer to the private candidate.
-    #[cfg(target_os = "macos")]
-    let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 2) };
-    #[cfg(target_os = "linux")]
-    let rc = unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 2) };
+    let rc = {
+        use std::ffi::{c_char, c_int, c_uint};
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 2) }
+    };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let rc = {
+        use std::ffi::c_long;
+        // The standalone receiver uses only std. Static musl lacks a renameat2 wrapper.
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: c_long = 316;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: c_long = 276;
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+        }
+        unsafe {
+            syscall(
+                SYS_RENAMEAT2,
+                -100i32,
+                from.as_ptr(),
+                -100i32,
+                to.as_ptr(),
+                2u32,
+            )
+        }
+    };
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    let rc = {
+        use std::ffi::{c_char, c_int, c_uint};
+        unsafe extern "C" {
+            fn renameat2(
+                fromfd: c_int,
+                from: *const c_char,
+                tofd: c_int,
+                to: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 2) }
+    };
     if rc == 0 {
         Ok(())
     } else {
