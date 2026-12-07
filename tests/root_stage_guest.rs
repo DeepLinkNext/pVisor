@@ -10,6 +10,13 @@ unsafe extern "C" {
     fn syncfs(fd: i32) -> i32;
 }
 
+fn commit(root: &fs::File) -> io::Result<()> {
+    if unsafe { syncfs(root.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
@@ -21,6 +28,8 @@ fn main() -> io::Result<()> {
         assert!(!Path::new("/recreated/last").try_exists()?);
         assert_eq!(fs::read("/recreated/new")?, b"root only");
         assert!(!Path::new("/work/volume-only").try_exists()?);
+        assert_eq!(fs::read("/batch-alias")?, b"third");
+        assert!(!Path::new("/batch-data").try_exists()?);
         println!("RESTART_OK");
         return Ok(());
     }
@@ -31,14 +40,20 @@ fn main() -> io::Result<()> {
         fs::remove_file(last)?;
         fs::remove_dir(dir)?;
     }
+    let root = fs::File::open("/")?;
+    fs::write("/batch-data", b"first")?;
+    commit(&root)?;
+    fs::hard_link("/batch-data", "/batch-alias")?;
+    fs::write("/batch-data", b"second")?;
+    commit(&root)?;
+    fs::remove_file("/batch-data")?;
+    fs::write("/batch-alias", b"third")?;
+    commit(&root)?;
     fs::create_dir("/recreated")?;
     fs::write("/recreated/new", b"root only")?;
     fs::write("/work/source", b"edited")?;
     fs::write("/work/volume-only", b"volume only")?;
-    let root = fs::File::open("/")?;
-    if unsafe { syncfs(root.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    commit(&root)?;
     if Path::new("/work/observe").try_exists()? {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !Path::new("/work/observed").try_exists()? {

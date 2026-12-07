@@ -1310,7 +1310,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 root_stage: Some(root),
                 ..
             }) => root
-                .checkpoint(file)
+                .commit_batch(file)
                 .map_err(crate::devices::virtio::linux_errno::linux_error),
             _ => self.fs.syncfs(Context::from(in_header)),
         };

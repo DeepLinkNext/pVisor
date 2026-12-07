@@ -2310,11 +2310,16 @@ The guest and the host receiver enforce the same relative exclusion prefixes.
 The launcher passes them in the private WAL header. A list too large for the
 header selects the host overlay.
 
-On root `syncfs` the host validates the published journal, constructs a candidate
-under private work storage and atomically exchanges it with the visible upper.
-A failed checkpoint leaves the last published tree available for retry.
-The receiver currently replays the full session prefix at each changed checkpoint.
-It enumerates the WAL template and changed tree, independently of image size.
+Root `syncfs` commits a batch of guest mutations. The host alternates two
+independent upper trees, each with its own validated WAL position. It applies
+the missing records to the private tree and atomically exchanges that upper
+with the visible one. The host then applies the same batch to the retired tree,
+so both copies start the next commit at the acknowledged cursor. An unchanged cursor needs no replay or swap.
+The second tree consumes additional stage storage; it shares no writable inodes
+with the visible tree. A failure before the exchange discards the candidate
+and leaves the last committed upper intact. If refreshing the retired tree fails,
+the commit still succeeds. A discarded private tree can be rebuilt from the frozen
+template and accepted journal.
 File deletion and opaque directories use the ordinary host upper's whiteout
 format, so a subsequent launch can open the stage through the host overlay.
 

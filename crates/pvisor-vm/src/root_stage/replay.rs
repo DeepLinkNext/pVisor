@@ -328,6 +328,32 @@ impl StageTree {
         }
     }
 
+    fn finish_owner(&self, object: u64) -> io::Result<()> {
+        let Some(&(uid, gid, mode)) = self.guest_attrs.get(&object) else {
+            return Ok(());
+        };
+        let mode = u32::from(mode);
+        let value = format!("{uid}:{gid}:0{mode:o}");
+        if let Some(directory) = self.directories.get(&(object + 1)) {
+            guest_stat::write(directory, value.as_bytes())?;
+        } else if let Some(file) = self.file_path(object) {
+            let attrs = file.symlink_metadata()?;
+            if !attrs.is_file() {
+                return Err(invalid("ownership requires a regular file"));
+            }
+            let native = attrs.mode() & 0o7777;
+            if native & 0o200 == 0 {
+                fs::set_permissions(&file, Permissions::from_mode(0o600))?;
+            }
+            guest_stat::write(&file, value.as_bytes())?;
+            let final_mode = mode & 0o1777;
+            if native & 0o200 == 0 || native != final_mode {
+                fs::set_permissions(file, Permissions::from_mode(final_mode))?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, record: &Record) -> io::Result<()> {
         if self.new_files_only {
             let supported = match record.result() {
@@ -575,6 +601,10 @@ impl StageTree {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "The standalone WAL receiver includes the one-shot replay path."
+)]
 impl Stage {
     fn apply_prefix(
         &mut self,
@@ -656,26 +686,8 @@ impl Stage {
     }
 
     fn finish(self, cursor: usize) -> io::Result<(usize, usize)> {
-        for (&object, &(uid, gid, mode)) in &self.tree.guest_attrs {
-            let mode = u32::from(mode);
-            let value = format!("{uid}:{gid}:0{mode:o}");
-            if let Some(directory) = self.tree.directories.get(&(object + 1)) {
-                guest_stat::write(directory, value.as_bytes())?;
-            } else if let Some(file) = self.tree.file_path(object) {
-                let attrs = file.symlink_metadata()?;
-                if !attrs.is_file() {
-                    return Err(invalid("ownership requires a regular file"));
-                }
-                let native = attrs.mode() & 0o7777;
-                if native & 0o200 == 0 {
-                    fs::set_permissions(&file, Permissions::from_mode(0o600))?;
-                }
-                guest_stat::write(&file, value.as_bytes())?;
-                let final_mode = mode & 0o1777;
-                if native & 0o200 == 0 || native != final_mode {
-                    fs::set_permissions(file, Permissions::from_mode(final_mode))?;
-                }
-            }
+        for &object in self.tree.guest_attrs.keys() {
+            self.tree.finish_owner(object)?;
         }
         // A read-only parent must remain traversable until its children are finalized.
         let mut directories: Vec<_> = self.tree.directories.into_iter().collect();
@@ -696,27 +708,37 @@ impl Stage {
         expected: Option<usize>,
         mut read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut frame = Vec::new();
-        while *cursor < end {
-            if end - *cursor < 8 {
-                return Err(invalid("incomplete WAL header"));
-            }
-            let offset = *cursor;
-            let mut head = [0; 8];
-            read(&mut head, offset)?;
-            let length = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-            if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
-                return Err(invalid("invalid published frame length"));
-            }
-            frame.resize(length, 0);
-            frame[..8].copy_from_slice(&head);
-            read(&mut frame[8..], offset + 8)?;
-            let mut frame_cursor = 0;
-            self.apply_prefix(&frame, &mut frame_cursor, expected)?;
-            *cursor += length;
-        }
-        Ok(())
+        read_frames(cursor, end, &mut read, |frame| {
+            self.apply_prefix(frame, &mut 0, expected)
+        })
     }
+}
+
+fn read_frames(
+    cursor: &mut usize,
+    end: usize,
+    mut read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
+    mut apply: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut frame = Vec::new();
+    while *cursor < end {
+        if end - *cursor < 8 {
+            return Err(invalid("incomplete WAL header"));
+        }
+        let offset = *cursor;
+        let mut head = [0; 8];
+        read(&mut head, offset)?;
+        let length = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+        if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
+            return Err(invalid("invalid published frame length"));
+        }
+        frame.resize(length, 0);
+        frame[..8].copy_from_slice(&head);
+        read(&mut frame[8..], offset + 8)?;
+        apply(&frame)?;
+        *cursor += length;
+    }
+    Ok(())
 }
 
 fn published_end(window: &File, previous: usize, streaming: bool) -> io::Result<usize> {
