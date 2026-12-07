@@ -257,7 +257,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
-- **RNGK guest 自写 WAL：** [机制设计](filesystem/GUEST_WAL_DESIGN.md)、[Git 对照与专用共享窗口](evidence/rngk-guest-wal.md)。guest 追加、host 只读 WAL 并回放私有 stage；Git 仅验证易失备用 index，不改文件系统默认路径。
+- **RNGK guest 自写 WAL：** [协议与回放](filesystem/GUEST_WAL_DESIGN.md)、[rootfs 阶段提交及性能对照](evidence/rngk-guest-wal.md)。比较受支持的 rootfs stage 与独立工作区的 guest 耗时，并核对宿主增量结果。
 - **RNGK 混合 lower 的 Git 巡检：** [S01 配对计时与请求计数](evidence/rngk-git-scan.md#return-fallback-attributes-with-open)。回退 `OPEN` 附带句柄属性以减少 guest–host 往返；全可变 SDK 配置只作负对照，不替换 CLI 用户矩阵。
 - **RNGK 不可变共享惰性只读 `OPEN`：** [128 文件微基准与独立请求计数](evidence/native-lazy-open.md#multi-file-retest-without-profiling-in-the-timing-samples)。
   固定同一制品与显式不可变共享，九组随机配对，分列空打开关闭、重开后读、预开并复用 fd；

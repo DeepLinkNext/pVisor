@@ -8,7 +8,103 @@ pub mod model;
 include!("../../crates/pvisor-vm/src/root_stage/replay.rs");
 
 use std::time::{Duration, Instant};
+
 impl Stage {
+    fn apply_prefix(
+        &mut self,
+        prefix: &[u8],
+        cursor: &mut usize,
+        expected: Option<usize>,
+    ) -> io::Result<()> {
+        let first = self.view.records().len();
+        replay_prefix(&mut self.view, prefix, cursor)
+            .map_err(|error| invalid(format!("WAL: {error:?}")))?;
+        if expected.is_some_and(|count| self.view.record_count() > count) {
+            return Err(invalid("unexpected extra transactions"));
+        }
+        for record in &self.view.records()[first..] {
+            self.tree.apply(record)?;
+        }
+        self.view.discard_records();
+        Ok(())
+    }
+
+    fn prepare_root_upper(&self, tree: &Path) -> io::Result<()> {
+        let upper = tree.join("upper");
+        let work = tree.join("work");
+        if self.tree.directories.get(&2) != Some(&upper)
+            || self.tree.directories.get(&3) != Some(&work)
+        {
+            return Err(invalid(
+                "rootfs WAL requires the original upper and work directories",
+            ));
+        }
+        for dir in self
+            .tree
+            .directories
+            .values()
+            .filter(|dir| dir.starts_with(&upper))
+        {
+            for entry in fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                if name.as_bytes().starts_with(b".wh.")
+                    || cfg!(target_os = "macos")
+                        && name
+                            .as_bytes()
+                            .get(..4)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".wh."))
+                {
+                    return Err(invalid("reserved overlay name in rootfs WAL"));
+                }
+            }
+        }
+        for (id, dir) in &self.tree.directories {
+            if dir.starts_with(&upper)
+                && self
+                    .view
+                    .directory_xattrs(*id)
+                    .any(|(name, value)| name == b"user.overlay.opaque" && value == b"y")
+            {
+                File::create_new(dir.join(".wh..wh..opq"))?;
+            }
+        }
+        for object in &self.tree.whiteouts {
+            let Some(path) = self.tree.file_path(*object) else {
+                continue;
+            };
+            if !path.starts_with(&upper) {
+                continue;
+            }
+            let mut marker = OsString::from(".wh.");
+            marker.push(
+                path.file_name()
+                    .ok_or_else(|| invalid("missing whiteout name"))?,
+            );
+            if marker == ".wh..pvisor-root-metadata" {
+                return Err(invalid("whiteout conflicts with root metadata marker"));
+            }
+            fs::File::create_new(path.with_file_name(marker))?;
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, cursor: usize) -> io::Result<(usize, usize)> {
+        for &object in self.tree.guest_attrs.keys() {
+            self.tree.finish_owner(object)?;
+        }
+        // A read-only parent must remain traversable until its children are finalized.
+        let mut directories: Vec<_> = self.tree.directories.into_iter().collect();
+        directories.sort_unstable_by_key(|(_, path)| core::cmp::Reverse(path.components().count()));
+        for (id, path) in directories {
+            for (name, value) in self.view.directory_xattrs(id) {
+                guest_stat::write_named(&path, &std::ffi::CString::new(name)?, value)?;
+            }
+            fs::set_permissions(path, self.tree.directory_modes[&id].clone())?;
+        }
+        Ok((self.view.record_count(), cursor))
+    }
+
     fn replay_to(
         &mut self,
         window: &File,
@@ -16,9 +112,12 @@ impl Stage {
         end: usize,
         expected: Option<usize>,
     ) -> io::Result<()> {
-        self.replay_frames(cursor, end, expected, |bytes, offset| {
-            window.read_exact_at(bytes, 4096 + offset as u64)
-        })
+        read_frames(
+            cursor,
+            end,
+            |bytes, offset| window.read_exact_at(bytes, 4096 + offset as u64),
+            |frame| self.apply_prefix(frame, &mut 0, expected),
+        )
     }
 
     fn follow(
