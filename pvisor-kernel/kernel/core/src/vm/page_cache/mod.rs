@@ -294,47 +294,107 @@ impl PageCache {
         Ok(())
     }
 
-    /// Reserves frames before a fallible filesystem transaction. Dropping the
-    /// returned write leaves EOF and file bytes unchanged. The cache must be
-    /// anonymous, with shared writable mappings excluded by the filesystem.
-    pub(crate) fn prepare_anon_write(
+    /// Prepare a private-mappable file write. The filesystem excludes other I/O and
+    /// shared mappings. Dropping the reservation preserves file bytes and EOF.
+    pub(crate) fn prepare_file_write(
         &mut self,
         range: Range<usize>,
         old_size: usize,
+        journal_backed: bool,
     ) -> Result<impl FnOnce(&[u8]) + '_> {
-        assert!(self.0.backend.is_none() && !range.is_empty());
         let first = range.start / PAGE_SIZE;
         let indices = first..range.end.div_ceil(PAGE_SIZE);
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(indices.len())
             .map_err(|_| Error::new(Errno::ENOMEM))?;
-        let existing = self.size() / PAGE_SIZE;
         for idx in indices {
-            let page = if idx < existing {
-                self.0.commit_on_anonymous(idx)?
+            let start = idx * PAGE_SIZE;
+            let preserves_bytes =
+                range.start > start || range.end < old_size.min(start + PAGE_SIZE);
+            let page = if self.0.backend.is_some() && start < old_size && preserves_bytes {
+                self.0.commit_on_internal(idx, vmo::CommitMode::Read)?
             } else {
-                CachePage::alloc_zero()?
+                // Keep a new frame private until the journal accepts the write.
+                let existing = self.0.pages.lock().load(idx as u64).map(|p| p.clone());
+                match existing {
+                    Some(page) => page,
+                    None if self.0.backend.is_some() && start < old_size => {
+                        CachePage::alloc_uninit()?
+                    }
+                    None => CachePage::alloc_zero()?,
+                }
             };
             frames.push(page);
         }
-
         Ok(move |data: &[u8]| {
             assert_eq!(data.len(), range.len());
             let mut reader = VmReader::from(data);
-            for (idx, page) in (first..).zip(frames) {
-                let offset = range.start.saturating_sub(idx * PAGE_SIZE);
-                page.writer().skip(offset).write(&mut reader);
-                if idx >= existing {
-                    // An out-of-range frame cannot be faulted in before EOF grows.
-                    self.0.pages.lock().cursor_mut(idx as u64).store(page);
+            for (idx, reserved) in (first..).zip(frames) {
+                let start = idx * PAGE_SIZE;
+                let page = {
+                    let mut pages = self.0.pages.lock();
+                    let mut slot = pages.cursor_mut(idx as u64);
+                    // A private fault may have populated this slot during commit.
+                    if let Some(page) = slot.load() {
+                        page.clone()
+                    } else {
+                        slot.store(reserved.clone());
+                        reserved
+                    }
+                };
+                let page = page.lock();
+                page.writer()
+                    .skip(range.start.saturating_sub(start))
+                    .write(&mut reader);
+                if range.end < start + PAGE_SIZE && range.end >= old_size {
+                    let tail = range.end - start;
+                    page.writer().skip(tail).fill_zeros(PAGE_SIZE - tail);
+                }
+                if journal_backed {
+                    page.set_up_to_date();
+                } else {
+                    page.set_dirty();
                 }
             }
             if range.end > old_size {
-                // Anonymous holes and the discarded tail of a truncated page are zero.
                 self.resize_from_backing(range.end, old_size).unwrap();
             }
         })
+    }
+
+    /// Supply a clean page from an authenticated short-file read. Zero the EOF tail.
+    pub(crate) fn seed_first_page(
+        &mut self,
+        reader: &mut VmReader<ostd::mm::Infallible>,
+    ) -> Result<()> {
+        let page = self.0.commit_on_internal(0, vmo::CommitMode::Overwrite)?;
+        page.ensure_init(|page| {
+            let mut dst = page.writer();
+            dst.write(reader);
+            let remaining = dst.avail();
+            dst.fill_zeros(remaining);
+            page.set_up_to_date();
+            Ok(())
+        })
+    }
+
+    /// Clear a retained EOF page without reading or allocating a missing page.
+    pub(crate) fn clear_resident_tail(&self, eof: usize) {
+        let tail = eof % PAGE_SIZE;
+        if tail == 0 {
+            return;
+        }
+        let page = self
+            .0
+            .pages
+            .lock()
+            .load((eof / PAGE_SIZE) as u64)
+            .map(|p| p.clone());
+        if let Some(page) = page {
+            let page = page.lock();
+            page.writer().skip(tail).fill_zeros(PAGE_SIZE - tail);
+        }
     }
 
     /// Flushes dirty pages in the specified range to the backend storage.

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use crate::utils::eventfd::{EventFd, EFD_NONBLOCK};
+use crate::utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{ByteValued, GuestMemoryMmap};
 
 use super::super::Queue;
@@ -27,7 +27,7 @@ use super::null_fs::NullFs;
 use super::overlay::{Config as OverlayConfig, OverlayFs};
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
-use super::server::{reply_error, Server};
+use super::server::{Server, reply_error};
 use super::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 use crate::devices::virtio::{InterruptTransport, VirtioShmRegion};
 use crate::env::fs::FsProfile;
@@ -534,11 +534,7 @@ impl RequestPool {
         // if arm wins, that worker signals the sleeping owner. Never park with
         // an already queued completion, but still poll stop/kick events first.
         self.awaiting_wake.swap(true, Ordering::AcqRel);
-        if self.completed.is_empty() {
-            -1
-        } else {
-            0
-        }
+        if self.completed.is_empty() { -1 } else { 0 }
     }
 
     fn submit(&mut self, mut request: Request) {
@@ -711,6 +707,7 @@ pub(super) struct FsWorkerConfig {
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
     pub overlay_cfg: Option<OverlaySource>,
+    pub wal_spool: Option<Arc<super::server::WalSpool>>,
     pub read_only: bool,
     pub virtual_entries: Vec<VirtualDirEntry>,
     pub stop_fd: EventFd,
@@ -738,6 +735,7 @@ impl FsWorker {
             passthrough_cfg,
             overlay_cfg,
             read_only,
+            wal_spool,
             virtual_entries,
             stop_fd,
             exit_code,
@@ -799,8 +797,12 @@ impl FsWorker {
                     inner
                 };
                 FsServer::ReadOnly(
-                    Server::new(AugmentFs::new(inner, &inode_alloc, virtual_entries), guest_cache)
-                        .with_negative_entry_ttl(negative_entry_ttl),
+                    Server::new(
+                        AugmentFs::new(inner, &inode_alloc, virtual_entries),
+                        guest_cache,
+                    )
+                    .with_wal_spool(wal_spool)
+                    .with_negative_entry_ttl(negative_entry_ttl),
                 )
             }
             (None, Some(cfg)) => {
@@ -810,8 +812,11 @@ impl FsWorker {
                 #[cfg(not(target_os = "macos"))]
                 let _ = check_mountpoint;
                 FsServer::ReadWrite(
-                    Server::new(AugmentFs::new(inner, &inode_alloc, virtual_entries), guest_cache)
-                        .with_negative_entry_ttl(negative_entry_ttl),
+                    Server::new(
+                        AugmentFs::new(inner, &inode_alloc, virtual_entries),
+                        guest_cache,
+                    )
+                    .with_negative_entry_ttl(negative_entry_ttl),
                 )
             }
             (None, None) => FsServer::Null(Server::new(
@@ -1086,8 +1091,8 @@ impl FsWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
     use crate::env::fs as env;
-    use crate::devices::virtio::descriptor_utils::{create_descriptor_chain, DescriptorType};
     use std::time::Duration;
     use vm_memory::GuestAddress;
 
@@ -1113,14 +1118,12 @@ mod tests {
         assert_eq!(defaults.writeback, None);
         for value in ["0", "1", "", "false", "arbitrary"] {
             let profile =
-                FsProfile::parse(|key| (key == env::WRITEBACK).then(|| value.into()))
-                    .unwrap();
+                FsProfile::parse(|key| (key == env::WRITEBACK).then(|| value.into())).unwrap();
             assert_eq!(profile.writeback.as_deref(), Some(value));
         }
-        let non_unicode = FsProfile::parse(|key| {
-            (key == env::WRITEBACK).then(|| OsString::from_vec(vec![0xff]))
-        })
-        .unwrap();
+        let non_unicode =
+            FsProfile::parse(|key| (key == env::WRITEBACK).then(|| OsString::from_vec(vec![0xff])))
+                .unwrap();
         assert!(non_unicode.writeback.is_none());
         for key in [
             env::CACHE_EXPERIMENT,
@@ -1148,8 +1151,7 @@ mod tests {
         }
         for value in ["0", "9", "invalid"] {
             let profile =
-                FsProfile::parse(|key| (key == env::WORKERS).then(|| value.into()))
-                    .unwrap();
+                FsProfile::parse(|key| (key == env::WORKERS).then(|| value.into())).unwrap();
             assert!((1..=4).contains(&profile.workers));
         }
     }
@@ -1218,6 +1220,7 @@ mod tests {
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,
             overlay_cfg: None,
+            wal_spool: None,
             read_only: false,
             virtual_entries: vec![],
             stop_fd: EventFd::new(EFD_NONBLOCK).unwrap(),
@@ -1678,12 +1681,14 @@ mod tests {
             });
         }
         assert_eq!(normal.used.idx.get(), 2);
-        assert!(!worker
-            .dispatch_profile
-            .report()
-            .unwrap()
-            .measurements
-            .contains_key("notification_checks"));
+        assert!(
+            !worker
+                .dispatch_profile
+                .report()
+                .unwrap()
+                .measurements
+                .contains_key("notification_checks")
+        );
         worker.notify_completed([false, true]);
         let report = worker.dispatch_profile.report().unwrap();
         assert_eq!(report.measurements["published_completions"].units, 2);

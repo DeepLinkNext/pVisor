@@ -43,10 +43,10 @@ fn guest(wal: bool, checkpoint: bool) -> io::Result<()> {
     let old_target = File::open(root.join(name("dst", 0)))?;
     if wal {
         assert_eq!(
-            fs::create_dir(root.join("unsupported"))
+            std::os::unix::fs::symlink("", root.join("empty-target"))
                 .unwrap_err()
                 .raw_os_error(),
-            Some(95)
+            Some(2)
         );
     }
     println!("WAL_VFS_READY");

@@ -4,6 +4,7 @@ on:
     paths:
       - ".github/workflows/wal-cold-scan.yml"
       - "benchmark/filesystem/wal_scan_*"
+      - "benchmark/filesystem/guest_wal_ram_driver.rs"
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,6 @@ jobs:
           shared-key: wal-scan
       - name: Build the candidate and static guest
         run: |
-          /usr/bin/python3 -c 'import fcntl, os; assert callable(os.memfd_create) and fcntl.F_ADD_SEALS'
           native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
           rustup target add x86_64-unknown-linux-musl
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release \

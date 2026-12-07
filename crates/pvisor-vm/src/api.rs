@@ -150,6 +150,20 @@ pub struct NetworkStream {
     pub(crate) inner: crate::transport::Stream,
 }
 
+/// Host observation of one fresh volatile checkpoint workspace.
+#[derive(Debug)]
+pub struct WorkspaceCheckpoint {
+    /// Read-only descriptor for the session log. Sample its little-endian u64
+    /// cursor at offset zero and consume exactly that many bytes from offset
+    /// 4096. The file may already contain unpublished bytes beyond that prefix.
+    /// Keep this descriptor until the supervisor finishes consuming the log.
+    pub window: File,
+    /// Baseline identifier to supply when validating frames against the enrolled tree.
+    pub baseline: u64,
+    /// Session generation to validate independently of the baseline identifier.
+    pub generation: u64,
+}
+
 /// Configure owned resources before boot. Each successful call transfers the
 /// supplied resource into this configuration. Failed calls leave the previous
 /// configuration usable; init selection precedes root filesystem attachment.
@@ -214,7 +228,7 @@ pub trait VmConfiguration: Sized {
     /// Copy and validate a trusted kernel payload and guest load/entry addresses.
     /// Successful replacement retains its own bytes; invalid geometry preserves the prior kernel.
     fn embedded_kernel(&mut self, bytes: &[u8], guest_addr: u64, entry_addr: u64)
-        -> io::Result<()>;
+    -> io::Result<()>;
     /// Opt in to the versioned guest idle handoff. Requires a fresh Linux/KVM
     /// x86-64 VM with matching patched Linux firmware (one or two vCPUs) or an
     /// embedded Rust native kernel (one vCPU). Other targets,
@@ -348,6 +362,39 @@ pub trait VmConfiguration: Sized {
     /// # Ok::<(), io::Error>(())
     /// ```
     fn immutable_cached_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()>;
+    /// Attach a frozen, bounded staged workspace at the `pvisor-wal-stage` tag.
+    /// The guest mounts this tag writable. The physical share remains read-only.
+    /// The VM allocates a private window and one session identity per attachment.
+    /// The owner must retain the exact baseline and take the returned observer
+    /// into a process that outlives the VM to materialize checkpoints.
+    /// Files and directories with UTF-8 names and unaliased regular files are
+    /// supported up to 4096 entries. Writes use signed 64-bit file offsets.
+    /// The guest stages sealed frames in batches in a growable private host file
+    /// and can reload evicted pages from it. The file retains the whole session
+    /// history and requires sufficient host storage. File fsync is local. Mount
+    /// syncfs publishes the pending prefix. A staging error leaves the previous
+    /// checkpoint visible and accepted writes available for retry. Checkpoints
+    /// have no crash durability.
+    /// Regular files support create, write, resize, rename and unlink. Directories
+    /// support mkdir, rename and empty rmdir. Chmod supports rwx permission bits
+    /// and the sticky/setgid bits on directories. The guest can create hard links
+    /// to regular files and symbolic links with UTF-8 targets. Chown on a regular
+    /// file or directory records guest UID, GID and mode together. Replaying
+    /// those attributes requires user xattrs on the private host stage.
+    /// Changing the owner of a symbolic link itself is unsupported.
+    /// Returns Unsupported for Linux guests, unsupported VMM profiles or trees.
+    /// An error leaves existing attachments intact. One workspace per VM.
+    ///
+    /// ```
+    /// use pvisor_vm::api::{VmBuilder, VmConfiguration};
+    /// let mut vm = VmBuilder::new(1, 256)?;
+    /// let frozen = tempfile::tempdir()?;
+    /// // The default Linux guest keeps its ordinary overlay.
+    /// assert_eq!(vm.checkpoint_workspace(frozen.path()).unwrap_err().kind(),
+    ///            std::io::ErrorKind::Unsupported);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    fn checkpoint_workspace(&mut self, baseline: &Path) -> io::Result<WorkspaceCheckpoint>;
     /// Attach a caller-owned private directory with persistent guest identities.
     /// The caller retains its root/mount identity, owns every backing inode and
     /// excludes host authority and external writers for the attachment lifetime.
@@ -406,6 +453,13 @@ pub trait VmConfiguration: Sized {
     /// Attach a writable merged overlay. `shm_size` must be zero; DAX for this
     /// merged view is Unsupported. Failure preserves previous attachments.
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()>;
+    /// Attach a logically immutable image and its VM-exclusive writable stage at `/dev/root`.
+    /// The owner retains a stable lower view for the VM lifetime. Physical layer cache
+    /// declarations and per-volume attachments keep their own contracts. A fresh eligible
+    /// RNGK stage uses a volatile guest journal and publishes a sparse upper at mount sync.
+    /// Other profiles and populated stages use the ordinary root overlay. Configuration
+    /// validation and errors match `overlay`; failure does not attach a filesystem.
+    fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()>;
     /// Boot with the built-in PID 1 and no overlay layers attached. PID 1 mounts
     /// a second virtio-fs device as the workload root before reading launch JSON.
     /// The first FUSE INIT for that mount calls `prepare` once on a filesystem

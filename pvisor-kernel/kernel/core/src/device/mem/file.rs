@@ -6,7 +6,7 @@ use core::sync::atomic::{Ordering, fence};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use ostd::{
     io::IoMem,
-    mm::{CachePolicy, VmIoOnce},
+    mm::{CachePolicy, VmIo, VmIoOnce},
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use spin::Once;
@@ -52,6 +52,47 @@ pub(crate) fn wal_stage_config() -> Option<(u64, u64, bool)> {
         generation.parse().ok()?,
         ids.is_some(),
     ))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn wal_header_bytes(offset: usize) -> Result<Vec<u8>> {
+    let memory = WAL_WINDOW.get().ok_or(Errno::ENODEV)?.lock();
+    let len = memory.read_once::<u64>(offset)?;
+    if len > PAGE_SIZE.saturating_sub(offset + 8) as u64 {
+        return_errno!(Errno::EINVAL);
+    }
+    let mut bytes = vec![0; len as usize];
+    memory.read_bytes(offset + 8, &mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn stage_wal_bytes(offset: usize, bytes: &[u8]) -> Result<()> {
+    let memory = WAL_WINDOW.get().ok_or(Errno::ENODEV)?.lock();
+    if offset < memory.read_once::<u64>(0)? as usize
+        || bytes.len() > WAL_CAPACITY.saturating_sub(offset)
+    {
+        return_errno!(Errno::EINVAL);
+    }
+    memory
+        .write_prefix_fallible(
+            PAGE_SIZE + offset,
+            &mut VmReader::from(bytes).to_fallible(),
+            bytes.len(),
+        )
+        .map_err(|(e, _)| Error::from(e))?;
+    Ok(())
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn publish_wal_cursor(previous: usize, end: usize) -> Result<()> {
+    let memory = WAL_WINDOW.get().ok_or(Errno::ENODEV)?.lock();
+    if memory.read_once::<u64>(0)? != previous as u64 || end < previous {
+        return_errno!(Errno::EIO);
+    }
+    fence(Ordering::Release);
+    memory.write_once(0, &(end as u64))?;
+    Ok(())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

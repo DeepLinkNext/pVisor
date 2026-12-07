@@ -12,11 +12,69 @@ pub use crate::api::RamReclaim;
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
 // HVF maps whole 16 KiB host pages. The payload still starts at byte 4096.
-pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+{
     16 * 1024 + 1024 * 1024
 } else {
     4096 + 1024 * 1024
 };
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn validate_workspace_tree(root: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut pending = vec![root.to_path_buf()];
+    let mut count = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let attrs = entry.path().symlink_metadata()?;
+            count += 1;
+            if count > 4096
+                || entry.file_name().to_str().is_none()
+                || !(attrs.is_dir() || attrs.is_file() && attrs.nlink() == 1)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "checkpoint baseline requires at most 4096 UTF-8 entries, directories and unaliased regular files",
+                ));
+            }
+            if attrs.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn workspace_window() -> std::io::Result<(File, File)> {
+    use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+    use nix::sys::memfd::{MFdFlags, memfd_create};
+    use std::os::fd::AsRawFd;
+
+    let writer = File::from(memfd_create(
+        c"pvisor-wal",
+        MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+    )?);
+    writer.set_len(WAL_WINDOW_SIZE as u64)?;
+    fcntl(
+        &writer,
+        FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL),
+    )?;
+    let reader = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))?;
+    Ok((writer, reader))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn workspace_window() -> std::io::Result<(File, File)> {
+    let named = tempfile::NamedTempFile::new()?;
+    named.as_file().set_len(WAL_WINDOW_SIZE as u64)?;
+    let reader = File::open(named.path())?;
+    Ok((named.into_file(), reader))
+}
 
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
     open_diagnostic_window("PVISOR_DIAG_NATIVE_DIRECT_RING", DIRECT_RING_SIZE)
@@ -25,11 +83,12 @@ pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
 pub(crate) fn open_diagnostic_window(setting: &str, size: usize) -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+        use nix::fcntl::{FcntlArg, SealFlag, fcntl};
 
-        let path = std::env::var_os(setting).ok_or(
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "diagnostic window missing"),
-        )?;
+        let path = std::env::var_os(setting).ok_or(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "diagnostic window missing",
+        ))?;
         let file = File::options().read(true).write(true).open(path)?;
         let required = SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL;
         if file.metadata()?.len() != size as u64
@@ -48,9 +107,8 @@ pub(crate) fn open_diagnostic_window(setting: &str, size: usize) -> std::io::Res
         if setting != "PVISOR_DIAG_NATIVE_WAL_WINDOW" {
             return Err(std::io::ErrorKind::Unsupported.into());
         }
-        let path = PathBuf::from(
-            std::env::var_os(setting).ok_or(std::io::ErrorKind::InvalidInput)?,
-        );
+        let path =
+            PathBuf::from(std::env::var_os(setting).ok_or(std::io::ErrorKind::InvalidInput)?);
         if !path.is_absolute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -60,7 +118,9 @@ pub(crate) fn open_diagnostic_window(setting: &str, size: usize) -> std::io::Res
         let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         pending.as_file().set_len(size as u64)?;
-        pending.as_file().set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        pending
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
         Ok(Arc::new(pending.persist_noclobber(path)?))
     }
     #[cfg(not(any(
@@ -85,7 +145,7 @@ pub(crate) fn map_diagnostic_window(
     file: Arc<File>,
     size: usize,
 ) -> std::io::Result<GuestMemoryMmap> {
-    use vm_memory::{mmap::MmapRegionBuilder, GuestRegionMmap};
+    use vm_memory::{GuestRegionMmap, mmap::MmapRegionBuilder};
 
     let region = MmapRegionBuilder::new(size)
         .with_file_offset(FileOffset::from_arc(file, 0))
@@ -187,7 +247,7 @@ pub(crate) use native_thp::map as map_native_thp;
 ))]
 mod native_thp {
     use super::{GuestAddress, GuestMemoryMmap};
-    use vm_memory::{mmap::MmapRegion, GuestMemoryRegion, GuestRegionMmap};
+    use vm_memory::{GuestMemoryRegion, GuestRegionMmap, mmap::MmapRegion};
 
     const PMD_SIZE: usize = 2 << 20;
 
@@ -337,10 +397,7 @@ pub(crate) fn page_inventory(memory: &GuestMemoryMmap) -> Result<(u64, Vec<[u64;
     }
     let page = page as usize;
     let mut rows = Vec::new();
-    for region in memory
-        .iter()
-        .filter(|region| region.owned())
-    {
+    for region in memory.iter().filter(|region| region.owned()) {
         if !(region.len() as usize).is_multiple_of(page)
             || !(region.as_ptr() as usize).is_multiple_of(page)
         {

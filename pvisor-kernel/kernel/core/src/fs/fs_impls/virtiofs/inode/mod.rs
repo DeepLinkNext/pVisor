@@ -42,6 +42,7 @@ use super::{
     valid_until,
     wal_stage::WalPages,
 };
+use crate::fs::vfs::xattr::{XattrName, XattrSetFlags};
 use crate::{
     fs::{
         file::{
@@ -97,11 +98,19 @@ pub(super) struct VirtioFsInode {
 }
 
 impl VirtioFsInode {
-    pub(super) fn wal_pages(&self, size: usize) -> Result<&Mutex<WalPages>> {
+    pub(super) fn wal_pages(
+        &self,
+        size: usize,
+        idle: &super::wal_stage::IdlePages,
+    ) -> Result<&Mutex<WalPages>> {
         if let Some(pages) = self.wal_pages.get() {
             return Ok(pages);
         }
-        let pages = Box::new(Mutex::new(WalPages::new(size)?));
+        let pages = Box::new(Mutex::new(WalPages::from_baseline(
+            self.weak_self.clone(),
+            size,
+            idle.clone(),
+        )?));
         Ok(self.wal_pages.call_once(|| pages))
     }
 
@@ -364,6 +373,57 @@ impl Inode for VirtioFsInode {
         self.setattr(setattr_req)
     }
 
+    fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage
+            .lock()
+            .get_dir_xattr(self.ino(), name.full_name(), out)
+    }
+    fn list_xattr(
+        &self,
+        name: crate::fs::vfs::xattr::XattrNamespace,
+        out: &mut VmWriter,
+    ) -> Result<usize> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage.lock().list_dir_xattr(self.ino(), name, out)
+    }
+    fn set_xattr(
+        &self,
+        _: &Dentry,
+        name: XattrName,
+        input: &mut VmReader,
+        flags: XattrSetFlags,
+    ) -> Result<()> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage
+            .lock()
+            .set_dir_xattr(self.ino(), name.full_name(), Some(input), flags)
+    }
+    fn remove_xattr(&self, _: &Dentry, name: XattrName) -> Result<()> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage.lock().set_dir_xattr(
+            self.ino(),
+            name.full_name(),
+            None,
+            XattrSetFlags::REPLACE_ONLY,
+        )
+    }
     fn metadata(&self) -> Result<Metadata> {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage() {
@@ -414,27 +474,41 @@ impl Inode for VirtioFsInode {
     }
 
     fn set_mode(&self, _self_dentry: &Dentry, mode: InodeMode) -> Result<()> {
+        if let Some(stage) = self.fs_ref().wal_stage() {
+            return stage.lock().chmod(self.ino(), mode);
+        }
         let mode_bits = self.type_() as u32 | u32::from(mode.bits());
         let setattr_req = SetattrReq::new(SetattrValid::FATTR_MODE).set_mode(mode_bits);
         self.setattr(setattr_req)
+    }
+
+    fn set_ownership(&self, _dentry: &Dentry, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
+        if let Some(stage) = self.fs_ref().wal_stage() {
+            return stage.lock().chown(self.ino(), uid, gid);
+        }
+        if let Some(uid) = uid {
+            self.setattr(SetattrReq::new(SetattrValid::FATTR_UID).set_uid(uid.into()))?;
+        }
+        if let Some(gid) = gid {
+            self.setattr(SetattrReq::new(SetattrValid::FATTR_GID).set_gid(gid.into()))?;
+        }
+        Ok(())
     }
 
     fn owner(&self) -> Result<Uid> {
         Ok(self.metadata()?.uid)
     }
 
-    fn set_owner(&self, _self_dentry: &Dentry, uid: Uid) -> Result<()> {
-        let setattr_req = SetattrReq::new(SetattrValid::FATTR_UID).set_uid(uid.into());
-        self.setattr(setattr_req)
+    fn set_owner(&self, dentry: &Dentry, uid: Uid) -> Result<()> {
+        self.set_ownership(dentry, Some(uid), None)
     }
 
     fn group(&self) -> Result<Gid> {
         Ok(self.metadata()?.gid)
     }
 
-    fn set_group(&self, _self_dentry: &Dentry, gid: Gid) -> Result<()> {
-        let setattr_req = SetattrReq::new(SetattrValid::FATTR_GID).set_gid(gid.into());
-        self.setattr(setattr_req)
+    fn set_group(&self, dentry: &Dentry, gid: Gid) -> Result<()> {
+        self.set_ownership(dentry, None, Some(gid))
     }
 
     fn atime(&self) -> Duration {
@@ -539,10 +613,7 @@ impl Inode for VirtioFsInode {
     ) -> Result<Arc<dyn Inode>> {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage() {
-            if type_ != InodeType::File {
-                return_errno!(Errno::EOPNOTSUPP);
-            }
-            return stage.lock().create(&fs, self.ino(), name, mode);
+            return stage.lock().create(&fs, self.ino(), name, type_, mode);
         }
         let parent_nodeid = self.nodeid();
         let create_reply = match type_ {
@@ -640,11 +711,17 @@ impl Inode for VirtioFsInode {
         _self_dentry: &Dentry,
         name: &str,
         target: &str,
-        _mode: InodeMode,
+        mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
         let fs = self.fs_ref();
-        if fs.wal_stage().is_some() {
-            return_errno!(Errno::EOPNOTSUPP);
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().create_node(
+                &fs,
+                self.ino(),
+                name,
+                mode,
+                super::wal_file::WalNode::Symlink(target.into()),
+            );
         }
         let child = {
             let entry_reply = fs
@@ -658,8 +735,8 @@ impl Inode for VirtioFsInode {
     }
 
     fn link(&self, _self_dentry: &Dentry, old_dentry: &Dentry, name: &str) -> Result<()> {
-        if self.fs_ref().wal_stage().is_some() {
-            return_errno!(Errno::EOPNOTSUPP);
+        if let Some(stage) = self.fs_ref().wal_stage() {
+            return stage.lock().link(self.ino(), name, old_dentry.inode());
         }
         let old = old_dentry.inode().downcast_ref::<VirtioFsInode>().unwrap();
 
@@ -700,8 +777,8 @@ impl Inode for VirtioFsInode {
 
     fn rmdir(&self, child_dentry: &Dentry) -> Result<()> {
         let fs = self.fs_ref();
-        if fs.wal_stage().is_some() {
-            return_errno!(Errno::EOPNOTSUPP);
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().rmdir(self.ino(), &child_dentry.name());
         }
         let name = child_dentry.name();
         let child = child_dentry
@@ -726,6 +803,17 @@ impl Inode for VirtioFsInode {
         replaced_inode: Option<&Arc<dyn Inode>>,
         mode: RenameMode,
     ) -> Result<()> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            return stage.lock().rename_to(
+                &fs,
+                self.ino(),
+                &old_child_dentry.name(),
+                new_dir_dentry,
+                new_name,
+                mode,
+            );
+        }
         if mode == RenameMode::Exchange {
             return_errno_with_message!(
                 Errno::EINVAL,
@@ -736,21 +824,8 @@ impl Inode for VirtioFsInode {
         let new_dir_inode = new_dir_dentry
             .inode()
             .downcast_ref::<VirtioFsInode>()
-            .unwrap();
-        let fs = self.fs_ref();
+            .ok_or_else(|| Error::new(Errno::EXDEV))?;
         let new_fs = new_dir_inode.fs_ref();
-        if let Some(stage) = fs.wal_stage() {
-            if !Arc::ptr_eq(&fs, &new_fs) {
-                return_errno!(Errno::EXDEV);
-            }
-            return stage.lock().rename(
-                self.ino(),
-                &old_child_dentry.name(),
-                new_dir_inode.ino(),
-                new_name,
-                mode == RenameMode::Replace,
-            );
-        }
         if new_fs.wal_stage().is_some() {
             return_errno!(Errno::EXDEV);
         }

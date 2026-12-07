@@ -14,6 +14,7 @@ mod wal_file;
 #[allow(dead_code)] // The decoder and producer-only API are exercised by host probes.
 mod wal_namespace;
 mod wal_stage;
+mod wal_stream;
 
 use core::time::Duration;
 

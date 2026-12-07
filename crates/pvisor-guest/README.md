@@ -85,6 +85,11 @@ and final synchronization, PID 1 reports that token and a checked `0..=255` code
 once. Missing/failed handshake prevents workload start; there is no legacy ioctl
 fallback. Shared request numbers and byte framing live in `api`.
 
+For a WAL-backed image root, PID 1 reads the validated launch configuration
+from the bootstrap mount, mounts the image lower read-only and mounts a guest
+overlay with its private WAL upper and work directory. PID 1 enters this root
+before mounting volumes. Its final root `syncfs` waits for host publication.
+
 With the deferred OverlayFS boot profile, PID 1 claims the exit token on the
 minimal bootstrap root, then mounts `pvisor-rootfs` and changes root before
 reading launch JSON. The host can prepare that mount after PID 1 reaches it.
@@ -121,8 +126,8 @@ paths: direct virtio-console descriptors remain exclusive-open devices.
 Docker-style launches select the existing attached pipe/PTY adapter, keeping
 path opens on the same captured I/O channels as inherited-descriptor writes.
 
-Before reporting workload exit, PID 1 synchronizes every visible virtio-fs
-mount and checks its result. This drains guest writes that outlive ordinary
+Before reporting workload exit, PID 1 synchronizes the root mount when it is
+overlayfs and every visible virtio-fs mount. It checks each result. This drains guest writes that outlive ordinary
 file closes. A writeback failure is reported and changes the final status to
 125, including when the workload itself exited successfully. Mount paths are
 decoded from the bounded kernel mount table; a failure on one mount does not

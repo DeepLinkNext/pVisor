@@ -49,14 +49,14 @@ mod vmm;
 
 #[path = "api.rs"]
 pub mod api;
-mod env;
-mod experimental_kernel;
 #[cfg(unix)]
 #[path = "backend.rs"]
 mod backend;
 #[cfg(unix)]
 #[path = "builder.rs"]
 mod builder;
+mod env;
+mod experimental_kernel;
 #[path = "firmware.rs"]
 mod firmware;
 #[cfg(unix)]
@@ -74,6 +74,13 @@ mod portable;
 #[cfg(unix)]
 #[path = "ram_dedup.rs"]
 mod ram_dedup;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "macos"),
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+#[path = "root_stage.rs"]
+mod root_stage;
 #[cfg(unix)]
 #[path = "shared_kernel.rs"]
 mod shared_kernel;

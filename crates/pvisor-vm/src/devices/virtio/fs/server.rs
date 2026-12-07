@@ -132,6 +132,56 @@ impl ZeroCopyWriter for &mut OwnedReadBuffer {
     }
 }
 
+// The first MiB shares the existing guest RAM window. The rest is append-only.
+pub(super) struct WalSpool {
+    file: Arc<File>,
+    end: Mutex<u64>,
+    pub(super) root_stage: Option<Arc<crate::root_stage::RootStage>>,
+}
+
+impl WalSpool {
+    pub(super) fn new(file: Arc<File>) -> Self {
+        Self {
+            file,
+            end: Mutex::new(1 << 20),
+            root_stage: None,
+        }
+    }
+
+    fn append(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let mut end = self.end.lock().unwrap();
+        let next = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|n| *n <= i64::MAX as u64 - 4096)
+            .ok_or_else(einval)?;
+        if offset == *end {
+            self.file.write_all_at(bytes, 4096 + offset)?;
+            *end = next;
+        } else if offset >= 1 << 20 && next <= *end {
+            let mut prior = vec![0; bytes.len()];
+            self.file.read_exact_at(&mut prior, 4096 + offset)?;
+            if prior != bytes {
+                return Err(einval());
+            }
+        } else {
+            return Err(einval());
+        }
+        Ok(())
+    }
+
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if offset
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|n| n > *self.end.lock().unwrap())
+        {
+            return Err(einval());
+        }
+        self.file.read_exact_at(bytes, 4096 + offset)
+    }
+}
+
 pub struct Server<F: FileSystem + Sync> {
     profile: pvisor_overlay_core::profile::Profile,
     dispatch_profile: pvisor_overlay_core::profile::Profile,
@@ -140,6 +190,7 @@ pub struct Server<F: FileSystem + Sync> {
     fs: F,
     guest_cache: bool,
     options: AtomicU64,
+    wal_spool: Option<Arc<WalSpool>>,
     guest_exit_enabled: bool,
     guest_exit: Mutex<super::guest_exit::GuestExit>,
 }
@@ -172,9 +223,15 @@ impl<F: FileSystem + Sync> Server<F> {
             fs,
             guest_cache,
             options: AtomicU64::new(FsOptions::empty().bits()),
+            wal_spool: None,
             guest_exit_enabled: false,
             guest_exit: Mutex::new(Default::default()),
         }
+    }
+
+    pub(super) fn with_wal_spool(mut self, spool: Option<Arc<WalSpool>>) -> Self {
+        self.wal_spool = spool;
+        self
     }
 
     pub(super) fn with_negative_entry_ttl(mut self, ttl: Duration) -> Self {
@@ -220,6 +277,11 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     pub fn capture_state(&self, next_inode: u64) -> io::Result<super::snapshot::ServerSnapshot> {
+        if self.wal_spool.is_some() {
+            return Err(io::Error::other(
+                "a checkpoint workspace owns a live WAL spool",
+            ));
+        }
         let guest_exit = self.guest_exit.lock().unwrap().clone();
         if matches!(guest_exit, super::guest_exit::GuestExit::Submitted) {
             return Err(io::Error::new(
@@ -349,6 +411,9 @@ impl<F: FileSystem + Sync> Server<F> {
             in_header.opcode, self.profile_scope, in_header.nodeid, in_header.unique
         );
         match in_header.opcode {
+            x if x == Opcode::WalRead as u32 || x == Opcode::WalAppend as u32 => {
+                self.wal_io(in_header, r, w)
+            }
             x if x == Opcode::ReadImmutableFile as u32 => self.read_immutable_file(in_header, r, w),
             x if x == Opcode::CheckMountpoint as u32 => self.check_mountpoint(in_header, r, w),
             x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
@@ -438,6 +503,45 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
+    fn wal_io(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        let Some(spool) = &self.wal_spool else {
+            return reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
+                header.unique,
+                w,
+            );
+        };
+        let append = header.opcode == Opcode::WalAppend as u32;
+        let (offset, size, body) = if append {
+            let arg: WriteIn = r.read_obj().map_err(Error::DecodeMessage)?;
+            (arg.offset, arg.size, size_of::<WriteIn>())
+        } else {
+            let arg: ReadIn = r.read_obj().map_err(Error::DecodeMessage)?;
+            (arg.offset, arg.size, size_of::<ReadIn>())
+        };
+        if header.nodeid != 1
+            || size == 0
+            || size > 65536
+            || header.len as usize
+                != size_of::<InHeader>() + body + if append { size as usize } else { 0 }
+        {
+            return reply_error(einval(), header.unique, w);
+        }
+        let mut buf = vec![0; size as usize];
+        if append {
+            r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+            match spool.append(offset, &buf) {
+                Ok(()) => reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w),
+                Err(e) => reply_error(linux_error(e), header.unique, w),
+            }
+        } else {
+            match spool.read(offset, &mut buf) {
+                Ok(()) => reply_ok(None::<u8>, Some(&buf), header.unique, w),
+                Err(e) => reply_error(linux_error(e), header.unique, w),
+            }
+        }
+    }
+
     fn read_immutable_file(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         if header.len as usize != size_of::<InHeader>() + size_of::<ReadIn>() {
             return reply_error(io::Error::from_raw_os_error(libc::EINVAL), header.unique, w);
@@ -503,9 +607,14 @@ impl<F: FileSystem + Sync> Server<F> {
             in_header.unique, in_header.nodeid
         );
 
-        let out = match self.fs.lookup(Context::from(in_header), in_header.nodeid.into(), name) {
+        let out = match self
+            .fs
+            .lookup(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(entry) => EntryOut::from(entry),
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) && !self.negative_entry_ttl.is_zero() => {
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOENT) && !self.negative_entry_ttl.is_zero() =>
+            {
                 EntryOut {
                     entry_valid: self.negative_entry_ttl.as_secs(),
                     entry_valid_nsec: self.negative_entry_ttl.subsec_nanos(),
@@ -544,9 +653,9 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn attr_payload(&self, header: InHeader, handle: Option<F::Handle>) -> io::Result<AttrOut> {
-        let (st, timeout) =
-            self.fs
-                .getattr(Context::from(header), header.nodeid.into(), handle)?;
+        let (st, timeout) = self
+            .fs
+            .getattr(Context::from(header), header.nodeid.into(), handle)?;
         Ok(AttrOut {
             attr_valid: timeout.as_secs(),
             attr_valid_nsec: timeout.subsec_nanos(),
@@ -845,11 +954,7 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     // Keep native and Host-owned OPEN capability negotiation identical.
-    fn open_payload(
-        &self,
-        in_header: InHeader,
-        arg: OpenIn,
-    ) -> io::Result<(OpenOut, OpenTail)> {
+    fn open_payload(&self, in_header: InHeader, arg: OpenIn) -> io::Result<(OpenOut, OpenTail)> {
         let OpenIn { flags, open_flags } = arg;
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
         let features = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
@@ -1199,7 +1304,17 @@ impl<F: FileSystem + Sync> Server<F> {
             return Err(Error::InvalidHeaderLength);
         }
         let _: SyncfsIn = r.read_obj().map_err(Error::DecodeMessage)?;
-        match self.fs.syncfs(Context::from(in_header)) {
+        let result = match self.wal_spool.as_deref() {
+            Some(WalSpool {
+                file,
+                root_stage: Some(root),
+                ..
+            }) => root
+                .checkpoint(file)
+                .map_err(crate::devices::virtio::linux_errno::linux_error),
+            _ => self.fs.syncfs(Context::from(in_header)),
+        };
+        match result {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(error) => reply_error(error, in_header.unique, w),
         }
@@ -1451,9 +1566,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     self.profile.add(label, 0);
                 }
                 let mut enabled = capable & (want | supported);
-                if enabled.intersects(
-                    FsOptions::WRITEBACK_CACHE | FsOptions::PVISOR_WRITEBACK,
-                ) {
+                if enabled.intersects(FsOptions::WRITEBACK_CACHE | FsOptions::PVISOR_WRITEBACK) {
                     enabled.remove(FsOptions::PVISOR_SYNC_KILLPRIV);
                 }
                 if !enabled.contains(FsOptions::WRITEBACK_CACHE) {
@@ -2651,7 +2764,11 @@ mod guest_cache_tests {
         assert_eq!(header.error, 0);
         assert_eq!(
             bytes.len(),
-            24 + if has_attributes { size_of::<AttrOut>() } else { 0 },
+            24 + if has_attributes {
+                size_of::<AttrOut>()
+            } else {
+                0
+            },
         );
         if has_attributes {
             let mut attributes = AttrOut::default();
@@ -3609,10 +3726,7 @@ mod guest_cache_tests {
             fn capture_state(&self) -> io::Result<super::super::snapshot::FsSnapshot> {
                 Ok(super::super::snapshot::FsSnapshot::Null)
             }
-            fn restore_state(
-                &self,
-                state: &super::super::snapshot::FsSnapshot,
-            ) -> io::Result<()> {
+            fn restore_state(&self, state: &super::super::snapshot::FsSnapshot) -> io::Result<()> {
                 match state {
                     super::super::snapshot::FsSnapshot::Null => Ok(()),
                     _ => Err(io::Error::new(
@@ -3679,8 +3793,8 @@ mod guest_cache_tests {
                         ),
                         capable | FsOptions::PVISOR_SYNC_KILLPRIV,
                     );
-                    let negotiated_writeback = writeback
-                        && capable.contains(FsOptions::WRITEBACK_CACHE);
+                    let negotiated_writeback =
+                        writeback && capable.contains(FsOptions::WRITEBACK_CACHE);
                     assert_eq!(
                         options.contains(FsOptions::PVISOR_SYNC_KILLPRIV),
                         eligible
@@ -3966,6 +4080,49 @@ mod guest_cache_tests {
                 !enabled
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_spool_tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    fn append_is_contiguous_and_retries_preserve_existing_bytes() -> io::Result<()> {
+        let start = 1 << 20;
+        let spool = WalSpool::new(Arc::new(tempfile::tempfile()?));
+        spool.append(start, b"first")?;
+        spool.append(start, b"first")?;
+        spool.append(start + 1, b"ir")?;
+        for (offset, data) in [
+            (0, &b"x"[..]),
+            (start, b"X"),
+            (start + 4, b"two"),
+            (start + 6, b"x"),
+        ] {
+            assert_eq!(
+                spool.append(offset, data).unwrap_err().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+        }
+        assert!(spool.read(start + 5, &mut [0]).is_err());
+        spool.append(start + 5, b" second")?;
+        let mut data = [0; 12];
+        spool.read(start, &mut data)?;
+        assert_eq!(&data, b"first second");
+        Ok(())
+    }
+
+    #[rstest]
+    fn failed_write_leaves_the_staged_end_unchanged() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let spool = WalSpool::new(Arc::new(File::open(file.path())?));
+        let start = 1 << 20;
+        assert!(spool.append(start, b"x").is_err());
+        assert_eq!(*spool.end.lock().unwrap(), start);
+        assert!(spool.read(start, &mut [0]).is_err());
+        Ok(())
     }
 }
 

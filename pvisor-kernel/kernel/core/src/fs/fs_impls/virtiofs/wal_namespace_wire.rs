@@ -9,8 +9,9 @@ const MAGIC: &[u8; 4] = b"GWN2";
 const SEAL: &[u8; 8] = b"COMMIT01";
 const HEADER: usize = 32;
 const FOOTER: usize = 16;
-const DATA_OVERHEAD: usize = HEADER + 1 + 8 + 8 + FOOTER;
-const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
+pub const WRITE_PAYLOAD_OFFSET: usize = HEADER + 1 + 8 + 8;
+const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
+pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum WireError {
@@ -56,6 +57,17 @@ impl Writer {
         self.append(operation, |_| Ok(()))
     }
 
+    /// Transfer one complete frame to an append-only owner before applying it.
+    pub fn commit_stream<E: From<WireError>>(
+        &mut self,
+        operation: Operation,
+        stage: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<Outcome, E> {
+        self.view.discard_records();
+        self.bytes.clear();
+        self.append(operation, |writer| stage(&writer.bytes))
+    }
+
     /// Publish the encoded transaction after admission, before mutating the namespace.
     pub fn commit_with<E: From<WireError>>(
         &mut self,
@@ -90,7 +102,7 @@ impl Writer {
         let record = Record {
             baseline: self.view.baseline,
             generation: self.view.generation,
-            sequence: self.view.commits.len(),
+            sequence: self.view.record_count(),
             operation,
             outcome,
         };
@@ -143,8 +155,19 @@ fn put_key(bytes: &mut Vec<u8>, directory: u64, name: &[u8]) -> Result<(), WireE
 
 fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), WireError> {
     let payload = match &record.operation {
-        Operation::Create { name, .. } => 9 + name.len() + 8 + 2,
-        Operation::Unlink { name, .. } => 9 + name.len() + 8,
+        Operation::DirectoryXattr { name, value, .. } => {
+            10 + name.len() + value.as_ref().map_or(0, Vec::len)
+        }
+        Operation::Exchange { from, to, .. } => 34 + from.len() + to.len(),
+        Operation::Create { name, owner, .. } | Operation::Mkdir { name, owner, .. } => {
+            9 + name.len() + 8 + 2 + 8 * usize::from(owner.is_some())
+        }
+        Operation::Whiteout { name, .. } => 9 + name.len() + 8,
+        Operation::SetAttrs { .. } => 18,
+        Operation::Symlink { name, target, .. } => 9 + name.len() + 8 + target.len(),
+        Operation::Link { name, .. } => 9 + name.len() + 8,
+        Operation::Chmod { .. } => 10,
+        Operation::Unlink { name, .. } | Operation::Rmdir { name, .. } => 9 + name.len() + 8,
         Operation::Rename { from, to, .. } => {
             let Outcome::Renamed { replaced, .. } = record.outcome else {
                 return Err(WireError::Invalid);
@@ -168,20 +191,83 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
     bytes.extend(sequence.to_le_bytes());
     match (&record.operation, record.outcome) {
         (
+            Operation::DirectoryXattr {
+                directory,
+                name,
+                value,
+            },
+            Outcome::Data,
+        ) => {
+            bytes.push(15);
+            put_key(bytes, *directory, name)?;
+            bytes.push(u8::from(value.is_some()));
+            if let Some(data) = value {
+                bytes.extend_from_slice(data);
+            }
+        }
+        (
+            Operation::Exchange {
+                from_directory,
+                from,
+                to_directory,
+                to,
+            },
+            Outcome::Renamed {
+                object,
+                replaced: Some(other),
+            },
+        ) => {
+            bytes.push(16);
+            put_key(bytes, *from_directory, from)?;
+            put_key(bytes, *to_directory, to)?;
+            bytes.extend(object.to_le_bytes());
+            bytes.extend(other.to_le_bytes());
+        }
+        (Operation::Whiteout { directory, name }, Outcome::Created(object)) => {
+            bytes.push(14);
+            put_key(bytes, *directory, name)?;
+            bytes.extend(object.to_le_bytes());
+        }
+        (
             Operation::Create {
                 directory,
                 name,
                 mode,
+                owner,
+            }
+            | Operation::Mkdir {
+                directory,
+                name,
+                mode,
+                owner,
             },
             Outcome::Created(object),
         ) => {
-            bytes.push(1);
+            bytes.push(
+                match (matches!(record.operation, Operation::Mkdir { .. }), owner) {
+                    (false, None) => 1,
+                    (true, None) => 6,
+                    (false, Some(_)) => 12,
+                    (true, Some(_)) => 13,
+                },
+            );
             put_key(bytes, *directory, name)?;
             bytes.extend(object.to_le_bytes());
             bytes.extend(mode.to_le_bytes());
+            if let Some((uid, gid)) = owner {
+                bytes.extend(uid.to_le_bytes());
+                bytes.extend(gid.to_le_bytes());
+            }
         }
-        (Operation::Unlink { directory, name }, Outcome::Unlinked(object)) => {
-            bytes.push(2);
+        (
+            Operation::Unlink { directory, name } | Operation::Rmdir { directory, name },
+            Outcome::Unlinked(object),
+        ) => {
+            bytes.push(if matches!(record.operation, Operation::Rmdir { .. }) {
+                7
+            } else {
+                2
+            });
             put_key(bytes, *directory, name)?;
             bytes.extend(object.to_le_bytes());
         }
@@ -218,6 +304,51 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             bytes.extend(offset.to_le_bytes());
             bytes.extend_from_slice(data);
         }
+        (
+            Operation::Symlink {
+                directory,
+                name,
+                target,
+            },
+            Outcome::Created(object),
+        ) => {
+            bytes.push(9);
+            put_key(bytes, *directory, name)?;
+            bytes.extend(object.to_le_bytes());
+            bytes.extend_from_slice(target.as_bytes());
+        }
+        (
+            Operation::Link {
+                directory,
+                name,
+                object,
+            },
+            Outcome::Data,
+        ) => {
+            bytes.push(10);
+            put_key(bytes, *directory, name)?;
+            bytes.extend(object.to_le_bytes());
+        }
+        (
+            Operation::SetAttrs {
+                object,
+                uid,
+                gid,
+                mode,
+            },
+            Outcome::Data,
+        ) => {
+            bytes.push(11);
+            bytes.extend(object.to_le_bytes());
+            bytes.extend(uid.to_le_bytes());
+            bytes.extend(gid.to_le_bytes());
+            bytes.extend(mode.to_le_bytes());
+        }
+        (Operation::Chmod { object, mode }, Outcome::Data) => {
+            bytes.push(8);
+            bytes.extend(object.to_le_bytes());
+            bytes.extend(mode.to_le_bytes());
+        }
         (Operation::Resize { object, size }, Outcome::Data) => {
             bytes.push(5);
             bytes.extend(object.to_le_bytes());
@@ -236,6 +367,10 @@ fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], WireError> {
     let (part, rest) = bytes.split_at_checked(len).ok_or(WireError::Invalid)?;
     *bytes = rest;
     Ok(part)
+}
+
+fn id(bytes: &mut &[u8]) -> Result<u32, WireError> {
+    Ok(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()))
 }
 
 fn word(bytes: &mut &[u8]) -> Result<u64, WireError> {
@@ -278,23 +413,86 @@ fn decode(bytes: &[u8]) -> Result<(Record, usize), WireError> {
     let mut data = &body[HEADER..];
     let opcode = take(&mut data, 1)?[0];
     let (operation, outcome) = match opcode {
-        1 => {
+        15 => {
+            let (directory, name) = key(&mut data)?;
+            let value = flag(&mut data)?.then(|| core::mem::take(&mut data).to_vec());
+            (
+                Operation::DirectoryXattr {
+                    directory,
+                    name,
+                    value,
+                },
+                Outcome::Data,
+            )
+        }
+        16 => {
+            let (from_directory, from) = key(&mut data)?;
+            let (to_directory, to) = key(&mut data)?;
+            (
+                Operation::Exchange {
+                    from_directory,
+                    from,
+                    to_directory,
+                    to,
+                },
+                Outcome::Renamed {
+                    object: word(&mut data)?,
+                    replaced: Some(word(&mut data)?),
+                },
+            )
+        }
+        14 => {
+            let (directory, name) = key(&mut data)?;
+            (
+                Operation::Whiteout { directory, name },
+                Outcome::Created(word(&mut data)?),
+            )
+        }
+        11 => (
+            Operation::SetAttrs {
+                object: word(&mut data)?,
+                uid: id(&mut data)?,
+                gid: id(&mut data)?,
+                mode: u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap()),
+            },
+            Outcome::Data,
+        ),
+        1 | 6 | 12 | 13 => {
             let (directory, name) = key(&mut data)?;
             let object = word(&mut data)?;
             let mode = u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap());
+            let owner = if matches!(opcode, 12 | 13) {
+                Some((id(&mut data)?, id(&mut data)?))
+            } else {
+                None
+            };
             (
-                Operation::Create {
-                    directory,
-                    name,
-                    mode,
+                if matches!(opcode, 6 | 13) {
+                    Operation::Mkdir {
+                        directory,
+                        name,
+                        mode,
+                        owner,
+                    }
+                } else {
+                    Operation::Create {
+                        directory,
+                        name,
+                        mode,
+                        owner,
+                    }
                 },
                 Outcome::Created(object),
             )
         }
-        2 => {
+        2 | 7 => {
             let (directory, name) = key(&mut data)?;
             (
-                Operation::Unlink { directory, name },
+                if opcode == 7 {
+                    Operation::Rmdir { directory, name }
+                } else {
+                    Operation::Unlink { directory, name }
+                },
                 Outcome::Unlinked(word(&mut data)?),
             )
         }
@@ -332,6 +530,39 @@ fn decode(bytes: &[u8]) -> Result<(Record, usize), WireError> {
                 Outcome::Data,
             )
         }
+        9 => {
+            let (directory, name) = key(&mut data)?;
+            let object = word(&mut data)?;
+            let target = core::str::from_utf8(core::mem::take(&mut data))
+                .map_err(|_| WireError::Invalid)?
+                .into();
+            (
+                Operation::Symlink {
+                    directory,
+                    name,
+                    target,
+                },
+                Outcome::Created(object),
+            )
+        }
+        10 => {
+            let (directory, name) = key(&mut data)?;
+            (
+                Operation::Link {
+                    directory,
+                    name,
+                    object: word(&mut data)?,
+                },
+                Outcome::Data,
+            )
+        }
+        8 => (
+            Operation::Chmod {
+                object: word(&mut data)?,
+                mode: u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap()),
+            },
+            Outcome::Data,
+        ),
         5 => (
             Operation::Resize {
                 object: word(&mut data)?,
@@ -383,6 +614,204 @@ mod tests {
     }
 
     #[test]
+    fn stream_admission_retries_the_same_frame_and_sequence() {
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        let mut rejected = Vec::new();
+        assert_eq!(
+            writer.commit_stream(rename(), |frame| {
+                rejected.extend_from_slice(frame);
+                Err(WireError::Capacity)
+            }),
+            Err(WireError::Capacity)
+        );
+        assert_eq!(writer.view().record_count(), 0);
+        assert_eq!(writer.view().lookup(1, b"source"), Ok(Some(10)));
+
+        let mut log = Vec::new();
+        writer
+            .commit_stream(rename(), |frame| {
+                assert_eq!(frame, &rejected);
+                log.extend_from_slice(frame);
+                Ok::<_, WireError>(())
+            })
+            .unwrap();
+        writer
+            .commit_stream(
+                Operation::Unlink {
+                    directory: 2,
+                    name: b"target".to_vec(),
+                },
+                |frame| {
+                    log.extend_from_slice(frame);
+                    Ok::<_, WireError>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(writer.view().record_count(), 2);
+        assert_eq!(writer.view().records().len(), 1);
+        let mut replay = baseline();
+        replay_prefix(&mut replay, &log, &mut 0).unwrap();
+        assert_eq!(replay.lookup(2, b"target"), Ok(None));
+        assert_eq!(replay.record_count(), 2);
+    }
+
+    #[test]
+    fn directory_transactions_preserve_identity_and_reject_invalid_moves() {
+        let view = || Namespace::new(7, 2, vec![1], vec![], 20).unwrap();
+        let mkdir = |directory, name: &[u8]| Operation::Mkdir {
+            directory,
+            name: name.into(),
+            mode: 0o751,
+            owner: None,
+        };
+        let rename = |source, dest, from: &[u8], to: &[u8]| Operation::Rename {
+            from_directory: source,
+            to_directory: dest,
+            from: from.into(),
+            to: to.into(),
+            replace: true,
+        };
+        let rmdir = |dir, name: &[u8]| Operation::Rmdir {
+            directory: dir,
+            name: name.into(),
+        };
+        let mut writer = Writer::new(view(), 4096);
+        assert_eq!(writer.commit(mkdir(1, b"outer")), Ok(Outcome::Created(1)));
+        assert_eq!(writer.commit(mkdir(2, b"inner")), Ok(Outcome::Created(2)));
+        let before = writer.bytes().len();
+        assert_eq!(
+            writer.commit(rename(1, 3, b"outer", b"cycle")),
+            Err(Error::InvalidData.into())
+        );
+        assert_eq!(
+            writer.commit(rmdir(1, b"outer")),
+            Err(Error::NotEmpty.into())
+        );
+        assert_eq!(
+            writer.commit(Operation::Unlink {
+                directory: 1,
+                name: b"outer".to_vec()
+            }),
+            Err(Error::IsDir.into())
+        );
+        assert_eq!(writer.bytes().len(), before);
+        writer.commit(rename(2, 1, b"inner", b"moved")).unwrap();
+        writer.commit(rmdir(1, b"outer")).unwrap();
+        assert_eq!(
+            writer.commit(mkdir(2, b"stale")),
+            Err(Error::UnknownDirectory.into())
+        );
+        writer
+            .commit(Operation::Chmod {
+                object: 2,
+                mode: 0o550,
+            })
+            .unwrap();
+        let mut host = view();
+        let mut cursor = 0;
+        replay_prefix(&mut host, writer.bytes(), &mut cursor).unwrap();
+        assert_eq!(host.lookup(1, b"moved"), Ok(Some(2)));
+        assert_eq!(host.records(), writer.view().records());
+        let mut full = Writer::new(view(), before - 1);
+        full.commit(mkdir(1, b"outer")).unwrap();
+        assert_eq!(full.commit(mkdir(2, b"inner")), Err(WireError::Capacity));
+        assert_eq!(full.view().lookup(2, b"inner"), Ok(None));
+    }
+
+    #[test]
+    fn links_preserve_identity_and_validate_target_and_budget_before_commit() {
+        let link = |object, name: &[u8]| Operation::Link {
+            directory: 1,
+            name: name.into(),
+            object,
+        };
+        let symlink = |target: &str| Operation::Symlink {
+            directory: 1,
+            name: b"sym".into(),
+            target: target.into(),
+        };
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        for target in ["", "embedded\0nul", &"x".repeat(4096)] {
+            assert_eq!(
+                writer.commit(symlink(target)),
+                Err(Error::InvalidData.into())
+            );
+        }
+        assert!(writer.bytes().is_empty());
+        let target = "x".repeat(4095);
+        assert_eq!(writer.commit(symlink(&target)), Ok(Outcome::Created(21)));
+        let mut short = Writer::new(baseline(), writer.bytes().len() - 1);
+        assert_eq!(short.commit(symlink(&target)), Err(WireError::Capacity));
+        assert_eq!(short.view().lookup(1, b"sym"), Ok(None));
+        assert_eq!(
+            writer.commit(link(21, b"alias")),
+            Err(Error::Missing.into())
+        );
+        assert_eq!(
+            writer.commit(Operation::Chmod {
+                object: 21,
+                mode: 0o600
+            }),
+            Err(Error::InvalidData.into())
+        );
+        writer.commit(link(10, b"alias")).unwrap();
+        for name in [b"source".as_slice(), b"alias"] {
+            writer
+                .commit(Operation::Unlink {
+                    directory: 1,
+                    name: name.into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(writer.commit(link(10, b"gone")), Err(Error::Missing.into()));
+        let mut host = baseline();
+        replay_prefix(&mut host, writer.bytes(), &mut 0).unwrap();
+        assert_eq!(host.records(), writer.view().records());
+        assert_eq!(host.lookup(1, b"alias"), Ok(None));
+    }
+
+    #[test]
+    fn ownership_is_one_frame_and_invalid_updates_leave_it_unpublished() {
+        let update = |object, uid, mode| Operation::SetAttrs {
+            object,
+            uid,
+            gid: 7654,
+            mode,
+        };
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        for invalid in [
+            update(11, 9876, 0o700),
+            update(10, u32::MAX, 0o700),
+            update(10, 9876, 0o4755),
+            update(10, 9876, 0o2755),
+        ] {
+            assert_eq!(writer.commit(invalid), Err(Error::InvalidData.into()));
+        }
+        assert!(writer.bytes().is_empty());
+        writer.commit(update(10, 9876, 0o600)).unwrap();
+        let mut short = Writer::new(baseline(), writer.bytes().len() - 1);
+        assert_eq!(
+            short.commit(update(10, 9876, 0o600)),
+            Err(WireError::Capacity)
+        );
+        assert!(short.bytes().is_empty());
+        let mut host = baseline();
+        let mut cursor = 0;
+        assert!(
+            replay_prefix(
+                &mut host,
+                &writer.bytes()[..writer.bytes().len() - 1],
+                &mut cursor
+            )
+            .is_err()
+        );
+        assert_eq!(cursor, 0);
+        replay_prefix(&mut host, writer.bytes(), &mut cursor).unwrap();
+        assert_eq!(host.records().len(), 1);
+        assert_eq!(host.records()[0].operation(), &update(10, 9876, 0o600));
+    }
+
+    #[test]
     fn failed_publish_does_not_change_the_namespace_or_advance_sequence() {
         let mut guest = Writer::new(baseline(), MAX_FRAME);
         assert_eq!(
@@ -410,6 +839,7 @@ mod tests {
                 directory: 1,
                 name: b"next".to_vec(),
                 mode: 0o600,
+                owner: None,
             })
             .unwrap();
         assert_eq!(guest.view().lookup(2, b"target"), Ok(Some(10)));
@@ -472,6 +902,7 @@ mod tests {
                 directory: 1,
                 name: b"new".to_vec(),
                 mode: 0o640,
+                owner: None,
             })
             .unwrap()
         else {
@@ -553,6 +984,7 @@ mod tests {
                 directory: 1,
                 name: b"\xff".to_vec(),
                 mode: 0o644,
+                owner: None,
             })
             .unwrap();
         let first = guest.bytes().len();

@@ -34,7 +34,7 @@ use crate::{
 /// according to the flags returned by the server.
 pub(super) struct VirtioFsFile {
     inode: Arc<VirtioFsInode>,
-    open_handle: Arc<VirtioFsOpenHandle>,
+    pub(super) open_handle: Arc<VirtioFsOpenHandle>,
     cache_policy: CachePolicy,
 }
 
@@ -138,7 +138,7 @@ impl FileOps for VirtioFsFile {
             let stage = stage.lock();
             if stage.can_write_baseline(self.inode.ino()) {
                 return read_segments(writers, |done, writer| {
-                    stage.read_baseline(&self.inode, fh, offset + done, writer)
+                    stage.read_baseline(&self.inode, offset + done, writer)
                 });
             }
         }
@@ -172,7 +172,6 @@ impl FileOps for VirtioFsFile {
             }
             return stage.lock().write_baseline(
                 &self.inode,
-                fh,
                 offset,
                 status_flags.contains(StatusFlags::O_APPEND),
                 reader,
@@ -214,7 +213,10 @@ impl PerOpenFileOps for VirtioFsFile {
             let stage = stage.lock();
             if stage.can_write_baseline(self.inode.ino()) {
                 return Ok(MappableObject::PrivateFile(
-                    stage.map_baseline(&self.inode, self.open_handle.fh())?,
+                    self.inode
+                        .wal_pages(stage.metadata(self.inode.ino())?.size, &stage.idle_pages)?
+                        .lock()
+                        .vmo(),
                 ));
             }
             drop(stage);
@@ -303,7 +305,10 @@ impl PerOpenFileOps for VirtioFsFile {
 }
 
 /// A read-only open on fully materialized WAL pages. The VFS checked this opener.
-pub(super) struct ResidentWalFile(pub(super) Arc<VirtioFsInode>);
+pub(super) struct ResidentWalFile {
+    pub(super) inode: Arc<VirtioFsInode>,
+    pub(super) _pages: super::wal_stage::PageLease,
+}
 
 impl Pollable for ResidentWalFile {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
@@ -325,10 +330,10 @@ impl FileOps for ResidentWalFile {
         if flags.contains(StatusFlags::O_DIRECT) {
             return_errno!(Errno::EOPNOTSUPP);
         }
-        let fs = self.0.fs_ref();
+        let fs = self.inode.fs_ref();
         let stage = fs.wal_stage().unwrap().lock();
-        let size = stage.metadata(self.0.ino())?.size;
-        let pages = self.0.wal_pages(size)?.lock();
+        let size = stage.metadata(self.inode.ino())?.size;
+        let pages = self.inode.wal_pages(size, &stage.idle_pages)?.lock();
         read_segments(writers, |done, writer| {
             pages.read(size, offset + done, writer)
         })
@@ -349,20 +354,25 @@ impl PerOpenFileOps for ResidentWalFile {
     }
 
     fn seek_end(&self) -> Result<Option<usize>> {
-        Ok(Some(self.0.metadata()?.size))
+        Ok(Some(self.inode.metadata()?.size))
     }
 
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
         if request.is_shared() {
             return_errno!(Errno::ENODEV);
         }
+        let fs = self.inode.fs_ref();
+        let stage = fs.wal_stage().unwrap().lock();
         Ok(MappableObject::PrivateFile(
-            self.0.wal_pages(self.0.metadata()?.size)?.lock().vmo(),
+            self.inode
+                .wal_pages(stage.metadata(self.inode.ino())?.size, &stage.idle_pages)?
+                .lock()
+                .vmo(),
         ))
     }
 
     fn sync(&self, _: SyncMode) -> Result<()> {
-        self.0.fs_ref().wal_stage().unwrap().lock().sync_file()
+        self.inode.fs_ref().wal_stage().unwrap().lock().sync_file()
     }
 }
 

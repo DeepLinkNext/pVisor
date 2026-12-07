@@ -278,6 +278,56 @@ impl FuseSession {
             .contains(FileSystemFeatures::PVISOR_IMMUTABLE_FILE_READ)
     }
 
+    /// Retrieves previously staged bytes using the session-private journal.
+    pub fn wal_read(&self, offset: u64, bytes: &mut [u8]) -> Result<(), FuseError> {
+        let buf = self.alloc_read_buf(bytes.len())?;
+        let mut op = ReadOperation::wal(ReadReq::new(
+            FuseFileHandle::new(0),
+            offset,
+            bytes.len() as u32,
+            0,
+        ));
+        let waiter = self.device.submit_fuse_op(
+            FUSE_ROOT_ID,
+            &mut op,
+            Some(FuseDataBuf::Read(smallvec![buf.clone()])),
+            None,
+        )?;
+        if waiter.wait().payload_len()? != bytes.len() {
+            return Err(FuseError::MalformedResponse);
+        }
+        buf.reader()
+            .unwrap()
+            .read(&mut ostd::mm::VmWriter::from(bytes));
+        Ok(())
+    }
+
+    /// Stages bytes without advancing the supervisor's published cursor.
+    pub fn wal_append(&self, offset: u64, bytes: &[u8]) -> Result<(), FuseError> {
+        let buf = self.alloc_write_buf(bytes.len())?;
+        buf.writer()
+            .unwrap()
+            .write(&mut ostd::mm::VmReader::from(bytes));
+        let mut op = WriteOperation::wal(WriteReq::new(
+            FuseFileHandle::new(0),
+            offset,
+            bytes.len() as u32,
+            0,
+            aster_fuse::WriteFlags::empty(),
+        ));
+        let waiter = self.device.submit_fuse_op(
+            FUSE_ROOT_ID,
+            &mut op,
+            Some(FuseDataBuf::Write(smallvec![buf])),
+            None,
+        )?;
+        match waiter.wait() {
+            FuseCompletion::Complete(_) => Ok(()),
+            FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
+            _ => Err(FuseError::MalformedResponse),
+        }
+    }
+
     /// Reads an entire small immutable file with the opener's credentials.
     pub fn read_immutable_file(
         &self,

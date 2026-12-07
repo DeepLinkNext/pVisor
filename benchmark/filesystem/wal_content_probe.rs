@@ -77,10 +77,7 @@ fn main() -> io::Result<()> {
             .write(true)
             .open("/stage/target/file-01")?;
         assert_eq!(file.sync_all().unwrap_err().raw_os_error(), Some(95));
-        assert_eq!(
-            file.set_len(1024 * 1024).unwrap_err().raw_os_error(),
-            Some(27)
-        );
+        assert_eq!(file.set_len(u64::MAX).unwrap_err().raw_os_error(), Some(22));
         assert_eq!(file.metadata()?.len(), BYTES as u64);
     }
     println!("WAL_CONTENT_DONE {elapsed}");

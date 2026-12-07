@@ -2,31 +2,42 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use aster_fuse::{
-    EntryReply, FUSE_ROOT_ID, FuseFileHandle, FuseInitFlags, FuseNodeId, ReadReq,
+    EntryReply, FUSE_ROOT_ID, FuseInitFlags, FuseNodeId, ReadReq,
     ops::read_index::ReaddirplusOperation,
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use io_util::batch::IoBatch;
 use ostd::mm::io::util::HasVmReaderWriter;
 
 use super::{
     fs::VirtioFs,
     inode::{VirtioFsInode, metadata_from_attr},
-    wal_file::{LOCAL_INO, WalFile},
+    open_handle::OpenHandles,
+    wal_file::{LOCAL_INO, WalInode, WalNode},
     wal_namespace::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
         wire::{WireError, Writer},
     },
+    wal_stream::{Extents, Journal},
 };
 use crate::{
     fs::{
         file::{AccessMode, InodeMode, InodeType, StatusFlags},
         utils::DirentVisitor,
-        vfs::inode::{FileOps, Inode, Metadata},
+        vfs::{
+            file_system::FileSystem,
+            inode::{FileOps, Inode, Metadata, RenameMode},
+            path::Dentry,
+        },
     },
     prelude::*,
-    process::posix_thread::AsPosixThread,
+    process::{
+        Gid, Uid, UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
+    },
+    security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
-    vm::page_cache::{PageCache, Vmo},
+    vm::page_cache::{LockedCachePage, PageCache, PageCacheBackend, PageRun, Vmo},
 };
 
 const ROOT: u64 = 1;
@@ -46,7 +57,8 @@ pub(super) struct WalStage {
     writer: Writer,
     checkpoint: bool,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
-    local_capacity: usize,
+    dirty_pages: usize,
+    pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
     metadata: BTreeMap<u64, Metadata>,
@@ -57,47 +69,264 @@ struct Directory {
     parent_ino: u64,
 }
 
-struct CleanPages {
-    /// Baseline bytes beyond a published truncation can never reappear.
-    end: usize,
-    loaded: u64,
+pub(super) type IdlePages = Arc<WalCache>;
+pub(super) struct WalCache {
+    queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
+    journal: Option<Mutex<Journal>>,
 }
 
-const _: () = assert!(MAX_FILE_BYTES.div_ceil(PAGE_SIZE as u64) <= u64::BITS as u64);
+pub(super) struct PageLease {
+    reader: Arc<BaselineReader>,
+    writing: bool,
+}
 
-impl CleanPages {
-    fn loaded(&self, page: usize) -> bool {
-        self.loaded & (1 << page) != 0
+impl Drop for PageLease {
+    fn drop(&mut self) {
+        if self.writing {
+            self.reader.writing.store(false, Ordering::Release);
+        } else {
+            self.reader.leases.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+pub(super) struct BaselineReader {
+    edits: Mutex<Extents>,
+    weak_self: Weak<Self>,
+    leases: AtomicUsize,
+    writing: core::sync::atomic::AtomicBool,
+    inode: Weak<VirtioFsInode>,
+    end: AtomicUsize,
+    handles: OpenHandles,
+    cache: spin::Once<Weak<Vmo>>,
+    idle: IdlePages,
+}
+
+impl BaselineReader {
+    fn fill(&self, first: usize, pages: &[LockedCachePage]) -> Result<()> {
+        let start = first * PAGE_SIZE;
+        let end = start + pages.len() * PAGE_SIZE;
+        let edits = self.edits.lock();
+        if let Some(journal) = &self.idle.journal
+            && edits.overlaps(start..end)
+        {
+            let journal = journal.lock();
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(end - start)
+                .map_err(|_| Error::new(Errno::ENOMEM))?;
+            buf.resize(end - start, 0);
+            let mut pos = start;
+            for (range, source) in edits.parts(start..end) {
+                self.read_original(pos, &mut buf[pos - start..range.start - start])?;
+                journal.read(source, &mut buf[range.start - start..range.end - start])?;
+                pos = range.end;
+            }
+            self.read_original(pos, &mut buf[pos - start..])?;
+            let mut src = VmReader::from(buf.as_slice());
+            for page in pages {
+                page.writer().write(&mut src);
+                page.set_up_to_date();
+            }
+            drop(journal);
+            drop(edits);
+            self.remember_clean(first, pages.len());
+            return Ok(());
+        }
+        drop(edits);
+        self.fill_original(first, pages)
     }
 
-    fn mark_loaded(&mut self, pages: core::ops::Range<usize>) {
-        for page in pages {
-            self.loaded |= 1 << page;
+    fn read_original(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let len = self
+            .end
+            .load(Ordering::Acquire)
+            .saturating_sub(offset)
+            .min(dst.len());
+        if len == 0 {
+            return Ok(());
         }
+        let inode = self.inode.upgrade().ok_or(Errno::EIO)?;
+        let handle = self.handles.find_readable_handle().ok_or(Errno::EBADF)?;
+        let fs = inode.fs_ref();
+        let session = fs.session();
+        let buf = session.alloc_read_buf(len)?;
+        let mut done = 0;
+        while done < len {
+            let n = session.read(
+                inode.nodeid(),
+                ReadReq::new(handle.fh(), (offset + done) as u64, (len - done) as u32, 0),
+                buf.clone(),
+            )?;
+            if n == 0 || n > len - done {
+                return_errno!(Errno::EIO);
+            }
+            buf.reader()?
+                .limit(n)
+                .read(&mut VmWriter::from(&mut dst[done..done + n]));
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn fill_original(&self, first: usize, pages: &[LockedCachePage]) -> Result<()> {
+        let offset = first * PAGE_SIZE;
+        let len = self
+            .end
+            .load(Ordering::Acquire)
+            .saturating_sub(offset)
+            .min(pages.len() * PAGE_SIZE);
+        if len != 0 {
+            let inode = self.inode.upgrade().ok_or(Errno::EIO)?;
+            let handle = self.handles.find_readable_handle().ok_or(Errno::EBADF)?;
+            let fs = inode.fs_ref();
+            let session = fs.session();
+            let buf = session.alloc_read_buf(len)?;
+            let mut done = 0;
+            while done < len {
+                let count = session.read(
+                    inode.nodeid(),
+                    ReadReq::new(handle.fh(), (offset + done) as u64, (len - done) as u32, 0),
+                    buf.clone(),
+                )?;
+                if count == 0 || count > len - done {
+                    return_errno!(Errno::EIO);
+                }
+                let mut copied = 0;
+                while copied < count {
+                    let pos = done + copied;
+                    let len = (PAGE_SIZE - pos % PAGE_SIZE).min(count - copied);
+                    pages[pos / PAGE_SIZE]
+                        .writer()
+                        .skip(pos % PAGE_SIZE)
+                        .write(buf.reader()?.skip(copied).limit(len));
+                    copied += len;
+                }
+                done += count;
+            }
+        }
+        for (i, page) in pages.iter().enumerate() {
+            let used = len.saturating_sub(i * PAGE_SIZE).min(PAGE_SIZE);
+            page.writer().skip(used).fill_zeros(PAGE_SIZE - used);
+            page.set_up_to_date();
+        }
+        self.remember_clean(first, pages.len());
+        Ok(())
+    }
+
+    fn remember_clean(&self, first: usize, count: usize) {
+        let mut idle = self.idle.queue.lock();
+        for idx in first..first + count {
+            idle.put(
+                (self.weak_self.as_ptr() as usize, idx),
+                self.weak_self.clone(),
+            );
+        }
+        let attempts = idle.len().min(16);
+        for _ in 0..attempts {
+            if idle.len() <= CAPACITY / PAGE_SIZE {
+                break;
+            }
+            let (key, owner) = idle.pop_lru().unwrap();
+            let idx = key.1;
+            if let Some(owner) = owner.upgrade()
+                && (owner.writing.load(Ordering::Acquire)
+                    || (owner.leases.load(Ordering::Acquire) != 0
+                        && idx * PAGE_SIZE < owner.end.load(Ordering::Acquire))
+                    || owner
+                        .cache
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|v| !v.reclaim_clean_page(idx)))
+            {
+                idle.put(key, Arc::downgrade(&owner));
+            }
+        }
+    }
+}
+
+impl PageCacheBackend for BaselineReader {
+    fn read_page_async(&self, idx: usize, page: LockedCachePage, _: &mut IoBatch) -> Result<()> {
+        self.fill(idx, core::slice::from_ref(&page))
+    }
+
+    fn read_pages_async(&self, mut pages: PageRun<'_>, _: &mut IoBatch) -> Result<()> {
+        while pages.len() != 0 {
+            let first = pages.start_idx();
+            let batch: smallvec::SmallVec<[_; CHUNK_BYTES / PAGE_SIZE]> =
+                (&mut pages).take(CHUNK_BYTES / PAGE_SIZE).collect();
+            self.fill(first, &batch)?;
+        }
+        Ok(())
+    }
+
+    fn write_page_async(&self, _: usize, _: LockedCachePage, _: &mut IoBatch) -> Result<()> {
+        return_errno!(Errno::EROFS)
     }
 }
 
 pub(super) struct WalPages {
     cache: PageCache,
-    reserved: usize,
-    clean: CleanPages,
+    dirty: BTreeSet<usize>,
+    baseline: Option<Arc<BaselineReader>>,
 }
 
 impl WalPages {
-    pub(super) fn new(size: usize) -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Self {
-            cache: PageCache::new_anon(size)?,
-            reserved: 0,
-            clean: CleanPages {
-                end: size,
-                loaded: 0,
-            },
+            cache: PageCache::new_anon(0)?,
+            dirty: BTreeSet::new(),
+            baseline: None,
         })
     }
 
-    /// Once covered, the whole baseline remains local: truncation can only lower clean.end.
-    pub(super) fn is_resident(&self) -> bool {
-        self.clean.loaded.trailing_ones() as usize >= self.clean.end.div_ceil(PAGE_SIZE)
+    pub(super) fn from_baseline(
+        inode: Weak<VirtioFsInode>,
+        size: usize,
+        idle: IdlePages,
+    ) -> Result<Self> {
+        let reader = Arc::new_cyclic(|weak| BaselineReader {
+            edits: Mutex::new(Extents::default()),
+            weak_self: weak.clone(),
+            writing: core::sync::atomic::AtomicBool::new(false),
+            leases: AtomicUsize::new(0),
+            inode,
+            end: AtomicUsize::new(size),
+            handles: OpenHandles::new(),
+            cache: spin::Once::new(),
+            idle,
+        });
+        let cache = PageCache::new_with_backend(
+            size,
+            Arc::downgrade(&reader) as Weak<dyn PageCacheBackend>,
+        )?;
+        reader.cache.call_once(|| Arc::downgrade(cache.as_vmo()));
+        Ok(Self {
+            cache,
+            dirty: BTreeSet::new(),
+            baseline: Some(reader),
+        })
+    }
+
+    fn lease(&self, writing: bool) -> Option<PageLease> {
+        let reader = self.baseline.as_ref()?;
+        let _guard = reader.idle.queue.lock();
+        if writing {
+            reader.writing.store(true, Ordering::Relaxed);
+        } else {
+            reader.leases.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(PageLease {
+            reader: reader.clone(),
+            writing,
+        })
+    }
+
+    pub(super) fn resident_lease(&self) -> Option<PageLease> {
+        let lease = self.lease(false)?;
+        let count = lease.reader.end.load(Ordering::Acquire).div_ceil(PAGE_SIZE);
+        (count <= CAPACITY / PAGE_SIZE
+            && (0..count).all(|idx| self.cache.as_vmo().page_is_ready(idx)))
+        .then_some(lease)
     }
 
     pub(super) fn read_immutable_file(
@@ -106,69 +335,30 @@ impl WalPages {
         size: usize,
         credentials: (u32, u32, u32),
     ) -> Result<bool> {
-        if size == 0 || size > PAGE_SIZE || self.clean.end != size || self.clean.loaded != 0 {
+        let reader = self.baseline.as_ref().unwrap();
+        if size == 0
+            || size > PAGE_SIZE
+            || reader.edits.lock().overlaps(0..size)
+            || reader.end.load(Ordering::Acquire) != size
+            || self.cache.as_vmo().page_is_ready(0)
+        {
             return Ok(false);
         }
         let fs = inode.fs_ref();
         let session = fs.session();
         let buf = session.alloc_read_buf(size)?;
         session.read_immutable_file(inode.nodeid(), size as u32, buf.clone(), credentials)?;
-        let mut reader = buf.reader()?.to_fallible();
-        self.cache.as_vmo().write(0, reader.limit(size))?;
-        self.clean.mark_loaded(0..1);
+        self.cache.seed_first_page(buf.reader()?.limit(size))?;
+        reader.remember_clean(0, 1);
         Ok(true)
+    }
+
+    pub(super) fn bind(&self, handle: &Arc<super::open_handle::VirtioFsOpenHandle>) {
+        self.baseline.as_ref().unwrap().handles.insert(handle);
     }
 
     pub(super) fn vmo(&self) -> Arc<Vmo> {
         self.cache.as_vmo().clone()
-    }
-
-    fn load_clean_pages(
-        &mut self,
-        inode: &VirtioFsInode,
-        handle: FuseFileHandle,
-        start: usize,
-        end: usize,
-    ) -> Result<()> {
-        let clean = &mut self.clean;
-        let end = end.min(clean.end);
-        if start >= end {
-            return Ok(());
-        }
-        let fs = inode.fs_ref();
-        let mut page = start / PAGE_SIZE;
-        let last = end.div_ceil(PAGE_SIZE);
-        while page < last {
-            if clean.loaded(page) {
-                page += 1;
-                continue;
-            }
-            let mut next = page + 1;
-            while next < last && next - page < CHUNK_BYTES / PAGE_SIZE && !clean.loaded(next) {
-                next += 1;
-            }
-            let mut offset = page * PAGE_SIZE;
-            let limit = (next * PAGE_SIZE).min(clean.end);
-            while offset < limit {
-                let len = limit - offset;
-                let session = fs.session();
-                let buf = session.alloc_read_buf(len)?;
-                let read = session.read(
-                    inode.nodeid(),
-                    ReadReq::new(handle, offset as u64, len as u32, 0),
-                    buf.clone(),
-                )?;
-                if read == 0 {
-                    return_errno!(Errno::EIO);
-                }
-                let mut reader = buf.reader()?.to_fallible();
-                self.cache.as_vmo().write(offset, reader.limit(read))?;
-                offset += read;
-            }
-            clean.mark_loaded(page..next);
-            page = next;
-        }
-        Ok(())
     }
 
     pub(super) fn read(&self, size: usize, offset: usize, writer: &mut VmWriter) -> Result<usize> {
@@ -193,7 +383,9 @@ impl WalStage {
         let mut entries = Vec::new();
         let mut objects: BTreeMap<u64, Arc<dyn Inode>> = BTreeMap::new();
         let mut baseline_objects = BTreeMap::new();
-        let mut metadata = BTreeMap::from([(root.ino(), root.cached_metadata())]);
+        let mut root_attrs = root.cached_metadata();
+        root_attrs.nr_hard_links = 2;
+        let mut metadata = BTreeMap::from([(root.ino(), root_attrs)]);
         let mut directories = BTreeMap::from([(
             root.ino(),
             Directory {
@@ -205,7 +397,7 @@ impl WalStage {
         while let Some(directory) = pending.pop_front() {
             let parent = directories[&directory.ino()].id;
             let children = Self::load_children(fs, &directory, MAX_ENTRIES - entries.len())?;
-            for (name, inode, attrs) in children {
+            for (name, inode, mut attrs) in children {
                 if !matches!(attrs.type_, InodeType::Dir | InodeType::File)
                     || (attrs.type_ == InodeType::File && attrs.nr_hard_links != 1)
                     || inode.ino() & LOCAL_INO != 0
@@ -218,6 +410,8 @@ impl WalStage {
                 }
                 let object = entries.len() as u64 + 1;
                 if attrs.type_ == InodeType::Dir {
+                    attrs.nr_hard_links = 2;
+                    metadata.get_mut(&directory.ino()).unwrap().nr_hard_links += 1;
                     directories.insert(
                         inode.ino(),
                         Directory {
@@ -239,20 +433,49 @@ impl WalStage {
                 objects.insert(object, inode);
             }
         }
+        let journal = ostd::boot::boot_info()
+            .kernel_cmdline
+            .split_ascii_whitespace()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "pvisor_wal_stream=1")
+            .then(|| Mutex::new(Journal::new(fs.session().clone())));
         let mut namespace = Namespace::new(
             baseline,
             generation,
             directories.values().map(|dir| dir.id).collect(),
             entries,
-            CAPACITY,
+            if journal.is_some() {
+                usize::MAX
+            } else {
+                CAPACITY
+            },
         )
         .map_err(|_| Error::new(Errno::EINVAL))?;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if ostd::boot::boot_info()
+            .kernel_cmdline
+            .split_ascii_whitespace()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "PVISOR_ROOT_WAL=1")
+        {
+            let bytes = crate::device::wal_header_bytes(super::wal_namespace::ROOT_MASK_OFFSET)?;
+            if !bytes.is_empty() {
+                let masks = core::str::from_utf8(&bytes).map_err(|_| Error::new(Errno::EINVAL))?;
+                namespace
+                    .set_root_masks(masks)
+                    .map_err(|_| Error::new(Errno::EINVAL))?;
+            }
+        }
         namespace.admit_baseline_writes(baseline_objects.values().copied());
         Ok(Self {
             writer: Writer::new(namespace, CAPACITY),
             checkpoint,
             objects,
-            local_capacity: 0,
+            dirty_pages: 0,
+            idle_pages: Arc::new(WalCache {
+                queue: Mutex::new(lru::LruCache::unbounded()),
+                journal,
+            }),
             baseline_objects,
             directories,
             metadata,
@@ -406,7 +629,6 @@ impl WalStage {
     pub(super) fn write_baseline(
         &mut self,
         inode: &VirtioFsInode,
-        handle: FuseFileHandle,
         offset: usize,
         append: bool,
         reader: &mut VmReader,
@@ -416,45 +638,31 @@ impl WalStage {
         }
         let object = self.baseline_object(inode.ino())?;
         let old_size = self.metadata(inode.ino())?.size;
-        let mut pages = inode.wal_pages(old_size)?.lock();
-        self.write(
-            object,
-            &mut pages,
-            offset,
-            append,
-            reader,
-            Some((inode, handle)),
-        )
+        let mut pages = inode.wal_pages(old_size, &self.idle_pages)?.lock();
+        self.write(object, &mut pages, offset, append, reader)
     }
 
     pub(super) fn resize_baseline(&mut self, inode: &VirtioFsInode, size: usize) -> Result<()> {
         let object = self.baseline_object(inode.ino())?;
         let old_size = self.metadata(inode.ino())?.size;
-        self.resize(object, &mut inode.wal_pages(old_size)?.lock(), size)
+        self.resize(
+            object,
+            &mut inode.wal_pages(old_size, &self.idle_pages)?.lock(),
+            size,
+        )
     }
 
     pub(super) fn read_baseline(
         &self,
         inode: &VirtioFsInode,
-        handle: FuseFileHandle,
         offset: usize,
         writer: &mut VmWriter,
     ) -> Result<usize> {
         let size = self.metadata(inode.ino())?.size;
-        let mut pages = inode.wal_pages(size)?.lock();
-        pages.load_clean_pages(inode, handle, offset, offset.saturating_add(writer.avail()))?;
-        pages.read(size, offset, writer)
-    }
-
-    pub(super) fn map_baseline(
-        &self,
-        inode: &VirtioFsInode,
-        handle: FuseFileHandle,
-    ) -> Result<Arc<Vmo>> {
-        let size = self.metadata(inode.ino())?.size;
-        let mut pages = inode.wal_pages(size)?.lock();
-        pages.load_clean_pages(inode, handle, 0, size)?;
-        Ok(pages.vmo())
+        inode
+            .wal_pages(size, &self.idle_pages)?
+            .lock()
+            .read(size, offset, writer)
     }
 
     pub(super) fn create(
@@ -462,9 +670,29 @@ impl WalStage {
         fs: &Arc<VirtioFs>,
         parent: u64,
         name: &str,
+        kind: InodeType,
         mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
-        let mode = InodeMode::from_bits_truncate(mode.bits() & 0o777);
+        let node = match kind {
+            InodeType::File => WalNode::File(Mutex::new(if self.idle_pages.journal.is_some() {
+                WalPages::from_baseline(Weak::new(), 0, self.idle_pages.clone())?
+            } else {
+                WalPages::new()?
+            })),
+            InodeType::Dir => WalNode::Directory,
+            _ => return Err(Error::new(Errno::EOPNOTSUPP)),
+        };
+        self.create_node(fs, parent, name, mode, node)
+    }
+
+    pub(super) fn create_node(
+        &mut self,
+        fs: &Arc<VirtioFs>,
+        parent: u64,
+        name: &str,
+        mode: InodeMode,
+        node: WalNode,
+    ) -> Result<Arc<dyn Inode>> {
         let directory = self.directory(parent)?.id;
         let thread = current_thread!();
         let credentials = thread
@@ -472,28 +700,94 @@ impl WalStage {
             .ok_or_else(|| Error::new(Errno::EPERM))?
             .credentials();
         let owner = credentials.fsuid();
-        let parent = self.metadata(parent)?;
-        let group = if parent.mode.contains(InodeMode::S_ISGID) {
-            parent.gid
+        let parent_attrs = self.metadata(parent)?;
+        let group = if parent_attrs.mode.contains(InodeMode::S_ISGID) {
+            parent_attrs.gid
         } else {
             credentials.fsgid()
         };
-        let pages = WalPages::new(0)?;
-        let Outcome::Created(object) = self.commit(Operation::Create {
-            directory,
-            name: name.as_bytes().to_vec(),
-            mode: mode.bits(),
-        })?
-        else {
-            unreachable!();
+        let name = name.as_bytes().to_vec();
+        let (mode, operation) = match &node {
+            WalNode::Whiteout => (InodeMode::empty(), Operation::Whiteout { directory, name }),
+            WalNode::Directory => {
+                let mode = InodeMode::from_bits_truncate(mode.bits() & 0o3777)
+                    | (parent_attrs.mode & InodeMode::S_ISGID);
+                (
+                    mode,
+                    Operation::Mkdir {
+                        directory,
+                        name,
+                        mode: mode.bits(),
+                        owner: Some((owner.into(), group.into())),
+                    },
+                )
+            }
+            WalNode::File(_) => {
+                let mode = InodeMode::from_bits_truncate(mode.bits() & 0o777);
+                (
+                    mode,
+                    Operation::Create {
+                        directory,
+                        name,
+                        mode: mode.bits(),
+                        owner: Some((owner.into(), group.into())),
+                    },
+                )
+            }
+            WalNode::Symlink(target) => {
+                if target.is_empty() {
+                    return_errno!(Errno::ENOENT);
+                }
+                if target.len() >= 4096 {
+                    return_errno!(Errno::ENAMETOOLONG);
+                }
+                (
+                    InodeMode::from_bits_truncate(0o777),
+                    Operation::Symlink {
+                        directory,
+                        name,
+                        target: target.clone(),
+                    },
+                )
+            }
         };
-        let file = Arc::new(WalFile::new(fs, object, pages));
-        let mut attrs = Metadata::new_file(file.ino(), mode, PAGE_SIZE, fs.container_device_id());
+        let Outcome::Created(object) = self.commit(operation)? else {
+            unreachable!()
+        };
+        let ino = LOCAL_INO | object;
+        let mut attrs = match &node {
+            WalNode::Whiteout => {
+                let mut attrs = Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id());
+                attrs.type_ = InodeType::CharDevice;
+                attrs.self_dev_id = device_id::DeviceId::from_encoded_u64(0);
+                attrs
+            }
+            WalNode::Directory => {
+                self.directories.insert(
+                    ino,
+                    Directory {
+                        id: object + 1,
+                        parent_ino: parent,
+                    },
+                );
+                self.metadata.get_mut(&parent).unwrap().nr_hard_links += 1;
+                Metadata::new_dir(ino, mode, PAGE_SIZE, fs.container_device_id())
+            }
+            WalNode::File(_) => Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id()),
+            WalNode::Symlink(target) => {
+                let mut attrs =
+                    Metadata::new_symlink(ino, mode, PAGE_SIZE, fs.container_device_id());
+                attrs.size = target.len();
+                attrs
+            }
+        };
+        let inode = Arc::new(WalInode::new(fs, object, node));
         attrs.uid = owner;
         attrs.gid = group;
-        self.metadata.insert(file.ino(), attrs);
-        self.objects.insert(object, file.clone());
-        Ok(file)
+        self.metadata.insert(inode.ino(), attrs);
+        self.objects.insert(object, inode.clone());
+        self.touch_directory(parent);
+        Ok(inode)
     }
 
     pub(super) fn write(
@@ -503,7 +797,6 @@ impl WalStage {
         offset: usize,
         append: bool,
         reader: &mut VmReader,
-        backing: Option<(&VirtioFsInode, FuseFileHandle)>,
     ) -> Result<usize> {
         if !reader.has_remain() {
             return Ok(0);
@@ -530,22 +823,28 @@ impl WalStage {
         };
         data.truncate(copied);
         let end = offset + copied;
-        if let Some((inode, handle)) = backing {
-            // Only boundary pages can contain bytes the write does not replace.
-            if offset % PAGE_SIZE != 0 {
-                pages.load_clean_pages(
-                    inode,
-                    handle,
-                    offset,
-                    end.min(offset.div_ceil(PAGE_SIZE) * PAGE_SIZE),
-                )?;
+        let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
+        let payload = self
+            .idle_pages
+            .journal
+            .as_ref()
+            .map(|log| log.lock().len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET);
+        let additional = if payload.is_none() {
+            let count = touched
+                .clone()
+                .filter(|idx| !pages.dirty.contains(idx))
+                .count();
+            if self.dirty_pages + count > CAPACITY / PAGE_SIZE {
+                return_errno!(Errno::ENOSPC);
             }
-            if end % PAGE_SIZE != 0 {
-                pages.load_clean_pages(inode, handle, (end / PAGE_SIZE) * PAGE_SIZE, end)?;
-            }
-        }
-        let reserve = self.additional_capacity(pages, old_len.max(end))?;
-        let apply = pages.cache.prepare_anon_write(offset..end, old_len)?;
+            count
+        } else {
+            0
+        };
+        let _lease = pages.lease(true);
+        let apply = pages
+            .cache
+            .prepare_file_write(offset..end, old_len, payload.is_some())?;
         self.commit(Operation::Write {
             object,
             offset: offset as u64,
@@ -557,13 +856,28 @@ impl WalStage {
         else {
             unreachable!();
         };
+        if let Some(source) = payload {
+            pages
+                .baseline
+                .as_ref()
+                .unwrap()
+                .edits
+                .lock()
+                .replace(offset..end, source);
+        }
         apply(data);
-        pages.reserved += reserve;
-        self.local_capacity += reserve;
-        pages.clean.mark_loaded(
-            offset.div_ceil(PAGE_SIZE)..(end / PAGE_SIZE).min(pages.clean.end.div_ceil(PAGE_SIZE)),
-        );
-        self.update_size(object, old_len.max(end));
+        drop(_lease);
+        if payload.is_some() {
+            pages
+                .baseline
+                .as_ref()
+                .unwrap()
+                .remember_clean(touched.start, touched.len());
+        } else {
+            pages.dirty.extend(touched);
+            self.dirty_pages += additional;
+        }
+        self.update_size(object, old_len.max(end), pages);
         Ok(copied)
     }
 
@@ -575,34 +889,36 @@ impl WalStage {
         if old_len == size {
             return Ok(());
         }
-        let reserve =
-            self.additional_capacity(pages, if size == 0 { 0 } else { old_len.max(size) })?;
         self.commit(Operation::Resize {
             object,
             size: size as u64,
         })?;
-        // An anonymous cache discards pages and clears a resident tail without allocating.
-        pages.cache.resize(size, old_len).unwrap();
-        pages.clean.end = pages.clean.end.min(size);
-        pages.reserved += reserve;
-        self.local_capacity += reserve;
-        self.update_size(object, size);
+        let _lease = pages.lease(true);
+        if size < old_len {
+            if let Some(reader) = &pages.baseline {
+                reader.end.fetch_min(size, Ordering::AcqRel);
+                reader.edits.lock().truncate(size);
+            }
+            pages.cache.clear_resident_tail(size);
+            self.dirty_pages -= pages.dirty.split_off(&size.div_ceil(PAGE_SIZE)).len();
+        }
+        pages.cache.resize_from_backing(size, old_len).unwrap();
+        self.update_size(object, size, pages);
         Ok(())
     }
 
-    fn additional_capacity(&self, pages: &WalPages, size: usize) -> Result<usize> {
-        let additional = size.saturating_sub(pages.reserved);
-        if additional > CAPACITY.saturating_sub(self.local_capacity) {
-            return_errno!(Errno::ENOSPC);
-        }
-        Ok(additional)
-    }
-
-    fn update_size(&mut self, object: u64, size: usize) {
+    fn update_size(&mut self, object: u64, size: usize, pages: &WalPages) {
         let now = RealTimeCoarseClock::get().read_time();
         let attrs = self.metadata.get_mut(&self.objects[&object].ino()).unwrap();
         attrs.size = size;
-        attrs.nr_sectors_allocated = size.div_ceil(512);
+        attrs.nr_sectors_allocated = if self.objects[&object].ino() & LOCAL_INO != 0 {
+            pages.baseline.as_ref().map_or_else(
+                || pages.dirty.len(),
+                |pager| pager.edits.lock().allocated_pages(),
+            ) * (PAGE_SIZE / 512)
+        } else {
+            size.div_ceil(512)
+        };
         attrs.last_modify_at = now;
         attrs.last_meta_change_at = now;
     }
@@ -641,41 +957,315 @@ impl WalStage {
         Ok(emitted)
     }
 
+    pub(super) fn link(&mut self, parent: u64, name: &str, source: &Arc<dyn Inode>) -> Result<()> {
+        if source.type_() == InodeType::Dir {
+            return_errno!(Errno::EPERM);
+        }
+        if source.type_() != InodeType::File {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let ino = source.ino();
+        let object = self.object_id(ino)?;
+        if !self
+            .objects
+            .get(&object)
+            .is_some_and(|inode| Arc::ptr_eq(inode, source))
+        {
+            return_errno!(Errno::EXDEV);
+        }
+        self.commit(Operation::Link {
+            directory: self.directory(parent)?.id,
+            name: name.as_bytes().to_vec(),
+            object,
+        })?;
+        let attrs = self.metadata.get_mut(&ino).unwrap();
+        attrs.nr_hard_links += 1;
+        attrs.last_meta_change_at = RealTimeCoarseClock::get().read_time();
+        self.touch_directory(parent);
+        Ok(())
+    }
+
     pub(super) fn unlink(&mut self, parent: u64, name: &str) -> Result<()> {
-        if self.lookup(parent, name)?.type_() != InodeType::File {
+        if self.lookup(parent, name)?.type_() == InodeType::Dir {
             return_errno!(Errno::EISDIR);
         }
         self.commit(Operation::Unlink {
             directory: self.directory(parent)?.id,
             name: name.as_bytes().to_vec(),
-        })
-        .map(|_| ())
+        })?;
+        self.touch_directory(parent);
+        Ok(())
     }
 
-    pub(super) fn rename(
-        &mut self,
-        from_parent: u64,
-        from: &str,
-        to_parent: u64,
-        to: &str,
-        replace: bool,
-    ) -> Result<()> {
-        if self.lookup(from_parent, from)?.type_() != InodeType::File {
+    fn touch_directory(&mut self, ino: u64) {
+        let now = RealTimeCoarseClock::get().read_time();
+        let attrs = self.metadata.get_mut(&ino).unwrap();
+        attrs.last_modify_at = now;
+        attrs.last_meta_change_at = now;
+    }
+
+    fn object_id(&self, ino: u64) -> Result<u64> {
+        Ok(if let Some(directory) = self.directories.get(&ino) {
+            directory.id - 1
+        } else if ino & LOCAL_INO != 0 {
+            ino & !LOCAL_INO
+        } else {
+            self.objects
+                .iter()
+                .find(|(_, entry)| entry.ino() == ino)
+                .map(|(id, _)| *id)
+                .ok_or_else(|| Error::new(Errno::ENOENT))?
+        })
+    }
+
+    pub(super) fn chown(&mut self, ino: u64, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
+        let attrs = self.metadata(ino)?;
+        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
             return_errno!(Errno::EOPNOTSUPP);
         }
-        match self.lookup(to_parent, to) {
-            Ok(inode) if inode.type_() != InodeType::File => return_errno!(Errno::EISDIR),
-            Err(error) if error.error() != Errno::ENOENT => return Err(error),
-            _ => {}
+        let thread = current_thread!();
+        let posix = thread
+            .as_posix_thread()
+            .ok_or_else(|| Error::new(Errno::EPERM))?;
+        let creds = posix.credentials();
+        if creds.fsuid() != attrs.uid
+            || uid.is_some_and(|id| id != attrs.uid)
+            || gid.is_some_and(|id| {
+                id != attrs.gid && id != creds.fsgid() && !creds.groups().contains(&id)
+            })
+        {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                UserNamespace::get_init_singleton().as_ref(),
+                posix,
+                CapSet::CHOWN,
+            ))?;
         }
-        self.commit(Operation::Rename {
-            from_directory: self.directory(from_parent)?.id,
-            from: from.as_bytes().to_vec(),
-            to_directory: self.directory(to_parent)?.id,
-            to: to.as_bytes().to_vec(),
-            replace,
-        })
-        .map(|_| ())
+        let uid = uid.unwrap_or(attrs.uid);
+        let gid = gid.unwrap_or(attrs.gid);
+        let mut mode = attrs.mode;
+        if attrs.type_ == InodeType::File {
+            mode.remove(InodeMode::S_ISUID);
+            if mode.contains(InodeMode::S_IXGRP) {
+                mode.remove(InodeMode::S_ISGID);
+            }
+        }
+        self.set_attrs(ino, uid, gid, mode)
+    }
+
+    pub(super) fn chmod(&mut self, ino: u64, mut mode: InodeMode) -> Result<()> {
+        let attrs = self.metadata(ino)?;
+        let thread = current_thread!();
+        let posix = thread
+            .as_posix_thread()
+            .ok_or_else(|| Error::new(Errno::EPERM))?;
+        let creds = posix.credentials();
+        let capable = |cap| {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                UserNamespace::get_init_singleton().as_ref(),
+                posix,
+                cap,
+            ))
+        };
+        if creds.fsuid() != attrs.uid {
+            capable(CapSet::FOWNER)?;
+        }
+        if mode.contains(InodeMode::S_ISGID)
+            && creds.fsgid() != attrs.gid
+            && !creds.groups().contains(&attrs.gid)
+            && capable(CapSet::FSETID).is_err()
+        {
+            mode.remove(InodeMode::S_ISGID);
+        }
+        if mode.bits()
+            & !(if attrs.type_ == InodeType::Dir {
+                0o3777
+            } else {
+                0o777
+            })
+            != 0
+        {
+            return_errno!(Errno::EINVAL);
+        }
+        self.set_attrs(ino, attrs.uid, attrs.gid, mode)
+    }
+
+    fn set_attrs(&mut self, ino: u64, uid: Uid, gid: Gid, mode: InodeMode) -> Result<()> {
+        self.commit(Operation::SetAttrs {
+            object: self.object_id(ino)?,
+            uid: uid.into(),
+            gid: gid.into(),
+            mode: mode.bits(),
+        })?;
+        let attrs = self.metadata.get_mut(&ino).unwrap();
+        attrs.uid = uid;
+        attrs.gid = gid;
+        attrs.mode = mode;
+        attrs.last_meta_change_at = RealTimeCoarseClock::get().read_time();
+        Ok(())
+    }
+
+    pub(super) fn rmdir(&mut self, parent: u64, name: &str) -> Result<()> {
+        self.commit(Operation::Rmdir {
+            directory: self.directory(parent)?.id,
+            name: name.as_bytes().to_vec(),
+        })?;
+        self.metadata.get_mut(&parent).unwrap().nr_hard_links -= 1;
+        self.touch_directory(parent);
+        Ok(())
+    }
+
+    pub(super) fn rename_to(
+        &mut self,
+        fs: &Arc<VirtioFs>,
+        from_parent: u64,
+        from: &str,
+        new_dir: &Dentry,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()> {
+        let owner: Arc<dyn FileSystem> = fs.clone();
+        if !Arc::ptr_eq(&owner, &new_dir.inode().fs()) {
+            return_errno!(Errno::EXDEV);
+        }
+        let to_parent = new_dir.inode().ino();
+        let from_directory = self.directory(from_parent)?.id;
+        let to_directory = self.directory(to_parent)?.id;
+        let from = from.as_bytes().to_vec();
+        let to = to.as_bytes().to_vec();
+        let exchanged = mode == RenameMode::Exchange;
+        let op = if exchanged {
+            Operation::Exchange {
+                from_directory,
+                from,
+                to_directory,
+                to,
+            }
+        } else {
+            Operation::Rename {
+                from_directory,
+                from,
+                to_directory,
+                to,
+                replace: mode == RenameMode::Replace,
+            }
+        };
+        let outcome = self.commit(op)?;
+        if let Outcome::Renamed { object, replaced } = outcome {
+            self.touch_directory(from_parent);
+            if to_parent != from_parent {
+                self.touch_directory(to_parent);
+            }
+            let ino = self.objects[&object].ino();
+            self.metadata.get_mut(&ino).unwrap().last_meta_change_at =
+                RealTimeCoarseClock::get().read_time();
+            if let Some(dir) = self.directories.get_mut(&ino) {
+                dir.parent_ino = to_parent;
+                self.metadata.get_mut(&from_parent).unwrap().nr_hard_links -= 1;
+                if exchanged || replaced.is_none() {
+                    self.metadata.get_mut(&to_parent).unwrap().nr_hard_links += 1;
+                }
+            }
+            if exchanged && let Some(other) = replaced {
+                let ino = self.objects[&other].ino();
+                self.metadata.get_mut(&ino).unwrap().last_meta_change_at =
+                    RealTimeCoarseClock::get().read_time();
+                if let Some(dir) = self.directories.get_mut(&ino) {
+                    dir.parent_ino = from_parent;
+                    self.metadata.get_mut(&to_parent).unwrap().nr_hard_links -= 1;
+                    self.metadata.get_mut(&from_parent).unwrap().nr_hard_links += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_dir_xattr(&self, ino: u64, name: &str, out: &mut VmWriter) -> Result<usize> {
+        if !Namespace::supported_directory_xattr(name.as_bytes()) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let dir = self.directory(ino)?.id;
+        let (_, value) = self
+            .writer
+            .view()
+            .directory_xattrs(dir)
+            .find(|(key, _)| *key == name.as_bytes())
+            .ok_or(Errno::ENODATA)?;
+        if out.avail() != 0 {
+            if out.avail() < value.len() {
+                return_errno!(Errno::ERANGE);
+            }
+            out.write_fallible(&mut VmReader::from(value))?;
+        }
+        Ok(value.len())
+    }
+
+    pub(super) fn list_dir_xattr(
+        &self,
+        ino: u64,
+        ns: crate::fs::vfs::xattr::XattrNamespace,
+        out: &mut VmWriter,
+    ) -> Result<usize> {
+        if !ns.is_user() {
+            return Ok(0);
+        }
+        let directory = self.directory(ino)?.id;
+        let view = self.writer.view();
+        let len = view
+            .directory_xattrs(directory)
+            .map(|(k, _)| k.len() + 1)
+            .sum();
+        if out.avail() == 0 {
+            return Ok(len);
+        }
+        if out.avail() < len {
+            return_errno!(Errno::ERANGE);
+        }
+        for (key, _) in view.directory_xattrs(directory) {
+            out.write_fallible(&mut VmReader::from(key))?;
+            out.write_fallible(&mut VmReader::from(&[0][..]))?;
+        }
+        Ok(len)
+    }
+
+    pub(super) fn set_dir_xattr(
+        &mut self,
+        ino: u64,
+        name: &str,
+        input: Option<&mut VmReader>,
+        flags: crate::fs::vfs::xattr::XattrSetFlags,
+    ) -> Result<()> {
+        use crate::fs::vfs::xattr::XattrSetFlags;
+        if !Namespace::supported_directory_xattr(name.as_bytes()) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let directory = self.directory(ino)?.id;
+        let exists = self
+            .writer
+            .view()
+            .directory_xattrs(directory)
+            .any(|(key, _)| key == name.as_bytes());
+        if exists && flags.contains(XattrSetFlags::CREATE_ONLY) {
+            return_errno!(Errno::EEXIST);
+        }
+        if !exists && (input.is_none() || flags.contains(XattrSetFlags::REPLACE_ONLY)) {
+            return_errno!(Errno::ENODATA);
+        }
+        let value = if let Some(input) = input {
+            if input.remain() > 256 {
+                return_errno!(Errno::E2BIG);
+            }
+            let mut bytes = vec![0; input.remain()];
+            input.read_fallible(&mut VmWriter::from(bytes.as_mut_slice()))?;
+            Some(bytes)
+        } else {
+            None
+        };
+        self.commit(Operation::DirectoryXattr {
+            directory,
+            name: name.as_bytes().to_vec(),
+            value,
+        })?;
+        Ok(())
     }
 
     pub(super) fn sync_file(&self) -> Result<()> {
@@ -687,11 +1277,21 @@ impl WalStage {
 
     pub(super) fn sync_fs(&mut self) -> Result<()> {
         self.sync_file()?;
+        if let Some(journal) = &self.idle_pages.journal {
+            let mut journal = journal.lock();
+            journal.checkpoint()?;
+            return journal.materialize_root();
+        }
         self.writer.checkpoint(publish)
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
-        let result = if self.checkpoint {
+        let exchange = matches!(op, Operation::Exchange { .. });
+        let result = if let Some(journal) = &self.idle_pages.journal {
+            self.writer.commit_stream(op, |frame| {
+                journal.lock().append(frame).map_err(StageError::Kernel)
+            })
+        } else if self.checkpoint {
             self.writer.commit(op).map_err(StageError::Wire)
         } else {
             self.writer.commit_with(op, |offset, bytes| {
@@ -707,6 +1307,16 @@ impl WalStage {
                 Error::new(Errno::ENOENT)
             }
             StageError::Wire(WireError::State(NamespaceError::Exists)) => Error::new(Errno::EEXIST),
+            StageError::Wire(WireError::State(NamespaceError::IsDir)) => Error::new(Errno::EISDIR),
+            StageError::Wire(WireError::State(NamespaceError::NotDir)) => {
+                Error::new(Errno::ENOTDIR)
+            }
+            StageError::Wire(WireError::State(NamespaceError::NotEmpty)) => {
+                Error::new(Errno::ENOTEMPTY)
+            }
+            StageError::Wire(WireError::State(NamespaceError::UnknownDirectory)) => {
+                Error::new(Errno::ENOENT)
+            }
             StageError::Wire(_) => Error::new(Errno::EINVAL),
         })?;
         if let Outcome::Unlinked(object)
@@ -714,11 +1324,16 @@ impl WalStage {
             replaced: Some(object),
             ..
         } = outcome
+            && !exchange
         {
-            self.metadata
-                .get_mut(&self.objects[&object].ino())
-                .unwrap()
-                .nr_hard_links = 0;
+            let inode = &self.objects[&object];
+            let attrs = self.metadata.get_mut(&inode.ino()).unwrap();
+            attrs.nr_hard_links = if inode.type_() == InodeType::Dir {
+                0
+            } else {
+                attrs.nr_hard_links - 1
+            };
+            attrs.last_meta_change_at = RealTimeCoarseClock::get().read_time();
         }
         Ok(outcome)
     }

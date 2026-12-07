@@ -418,14 +418,18 @@ impl VirtioFsInode {
             } else {
                 None
             };
-            if let Some((uid, gid, _)) = opener
-                && self
-                    .readonly_open_proof
+            let authorized = opener.is_some_and(|(uid, gid, _)| {
+                self.readonly_open_proof
                     .lock()
                     .is_some_and(|p| (p.0, p.1) == (uid, gid))
-                && self.wal_pages.get().is_some_and(|p| p.lock().is_resident())
+            });
+            if authorized
+                && let Some(lease) = self.wal_pages.get().and_then(|p| p.lock().resident_lease())
             {
-                return Ok(Box::new(ResidentWalFile(inode)));
+                return Ok(Box::new(ResidentWalFile {
+                    inode,
+                    _pages: lease,
+                }));
             }
             if let Some(credentials) = opener
                 && fs.session().supports_immutable_file_read()
@@ -437,21 +441,33 @@ impl VirtioFsInode {
                         if !(1..=PAGE_SIZE).contains(&size) {
                             return None;
                         }
-                        self.wal_pages(size).ok().map(|pages| (pages, size))
+                        self.wal_pages(size, &stage.idle_pages)
+                            .ok()
+                            .map(|pages| (pages, size))
                     })
                 };
                 if let Some((pages, size)) = baseline
-                    && pages
-                        .lock()
+                    && let mut guard = pages.lock()
+                    && guard
                         .read_immutable_file(self, size, credentials)
                         .unwrap_or(false)
+                    && let Some(lease) = guard.resident_lease()
                 {
                     *self.readonly_open_proof.lock() = Some(credentials);
-                    return Ok(Box::new(ResidentWalFile(inode)));
+                    return Ok(Box::new(ResidentWalFile {
+                        inode,
+                        _pages: lease,
+                    }));
                 }
             }
             let file =
                 self.open_bound(inode, AccessMode::O_RDONLY, StatusFlags::empty(), opener)?;
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.ino()) {
+                self.wal_pages(stage.metadata(self.ino())?.size, &stage.idle_pages)?
+                    .lock()
+                    .bind(&file.open_handle);
+            }
             if opener.is_some() && file.supports_lazy_open() {
                 *self.readonly_open_proof.lock() = opener;
             }

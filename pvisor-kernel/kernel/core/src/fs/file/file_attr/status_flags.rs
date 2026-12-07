@@ -16,8 +16,7 @@ bitflags! {
         /// signal-driven I/O
         const O_ASYNC = 1 << 13;
         /// direct I/O
-        const O_DIRECT = 1 << 14;
-        /// on x86_64, O_LARGEFILE is 0
+        const O_DIRECT = if cfg!(target_arch = "aarch64") { 1 << 16 } else { 1 << 14 };
         /// not update st_atime
         const O_NOATIME = 1 << 18;
         /// synchronized I/O, data and metadata

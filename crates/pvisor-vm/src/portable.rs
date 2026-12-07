@@ -89,8 +89,8 @@ fn capabilities() -> Capabilities {
 mod cold_ram_tests {
     use super::*;
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     struct UnusedStore {
@@ -407,6 +407,29 @@ impl VmConfiguration for VmBuilder {
             Err(unsupported("read-only virtio-fs"))
         }
     }
+    fn checkpoint_workspace(&mut self, baseline: &Path) -> io::Result<WorkspaceCheckpoint> {
+        #[cfg(all(
+            not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        ))]
+        {
+            self.inner.checkpoint_workspace(baseline)
+        }
+        #[cfg(not(all(
+            not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        )))]
+        {
+            let _ = baseline;
+            Err(unsupported("checkpoint workspace"))
+        }
+    }
     fn managed_filesystem(&mut self, tag: &str, path: &Path, read_only: bool) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
         {
@@ -441,6 +464,18 @@ impl VmConfiguration for VmBuilder {
             let _ = (tag, path, dax_window_size);
             Err(unsupported("immutable virtio-fs DAX"))
         }
+    }
+    fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()> {
+        self.overlay("/dev/root", overlay, 0)?;
+        #[cfg(all(
+            not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        ))]
+        self.inner.prefer_root_stage();
+        Ok(())
     }
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()> {
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -732,9 +767,8 @@ impl SnapshotCapture for FrozenMachine<'_> {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let (state, extents) = crate::devices::virtio::within_live_fork(|| {
-                self.inner.capture_branch_state(file)
-            })?;
+            let (state, extents) =
+                crate::devices::virtio::within_live_fork(|| self.inner.capture_branch_state(file))?;
             Ok((
                 MachineSnapshot {
                     state: serde_json::to_value(state).map_err(|e| e.to_string())?,

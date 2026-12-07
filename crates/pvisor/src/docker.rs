@@ -3004,23 +3004,19 @@ fn run_vm<Backing>(
     } else {
         false
     };
-    vm.overlay(
-        "/dev/root",
-        OverlayConfig {
-            lower_mutability,
-            lower_dirs: lowers,
-            upper_dir: directory.join("upper"),
-            work_dir: Some(directory.join("work")),
-            preimage_dir: None,
-            apply_target: None,
-            baseline_lower: None,
-            baseline_content_index: None,
-            excluded_paths: Vec::new(),
-            access_policy: Default::default(),
-            semantics: PermissionSemantics::LinuxComplete,
-        },
-        0,
-    )?;
+    vm.stage_rootfs(OverlayConfig {
+        lower_mutability,
+        lower_dirs: lowers,
+        upper_dir: directory.join("upper"),
+        work_dir: Some(directory.join("work")),
+        preimage_dir: None,
+        apply_target: None,
+        baseline_lower: None,
+        baseline_content_index: None,
+        excluded_paths: Vec::new(),
+        access_policy: Default::default(),
+        semantics: PermissionSemantics::LinuxComplete,
+    })?;
     // A private pipe makes owner death terminate the VMM, without a global daemon.
     std::thread::spawn(|| {
         let mut byte = [0; 1];

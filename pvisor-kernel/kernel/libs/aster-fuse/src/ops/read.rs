@@ -72,6 +72,14 @@ impl ReadOperation {
         }
     }
 
+    /// Reads a range of the enrolled checkpoint journal.
+    pub fn wal(req: ReadReq) -> Self {
+        Self {
+            opcode: FuseOpcode::WalRead,
+            read_req: req,
+        }
+    }
+
     /// Requests a checked read-only open and a complete file in one reply.
     pub fn immutable_file(size: u32) -> Self {
         Self {

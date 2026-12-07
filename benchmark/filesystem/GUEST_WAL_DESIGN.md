@@ -117,20 +117,28 @@ buffers, not a durable metadata database. There is no crash durability or
 fault-recoverable memory allocation yet. The [window probe](wal_namespace_probe.rs)
 exercises the protocol directly. The opt-in
 [VFS adapter](../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_stage.rs)
-uses the same writer for regular-file creation, rename and unlink in
-an enrolled directory tree, and for writes and truncates on new objects
-and eligible bounded baseline files. Partial writes fetch only the
+uses the same writer for mkdir, empty rmdir, chmod, regular-file creation,
+regular-file hard links, symbolic links, rename and unlink. Directories retain their object IDs across subtree moves.
+The writer also records writes and truncates on new objects
+and eligible baseline files with signed 64-bit sizes. Partial writes fetch only the
 untouched bytes' boundary pages; fully overwritten pages need no fetch.
 Later reads fill remaining clean spans from the frozen backing. Only
 changed ranges enter WAL, and shrinking the object lowers the baseline
-visibility limit permanently. Each writable inode holds one anonymous page
-cache. Private mappings share those frames with buffered I/O until the
+visibility limit permanently. The fixed-window diagnostic charges modified
+pages against a 1 MiB budget separately from its cumulative log. In the
+implicit workspace, an extent index maps the latest written byte ranges
+to log offsets. Reclaimed pages can be reconstructed from the staged log,
+the pending guest buffer, and the surviving frozen baseline or zero-filled
+holes. Sparse extension does not allocate data pages. Each writable inode holds one page cache. Private mappings share those frames with buffered I/O until the
 mapping writes a page. The resulting private copy never enters WAL. The
-first map of a baseline file fills any missing clean pages. Truncating
+baseline reader fills missing pages on demand for both reads and faults. Truncating
 whole pages invalidates existing private mappings over the discarded range.
+The mount targets 1 MiB of idle clean pages. Reclaim removes mappings of
+the clean frame and preserves private copies. Resident read-only opens pin
+the baseline pages they need until the open file and its mappings are released.
 On macOS the frozen physical baseline may use an immutable read-only attachment
 with stable backing permissions. After a successful ordinary read-only OPEN for
-a filesystem UID/GID, a fully materialized baseline inode can serve later
+a filesystem UID/GID, a fully resident baseline of up to 256 pages can serve later
 plain read-only opens for that pair from its WAL pages. Each open still passes
 guest VFS permission checks. The host capability excludes synthetic entries
 and PID-dependent open policies. A change of filesystem UID/GID, an incomplete
@@ -174,7 +182,19 @@ mise exec -- rustc --edition=2024 -D warnings --test \
 
 ## Volatile checkpoints
 
-Set `PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION,checkpoint` with the
+An implicit RNGK checkpoint workspace has a growable per-session backing file.
+Bytes 8–15 contain `GWNSPL01`. The first MiB of payload is guest-mapped;
+beyond it only the enrolled stage transport accepts appends, in batches of up
+to 64 KiB. A retry at an existing offset must match the staged bytes. The
+guest keeps up to 1 MiB of pending frames and can spill them before a
+checkpoint. The supervisor samples the published length at byte zero and
+replays complete frames beginning at byte 4096 up to that length. Appending
+and reclaiming guest pages never advances the cursor. The backing file grows
+with all session writes, including overwrites across checkpoints, and depends
+on host capacity. File fsync remains local; mount syncfs publishes the prefix.
+
+For the fixed-window diagnostic, set
+`PVISOR_DIAG_NATIVE_WAL_STAGE=BASELINE,GENERATION,checkpoint` with the
 same frozen baseline, read-only share and fresh private window as the immediate
 diagnostic. The guest reserves space and encodes each accepted mutation directly
 into its bounded log. Other guest operations see accepted writes and renames
@@ -204,6 +224,32 @@ completion signal. A VM that has never checkpointed also has a zero cursor. A la
 copy. Losing the guest before its next checkpoint discards its unpublished
 tail. Losing the shared window discards the available WAL. Applying a stage to
 the user's working tree remains a separate decision.
+
+The `directories` phase of [the tree probe](wal_tree_probe.rs) creates
+`build/obj/result` under an empty baseline. At `WAL_DIRECTORY_BUFFERED`, replay
+a fresh stage and check that it is empty. Acknowledge with one `!` byte to
+release the guest into syncfs. At `WAL_DIRECTORY_PUBLISHED`, replay into a second
+destination, compare directory modes 0750 and 0751, file mode 0640 and the
+12 bytes `object\0data\n`, then acknowledge again to let the guest exit.
+
+The `links` phase takes a baseline with one mode 0600 file named `base`
+containing the six bytes `before`. Use the same two acknowledgements at
+`WAL_LINK_BUFFERED` and `WAL_LINK_PUBLISHED`. The first stage contains the
+baseline. In the second, `links/two` and `links/three` share the edited
+inode. `links/one` and `links/kept` share the replacement inode. Check both
+link counts and read the target text of `links/renamed` and `dangling`
+with `readlink`.
+
+The `ownership` phase requires a baseline regular file named `base` containing
+`baseline` with guest-visible UID 1100, GID 2201 and mode 06755. Use
+`WAL_OWNERSHIP_BUFFERED` and `WAL_OWNERSHIP_PUBLISHED` for the same handshake.
+In the final candidate, read `user.containers.override_stat` on `moved`,
+`moved/alias` and `moved/new`. Each has guest UID 1101 and GID 2202. Their
+octal modes are 02775, 0755 and 0400. The new file contains `private`.
+The probe exercises fchown through an open descriptor, chown through a symlink,
+denied changes and supplementary-group membership. The receiver writes these
+guest identities into its private stage and retains the host account's ownership.
+A receiver that cannot store the xattr fails before publishing the candidate.
 
 The standalone host test exercises checkpoint publication and replay.
 
@@ -277,5 +323,5 @@ enrolled transactions to prove this independently of elapsed time.
 
 Out of scope for the first implementation: general Linux namespace
 coverage, multi-writer coherence, snapshot/restore, cross-session log reuse,
-arbitrary writable mappings, hard links, persistent compaction, and enabling
+arbitrary writable mappings, importing aliased baselines, persistent compaction, and enabling
 the feature by default.

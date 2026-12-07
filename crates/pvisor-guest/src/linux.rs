@@ -638,6 +638,25 @@ fn startup_profile_enabled(config: &GuestConfig) -> bool {
         .is_some_and(|value| value == "1")
 }
 
+fn enter_wal_root() -> io::Result<()> {
+    mount(
+        "pvisor-root-lower",
+        Path::new("/lower"),
+        "virtiofs",
+        libc::MS_RDONLY,
+    )?;
+    mount("pvisor-wal-stage", Path::new("/wal"), "virtiofs", 0)?;
+    mount_with_options(
+        "overlay",
+        Path::new("/merged"),
+        "overlay",
+        0,
+        Some("lowerdir=/lower,upperdir=/wal/upper,workdir=/wal/work,userxattr"),
+    )?;
+    check(unsafe { libc::chroot(c"/merged".as_ptr()) })?;
+    std::env::set_current_dir("/")
+}
+
 fn enter_deferred_root() -> io::Result<()> {
     let target = Path::new(DEFERRED_ROOT_MOUNTPOINT);
     mount_with_options(
@@ -670,6 +689,9 @@ fn run() -> io::Result<i32> {
     let profiling = startup_profile_enabled(&config);
     let mut config_span = startup_profile::Span::since("guest.config", profiling.then_some(entry));
     config.validate()?; // Validate before any configuration side effects.
+    if std::env::var("PVISOR_ROOT_WAL").as_deref() == Ok("1") {
+        enter_wal_root()?;
+    }
     config_span.complete();
     let mut startup = startup_profile::Span::start("guest.initialize", profiling);
     initialize(config.stdio_ports)?;
@@ -941,7 +963,7 @@ pub fn main() {
             125
         }
     };
-    if let Err(error) = sync_virtiofs_mounts() {
+    if let Err(error) = sync_writeback_mounts() {
         eprintln!("guest writeback failed: {error}");
         code = 125;
     }
@@ -972,7 +994,7 @@ pub fn main() {
     }
 }
 
-fn sync_virtiofs_mounts() -> io::Result<()> {
+fn sync_writeback_mounts() -> io::Result<()> {
     let mut mounts = Vec::new();
     File::open("/proc/self/mounts")?
         .take((1 << 20) + 1)
@@ -980,7 +1002,7 @@ fn sync_virtiofs_mounts() -> io::Result<()> {
     let skip_volatile_wal = fs::read_to_string("/proc/cmdline")
         .is_ok_and(|cmdline| crate::mounts::skip_wal_sync(&cmdline));
     let mut failed = None;
-    for path in crate::mounts::virtiofs_mounts(&mounts, skip_volatile_wal)? {
+    for path in crate::mounts::writeback_mounts(&mounts, skip_volatile_wal)? {
         let result =
             File::open(&path).and_then(|file| check(unsafe { libc::syncfs(file.as_raw_fd()) }));
         if let Err(error) = result {

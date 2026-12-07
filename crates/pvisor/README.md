@@ -1766,6 +1766,29 @@ Failure never publishes a partial stage. Unsupported special files
 and file capabilities fail explicitly. See the CLI README for the Dockerfile
 subset, lack of instruction caching and platform validation limits.
 
+### Rootfs, volumes and the rootfs stage
+
+The **rootfs** supplies the base tree at `/` from an OCI image or an explicitly
+immutable local directory. The **rootfs stage** is the container's private
+writable upper. A guest edit to an image file such as `/etc/profile` goes into
+that upper. Deleting an image file records its removal in the upper. The base
+tree can then serve another container.
+
+A **volume** mounted with `-v` has its own filesystem at the guest mount point.
+With `-v /repo:/work`, writing `/work/main.c` updates the host bind source.
+With the explicit `:stage` bind mode described below, the same write goes to
+that volume's private upper and reaches `/repo` on apply. In both cases the
+rootfs stage contains only edits made on the root filesystem.
+
+On Apple Silicon/HVF and Linux x86-64/KVM, Docker and the VM executor select
+guest WAL automatically for an eligible fresh rootfs stage. The VM needs a
+compatible RNGK bundle, private RAM and the built-in supervisor. The executor
+accepts an OCI image or a leased immutable rootfs generation. Its normal
+file-backed RAM and machine checkpoint profiles use the host overlay.
+A populated stage also opens through the host overlay, including on container
+restart. Mount sync publishes a complete sparse upper before returning. The
+supervisor runs this barrier before reporting workload completion.
+
 ### Generation-scoped staged binds (Linux only)
 
 The pVisor extension `run -v HOST:GUEST:stage` stages an existing explicit host

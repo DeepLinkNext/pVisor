@@ -204,7 +204,7 @@ impl From<ostd::Error> for VmoCommitError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitMode {
+pub(super) enum CommitMode {
     Read,
     Overwrite,
 }
@@ -296,7 +296,11 @@ impl Vmo {
         Ok(())
     }
 
-    fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {
+    pub(super) fn commit_on_internal(
+        &self,
+        page_idx: usize,
+        commit_mode: CommitMode,
+    ) -> Result<CachePage> {
         if let Some(backed_vmo) = self.as_backed_vmo() {
             return backed_vmo.commit_on_internal(page_idx, commit_mode);
         }
@@ -454,6 +458,35 @@ impl Vmo {
     /// Higher layers may keep a smaller logical EOF alongside this capacity.
     pub(crate) fn size(&self) -> usize {
         self.size.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn page_is_ready(&self, idx: usize) -> bool {
+        self.pages
+            .lock()
+            .load(idx as u64)
+            .is_some_and(|p| !p.state().is_uninit())
+    }
+
+    /// Drop a clean file page, preserving private COW copies. The caller
+    /// excludes buffered writes and resizing while reclaiming the slot.
+    pub(crate) fn reclaim_clean_page(&self, idx: usize) -> bool {
+        let Some(mut mappings) = self.rmap.try_lock() else {
+            return false;
+        };
+        let page = {
+            let mut pages = self.pages.lock();
+            let mut slot = pages.cursor_mut(idx as u64);
+            let Some(page) = slot.load() else { return true };
+            if page.state().is_dirty() {
+                return true;
+            }
+            if !page.state().is_up_to_date() {
+                return false;
+            }
+            slot.remove().unwrap().clone()
+        };
+        mappings.unmap_frame(idx * PAGE_SIZE, page.paddr());
+        true
     }
 
     /// Counts populated slots (including uninitialized pages) up to a retention limit.
@@ -1064,10 +1097,6 @@ impl<'a> BackedVmo<'a> {
         // page fault handler will see the new size after acquiring the lock in `self.pages`.
         let page_idx_range = get_page_idx_range(range);
         let removed_pages = self.remove_pages_in(locked_pages, &page_idx_range);
-        if removed_pages.is_empty() {
-            return Ok(());
-        }
-
         locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);
 
         drop(locked_rmap);

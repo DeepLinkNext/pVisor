@@ -258,6 +258,7 @@ def build(args: argparse.Namespace) -> Path:
                 {
                     "format": 1,
                     "kernel": "rust-native",
+                    "root_stage_wal": 1,
                     "architecture": architecture,
                     "boot_protocol": "linux64" if architecture == "x86_64" else "linux-arm64",
                     "guest_addr": guest_addr,

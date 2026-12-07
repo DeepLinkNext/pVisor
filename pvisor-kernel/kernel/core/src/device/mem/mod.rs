@@ -34,7 +34,9 @@ use device_id::{DeviceId, MajorId, MinorId};
 use file::MemFile;
 pub(crate) use file::{getrandom, geturandom};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) use file::{publish_wal_bytes, wal_stage_config};
+pub(crate) use file::{
+    publish_wal_bytes, publish_wal_cursor, stage_wal_bytes, wal_header_bytes, wal_stage_config,
+};
 use spin::Once;
 
 use super::{

@@ -85,12 +85,24 @@ impl WriteReply {
 }
 
 pub struct WriteOperation {
+    opcode: FuseOpcode,
     write_req: WriteReq,
 }
 
 impl WriteOperation {
     pub fn new(write_req: WriteReq) -> Self {
-        Self { write_req }
+        Self {
+            opcode: FuseOpcode::Write,
+            write_req,
+        }
+    }
+
+    /// Appends a batch to the enrolled checkpoint journal.
+    pub fn wal(write_req: WriteReq) -> Self {
+        Self {
+            opcode: FuseOpcode::WalAppend,
+            write_req,
+        }
     }
 
     /// Returns the number of payload bytes to write.
@@ -103,7 +115,7 @@ impl FuseOperation for WriteOperation {
     type Output = WriteReply;
 
     fn opcode(&self) -> FuseOpcode {
-        FuseOpcode::Write
+        self.opcode
     }
 
     fn body_len(&self) -> usize {

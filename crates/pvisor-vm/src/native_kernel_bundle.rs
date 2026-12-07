@@ -9,6 +9,8 @@ const MAX_IMAGE_SIZE: u64 = 256 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct Metadata {
     format: u32,
+    #[serde(default)]
+    root_stage_wal: u32,
     kernel: String,
     architecture: String,
     boot_protocol: String,
@@ -25,7 +27,7 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>, u64, u64)> {
+pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>, u64, u64, u32)> {
     use std::io::Read;
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
@@ -46,7 +48,7 @@ pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>,
         _ => {
             return Err(invalid(
                 "unsupported Rust native kernel architecture".into(),
-            ))
+            ));
         }
     };
     if metadata.format != 1
@@ -85,7 +87,12 @@ pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>,
             return Err(invalid("invalid ARM64 Linux Image header".into()));
         }
     }
-    Ok((bytes, metadata.guest_addr, metadata.entry_addr))
+    Ok((
+        bytes,
+        metadata.guest_addr,
+        metadata.entry_addr,
+        metadata.root_stage_wal,
+    ))
 }
 
 #[cfg(test)]
@@ -116,7 +123,8 @@ mod tests {
     fn bundle_retains_exact_bytes_and_addresses() {
         let directory = tempfile::tempdir().unwrap();
         bundle(directory.path());
-        let (bytes, guest, entry) = load(directory.path(), "x86_64").unwrap();
+        let (bytes, guest, entry, wal_version) = load(directory.path(), "x86_64").unwrap();
+        assert_eq!(wal_version, 0);
         assert_eq!(bytes, vec![0xab; 8192]);
         assert_eq!(guest, 0x0020_0000);
         assert_eq!(entry, 0x0020_1200);
@@ -158,7 +166,7 @@ mod tests {
         .unwrap();
         let result = load(directory.path(), "aarch64");
         if corrupt.is_none() {
-            let (loaded, guest, entry) = result.unwrap();
+            let (loaded, guest, entry, _) = result.unwrap();
             assert_eq!(loaded, bytes);
             assert_eq!((guest, entry), (0x8020_0000, 0x8020_0000));
         } else {

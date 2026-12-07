@@ -1,0 +1,52 @@
+name: RNGK root stage
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/root-stage.yml"
+      - "crates/pvisor/**"
+      - "crates/pvisor-cli/**"
+      - "crates/pvisor-vm/**"
+      - "crates/pvisor-guest/**"
+      - "pvisor-kernel/**"
+      - "tests/hardware/root_stage.py"
+      - "tests/root_stage_guest.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvm:
+    name: Root stage checkpoint and restart / Linux x86_64 KVM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      PVISOR_GUEST_KERNEL: rust-native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: ./.github/actions/setup-build-env
+        with:
+          static-musl: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: root-stage-kvm
+      - name: Prepare KVM and build product entry points
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+          native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
+          rustup target add x86_64-unknown-linux-musl
+          rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_stage_guest.rs -o "$RUNNER_TEMP/probe"
+          export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
+          cargo build --locked -p pvisor-cli --bin pvisor -p pvisor --example vm_root_stage --target-dir target
+      - name: Docker checkpoint, container restart and staged bind isolation
+        id: docker
+        run: python3 tests/hardware/root_stage.py docker target/debug/pvisor "$RUNNER_TEMP/probe"
+      - name: VM executor checkpoint, remount and workspace stage isolation
+        if: success() || steps.docker.outcome == 'failure'
+        run: python3 tests/hardware/root_stage.py executor target/debug/examples/vm_root_stage "$RUNNER_TEMP/probe"

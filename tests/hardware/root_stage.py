@@ -1,0 +1,100 @@
+"""Linux x86_64 KVM acceptance for the product root stage and independent workspace."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+def setup(root, guest):
+    tree = root / "context/tree"
+    for sub in ("dev", "proc", "sys", "etc", "run", "tmp", "work", "deleted", "recreated"):
+        (tree / sub).mkdir(parents=True)
+    for sub in ("deleted", "recreated"):
+        (tree / sub / "last").write_bytes(b"image")
+    shutil.copy2(guest, tree / "probe")
+    (root / "context/Dockerfile").write_text('FROM scratch\nCOPY tree/ /\nENTRYPOINT ["/probe"]\n')
+    (root / "repo").mkdir()
+    (root / "repo/source").write_bytes(b"original")
+
+
+def verify(root, upper, volume):
+    assert (upper / ".wh.deleted").is_file()
+    assert (upper / "recreated/.wh..wh..opq").is_file()
+    assert (upper / "recreated/new").read_bytes() == b"root only"
+    assert not (upper / "deleted").exists()
+    assert not (upper / "work/source").exists()
+    assert not list(upper.rglob("volume-only"))
+    assert sorted(p.name for p in volume.iterdir()) == ["source", "volume-only"]
+    assert (volume / "source").read_bytes() == b"edited"
+    assert (volume / "volume-only").read_bytes() == b"volume only"
+    assert (root / "repo/source").read_bytes() == b"original"
+    assert not (root / "repo/volume-only").exists()
+
+
+def docker(root, binary):
+    def cli(*args):
+        result = subprocess.run([binary, *args], env=env, cwd=root, timeout=90,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(result.stdout, flush=True)
+        result.check_returncode()
+        return result.stdout
+
+    env = dict(os.environ, PVISOR_DOCKER_HOME=str(root / "store"), PVISOR_IMAGE_STORE=str(root / "images"))
+    cli("build", "--network", "none", "-t", "wal:local", "context")
+    output = cli("run", "--name", "verify", "--cpus", "1", "--memory", "256m", "--network", "none",
+                 "-v", f"{root}/repo:/work:stage", "wal:local")
+    assert "CHECKPOINT_OK" in output
+    instance, = (root / "store/instances").iterdir()
+    volume, = instance.glob("stages/*/*/upper")
+    verify(root, instance / "upper", volume)
+    cli("drop", "verify", "--mount", "/work")
+    (root / "repo/restart").touch()
+    assert "RESTART_OK" in cli("start", "-a", "verify")
+    assert (root / "repo/source").read_bytes() == b"original"
+    assert not (root / "repo/volume-only").exists()
+
+
+def executor(root, binary):
+    tmp = root / "tmp"
+    tmp.mkdir(mode=0o700)
+    env = dict(os.environ, TMPDIR=str(tmp))
+    (root / "repo/observe").touch()
+    with subprocess.Popen([binary, root], env=env) as proc:
+        try:
+            deadline = time.monotonic() + 60
+            while not (published := list(tmp.glob("pvisor-krun-*/root-stage/upper/recreated/new"))):
+                assert proc.poll() is None, f"executor exited {proc.returncode} before checkpoint"
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("executor did not publish its root stage")
+                time.sleep(.025)
+            new_file, = published
+            upper = new_file.parents[1]
+            verify(root, upper, root / "first/upper")
+            shutil.copytree(upper, root / "retained", symlinks=True)
+            (root / "repo/observed").touch()
+            assert proc.wait(timeout=45) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    (root / "repo/restart").touch()
+    subprocess.run([binary, root], check=True, timeout=90,
+                   env=dict(env, TEST_RETAINED_UPPER=str(root / "retained")))
+    assert not (root / "retained").exists()
+    assert (root / "repo/source").read_bytes() == b"original"
+    assert not (root / "repo/volume-only").exists()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("entry", choices=["docker", "executor"])
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("guest", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="wal-root-") as directory:
+        root = Path(directory)
+        setup(root, args.guest)
+        {"docker": docker, "executor": executor}[args.entry](root, args.binary.resolve())
+        print(f"{args.entry}: checkpoint, restart and stage isolation passed")

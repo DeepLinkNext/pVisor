@@ -2116,3 +2116,161 @@ Six additional alternating scanner-only pairs traced physical I/O in both implem
 The batch variant missed the 425 ms scan target. Neither the paired first-scan nor full-workflow interval established an improvement. The local PR retains the previous single-file return path. The tested batch implementation is preserved in changes.patch and the frozen candidate binary.
 
 Local binaries, source patch, reproduction instructions, timings, spans and checks are under `benchmark/.data/arm64-wal-page-batch.SoMbTb/`.
+
+### Direct native file opens during the first large zlib scan
+
+On the same M4, a single-threaded Rust probe scanned fresh private copies of the 2,410-entry fixture on macOS 27.0.1 APFS and in a fresh Fedora aarch64 VM (one vCPU, 256 MiB, journaled ext4 over virtio-blk). The APFS controls opened regular files by ordinary pathname or by the device and inode from directory enumeration, as used by the local passthrough backend. Each scanner descended in the same filename order, skipped `.git`, opened each file once, checked its identity and size with fstat, read its bytes, and closed it. Every pass matched the independent digest over filenames, lengths and contents for 2,317 files and 6,739,652 bytes. Each block used a fresh APFS directory clone for each macOS arm and a private disk clone for Linux. Host caches were left in place. Setup, VM boot and digest calculation were outside the clock.
+
+After one warmup block, 12 balanced blocks covered all six arm orders twice. First-pass arm medians are milliseconds for the whole tree. Other time includes directory traversal, sorting, allocations, path construction and instrumentation. Each column is summarized independently.
+
+| Direct scan | Open | Fstat | Read | Close | Other | Wall |
+|---|---:|---:|---:|---:|---:|---:|
+| macOS APFS by name | 659.2 | 2.0 | 160.1 | 18.0 | 28.8 | 872.2 |
+| macOS APFS by inode | 658.6 | 1.8 | 157.0 | 17.1 | 27.7 | 867.5 |
+| Linux ext4 by name | 11.5 | 4.3 | 99.8 | 4.9 | 14.9 | 135.3 |
+
+For APFS by inode minus ext4, the paired median gap was 731.8 ms overall and 647.2 ms for open. The median within-block share explained by open was 89.1% (95% paired bootstrap interval 87.3% to 90.1%). Paired read and close differences were 57.7 and 12.1 ms. The macOS inode-minus-name difference for open was −1.0 ms (−10.8 to +28.6). An immediate second scan reduced median read time to 5.3 ms on both APFS by inode and ext4; open still took 722.1 and 6.9 ms, respectively.
+
+The earlier WAL and ext4 guest scan medians differed by 357.7 ms. The direct open penalty has sufficient magnitude to account for that gap. This serial probe cannot assign an exact share to the parallel guest workload. Its earlier diagnostic trace measured 381.3 ms exclusively opening files plus 101.0 ms overlapping reads, with up to four host workers. The direct measurements include this computer's host file-access environment and do not isolate a cause inside APFS or macOS.
+
+Probe source, input identities, per-pass logs, paired samples, analysis and reproduction commands are in `benchmark/.data/arm64-host-open.6cMD40/`.
+
+### Ownership changes at a checkpoint on aarch64
+
+On a local M4, the RNGK `ownership` probe changed an open baseline inode's
+owner and group, linked it into a setgid directory, followed a symbolic link
+for a group change, then removed the original name. An unprivileged child
+successfully selected a supplementary group, received EPERM for two disallowed
+changes, and created a file that inherited the directory's GID. The guest
+checked its original 06755 file mode before chown and 0755 afterward.
+
+Fsync on the stage directory left the published cursor at zero. Mount syncfs published 13
+transactions in 934 bytes. The macOS receiver and an aarch64 Linux receiver
+running as UID 65534 on ext4 independently replayed the same two windows.
+The two regular files and the moved directory all had guest IDs 1101:2202, with
+modes 02775 on the moved directory, 0755 on its linked baseline file and
+0400 on the new file. Both receivers verified the contents and retained
+native host ownership. APFS reported native directory mode 0775 in this
+environment and preserved 02775 in the guest metadata xattr. Ext4 retained
+02775 in both views.
+
+The raw windows, session IDs, candidate trees and Linux replay log are in
+`benchmark/.data/arm64-wal-ownership.zmtgdu_h/`. The fixture and handshake are documented in
+[the WAL design](../filesystem/GUEST_WAL_DESIGN.md).
+
+## Large-file WAL edits on a local aarch64 guest
+
+A 256 MiB, one-vCPU RNGK VM on M4/macOS mounted a frozen APFS directory
+through `VmBuilder::checkpoint_workspace`. Each size used a fresh VM and
+a fully allocated regular file. The guest overwrote the aligned middle
+4 KiB, read it back, called file fsync and waited for the observer. After
+mount syncfs, an independent receiver replayed the window. Both the
+original baseline and the entire stage were checked against SHA-256
+oracles before and after publication. Every pre-checkpoint cursor was zero.
+
+| Baseline | New guest cache pages | Baseline READ payload | Published WAL bytes | Host stage materialization, ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 MiB | 1 | 0 | 4161 | 11.06 |
+| 100 MiB | 1 | 0 | 4161 | 10.91 |
+| 1024 MiB | 1 | 0 | 4161 | 8.03 |
+
+Page counts are the change in populated VMO slots across the write.
+A separate diagnostic build counted bytes returned by the baseline FUSE
+reader. A two-byte overwrite inside a cold page of the 100 MiB file
+added one page, read 4096 bytes and published a 67-byte record.
+The host column is one uninstrumented receiver invocation per size,
+including process startup and private stage construction. Full-file hashing
+ran after the timed invocation. These APFS observations do not
+establish host copy cost on another filesystem.
+
+The 100 MiB private mapping survived closing its only descriptor, a 2 MiB
+scan under clean-page pressure, and subsequent writes. Its COW page kept
+the private byte while a neighboring unmodified mapping observed the file
+write. Truncate and re-extension returned zeros. A new 200 MiB sparse file
+had the expected final three bytes. The host verified both complete files.
+The budget probe dirtied 256 distinct pages with one byte per page. The
+next page failed with ENOSPC. Rewriting an existing page succeeded, and
+truncation released capacity for a high-offset write. Filling the session
+log then rejected another full-page write without changing EOF. The host
+replayed 507 records in 1,044,942 bytes and checked the complete file.
+
+Guest phases are in [the tree probe](../filesystem/wal_tree_probe.rs).
+Raw windows, kernel IDs, counters, hashes and receiver timings are in
+`benchmark/.data/arm64-wal-sparse.6p9u39yl/`.
+
+## Continuous writes across two checkpoints on local aarch64
+
+A fresh M4/HVF RNGK VM with one vCPU and 256 MiB RAM used the implicit
+checkpoint workspace. The guest created one file, wrote 4 MiB of distinct
+16 KiB blocks, called file fsync and then mount syncfs. It reopened the file
+with O_APPEND, continued to 320 MiB, and overwrote ten bytes across a block
+boundary near its beginning. It reread and checked every block before the
+second checkpoint. A supervisor holding the read-only log descriptor sampled
+four boundaries and passed each published prefix to an independent receiver.
+
+| Guest boundary | Physical log file, bytes | Published payload, bytes | Records replayed | Host stage output |
+| --- | ---: | ---: | ---: | --- |
+| 4 MiB written, file fsync complete | 4,149,326 | 0 | 0 | absent |
+| First mount syncfs complete | 4,215,122 | 4,211,026 | 257 | 4 MiB |
+| 320 MiB written and verified, file fsync complete | 336,863,249 | 4,211,026 | 257 | same 4 MiB |
+| Second mount syncfs complete | 336,879,773 | 336,875,677 | 20,482 | 320 MiB |
+
+Host hashes matched a separately generated oracle at all four boundaries.
+The final SHA-256 was `8d67c1e05a366080b07ce9755cac9c8a2e1baa610da36a2e0fa2591b0e22fa67`.
+The frozen baseline retained only its original file. A second probe repeatedly
+overwrote one 4 KiB page after truncation and a sparse write, replaying 773
+records in 2,147,673 bytes. The explicit fixed-window diagnostic still returned
+ENOSPC at its original limits and replayed 507 records in 1,044,942 bytes.
+This experiment measures capacity and checkpoint visibility. The append-only
+backing retains overwritten history for the lifetime of the session.
+
+The [guest probe](../filesystem/wal_tree_probe.rs) supplies the `stream` phase.
+The samples, final published prefix, independent oracle and reproduction steps
+are in `benchmark/.data/arm64-wal-stream.io522bpu/`.
+
+### Apple Silicon rootfs upper and independent volumes
+
+A native aarch64 guest mounted overlayfs over a frozen lower and an explicitly
+attached WAL upper. The workload switched its root to that overlay before editing
+files. A writable bind at `/work` and a read-only bind at `/ro` had separate
+virtio-fs connections. The original launch root remained virtio-fs.
+
+After the workload changed `/base`, created `/newdir/file`, and removed
+`/control`, root `syncfs` published 20 records (1,710 bytes). Replaying the
+prefix with `--rootfs-upper` produced exactly four entries: `.wh.control`,
+`base`, `newdir`, and `newdir/file`. The changed contents and baseline bytes
+matched the oracle. The write in `/work` reached the host volume. A write in
+`/ro` failed and its host contents stayed intact. A separate aarch64 boot with
+the replayed upper on the ordinary root overlay confirmed the deletion, file
+contents, and fall-through to an untouched lower file.
+
+A further check removed the last lower file in a directory, then tried to
+remove the directory. The latter returned `EOPNOTSUPP`. This path requires
+a persisted opaque directory marker and an atomic exchange. Docker and the
+VM executor still select their ordinary root overlay. The test covered
+filesystem checkpoint replay and a fresh VM boot; it did not exercise a
+product launch with automatic rootfs WAL selection. Local probe sources and
+results are in `benchmark/.data/arm64-root-wal.a00xyM/`.
+
+
+## Rootfs directory checkpoints through the product launch paths
+
+On Apple Silicon/HVF, both the Docker CLI and an SDK Session using a prepared
+rootfs and private RAM selected the root WAL implicitly. The workloads checked
+the kernel command line. Neither launcher configured a diagnostic WAL window.
+
+| Check | Local aarch64 result |
+| --- | --- |
+| Remove the final lower file and its directory | Both guests completed `unlink` and `rmdir`. The host upper contained `.wh.deleted`. |
+| Recreate a deleted directory | Both uppers contained `recreated/.wh..wh..opq` and `recreated/new`. Docker restart saw the new file and the old lower child stayed hidden. |
+| Exchange a directory and regular file across parents | VM executor verified the child, file contents and both link counts after `renameat2(RENAME_EXCHANGE)`. |
+| Materialize during execution | After explicit root `syncfs` the host read the executor upper while the guest was still running. The independent workspace upper held `volume-only`. The guest also checked that creating an excluded host-control path failed. |
+| Finish and reopen the Docker stage | PID 1 published a file written after explicit sync. `pvisor start -a` reopened the populated upper through the ordinary overlay and read that file. |
+| Separate Docker volumes | The rw bind received `outside`, the ro bind retained `frozen`, and neither bind's data appeared in the rootfs upper. |
+
+The Docker upper had seven entries, including PID 1's `etc/hosts` and its parent.
+The SDK upper also contained the supervisor's temporary mountpoint. The test
+covered a Docker bind on macOS and the ordinary executor's independently staged
+workspace. Docker's Linux-only `:stage` bind and Linux KVM were outside this run.
+Local guest sources, host observations and upper listings are in
+`benchmark/.data/arm64-root-stage.U7CYK2/`.

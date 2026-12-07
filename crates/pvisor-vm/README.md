@@ -2297,6 +2297,56 @@ interrupt. The client waits up to five seconds for the listener's offer;
 missing or already paired offers fail startup without a notification fallback.
 Shared ring requires the in-kernel irqchip and no DAX/device memory windows.
 
+#### RNGK rootfs stage
+
+`VmConfiguration::stage_rootfs` attaches a stable image and its private writable
+upper. RNGK bundles declaring `root_stage_wal: 1` can mount a guest overlay
+over the image, with a volatile WAL upper. An empty upper and a separate work
+directory on the same filesystem are required. The host checks xattrs and
+atomic exchange before boot. Plain overlay attachments, populated uppers,
+snapshot profiles and conflicting shared windows use their existing paths.
+A root with file-access rules or preimage recording also uses the host overlay.
+The guest and the host receiver enforce the same relative exclusion prefixes.
+The launcher passes them in the private WAL header. A list too large for the
+header selects the host overlay.
+
+On root `syncfs` the host validates the published journal, constructs a candidate
+under private work storage and atomically exchanges it with the visible upper.
+A failed checkpoint leaves the last published tree available for retry.
+The receiver currently replays the full session prefix at each changed checkpoint.
+It enumerates the WAL template and changed tree, independently of image size.
+File deletion and opaque directories use the ordinary host upper's whiteout
+format, so a subsequent launch can open the stage through the host overlay.
+
+#### RNGK bounded checkpoint workspaces
+
+On Apple Silicon/HVF and Linux x86_64/KVM, attaching a bounded workspace with
+`VmConfiguration::checkpoint_workspace` selects volatile WAL and checkpoint
+publication automatically. The supervisor owns the frozen baseline, passes the
+returned read-only window and both IDs to its stage receiver, and mounts
+`pvisor-wal-stage` writable in the guest. A fresh VM with private RAM supports
+one such workspace. No WAL environment variables are required.
+
+The baseline can contain up to 4,096 UTF-8 directory entries made up of
+directories and single-link regular files. Guest mutations support regular-file
+create, write, truncate and unlink, nested mkdir, empty rmdir, file and directory
+rename, chmod, hard links to regular files and symbolic links with UTF-8
+targets. Chown and fchown update a regular file or directory by inode. Ownership
+and mode are recorded together and survive hard links and renames. The private
+stage receiver stores guest IDs and mode in `user.containers.override_stat`.
+The receiver needs user xattrs and runs under the host account. Changing the
+ownership of the symlink itself is unsupported. File offsets can span large and
+sparse files. The guest buffers up to 1 MiB of complete frames before staging
+them in a private host file. Its page cache can reclaim modified file pages
+and reload their latest byte ranges from the log. The host retains the session
+log across checkpoints, including overwritten bytes, until its handles close.
+The observer uses the published cursor to bound replay even when the file has
+already grown beyond it.
+File and directory fsync complete locally. Mount
+syncfs publishes a prefix and PID 1 syncs the mount before exit. Ordinary
+CLI `:stage` and owned workspaces retain their overlay for general filesystem
+operations and host review/apply.
+
 #### Guest WAL window diagnostic
 
 On Linux x86_64/KVM with RNGK, `PVISOR_DIAG_NATIVE_WAL_WINDOW` names a fresh,

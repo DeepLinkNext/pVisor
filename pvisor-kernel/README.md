@@ -288,6 +288,16 @@ userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
 
+### Rootfs stage checkpoints
+
+The rootfs WAL profile implements atomic exchange of two live names, including
+a directory and a non-directory. Both parent relationships and link counts are
+updated in one journal transaction. Overlay directory attributes follow the
+directory object across renames. The host maps `user.overlay.opaque=y` to
+`.wh..wh..opq` in the published upper. Root mount sync publishes the journal
+cursor and waits for the host upper exchange. Independent WAL workspaces keep
+their existing cursor publication semantics.
+
 ### Volatile WAL window diagnostic
 
 On x86_64/KVM and Apple Silicon/HVF, an opt-in VMM window is exposed as `/dev/pvisor-wal` to the guest
@@ -308,27 +318,39 @@ that guest snapshot after import. A
 successful mutation appends one sealed namespace transaction without a FUSE
 mutation. Immediate mode publishes each frame to the shared window.
 Open guest descriptors retain the same inode across rename and unlink.
-File moves between enrolled directories work.
+The guest can create nested directories, remove empty directories and move a
+subtree between parents while open handles retain their identities. Chmod
+records rwx bits on files and directories, plus sticky/setgid bits on directories.
+Chmod and chown on regular files and directories commit the final guest UID,
+GID and mode as one transaction. Chown checks the caller's filesystem IDs,
+supplementary groups and CAP_CHOWN. Newly created directories and regular
+files record their initial owner and inherited group in the create frame.
+A baseline file retains its original data copy-up eligibility after metadata changes.
+Guests can create hard links to regular files and UTF-8 symbolic links.
+Hard links share inode metadata and the object page cache. Symbolic link
+records carry the target text, including for dangling and relative links.
 New regular files support exclusive creation, buffered reads and writes,
 and truncation. Data frames carry an object ID and offset, at most 16 KiB
-at a time. The diagnostic caps writable objects at 256 KiB and their
-aggregate logical reservation at 1 MiB. Eligible baseline files with the
-owner write bit and no set-ID bits use bounded copy-up through a
+at a time. Sparse extension does not reserve frames. The fixed-window
+diagnostic allows 1 MiB of modified pages across files and releases their
+charge on truncation. An implicitly enrolled checkpoint workspace instead
+stages its log in a growable private host file. It indexes the latest written
+ranges so page faults can recover modified bytes after eviction. Eligible
+baseline files with the owner write bit and no set-ID bits use copy-up through a
 read-only host handle.
 On write, only partially overwritten pages need baseline reads. Later
 reads fetch missing clean pages; a truncation cannot expose discarded bytes
 again. The WAL records only changed bytes and sizes. Each writable inode
-owns an anonymous page cache for reads, writes and private mappings.
-Mapping a baseline file fills its remaining clean pages
-from the read-only host handle. Private stores copy the affected page and
+owns one page cache for reads, writes and private mappings. Baseline
+pages fault in through authorized read-only handles. Private stores copy the affected page and
 never enter WAL. Later descriptor writes remain visible on unmodified
-mapped pages. Shared mappings, directory mutations and durable
-sync are not supported on this diagnostic mount.
+mapped pages. Shared writable mappings and durable sync remain unsupported.
 
-With the `,checkpoint` stage suffix, mutations accumulate in guest RAM.
-Regular-file and directory `fsync` and `fdatasync` complete locally. A
-filesystem sync publishes all pending frames under the stage lock with one
-window copy and cursor update. A failed publication retains the batch for
+The fixed-window `,checkpoint` diagnostic retains pending frames in guest RAM.
+Implicit checkpoint workspaces stage older batches before the guest buffer
+exceeds 1 MiB. Regular-file and directory `fsync` and `fdatasync` complete
+locally. A filesystem sync stages any remaining frames under the stage lock,
+then publishes the complete prefix with one cursor update. A failed publication retains the batch for
 retry. If the VM stops before a checkpoint, the host can consume only the
 previously published prefix while its window still exists.
 

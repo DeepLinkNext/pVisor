@@ -89,6 +89,9 @@ impl VmConfiguration for VmBuilder {
         let _ = (tag, path);
         Err(unsupported("immutable cached virtio-fs"))
     }
+    fn checkpoint_workspace(&mut self, baseline: &Path) -> io::Result<WorkspaceCheckpoint> {
+        Err(unsupported("checkpoint workspace"))
+    }
     fn managed_filesystem(&mut self, tag: &str, path: &Path, read_only: bool) -> io::Result<()> {
         Err(unsupported("managed_filesystem"))
     }
@@ -99,6 +102,10 @@ impl VmConfiguration for VmBuilder {
         dax_window_size: usize,
     ) -> io::Result<()> {
         Err(unsupported("immutable_filesystem"))
+    }
+    fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()> {
+        self.overlay("/dev/root", overlay, 0)?;
+        Ok(())
     }
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()> {
         Err(unsupported("overlay"))

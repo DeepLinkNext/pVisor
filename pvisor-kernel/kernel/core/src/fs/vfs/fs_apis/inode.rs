@@ -448,6 +448,18 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Sets the inode owner's group ID.
     fn set_group(&self, self_dentry: &Dentry, gid: Gid) -> Result<()>;
 
+    /// Updates the requested ownership fields. Filesystems with transactional
+    /// metadata override this to commit both fields together.
+    fn set_ownership(&self, dentry: &Dentry, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
+        if let Some(uid) = uid {
+            self.set_owner(dentry, uid)?;
+        }
+        if let Some(gid) = gid {
+            self.set_group(dentry, gid)?;
+        }
+        Ok(())
+    }
+
     /// Returns the inode's access time.
     fn atime(&self) -> Duration;
 

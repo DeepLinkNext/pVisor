@@ -13,7 +13,7 @@ pub(crate) fn skip_wal_sync(cmdline: &str) -> bool {
         })
 }
 
-pub(crate) fn virtiofs_mounts(bytes: &[u8], skip_volatile_wal: bool) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn writeback_mounts(bytes: &[u8], skip_volatile_wal: bool) -> io::Result<Vec<PathBuf>> {
     if bytes.len() > 1 << 20 {
         return Err(io::Error::other("guest mount table exceeds 1 MiB"));
     }
@@ -29,7 +29,10 @@ pub(crate) fn virtiofs_mounts(bytes: &[u8], skip_volatile_wal: bool) -> io::Resu
         if fields.len() != 6 {
             return Err(io::Error::other("invalid guest mount record"));
         }
-        if fields[2] != b"virtiofs" || (skip_volatile_wal && fields[0] == b"pvisor-wal-stage") {
+        let root_overlay = fields[1] == b"/" && fields[2] == b"overlay";
+        let virtiofs =
+            fields[2] == b"virtiofs" && !(skip_volatile_wal && fields[0] == b"pvisor-wal-stage");
+        if !root_overlay && !virtiofs {
             continue;
         }
         let mut path = Vec::new();
@@ -70,7 +73,7 @@ mod tests {
 
     #[test]
     fn finds_all_virtiofs_mounts_and_decodes_paths() {
-        let paths = virtiofs_mounts(b"root / virtiofs rw 0 0\nproc /proc proc rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nraw /x\xff virtiofs rw 0 0\n", false).unwrap();
+        let paths = writeback_mounts(b"root / virtiofs rw 0 0\nproc /proc proc rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nraw /x\xff virtiofs rw 0 0\n", false).unwrap();
         assert_eq!(
             paths,
             [
@@ -82,6 +85,16 @@ mod tests {
     }
 
     #[test]
+    fn syncs_an_overlay_root_and_its_independently_mounted_volume() {
+        let mounts =
+            b"overlay / overlay rw 0 0\nvol /work virtiofs rw 0 0\ntmp /tmp overlay rw 0 0\n";
+        assert_eq!(
+            writeback_mounts(mounts, false).unwrap(),
+            [PathBuf::from("/"), PathBuf::from("/work")]
+        );
+    }
+
+    #[test]
     fn rejects_malformed_or_unbounded_tables() {
         for line in [
             b"root / virtiofs\n".as_slice(),
@@ -89,9 +102,9 @@ mod tests {
             b"root /a\\777 virtiofs rw 0 0\n",
             b"root /a\0 virtiofs rw 0 0\n",
         ] {
-            assert!(virtiofs_mounts(line, false).is_err());
+            assert!(writeback_mounts(line, false).is_err());
         }
-        assert!(virtiofs_mounts(&vec![b' '; (1 << 20) + 1], false).is_err());
+        assert!(writeback_mounts(&vec![b' '; (1 << 20) + 1], false).is_err());
     }
 
     #[test]
@@ -105,11 +118,11 @@ mod tests {
             "root=/dev/root -- pvisor_wal_stage=1,2",
         ] {
             assert_eq!(
-                virtiofs_mounts(table, skip_wal_sync(args)).unwrap().len(),
+                writeback_mounts(table, skip_wal_sync(args)).unwrap().len(),
                 3
             );
         }
-        let paths = virtiofs_mounts(
+        let paths = writeback_mounts(
             table,
             skip_wal_sync("root=/dev/root pvisor_wal_stage=41,31 --"),
         )

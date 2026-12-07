@@ -78,6 +78,7 @@ pub fn embed_kernel() {
 fn embed_native_kernel(target: &str) {
     println!("cargo:rerun-if-env-changed=PVISOR_BUILD_NATIVE_KERNEL_BUNDLE");
     println!("cargo:rustc-check-cfg=cfg(pvisor_embedded_native_kernel)");
+    println!("cargo:rustc-check-cfg=cfg(pvisor_root_stage_wal_v1)");
     let Some(directory) = env::var_os("PVISOR_BUILD_NATIVE_KERNEL_BUNDLE") else {
         return;
     };
@@ -97,10 +98,14 @@ fn embed_native_kernel(target: &str) {
         println!("cargo:rerun-if-changed={}", directory.join(name).display());
     }
     let architecture = target.split('-').next().unwrap();
-    let (kernel, guest_addr, entry_addr) = native_kernel_bundle::load(&directory, architecture)
-        .unwrap_or_else(|error| panic!("invalid embedded Rust native kernel bundle: {error}"));
+    let (kernel, guest_addr, entry_addr, root_stage_wal) =
+        native_kernel_bundle::load(&directory, architecture)
+            .unwrap_or_else(|error| panic!("invalid embedded Rust native kernel bundle: {error}"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     write_embedded(&out_dir, "native", &kernel, guest_addr, entry_addr);
+    if root_stage_wal == 1 {
+        println!("cargo:rustc-cfg=pvisor_root_stage_wal_v1");
+    }
     println!("cargo:rustc-cfg=pvisor_embedded_native_kernel");
 }
 
@@ -257,8 +262,10 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert!(String::from_utf8_lossy(&result.stdout)
-                .contains("cargo:rustc-cfg=pvisor_embedded_kernel"));
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .contains("cargo:rustc-cfg=pvisor_embedded_kernel")
+            );
             let packed = std::fs::read(output.join("embedded-libkrun-kernel.packed")).unwrap();
             assert_eq!(&*super::kernel_bundle::unpack(&packed).unwrap(), bytes);
             let generated = std::fs::read_to_string(output.join("embedded_kernel.rs")).unwrap();
@@ -392,10 +399,12 @@ fn main() {{
         std::fs::remove_dir_all(native).unwrap();
         std::fs::remove_dir_all(output).unwrap();
         std::fs::remove_file(source).unwrap();
-        assert!(std::process::Command::new(executable)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new(executable)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[rstest::rstest]

@@ -134,6 +134,9 @@ pub struct VmResources {
     pub ram_backing: Option<Arc<File>>,
     pub(crate) direct_ring: Option<Arc<File>>,
     pub(crate) wal_window: Option<Arc<File>>,
+    pub(crate) wal_stream: bool,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub(crate) root_stage: Option<Arc<crate::root_stage::RootStage>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) direct_ring_bells: Option<super::direct_ring_bells::DirectRingBells>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -379,7 +382,7 @@ mod tests {
     use crate::vmm::resources::VmResources;
     use crate::vmm::vmm_config::kernel_cmdline::KernelCmdlineConfig;
     use crate::vmm::vmm_config::machine_config::{CpuFeaturesTemplate, VmConfig, VmConfigError};
-    use crate::vmm::vmm_config::vsock::tests::{default_config, TempSockFile};
+    use crate::vmm::vmm_config::vsock::tests::{TempSockFile, default_config};
     use crate::vmm::vstate::VcpuConfig;
 
     fn default_kernel_cmdline() -> KernelCmdlineConfig {
@@ -397,6 +400,9 @@ mod tests {
             ram_backing: None,
             direct_ring: None,
             wal_window: None,
+            wal_stream: false,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            root_stage: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_ring_bells: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

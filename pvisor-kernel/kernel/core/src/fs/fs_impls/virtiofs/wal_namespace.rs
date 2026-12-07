@@ -16,14 +16,63 @@ type Object = u64;
 type Name = Vec<u8>;
 type Entries<T> = BTreeMap<Directory, BTreeMap<Name, T>>;
 
+pub const ROOT_MASK_OFFSET: usize = 16;
+pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
+
 pub const CHUNK_BYTES: usize = 16 * 1024;
-pub const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_FILE_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
+    DirectoryXattr {
+        directory: Directory,
+        name: Name,
+        value: Option<Vec<u8>>,
+    },
+    Exchange {
+        from_directory: Directory,
+        from: Name,
+        to_directory: Directory,
+        to: Name,
+    },
+    Whiteout {
+        directory: Directory,
+        name: Name,
+    },
+    Symlink {
+        directory: Directory,
+        name: Name,
+        target: alloc::string::String,
+    },
+    Link {
+        directory: Directory,
+        name: Name,
+        object: Object,
+    },
     Create {
         directory: Directory,
         name: Name,
+        mode: u16,
+        owner: Option<(u32, u32)>,
+    },
+    Mkdir {
+        directory: Directory,
+        name: Name,
+        mode: u16,
+        owner: Option<(u32, u32)>,
+    },
+    Rmdir {
+        directory: Directory,
+        name: Name,
+    },
+    SetAttrs {
+        object: Object,
+        uid: u32,
+        gid: u32,
+        mode: u16,
+    },
+    Chmod {
+        object: Object,
         mode: u16,
     },
     Unlink {
@@ -61,6 +110,9 @@ pub enum Error {
     DifferentOutcome,
     InvalidBaseline,
     InvalidData,
+    NotEmpty,
+    NotDir,
+    IsDir,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,10 +151,16 @@ pub struct Namespace {
     generation: u64,
     // Only enrolled directories have a complete baseline name set.
     directories: BTreeSet<Directory>,
+    parents: BTreeMap<Directory, (Directory, Name)>,
+    root_masks: Vec<Vec<Name>>,
+    fold_masks: bool,
     baseline_names: Entries<Object>,
     delta: Entries<Option<Object>>,
     next_object: Object,
+    link_counts: BTreeMap<Object, usize>,
     writable: BTreeSet<Object>,
+    xattrs: Entries<Vec<u8>>,
+    discarded: usize,
     commits: Vec<Record>,
     limit: usize,
 }
@@ -119,15 +177,30 @@ impl Namespace {
             baseline,
             generation,
             directories: directories.into_iter().collect(),
+            parents: BTreeMap::new(),
+            root_masks: Vec::new(),
+            fold_masks: false,
             baseline_names: BTreeMap::new(),
             delta: BTreeMap::new(),
             next_object: 1,
+            link_counts: BTreeMap::new(),
             writable: BTreeSet::new(),
+            xattrs: BTreeMap::new(),
+            discarded: 0,
             commits: Vec::new(),
             limit,
         };
         for (dir, name, object) in baseline_entries {
             state.check_key(dir, &name)?;
+            if object == 0 || state.link_counts.insert(object, 1).is_some() {
+                return Err(Error::InvalidBaseline);
+            }
+            if let Some(id) = object
+                .checked_add(1)
+                .filter(|id| state.directories.contains(id))
+            {
+                state.parents.insert(id, (dir, name.clone()));
+            }
             if state
                 .baseline_names
                 .entry(dir)
@@ -198,26 +271,288 @@ impl Namespace {
             )
     }
 
+    pub fn directory_xattrs(&self, dir: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.xattrs
+            .get(&dir)
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+    }
+
+    pub fn supported_directory_xattr(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"user.overlay.opaque"
+                | b"user.overlay.uuid"
+                | b"user.overlay.impure"
+                | b"user.overlay.origin"
+        )
+    }
+
+    /// Apply the same host exclusion paths to mutations in the private upper.
+    pub fn set_root_masks(&mut self, spec: &str) -> Result<(), Error> {
+        let (mode, paths) = spec.split_once(':').ok_or(Error::InvalidData)?;
+        self.fold_masks = match mode {
+            "fold" => true,
+            "exact" => false,
+            _ => return Err(Error::InvalidData),
+        };
+        let mut masks = Vec::new();
+        for path in paths.split('\0') {
+            let mut components = Vec::new();
+            for name in path.as_bytes().split(|&b| b == b'/') {
+                self.check_key(1, name)?;
+                components.push(name.to_vec());
+            }
+            masks.push(components);
+        }
+        self.root_masks = masks;
+        Ok(())
+    }
+
+    fn same_component(&self, left: &[u8], right: &[u8]) -> bool {
+        left == right || self.fold_masks && left.eq_ignore_ascii_case(right)
+    }
+
+    fn masks_child(&self, dir: Directory, name: &[u8], moving: Option<Object>) -> bool {
+        if self.root_masks.is_empty() {
+            return false;
+        }
+        let mut path = alloc::vec![name];
+        let mut parent = dir;
+        while let Some((next, part)) = self.parents.get(&parent) {
+            path.push(part);
+            parent = *next;
+        }
+        if path.pop() != Some(b"upper".as_slice()) {
+            return false;
+        }
+        self.root_masks.iter().any(|mask| {
+            if !path
+                .iter()
+                .rev()
+                .zip(mask)
+                .all(|(a, b)| self.same_component(a, b))
+            {
+                return false;
+            }
+            if path.len() >= mask.len() {
+                return true;
+            }
+            let Some(object) = moving else {
+                return false;
+            };
+            let mut directories = alloc::vec![object + 1];
+            for part in &mask[path.len()..] {
+                directories = directories
+                    .into_iter()
+                    .flat_map(|parent| self.entries(parent))
+                    .filter(|(name, _)| self.same_component(name, part))
+                    .map(|(_, object)| object + 1)
+                    .collect();
+                if directories.is_empty() {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
+    fn check_move(&self, object: Object, mut parent: Directory) -> Result<(), Error> {
+        let id = object + 1;
+        if !self.directories.contains(&id) {
+            return Ok(());
+        }
+        for _ in 0..=self.parents.len() {
+            if parent == id {
+                return Err(Error::InvalidData);
+            }
+            let Some(next) = self.parents.get(&parent) else {
+                return Ok(());
+            };
+            parent = next.0;
+        }
+        Err(Error::InvalidBaseline)
+    }
+
     fn outcome(&self, operation: &Operation) -> Result<Outcome, Error> {
-        match operation {
+        let target = match operation {
             Operation::Create {
+                directory, name, ..
+            }
+            | Operation::Mkdir {
+                directory, name, ..
+            }
+            | Operation::Link {
+                directory, name, ..
+            }
+            | Operation::Symlink {
+                directory, name, ..
+            }
+            | Operation::Whiteout { directory, name } => Some((*directory, name)),
+            _ => None,
+        };
+        if target.is_some_and(|(directory, name)| self.masks_child(directory, name, None)) {
+            return Err(Error::Missing);
+        }
+        match operation {
+            Operation::DirectoryXattr {
                 directory,
                 name,
-                mode,
+                value,
+            } => {
+                if !self.directories.contains(directory) {
+                    return Err(Error::UnknownDirectory);
+                }
+                if !Self::supported_directory_xattr(name)
+                    || value.as_ref().is_some_and(|v| v.len() > 256)
+                {
+                    return Err(Error::InvalidData);
+                }
+                if value.is_none()
+                    && !self
+                        .directory_xattrs(*directory)
+                        .any(|(key, _)| key == name)
+                {
+                    return Err(Error::Missing);
+                }
+                Ok(Outcome::Data)
+            }
+            Operation::Exchange {
+                from_directory,
+                from,
+                to_directory,
+                to,
+            } => {
+                let object = self.lookup(*from_directory, from)?.ok_or(Error::Missing)?;
+                let other = self.lookup(*to_directory, to)?.ok_or(Error::Missing)?;
+                if object == other {
+                    return Ok(Outcome::NoChange);
+                }
+                self.check_move(object, *to_directory)?;
+                self.check_move(other, *from_directory)?;
+                if self.masks_child(*to_directory, to, Some(object))
+                    || self.masks_child(*from_directory, from, Some(other))
+                {
+                    return Err(Error::Missing);
+                }
+                Ok(Outcome::Renamed {
+                    object,
+                    replaced: Some(other),
+                })
+            }
+            Operation::Whiteout { directory, name } => {
+                if self.lookup(*directory, name)?.is_some() {
+                    return Err(Error::Exists);
+                }
+                self.next_object.checked_add(1).ok_or(Error::Full)?;
+                Ok(Outcome::Created(self.next_object))
+            }
+            Operation::Symlink {
+                directory,
+                name,
+                target,
             } => {
                 if self.lookup(*directory, name)?.is_some() {
                     return Err(Error::Exists);
                 }
-                if mode & !0o777 != 0 {
+                if target.is_empty() || target.len() >= 4096 || target.as_bytes().contains(&0) {
                     return Err(Error::InvalidData);
                 }
                 self.next_object.checked_add(1).ok_or(Error::Full)?;
                 Ok(Outcome::Created(self.next_object))
             }
-            Operation::Unlink { directory, name } => self
-                .lookup(*directory, name)?
-                .map(Outcome::Unlinked)
-                .ok_or(Error::Missing),
+            Operation::Link {
+                directory,
+                name,
+                object,
+            } => {
+                if self.lookup(*directory, name)?.is_some() {
+                    return Err(Error::Exists);
+                }
+                if !self.link_counts.get(object).is_some_and(|n| *n > 0) {
+                    return Err(Error::Missing);
+                }
+                if self.directories.contains(&(object + 1)) {
+                    return Err(Error::IsDir);
+                }
+                Ok(Outcome::Data)
+            }
+            Operation::Create {
+                directory,
+                name,
+                mode,
+                owner,
+            }
+            | Operation::Mkdir {
+                directory,
+                name,
+                mode,
+                owner,
+            } => {
+                if self.lookup(*directory, name)?.is_some() {
+                    return Err(Error::Exists);
+                }
+                let allowed = if matches!(operation, Operation::Mkdir { .. }) {
+                    0o3777
+                } else {
+                    0o777
+                };
+                if owner.is_some_and(|(uid, gid)| uid == u32::MAX || gid == u32::MAX)
+                    || mode & !allowed != 0
+                {
+                    return Err(Error::InvalidData);
+                }
+                self.next_object.checked_add(1).ok_or(Error::Full)?;
+                Ok(Outcome::Created(self.next_object))
+            }
+            Operation::Unlink { directory, name } | Operation::Rmdir { directory, name } => {
+                let object = self.lookup(*directory, name)?.ok_or(Error::Missing)?;
+                let is_dir = self.directories.contains(&(object + 1));
+                if matches!(operation, Operation::Rmdir { .. }) {
+                    if !is_dir {
+                        return Err(Error::NotDir);
+                    }
+                    if self.entries(object + 1).next().is_some() {
+                        return Err(Error::NotEmpty);
+                    }
+                } else if is_dir {
+                    return Err(Error::IsDir);
+                }
+                Ok(Outcome::Unlinked(object))
+            }
+            Operation::SetAttrs {
+                object,
+                uid,
+                gid,
+                mode,
+            } => {
+                let directory = object.checked_add(1).is_some_and(|id| {
+                    self.directories.contains(&id) || self.parents.contains_key(&id)
+                });
+                if !(directory || self.link_counts.contains_key(object))
+                    || *mode & !0o7777 != 0
+                    || (!directory && (*mode & 0o4000 != 0 || *mode & 0o2010 == 0o2010))
+                    || *uid == u32::MAX
+                    || *gid == u32::MAX
+                {
+                    return Err(Error::InvalidData);
+                }
+                Ok(Outcome::Data)
+            }
+            Operation::Chmod { object, mode } => {
+                let directory = object.checked_add(1).is_some_and(|id| {
+                    self.directories.contains(&id) || self.parents.contains_key(&id)
+                });
+                if !(directory
+                    || self.writable.contains(object)
+                    || self.link_counts.contains_key(object))
+                    || mode & !(if directory { 0o3777 } else { 0o777 }) != 0
+                {
+                    return Err(Error::InvalidData);
+                }
+                Ok(Outcome::Data)
+            }
             Operation::Rename {
                 from_directory,
                 from,
@@ -232,6 +567,24 @@ impl Namespace {
                 }
                 if replaced == Some(object) {
                     return Ok(Outcome::NoChange);
+                }
+                let id = object + 1;
+                let is_dir = self.directories.contains(&id);
+                if let Some(other) = replaced {
+                    let other_dir = self.directories.contains(&(other + 1));
+                    if other_dir && !is_dir {
+                        return Err(Error::IsDir);
+                    }
+                    if !other_dir && is_dir {
+                        return Err(Error::NotDir);
+                    }
+                    if other_dir && self.entries(other + 1).next().is_some() {
+                        return Err(Error::NotEmpty);
+                    }
+                }
+                self.check_move(object, *to_directory)?;
+                if self.masks_child(*to_directory, to, Some(object)) {
+                    return Err(Error::Missing);
                 }
                 Ok(Outcome::Renamed { object, replaced })
             }
@@ -260,6 +613,16 @@ impl Namespace {
         }
     }
 
+    pub fn record_count(&self) -> usize {
+        self.discarded + self.commits.len()
+    }
+
+    /// Release consumed records while retaining sequence and namespace state.
+    pub fn discard_records(&mut self) {
+        self.discarded = self.record_count();
+        self.commits.clear();
+    }
+
     pub fn records(&self) -> &[Record] {
         &self.commits
     }
@@ -271,7 +634,7 @@ impl Namespace {
             self.accept(Record {
                 baseline: self.baseline,
                 generation: self.generation,
-                sequence: self.commits.len(),
+                sequence: self.record_count(),
                 operation,
                 outcome,
             })?;
@@ -286,7 +649,7 @@ impl Namespace {
         if record.generation != self.generation {
             return Err(Error::Generation);
         }
-        if record.sequence != self.commits.len() {
+        if record.sequence != self.record_count() {
             return Err(Error::Sequence);
         }
         if record.outcome == Outcome::NoChange || self.outcome(&record.operation)? != record.outcome
@@ -303,7 +666,7 @@ impl Namespace {
     }
 
     fn reserve(&mut self) -> Result<(), Error> {
-        if self.commits.len() >= self.limit {
+        if self.record_count() >= self.limit {
             return Err(Error::Full);
         }
         self.commits.try_reserve(1).map_err(|_| Error::Full)
@@ -314,15 +677,84 @@ impl Namespace {
             (
                 Operation::Create {
                     directory, name, ..
-                },
+                }
+                | Operation::Mkdir {
+                    directory, name, ..
+                }
+                | Operation::Symlink {
+                    directory, name, ..
+                }
+                | Operation::Whiteout { directory, name },
                 Outcome::Created(object),
             ) => {
                 self.set_delta(*directory, name, Some(object));
-                self.writable.insert(object);
+                if matches!(record.operation, Operation::Mkdir { .. }) {
+                    self.directories.insert(object + 1);
+                    self.parents.insert(object + 1, (*directory, name.clone()));
+                } else if matches!(record.operation, Operation::Create { .. }) {
+                    self.link_counts.insert(object, 1);
+                    self.writable.insert(object);
+                }
                 self.next_object += 1;
             }
-            (Operation::Unlink { directory, name }, Outcome::Unlinked(_)) => {
+            (
+                Operation::Link {
+                    directory,
+                    name,
+                    object,
+                },
+                Outcome::Data,
+            ) => {
+                *self.link_counts.get_mut(object).unwrap() += 1;
+                self.set_delta(*directory, name, Some(*object));
+            }
+            (
+                Operation::Unlink { directory, name } | Operation::Rmdir { directory, name },
+                Outcome::Unlinked(object),
+            ) => {
+                if let Some(n) = self.link_counts.get_mut(&object) {
+                    *n -= 1;
+                }
+                self.directories.remove(&(object + 1));
+                self.xattrs.remove(&(object + 1));
                 self.set_delta(*directory, name, None);
+            }
+            (
+                Operation::DirectoryXattr {
+                    directory,
+                    name,
+                    value,
+                },
+                Outcome::Data,
+            ) => {
+                let attrs = self.xattrs.entry(*directory).or_default();
+                if let Some(value) = value {
+                    attrs.insert(name.clone(), value.clone());
+                } else {
+                    attrs.remove(name);
+                }
+            }
+            (
+                Operation::Exchange {
+                    from_directory,
+                    from,
+                    to_directory,
+                    to,
+                },
+                Outcome::Renamed {
+                    object,
+                    replaced: Some(other),
+                },
+            ) => {
+                self.set_delta(*from_directory, from, Some(other));
+                self.set_delta(*to_directory, to, Some(object));
+                for (entry, parent, name) in
+                    [(object, *to_directory, to), (other, *from_directory, from)]
+                {
+                    if self.directories.contains(&(entry + 1)) {
+                        self.parents.insert(entry + 1, (parent, name.clone()));
+                    }
+                }
             }
             (
                 Operation::Rename {
@@ -332,12 +764,28 @@ impl Namespace {
                     to,
                     ..
                 },
-                Outcome::Renamed { object, .. },
+                Outcome::Renamed { object, replaced },
             ) => {
+                if self.directories.contains(&(object + 1)) {
+                    self.parents.insert(object + 1, (*to_directory, to.clone()));
+                }
+                if let Some(other) = replaced {
+                    if let Some(n) = self.link_counts.get_mut(&other) {
+                        *n -= 1;
+                    }
+                    self.directories.remove(&(other + 1));
+                    self.xattrs.remove(&(other + 1));
+                }
                 self.set_delta(*from_directory, from, None);
                 self.set_delta(*to_directory, to, Some(object));
             }
-            (Operation::Write { .. } | Operation::Resize { .. }, Outcome::Data) => {}
+            (
+                Operation::Write { .. }
+                | Operation::Resize { .. }
+                | Operation::Chmod { .. }
+                | Operation::SetAttrs { .. },
+                Outcome::Data,
+            ) => {}
             _ => unreachable!("outcome checked before accepting a record"),
         }
         self.commits.push(record);
@@ -356,6 +804,54 @@ mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
 
+    #[test]
+    fn masked_root_rejects_creation_and_directory_exchange_atomically() {
+        let mut state = Namespace::new(
+            1,
+            2,
+            vec![1, 2, 3, 4],
+            vec![
+                (1, b"upper".to_vec(), 1),
+                (1, b"work".to_vec(), 2),
+                (2, b"scratch".to_vec(), 3),
+                (4, b"hidden".to_vec(), 4),
+            ],
+            20,
+        )
+        .unwrap();
+        state.set_root_masks("fold:private/hidden").unwrap();
+        state
+            .commit(Operation::Mkdir {
+                directory: 2,
+                name: b"Private".to_vec(),
+                mode: 0o700,
+                owner: None,
+            })
+            .unwrap();
+        let directory = state.lookup(2, b"Private").unwrap().unwrap() + 1;
+        assert_eq!(
+            state.commit(create(directory, b"HIDDEN")),
+            Err(Error::Missing)
+        );
+        let swap = Operation::Exchange {
+            from_directory: 2,
+            from: b"scratch".to_vec(),
+            to_directory: 2,
+            to: b"Private".to_vec(),
+        };
+        assert_eq!(state.commit(swap.clone()), Err(Error::Missing));
+        assert_eq!(state.lookup(2, b"scratch").unwrap(), Some(3));
+        state
+            .commit(Operation::Unlink {
+                directory: 4,
+                name: b"hidden".to_vec(),
+            })
+            .unwrap();
+        state.commit(swap).unwrap();
+        assert_eq!(state.lookup(2, b"Private").unwrap(), Some(3));
+        assert_eq!(state.commit(create(4, b"HIDDEN")), Err(Error::Missing));
+    }
+
     fn setup(limit: usize) -> Namespace {
         Namespace::new(
             42,
@@ -372,6 +868,7 @@ mod tests {
             directory,
             name: name.to_vec(),
             mode: 0o644,
+            owner: None,
         }
     }
 

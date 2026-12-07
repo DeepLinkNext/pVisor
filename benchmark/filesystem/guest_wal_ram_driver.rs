@@ -29,7 +29,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((fixture, tools)) = extra.split_first() {
         let fixture = Path::new(fixture).canonicalize()?;
         if mode == "vfs-wal" {
-            vm.immutable_cached_filesystem("pvisor-wal-stage", &fixture)?;
+            if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_STAGE").is_some() {
+                vm.immutable_cached_filesystem("pvisor-wal-stage", &fixture)?;
+            } else {
+                vm.checkpoint_workspace(&fixture)?;
+            }
         } else if mode == "vfs-control" {
             vm.filesystem("pvisor-wal-stage", &fixture, 0)?;
         } else {

@@ -119,6 +119,7 @@ fn write_guest(mode: &str, generation: u64) -> io::Result<()> {
                 directory: SOURCE,
                 name: name(i),
                 mode: 0o644,
+                owner: None,
             })?,
             Outcome::Created(901 + i as u64)
         );
@@ -167,6 +168,7 @@ fn write_guest(mode: &str, generation: u64) -> io::Result<()> {
                 directory: SOURCE,
                 name: name(0),
                 mode: 0o644,
+                owner: None,
             }),
             Err(WireError::State(Error::Full))
         ));
