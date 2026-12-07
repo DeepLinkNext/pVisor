@@ -1714,6 +1714,22 @@ impl Store {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.generation_active(&instance)? {
+            // Let PID 1 reap the workload and checkpoint before tearing down its VM.
+            let grace = Duration::from_secs(2);
+            let deadline = Instant::now() + grace;
+            let mut control = self.connect(&instance).ok();
+            if let Some(stream) = &mut control {
+                stream.set_write_timeout(Some(grace))?;
+                let kill = Request::Stop {
+                    signal: libc::SIGKILL,
+                };
+                let _ = GuestFrameWrite::write_frame(stream, &kill);
+            }
+            while self.generation_active(&instance)? && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         {
             // Auto-removal uses the same lock; never publish into a removed instance.
             let _guard = self.lock()?;

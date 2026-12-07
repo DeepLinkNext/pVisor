@@ -262,10 +262,8 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert!(
-                String::from_utf8_lossy(&result.stdout)
-                    .contains("cargo:rustc-cfg=pvisor_embedded_kernel")
-            );
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(stdout.contains("cargo:rustc-cfg=pvisor_embedded_kernel"));
             let packed = std::fs::read(output.join("embedded-libkrun-kernel.packed")).unwrap();
             assert_eq!(&*super::kernel_bundle::unpack(&packed).unwrap(), bytes);
             let generated = std::fs::read_to_string(output.join("embedded_kernel.rs")).unwrap();
@@ -399,12 +397,8 @@ fn main() {{
         std::fs::remove_dir_all(native).unwrap();
         std::fs::remove_dir_all(output).unwrap();
         std::fs::remove_file(source).unwrap();
-        assert!(
-            std::process::Command::new(executable)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let status = std::process::Command::new(executable).status().unwrap();
+        assert!(status.success());
     }
 
     #[rstest::rstest]

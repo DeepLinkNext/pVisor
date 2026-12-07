@@ -646,6 +646,17 @@ fn enter_wal_root() -> io::Result<()> {
         libc::MS_RDONLY,
     )?;
     mount("pvisor-wal-stage", Path::new("/wal"), "virtiofs", 0)?;
+    // The private host upper can have different native permissions from the image.
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let lower = fs::metadata("/lower")?;
+    let upper = File::open("/wal/upper")?;
+    let backing = upper.metadata()?;
+    if (backing.uid(), backing.gid()) != (lower.uid(), lower.gid()) {
+        fchown(&upper, Some(lower.uid()), Some(lower.gid()))?;
+    }
+    if upper.metadata()?.mode() != lower.mode() {
+        upper.set_permissions(lower.permissions())?;
+    }
     mount_with_options(
         "overlay",
         Path::new("/merged"),
