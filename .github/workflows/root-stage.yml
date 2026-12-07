@@ -47,6 +47,17 @@ jobs:
       - name: Docker checkpoint, container restart and staged bind isolation
         id: docker
         run: python3 tests/hardware/root_stage.py docker target/debug/pvisor "$RUNNER_TEMP/probe"
-      - name: VM executor checkpoint, remount and workspace stage isolation
+      - name: Prepare rootless executor namespaces
+        id: namespaces
         if: success() || steps.docker.outcome == 'failure'
+        run: |
+          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount --net /bin/true
+      - name: VM executor checkpoint, remount and workspace stage isolation
+        if: "!cancelled() && steps.namespaces.outcome == 'success'"
         run: python3 tests/hardware/root_stage.py executor target/debug/examples/vm_root_stage "$RUNNER_TEMP/probe"
