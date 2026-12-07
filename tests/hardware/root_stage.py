@@ -1,4 +1,5 @@
 """Linux x86_64 KVM acceptance for the product root stage and independent workspace."""
+
 import argparse
 import os
 from pathlib import Path
@@ -36,19 +37,40 @@ def verify(root, upper, volume):
 
 def docker(root, binary):
     def cli(*args):
-        result = subprocess.run([binary, *args], env=env, cwd=root, timeout=90,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        result = subprocess.run(
+            [binary, *args],
+            env=env,
+            cwd=root,
+            timeout=90,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
         print(result.stdout, flush=True)
         result.check_returncode()
         return result.stdout
 
-    env = dict(os.environ, PVISOR_DOCKER_HOME=str(root / "store"), PVISOR_IMAGE_STORE=str(root / "images"))
+    env = dict(
+        os.environ, PVISOR_DOCKER_HOME=str(root / "store"), PVISOR_IMAGE_STORE=str(root / "images")
+    )
     cli("build", "--network", "none", "-t", "wal:local", "context")
-    output = cli("run", "--name", "verify", "--cpus", "1", "--memory", "256m", "--network", "none",
-                 "-v", f"{root}/repo:/work:stage", "wal:local")
+    output = cli(
+        "run",
+        "--name",
+        "verify",
+        "--cpus",
+        "1",
+        "--memory",
+        "256m",
+        "--network",
+        "none",
+        "-v",
+        f"{root}/repo:/work:stage",
+        "wal:local",
+    )
     assert "CHECKPOINT_OK" in output
-    instance, = (root / "store/instances").iterdir()
-    volume, = instance.glob("stages/*/*/upper")
+    (instance,) = (root / "store/instances").iterdir()
+    (volume,) = instance.glob("stages/*/*/upper")
     verify(root, instance / "upper", volume)
     cli("drop", "verify", "--mount", "/work")
     (root / "repo/restart").touch()
@@ -69,8 +91,8 @@ def executor(root, binary):
                 assert proc.poll() is None, f"executor exited {proc.returncode} before checkpoint"
                 if time.monotonic() >= deadline:
                     raise TimeoutError("executor did not publish its root stage")
-                time.sleep(.025)
-            new_file, = published
+                time.sleep(0.025)
+            (new_file,) = published
             upper = new_file.parents[1]
             verify(root, upper, root / "first/upper")
             shutil.copytree(upper, root / "retained", symlinks=True)
@@ -80,8 +102,12 @@ def executor(root, binary):
             if proc.poll() is None:
                 proc.kill()
     (root / "repo/restart").touch()
-    subprocess.run([binary, root], check=True, timeout=90,
-                   env=dict(env, TEST_RETAINED_UPPER=str(root / "retained")))
+    subprocess.run(
+        [binary, root],
+        check=True,
+        timeout=90,
+        env=dict(env, TEST_RETAINED_UPPER=str(root / "retained")),
+    )
     assert not (root / "retained").exists()
     assert (root / "repo/source").read_bytes() == b"original"
     assert not (root / "repo/volume-only").exists()

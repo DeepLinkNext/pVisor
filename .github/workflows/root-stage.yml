@@ -61,3 +61,28 @@ jobs:
       - name: VM executor checkpoint, remount and workspace stage isolation
         if: "!cancelled() && steps.namespaces.outcome == 'success'"
         run: python3 tests/hardware/root_stage.py executor target/debug/examples/vm_root_stage "$RUNNER_TEMP/probe"
+      - name: Docker image permissions and forced stop on a WAL root
+        env:
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/wal-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/wal-images
+        run: |
+          cli=target/debug/pvisor
+          image=docker.io/library/alpine:3.20
+          "$cli" pull "$image"
+          "$cli" run -d --name permissions --network none "$image" sh -c '
+            trap "" TERM
+            echo saved >/checkpoint-value
+            chmod 600 /checkpoint-value
+            touch /ready
+            exec sleep 300'
+          "$cli" exec permissions sh -ec '
+            for i in $(seq 1 100); do test -e /ready && break; sleep 0.05; done
+            test -e /ready
+            grep -qw PVISOR_ROOT_WAL=1 /proc/cmdline
+            stat -c "%u:%g %a %n" / /bin /bin/busybox /lib /tmp /checkpoint-value'
+          "$cli" exec -u 1234:2345 permissions sh -ec '
+            test "$(id -u):$(id -g)" = 1234:2345
+            test ! -r /checkpoint-value'
+          "$cli" stop -t 0 permissions
+          store="$PVISOR_DOCKER_HOME/instances"
+          test "$(cat "$store"/*/upper/checkpoint-value)" = saved
