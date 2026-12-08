@@ -23,6 +23,7 @@ mod publish;
 pub(crate) use publish::supports_extracted_run;
 #[cfg(test)]
 mod tests;
+mod verified_pages;
 use binary::LoadedImage;
 pub(super) use binary::name_order;
 pub(crate) use gc::contains_handle as pool_contains_handle;
@@ -325,6 +326,7 @@ pub(super) struct PortableCache {
     local_objects: Option<PathBuf>,
     images: Mutex<LruCache<String, Arc<LoadedImage>>>,
     blobs: Mutex<content::DataCache>,
+    verified_pages: Option<verified_pages::VerifiedPages>,
     flights: frames::Flights,
 }
 impl PortableCache {
@@ -373,6 +375,8 @@ impl PortableCache {
     }
     pub(super) fn new(storage: Storage, local_store: Option<PathBuf>, read_only: bool) -> Self {
         Self {
+            verified_pages: (read_only && matches!(&storage, Storage::Pool(_)))
+                .then(verified_pages::VerifiedPages::new),
             storage,
             local_store,
             read_only,
@@ -498,8 +502,12 @@ impl PortableCache {
                                         body.extend_from_slice(&bytes);
                                     }
                                     binary::LocatedChunk::V1(chunk) => {
-                                        let slot = self.read_v1_chunk(&chunk, start, stop)?;
-                                        body.extend_from_slice(&slot);
+                                        self.read_v1_chunk(
+                                            &root.digest,
+                                            &chunk,
+                                            start..stop,
+                                            &mut body,
+                                        )?;
                                     }
                                 }
                             }

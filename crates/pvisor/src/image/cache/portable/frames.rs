@@ -30,7 +30,7 @@ impl Flights {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FrameRef {
     pub offset: u64,

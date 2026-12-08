@@ -1515,8 +1515,15 @@ not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
 The Rust guest can reuse pages for eligible immutable Image Pack files through
 the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
-Cold faults still fetch decoded data over virtio-fs; the compressed pack is not
-directly mapped into guest memory.
+On a read-only local pool, a second decode of the same partially read Image Pack
+chunk admits that file's chunk index to a private page backing. Subsequent
+partially requested chunks are saved there after frame and plaintext verification.
+The guest can read or fault ranges through the usual permission-checked path.
+The 8 MiB decoded heap cache still serves forward streams. Each reader can hold
+one unnamed host temporary file with up to 4,096 one-MiB slots, allocated on
+demand and recycled in insertion order. The OS can reclaim its file pages.
+Temporary I/O failure falls back to the verified pack, and the last close
+releases the backing. Neither the image format nor a persisted stage refers to it.
 Copy-up may materialize a whole file in the projection before copying into upper;
 normal projection teardown removes it. Old directory records, missing platform
 fields and retired raw/paged V1 storage are rejected. Pinned prerelease radix V2

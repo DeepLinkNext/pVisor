@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, fs};
 
 const MAX_BLOB_FRAMES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub(super) struct Blob {
     digest: Digest,
     bytes: u64,
@@ -37,7 +37,7 @@ impl Packed {
     }
 }
 
-#[derive(Clone, Debug, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub(super) struct Chunk {
     blob: Blob,
     frame: FrameRef,
@@ -341,24 +341,40 @@ impl PortableCache {
 
     pub(super) fn read_v1_chunk(
         &self,
+        file_index: &Digest,
         chunk: &Chunk,
-        offset: u64,
-        end: u64,
-    ) -> anyhow::Result<Slot> {
+        range: std::ops::Range<u64>,
+        body: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let (offset, end) = (range.start, range.end);
+        let size = u64::from(chunk.bytes);
         ensure!(
             chunk.frame.count == 1,
             "invalid large-file frame slot count"
         );
-        self.read_v1_slot(
+        ensure!(offset <= end && end <= size, "chunk read out of range");
+        if let Some(pages) = &self.verified_pages
+            && pages.read(chunk, range, body)
+        {
+            return Ok(());
+        }
+        let bytes = self.read_v1_slot(
             &chunk.blob,
             &chunk.frame,
             0,
             &chunk.digest,
-            u64::from(chunk.bytes),
-            offset,
-            end,
+            size,
+            0,
+            size,
             frames::MAX_FRAME_RAW,
-        )
+        )?;
+        if (offset != 0 || end != size)
+            && let Some(pages) = &self.verified_pages
+        {
+            pages.retain(file_index, chunk, &bytes);
+        }
+        body.extend_from_slice(&bytes[offset as usize..end as usize]);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -524,6 +540,96 @@ impl Reachable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store_chunk(cache: &PortableCache, plaintext: &[u8]) -> Chunk {
+        let size = plaintext.len() as u32;
+        let mut writer = frames::Writer::default();
+        let frame = writer
+            .push(
+                &Data::Slots {
+                    offsets: vec![0, size],
+                    bytes: plaintext.to_vec(),
+                },
+                1,
+            )
+            .unwrap();
+        let encoded = writer.finish().unwrap();
+        let blob = Blob {
+            digest: frames::digest(&encoded),
+            bytes: encoded.len() as u64,
+        };
+        cache.storage.put(&blob.key(), encoded, true).unwrap();
+        Chunk {
+            blob,
+            frame,
+            digest: frames::digest(plaintext),
+            bytes: size,
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::resident_frame(false, false)]
+    #[case::partial_refault(true, false)]
+    #[case::streaming_refault(true, true)]
+    fn partial_refault_admits_a_file_to_verified_pages(#[case] evict: bool, #[case] full: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = super::super::super::pool::PoolStorage::open(dir.path().into(), true).unwrap();
+        let cache = PortableCache::new(Storage::Pool(Arc::new(pool)), None, true);
+        let plaintext: Vec<_> = (0..65537).map(|i| i as u8).collect();
+        let size = plaintext.len() as u32;
+        let chunk = store_chunk(&cache, &plaintext);
+        let path = dir.path().join(chunk.blob.key());
+        let end = if full { u64::from(size) } else { 4097 };
+        let mut out = Vec::new();
+        for pass in 0..2 {
+            if pass == 1 && evict {
+                *cache.blobs.lock().unwrap() = content::DataCache::new();
+            }
+            out.clear();
+            cache
+                .read_v1_chunk(&[1; 32], &chunk, 0..end, &mut out)
+                .unwrap();
+            assert_eq!(out, plaintext[..end as usize]);
+        }
+        *cache.blobs.lock().unwrap() = content::DataCache::new();
+        fs::remove_file(path).unwrap();
+        let mut tail = vec![17];
+        let hit = cache.read_v1_chunk(
+            &[1; 32],
+            &chunk,
+            u64::from(size) - 2..u64::from(size),
+            &mut tail,
+        );
+        if evict && !full {
+            hit.unwrap();
+            for file in [1, 2] {
+                let sibling = store_chunk(&cache, &[file; 12]);
+                let mut prefix = Vec::new();
+                cache
+                    .read_v1_chunk(&[file; 32], &sibling, 0..3, &mut prefix)
+                    .unwrap();
+                assert_eq!(prefix, [file; 3]);
+                let pages = cache.verified_pages.as_ref().unwrap();
+                assert_eq!(pages.read(&sibling, 0..3, &mut Vec::new()), file == 1);
+            }
+            assert_eq!(tail[1..], plaintext[plaintext.len() - 2..]);
+            let mut changed = chunk.clone();
+            changed.digest[0] ^= 1;
+            assert!(
+                cache
+                    .read_v1_chunk(&[1; 32], &changed, 0..2, &mut tail)
+                    .is_err()
+            );
+            assert!(
+                cache
+                    .read_v1_chunk(&[1; 32], &chunk, 0..u64::from(size) + 1, &mut tail)
+                    .is_err()
+            );
+        } else {
+            assert!(hit.is_err());
+            assert_eq!(tail, [17]);
+        }
+    }
 
     #[rstest::rstest]
     #[case::missing_frame(true)]

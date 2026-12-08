@@ -105,6 +105,10 @@ pub(super) struct Slot {
     end: usize,
 }
 impl Slot {
+    pub(super) fn frame(&self) -> &Arc<Cached> {
+        &self.frame
+    }
+
     pub(super) fn new(frame: Arc<Cached>, start: usize, end: usize) -> Self {
         Self { frame, start, end }
     }

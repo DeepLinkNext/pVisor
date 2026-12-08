@@ -142,3 +142,41 @@ live batch code and guest read path. All formal runs passed their content
 checks. Separate boots checked restricted reads, upper permissions and bytes,
 whiteout and opaque directory behavior after restart, and bind-mount isolation.
 The raw runs, build identities and ablations are in `benchmark/.data/arm64-wal-pr-trim.qyBaeF/`.
+
+## Reusing verified Image Pack pages on the WAL rootfs
+
+On Apple M4/HVF, twelve paired blocks per workload compared the unchanged
+kernel with the old and new local image readers and a stock Linux guest on
+ext4. Each run had one vCPU, 512 MiB, a fresh guest and warm host input.
+The private host backing was created afresh in each candidate run. Table
+entries are guest medians in milliseconds.
+
+| Workload | Prior rootfs | Updated rootfs | Linux + ext4 |
+| --- | ---: | ---: | ---: |
+| First 384 random reads | 402.00 | 85.29 | 47.23 |
+| Repeat the reads on the same descriptor | 5.00 | 4.80 | 4.44 |
+| First pass with the same offsets sorted | 63.83 | 63.46 | 41.01 |
+| Incremental zlib build with make -j1 | 286.93 | 166.30 | 59.22 |
+| Complete scan, edit, build and syncfs | 481.29 | 358.46 | 160.39 |
+
+The paired median saving for random reads was 315.13 ms (95% bootstrap
+interval 313.82–318.06). The gap to ext4 was 37.90 ms (35.62–40.55).
+The zlib build saved 119.96 ms (118.03–122.16) and remained 107.38 ms behind
+ext4 (105.00–108.68). Separate make invocations placed most of the remaining
+build difference in producing zutil.o, with a paired 102.42 ms gap on the
+first compile and 4.45 ms in archiving. Both artifacts passed the host oracle.
+
+In three separate counter runs per arm, random reads loaded the same 33 compiler
+chunks 281 times before and 45 times after the change. Verified plaintext
+decoded fell from 279.22 MiB to 44.64 MiB. The candidate allocated 32.64 MiB
+of temporary file backing. Sorted offsets loaded 33 frames in both arms and
+allocated zero backing bytes. The separate compile probe loaded compiler frames
+124 and 35 times respectively. The updated reader's temporary file peaked at
+29.00 MiB in that probe.
+
+The eager admission trial also wrote chunks during the sorted pass. The final
+reader waits for a second decode of a partially read chunk before retaining
+verified ranges for that file. Restart, namespace and permission checks passed.
+An additional 32.6 MiB copy-up probe failed at write-mode open with EIO in
+both the baseline and candidate. The raw samples, counter runs, reproduction
+instructions and failure logs are in `benchmark/.data/arm64-wal-verified-pages.knYkkl/`.
