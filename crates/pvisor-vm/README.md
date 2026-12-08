@@ -2324,6 +2324,16 @@ image files readable by all three permission classes advertise reusable guest
 pages. Ordinary reads and private mappings of those files use the inode page
 cache. Custom access policies and preimage capture retain ordinary opens.
 
+When consecutive reads from one task reach adjacent public image files in the
+same enumerated directory, RNGK can request the demanded file and up to 15
+following single-page files together. Only live inodes with missing pages
+participate. The server checks the pinned directory, each file's length and
+read permission before writing packed bytes into separate guest page buffers.
+The guest publishes those cache pages after a complete response and zeros the
+EOF tails. It falls back to ordinary reads on failure. Listing a directory or
+reading a single file does not start readahead. Set
+`PVISOR_VM_FS_IMAGE_BATCH_READ=0` for a paired performance control.
+
 Root `syncfs` commits a batch of guest mutations. The host alternates two
 independent upper trees, each with its own validated WAL position. It applies
 the missing records to the private tree and atomically exchanges that upper

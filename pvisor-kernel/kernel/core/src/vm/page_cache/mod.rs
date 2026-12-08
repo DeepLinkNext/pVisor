@@ -363,6 +363,12 @@ impl PageCache {
         })
     }
 
+    /// Reserves a missing first page without waiting for another initializer.
+    pub(crate) fn try_reserve_first_page(&self) -> Result<Option<LockedCachePage>> {
+        let page = self.0.commit_on_internal(0, vmo::CommitMode::Overwrite)?;
+        Ok(page.try_lock().filter(|page| page.state().is_uninit()))
+    }
+
     /// Supply a clean page from an authenticated short-file read. Zero the EOF tail.
     pub(crate) fn seed_first_page(
         &mut self,

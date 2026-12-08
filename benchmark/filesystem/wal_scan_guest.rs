@@ -79,6 +79,18 @@ fn main() -> io::Result<()> {
         println!("WALK {files}");
         return Ok(());
     }
+    if operation == "single" {
+        let mut candidate = None;
+        scan(Path::new("."), &mut |path| {
+            if candidate.is_none() && (1..=4096).contains(&fs::metadata(path)?.len()) {
+                candidate = Some(path.to_path_buf());
+            }
+            Ok(())
+        })?;
+        let data = fs::read(candidate.expect("fixture has single-page regular files"))?;
+        println!("SINGLE {}", data.len());
+        return Ok(());
+    }
     assert_eq!(operation, "scan");
     #[cfg(scan_libc_profile)]
     unsafe {

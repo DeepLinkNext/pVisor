@@ -213,6 +213,10 @@ impl VirtioFs {
         &self.dir_index
     }
 
+    pub(super) fn inode_cache(&self) -> &InodeCache {
+        &self.inode_cache
+    }
+
     /// Returns the device ID of this virtio-fs mount.
     pub(super) fn container_device_id(&self) -> DeviceId {
         self.sb.container_dev_id

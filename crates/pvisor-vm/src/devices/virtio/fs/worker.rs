@@ -641,7 +641,10 @@ fn object_read_barriers_setting_defaults_off_and_is_strict() {
 
 enum OverlayRole {
     Root,
-    WalImageLower { image_reads: bool },
+    WalImageLower {
+        image_reads: bool,
+        image_batch_reads: bool,
+    },
     Mount,
 }
 
@@ -666,8 +669,12 @@ fn overlay_server(
     );
     inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
     inner.configure_directory_names_cache(profile.directory_names_cache);
-    if let OverlayRole::WalImageLower { image_reads } = role {
-        inner.enable_image_directory(image_reads, profile.guest_cache)?;
+    if let OverlayRole::WalImageLower {
+        image_reads,
+        image_batch_reads,
+    } = role
+    {
+        inner.enable_image_directory(image_reads, image_batch_reads, profile.guest_cache)?;
     }
     inner.configure_prepared_copy_up(profile.prepared_copy_up);
     inner.configure_logical_directory_cache(profile.logical_directory_cache, restoring)?;
@@ -715,6 +722,7 @@ pub(super) struct FsWorkerConfig {
     #[cfg(target_os = "macos")]
     pub immutable_reads: bool,
     pub image_reads: bool,
+    pub image_batch_reads: bool,
     pub check_mountpoint: bool,
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
@@ -743,6 +751,7 @@ impl FsWorker {
             #[cfg(target_os = "macos")]
             immutable_reads,
             image_reads,
+            image_batch_reads,
             check_mountpoint,
             negative_entry_ttl,
             passthrough_cfg,
@@ -765,7 +774,10 @@ impl FsWorker {
                 &profile,
                 match (fs_tag.as_str(), read_only) {
                     ("/dev/root", _) => OverlayRole::Root,
-                    ("pvisor-root-lower", true) => OverlayRole::WalImageLower { image_reads },
+                    ("pvisor-root-lower", true) => OverlayRole::WalImageLower {
+                        image_reads,
+                        image_batch_reads,
+                    },
                     _ => OverlayRole::Mount,
                 },
                 restoring,
@@ -1234,6 +1246,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             immutable_reads: false,
             image_reads: false,
+            image_batch_reads: false,
             check_mountpoint: false,
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,

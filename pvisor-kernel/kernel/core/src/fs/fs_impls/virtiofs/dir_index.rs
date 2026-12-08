@@ -4,10 +4,12 @@ use core::time::Duration;
 
 use aster_fuse::{
     Attr, EntryReply, FUSE_ROOT_ID, FuseGeneration, FuseNodeId, LookupOperation,
+    ops::read::MAX_IMAGE_BATCH_FILES,
     ops::read_index::{DirPlusRecord, ReadIndexOperation},
 };
 use aster_virtio::device::filesystem::device::{AttrVersion, FuseSession};
 use hashbrown::HashMap;
+use smallvec::SmallVec;
 
 use crate::{
     prelude::*,
@@ -48,6 +50,22 @@ pub(super) struct DirIndex {
 struct ImageWindow {
     parent: FuseNodeId,
     entries: HashMap<String, ImageEntry>,
+    files: BTreeMap<u64, ImageFile>,
+    positions: HashMap<FuseNodeId, u64>,
+    scan: Option<ImageScan>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ImageFile {
+    pub node: FuseNodeId,
+    pub generation: FuseGeneration,
+    deadline: Duration,
+}
+
+struct ImageScan {
+    task: u32,
+    last: u64,
+    submitted_through: u64,
 }
 
 struct ImageEntry {
@@ -102,6 +120,7 @@ impl DirIndex {
         valid: bool,
     ) {
         let mut forget = Vec::new();
+        let batch_reads = self.session.supports_image_batch_read();
         let mut image = self.image.lock();
         if valid
             && !records.is_empty()
@@ -110,6 +129,9 @@ impl DirIndex {
             if let Some(old) = image.replace(ImageWindow {
                 parent,
                 entries: HashMap::new(),
+                files: BTreeMap::new(),
+                positions: HashMap::new(),
+                scan: None,
             }) {
                 forget.extend(
                     old.entries
@@ -135,17 +157,72 @@ impl DirIndex {
                     .saturating_add(Duration::from_nanos(reply.entry_valid_nsec().into()));
                 let attr_ttl = Duration::from_secs(reply.attr_valid())
                     .saturating_add(Duration::from_nanos(reply.attr_valid_nsec().into()));
+                let deadline = started.saturating_add(ttl.min(attr_ttl));
                 slot.insert(ImageEntry {
                     reply,
                     version,
-                    deadline: started.saturating_add(ttl.min(attr_ttl)),
+                    deadline,
                 });
+                if batch_reads
+                    && let Some(dirent) = record.dirent
+                    && (1..=PAGE_SIZE as u64).contains(&reply.attr().size())
+                    && window.files.len() < MAX_IMAGE_ENTRIES
+                    && !window.positions.contains_key(&nodeid)
+                    && let alloc::collections::btree_map::Entry::Vacant(slot) =
+                        window.files.entry(dirent.off())
+                {
+                    slot.insert(ImageFile {
+                        node: nodeid,
+                        generation: reply.generation(),
+                        deadline,
+                    });
+                    window.positions.insert(nodeid, dirent.off());
+                }
                 continue;
             }
             forget.push((nodeid, 1));
         }
         drop(image);
         self.forget(forget);
+    }
+
+    pub(super) fn image_read_neighbours(
+        &self,
+        node: FuseNodeId,
+        generation: FuseGeneration,
+        task: u32,
+    ) -> Option<(FuseNodeId, SmallVec<[ImageFile; MAX_IMAGE_BATCH_FILES - 1]>)> {
+        let mut image = self.image.try_lock()?;
+        let window = image.as_mut()?;
+        let position = *window.positions.get(&node)?;
+        let now = MonotonicCoarseClock::get().read_time();
+        let file = window.files.get(&position)?;
+        if file.generation != generation || file.deadline <= now {
+            return None;
+        }
+        let old = window
+            .scan
+            .take()
+            .filter(|scan| scan.task == task && scan.last.checked_add(1) == Some(position));
+        let mut scan = ImageScan {
+            task,
+            last: position,
+            submitted_through: old.as_ref().map_or(position, |scan| scan.submitted_through),
+        };
+        let mut neighbours = SmallVec::new();
+        if old.is_some() && position > scan.submitted_through {
+            for next in
+                (1..MAX_IMAGE_BATCH_FILES as u64).filter_map(|step| position.checked_add(step))
+            {
+                let Some(file) = window.files.get(&next).filter(|file| file.deadline > now) else {
+                    break;
+                };
+                neighbours.push(*file);
+                scan.submitted_through = next;
+            }
+        }
+        window.scan = Some(scan);
+        (!neighbours.is_empty()).then_some((window.parent, neighbours))
     }
 
     fn take_image_entry(

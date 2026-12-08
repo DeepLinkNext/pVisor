@@ -13,6 +13,7 @@ bitflags::bitflags! {
     /// The virtio-fs feature bits supported by the driver.
     pub(super) struct FileSystemFeatures: u64 {
         const NOTIFICATION = 1 << 0;
+        const PVISOR_IMAGE_BATCH_READ = 1 << 13;
         const PVISOR_IMAGE_READ = 1 << 14;
         const PVISOR_IMMUTABLE_FILE_READ = 1 << 15;
         const PVISOR_WAL_RESIDENT_OPEN = 1 << 16;
@@ -28,7 +29,8 @@ bitflags::bitflags! {
 impl FileSystemFeatures {
     /// Returns the virtio-fs feature bits supported by this driver.
     pub(super) fn supported_features() -> Self {
-        Self::PVISOR_IMAGE_READ
+        Self::PVISOR_IMAGE_BATCH_READ
+            | Self::PVISOR_IMAGE_READ
             | Self::PVISOR_IMMUTABLE_FILE_READ
             | Self::PVISOR_WAL_RESIDENT_OPEN
             | Self::PVISOR_CHECK_MOUNTPOINT

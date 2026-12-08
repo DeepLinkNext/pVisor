@@ -13,6 +13,7 @@ pub(crate) mod fs {
     pub(crate) const IRQ_READ_ACK: &str = "PVISOR_VM_FS_IRQ_READ_ACK";
     pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
     pub(crate) const RNGK_READINDEX: &str = "PVISOR_VM_FS_RNGK_READINDEX";
+    pub(crate) const IMAGE_BATCH_READ: &str = "PVISOR_VM_FS_IMAGE_BATCH_READ";
     pub(crate) const CACHE_EXPERIMENT: &str = "PVISOR_VM_CACHE_EXPERIMENT";
     pub(crate) const GUEST_CACHE: &str = "PVISOR_VM_GUEST_CACHE";
     pub(crate) const HOST_WRITEBACK: &str = "PVISOR_VM_FS_HOST_WRITEBACK";
@@ -63,6 +64,7 @@ pub(crate) mod fs {
         pub(crate) irq_read_ack: bool,
         pub(crate) queue_handoff: QueueHandoff,
         pub(crate) rngk_readindex: bool,
+        pub(crate) image_batch_read: bool,
         pub(crate) root_data_cache: bool,
         pub(crate) guest_cache: bool,
         pub(crate) host_writeback: bool,
@@ -125,6 +127,11 @@ pub(crate) mod fs {
                 irq_read_ack: boolean(get(IRQ_READ_ACK).as_deref(), IRQ_READ_ACK, true)?,
                 queue_handoff: QueueHandoff::parse(get(QUEUE_HANDOFF).as_deref())?,
                 rngk_readindex: boolean(get(RNGK_READINDEX).as_deref(), RNGK_READINDEX, true)?,
+                image_batch_read: boolean(
+                    get(IMAGE_BATCH_READ).as_deref(),
+                    IMAGE_BATCH_READ,
+                    true,
+                )?,
                 root_data_cache: root_data_cache_enabled("/dev/root", cache_setting.as_deref())?,
                 guest_cache: guest_cache_enabled(get(GUEST_CACHE).as_deref())?,
                 host_writeback: host_writeback_enabled(get(HOST_WRITEBACK).as_deref())?,

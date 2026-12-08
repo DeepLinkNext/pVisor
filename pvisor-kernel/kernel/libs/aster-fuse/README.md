@@ -15,6 +15,11 @@ Standard `READDIRPLUS` shares the aligned-record decoder, but uses opaque
 directory cookies, transfers lookups independently of attribute TTL, and
 does not transfer lookup references for `.` or `..`.
 
+With the private image batch device feature, `ReadImageBatch` names the shared
+parent in the request header. The body contains 2–16 inode and length pairs
+for whole files of at most 4 KiB. A successful reply concatenates exactly those
+lengths in request order. Each output span can map its own destination page.
+
 Negotiating `PVISOR_DATA_OBJECT` extends only `OPEN` replies from 16 to 24
 bytes. A qualified read-only open returns a nonzero object ID and a fixed
 length; the ID identifies data within the session, not permission to open

@@ -203,6 +203,14 @@ impl FuseReplyBuf {
     /// Maps `segment` as a DMA buffer for FUSE reply payloads.
     pub fn new_map(segment: USegment) -> Result<Self> {
         let len = segment.size();
+        Self::map_prefix(segment, len)
+    }
+
+    /// Maps only the requested prefix as writable in the reply.
+    pub fn map_prefix(segment: USegment, len: usize) -> Result<Self> {
+        if len == 0 || len > segment.size() {
+            return Err(ostd::Error::InvalidArgs);
+        }
         let stream = DmaStream::map(segment, false)?;
 
         Ok(FuseReplyBuf(Arc::new(Slice::new(

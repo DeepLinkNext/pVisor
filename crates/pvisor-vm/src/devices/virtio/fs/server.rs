@@ -360,6 +360,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let label = match in_header.opcode {
             x if x == Opcode::ReadImmutableFile as u32 => "READ_IMMUTABLE_FILE",
+            x if x == Opcode::ReadImageBatch as u32 => "READ_IMAGE_BATCH",
             x if x == Opcode::CheckMountpoint as u32 => "CHECK_MOUNTPOINT",
             x if x == Opcode::Lookup as u32 => "LOOKUP",
             x if x == Opcode::Getattr as u32 => "GETATTR",
@@ -415,6 +416,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 self.wal_io(in_header, r, w)
             }
             x if x == Opcode::ReadImmutableFile as u32 => self.read_immutable_file(in_header, r, w),
+            x if x == Opcode::ReadImageBatch as u32 => self.read_image_batch(in_header, r, w),
             x if x == Opcode::CheckMountpoint as u32 => self.check_mountpoint(in_header, r, w),
             x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
             x if x == Opcode::Forget as u32 => self.forget(in_header, r), // No reply.
@@ -566,6 +568,58 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok(bytes) => reply_ok(None::<u8>, Some(&bytes), header.unique, w),
             Err(error) => reply_error(error, header.unique, w),
         }
+    }
+
+    fn read_image_batch(&self, header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
+        let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
+        let body_len = (header.len as usize).saturating_sub(size_of::<InHeader>());
+        let count = body_len / size_of::<ImageRead>();
+        if !body_len.is_multiple_of(size_of::<ImageRead>())
+            || !(2..=MAX_IMAGE_BATCH_FILES).contains(&count)
+            || r.available_bytes() < body_len
+        {
+            return reply_error(invalid(), header.unique, w);
+        }
+        let mut files = [ImageRead::default(); MAX_IMAGE_BATCH_FILES];
+        let mut size = 0;
+        for i in 0..count {
+            let file: ImageRead = r.read_obj().map_err(Error::DecodeMessage)?;
+            if file.nodeid <= ROOT_ID
+                || !(1..=IMMUTABLE_READ_BYTES).contains(&file.size)
+                || file.padding != 0
+                || files[..i].iter().any(|other| other.nodeid == file.nodeid)
+            {
+                return reply_error(invalid(), header.unique, w);
+            }
+            files[i] = file;
+            size += file.size as usize;
+        }
+        let len = size_of::<OutHeader>() + size;
+        if w.available_bytes() < len {
+            return reply_error(invalid(), header.unique, w);
+        }
+        let mut data = w
+            .split_at(size_of::<OutHeader>())
+            .map_err(Error::QueueWriter)?;
+        if let Err(err) = self.fs.read_image_batch(
+            Context::from(header),
+            header.nodeid.into(),
+            &files[..count],
+            &mut data,
+        ) {
+            return reply_error(err, header.unique, w);
+        }
+        if data.bytes_written() != size {
+            return reply_error(io::Error::from_raw_os_error(libc::EIO), header.unique, w);
+        }
+        let out = OutHeader {
+            len: len as u32,
+            error: 0,
+            unique: header.unique,
+        };
+        w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+        self.profile.add("image_batch_files", count as u64);
+        Ok(len)
     }
 
     fn check_mountpoint(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {

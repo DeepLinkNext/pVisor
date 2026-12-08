@@ -20,7 +20,7 @@ print()
 print("| Arm | Scans | Files | Bytes | Median ms |")
 print("|---|---:|---:|---:|---:|")
 times = {}
-for arm in ("native", "vfs-control", "rootfs-control", "rootfs-wal"):
+for arm in ("native", "vfs-control", "rootfs-control", "rootfs-wal-unbatched", "rootfs-wal"):
     samples = [row for row in rows if row["arm"] == arm and int(row["block"]) > 0]
     assert len(samples) == 20
     times[arm] = {int(s["block"]): int(s["elapsed_ns"]) / 1e6 for s in samples}
@@ -30,7 +30,7 @@ for arm in ("native", "vfs-control", "rootfs-control", "rootfs-wal"):
 print()
 print("| Default Docker WAL rootfs minus comparison | Median paired difference (ms) |")
 print("|---|---:|")
-for arm in ("rootfs-control", "native"):
+for arm in ("rootfs-control", "rootfs-wal-unbatched", "native"):
     delta = [ms - times[arm][block] for block, ms in times["rootfs-wal"].items()]
     print(f"| {arm} | {statistics.median(delta):+.2f} |")
 print()

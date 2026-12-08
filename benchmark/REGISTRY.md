@@ -258,6 +258,12 @@ Design: 负载、对照、控制变量与有效样本判据。
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
 - **RNGK guest 自写 WAL：** [协议与回放](filesystem/GUEST_WAL_DESIGN.md)、[rootfs 阶段提交及性能对照](evidence/rngk-guest-wal.md)。比较受支持的 rootfs stage 与独立工作区的 guest 耗时，并核对宿主增量结果。
+- **默认 Docker WAL rootfs 小文件首扫：** 同一 Linux x86_64 KVM runner 上，
+  使用相同二进制和镜像对照默认批量取页与 `PVISOR_VM_FS_IMAGE_BATCH_READ=0`，
+  并保留普通 rootfs stage、virtio-fs 和原生 ext4 参考组。用全部文件内容校验 fixture，
+  20 组新 VM 的 guest 时钟测速度，独立 profile 样本扣掉仅枚举的请求。
+  单独验证仅枚举或仅读一个文件时无批量请求。数据保存在
+  [首扫 CI](../.github/workflows/wal-cold-scan.yml) 的 artifact。
 - **RNGK 混合 lower 的 Git 巡检：** [S01 配对计时与请求计数](evidence/rngk-git-scan.md#return-fallback-attributes-with-open)。回退 `OPEN` 附带句柄属性以减少 guest–host 往返；全可变 SDK 配置只作负对照，不替换 CLI 用户矩阵。
 - **RNGK 不可变共享惰性只读 `OPEN`：** [128 文件微基准与独立请求计数](evidence/native-lazy-open.md#multi-file-retest-without-profiling-in-the-timing-samples)。
   固定同一制品与显式不可变共享，九组随机配对，分列空打开关闭、重开后读、预开并复用 fd；

@@ -4,7 +4,10 @@
 
 use core::ops::Deref;
 
-use aster_fuse::{FuseCompletion, FuseFileHandle, FuseNodeId, ReadReq, WriteFlags, WriteReq};
+use aster_fuse::{
+    FuseCompletion, FuseFileHandle, FuseNodeId, ReadReq, WriteFlags, WriteReq,
+    ops::read::{ImageRead, MAX_IMAGE_BATCH_FILES},
+};
 use aster_virtio::device::filesystem::{
     device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST, MAX_WRITE_DATA_PAGES_PER_REQUEST},
     pool::{FuseReplyBuf, FuseReplyBufs, FuseRequestBuf, FuseRequestBufs},
@@ -17,6 +20,7 @@ use super::{super::open_handle::VirtioFsOpenHandle, VirtioFsInode};
 use crate::{
     fs::file::AccessMode,
     prelude::*,
+    process::posix_thread::AsPosixThread,
     vm::page_cache::{CachePage, CachePageExt, LockedCachePage, PageCacheBackend, PageRun},
 };
 
@@ -234,6 +238,73 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
+    pub(super) fn try_read_image_batch(&self) {
+        let fs = self.fs_ref();
+        let session = fs.session();
+        if self.size() > PAGE_SIZE || !session.supports_image_batch_read() {
+            return;
+        }
+        let thread = current_thread!();
+        let Some(task) = thread.as_posix_thread() else {
+            return;
+        };
+        let Some((parent, neighbours)) =
+            fs.dir_index()
+                .image_read_neighbours(self.nodeid(), self.generation(), task.tid())
+        else {
+            return;
+        };
+        let Some(demanded) = self.weak_self.upgrade().and_then(Self::prepare_image_page) else {
+            return;
+        };
+        let mut pages = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        pages.push(demanded);
+        for file in neighbours {
+            let Some(page) = fs
+                .inode_cache()
+                .try_get_image_inode(file.node, file.generation)
+                .and_then(Self::prepare_image_page)
+            else {
+                continue;
+            };
+            pages.push(page);
+        }
+        if pages.len() < 2 {
+            return;
+        }
+
+        let mut files = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        let mut buffers = FuseReplyBufs::with_capacity(pages.len());
+        for (inode, page, size) in &pages {
+            let segment = Segment::from(page.deref().clone()).into();
+            let Ok(buf) = FuseReplyBuf::map_prefix(segment, *size) else {
+                return;
+            };
+            files.push(ImageRead::new(inode.nodeid(), *size as u32));
+            buffers.push(buf);
+        }
+        if session.read_image_batch(parent, &files, buffers).is_err() {
+            return;
+        }
+        for (_inode, page, size) in pages {
+            page.writer().skip(size).fill_zeros(PAGE_SIZE - size);
+            page.set_up_to_date();
+        }
+    }
+
+    fn prepare_image_page(inode: Arc<Self>) -> Option<(Arc<Self>, LockedCachePage, usize)> {
+        let mut inner = inode.inner.try_write()?;
+        let size = inode.size();
+        if !(1..=PAGE_SIZE).contains(&size) {
+            return None;
+        }
+        // Never wait for a sibling's inode or page while holding a demanded page.
+        let pages = &inode.ensure_page_cache(&mut inner).ok()?.pages;
+        let page = pages.try_reserve_first_page().ok()??;
+        drop(inner);
+        Some((inode, page, size))
+    }
+
     fn page_read_source(&self) -> Result<PageReadSource> {
         if let Some(open_handle) = self.open_handles.find_readable_handle() {
             return Ok(PageReadSource::Open(open_handle));

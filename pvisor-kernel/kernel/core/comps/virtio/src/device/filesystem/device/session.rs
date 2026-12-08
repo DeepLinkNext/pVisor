@@ -17,7 +17,7 @@ use aster_fuse::{
         fsync::{FsyncFlags, FsyncOperation, FsyncdirOperation, SyncFsOperation},
         init::{FuseInitFlags, FuseInitFlags2, InitOperation, InitReq},
         open::{OpenOperation, OpenReply},
-        read::{ReadOperation, ReadReq},
+        read::{ImageRead, ReadImageBatchOperation, ReadOperation, ReadReq},
         readdir::ReaddirOperation,
         readlink::{MAX_READLINK_LEN, ReadlinkOperation},
         release::{ReleaseOperation, ReleaseOptions},
@@ -280,6 +280,31 @@ impl FuseSession {
         self.device
             .features
             .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
+    }
+
+    /// This mount accepts one request for multiple authorized image siblings.
+    pub fn supports_image_batch_read(&self) -> bool {
+        self.device.features.contains(
+            FileSystemFeatures::PVISOR_IMAGE_READ | FileSystemFeatures::PVISOR_IMAGE_BATCH_READ,
+        )
+    }
+
+    /// Reads complete siblings directly into the supplied first-page prefixes.
+    pub fn read_image_batch(
+        &self,
+        parent: FuseNodeId,
+        files: &[ImageRead],
+        buffers: FuseReplyBufs,
+    ) -> Result<(), FuseError> {
+        let mut operation = ReadImageBatchOperation(files);
+        let waiter = self.device.submit_fuse_op(
+            parent,
+            &mut operation,
+            Some(FuseDataBuf::Read(buffers)),
+            None,
+        )?;
+        waiter.wait().payload_len()?;
+        Ok(())
     }
 
     /// Returns whether this mount can authorize and read a whole immutable file at once.

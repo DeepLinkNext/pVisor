@@ -1078,6 +1078,7 @@ fn image_read_permitted(ctx: Context, uid: u32, gid: u32, perm: u16) -> bool {
 
 struct ImageDirectoryCache {
     image_reads: bool,
+    batch_reads: bool,
     directory_plus: bool,
     stable_siblings: bool,
     root: PathBuf,
@@ -2823,12 +2824,14 @@ impl OverlayFs {
     pub(super) fn enable_image_directory(
         &mut self,
         image_reads: bool,
+        batch_reads: bool,
         guest_cache: bool,
     ) -> io::Result<()> {
         for root in self.roots.iter().skip(1) {
             if let Some(image) = backend::stable_namespace(root)? {
                 self.image_directory = Some(ImageDirectoryCache {
                     image_reads,
+                    batch_reads,
                     directory_plus: image_reads && guest_cache,
                     stable_siblings: self.roots.iter().skip(1).enumerate().all(|(i, other)| {
                         other == root
@@ -3710,6 +3713,50 @@ impl FileSystem for OverlayFs {
             .into_iter()
             .chain(self.core.profile_report())
             .collect()
+    }
+
+    fn read_image_batch(
+        &self,
+        ctx: Context,
+        parent: u64,
+        files: &[fuse::ImageRead],
+        sink: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        let unavailable = || io::Error::from_raw_os_error(bindings::LINUX_ENOSYS);
+        let source = self
+            .image_directory
+            .as_ref()
+            .filter(|source| source.batch_reads)
+            .ok_or_else(unavailable)?;
+        let _operation = self.read_operation()?;
+        let parent = self.path(parent).map_err(linux_error)?;
+        let directory = self
+            .image_directory_for_plus(&parent)
+            .ok_or_else(unavailable)?;
+        let mut backing = Vec::with_capacity(files.len());
+        for file in files {
+            let path = self.path(file.nodeid).map_err(linux_error)?;
+            let attr = path
+                .file_name()
+                .filter(|_| path.parent() == Some(parent.as_path()))
+                .and_then(|name| directory.attributes(name))
+                .ok_or_else(unavailable)?;
+            if attr.kind != backend::FileType::RegularFile
+                || attr.nlink != 1
+                || attr.size != u64::from(file.size)
+                || public_image_flag(attr.kind.mode() | u32::from(attr.perm)) == 0
+                || !image_read_permitted(ctx, attr.uid, attr.gid, attr.perm)
+            {
+                return Err(unavailable());
+            }
+            backing.push(source.root.join(path));
+        }
+        for (file, path) in files.iter().zip(backing) {
+            if self.read_backend_range(&path, 0, file.size, sink)? != Some(file.size as usize) {
+                return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
+            }
+        }
+        Ok(())
     }
 
     fn supports_directory_image(&self) -> bool {

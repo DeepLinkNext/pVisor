@@ -806,6 +806,7 @@ pub enum Opcode {
     ReadImmutableFile = 0x5056_0002,
     WalRead = 0x5056_0003,
     WalAppend = 0x5056_0004,
+    ReadImageBatch = 0x5056_0005,
 }
 
 #[repr(u32)]
@@ -1013,6 +1014,18 @@ unsafe impl ByteValued for FlushIn {}
 
 /// Maximum payload returned by the negotiated single-page immutable read.
 pub(super) const IMMUTABLE_READ_BYTES: u32 = 4096;
+pub(super) const MAX_IMAGE_BATCH_FILES: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ImageRead {
+    pub nodeid: u64,
+    pub size: u32,
+    pub padding: u32,
+}
+
+// SAFETY: Scalar C layout with no implicit padding.
+unsafe impl ByteValued for ImageRead {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

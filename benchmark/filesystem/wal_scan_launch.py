@@ -14,11 +14,14 @@ tree = os.environ["SCAN_TREE"]
 if arm == "native":
     os.chdir(tree)
     os.execv(root / probe, [probe, arm, operation])
-if arm in ("rootfs-control", "rootfs-wal"):
+if arm in ("rootfs-control", "rootfs-wal", "rootfs-wal-unbatched"):
     cli = os.environ["SCAN_DOCKER_CONTROL" if arm == "rootfs-control" else "SCAN_DOCKER"]
     args = [cli, "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none"]
     if probe == "probe-phases":
         args.extend(["--entrypoint", "/probe-phases"])
+    if arm == "rootfs-wal-unbatched":
+        os.environ["PVISOR_VM_FS_IMAGE_BATCH_READ"] = "0"
+        arm = "rootfs-wal"
     os.execv(cli, [*args, "scan-repo:local", arm, operation])
 if arm != "vfs-control":
     raise ValueError(arm)

@@ -32,6 +32,10 @@ def capture(block, arm, mode, host=False):
         assert lines == [f"WALK {expected[0]}"], output
     elif mode == "idle":
         assert lines == ["IDLE"], output
+    elif mode == "single":
+        (single,) = lines
+        kind, size = single.split()
+        assert kind == "SINGLE" and 0 < int(size) <= 4096, output
     else:
         (scan,) = [line.split() for line in lines if line.startswith("SCAN ")]
         assert tuple(map(int, scan[1:3])) == expected, output
@@ -79,33 +83,36 @@ def capture(block, arm, mode, host=False):
     return counters
 
 
-guest, host = [], []
+guest = []
+host = {"rootfs-wal": [], "rootfs-wal-unbatched": []}
 orders = list(itertools.permutations(("idle", "walk", "scan")))
+phase_orders = list(itertools.permutations(("native", *host)))
 for i in range(12):
-    arms = ["native", "rootfs-wal"] if i % 2 == 0 else ["rootfs-wal", "native"]
-    guest.append({arm: capture(i, arm, "phases") for arm in arms})
-    host.append(
-        {mode: capture(i, "rootfs-wal", mode, host=True) for mode in orders[i % len(orders)]}
-    )
+    guest.append({arm: capture(i, arm, "phases") for arm in phase_orders[i % len(phase_orders)]})
+    paired = list(host) if i % 2 == 0 else list(reversed(host))
+    for arm in paired:
+        host[arm].append({mode: capture(i, arm, mode, host=True) for mode in orders[i % len(orders)]})
 
 print("### First scan in the default Docker WAL rootfs")
 print(
     "Median of 12 diagnostic blocks. Guest libc phases use the same statically linked scan on both paths."
 )
-print("| Guest phase | WAL calls | ext4 ms | Docker WAL ms | Paired gap ms |")
-print("|---|---:|---:|---:|---:|")
+print("| Guest phase | WAL calls | ext4 ms | Unbatched WAL ms | Docker WAL ms | Paired gap to ext4 ms |")
+print("|---|---:|---:|---:|---:|---:|")
 for key in ("directory", "open", "stat", "read", "close", "other", "total"):
     native = [g["native"][key][1] / 1e6 for g in guest]
     wal = [g["rootfs-wal"][key][1] / 1e6 for g in guest]
+    unbatched = [g["rootfs-wal-unbatched"][key][1] / 1e6 for g in guest]
     calls = median(g["rootfs-wal"][key][0] for g in guest)
     print(
-        f"| {key} | {calls:g} | {median(native):.2f} | {median(wal):.2f} | {median(b - a for a, b in zip(native, wal)):.2f} |"
+        f"| {key} | {calls:g} | {median(native):.2f} | {median(unbatched):.2f} | {median(wal):.2f} | "
+        f"{median(b - a for a, b in zip(native, wal)):.2f} |"
     )
 
 print()
 print(
     "Inclusive host handler time, with a matched idle Docker boot subtracted per block. "
-    "Walk enumerates the tree without opening its files. Backend fetch is nested in READ."
+    "Walk enumerates the tree without opening its files. Backend fetch is nested in READ and READ_IMAGE_BATCH."
 )
 print("| Host operation | Walk calls | Full scan calls | Walk ms | Full scan ms |")
 print("|---|---:|---:|---:|---:|")
@@ -121,11 +128,12 @@ for op in (
     "RELEASE",
     "FLUSH",
     "READ_IMMUTABLE_FILE",
+    "READ_IMAGE_BATCH",
     "backend_read_into",
 ):
 
     def delta(mode, key):
-        return median(h[mode][op, key] - h["idle"][op, key] for h in host)
+        return median(h[mode][op, key] - h["idle"][op, key] for h in host["rootfs-wal"])
 
     print(
         f"| {op} | {delta('walk', 'calls'):g} | {delta('scan', 'calls'):g} | "
@@ -133,7 +141,24 @@ for op in (
     )
 sizes = [
     h["scan"]["backend_read_into_bytes", "units"] - h["idle"]["backend_read_into_bytes", "units"]
-    for h in host
+    for h in host["rootfs-wal"]
 ]
 assert median(sizes) > 0, sizes
 print(f"\nBackend delivered {median(sizes):g} bytes per scan above idle.")
+
+print("\n### Batched and single-file requests")
+print("Each count is the median of the full scan minus the matched directory-only walk.")
+print("| Arm | READ | READ_IMAGE_BATCH | Files delivered by batches |")
+print("|---|---:|---:|---:|")
+for arm, blocks in host.items():
+    read, batch, delivered = (
+        median(h["scan"][key, stat] - h["walk"][key, stat] for h in blocks)
+        for key, stat in (("READ", "calls"), ("READ_IMAGE_BATCH", "calls"), ("image_batch_files", "units"))
+    )
+    assert (batch > 0) == (arm == "rootfs-wal"), (arm, read, batch)
+    assert all(h["walk"]["READ_IMAGE_BATCH", "calls"] == h["idle"]["READ_IMAGE_BATCH", "calls"] for h in blocks)
+    print(f"| {arm} | {read:g} | {batch:g} | {delivered:g} |")
+
+single = capture(0, "rootfs-wal", "single", host=True)
+assert single["READ_IMAGE_BATCH", "calls"] == 0, single
+print("\nNo batch requests during directory-only runs or a fresh scan followed by one file read.")

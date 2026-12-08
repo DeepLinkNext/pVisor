@@ -990,6 +990,9 @@ impl FileOps for VirtioFsInode {
             if offset >= self.size() || writer.avail() == 0 {
                 return Ok(0);
             }
+            if offset == 0 {
+                self.try_read_image_batch();
+            }
             return self.read_inode_pages(offset, core::slice::from_mut(writer));
         }
 

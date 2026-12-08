@@ -28,6 +28,7 @@ use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const IMAGE_BATCH_READ_FEATURE: u64 = 1 << 13;
 const IMAGE_READ_FEATURE: u64 = 1 << 14;
 const IMMUTABLE_FILE_READ_FEATURE: u64 = 1 << 15;
 const WAL_RESIDENT_OPEN_FEATURE: u64 = 1 << 16;
@@ -182,6 +183,9 @@ impl Fs {
                     })
                 {
                     avail_features |= IMAGE_READ_FEATURE;
+                    if profile.image_batch_read && profile.guest_cache {
+                        avail_features |= IMAGE_BATCH_READ_FEATURE;
+                    }
                 }
             }
         }
@@ -345,6 +349,7 @@ impl Fs {
                 | CHECK_MOUNTPOINT_FEATURE
                 | WAL_RESIDENT_OPEN_FEATURE
                 | IMMUTABLE_FILE_READ_FEATURE
+                | IMAGE_BATCH_READ_FEATURE
                 | IMAGE_READ_FEATURE);
         if offered & INLINE_METADATA_FEATURE == 0 {
             self.inline_dispatch = None;
@@ -637,6 +642,8 @@ impl VirtioDevice for Fs {
                 & IMMUTABLE_FILE_READ_FEATURE
                 != 0,
             image_reads: self.acked_features & self.avail_features & IMAGE_READ_FEATURE != 0,
+            image_batch_reads: self.acked_features & self.avail_features & IMAGE_BATCH_READ_FEATURE
+                != 0,
             check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
             negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
                 self.passthrough_cfg
