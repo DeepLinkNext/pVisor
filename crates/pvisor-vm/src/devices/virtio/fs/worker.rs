@@ -667,7 +667,7 @@ fn overlay_server(
     inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
     inner.configure_directory_names_cache(profile.directory_names_cache);
     if let OverlayRole::WalImageLower { image_reads } = role {
-        inner.enable_image_directory(image_reads)?;
+        inner.enable_image_directory(image_reads, profile.guest_cache)?;
     }
     inner.configure_prepared_copy_up(profile.prepared_copy_up);
     inner.configure_logical_directory_cache(profile.logical_directory_cache, restoring)?;

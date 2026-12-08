@@ -7,12 +7,14 @@
 use core::time::Duration;
 
 use aster_fuse::{
-    EntryReply, FuseAttrReply, FuseDirEntry, FuseFileHandle, FuseOpenFlags, GetattrFlags, ReadReq,
-    ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid, WriteFlags, WriteReq,
+    DirOffset, DirentType, EntryReply, FuseAttrReply, FuseDirEntry, FuseFileHandle, FuseOpenFlags,
+    GetattrFlags, ReadReq, ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid, WriteFlags,
+    WriteReq,
     ops::{
         getattr::{GetattrOperation, GetattrReq},
-        init::FuseInitFlags2,
+        init::{FuseInitFlags, FuseInitFlags2},
         open::{OpenOperation, OpenReq, OpendirOperation},
+        read_index::ReaddirplusOperation,
         release::ReleaseOptions,
         setattr::SetattrOperation,
     },
@@ -642,9 +644,8 @@ impl VirtioFsInode {
     /// attributes forces later metadata-sensitive operations to revalidate.
     pub(in virtiofs) fn readdir(
         &self,
-        fh: FuseFileHandle,
+        handle: &VirtioFsOpenHandle,
         offset: usize,
-        flags: u32,
         visitor: &mut dyn DirentVisitor,
     ) -> Result<usize> {
         let fs = self.fs_ref();
@@ -653,16 +654,34 @@ impl VirtioFsInode {
             .remaining_bytes()
             .unwrap_or(PAGE_SIZE)
             .clamp(PAGE_SIZE, MAX_READDIR_BYTES);
-        let (data_buf, size) = match session.alloc_read_buf(size) {
-            Ok(buf) => (buf, size),
-            Err(_) if size > PAGE_SIZE => (session.alloc_read_buf(PAGE_SIZE)?, PAGE_SIZE),
-            Err(err) => return Err(err.into()),
+        let plus_entries = if session.supports_image_read()
+            && session
+                .negotiated_flags()
+                .contains(FuseInitFlags::DO_READDIRPLUS)
+            && handle.open_flags().contains(FuseOpenFlags::FOPEN_CACHE_DIR)
+        {
+            match self.read_image_entries(handle, offset) {
+                Ok(entries) => Some(entries),
+                Err(err) if matches!(err.error(), Errno::ENOMEM | Errno::ENOSYS) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
         };
-        let entries: Vec<FuseDirEntry> = session.readdir(
-            self.nodeid(),
-            ReadReq::new(fh, offset as u64, size as u32, flags),
-            data_buf,
-        )?;
+        let entries = if let Some(entries) = plus_entries {
+            entries
+        } else {
+            let (data_buf, size) = match session.alloc_read_buf(size) {
+                Ok(buf) => (buf, size),
+                Err(_) if size > PAGE_SIZE => (session.alloc_read_buf(PAGE_SIZE)?, PAGE_SIZE),
+                Err(err) => return Err(err.into()),
+            };
+            session.readdir(
+                self.nodeid(),
+                ReadReq::new(handle.fh(), offset as u64, size as u32, handle.file_flags()),
+                data_buf,
+            )?
+        };
 
         let offset_read = {
             let try_readdir_fn = |offset: &mut usize,
@@ -690,6 +709,57 @@ impl VirtioFsInode {
         self.expire_attr_cache();
 
         Ok(offset_read)
+    }
+
+    fn read_image_entries(
+        &self,
+        handle: &VirtioFsOpenHandle,
+        offset: usize,
+    ) -> Result<Vec<FuseDirEntry>> {
+        let fs = self.fs_ref();
+        let session = fs.session();
+        let started = MonotonicCoarseClock::get().read_time();
+        let version = session.snapshot_attr_version();
+        let page = session.do_fuse_op(
+            self.nodeid(),
+            ReaddirplusOperation::new(ReadReq::new(
+                handle.fh(),
+                offset as u64,
+                MAX_READDIR_BYTES as u32,
+                handle.file_flags(),
+            )),
+        )?;
+        let mut previous = offset as u64;
+        let entries = page
+            .valid
+            .then(|| {
+                page.records
+                    .iter()
+                    .map(|record| {
+                        let dirent = record.dirent?;
+                        let name = record.name.as_ref()?;
+                        if dirent.off() <= previous {
+                            return None;
+                        }
+                        previous = dirent.off();
+                        Some(FuseDirEntry::new(
+                            dirent.ino(),
+                            DirOffset::new(dirent.off()),
+                            DirentType::try_from(dirent.typ()).unwrap_or(DirentType::Unknown),
+                            name.clone(),
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        fs.dir_index().cache_image_page(
+            self.nodeid(),
+            page.records,
+            version,
+            started,
+            entries.is_some(),
+        );
+        entries.ok_or_else(|| Error::new(Errno::EIO))
     }
 
     /// Sets one inode timestamp through `SETATTR`.

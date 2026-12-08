@@ -17,6 +17,15 @@ fn commit(root: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
+fn assert_children(dir: &str, expected: &[&str]) -> io::Result<()> {
+    let mut names = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort_unstable();
+    assert_eq!(names, expected, "{dir}");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
@@ -32,6 +41,7 @@ fn main() -> io::Result<()> {
         );
         assert!(!Path::new("/deleted").try_exists()?);
         assert!(!Path::new("/recreated/last").try_exists()?);
+        assert_children("/recreated", &["new"])?;
         assert_eq!(fs::read("/recreated/new")?, b"root only");
         assert!(!Path::new("/work/volume-only").try_exists()?);
         assert_eq!(fs::read("/batch-alias")?, b"third");
@@ -41,9 +51,11 @@ fn main() -> io::Result<()> {
     }
     assert!(wal, "fresh RNGK root stage did not enable WAL");
     for dir in ["/deleted", "/recreated"] {
+        assert_children(dir, &["last"])?;
         let last = Path::new(dir).join("last");
         assert_eq!(fs::read(&last)?, b"image");
         fs::remove_file(last)?;
+        assert_children(dir, &[])?;
         fs::remove_dir(dir)?;
     }
     let root = fs::File::open("/")?;
@@ -61,6 +73,7 @@ fn main() -> io::Result<()> {
     commit(&root)?;
     fs::create_dir("/recreated")?;
     fs::write("/recreated/new", b"root only")?;
+    assert_children("/recreated", &["new"])?;
     fs::write("/work/source", b"edited")?;
     fs::write("/work/volume-only", b"volume only")?;
     commit(&root)?;

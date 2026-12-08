@@ -37,6 +37,8 @@ pub struct DirPlusRecord {
     /// READINDEX uses nonzero entry validity to signal a backing lookup;
     /// standard READDIRPLUS does not require a nonzero TTL.
     pub entry: EntryReply,
+    /// Wire directory entry when its header was present.
+    pub dirent: Option<Dirent>,
 }
 
 /// Standard FUSE readdirplus records without the pVisor page header.
@@ -153,14 +155,22 @@ fn parse_records(
         };
         let Ok(dirent) = reader.read_val::<Dirent>() else {
             page.valid = false;
-            page.records.push(DirPlusRecord { name: None, entry });
+            page.records.push(DirPlusRecord {
+                name: None,
+                entry,
+                dirent: None,
+            });
             break;
         };
         let len = dirent.namelen() as usize;
         let padded_len = len.saturating_add(7) & !7;
         if len == 0 || len > name_buf.len() || padded_len > reader.remain() {
             page.valid = false;
-            page.records.push(DirPlusRecord { name: None, entry });
+            page.records.push(DirPlusRecord {
+                name: None,
+                entry,
+                dirent: Some(dirent),
+            });
             break;
         }
 
@@ -195,7 +205,11 @@ fn parse_records(
         page.next_offset = Some(dirent.off());
         // Standard FUSE does not transfer lookup references for dot entries.
         if read_index || !dot {
-            page.records.push(DirPlusRecord { name, entry });
+            page.records.push(DirPlusRecord {
+                name,
+                entry,
+                dirent: Some(dirent),
+            });
         }
     }
     Ok(page)

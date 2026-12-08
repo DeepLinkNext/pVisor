@@ -1078,6 +1078,7 @@ fn image_read_permitted(ctx: Context, uid: u32, gid: u32, perm: u16) -> bool {
 
 struct ImageDirectoryCache {
     image_reads: bool,
+    directory_plus: bool,
     stable_siblings: bool,
     root: PathBuf,
     image: backend::StableNamespaceLease,
@@ -1104,6 +1105,16 @@ impl DirectoryNames {
             + self.names.capacity() * std::mem::size_of::<Vec<u8>>()
             + self.names.iter().map(Vec::capacity).sum::<usize>()
             + self.types.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+impl ImageDirectory {
+    fn attributes(&self, name: &OsStr) -> Option<&backend::FileAttr> {
+        let index = self
+            .entries
+            .binary_search_by(|(candidate, _)| candidate.as_os_str().cmp(name))
+            .ok()?;
+        Some(&self.entries[index].1)
     }
 }
 
@@ -2809,11 +2820,16 @@ impl OverlayFs {
         );
     }
 
-    pub(super) fn enable_image_directory(&mut self, image_reads: bool) -> io::Result<()> {
+    pub(super) fn enable_image_directory(
+        &mut self,
+        image_reads: bool,
+        guest_cache: bool,
+    ) -> io::Result<()> {
         for root in self.roots.iter().skip(1) {
             if let Some(image) = backend::stable_namespace(root)? {
                 self.image_directory = Some(ImageDirectoryCache {
                     image_reads,
+                    directory_plus: image_reads && guest_cache,
                     stable_siblings: self.roots.iter().skip(1).enumerate().all(|(i, other)| {
                         other == root
                             || self.snapshot_config.lower_mutability.get(i)
@@ -2887,12 +2903,21 @@ impl OverlayFs {
         let directory = slot
             .as_ref()
             .filter(|d| Some(d.path.as_path()) == path.parent())?;
-        let name = path.file_name()?;
-        let index = directory
-            .entries
-            .binary_search_by(|(candidate, _)| candidate.as_os_str().cmp(name))
-            .ok()?;
-        Some(directory.entries[index].1.clone())
+        directory.attributes(path.file_name()?).cloned()
+    }
+
+    fn image_directory_for_plus(&self, path: &Path) -> Option<Arc<ImageDirectory>> {
+        let image = self
+            .image_directory
+            .as_ref()
+            .filter(|image| image.directory_plus && image.stable_siblings)?;
+        image
+            .current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|dir| dir.path == path)
+            .cloned()
     }
 
     fn read_handle<W: io::Write + ZeroCopyWriter>(
@@ -3003,6 +3028,12 @@ impl OverlayFs {
 
     fn listed_image_entry(&self, path: &Path) -> Option<Entry> {
         let image = self.listed_attributes(path)?;
+        let entry = self.image_file_entry(path, &image)?;
+        self.acquire_guest_lookup(entry.inode);
+        Some(entry)
+    }
+
+    fn image_file_entry(&self, path: &Path, image: &backend::FileAttr) -> Option<Entry> {
         // Aliases require the adapter's physical inode identity mapping.
         if image.kind != backend::FileType::RegularFile || image.nlink != 1 {
             return None;
@@ -3011,8 +3042,7 @@ impl OverlayFs {
         // SAFETY: stat64 contains only integer fields; all transmitted attributes are set below.
         let mut attr: bindings::stat64 = unsafe { std::mem::zeroed() };
         attr.st_ino = inode as _;
-        Self::apply_image_attributes(&mut attr, &image);
-        self.acquire_guest_lookup(inode);
+        Self::apply_image_attributes(&mut attr, image);
         Some(Entry {
             inode,
             generation: 0,
@@ -5563,12 +5593,17 @@ impl FileSystem for OverlayFs {
         let _operation = self.read_operation()?;
         let path = self.path(inode)?;
         let snapshot = self.directory_names(&path)?;
+        let options = if self.image_directory_for_plus(&path).is_some() {
+            OpenOptions::CACHE_DIR
+        } else {
+            OpenOptions::empty()
+        };
         let handle = self.allocate_handle(Handle::DirectoryNames {
             parent: inode,
             names: snapshot.names,
             types: snapshot.types,
         });
-        Ok((Some(handle), OpenOptions::empty()))
+        Ok((Some(handle), options))
     }
 
     fn readdir<F>(
@@ -5659,18 +5694,28 @@ impl FileSystem for OverlayFs {
         let directory = self.handles.lock().unwrap().get(&handle).cloned();
         if let Some(Handle::DirectoryNames { parent, names, .. }) = directory {
             let directory = self.path(parent)?;
+            let image = self.image_directory_for_plus(&directory);
             for (index, name) in names.iter().enumerate().skip(offset as usize) {
-                let path =
-                    OverlayCore::child(&directory, OsStr::from_bytes(name)).map_err(linux_error)?;
-                let Some(backing) = self
-                    .core
-                    .directory_entry_for_backing_lookup(&directory, OsStr::from_bytes(name))
-                    .map_err(linux_error)?
-                else {
-                    continue;
+                let entry_name = OsStr::from_bytes(name);
+                let path = OverlayCore::child(&directory, entry_name).map_err(linux_error)?;
+                let entry = if let Some(entry) = image
+                    .as_ref()
+                    .and_then(|dir| dir.attributes(entry_name))
+                    .and_then(|attr| self.image_file_entry(&path, attr))
+                {
+                    entry
+                } else {
+                    let Some(backing) = self
+                        .core
+                        .directory_entry_for_backing_lookup(&directory, entry_name)
+                        .map_err(linux_error)?
+                    else {
+                        continue;
+                    };
+                    let inode = self.inode_for_backing(path.clone(), &backing);
+                    self.entry_on_backing(ctx, &path, inode, &backing)?
                 };
-                let inode = self.inode_for_backing(path.clone(), &backing);
-                let entry = self.entry_on_backing(ctx, &path, inode, &backing)?;
+                let inode = entry.inode;
                 self.acquire_guest_lookup(inode);
                 let added = add_entry(
                     DirEntry {

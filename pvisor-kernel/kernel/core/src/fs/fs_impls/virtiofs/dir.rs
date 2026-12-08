@@ -60,12 +60,7 @@ impl FileOps for VirtioFsDir {
         // FIXME: `readdir_at` should pass current status flags to the
         // server, while `FileOps` interface currently does not expose them,
         // so `FUSE_READDIR` uses the flags captured at open time.
-        self.inode.readdir(
-            self.open_handle.fh(),
-            offset,
-            self.open_handle.file_flags(),
-            visitor,
-        )
+        self.inode.readdir(&self.open_handle, offset, visitor)
     }
 }
 

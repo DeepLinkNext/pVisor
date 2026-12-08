@@ -61,7 +61,11 @@ impl FuseSession {
         bulk_directory_import: bool,
     ) -> Result<Arc<Self>, FuseError> {
         let mut requested_flags = Self::init_flags();
-        if bulk_directory_import {
+        if bulk_directory_import
+            || device
+                .features
+                .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
+        {
             requested_flags.insert(FuseInitFlags::DO_READDIRPLUS);
         }
         let mut requested_flags2 = FuseInitFlags2::empty();

@@ -1048,7 +1048,7 @@ impl FileOps for VirtioFsInode {
         // FIXME: `readdir_at` should pass current status flags to the
         // filesystem backend. The `FileOps` interface currently does not
         // expose them, so `FUSE_READDIR` uses the transient handle flags.
-        self.readdir(dir_handle.fh(), offset, dir_handle.file_flags(), visitor)
+        self.readdir(&dir_handle, offset, visitor)
     }
 }
 

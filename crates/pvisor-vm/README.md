@@ -2310,9 +2310,11 @@ The guest and the host receiver enforce the same relative exclusion prefixes.
 The launcher passes them in the private WAL header. A list too large for the
 header selects the host overlay.
 
-The private image lower can enumerate a directory from its pinned image metadata.
-One bounded listing supplies names, types and single-link regular file attributes
-for subsequent lookups. Merged directories use the ordinary overlay merge.
+When a pinned image owns the entire lower directory, its open reply advertises
+`FOPEN_CACHE_DIR`. RNGK can then use `READDIRPLUS` and reuse the returned
+attributes and lookup references for public image files until the original
+reply deadlines. The server supplies single-link regular file attributes
+directly from the pinned listing. Other directories use ordinary enumeration.
 The guest still resolves upper overrides, whiteouts and opaque directories.
 A negotiated range read on this private, read-only device resolves the inode
 against the selected lower and reads the pinned image content at the requested
