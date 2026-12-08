@@ -5,6 +5,13 @@ on:
       - ".github/workflows/wal-cold-scan.yml"
       - "benchmark/filesystem/wal_scan_*"
       - "benchmark/filesystem/guest_wal_ram_driver.rs"
+      - "crates/pvisor/src/docker*/**"
+      - "crates/pvisor/src/docker.rs"
+      - "crates/pvisor/src/image/**"
+      - "crates/pvisor-vm/**"
+      - "crates/pvisor-overlayfs/**"
+      - "crates/pvisor-overlay-core/**"
+      - "pvisor-kernel/kernel/core/src/fs/**"
   workflow_dispatch:
 
 permissions:
@@ -19,6 +26,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/setup-build-env
         with:
           static-musl: "true"
@@ -30,14 +39,31 @@ jobs:
         run: |
           native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
           rustup target add x86_64-unknown-linux-musl
-          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release \
+          export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
+          cargo build --locked --release \
             --manifest-path benchmark/criterion/Cargo.toml --target-dir target --no-default-features \
             --features vm-probes --bin wal-scan-bench --bin wal-scan-driver
           mkdir -p "$RUNNER_TEMP/scan-root/stage" "$RUNNER_TEMP/scan-output"
           rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/scan-root/probe"
           cp "$native/kernel.json" "$RUNNER_TEMP/scan-output/"
-          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP/scan-root/probe" > "$RUNNER_TEMP/scan-output/binaries.sha256"
+          cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-wal"
+          # Same kernel bytes. Only the host admission capability differs.
+          control="$RUNNER_TEMP/control-bundle"
+          mkdir "$control"
+          ln -s "$native/kernel.bin" "$control/kernel.bin"
+          jq -e 'select(.root_stage_wal == 1) | .root_stage_wal = 0' "$native/kernel.json" > "$control/kernel.json"
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$control" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-control"
+          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP/scan-root/probe" \
+            "$RUNNER_TEMP"/pvisor-rootfs-{control,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
+          {
+            echo "SCAN_DOCKER=$RUNNER_TEMP/pvisor-rootfs-wal"
+            echo "SCAN_DOCKER_CONTROL=$RUNNER_TEMP/pvisor-rootfs-control"
+            echo "PVISOR_DOCKER_HOME=$RUNNER_TEMP/scan-containers"
+            echo "PVISOR_IMAGE_STORE=$RUNNER_TEMP/scan-images"
+          } >> "$GITHUB_ENV"
       - name: Prepare frozen zlib worktree on ext4
         working-directory: ${{ runner.temp }}
         run: |
@@ -66,6 +92,7 @@ jobs:
           git gc --prune=now
           find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/scan-output/input.sha256"
           find . -mindepth 1 -printf ".\n" | wc -l > "$RUNNER_TEMP/scan-output/entries.txt"
+          test "$(cat "$RUNNER_TEMP/scan-output/entries.txt")" = 2410
           findmnt -T . > "$RUNNER_TEMP/scan-output/mount.txt"
           {
             echo "SCAN_TREE=$PWD"
@@ -73,6 +100,23 @@ jobs:
             echo "SCAN_ROOT=$RUNNER_TEMP/scan-root"
             echo "SCAN_DRIVER=$GITHUB_WORKSPACE/target/release/wal-scan-driver"
           } >> "$GITHUB_ENV"
+      - name: Build the common Docker image and verify every scan path
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          context="$RUNNER_TEMP/scan-context"
+          mkdir -p "$context/tree"/{dev,proc,sys,etc,run,tmp}
+          install -d -m 700 "$PVISOR_DOCKER_HOME" "$PVISOR_IMAGE_STORE"
+          cp -a "$SCAN_TREE" "$context/tree/repo"
+          cp "$SCAN_ROOT/probe" "$context/tree/probe"
+          printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
+          "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
+          for arm in native vfs-control vfs-wal rootfs-control rootfs-wal; do
+            timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
+            grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
+            cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
+          done
       - name: Measure first scans and profile separate invocations
         env:
           PVISOR_GUEST_KERNEL: rust-native

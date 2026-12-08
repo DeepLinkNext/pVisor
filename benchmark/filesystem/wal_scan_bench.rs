@@ -14,25 +14,30 @@ fn main() {
         .output_directory(&data.join("criterion"));
     let mut group = criterion.benchmark_group("wal-repository-first-scan");
     group
-        .sample_size(12)
+        .sample_size(20)
         .sampling_mode(SamplingMode::Flat)
         .warm_up_time(Duration::from_millis(1))
         .measurement_time(Duration::from_millis(100));
-    let orders = [
-        [0, 1, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-        [1, 0, 2],
-        [0, 2, 1],
+    let arms = [
+        "native",
+        "vfs-control",
+        "vfs-wal",
+        "rootfs-control",
+        "rootfs-wal",
     ];
     let mut block = 0;
-    group.bench_function("three-arm-block", |b| {
+    group.bench_function("five-arm-block", |b| {
         b.iter_custom(|iterations| {
             let mut total = Duration::ZERO;
             for _ in 0..iterations {
-                for index in orders[block % orders.len()] {
-                    let arm = ["native", "vfs-control", "vfs-wal"][index];
+                // Rotate starts and reverse direction every five blocks.
+                for position in 0..arms.len() {
+                    let offset = if block / arms.len() % 2 == 0 {
+                        position
+                    } else {
+                        arms.len() - position
+                    };
+                    let arm = arms[(block + offset) % arms.len()];
                     let log = fs::File::create(data.join(format!("{block}-{arm}.stderr"))).unwrap();
                     let result = Command::new("timeout")
                         .args([
@@ -46,8 +51,9 @@ fn main() {
                         .unwrap();
                     assert!(
                         result.status.success(),
-                        "block {block} {arm}: {}",
-                        result.status
+                        "block {block} {arm}: {}: {}",
+                        result.status,
+                        String::from_utf8_lossy(&result.stdout)
                     );
                     let stdout = String::from_utf8(result.stdout).unwrap();
                     let fields: Vec<_> = stdout.split_whitespace().collect();

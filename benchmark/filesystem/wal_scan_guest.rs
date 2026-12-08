@@ -1,20 +1,24 @@
 //! First repository scan, shared by the native and VM arms of B-FS-ENG.
-use std::{env, fs, io, path::Path, time::Instant};
+use std::{
+    env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    path::Path,
+    time::Instant,
+};
 
-fn scan(dir: &Path, files: &mut u64, bytes: &mut u64) -> io::Result<()> {
+fn scan(dir: &Path, visit: &mut impl FnMut(&Path, &[u8])) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == ".git" {
             continue;
         }
         let kind = entry.file_type()?;
+        let path = entry.path();
         if kind.is_dir() {
-            scan(&entry.path(), files, bytes)?;
+            scan(&path, visit)?;
         } else if kind.is_file() {
-            let data = fs::read(entry.path())?;
-            *files += 1;
-            *bytes += data.len() as u64;
-            std::hint::black_box(data);
+            visit(&path, &fs::read(&path)?);
         } else {
             return Err(io::Error::other("unexpected fixture entry"));
         }
@@ -24,15 +28,44 @@ fn scan(dir: &Path, files: &mut u64, bytes: &mut u64) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let dir = match args.as_slice() {
-        [mode, dir] if mode == "native" => dir.as_str(),
-        [mode, _] if mode == "vfs-wal" || mode == "vfs-control" => "/stage",
-        _ => return Err(io::Error::other("expected scan arm and fixture")),
+    let [arm, operation] = args.as_slice() else {
+        return Err(io::Error::other("expected scan arm and operation"));
+    };
+    let dir = match arm.as_str() {
+        "native" => ".",
+        "vfs-wal" | "vfs-control" => "/stage",
+        "rootfs-wal" | "rootfs-control" => {
+            let cmdline = fs::read_to_string("/proc/cmdline")?;
+            let wal = cmdline
+                .split_ascii_whitespace()
+                .any(|word| word == "PVISOR_ROOT_WAL=1");
+            assert_eq!(wal, arm == "rootfs-wal", "unexpected root stage: {cmdline}");
+            "/repo"
+        }
+        _ => return Err(io::Error::other("unknown scan arm")),
     };
     env::set_current_dir(dir)?;
-    let (mut files, mut bytes) = (0, 0);
+    if operation == "verify" {
+        let mut manifest = Vec::new();
+        scan(Path::new("."), &mut |path, data| {
+            let mut hash = DefaultHasher::new();
+            data.hash(&mut hash);
+            manifest.push((path.to_owned(), hash.finish()));
+        })?;
+        manifest.sort_unstable();
+        let mut hash = DefaultHasher::new();
+        manifest.hash(&mut hash);
+        println!("VERIFIED {} {:016x}", manifest.len(), hash.finish());
+        return Ok(());
+    }
+    assert_eq!(operation, "scan");
+    let (mut files, mut bytes) = (0u64, 0u64);
     let start = Instant::now();
-    scan(Path::new("."), &mut files, &mut bytes)?;
+    scan(Path::new("."), &mut |_, data| {
+        files += 1;
+        bytes += data.len() as u64;
+        std::hint::black_box(data);
+    })?;
     println!("SCAN {files} {bytes} {}", start.elapsed().as_nanos());
     Ok(())
 }

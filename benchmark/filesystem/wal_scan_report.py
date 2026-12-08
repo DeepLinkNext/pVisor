@@ -15,15 +15,26 @@ print(f"Fixture entries including Git metadata: {(out / 'entries.txt').read_text
 print("Guest/application clock, fresh VM per scan, warm host input. Block 0 is warmup.")
 print("Native ext4 runs directly on the runner. VM arms use two vCPUs and 256 MiB.")
 print()
+print("Docker arms scan /repo in the same immutable image; the control bundle omits root-stage WAL admission.")
+print()
 print("| Arm | Scans | Files | Bytes | Median ms |")
 print("|---|---:|---:|---:|---:|")
-for arm in ("native", "vfs-control", "vfs-wal"):
+times = {}
+for arm in ("native", "vfs-control", "vfs-wal", "rootfs-control", "rootfs-wal"):
     samples = [row for row in rows if row["arm"] == arm and int(row["block"]) > 0]
-    assert len(samples) >= 12
-    ms = statistics.median(int(s["elapsed_ns"]) for s in samples) / 1e6
+    assert len(samples) == 20
+    times[arm] = {int(s["block"]): int(s["elapsed_ns"]) / 1e6 for s in samples}
+    assert times[arm].keys() == set(range(1, 21))
+    ms = statistics.median(times[arm].values())
     print(f"| {arm} | {len(samples)} | {samples[0]['files']} | {samples[0]['bytes']} | {ms:.2f} |")
 print()
-print("Separate strace runs, restricted to regular files under the fixture.")
+print("| Default Docker WAL rootfs minus comparison | Median paired difference (ms) |")
+print("|---|---:|")
+for arm in ("rootfs-control", "vfs-wal", "native"):
+    delta = [ms - times[arm][block] for block, ms in times["rootfs-wal"].items()]
+    print(f"| {arm} | {statistics.median(delta):+.2f} |")
+print()
+print("Separate strace runs for the three directory-backed arms, restricted to regular files under the fixture.")
 print("Each wall time merges overlapping successful calls of the same type over the invocation.")
 print()
 print("| Arm | Operation | Calls | Distinct files | Traced wall ms |")
