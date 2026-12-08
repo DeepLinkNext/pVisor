@@ -63,7 +63,7 @@ impl Writer {
         operation: Operation,
         stage: impl FnOnce(&[u8]) -> Result<(), E>,
     ) -> Result<Outcome, E> {
-        self.view.discard_records();
+        drop(self.view.drain_records());
         self.bytes.clear();
         self.append(operation, |writer| stage(&writer.bytes))
     }
@@ -133,7 +133,7 @@ pub fn replay_prefix(
     }
     while *cursor < prefix.len() {
         let (record, length) = decode(&prefix[*cursor..])?;
-        view.replay(&record)?;
+        view.replay(record)?;
         *cursor += length;
     }
     Ok(())

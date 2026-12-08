@@ -25,7 +25,7 @@ impl Stage {
         for record in &self.view.records()[first..] {
             self.tree.apply(record)?;
         }
-        self.view.discard_records();
+        drop(self.view.drain_records());
         Ok(())
     }
 
@@ -46,26 +46,14 @@ impl Stage {
             .filter(|dir| dir.starts_with(&upper))
         {
             for entry in fs::read_dir(dir)? {
-                let name = entry?.file_name();
-                if name.as_bytes().starts_with(b".wh.")
-                    || cfg!(target_os = "macos")
-                        && name
-                            .as_bytes()
-                            .get(..4)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".wh."))
-                {
+                if reserved_overlay_name(&entry?.file_name()) {
                     return Err(invalid("reserved overlay name in rootfs WAL"));
                 }
             }
         }
         for (id, dir) in &self.tree.directories {
-            if dir.starts_with(&upper)
-                && self
-                    .view
-                    .directory_xattrs(*id)
-                    .any(|(name, value)| name == b"user.overlay.opaque" && value == b"y")
-            {
-                File::create_new(dir.join(".wh..wh..opq"))?;
+            if dir.starts_with(&upper) && self.is_opaque(*id) {
+                File::create_new(dir.join(OPAQUE_MARKER))?;
             }
         }
         for object in &self.tree.whiteouts {
@@ -75,16 +63,7 @@ impl Stage {
             if !path.starts_with(&upper) {
                 continue;
             }
-            let mut marker = OsString::from(".wh.");
-            marker.push(
-                path.file_name()
-                    .ok_or_else(|| invalid("missing whiteout name"))?,
-            );
-            if marker == ".wh..pvisor-root-metadata" {
-                return Err(invalid("whiteout conflicts with root metadata marker"));
-            }
-            fs::File::create_new(path.with_file_name(marker))?;
-            fs::remove_file(path)?;
+            materialize_whiteout(&path)?;
         }
         Ok(())
     }

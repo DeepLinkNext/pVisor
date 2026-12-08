@@ -20,18 +20,6 @@ struct Changes {
     whiteouts: BTreeSet<u64>,
 }
 
-fn reserved(name: &OsStr) -> bool {
-    let prefix = name.as_bytes().get(..4);
-    prefix == Some(b".wh.")
-        || cfg!(target_os = "macos") && prefix.is_some_and(|p| p.eq_ignore_ascii_case(b".wh."))
-}
-
-fn marker(name: &OsStr) -> OsString {
-    let mut path = OsString::from(".wh.");
-    path.push(name);
-    path
-}
-
 impl Replica {
     pub(super) fn new(root: &ReplicaTemplate) -> io::Result<Self> {
         let scratch = tempfile::tempdir_in(root.scratch.path())?;
@@ -64,7 +52,7 @@ impl Replica {
             .flat_map(|(&dir, _)| {
                 stage.view.entries(dir).filter_map(move |(name, _)| {
                     let name = OsStr::from_bytes(name);
-                    reserved(name).then(|| (dir, name.to_owned()))
+                    reserved_overlay_name(name).then(|| (dir, name.to_owned()))
                 })
             })
             .collect();
@@ -116,11 +104,9 @@ impl Replica {
             let record = self
                 .stage
                 .view
-                .records()
-                .last()
-                .ok_or_else(|| invalid("missing WAL record"))?
-                .clone();
-            self.stage.view.discard_records();
+                .drain_records()
+                .next()
+                .ok_or_else(|| invalid("missing WAL record"))?;
             self.apply(&record, &mut changes)
         })?;
         self.finish(changes)?;
@@ -167,7 +153,7 @@ impl Replica {
     fn unmark_opaque(&mut self, dir: u64, changes: &mut Changes) -> io::Result<()> {
         self.open_dir(dir, changes)?;
         if self.opaque_markers.remove(&dir) {
-            fs::remove_file(self.stage.tree.directories[&dir].join(".wh..wh..opq"))?;
+            fs::remove_file(self.stage.tree.directories[&dir].join(OPAQUE_MARKER))?;
         }
         Ok(())
     }
@@ -175,7 +161,8 @@ impl Replica {
     fn entry(&mut self, dir: u64, bytes: &[u8], changes: &mut Changes) -> io::Result<()> {
         self.open_dir(dir, changes)?;
         let name = OsStr::from_bytes(bytes);
-        if reserved(name) {
+        let reserved = reserved_overlay_name(name);
+        if reserved {
             self.reserved.insert((dir, name.to_owned()));
             self.unmark_opaque(dir, changes)?;
         }
@@ -183,7 +170,7 @@ impl Replica {
             return Ok(());
         };
         // A literal .wh.* can temporarily occupy the encoded name during the batch.
-        let names = if reserved(name) {
+        let names = if reserved {
             markers.keys().cloned().collect()
         } else {
             vec![name.to_owned()]
@@ -191,7 +178,7 @@ impl Replica {
         let path = &self.stage.tree.directories[&dir];
         for name in names {
             if let Some(id) = markers.remove(&name) {
-                fs::rename(path.join(marker(&name)), path.join(name))?;
+                fs::rename(path.join(whiteout_marker(&name)), path.join(name))?;
                 changes.whiteouts.insert(id);
             }
         }
@@ -381,7 +368,7 @@ impl Replica {
                     if let Some(markers) = self.markers.remove(&dir) {
                         let path = &self.stage.tree.directories[&dir];
                         for (name, id) in markers {
-                            fs::rename(path.join(marker(&name)), path.join(name))?;
+                            fs::rename(path.join(whiteout_marker(&name)), path.join(name))?;
                             changes.whiteouts.insert(id);
                         }
                     }
@@ -431,12 +418,7 @@ impl Replica {
             if !dir_path.starts_with(&upper) {
                 continue;
             }
-            let marker = marker(name);
-            if marker == ".wh..pvisor-root-metadata" {
-                return Err(invalid("whiteout conflicts with root metadata marker"));
-            }
-            File::create_new(dir_path.join(marker))?;
-            fs::remove_file(dir_path.join(name))?;
+            materialize_whiteout(&dir_path.join(name))?;
             self.markers
                 .entry(*dir)
                 .or_default()
@@ -454,14 +436,10 @@ impl Replica {
         dirs.sort_unstable_by_key(|(_, path)| core::cmp::Reverse(path.components().count()));
         for (id, path) in dirs {
             if path.starts_with(&upper)
-                && self
-                    .stage
-                    .view
-                    .directory_xattrs(id)
-                    .any(|(k, v)| k == b"user.overlay.opaque" && v == b"y")
+                && self.stage.is_opaque(id)
                 && self.opaque_markers.insert(id)
             {
-                File::create_new(path.join(".wh..wh..opq"))?;
+                File::create_new(path.join(OPAQUE_MARKER))?;
             }
             fs::set_permissions(path, tree.directory_modes[&id].clone())?;
         }

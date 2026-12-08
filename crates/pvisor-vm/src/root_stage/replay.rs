@@ -18,6 +18,32 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+const OPAQUE_MARKER: &str = ".wh..wh..opq";
+
+fn reserved_overlay_name(name: &OsStr) -> bool {
+    let prefix = name.as_bytes().get(..4);
+    prefix == Some(b".wh.")
+        || cfg!(target_os = "macos") && prefix.is_some_and(|p| p.eq_ignore_ascii_case(b".wh."))
+}
+
+fn whiteout_marker(name: &OsStr) -> OsString {
+    let mut path = OsString::from(".wh.");
+    path.push(name);
+    path
+}
+
+fn materialize_whiteout(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("missing whiteout name"))?;
+    let marker = whiteout_marker(name);
+    if marker == ".wh..pvisor-root-metadata" {
+        return Err(invalid("whiteout conflicts with root metadata marker"));
+    }
+    File::create_new(path.with_file_name(marker))?;
+    fs::remove_file(path)
+}
+
 struct Stage {
     tree: StageTree,
     view: Namespace,
@@ -36,6 +62,12 @@ struct StageTree {
 }
 
 impl Stage {
+    fn is_opaque(&self, directory: u64) -> bool {
+        self.view
+            .directory_xattrs(directory)
+            .any(|(name, value)| name == b"user.overlay.opaque" && value == b"y")
+    }
+
     fn create(
         source: &Path,
         stage: &Path,

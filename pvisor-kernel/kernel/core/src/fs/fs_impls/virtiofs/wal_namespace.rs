@@ -617,10 +617,10 @@ impl Namespace {
         self.discarded + self.commits.len()
     }
 
-    /// Release consumed records while retaining sequence and namespace state.
-    pub fn discard_records(&mut self) {
+    /// Transfer retained records without resetting the sequence or namespace.
+    pub fn drain_records(&mut self) -> alloc::vec::Drain<'_, Record> {
         self.discarded = self.record_count();
-        self.commits.clear();
+        self.commits.drain(..)
     }
 
     pub fn records(&self) -> &[Record] {
@@ -642,7 +642,7 @@ impl Namespace {
         Ok(outcome)
     }
 
-    pub fn replay(&mut self, record: &Record) -> Result<(), Error> {
+    fn replay(&mut self, record: Record) -> Result<(), Error> {
         if record.baseline != self.baseline {
             return Err(Error::Version);
         }
@@ -656,7 +656,7 @@ impl Namespace {
         {
             return Err(Error::DifferentOutcome);
         }
-        self.accept(record.clone())
+        self.accept(record)
     }
 
     fn accept(&mut self, record: Record) -> Result<(), Error> {
@@ -945,20 +945,20 @@ mod tests {
         guest.commit(rename(true)).unwrap();
         let records: Vec<_> = guest.records().to_vec();
         let mut host = setup(8);
-        assert_eq!(host.replay(&records[1]), Err(Error::Sequence));
+        assert_eq!(host.replay(records[1].clone()), Err(Error::Sequence));
         let mut wrong = records[0].clone();
         wrong.baseline = 99;
-        assert_eq!(host.replay(&wrong), Err(Error::Version));
+        assert_eq!(host.replay(wrong.clone()), Err(Error::Version));
         wrong.baseline = 42;
         wrong.generation = 501;
-        assert_eq!(host.replay(&wrong), Err(Error::Generation));
+        assert_eq!(host.replay(wrong.clone()), Err(Error::Generation));
         wrong.generation = 500;
         wrong.outcome = Outcome::Created(99);
-        assert_eq!(host.replay(&wrong), Err(Error::DifferentOutcome));
-        for record in &records {
+        assert_eq!(host.replay(wrong), Err(Error::DifferentOutcome));
+        for record in records.iter().cloned() {
             host.replay(record).unwrap();
         }
-        assert_eq!(host.replay(&records[1]), Err(Error::Sequence));
+        assert_eq!(host.replay(records[1].clone()), Err(Error::Sequence));
         for (directory, name) in [(1, &b"new"[..]), (1, &b"source"[..]), (2, &b"target"[..])] {
             assert_eq!(guest.lookup(directory, name), host.lookup(directory, name));
         }
