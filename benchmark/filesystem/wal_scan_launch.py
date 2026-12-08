@@ -15,7 +15,7 @@ if arm in ("rootfs-control", "rootfs-wal"):
     cli = os.environ["SCAN_DOCKER_CONTROL" if arm == "rootfs-control" else "SCAN_DOCKER"]
     args = [cli, "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none"]
     os.execv(cli, [*args, "scan-repo:local", arm, operation])
-if arm not in ("vfs-control", "vfs-wal"):
+if arm != "vfs-control":
     raise ValueError(arm)
 
 driver = os.environ["SCAN_DRIVER"]

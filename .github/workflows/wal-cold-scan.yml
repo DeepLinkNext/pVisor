@@ -112,7 +112,7 @@ jobs:
           cp "$SCAN_ROOT/probe" "$context/tree/probe"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
-          for arm in native vfs-control vfs-wal rootfs-control rootfs-wal; do
+          for arm in native vfs-control rootfs-control rootfs-wal; do
             timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
             grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
             cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
@@ -124,7 +124,7 @@ jobs:
         run: |
           expected="$(find "$SCAN_TREE" -name .git -prune -o -type f -printf '%s\n' | awk '{sum+=$1} END {print NR, sum}')"
           target/release/wal-scan-bench "$SCAN_OUTPUT" "$expected"
-          for arm in native vfs-control vfs-wal; do
+          for arm in native vfs-control; do
             timeout 90 strace -ff -ttt -T -y -s 0 -e trace=open,openat,read,readv,pread64,preadv,preadv2 -o "$SCAN_OUTPUT/trace-$arm" \
               /usr/bin/python3 benchmark/filesystem/wal_scan_launch.py "$arm"
           done

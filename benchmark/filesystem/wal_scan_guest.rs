@@ -33,7 +33,7 @@ fn main() -> io::Result<()> {
     };
     let dir = match arm.as_str() {
         "native" => ".",
-        "vfs-wal" | "vfs-control" => "/stage",
+        "vfs-control" => "/stage",
         "rootfs-wal" | "rootfs-control" => {
             let cmdline = fs::read_to_string("/proc/cmdline")?;
             let wal = cmdline

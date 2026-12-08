@@ -18,25 +18,14 @@ fn main() {
         .sampling_mode(SamplingMode::Flat)
         .warm_up_time(Duration::from_millis(1))
         .measurement_time(Duration::from_millis(100));
-    let arms = [
-        "native",
-        "vfs-control",
-        "vfs-wal",
-        "rootfs-control",
-        "rootfs-wal",
-    ];
+    let arms = ["native", "vfs-control", "rootfs-control", "rootfs-wal"];
     let mut block = 0;
-    group.bench_function("five-arm-block", |b| {
+    group.bench_function("four-arm-block", |b| {
         b.iter_custom(|iterations| {
             let mut total = Duration::ZERO;
             for _ in 0..iterations {
-                // Rotate starts and reverse direction every five blocks.
-                for position in 0..arms.len() {
-                    let offset = if block / arms.len() % 2 == 0 {
-                        position
-                    } else {
-                        arms.len() - position
-                    };
+                // Four rotations balance both position and immediate predecessor.
+                for offset in [0, 1, 3, 2] {
                     let arm = arms[(block + offset) % arms.len()];
                     let log = fs::File::create(data.join(format!("{block}-{arm}.stderr"))).unwrap();
                     let result = Command::new("timeout")

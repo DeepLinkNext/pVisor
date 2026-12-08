@@ -20,7 +20,7 @@ print()
 print("| Arm | Scans | Files | Bytes | Median ms |")
 print("|---|---:|---:|---:|---:|")
 times = {}
-for arm in ("native", "vfs-control", "vfs-wal", "rootfs-control", "rootfs-wal"):
+for arm in ("native", "vfs-control", "rootfs-control", "rootfs-wal"):
     samples = [row for row in rows if row["arm"] == arm and int(row["block"]) > 0]
     assert len(samples) == 20
     times[arm] = {int(s["block"]): int(s["elapsed_ns"]) / 1e6 for s in samples}
@@ -30,11 +30,11 @@ for arm in ("native", "vfs-control", "vfs-wal", "rootfs-control", "rootfs-wal"):
 print()
 print("| Default Docker WAL rootfs minus comparison | Median paired difference (ms) |")
 print("|---|---:|")
-for arm in ("rootfs-control", "vfs-wal", "native"):
+for arm in ("rootfs-control", "native"):
     delta = [ms - times[arm][block] for block, ms in times["rootfs-wal"].items()]
     print(f"| {arm} | {statistics.median(delta):+.2f} |")
 print()
-print("Separate strace runs for the three directory-backed arms, restricted to regular files under the fixture.")
+print("Separate strace runs for native ext4 and plain virtio-fs, restricted to regular files under the fixture.")
 print("Each wall time merges overlapping successful calls of the same type over the invocation.")
 print()
 print("| Arm | Operation | Calls | Distinct files | Traced wall ms |")
@@ -43,7 +43,7 @@ open_call = re.compile(r"^(\d+\.\d+) open(?:at)?\(.*\)\s+= \d+<([^>]+)>\s+<(\d+\
 read_call = re.compile(
     r"^(\d+\.\d+) (?:read|readv|pread64|preadv|preadv2)\(\d+<([^>]+)>,.*\)\s+= \d+\s+<(\d+\.\d+)>$"
 )
-for arm in ("native", "vfs-control", "vfs-wal"):
+for arm in ("native", "vfs-control"):
     spans = {"open": [], "read": []}
     files = {"open": set(), "read": set()}
     for trace in out.glob(f"trace-{arm}.*"):
