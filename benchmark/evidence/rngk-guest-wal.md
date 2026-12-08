@@ -206,3 +206,42 @@ milliseconds. The last column gives the median within-block difference
 All random-read digests and zlib artifact checks passed. The final syncfs
 alone increased by a paired 0.22 ms [0.01, 0.28] in this run. The samples,
 probe and reproduction steps are in `benchmark/.data/arm64-wal-copyup.lBVsLf/`.
+
+## WAL read contention across different inodes
+
+A WAL read held the mount's stage mutex throughout page faults, journal reads
+and copying into the caller. The updated reader takes the inode's page lock
+while its EOF snapshot is still protected, then releases the stage mutex.
+Writes and truncation continue to acquire the locks in stage-to-inode order.
+
+On M4/HVF with one vCPU, one thread checked 48 MiB of positional reads from
+a 24 MiB WAL file. The other made 64 fstats of a different WAL file on an open
+descriptor, requesting a 1 ms sleep between calls. In twelve alternating
+paired blocks, the median of each VM's longest fstat went from 80.97 ms to
+0.008 ms. Median elapsed time for both threads fell from 199.53 to 128.48 ms
+(paired change −68.96 ms, 95% bootstrap interval −74.72 to −67.40). The
+read loop took 82.73 and 82.32 ms, respectively.
+
+With an unpaced fstat loop that stops only when the reader finishes, the
+metadata thread completed a median 1,102 calls before and 2.88 million after.
+The read loop then went from 84 ms to 3.07 s on the shared vCPU. This measures
+the fairness cost under a continuously runnable competitor. The work performed
+by the metadata thread differs substantially between arms.
+
+A separate three-arm comparison also included the host fix that gives an
+immutable decoded frame a stable verification charge per slot. Twelve balanced
+blocks used fresh VMs and checked every random-read digest and zlib output.
+
+| Guest median, ms | Baseline | Guest lock change | Both changes |
+| --- | ---: | ---: | ---: |
+| First 384 random reads | 89.62 | 88.23 | 87.94 |
+| Incremental zlib build | 173.76 | 173.43 | 173.13 |
+| Complete zlib workflow | 372.30 | 373.69 | 370.70 |
+
+The commit path still holds the stage lock during host materialization.
+On the final version, eight paired blocks issued a 24 MiB commit while the
+other thread periodically called fstat. The median longest overlapping fstat
+was 35.84 ms for another upper inode and 0.0024 ms for an open procfs fd.
+The respective median syncfs times were 37.76 and 37.26 ms. These are guest
+call latencies, including scheduling. Raw samples and reproduction details
+are in `benchmark/.data/arm64-wal-read-lock.tZy13E/`.

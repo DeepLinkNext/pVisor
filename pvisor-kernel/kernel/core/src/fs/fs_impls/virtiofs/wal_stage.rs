@@ -652,17 +652,13 @@ impl WalStage {
         )
     }
 
-    pub(super) fn read_baseline(
+    pub(super) fn lock_baseline_pages<'a>(
         &self,
-        inode: &VirtioFsInode,
-        offset: usize,
-        writer: &mut VmWriter,
-    ) -> Result<usize> {
+        inode: &'a VirtioFsInode,
+    ) -> Result<(usize, MutexGuard<'a, WalPages>)> {
         let size = self.metadata(inode.ino())?.size;
-        inode
-            .wal_pages(size, &self.idle_pages)?
-            .lock()
-            .read(size, offset, writer)
+        let pages = inode.wal_pages(size, &self.idle_pages)?.lock();
+        Ok((size, pages))
     }
 
     pub(super) fn create(

@@ -66,9 +66,11 @@ impl FileOps for WalInode {
         }
         let fs = self.fs_ref();
         let stage = fs.wal_stage().unwrap().lock();
-        self.pages()?
-            .lock()
-            .read(stage.metadata(self.ino())?.size, offset, writer)
+        let size = stage.metadata(self.ino())?.size;
+        let pages = self.pages()?.lock();
+        // Writes and truncates take these locks in the same order.
+        drop(stage);
+        pages.read(size, offset, writer)
     }
 
     fn write_at(&self, offset: usize, reader: &mut VmReader, flags: StatusFlags) -> Result<usize> {

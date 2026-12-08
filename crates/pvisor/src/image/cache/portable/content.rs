@@ -3,8 +3,7 @@
 use super::frames::{self, Digest, FrameRef};
 use super::*;
 use bincode::{Decode, Encode};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::OnceLock};
 
 pub(super) const SMALL_FILE_BYTES: u64 = 64 * 1024;
 pub(super) const DATA_FRAME_BYTES: usize = 16 * 1024;
@@ -94,7 +93,7 @@ pub(super) struct Cached {
     reference: Option<FrameRef>,
     /// Slot digests already checked against this immutable frame. Large-file
     /// reads can touch one slot many times; hash it once per frame load.
-    verified_slots: Mutex<HashMap<u32, Digest>>,
+    verified_slots: Box<[OnceLock<Digest>]>,
 }
 
 /// Byte range inside an authenticated slot frame. The `Arc` keeps the decoded
@@ -160,19 +159,25 @@ impl DataCache {
     }
 }
 impl Cached {
+    fn new(value: Data, reference: Option<FrameRef>) -> Self {
+        let slot_count = match &value {
+            Data::Slots { offsets, .. } if reference.is_some() => offsets.len() - 1,
+            _ => 0,
+        };
+        Self {
+            value,
+            reference,
+            verified_slots: (0..slot_count).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + match &self.value {
                 Data::Slots { offsets, bytes } => offsets.capacity() * 4 + bytes.capacity(),
                 Data::Directory(frames) => frames.capacity() * std::mem::size_of::<FrameRef>(),
             }
-            + self
-                .verified_slots
-                .lock()
-                .map(|slots| {
-                    slots.capacity() * (std::mem::size_of::<u32>() + std::mem::size_of::<Digest>())
-                })
-                .unwrap_or(0)
+            + std::mem::size_of_val(&*self.verified_slots)
     }
 
     pub(super) fn verify_slot(
@@ -181,20 +186,14 @@ impl Cached {
         digest: &Digest,
         value: &[u8],
     ) -> anyhow::Result<()> {
-        if let Some(seen) = self.verified_slots.lock().unwrap().get(&slot) {
-            ensure!(seen == digest, "cached slot digest changed");
-            return Ok(());
-        }
+        let verified = self
+            .verified_slots
+            .get(slot as usize)
+            .context("pack slot out of range")?;
         ensure!(
-            frames::digest(value) == *digest,
+            verified.get_or_init(|| frames::digest(value)) == digest,
             "blob slot digest or length mismatch"
         );
-        let mut verified = self.verified_slots.lock().unwrap();
-        if let Some(seen) = verified.get(&slot) {
-            ensure!(seen == digest, "cached slot digest changed");
-            return Ok(());
-        }
-        verified.insert(slot, *digest);
         Ok(())
     }
 }
@@ -351,14 +350,7 @@ impl PortableCache {
             }
             Data::Slots { offsets, bytes } => validate_slots(reference.count, offsets, bytes)?,
         }
-        Ok(self.admit_data(
-            key,
-            Cached {
-                value,
-                reference: Some(reference.clone()),
-                verified_slots: Mutex::new(HashMap::new()),
-            },
-        ))
+        Ok(self.admit_data(key, Cached::new(value, Some(reference.clone()))))
     }
     pub(super) fn read_packed(
         &self,
@@ -435,14 +427,7 @@ impl PortableCache {
                 }
                 value
             };
-            self.admit_data(
-                key,
-                Cached {
-                    value,
-                    reference: None,
-                    verified_slots: Mutex::new(HashMap::new()),
-                },
-            )
+            self.admit_data(key, Cached::new(value, None))
         };
         let Data::Slots { bytes, .. } = &frame.value else {
             bail!("invalid cached chunk")
@@ -505,6 +490,30 @@ fn decode_chunk(encoded: &[u8], digest: &Digest, length: u32) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[rstest::rstest]
+    fn slot_verification_preserves_cache_accounting() {
+        let value = Data::Slots {
+            offsets: vec![0, 1, 2],
+            bytes: b"ab".to_vec(),
+        };
+        let (reference, _) = frames::compress(&value, 2).unwrap();
+        let frame = Arc::new(Cached::new(value, Some(reference)));
+        let mut cache = DataCache::new();
+        cache.put("frame".into(), frame.clone());
+        let charge = cache.bytes;
+        let first = frames::digest(b"a");
+        let second = frames::digest(b"b");
+        assert!(frame.verify_slot(0, &second, b"a").is_err());
+        frame.verify_slot(0, &first, b"a").unwrap();
+        frame.verify_slot(1, &second, b"b").unwrap();
+        assert!(frame.verify_slot(1, &first, b"b").is_err());
+        assert_eq!(charge, frame.retained_bytes());
+        cache.put("frame".into(), frame);
+        assert_eq!(cache.bytes, charge);
+        cache.pop_lru().unwrap();
+        assert_eq!(cache.bytes, 0);
+    }
+
     #[test]
     fn random_small_reads_do_not_require_large_decoded_pack_frames() {
         let staging = tempfile::tempdir().unwrap();

@@ -137,8 +137,10 @@ impl FileOps for VirtioFsFile {
             }
             let stage = stage.lock();
             if stage.can_write_baseline(self.inode.ino()) {
+                let (size, pages) = stage.lock_baseline_pages(&self.inode)?;
+                drop(stage);
                 return read_segments(writers, |done, writer| {
-                    stage.read_baseline(&self.inode, offset + done, writer)
+                    pages.read(size, offset + done, writer)
                 });
             }
         }
@@ -332,8 +334,8 @@ impl FileOps for ResidentWalFile {
         }
         let fs = self.inode.fs_ref();
         let stage = fs.wal_stage().unwrap().lock();
-        let size = stage.metadata(self.inode.ino())?.size;
-        let pages = self.inode.wal_pages(size, &stage.idle_pages)?.lock();
+        let (size, pages) = stage.lock_baseline_pages(&self.inode)?;
+        drop(stage);
         read_segments(writers, |done, writer| {
             pages.read(size, offset + done, writer)
         })
