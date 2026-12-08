@@ -15,6 +15,9 @@ def setup(root, guest):
         (tree / sub).mkdir(parents=True)
     for sub in ("deleted", "recreated"):
         (tree / sub / "last").write_bytes(b"image")
+    data = bytes(range(251)) * 523
+    (tree / "copy-original").write_bytes(data)
+    (tree / "copy-target").write_bytes(data)
     shutil.copy2(guest, tree / "probe")
     (root / "context/Dockerfile").write_text('FROM scratch\nCOPY tree/ /\nENTRYPOINT ["/probe"]\n')
     (root / "repo").mkdir()
@@ -22,6 +25,12 @@ def setup(root, guest):
 
 
 def verify(root, upper, volume):
+    original = (root / "context/tree/copy-original").read_bytes()
+    expected = bytearray(original)
+    expected[65534:65538] = b"edit"
+    assert (upper / "copy-target").read_bytes() == expected
+    assert (root / "context/tree/copy-target").read_bytes() == original
+    assert not (upper / "copy-original").exists()
     assert (upper / ".wh.deleted").is_file()
     assert (upper / "recreated/.wh..wh..opq").is_file()
     assert (upper / "recreated/new").read_bytes() == b"root only"

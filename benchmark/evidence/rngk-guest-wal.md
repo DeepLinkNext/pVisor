@@ -180,3 +180,29 @@ verified ranges for that file. Restart, namespace and permission checks passed.
 An additional 32.6 MiB copy-up probe failed at write-mode open with EIO in
 both the baseline and candidate. The raw samples, counter runs, reproduction
 instructions and failure logs are in `benchmark/.data/arm64-wal-verified-pages.knYkkl/`.
+
+## Copy-up into a WAL upper with short writes
+
+OverlayFS reads up to 64 KiB at a time. A WAL upper can accept 16 KiB in
+one write. On aarch64 the old kernel returned EIO at write-mode open of a
+34,230,272-byte image file, before the first user write. The updated copier
+drains each read buffer at successive offsets. The probe patched across
+16 KiB in the first batch and across 64 KiB and 1 MiB in the second batch.
+After each syncfs the live guest waited while the host compared every byte in
+the stage against the original plus the requested edits. The restarted guest
+checked the entire file against its immutable twin with the edits applied.
+
+On the same M4, twelve counterbalanced blocks per workload used fresh
+1-vCPU, 512 MiB guests with warm host input. Times below are guest
+milliseconds. The last column gives the median within-block difference
+(fixed minus prior) and its 95% bootstrap interval.
+
+| Workload | Prior WAL | Fixed WAL | Linux + ext4 | Paired change |
+| --- | ---: | ---: | ---: | ---: |
+| First 384 random reads | 79.54 | 80.39 | 47.90 | +0.83 [−1.42, +3.74] |
+| Incremental zlib build, make -j1 | 154.77 | 153.10 | 60.76 | −1.64 [−2.87, +0.65] |
+| Complete scan, edit, build and syncfs | 326.73 | 325.77 | 161.46 | −0.55 [−7.27, +2.70] |
+
+All random-read digests and zlib artifact checks passed. The final syncfs
+alone increased by a paired 0.22 ms [0.01, 0.28] in this run. The samples,
+probe and reproduction steps are in `benchmark/.data/arm64-wal-copyup.lBVsLf/`.

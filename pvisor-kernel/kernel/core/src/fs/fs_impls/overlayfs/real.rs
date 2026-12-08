@@ -108,44 +108,31 @@ impl RealObject {
         Ok(())
     }
 
-    /// Copies `self`'s regular-file bytes into `temp_dentry`'s object; a short copy is `EIO`, while
-    /// a short read advances the loop.
+    /// Copies the lower file into the workdir temp before it is published.
     pub(super) fn copy_data_to(&self, temp_dentry: &Dentry) -> Result<()> {
-        /// The bytes one copy-up read moves; a short read only advances the loop.
         const COPY_CHUNK_SIZE: usize = 64 * 1024;
-        let size = self.real_inode().size();
-        let mut offset = 0usize;
+        let source = self.real_inode();
+        let target = temp_dentry.inode();
+        let size = source.size();
+        let mut offset = 0;
         let mut buffer = vec![0u8; COPY_CHUNK_SIZE];
         while offset < size {
             let chunk = min(COPY_CHUNK_SIZE, size - offset);
             let mut writer = VmWriter::from(&mut buffer[..chunk]).to_fallible();
-            let read_len = self
-                .real_inode()
-                .read_at(offset, &mut writer, StatusFlags::empty())?;
-            // A zero-length read before the declared size ends the copy; the completeness check
-            // below reports it, because a short copy is the failure this loop must not hide.
+            let read_len = source.read_at(offset, &mut writer, StatusFlags::empty())?;
             if read_len == 0 {
-                break;
+                return_errno_with_message!(Errno::EIO, "unexpected EOF during copy-up");
             }
-            let mut reader = VmReader::from(&buffer[..read_len]).to_fallible();
-            let write_len =
-                temp_dentry
-                    .inode()
-                    .write_at(offset, &mut reader, StatusFlags::empty())?;
-            if write_len != read_len {
-                return_errno_with_message!(
-                    Errno::EIO,
-                    "the workdir temp accepted a short write during copy-up"
-                );
+            let mut remaining = &buffer[..read_len];
+            while !remaining.is_empty() {
+                let mut reader = VmReader::from(remaining).to_fallible();
+                let written = target.write_at(offset, &mut reader, StatusFlags::empty())?;
+                if written == 0 || written > remaining.len() {
+                    return_errno_with_message!(Errno::EIO, "invalid write count during copy-up");
+                }
+                remaining = &remaining[written..];
+                offset += written;
             }
-            offset += write_len;
-        }
-        // The invariant: every byte the lower declared must have been copied.
-        if offset != size {
-            return_errno_with_message!(
-                Errno::EIO,
-                "the copy-up copied fewer bytes than the lower file declares"
-            );
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 use std::{
     fs, io,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::FileExt},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -24,6 +24,12 @@ fn main() -> io::Result<()> {
     assert_eq!(fs::read("/work/source")?, b"original");
     if Path::new("/work/restart").try_exists()? {
         assert!(!wal);
+        let mut expected = fs::read("/copy-original")?;
+        expected[65534..65538].copy_from_slice(b"edit");
+        assert!(
+            fs::read("/copy-target")? == expected,
+            "copy-up differs after restart"
+        );
         assert!(!Path::new("/deleted").try_exists()?);
         assert!(!Path::new("/recreated/last").try_exists()?);
         assert_eq!(fs::read("/recreated/new")?, b"root only");
@@ -41,6 +47,10 @@ fn main() -> io::Result<()> {
         fs::remove_dir(dir)?;
     }
     let root = fs::File::open("/")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open("/copy-target")?
+        .write_all_at(b"edit", 65534)?;
     fs::write("/batch-data", b"first")?;
     commit(&root)?;
     fs::hard_link("/batch-data", "/batch-alias")?;
