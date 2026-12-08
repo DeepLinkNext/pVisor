@@ -46,6 +46,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/scan-root/stage" "$RUNNER_TEMP/scan-output"
           rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/scan-root/probe"
+          gcc -O2 -fPIC -Wall -Werror -c benchmark/filesystem/wal_scan_libc.c -o "$RUNNER_TEMP/scan-libc.o"
+          wrap=()
+          for symbol in opendir readdir closedir open fstat read close; do
+            wrap+=("-Clink-arg=--wrap=$symbol")
+          done
+          rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O --cfg scan_libc_profile \
+            "${wrap[@]}" -C link-arg="$RUNNER_TEMP/scan-libc.o" benchmark/filesystem/wal_scan_guest.rs \
+            -o "$RUNNER_TEMP/scan-root/probe-phases"
           cp "$native/kernel.json" "$RUNNER_TEMP/scan-output/"
           cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-wal"
@@ -56,7 +64,7 @@ jobs:
           jq -e 'select(.root_stage_wal == 1) | .root_stage_wal = 0' "$native/kernel.json" > "$control/kernel.json"
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$control" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-control"
-          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP/scan-root/probe" \
+          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
             "$RUNNER_TEMP"/pvisor-rootfs-{control,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
           {
             echo "SCAN_DOCKER=$RUNNER_TEMP/pvisor-rootfs-wal"
@@ -109,7 +117,7 @@ jobs:
           mkdir -p "$context/tree"/{dev,proc,sys,etc,run,tmp}
           install -d -m 700 "$PVISOR_DOCKER_HOME" "$PVISOR_IMAGE_STORE"
           cp -a "$SCAN_TREE" "$context/tree/repo"
-          cp "$SCAN_ROOT/probe" "$context/tree/probe"
+          cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
           for arm in native vfs-control rootfs-control rootfs-wal; do
@@ -130,6 +138,12 @@ jobs:
           done
           (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
           python3 benchmark/filesystem/wal_scan_report.py | tee "$SCAN_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Profile the Docker WAL rootfs against native ext4
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          python3 benchmark/filesystem/wal_scan_profile.py | tee "$SCAN_OUTPUT/profile.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -2919,15 +2919,30 @@ impl OverlayFs {
         }
         let h = &lease.handle;
         let backing = self.roots[h.layer.0].join(OsStr::from_bytes(&h.relative_path));
-        if let Some(count) = self
-            .core
-            .read_remote_into(&backing, offset, size, &mut w)
-            .map_err(linux_error)?
-        {
+        if let Some(count) = self.read_backend_range(&backing, offset, size, &mut w)? {
             Ok(count)
         } else {
             self.layers[h.layer.0].read_leased(&lease.native, w, size, offset)
         }
+    }
+
+    fn read_backend_range(
+        &self,
+        backing: &Path,
+        offset: u64,
+        size: u32,
+        sink: &mut dyn io::Write,
+    ) -> io::Result<Option<usize>> {
+        let started = self.profile.timestamp();
+        let count = self
+            .core
+            .read_remote_into(backing, offset, size, sink)
+            .map_err(linux_error)?;
+        if let Some(n) = count {
+            self.profile.record_since("backend_read_into", started);
+            self.profile.add("backend_read_into_bytes", n as u64);
+        }
+        Ok(count)
     }
 
     fn read_image_range(
@@ -2978,9 +2993,7 @@ impl OverlayFs {
             return Ok(Some(0));
         }
         let n = self
-            .core
-            .read_remote_into(&backing, offset, length, sink)
-            .map_err(linux_error)?
+            .read_backend_range(&backing, offset, length, sink)?
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         if n != length as usize {
             return Err(io::Error::from_raw_os_error(libc::EIO));

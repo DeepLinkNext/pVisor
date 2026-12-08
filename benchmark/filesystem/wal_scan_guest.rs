@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-fn scan(dir: &Path, visit: &mut impl FnMut(&Path, &[u8])) -> io::Result<()> {
+fn scan(dir: &Path, visit: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == ".git" {
@@ -18,12 +18,18 @@ fn scan(dir: &Path, visit: &mut impl FnMut(&Path, &[u8])) -> io::Result<()> {
         if kind.is_dir() {
             scan(&path, visit)?;
         } else if kind.is_file() {
-            visit(&path, &fs::read(&path)?);
+            visit(&path)?;
         } else {
             return Err(io::Error::other("unexpected fixture entry"));
         }
     }
     Ok(())
+}
+
+#[cfg(scan_libc_profile)]
+unsafe extern "C" {
+    fn scan_profile_begin();
+    fn scan_profile_end();
 }
 
 fn main() -> io::Result<()> {
@@ -47,10 +53,12 @@ fn main() -> io::Result<()> {
     env::set_current_dir(dir)?;
     if operation == "verify" {
         let mut manifest = Vec::new();
-        scan(Path::new("."), &mut |path, data| {
+        scan(Path::new("."), &mut |path| {
+            let data = fs::read(path)?;
             let mut hash = DefaultHasher::new();
             data.hash(&mut hash);
             manifest.push((path.to_owned(), hash.finish()));
+            Ok(())
         })?;
         manifest.sort_unstable();
         let mut hash = DefaultHasher::new();
@@ -58,14 +66,38 @@ fn main() -> io::Result<()> {
         println!("VERIFIED {} {:016x}", manifest.len(), hash.finish());
         return Ok(());
     }
+    if operation == "idle" {
+        println!("IDLE");
+        return Ok(());
+    }
+    if operation == "walk" {
+        let mut files = 0;
+        scan(Path::new("."), &mut |_| {
+            files += 1;
+            Ok(())
+        })?;
+        println!("WALK {files}");
+        return Ok(());
+    }
     assert_eq!(operation, "scan");
+    #[cfg(scan_libc_profile)]
+    unsafe {
+        scan_profile_begin()
+    };
     let (mut files, mut bytes) = (0u64, 0u64);
     let start = Instant::now();
-    scan(Path::new("."), &mut |_, data| {
+    scan(Path::new("."), &mut |path| {
+        let data = fs::read(path)?;
         files += 1;
         bytes += data.len() as u64;
         std::hint::black_box(data);
+        Ok(())
     })?;
-    println!("SCAN {files} {bytes} {}", start.elapsed().as_nanos());
+    let elapsed = start.elapsed().as_nanos();
+    #[cfg(scan_libc_profile)]
+    unsafe {
+        scan_profile_end()
+    };
+    println!("SCAN {files} {bytes} {elapsed}");
     Ok(())
 }
