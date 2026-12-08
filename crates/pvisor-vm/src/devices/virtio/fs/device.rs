@@ -28,6 +28,7 @@ use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const IMAGE_DIR_EOF_FEATURE: u64 = 1 << 12;
 const IMAGE_BATCH_READ_FEATURE: u64 = 1 << 13;
 const IMAGE_READ_FEATURE: u64 = 1 << 14;
 const IMMUTABLE_FILE_READ_FEATURE: u64 = 1 << 15;
@@ -185,6 +186,9 @@ impl Fs {
                     avail_features |= IMAGE_READ_FEATURE;
                     if profile.image_batch_read && profile.guest_cache {
                         avail_features |= IMAGE_BATCH_READ_FEATURE;
+                    }
+                    if profile.image_dir_eof && profile.guest_cache {
+                        avail_features |= IMAGE_DIR_EOF_FEATURE;
                     }
                 }
             }
@@ -349,6 +353,7 @@ impl Fs {
                 | CHECK_MOUNTPOINT_FEATURE
                 | WAL_RESIDENT_OPEN_FEATURE
                 | IMMUTABLE_FILE_READ_FEATURE
+                | IMAGE_DIR_EOF_FEATURE
                 | IMAGE_BATCH_READ_FEATURE
                 | IMAGE_READ_FEATURE);
         if offered & INLINE_METADATA_FEATURE == 0 {

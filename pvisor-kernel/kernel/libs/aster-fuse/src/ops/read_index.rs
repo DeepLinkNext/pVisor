@@ -41,22 +41,29 @@ pub struct DirPlusRecord {
     pub dirent: Option<Dirent>,
 }
 
-/// Standard FUSE readdirplus records without the pVisor page header.
+/// FUSE readdirplus records and the server's exhaustion indication.
 pub struct ReaddirplusPage {
     pub next_offset: Option<u64>,
     pub valid: bool,
     pub records: Vec<DirPlusRecord>,
+    pub complete: bool,
 }
 
-pub struct ReaddirplusOperation(ReadReq);
+pub struct ReaddirplusOperation<const WITH_EOF: bool = false>(ReadReq);
 
-impl ReaddirplusOperation {
+impl ReaddirplusOperation<false> {
     pub fn new(request: ReadReq) -> Self {
         Self(request)
     }
 }
 
-impl FuseOperation for ReaddirplusOperation {
+impl ReaddirplusOperation<true> {
+    pub fn with_eof(request: ReadReq) -> Self {
+        Self(request.with_readdirplus_eof())
+    }
+}
+
+impl<const WITH_EOF: bool> FuseOperation for ReaddirplusOperation<WITH_EOF> {
     type Output = ReaddirplusPage;
 
     fn opcode(&self) -> FuseOpcode {
@@ -82,7 +89,23 @@ impl FuseOperation for ReaddirplusOperation {
         reader: &mut VmReader<'_, Infallible>,
     ) -> FuseResult<Self::Output> {
         reader.limit(payload_len);
-        parse_records(reader, false)
+        let eof = if WITH_EOF {
+            Some(
+                reader
+                    .read_val::<u64>()
+                    .map_err(|_| FuseError::MalformedResponse)?,
+            )
+        } else {
+            None
+        };
+        let mut page = parse_records(reader, false)?;
+        if let Some(eof) = eof {
+            page.complete = eof == 1;
+            page.valid &= eof <= 1 && (page.complete || page.next_offset.is_some());
+        } else {
+            page.complete = payload_len == 0;
+        }
+        Ok(page)
     }
 }
 
@@ -146,6 +169,7 @@ fn parse_records(
         next_offset: None,
         valid: true,
         records: Vec::new(),
+        complete: false,
     };
     let mut name_buf = [0; MAX_NAME_LEN];
     while reader.remain() != 0 {

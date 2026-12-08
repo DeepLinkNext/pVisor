@@ -2316,6 +2316,11 @@ attributes and lookup references for public image files until the original
 reply deadlines. The server supplies single-link regular file attributes
 directly from the pinned listing. Other directories use ordinary enumeration.
 The guest still resolves upper overrides, whiteouts and opaque directories.
+An OverlayFS traversal of this lower retains one directory handle through all
+pages. When the guest requests an exhaustion flag, the final READDIRPLUS page
+ends the traversal even if it contains entries. The flag is scoped to the
+image lower. Set
+`PVISOR_VM_FS_IMAGE_DIR_EOF=0` for the per-page handle comparison.
 A negotiated range read on this private, read-only device resolves the inode
 against the selected lower and reads the pinned image content at the requested
 offset. The server checks the caller’s read permission or uses an ordinary

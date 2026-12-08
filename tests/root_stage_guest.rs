@@ -30,6 +30,12 @@ fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
+    let wide: Vec<_> = (0..300)
+        .map(|number| format!("entry-{number:03}"))
+        .collect();
+    let names: Vec<_> = wide.iter().map(String::as_str).collect();
+    assert_children("/wide", &names)?;
+    assert_eq!(fs::read("/wide/entry-299")?, b"299");
     assert_eq!(fs::read("/work/source")?, b"original");
     if Path::new("/work/restart").try_exists()? {
         assert!(!wal);

@@ -1709,10 +1709,22 @@ impl<F: FileSystem + Sync> Server<F> {
         plus: bool,
     ) -> Result<usize> {
         let ReadIn {
-            fh, offset, size, ..
+            fh,
+            offset,
+            size,
+            read_flags,
+            ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
-
-        if size > MAX_BUFFER_SIZE {
+        let with_eof = plus && read_flags & READDIRPLUS_EOF != 0;
+        if with_eof && !self.fs.supports_readdirplus_eof() {
+            return reply_error(
+                io::Error::from_raw_os_error(bindings::LINUX_ENOSYS),
+                in_header.unique,
+                w,
+            );
+        }
+        let eof_len = if with_eof { size_of::<u64>() } else { 0 };
+        if size > MAX_BUFFER_SIZE || (size as usize) < eof_len {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
                 in_header.unique,
@@ -1721,7 +1733,8 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         let available_bytes = w.available_bytes();
-        if available_bytes < size as usize {
+        let required = size as usize + if with_eof { size_of::<OutHeader>() } else { 0 };
+        if available_bytes < required {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
                 in_header.unique,
@@ -1729,26 +1742,29 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        // Skip over enough bytes for the header.
-        let mut cursor = w
-            .split_at(size_of::<OutHeader>())
-            .map_err(Error::QueueWriter)?;
+        let prefix_len = size_of::<OutHeader>() + eof_len;
+        let budget = size - eof_len as u32;
+        let mut cursor = w.split_at(prefix_len).map_err(Error::QueueWriter)?;
         let mut lookups = DirectoryReplyLookups {
             fs: &self.fs,
             ctx: Context::from(in_header),
             accepted: Vec::new(),
         };
 
+        let mut complete = true;
         let res = if plus {
             self.fs.readdirplus(
                 Context::from(in_header),
                 in_header.nodeid.into(),
                 fh.into(),
-                size,
+                budget,
                 offset,
                 |d, e| {
                     let inode = e.inode;
-                    let written = add_dirent(&mut cursor, size, d, Some(e))?;
+                    let written = add_dirent(&mut cursor, budget, d, Some(e))?;
+                    if written == 0 {
+                        complete = false;
+                    }
                     if written != 0 && inode != 0 && inode != ROOT_ID {
                         lookups.accepted.push(inode);
                     }
@@ -1768,16 +1784,26 @@ impl<F: FileSystem + Sync> Server<F> {
 
         if let Err(e) = res {
             reply_error(e, in_header.unique, w)
+        } else if with_eof && !complete && cursor.bytes_written() == 0 {
+            reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::EINVAL)),
+                in_header.unique,
+                w,
+            )
         } else {
             // Don't use `reply_ok` because we need to set a custom size length for the
             // header.
             let out = OutHeader {
-                len: (size_of::<OutHeader>() + cursor.bytes_written()) as u32,
+                len: (prefix_len + cursor.bytes_written()) as u32,
                 error: 0,
                 unique: in_header.unique,
             };
 
             w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+            if with_eof {
+                w.write_all(u64::from(complete).as_slice())
+                    .map_err(Error::EncodeMessage)?;
+            }
             // The guest now owns every accepted entry. Header encode failure
             // above leaves the guard armed, just like an overall FS error.
             lookups.accepted.clear();

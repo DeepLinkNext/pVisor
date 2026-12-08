@@ -60,12 +60,18 @@ impl FileOps for VirtioFsDir {
         // FIXME: `readdir_at` should pass current status flags to the
         // server, while `FileOps` interface currently does not expose them,
         // so `FUSE_READDIR` uses the flags captured at open time.
-        self.inode.readdir(&self.open_handle, offset, visitor)
+        self.inode
+            .readdir(&self.open_handle, offset, visitor, false)
+            .map(|(advance, _)| advance)
     }
 }
 
 impl PerOpenFileOps for VirtioFsDir {
-    fn ioctl(&self, _path: &crate::fs::vfs::path::Path, raw: crate::util::ioctl::RawIoctl) -> Result<i32> {
+    fn ioctl(
+        &self,
+        _path: &crate::fs::vfs::path::Path,
+        raw: crate::util::ioctl::RawIoctl,
+    ) -> Result<i32> {
         super::pvisor_ioctl::ioctl(&self.inode, self.open_handle.fh(), raw)
     }
 

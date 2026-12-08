@@ -727,6 +727,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         self.inner.removexattr(ctx, inode, name)
     }
 
+    fn supports_readdirplus_eof(&self) -> bool {
+        self.inner.supports_readdirplus_eof()
+    }
+
     fn supports_directory_image(&self) -> bool {
         self.inner.supports_directory_image()
     }

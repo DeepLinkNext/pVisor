@@ -14,6 +14,9 @@ because its FUSE INIT bit overlaps the standard io_uring capability.
 Standard `READDIRPLUS` shares the aligned-record decoder, but uses opaque
 directory cookies, transfers lookups independently of attribute TTL, and
 does not transfer lookup references for `.` or `..`.
+On a negotiated image mount, the `READDIRPLUS_EOF` request flag asks for
+a 64-bit exhaustion indicator before the standard records. The indicator is
+one only on the final page. The reply budget includes the indicator.
 
 With the private image batch device feature, `ReadImageBatch` names the shared
 parent in the request header. The body contains 2–16 inode and length pairs

@@ -282,6 +282,13 @@ impl FuseSession {
             .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
     }
 
+    /// This image mount accepts a READDIRPLUS reply with an exhaustion flag.
+    pub fn supports_image_dir_eof(&self) -> bool {
+        self.device.features.contains(
+            FileSystemFeatures::PVISOR_IMAGE_READ | FileSystemFeatures::PVISOR_IMAGE_DIR_EOF,
+        )
+    }
+
     /// This mount accepts one request for multiple authorized image siblings.
     pub fn supports_image_batch_read(&self) -> bool {
         self.device.features.contains(

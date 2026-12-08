@@ -544,6 +544,7 @@ pub const WRITE_KILL_PRIV: u32 = 4;
 
 // Read flags.
 pub const READ_LOCKOWNER: u32 = 2;
+pub(super) const READDIRPLUS_EOF: u32 = 1 << 31;
 
 // Ioctl flags.
 

@@ -378,6 +378,28 @@ pub trait FileOps {
     fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {
         return_errno_with_message!(Errno::ENOTDIR, "readdir is not supported");
     }
+
+    /// Visits a complete directory from its first cookie.
+    fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
+        read_dir_to_end(|offset| {
+            self.readdir_at(offset, visitor)
+                .map(|advance| (advance, false))
+        })
+    }
+}
+
+/// Drives directory pages until the filesystem reports exhaustion.
+pub(crate) fn read_dir_to_end(mut read: impl FnMut(usize) -> Result<(usize, bool)>) -> Result<()> {
+    let mut offset = 0usize;
+    loop {
+        let (advance, complete) = read(offset)?;
+        if advance == 0 || complete {
+            return Ok(());
+        }
+        offset = offset
+            .checked_add(advance)
+            .ok_or_else(|| Error::new(Errno::EOVERFLOW))?;
+    }
 }
 
 /// Represents the filesystem metadata and operations associated with an inode.

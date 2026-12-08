@@ -1203,6 +1203,11 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
+    /// Whether READDIRPLUS enumerates to exhaustion unless the reply callback stops it.
+    fn supports_readdirplus_eof(&self) -> bool {
+        false
+    }
+
     /// Whether directory images may retain names and attributes until guest mutation.
     ///
     /// Return true only when external writers cannot change the backing namespace

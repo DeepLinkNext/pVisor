@@ -53,7 +53,7 @@ use crate::{
             file_system::FileSystem,
             inode::{
                 Extension, FileOps, Inode, LookupObservation, Metadata, RenameMode,
-                RevalidationPolicy, SymbolicLink,
+                RevalidationPolicy, SymbolicLink, read_dir_to_end,
             },
             path::Dentry,
         },
@@ -210,6 +210,17 @@ impl VirtioFsInode {
             });
         }
         Ok(inner.page_cache.as_mut().unwrap())
+    }
+
+    fn open_directory_for_read(&self) -> Result<Arc<VirtioFsOpenHandle>> {
+        let handle = self.open_directory_handle(AccessMode::O_RDONLY, StatusFlags::empty())?;
+        if !handle
+            .open_flags()
+            .contains(FuseOpenFlags::FOPEN_KEEP_CACHE)
+        {
+            self.invalidate_whole_page_cache()?;
+        }
+        Ok(handle)
     }
 
     pub(super) fn expose_page_cache(&self) -> Result<Arc<Vmo>> {
@@ -1037,21 +1048,20 @@ impl FileOps for VirtioFsInode {
         if let Some(stage) = fs.wal_stage() {
             return stage.lock().readdir(self.ino(), offset, visitor);
         }
-        let dir_handle = self.open_directory_handle(AccessMode::O_RDONLY, StatusFlags::empty())?;
+        let handle = self.open_directory_for_read()?;
+        self.readdir(&handle, offset, visitor, false)
+            .map(|(advance, _)| advance)
+    }
 
-        if !dir_handle
-            .open_flags()
-            .contains(FuseOpenFlags::FOPEN_KEEP_CACHE)
-        {
-            self.invalidate_whole_page_cache()?;
+    fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
+        if !self.fs_ref().session().supports_image_dir_eof() {
+            return read_dir_to_end(|offset| {
+                self.readdir_at(offset, visitor)
+                    .map(|advance| (advance, false))
+            });
         }
-
-        // FIXME: `readdir_at` exposes the delta-based interface, while
-        // FUSE readdir offsets are opaque continuation cookies.
-        // FIXME: `readdir_at` should pass current status flags to the
-        // filesystem backend. The `FileOps` interface currently does not
-        // expose them, so `FUSE_READDIR` uses the transient handle flags.
-        self.readdir(&dir_handle, offset, visitor)
+        let handle = self.open_directory_for_read()?;
+        read_dir_to_end(|offset| self.readdir(&handle, offset, visitor, true))
     }
 }
 

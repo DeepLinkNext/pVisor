@@ -27,7 +27,6 @@ use core::cmp::min;
 use crate::{
     fs::{
         file::{InodeType, StatusFlags},
-        utils::DirentVisitor,
         vfs::{
             inode::Inode,
             path::{self, Dentry},
@@ -183,25 +182,9 @@ impl RealObjectStack {
     }
 }
 
-/// Drives one real directory through `visitor` until it reports exhaustion.
-pub(super) fn read_all_dirents(
-    real_dir: &Arc<dyn Inode>,
-    visitor: &mut dyn DirentVisitor,
-) -> Result<()> {
-    // A single `readdir_at` may stop short of the end, so the loop advances by what it reported.
-    let mut offset = 0;
-    loop {
-        match real_dir.readdir_at(offset, visitor)? {
-            0 => break,
-            visited => offset += visited,
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn read_child_names(real_dir: &Arc<dyn Inode>) -> Result<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
-    read_all_dirents(real_dir, &mut names)?;
+    real_dir.read_all_dirents(&mut names)?;
     names.retain(|name| !path::is_dot_or_dotdot(name));
     Ok(names)
 }

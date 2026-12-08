@@ -3759,6 +3759,12 @@ impl FileSystem for OverlayFs {
         Ok(())
     }
 
+    fn supports_readdirplus_eof(&self) -> bool {
+        self.image_directory
+            .as_ref()
+            .is_some_and(|image| image.directory_plus)
+    }
+
     fn supports_directory_image(&self) -> bool {
         self.physical_lowers_immutable() || self.logical_directory_cache_enabled
     }

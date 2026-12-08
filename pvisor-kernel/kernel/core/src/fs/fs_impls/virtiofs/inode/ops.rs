@@ -647,7 +647,8 @@ impl VirtioFsInode {
         handle: &VirtioFsOpenHandle,
         offset: usize,
         visitor: &mut dyn DirentVisitor,
-    ) -> Result<usize> {
+        request_eof: bool,
+    ) -> Result<(usize, bool)> {
         let fs = self.fs_ref();
         let session = fs.session();
         let size = visitor
@@ -660,7 +661,7 @@ impl VirtioFsInode {
                 .contains(FuseInitFlags::DO_READDIRPLUS)
             && handle.open_flags().contains(FuseOpenFlags::FOPEN_CACHE_DIR)
         {
-            match self.read_image_entries(handle, offset) {
+            match self.read_image_entries(handle, offset, request_eof) {
                 Ok(entries) => Some(entries),
                 Err(err) if matches!(err.error(), Errno::ENOMEM | Errno::ENOSYS) => None,
                 Err(err) => return Err(err),
@@ -668,67 +669,68 @@ impl VirtioFsInode {
         } else {
             None
         };
-        let entries = if let Some(entries) = plus_entries {
-            entries
+        let (entries, complete) = if let Some(page) = plus_entries {
+            page
         } else {
             let (data_buf, size) = match session.alloc_read_buf(size) {
                 Ok(buf) => (buf, size),
                 Err(_) if size > PAGE_SIZE => (session.alloc_read_buf(PAGE_SIZE)?, PAGE_SIZE),
                 Err(err) => return Err(err.into()),
             };
-            session.readdir(
+            let entries = session.readdir(
                 self.nodeid(),
                 ReadReq::new(handle.fh(), offset as u64, size as u32, handle.file_flags()),
                 data_buf,
-            )?
+            )?;
+            let complete = entries.is_empty();
+            (entries, complete)
         };
 
-        let offset_read = {
-            let try_readdir_fn = |offset: &mut usize,
-                                  visitor: &mut dyn DirentVisitor|
-             -> Result<()> {
-                for entry in &entries {
-                    let next_offset = entry.offset().get() as usize;
-                    visitor.visit(entry.name(), entry.ino(), entry.type_().into(), next_offset)?;
-                    *offset = next_offset;
+        let mut next = offset;
+        let mut consumed = true;
+        for entry in &entries {
+            let cookie = entry.offset().get() as usize;
+            if let Err(error) =
+                visitor.visit(entry.name(), entry.ino(), entry.type_().into(), cookie)
+            {
+                if next == offset {
+                    return Err(error);
                 }
-
-                Ok(())
-            };
-
-            let mut iterate_offset = offset;
-            match try_readdir_fn(&mut iterate_offset, visitor) {
-                Err(e) if iterate_offset == offset => Err(e),
-                // FIXME: FUSE directory offsets are opaque cookies, but this
-                // path currently treats them as linear values that can be
-                // subtracted to produce a cursor delta.
-                _ => Ok(iterate_offset - offset),
-            }?
-        };
-
+                consumed = false;
+                break;
+            }
+            next = cookie;
+        }
+        // The existing VFS directory cursor expects an offset delta.
+        let advance = next
+            .checked_sub(offset)
+            .ok_or_else(|| Error::new(Errno::EIO))?;
         self.expire_attr_cache();
 
-        Ok(offset_read)
+        Ok((advance, complete && consumed))
     }
 
     fn read_image_entries(
         &self,
         handle: &VirtioFsOpenHandle,
         offset: usize,
-    ) -> Result<Vec<FuseDirEntry>> {
+        request_eof: bool,
+    ) -> Result<(Vec<FuseDirEntry>, bool)> {
         let fs = self.fs_ref();
         let session = fs.session();
         let started = MonotonicCoarseClock::get().read_time();
         let version = session.snapshot_attr_version();
-        let page = session.do_fuse_op(
-            self.nodeid(),
-            ReaddirplusOperation::new(ReadReq::new(
-                handle.fh(),
-                offset as u64,
-                MAX_READDIR_BYTES as u32,
-                handle.file_flags(),
-            )),
-        )?;
+        let request = ReadReq::new(
+            handle.fh(),
+            offset as u64,
+            MAX_READDIR_BYTES as u32,
+            handle.file_flags(),
+        );
+        let page = if request_eof {
+            session.do_fuse_op(self.nodeid(), ReaddirplusOperation::with_eof(request))?
+        } else {
+            session.do_fuse_op(self.nodeid(), ReaddirplusOperation::new(request))?
+        };
         let mut previous = offset as u64;
         let entries = page
             .valid
@@ -759,7 +761,9 @@ impl VirtioFsInode {
             started,
             entries.is_some(),
         );
-        entries.ok_or_else(|| Error::new(Errno::EIO))
+        entries
+            .map(|entries| (entries, page.complete))
+            .ok_or_else(|| Error::new(Errno::EIO))
     }
 
     /// Sets one inode timestamp through `SETATTR`.

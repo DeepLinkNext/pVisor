@@ -11,10 +11,12 @@ from pathlib import Path
 
 def setup(root, guest):
     tree = root / "context/tree"
-    for sub in ("dev", "proc", "sys", "etc", "run", "tmp", "work", "deleted", "recreated"):
+    for sub in ("dev", "proc", "sys", "etc", "run", "tmp", "work", "deleted", "recreated", "wide"):
         (tree / sub).mkdir(parents=True)
     for sub in ("deleted", "recreated"):
         (tree / sub / "last").write_bytes(b"image")
+    for number in range(300):
+        (tree / "wide" / f"entry-{number:03}").write_text(str(number))
     data = bytes(range(251)) * 523
     (tree / "copy-original").write_bytes(data)
     (tree / "copy-target").write_bytes(data)

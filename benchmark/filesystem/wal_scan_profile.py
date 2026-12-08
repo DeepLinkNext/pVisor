@@ -84,28 +84,32 @@ def capture(block, arm, mode, host=False):
 
 
 guest = []
-host = {"rootfs-wal": [], "rootfs-wal-unbatched": []}
+host = {"rootfs-wal": [], "rootfs-wal-dir-legacy": [], "rootfs-wal-unbatched": []}
 orders = list(itertools.permutations(("idle", "walk", "scan")))
-phase_orders = list(itertools.permutations(("native", *host)))
+phase_orders = list(itertools.permutations(("native", "rootfs-wal", "rootfs-wal-dir-legacy")))
+host_orders = list(itertools.permutations(host))
 for i in range(12):
     guest.append({arm: capture(i, arm, "phases") for arm in phase_orders[i % len(phase_orders)]})
-    paired = list(host) if i % 2 == 0 else list(reversed(host))
-    for arm in paired:
-        host[arm].append({mode: capture(i, arm, mode, host=True) for mode in orders[i % len(orders)]})
+    for arm in host_orders[i % len(host_orders)]:
+        host[arm].append(
+            {mode: capture(i, arm, mode, host=True) for mode in orders[i % len(orders)]}
+        )
 
 print("### First scan in the default Docker WAL rootfs")
 print(
     "Median of 12 diagnostic blocks. Guest libc phases use the same statically linked scan on both paths."
 )
-print("| Guest phase | WAL calls | ext4 ms | Unbatched WAL ms | Docker WAL ms | Paired gap to ext4 ms |")
+print(
+    "| Guest phase | WAL calls | ext4 ms | Legacy WAL directory ms | Docker WAL ms | Paired gap to ext4 ms |"
+)
 print("|---|---:|---:|---:|---:|---:|")
 for key in ("directory", "open", "stat", "read", "close", "other", "total"):
     native = [g["native"][key][1] / 1e6 for g in guest]
     wal = [g["rootfs-wal"][key][1] / 1e6 for g in guest]
-    unbatched = [g["rootfs-wal-unbatched"][key][1] / 1e6 for g in guest]
+    legacy = [g["rootfs-wal-dir-legacy"][key][1] / 1e6 for g in guest]
     calls = median(g["rootfs-wal"][key][0] for g in guest)
     print(
-        f"| {key} | {calls:g} | {median(native):.2f} | {median(unbatched):.2f} | {median(wal):.2f} | "
+        f"| {key} | {calls:g} | {median(native):.2f} | {median(legacy):.2f} | {median(wal):.2f} | "
         f"{median(b - a for a, b in zip(native, wal)):.2f} |"
     )
 
@@ -146,6 +150,23 @@ sizes = [
 assert median(sizes) > 0, sizes
 print(f"\nBackend delivered {median(sizes):g} bytes per scan above idle.")
 
+print("\n### Directory handle and exhaustion comparison")
+print("Matched idle boot subtracted per block.")
+print(
+    "| Operation | Legacy walk calls | Default walk calls | Legacy full scan calls | Default full scan calls |"
+)
+print("|---|---:|---:|---:|---:|")
+for op in ("OPENDIR", "READDIRPLUS", "RELEASEDIR"):
+    legacy = host["rootfs-wal-dir-legacy"]
+    current = host["rootfs-wal"]
+    counts = [
+        median(h[mode][op, "calls"] - h["idle"][op, "calls"] for h in blocks)
+        for mode in ("walk", "scan")
+        for blocks in (legacy, current)
+    ]
+    assert counts[0] > counts[1] and counts[2] > counts[3], (op, counts)
+    print(f"| {op} | {counts[0]:g} | {counts[1]:g} | {counts[2]:g} | {counts[3]:g} |")
+
 print("\n### Batched and single-file requests")
 print("Each count is the median of the full scan minus the matched directory-only walk.")
 print("| Arm | READ | READ_IMAGE_BATCH | Files delivered by batches |")
@@ -153,10 +174,17 @@ print("|---|---:|---:|---:|")
 for arm, blocks in host.items():
     read, batch, delivered = (
         median(h["scan"][key, stat] - h["walk"][key, stat] for h in blocks)
-        for key, stat in (("READ", "calls"), ("READ_IMAGE_BATCH", "calls"), ("image_batch_files", "units"))
+        for key, stat in (
+            ("READ", "calls"),
+            ("READ_IMAGE_BATCH", "calls"),
+            ("image_batch_files", "units"),
+        )
     )
-    assert (batch > 0) == (arm == "rootfs-wal"), (arm, read, batch)
-    assert all(h["walk"]["READ_IMAGE_BATCH", "calls"] == h["idle"]["READ_IMAGE_BATCH", "calls"] for h in blocks)
+    assert (batch > 0) == (arm != "rootfs-wal-unbatched"), (arm, read, batch)
+    assert all(
+        h["walk"]["READ_IMAGE_BATCH", "calls"] == h["idle"]["READ_IMAGE_BATCH", "calls"]
+        for h in blocks
+    )
     print(f"| {arm} | {read:g} | {batch:g} | {delivered:g} |")
 
 single = capture(0, "rootfs-wal", "single", host=True)

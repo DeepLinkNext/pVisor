@@ -99,6 +99,11 @@ impl ReadReq {
     pub fn size(&self) -> u32 {
         self.size
     }
+
+    pub(super) fn with_readdirplus_eof(mut self) -> Self {
+        self.read_flags.insert(ReadFlags::READDIRPLUS_EOF);
+        self
+    }
 }
 
 bitflags! {
@@ -110,6 +115,8 @@ bitflags! {
     pub struct ReadFlags: u32 {
         /// `lock_owner` is valid and should be used for lock-aware reads.
         const READ_LOCKOWNER = 1 << 1;
+        /// Requests a prefixed end-of-directory flag on a qualified image mount.
+        const READDIRPLUS_EOF = 1 << 31;
     }
 }
 

@@ -14,7 +14,7 @@ fn main() {
         .output_directory(&data.join("criterion"));
     let mut group = criterion.benchmark_group("wal-repository-first-scan");
     group
-        .sample_size(20)
+        .sample_size(24)
         .sampling_mode(SamplingMode::Flat)
         .warm_up_time(Duration::from_millis(1))
         .measurement_time(Duration::from_millis(100));
@@ -24,18 +24,15 @@ fn main() {
         "rootfs-control",
         "rootfs-wal",
         "rootfs-wal-unbatched",
+        "rootfs-wal-dir-legacy",
     ];
     let mut block = 0;
-    group.bench_function("five-arm-block", |b| {
+    group.bench_function("six-arm-block", |b| {
         b.iter_custom(|iterations| {
             let mut total = Duration::ZERO;
             for _ in 0..iterations {
-                // Odd-sized blocks need both directions to balance predecessors.
-                let mut offsets = [0, 1, 4, 2, 3];
-                if (block / arms.len()) % 2 != 0 {
-                    offsets.reverse();
-                }
-                for offset in offsets {
+                // Rotations balance position and the immediately preceding arm.
+                for offset in [0, 1, 5, 2, 4, 3] {
                     let arm = arms[(block + offset) % arms.len()];
                     let log = fs::File::create(data.join(format!("{block}-{arm}.stderr"))).unwrap();
                     let result = Command::new("timeout")
