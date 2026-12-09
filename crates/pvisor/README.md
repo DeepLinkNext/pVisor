@@ -1946,7 +1946,10 @@ Unix client, preserving single-threaded namespace setup.
   reuse up to four connections per client. TCP uses NODELAY on both endpoints.
   Idle client streams expire after four seconds, before the server's five-second
   idle timeout. Authorization is checked on every envelope; bodies remain
-  length-bounded and SHA-256 verified. Fully framed application errors preserve
+  length-bounded and SHA-256 verified. The server reuses the Image Pack digest
+  when the whole response is one authenticated slot or chunk. Disk cache writes
+  reuse the verified response digest. Cache reloads verify the stored bytes.
+  Fully framed application errors preserve
   their error kinds and permit reuse; framing, transport or integrity errors
   discard the stream. Ordinary cache clients do not replay failed actual requests;
     the private bridge's pinned read clients have the bounded exception below.

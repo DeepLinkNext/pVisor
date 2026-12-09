@@ -447,10 +447,8 @@ impl PortableCache {
                 offset,
                 length,
             } => {
-                let (body, full_slot_digest) =
-                    self.read_verified(&digest, &path, offset, length)?;
-                // A full-slot read is already covered by the slot digest.
-                let sha256 = match full_slot_digest {
+                let (body, body_digest) = self.read_verified(&digest, &path, offset, length)?;
+                let sha256 = match body_digest {
                     Some(digest) => frames::digest_string(&digest),
                     None => hash(&body),
                 };
@@ -484,7 +482,7 @@ impl PortableCache {
         ensure!(kind == "file", "only regular files can be read");
         let end = offset.saturating_add(length as u64).min(*size);
         let mut body = Vec::with_capacity(end.saturating_sub(offset) as usize);
-        let mut full_slot_digest = None;
+        let mut body_digest = None;
         if offset < end {
             match entry.content.context("file lacks content")? {
                 binary::Content::Empty => bail!("nonempty file has empty content"),
@@ -493,7 +491,7 @@ impl PortableCache {
                     let slot = self.read_packed(&packed, &digest, *size, offset, end)?;
                     body.extend_from_slice(&slot);
                     if offset == 0 && end == *size {
-                        full_slot_digest = Some(digest);
+                        body_digest = Some(digest);
                     }
                 }
                 binary::Content::PackedFrame(packed) => {
@@ -501,7 +499,7 @@ impl PortableCache {
                     let slot = self.read_v1_packed(&packed, &digest, *size, offset, end)?;
                     body.extend_from_slice(&slot);
                     if offset == 0 && end == *size {
-                        full_slot_digest = Some(digest);
+                        body_digest = Some(digest);
                     }
                 }
                 binary::Content::Chunks(root) => {
@@ -517,11 +515,15 @@ impl PortableCache {
                         binary::check_chunk_len(len, *size, ordinal)?;
                         let start = offset.saturating_sub(position);
                         let stop = end.min(position + len as u64) - position;
+                        let exact_chunk = offset == position && end == position + u64::from(len);
                         match chunk {
                             binary::LocatedChunk::Legacy(digest, len) => {
                                 let bytes =
                                     self.read_chunk(&digest, len, start as usize, stop as usize)?;
                                 body.extend_from_slice(&bytes);
+                                if exact_chunk {
+                                    body_digest = Some(digest);
+                                }
                             }
                             binary::LocatedChunk::V1(chunk) => {
                                 self.read_v1_chunk(
@@ -531,6 +533,9 @@ impl PortableCache {
                                     start..stop,
                                     &mut body,
                                 )?;
+                                if exact_chunk {
+                                    body_digest = Some(chunk.digest);
+                                }
                             }
                         }
                     }
@@ -541,7 +546,7 @@ impl PortableCache {
             body.len() as u64 == end.saturating_sub(offset),
             "incomplete cache file"
         );
-        Ok((body, full_slot_digest))
+        Ok((body, body_digest))
     }
 
     fn metadata(

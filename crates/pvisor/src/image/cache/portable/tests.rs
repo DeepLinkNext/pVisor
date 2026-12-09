@@ -743,6 +743,38 @@ fn filesystem_publishing_and_offline_readers_preserve_the_image_contract() {
     };
     assert_eq!(inode(b"small"), inode(b"hard"));
 }
+#[rstest::rstest]
+#[case::first_chunk(0, MAX_READ, MAX_READ, true)]
+#[case::tail_chunk(2 * u64::from(MAX_READ), MAX_READ, 9, true)]
+#[case::partial_chunk(0, 8, 8, false)]
+#[case::across_chunks(u64::from(MAX_READ) - 4, 8, 8, false)]
+fn verified_range_digest_covers_only_the_returned_bytes(
+    #[case] offset: u64,
+    #[case] length: u32,
+    #[case] expected_length: u32,
+    #[case] reuses_digest: bool,
+) {
+    let (_tmp, cache, store, image) = fixture();
+    let (canonical, _) = crate::image::oci::cache_reference("example:test").unwrap();
+    cache.publish(&store, &image, "amd64", &canonical).unwrap();
+    let handle = read_handle(&cache);
+    let (body, digest) = cache
+        .read_verified(&handle, b"large", offset, length)
+        .unwrap();
+    assert_eq!(body, vec![42; expected_length as usize]);
+    assert_eq!(digest, reuses_digest.then(|| frames::digest(&body)));
+    let (response, body) = cache
+        .request(Request::Read {
+            digest: handle,
+            path: b"large".to_vec(),
+            offset,
+            length,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Data { length, sha256 }
+        if length == expected_length && sha256 == hash(&body)));
+}
+
 #[test]
 fn corrupt_content_is_not_served_and_read_only_never_prepares_missing_images() {
     let (tmp, cache, store, image) = fixture();

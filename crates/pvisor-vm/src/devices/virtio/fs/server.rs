@@ -1363,11 +1363,13 @@ impl<F: FileSystem + Sync> Server<F> {
         let result = match self.wal_spool.as_deref() {
             Some(WalSpool {
                 file,
+                end,
                 root_stage: Some(root),
-                ..
-            }) => root
-                .commit_batch(file)
-                .map_err(crate::devices::virtio::linux_errno::linux_error),
+            }) => {
+                let staged_end = *end.lock().unwrap();
+                root.commit_batch(file, staged_end)
+                    .map_err(crate::devices::virtio::linux_errno::linux_error)
+            }
             _ => self.fs.syncfs(Context::from(in_header)),
         };
         match result {

@@ -132,10 +132,25 @@ pub fn replay_prefix(
         return Err(WireError::Truncated);
     }
     while *cursor < prefix.len() {
-        let (record, length) = decode(&prefix[*cursor..])?;
+        let (record, length) = decode(&prefix[*cursor..], true)?;
         view.replay(record)?;
         *cursor += length;
     }
+    Ok(())
+}
+
+/// Apply a frame from the host's immutable, previously accepted prefix.
+/// Each replica still checks the wire structure and namespace transition.
+#[cfg(not(target_os = "none"))]
+pub(in super::super) fn replay_verified_frame(
+    view: &mut Namespace,
+    frame: &[u8],
+) -> Result<(), WireError> {
+    let (record, length) = decode(frame, false)?;
+    if length != frame.len() {
+        return Err(WireError::Invalid);
+    }
+    view.replay(record)?;
     Ok(())
 }
 
@@ -391,7 +406,7 @@ fn key(bytes: &mut &[u8]) -> Result<(u64, Vec<u8>), WireError> {
     Ok((directory, take(bytes, length)?.to_vec()))
 }
 
-fn decode(bytes: &[u8]) -> Result<(Record, usize), WireError> {
+fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireError> {
     let header = bytes.get(..HEADER).ok_or(WireError::Truncated)?;
     if &header[..4] != MAGIC {
         return Err(WireError::Invalid);
@@ -402,7 +417,7 @@ fn decode(bytes: &[u8]) -> Result<(Record, usize), WireError> {
     }
     let frame = bytes.get(..length).ok_or(WireError::Truncated)?;
     let (body, footer) = frame.split_at(length - FOOTER);
-    if &footer[..8] != SEAL || footer[8..] != checksum(body).to_le_bytes() {
+    if &footer[..8] != SEAL || (verify_checksum && footer[8..] != checksum(body).to_le_bytes()) {
         return Err(WireError::Invalid);
     }
     let mut identity = &body[8..HEADER];

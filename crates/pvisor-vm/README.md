@@ -2345,11 +2345,13 @@ independent upper trees, each with its own validated WAL position. It applies
 the missing records to the private tree and atomically exchanges that upper
 with the visible one. That exchange acknowledges the guest commit. A background
 thread catches up the retired tree using the frozen mapped prefix and append-only
-host spool. The guest serializes sync calls through acknowledgement and releases
-its namespace and journal locks after publishing the cursor. An unchanged cursor
-returns immediately. A later commit with new
-records waits for the previous refresh before reusing its private upper. VM
-cleanup waits for the worker before removing scratch storage.
+host spool. The host checks the frame checksum before accepting each new frame.
+Catch-up and rebuild reuse that validation while checking the frame structure
+and each replica's namespace transitions. The guest serializes sync calls
+through acknowledgement and releases its namespace and journal locks after
+publishing the cursor. An unchanged cursor returns immediately. A later commit
+with new records waits for the previous refresh before reusing its private
+upper. VM cleanup waits for the worker before removing scratch storage.
 The second tree consumes additional stage storage; it shares no writable inodes
 with the visible tree. A failure before the exchange discards the candidate
 and leaves the last committed upper intact. If refreshing the retired tree fails,

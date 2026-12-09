@@ -842,7 +842,7 @@ impl ContentReader {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let (_, body) = self.client.request(CacheRequest::Read {
+        let (response, body) = self.client.request(CacheRequest::Read {
             digest: self.digest.clone(),
             path: node.path.clone(),
             offset,
@@ -852,12 +852,16 @@ impl ContentReader {
             body.len() == length,
             "remote file returned a short block before EOF"
         );
+        let Response::Data { sha256, .. } = response else {
+            anyhow::bail!("expected verified cache data response");
+        };
+        let checksum = super::protocol::parse_digest(&sha256)?;
         self.downloads
             .lock()
             .unwrap()
             .received(&node.path, body.len());
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&Sha256::digest(&body))?;
+        temporary.write_all(&checksum)?;
         temporary.write_all(&body)?;
         temporary.persist(&path)?;
         let body: Arc<[u8]> = body.into();

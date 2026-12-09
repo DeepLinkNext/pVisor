@@ -74,10 +74,11 @@ impl Replica {
     pub(super) fn apply_batch(
         &mut self,
         end: usize,
+        accepted_end: usize,
         mapped: &[u8],
         window: &File,
     ) -> io::Result<()> {
-        self.advance(end, |buf, offset| {
+        self.advance(end, accepted_end, |buf, offset| {
             let copied = buf.len().min(mapped.len().saturating_sub(offset));
             if copied > 0 {
                 buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
@@ -89,6 +90,7 @@ impl Replica {
     pub(super) fn advance(
         &mut self,
         end: usize,
+        accepted_end: usize,
         read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut changes = Changes::default();
@@ -98,9 +100,13 @@ impl Replica {
                 .extend(self.stage.tree.directories.keys().copied());
         }
         let mut cursor = self.end;
-        read_frames(&mut cursor, end, read, |frame| {
-            replay_prefix(&mut self.stage.view, frame, &mut 0)
-                .map_err(|err| invalid(format!("WAL: {err:?}")))?;
+        read_frames(&mut cursor, end, read, |frame, next| {
+            let result = if next <= accepted_end {
+                model::wire::replay_verified_frame(&mut self.stage.view, frame)
+            } else {
+                replay_prefix(&mut self.stage.view, frame, &mut 0)
+            };
+            result.map_err(|err| invalid(format!("WAL: {err:?}")))?;
             let record = self
                 .stage
                 .view

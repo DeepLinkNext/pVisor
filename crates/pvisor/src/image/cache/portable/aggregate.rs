@@ -41,7 +41,7 @@ impl Packed {
 pub(super) struct Chunk {
     blob: Blob,
     frame: FrameRef,
-    digest: Digest,
+    pub(super) digest: Digest,
     pub bytes: u32,
 }
 

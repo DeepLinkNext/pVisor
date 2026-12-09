@@ -115,9 +115,12 @@ impl RootStage {
         }
     }
 
-    pub(crate) fn commit_batch(&self, window: &Arc<File>) -> io::Result<()> {
+    pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end, true)?;
+        if end as u64 > staged_end {
+            return Err(invalid("root WAL cursor exceeds staged bytes"));
+        }
         if last.end == end {
             return Ok(());
         }
@@ -126,13 +129,14 @@ impl RootStage {
             None => Replica::new(&self.template)?,
         };
         // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
+        let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
         let old_len = mapped.len();
         let size = end.min(crate::vmm::ram::WAL_WINDOW_SIZE - 4096);
         mapped.resize(size, 0);
         let result = window
             .read_exact_at(&mut mapped[old_len..], 4096 + old_len as u64)
-            .and_then(|()| candidate.apply_batch(end, mapped, window))
+            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
             .and_then(|()| exchange(&candidate.upper(), &self.target));
         if let Err(err) = result {
             mapped.truncate(old_len);
@@ -154,7 +158,7 @@ impl RootStage {
                     }
                     None => Replica::new(&template)?,
                 };
-                spare.apply_batch(end, &mapped, &window)?;
+                spare.apply_batch(end, end, &mapped, &window)?;
                 Ok(spare)
             });
         match refresh {
@@ -170,6 +174,10 @@ impl RootStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit(root: &RootStage, window: &Arc<File>) -> io::Result<()> {
+        root.commit_batch(window, window.metadata()?.len().saturating_sub(4096))
+    }
 
     fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
@@ -230,7 +238,7 @@ mod tests {
         file.write_all_at(writer.bytes(), 4096)?;
         let first = writer.bytes().len();
         file.write_all_at(&(first as u64).to_le_bytes(), 0)?;
-        root.commit_batch(&file)?;
+        commit(&root, &file)?;
         assert!(target.join(".wh.rebuilt").is_file());
         assert_eq!(fs::read_dir(&target)?.count(), 1);
         // A subsequent publication cannot revise already acknowledged mapped frames.
@@ -245,14 +253,19 @@ mod tests {
             })
             .unwrap();
         let end = writer.bytes().len();
-        file.write_all_at(&vec![0; end - first], 4096 + first as u64)?;
+        let mut damaged = writer.bytes()[first..].to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        file.write_all_at(&damaged, 4096 + first as u64)?;
         file.write_all_at(&(end as u64).to_le_bytes(), 0)?;
-        assert!(root.commit_batch(&file).is_err());
+        assert!(commit(&root, &file).is_err());
         assert!(target.join(".wh.rebuilt").is_file());
         assert!(!target.join("new").exists());
         file.write_all_at(&writer.bytes()[first..], 4096 + first as u64)?;
-        root.commit_batch(&file)?;
-        root.commit_batch(&file)?;
+        assert!(root.commit_batch(&file, (end - 1) as u64).is_err());
+        assert!(target.join(".wh.rebuilt").is_file());
+        assert!(!target.join("new").exists());
+        commit(&root, &file)?;
+        commit(&root, &file)?;
         assert!(target.join("new/.wh..wh..opq").is_file());
         assert!(target.join(".wh.rebuilt").is_file());
         Ok(())
@@ -264,7 +277,7 @@ mod tests {
         let publish = |bytes: &[u8]| -> io::Result<()> {
             window.write_all_at(bytes, 4096)?;
             window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
-            root.commit_batch(&window)
+            commit(&root, &window)
         };
         let id = match writer
             .commit(Operation::Create {
@@ -382,7 +395,7 @@ mod tests {
         let window = Arc::new(tempfile::tempfile()?);
         window.write_all_at(writer.bytes(), 4096)?;
         window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
-        root.commit_batch(&window)?;
+        commit(&root, &window)?;
         assert_eq!(fs::read(root.target.join("target"))?, b"new");
         assert_eq!(fs::read(root.target.join("alias"))?, b"p");
         assert!(!root.target.join("source").exists());
@@ -405,7 +418,7 @@ mod tests {
                 .unwrap();
             let bytes = writer.bytes();
             let mut read = 0;
-            replica.advance(bytes.len(), |buf, offset| {
+            replica.advance(bytes.len(), 0, |buf, offset| {
                 assert_eq!(offset, start + read);
                 buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
                 read += buf.len();
@@ -436,7 +449,7 @@ mod tests {
                 let retired_slot = state.active.as_ref().unwrap().upper();
                 fs::rename(&retired_slot, retired_slot.with_file_name("unavailable"))?;
             }
-            root.commit_batch(&window)?;
+            commit(&root, &window)?;
             assert_eq!(fs::read_dir(&root.target)?.count(), i + 1);
             let mut state = root.cursor.lock().unwrap();
             assert_eq!(state.end, writer.bytes().len());
@@ -472,7 +485,7 @@ mod tests {
             window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)
         };
         append(b"first")?;
-        root.commit_batch(&window)?;
+        commit(&root, &window)?;
         let (release, gate) = mpsc::channel();
         {
             let mut state = root.cursor.lock().unwrap();
@@ -482,7 +495,7 @@ mod tests {
                 worker.join().unwrap()
             }));
         }
-        root.commit_batch(&window)?;
+        commit(&root, &window)?;
         assert!(root.cursor.lock().unwrap().refresh.is_some());
         append(b"next")?;
         let (started, entered) = mpsc::channel();
@@ -494,7 +507,7 @@ mod tests {
                     root.cleanup();
                     Ok(())
                 } else {
-                    root.commit_batch(&window)
+                    commit(&root, &window)
                 };
                 done.send(result).unwrap();
             });
@@ -521,7 +534,7 @@ mod tests {
         let publish = |bytes: &[u8]| -> io::Result<()> {
             window.write_all_at(bytes, 4096)?;
             window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
-            root.commit_batch(&window)
+            commit(&root, &window)
         };
         writer
             .commit(Operation::Mkdir {

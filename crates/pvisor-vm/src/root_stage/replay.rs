@@ -637,7 +637,7 @@ fn read_frames(
     cursor: &mut usize,
     end: usize,
     mut read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
-    mut apply: impl FnMut(&[u8]) -> io::Result<()>,
+    mut apply: impl FnMut(&[u8], usize) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut frame = Vec::new();
     while *cursor < end {
@@ -654,7 +654,7 @@ fn read_frames(
         frame.resize(length, 0);
         frame[..8].copy_from_slice(&head);
         read(&mut frame[8..], offset + 8)?;
-        apply(&frame)?;
+        apply(&frame, offset + length)?;
         *cursor += length;
     }
     Ok(())
