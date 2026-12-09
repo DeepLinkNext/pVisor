@@ -78,7 +78,10 @@ fn reject(stream: &mut UnixStream, message: &str) -> io::Result<()> {
 fn status(stream: &mut impl Read) -> io::Result<Option<io::Error>> {
     let mut byte = [0];
     stream.read_exact(&mut byte)?;
-    match byte[0] {
+    decode_status(byte[0], stream)
+}
+fn decode_status(byte: u8, stream: &mut impl Read) -> io::Result<Option<io::Error>> {
+    match byte {
         0 => Ok(None),
         1 => {
             let size = read_u32(stream)? as usize;
@@ -110,7 +113,14 @@ pub fn serve_shared(
     pool: Arc<Mutex<super::shared::SharedPool>>,
     max_references: usize,
 ) -> io::Result<()> {
-    serve_inner(stream, Owner::Shared(pool), max_references)
+    serve_inner(
+        stream,
+        Owner::Shared {
+            pool,
+            mapped_count: None,
+        },
+        max_references,
+    )
 }
 
 /// Serve immutable compressed objects to authorized Linux clients. Outstanding
@@ -128,7 +138,10 @@ pub fn serve_sealed(
 enum Owner {
     Compressed(Arc<Mutex<CompressedPool>>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Shared(Arc<Mutex<super::shared::SharedPool>>),
+    Shared {
+        pool: Arc<Mutex<super::shared::SharedPool>>,
+        mapped_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    },
     #[cfg(target_os = "linux")]
     Sealed(Arc<Mutex<super::sealed::SealedPool>>),
 }
@@ -215,7 +228,7 @@ impl Owner {
         match self {
             Self::Compressed(_) => false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(_) => true,
+            Self::Shared { .. } => true,
             #[cfg(target_os = "linux")]
             Self::Sealed(_) => false,
         }
@@ -237,7 +250,7 @@ impl Owner {
                 .intern(bytes)
                 .map(Reference::Compressed),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, .. } => {
                 // Duplicate publication is optional: on contention keep the VM's
                 // original page instead of queueing another scan behind the owner.
                 // No reference or slot has been created when this rejection returns.
@@ -294,7 +307,7 @@ impl Owner {
                 Ok(())
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, .. } => {
                 let mut pool = timed_pool_lock(pool, "collect")?;
                 if let Some(id) = id {
                     pool.collect_one(id)
@@ -316,7 +329,14 @@ impl Owner {
                 Ok((pool.encoded_bytes() as u64, pool.object_count() as u64))
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Shared(pool) => {
+            Self::Shared { pool, mapped_count } => {
+                if let Some(count) = mapped_count {
+                    if pool.is_poisoned() {
+                        return Err(io::Error::other("pool poisoned"));
+                    }
+                    let objects = count.load(std::sync::atomic::Ordering::Relaxed) as u64;
+                    return Ok((objects * super::shared::PAGE as u64, objects));
+                }
                 let pool = timed_pool_lock(pool, "stats")?;
                 Ok((pool.payload_bytes() as u64, pool.object_count() as u64))
             }
@@ -368,7 +388,7 @@ fn timed_pool_lock<'a, T>(
         operation,
     })
 }
-fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io::Result<()> {
+fn serve_inner(mut stream: UnixStream, mut pool: Owner, max_references: usize) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let peer = if pool.is_shared() || pool.is_sealed() {
         Some(super::shared::peer_pidfd(&stream)?)
@@ -463,11 +483,13 @@ fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io
                 }
                 MAPPING => {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if let Owner::Shared(owner) = &pool {
-                        let file = owner
-                            .lock()
-                            .map_err(|_| io::Error::other("pool poisoned"))?
-                            .readonly_file();
+                    if let Owner::Shared { pool, mapped_count } = &mut pool {
+                        let file = {
+                            let owner =
+                                pool.lock().map_err(|_| io::Error::other("pool poisoned"))?;
+                            *mapped_count = Some(owner.published_objects());
+                            owner.readonly_file()
+                        };
                         stream.write_all(&[0])?;
                         send_mapping_fd(&stream, file.as_raw_fd())?;
                         continue;
@@ -514,17 +536,18 @@ fn serve_inner(mut stream: UnixStream, pool: Owner, max_references: usize) -> io
                         .count() as u64;
                     let (payload, objects) = pool.stats()?;
                     let values = [payload, objects, references.len() as u64, cross_session];
-                    stream.write_all(&[0])?;
-                    for value in values {
-                        stream.write_all(&value.to_le_bytes())?;
+                    let mut reply = [0; 33];
+                    for (out, value) in reply[1..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+                        out.copy_from_slice(&value.to_le_bytes());
                     }
+                    stream.write_all(&reply)?;
                 }
                 _ => return Err(invalid("unknown pool operation")),
             }
         }
     })();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Owner::Shared(owner) = &pool {
+    if let Owner::Shared { pool: owner, .. } = &pool {
         // Only cleanup passes serialize here; this gate never blocks live RPCs.
         // Preserve one rotation's scope while releasing the shared pool between
         // bounded batches. Concurrent publication may evict candidates, but cannot
@@ -590,13 +613,14 @@ pub(crate) fn send_mapping_fd(stream: &UnixStream, fd: std::os::fd::RawFd) -> io
     Ok(())
 }
 
-/// Serialized RPCs. Transport/protocol failure permanently closes the session;
-/// a fully consumed rejection preserves all previously established references.
+/// Serialized RPCs. A rejected or wholly unsent optional publication leaves
+/// existing references usable. A transport failure mid-frame closes the session.
 pub struct PoolClient {
     stream: Option<UnixStream>,
     session: Arc<[u8; 16]>,
     timeout: Duration,
     shared_file: Option<Arc<std::fs::File>>,
+    defer_duplicates_until: Option<Instant>,
 }
 // One absolute deadline covers partial writes and trickling replies. Nonblocking
 // I/O plus poll avoids relying on per-syscall Unix socket timeout semantics.
@@ -604,22 +628,27 @@ struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
     started: Instant,
+    timeout: Duration,
     operation: Option<u8>,
     sent: usize,
     received: usize,
+    waited_for_owner: bool,
 }
 impl<'a> DeadlineStream<'a> {
     fn new(stream: &'a mut UnixStream, timeout: Duration) -> io::Result<Self> {
-        let deadline = Instant::now()
+        let started = Instant::now();
+        let deadline = started
             .checked_add(timeout)
             .ok_or_else(|| invalid("pool timeout overflow"))?;
         Ok(Self {
             stream,
             deadline,
-            started: Instant::now(),
+            started,
+            timeout,
             operation: None,
             sent: 0,
             received: 0,
+            waited_for_owner: false,
         })
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -690,6 +719,56 @@ impl<'a> DeadlineStream<'a> {
             }
             Ok(fd)
         })
+    }
+    fn allow_owner_grace(&mut self) -> io::Result<()> {
+        let limit = self
+            .timeout
+            .saturating_mul(6)
+            .min(Duration::from_secs(30))
+            .max(self.timeout);
+        self.deadline = self
+            .started
+            .checked_add(limit)
+            .ok_or_else(|| invalid("pool timeout overflow"))?;
+        self.waited_for_owner = true;
+        Ok(())
+    }
+
+    fn write_request(&mut self, frame: &[u8], physical_maintenance: bool) -> io::Result<()> {
+        match self.write_all(&frame[self.sent..]) {
+            Err(error)
+                if physical_maintenance
+                    && error.kind() == io::ErrorKind::TimedOut
+                    && (self.sent > 0 || self.operation == Some(RELEASE)) =>
+            {
+                self.allow_owner_grace()?;
+                self.write_all(&frame[self.sent..])
+            }
+            result => result,
+        }
+    }
+
+    // Only call after the entire request is on the wire. The owner may have
+    // changed reference counts already, so finish this reply on this socket.
+    fn reply_status(&mut self, physical_maintenance: bool) -> io::Result<Option<io::Error>> {
+        if !physical_maintenance {
+            return status(self);
+        }
+        let mut first = [0];
+        match self.read_exact(&mut first) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && !self.waited_for_owner => {
+                self.allow_owner_grace()?;
+                self.read_exact(&mut first)?;
+            }
+            result => result?,
+        }
+        if self.waited_for_owner {
+            self.deadline = Instant::now()
+                .checked_add(self.timeout)
+                .unwrap_or(self.deadline)
+                .min(self.deadline);
+        }
+        decode_status(first[0], self)
     }
     fn remaining(&self) -> io::Result<Duration> {
         self.deadline
@@ -777,6 +856,7 @@ impl PoolClient {
             session: Arc::new(session),
             timeout,
             shared_file: None,
+            defer_duplicates_until: None,
         })
     }
     fn exchange<T>(
@@ -792,7 +872,21 @@ impl PoolClient {
                 deadline.remaining()?;
                 Ok(result)
             });
+            if result.is_ok() && deadline.waited_for_owner {
+                self.defer_duplicates_until = Instant::now().checked_add(self.timeout);
+                eprintln!(
+                    "pvisor-pool-late-reply pid={} op={:?} elapsed_us={}",
+                    std::process::id(), deadline.operation, deadline.started.elapsed().as_micros()
+                );
+            }
             if let Err(error) = &result {
+                if deadline.operation == Some(PUT_DUPLICATE) && deadline.sent == 0
+                    && deadline.received == 0 && error.kind() == io::ErrorKind::TimedOut
+                {
+                    self.defer_duplicates_until = Instant::now().checked_add(self.timeout);
+                    eprintln!("pvisor-pool-deferred pid={} op=7 sent_bytes=0 elapsed_us={}", std::process::id(), deadline.started.elapsed().as_micros());
+                    return Ok(Err(io::Error::new(io::ErrorKind::WouldBlock, "duplicate page request was not sent")));
+                }
                 eprintln!("pvisor-pool-rpc-error pid={} op={:?} elapsed_us={} sent_bytes={} received_bytes={} error={error}",
                     std::process::id(), deadline.operation, deadline.started.elapsed().as_micros(), deadline.sent, deadline.received);
             }
@@ -816,12 +910,23 @@ impl PoolClient {
         if bytes.is_empty() || bytes.len() > BLOCK_BYTES {
             return Err(invalid("invalid pool input length"));
         }
+        if self.shared_file.is_some() && bytes.len() != super::shared::PAGE {
+            return Err(invalid("shared pool requires native pages"));
+        }
+        if duplicate
+            && self.stream.is_some()
+            && self
+                .defer_duplicates_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared pool cooling down",
+            ));
+        }
         let session = self.session.clone();
         let expected = identity(bytes);
         let shared_file = self.shared_file.clone();
-        if shared_file.is_some() && bytes.len() != super::shared::PAGE {
-            return Err(invalid("shared pool requires native pages"));
-        }
         self.exchange(|stream| {
             let operation = if duplicate {
                 PUT_DUPLICATE
@@ -834,8 +939,8 @@ impl PoolClient {
             frame.push(operation);
             frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             frame.extend_from_slice(bytes);
-            stream.write_all(&frame)?;
-            if let Some(error) = status(stream)? {
+            stream.write_request(&frame, duplicate)?;
+            if let Some(error) = stream.reply_status(duplicate)? {
                 // The complete rejection frame proves the connection is healthy.
                 return Ok(Err(io::Error::new(io::ErrorKind::WouldBlock, error)));
             }
@@ -961,19 +1066,23 @@ impl PoolClient {
     /// or intentionally discarded. Other PUTs of identical content remain valid.
     pub fn release(&mut self, object: RemoteObject) -> io::Result<()> {
         self.owns(&object)?;
+        let physical = self.shared_file.is_some();
         self.exchange(|stream| {
-            stream.write_all(&[RELEASE])?;
-            stream.write_all(&object.token.to_le_bytes())?;
-            Ok(match status(stream)? {
+            let mut frame = [0; 9];
+            frame[0] = RELEASE;
+            frame[1..].copy_from_slice(&object.token.to_le_bytes());
+            stream.write_request(&frame, physical)?;
+            Ok(match stream.reply_status(physical)? {
                 Some(error) => Err(error),
                 None => Ok(()),
             })
         })
     }
     pub fn stats(&mut self) -> io::Result<PoolStats> {
+        let physical = self.shared_file.is_some();
         self.exchange(|stream| {
             stream.write_all(&[STATS])?;
-            if let Some(error) = status(stream)? {
+            if let Some(error) = stream.reply_status(physical)? {
                 return Ok(Err(error));
             }
             Ok(Ok(PoolStats {
@@ -989,6 +1098,123 @@ impl PoolClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn unsent_duplicate_preserves_the_physical_session_under_socket_backpressure() {
+        use super::super::shared::{PAGE, SharedPool};
+        let pool = SharedPool::new(PAGE, 1).unwrap();
+        let (socket, mut server) = UnixStream::pair().unwrap();
+        server.write_all(MAGIC).unwrap();
+        server.write_all(&[9; 16]).unwrap();
+        let mut client = PoolClient::new(socket, Duration::from_millis(100)).unwrap();
+        client.shared_file = Some(pool.readonly_file());
+        let stream = client.stream.as_mut().unwrap();
+        let mut filled = 0;
+        for chunk in [&[0u8; 8192][..], &[0][..]] {
+            loop {
+                match stream.write(chunk) {
+                    Ok(n) if n > 0 => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    other => panic!("unexpected socket write: {other:?}"),
+                }
+            }
+        }
+        assert!(
+            matches!(client.put_duplicate(&[42; PAGE]), Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+        );
+        assert!(client.defer_duplicates_until.is_some());
+        let mut padding = vec![0; filled];
+        server.read_exact(&mut padding).unwrap();
+        assert!(padding.iter().all(|&byte| byte == 0));
+        let worker = std::thread::spawn(move || {
+            let mut op = [0];
+            server.read_exact(&mut op).unwrap();
+            assert_eq!(op, [STATS]);
+            server.write_all(&[0; 33]).unwrap();
+        });
+        assert_eq!(client.stats().unwrap().session_references, 0);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn partial_release_finishes_only_its_suffix_within_one_deadline() {
+        let (mut client, mut owner) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let timeout = Duration::from_millis(200);
+        let mut rpc = DeadlineStream::new(&mut client, timeout).unwrap();
+        let frame = [RELEASE, 9, 8, 7, 6, 5, 4, 3, 2];
+        rpc.write_all(&frame[..1]).unwrap();
+        // Model descheduling immediately after the opcode reached the socket.
+        rpc.deadline = Instant::now();
+        rpc.write_request(&frame, true).unwrap();
+        assert_eq!(rpc.sent, frame.len());
+        assert!(rpc.waited_for_owner);
+        assert_eq!(rpc.deadline, rpc.started + timeout * 6);
+        let mut actual = [0; 9];
+        owner.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, frame);
+        owner.write_all(&[0]).unwrap();
+        assert!(rpc.reply_status(true).unwrap().is_none());
+    }
+
+    #[test]
+    fn partial_publication_or_release_at_hard_deadline_closes_session() {
+        for op in [PUT_DUPLICATE, RELEASE] {
+            let (socket, mut owner) = UnixStream::pair().unwrap();
+            owner.write_all(MAGIC).unwrap();
+            owner.write_all(&[9; 16]).unwrap();
+            let mut client = PoolClient::new(socket, Duration::from_millis(100)).unwrap();
+            let result = client.exchange(|rpc| {
+                rpc.write_all(&[op])?;
+                rpc.started -= Duration::from_secs(2);
+                rpc.deadline = Instant::now();
+                rpc.write_request(&[op, 0], true)?;
+                Ok(Ok(()))
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(client.stream.is_none());
+            let mut wire = Vec::new();
+            owner.read_to_end(&mut wire).unwrap();
+            assert_eq!(wire, [op]);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mapped_stats_progress_while_owner_is_locked() {
+        use super::super::shared::{PAGE, SharedPool};
+        let pool = Arc::new(Mutex::new(SharedPool::new(PAGE * 2, 2).unwrap()));
+        let (socket, server) = UnixStream::pair().unwrap();
+        let owner = pool.clone();
+        let worker = std::thread::spawn(move || serve_shared(server, owner, 8));
+        let mut client = PoolClient::new(socket, Duration::from_secs(2)).unwrap();
+        client.enable_shared_mapping().unwrap();
+        let reference = client.put(&[7; PAGE]).unwrap();
+        {
+            let mut locked = pool.lock().unwrap();
+            let other = locked.intern(&[8; PAGE]).unwrap();
+            let both = client.stats().unwrap();
+            assert_eq!((both.objects, both.encoded_bytes), (2, 2 * PAGE as u64));
+            assert_eq!(
+                (both.session_references, both.cross_session_objects),
+                (1, 0)
+            );
+            let id = other.id();
+            drop(other);
+            locked.collect_one(id).unwrap();
+            let one = client.stats().unwrap();
+            assert_eq!((one.objects, one.encoded_bytes), (1, PAGE as u64));
+        }
+        client.release(reference).unwrap();
+        let empty = client.stats().unwrap();
+        assert_eq!(
+            (empty.objects, empty.encoded_bytes, empty.session_references),
+            (0, 0, 0)
+        );
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn busy_duplicate_rejects_without_poisoning_existing_reference() {
@@ -1022,6 +1248,110 @@ mod tests {
         drop(client);
         thread.join().unwrap().unwrap();
         assert_eq!(pool.lock().unwrap().object_count(), 0);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn physical_pool_consumes_delayed_replies_once_and_defers_new_duplicates() {
+        use super::super::shared::{PAGE, SharedPool};
+        let pool = Arc::new(Mutex::new(SharedPool::new(4 * PAGE, 4).unwrap()));
+        let (socket, server) = UnixStream::pair().unwrap();
+        let owner = std::thread::spawn(move || serve_shared(server, pool, 8));
+        let mut client = PoolClient::new(socket, Duration::from_secs(5)).unwrap();
+        client.enable_shared_mapping().unwrap();
+        let page = [17; PAGE];
+        let original = client.put(&page).unwrap();
+
+        // Relay the real owner's frames after mapping negotiation. Delay only
+        // replies: a resent PUT/RELEASE would appear as the next opcode.
+        let (socket, mut relay) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut upstream = client.stream.replace(socket).unwrap();
+        let timeout = Duration::from_millis(150);
+        client.timeout = timeout;
+        let worker = std::thread::spawn(move || {
+            upstream.set_nonblocking(false).unwrap();
+            for (op, request, response) in [
+                (PUT_DUPLICATE, 5 + PAGE, 53),
+                (RELEASE, 9, 1),
+                (STATS, 1, 33),
+            ] {
+                let mut frame = vec![0; request];
+                relay.read_exact(&mut frame).unwrap();
+                assert_eq!(frame[0], op);
+                upstream.write_all(&frame).unwrap();
+                let mut reply = vec![0; response];
+                upstream.read_exact(&mut reply).unwrap();
+                std::thread::sleep(timeout * 2);
+                relay.write_all(&reply).unwrap();
+            }
+            upstream.set_nonblocking(true).unwrap();
+            upstream
+        });
+        let duplicate = client.put_duplicate(&page).unwrap();
+        assert_eq!(duplicate.id(), original.id());
+        let mapping = client.shared_mapping(&duplicate).unwrap();
+        assert_eq!(
+            mapping.offset,
+            client.shared_mapping(&original).unwrap().offset
+        );
+        assert!(
+            matches!(client.put_duplicate(&page), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        client.release(duplicate).unwrap();
+        assert_eq!(client.stats().unwrap().session_references, 1);
+        client.stream = Some(worker.join().unwrap());
+        let mut restored = [0; PAGE];
+        client.restore(&original, &mut restored).unwrap();
+        assert_eq!(restored, page);
+        std::thread::sleep(timeout);
+        let next = client.put_duplicate(&page).unwrap();
+        client.release(next).unwrap();
+        client.release(original).unwrap();
+        assert_eq!(client.stats().unwrap().session_references, 0);
+        drop(client);
+        owner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn physical_pool_closes_on_silence_partial_reply_or_disconnect() {
+        use super::super::shared::{PAGE, SharedPool};
+        let pool = SharedPool::new(PAGE, 1).unwrap();
+        for (reply, expected) in [
+            (None, io::ErrorKind::UnexpectedEof),
+            (Some(&[][..]), io::ErrorKind::TimedOut),
+            (Some(&[0, 0][..]), io::ErrorKind::TimedOut),
+        ] {
+            let (socket, mut server) = UnixStream::pair().unwrap();
+            server.write_all(MAGIC).unwrap();
+            server.write_all(&[1; 16]).unwrap();
+            let timeout = Duration::from_millis(100);
+            let mut client = PoolClient::new(socket, timeout).unwrap();
+            client.shared_file = Some(pool.readonly_file());
+            let worker = std::thread::spawn(move || {
+                let mut op = [0];
+                server.read_exact(&mut op).unwrap();
+                assert_eq!(op, [STATS]);
+                if let Some(bytes) = reply {
+                    std::thread::sleep(timeout * 2);
+                    server.write_all(bytes).unwrap();
+                    // Hold the socket open. Only the client's deadline ends it.
+                    server
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    assert_eq!(server.read(&mut op).unwrap(), 0);
+                }
+            });
+            let start = Instant::now();
+            assert_eq!(client.stats().unwrap_err().kind(), expected);
+            if reply.is_some_and(|bytes| !bytes.is_empty()) {
+                // A late status byte cannot give a truncated frame the entire grace period.
+                assert!(start.elapsed() < timeout * 6);
+            }
+            assert!(client.stream.is_none());
+            worker.join().unwrap();
+        }
     }
 
     #[test]

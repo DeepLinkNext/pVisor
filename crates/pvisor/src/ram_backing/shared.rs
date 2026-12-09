@@ -10,7 +10,10 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{fs::FileExt, net::UnixStream},
     },
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -58,6 +61,7 @@ pub struct SharedPool {
     readonly: Arc<File>,
     mapping: ResidentMapping,
     objects: BTreeMap<ImageId, Arc<SharedObject>>,
+    published_objects: Arc<AtomicUsize>,
     candidates: BTreeMap<ImageId, [u8; 16]>,
     candidate_order: VecDeque<ImageId>,
     free: Vec<u64>,
@@ -135,6 +139,7 @@ impl SharedPool {
             readonly,
             mapping: ResidentMapping { address, len: size },
             objects: BTreeMap::new(),
+            published_objects: Arc::new(AtomicUsize::new(0)),
             candidates: BTreeMap::new(),
             candidate_order: VecDeque::new(),
             free: Vec::new(),
@@ -147,6 +152,9 @@ impl SharedPool {
     }
     pub fn object_count(&self) -> usize {
         self.objects.len()
+    }
+    pub(super) fn published_objects(&self) -> Arc<AtomicUsize> {
+        self.published_objects.clone()
     }
     pub fn payload_bytes(&self) -> usize {
         self.objects.len() * PAGE
@@ -249,6 +257,8 @@ impl SharedPool {
             file: self.readonly.clone(),
         });
         self.objects.insert(id, object.clone());
+        self.published_objects
+            .store(self.objects.len(), Ordering::Relaxed);
         Ok(object)
     }
     fn page(&self, offset: u64) -> &[u8] {
@@ -311,6 +321,8 @@ impl SharedPool {
             }
         }
         self.objects.remove(&id);
+        self.published_objects
+            .store(self.objects.len(), Ordering::Relaxed);
         self.free.push(offset);
         Ok(())
     }
