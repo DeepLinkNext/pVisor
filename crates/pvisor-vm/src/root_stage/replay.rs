@@ -326,6 +326,9 @@ impl StageTree {
     fn remove_name(&mut self, object: u64, directory: u64, name: &[u8]) {
         if let Some(names) = self.names.get_mut(&object) {
             names.remove(&(directory, OsStr::from_bytes(name).to_owned()));
+            if names.is_empty() {
+                self.names.remove(&object);
+            }
         }
     }
 
@@ -462,6 +465,11 @@ impl StageTree {
                 gid,
                 mode,
             } => {
+                // An open, unlinked guest inode has no attributes to materialize.
+                if !self.directories.contains_key(&(object + 1)) && !self.names.contains_key(object)
+                {
+                    return Ok(None);
+                }
                 self.guest_attrs.insert(*object, (*uid, *gid, *mode));
                 if let Some(permissions) = self.directory_modes.get_mut(&(object + 1)) {
                     *permissions = Permissions::from_mode(u32::from(*mode & 0o3777));

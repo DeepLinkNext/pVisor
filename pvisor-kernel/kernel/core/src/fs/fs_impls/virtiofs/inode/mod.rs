@@ -152,6 +152,23 @@ impl VirtioFsInode {
         )
     }
 
+    pub(super) fn new_image(
+        metadata: Metadata,
+        fs: Weak<VirtioFs>,
+        version: AttrVersion,
+    ) -> Arc<Self> {
+        Self::new(
+            FuseNodeId::new(metadata.ino),
+            FuseGeneration::new(0),
+            false,
+            metadata,
+            fs,
+            Duration::MAX,
+            Duration::MAX,
+            version,
+        )
+    }
+
     fn new(
         nodeid: FuseNodeId,
         generation: FuseGeneration,
@@ -445,7 +462,9 @@ impl Inode for VirtioFsInode {
         if let Some(stage) = fs.wal_stage() {
             return stage.lock().metadata(self.ino());
         }
-        self.revalidate_attr(None)?;
+        if fs.image().is_none() {
+            self.revalidate_attr(None)?;
+        }
         Ok(self.cached_metadata())
     }
 
@@ -532,7 +551,9 @@ impl Inode for VirtioFsInode {
     }
 
     fn set_atime(&self, _self_dentry: &Dentry, time: Duration) {
-        self.set_time(TimeField::Access, time);
+        if self.fs_ref().image().is_none() {
+            self.set_time(TimeField::Access, time);
+        }
     }
 
     fn mtime(&self) -> Duration {
@@ -568,6 +589,9 @@ impl Inode for VirtioFsInode {
         status_flags: StatusFlags,
     ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
         let fs = self.fs_ref();
+        if fs.image().is_some() {
+            return access_mode.is_writable().then(|| Err(Errno::EROFS.into()));
+        }
         if let Some(stage) = fs.wal_stage() {
             if self.type_ == InodeType::Dir {
                 // Use inode readdir and the per-fd VFS cursor.
@@ -606,6 +630,22 @@ impl Inode for VirtioFsInode {
             let stage = stage.lock();
             let inode = stage.lookup(self.ino(), name)?;
             let metadata = stage.metadata(inode.ino())?;
+            return Ok(LookupObservation::Present(inode, Some(metadata)));
+        }
+        if let Some(image) = fs.image() {
+            let Some(id) = image.lookup(self.ino(), name)? else {
+                return Ok(LookupObservation::AbsentUntil(Duration::MAX));
+            };
+            let ino = FuseNodeId::new(id);
+            let inode = fs.inode_cache().image_inode(ino, || {
+                let metadata = image.metadata(id, fs.container_device_id())?;
+                Ok(Self::new_image(
+                    metadata,
+                    Arc::downgrade(&fs),
+                    fs.session().bump_attr_version(),
+                ))
+            })?;
+            let metadata = inode.cached_metadata();
             return Ok(LookupObservation::Present(inode, Some(metadata)));
         }
         let (lookup_reply, request_attr_version) = fs.dir_index().lookup(self.nodeid(), name)?;
@@ -877,6 +917,11 @@ impl Inode for VirtioFsInode {
         if self.type_ == InodeType::Dir
             && let Some(stage) = self.fs_ref().wal_stage()
         {
+            if self.nodeid() == FUSE_ROOT_ID
+                && crate::process::Process::current().is_some_and(|p| p.pid() == 1)
+            {
+                return self.fs_ref().supervisor_drain();
+            }
             return stage.lock().sync_file();
         }
         let mut inner = self.inner.write();
@@ -896,6 +941,9 @@ impl Inode for VirtioFsInode {
     }
 
     fn revalidation_policy(&self) -> RevalidationPolicy {
+        if self.fs_ref().image().is_some() {
+            return RevalidationPolicy::empty();
+        }
         match self.type_ {
             InodeType::Dir => {
                 RevalidationPolicy::REVALIDATE_EXISTS | RevalidationPolicy::REVALIDATE_ABSENT
@@ -937,6 +985,9 @@ impl Inode for VirtioFsInode {
             return (current.ino() == child.ino()).then(|| stage.metadata(child.ino()).ok());
         }
         let child = child.downcast_ref::<VirtioFsInode>()?;
+        if fs.image().is_some() {
+            return Some(Some(child.cached_metadata()));
+        }
         child.revalidate_lookup(self.nodeid(), name).ok()
     }
 
@@ -945,10 +996,11 @@ impl Inode for VirtioFsInode {
             return false;
         };
         child.extension.is_empty()
-            && child
-                .entry_valid_until
-                .try_lock()
-                .is_some_and(|until| MonotonicCoarseClock::get().read_time() >= *until)
+            && (self.fs_ref().image().is_some()
+                || child
+                    .entry_valid_until
+                    .try_lock()
+                    .is_some_and(|until| MonotonicCoarseClock::get().read_time() >= *until))
             && child
                 .inner
                 .try_read()
@@ -963,8 +1015,7 @@ impl Inode for VirtioFsInode {
                 .lookup(self.ino(), name)
                 .is_err_and(|err| err.error() == Errno::ENOENT);
         }
-        // A plain ENOENT reply grants no validity interval.
-        false
+        fs.image().is_some()
     }
 
     fn read_link(&self) -> Result<SymbolicLink> {
@@ -973,7 +1024,11 @@ impl Inode for VirtioFsInode {
         }
 
         let fs = self.fs_ref();
-        let target = fs.session().readlink(self.nodeid())?;
+        let target = if let Some(image) = fs.image() {
+            image.symlink(self.ino())?
+        } else {
+            fs.session().readlink(self.nodeid())?
+        };
 
         Ok(SymbolicLink::Plain(target))
     }
@@ -997,6 +1052,9 @@ impl FileOps for VirtioFsInode {
             );
         }
 
+        if self.fs_ref().image().is_some() {
+            return self.read_inode_pages(offset, core::slice::from_mut(writer));
+        }
         if self.public_image_file && (status_flags - StatusFlags::O_NOATIME).is_empty() {
             if offset >= self.size() || writer.avail() == 0 {
                 return Ok(0);
@@ -1048,13 +1106,17 @@ impl FileOps for VirtioFsInode {
         if let Some(stage) = fs.wal_stage() {
             return stage.lock().readdir(self.ino(), offset, visitor);
         }
+        if let Some(image) = fs.image() {
+            return image.readdir(self.ino(), offset, visitor);
+        }
         let handle = self.open_directory_for_read()?;
         self.readdir(&handle, offset, visitor, false)
             .map(|(advance, _)| advance)
     }
 
     fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
-        if !self.fs_ref().session().supports_image_dir_eof() {
+        let fs = self.fs_ref();
+        if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
             return read_dir_to_end(|offset| {
                 self.readdir_at(offset, visitor)
                     .map(|advance| (advance, false))

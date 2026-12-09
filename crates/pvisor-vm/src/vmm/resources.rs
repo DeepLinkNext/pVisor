@@ -124,9 +124,13 @@ pub enum VsockConfig {
 pub(crate) const WAL_STAGE_TAG: &str = "pvisor-wal-stage";
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub(crate) const WAL_LOWER_TAG: &str = "pvisor-root-lower";
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub(crate) struct RootWal {
     pub(crate) window: Arc<File>,
     pub(crate) stage: Arc<crate::root_stage::RootStage>,
+    pub(crate) image: Option<pvisor_overlay_core::backend::MappedImage>,
 }
 
 /// A data structure that encapsulates the device configurations
@@ -389,7 +393,7 @@ mod tests {
     use crate::vmm::resources::VmResources;
     use crate::vmm::vmm_config::kernel_cmdline::KernelCmdlineConfig;
     use crate::vmm::vmm_config::machine_config::{CpuFeaturesTemplate, VmConfig, VmConfigError};
-    use crate::vmm::vmm_config::vsock::tests::{default_config, TempSockFile};
+    use crate::vmm::vmm_config::vsock::tests::{TempSockFile, default_config};
     use crate::vmm::vstate::VcpuConfig;
 
     fn default_kernel_cmdline() -> KernelCmdlineConfig {

@@ -343,7 +343,7 @@ impl<B: Backend> Builder<B> {
         )
     ))]
     fn prepare_root_stage(&mut self) -> io::Result<()> {
-        use crate::vmm::resources::{RootWal, WAL_STAGE_TAG};
+        use crate::vmm::resources::{RootWal, WAL_LOWER_TAG, WAL_STAGE_TAG};
         use rand::TryRngCore;
         use std::{
             fs,
@@ -364,7 +364,7 @@ impl<B: Backend> Builder<B> {
                 .resources
                 .fs
                 .iter()
-                .any(|f| matches!(f.fs_id.as_str(), WAL_STAGE_TAG | "pvisor-root-lower"))
+                .any(|f| matches!(f.fs_id.as_str(), WAL_STAGE_TAG | WAL_LOWER_TAG))
         {
             return Ok(());
         }
@@ -474,6 +474,17 @@ impl<B: Backend> Builder<B> {
                 }
             }
         }
+        let image = if cfg!(pvisor_mapped_image_lower)
+            && lowers.len() == 1
+            && cfg.excluded_paths.is_empty()
+        {
+            pvisor_overlay_core::backend::stable_namespace(&lowers[0])?
+                .map(|lease| lease.mapped_image())
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         let scratch = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".pvisor-root-wal-")
@@ -495,7 +506,7 @@ impl<B: Backend> Builder<B> {
         fs::create_dir(&upper)?;
         fs::create_dir(&work)?;
         let mut lower = self.resources.fs[index].clone();
-        lower.fs_id = "pvisor-root-lower".into();
+        lower.fs_id = WAL_LOWER_TAG.into();
         lower.read_only = true;
         lower.virtual_entries.clear();
         let Some(OverlaySource::Config(cfg)) = &mut lower.overlay else {
@@ -540,6 +551,7 @@ impl<B: Backend> Builder<B> {
         self.resources.root_wal = Some(RootWal {
             window,
             stage: Arc::new(stage),
+            image,
         });
         Ok(())
     }
@@ -629,6 +641,9 @@ impl<B: Backend> Builder<B> {
                 " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint"
             )
             .unwrap();
+            if let Some(image) = &wal.image {
+                write!(prolog, " pvisor_image_index={}", image.len).unwrap();
+            }
         }
         if self.resources.rust_native_kernel {
             let prolog = command.prolog.get_or_insert_with(String::new);
@@ -1484,7 +1499,12 @@ mod contract_tests {
     #[case::periodic_override(1, Some("0"), None, "")]
     #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
     #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
-    #[case::explicit_tickless(1, Some("1"), Some("1"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::explicit_tickless(
+        1,
+        Some("1"),
+        Some("1"),
+        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
+    )]
     #[case::smp_default(2, None, None, " pvisor_wall_deadline=1")]
     #[case::four_vcpu_default(4, None, None, " pvisor_wall_deadline=1")]
     #[case::smp_periodic_override(4, Some("0"), None, "")]
@@ -1505,7 +1525,11 @@ mod contract_tests {
             ""
         };
         assert_eq!(
-            native_timer_args(vcpus, tickless.map(OsStr::new), wall_deadline.map(OsStr::new)),
+            native_timer_args(
+                vcpus,
+                tickless.map(OsStr::new),
+                wall_deadline.map(OsStr::new)
+            ),
             expected
         );
     }
@@ -1546,11 +1570,13 @@ mod contract_tests {
     #[test]
     fn custom_init_preserves_the_explicit_empty_legacy_command_contract() {
         let result = command_line::<<NativeBackend as Backend>::Arch>(&command()).unwrap();
-        assert!(result
-            .prolog
-            .as_deref()
-            .unwrap()
-            .ends_with(" init=/init.pvisor"));
+        assert!(
+            result
+                .prolog
+                .as_deref()
+                .unwrap()
+                .ends_with(" init=/init.pvisor")
+        );
         assert_eq!(
             result.krun_env.as_deref(),
             Some(" KRUN_INIT=/payload KRUN_WORKDIR=/   ")

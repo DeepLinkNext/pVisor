@@ -180,20 +180,20 @@ impl SharedReader {
     pub(in crate::image::cache) fn read(
         &self,
         image: &str,
-        node: &super::super::backend::Node,
+        object: super::super::backend::ContentObject<'_>,
         offset: u64,
         length: usize,
         sink: &mut dyn Write,
     ) -> io::Result<Option<usize>> {
         let block_size = u64::from(MAX_READ);
         let base = offset / block_size * block_size;
-        let len = (node.attr.size - base).min(block_size);
-        let key = (node.attr.ino, base);
+        let len = (object.size - base).min(block_size);
+        let key = (object.inode, base);
         let file = self.files.lock().unwrap().get(&key).cloned();
         let file = match file {
             Some(file) => file,
             None => {
-                let Ok(file) = self.open(image, &node.path, base, len) else {
+                let Ok(file) = self.open(image, object.path, base, len) else {
                     return Ok(None);
                 };
                 let file = Arc::new(file);

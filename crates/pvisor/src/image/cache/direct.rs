@@ -31,6 +31,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod guest_image;
+
 const DESCRIPTOR: &str = "backend.json";
 const PREFIX: &str = ".pvisor-direct-image-";
 
@@ -227,6 +229,9 @@ impl Projection {
 }
 
 impl ReadOnlyBackend for Projection {
+    fn mapped_image(&self) -> io::Result<Option<pvisor_overlay_core::backend::MappedImage>> {
+        guest_image::open(&mut *self.source()?).map_err(io_error)
+    }
     fn prepare_metadata(&self, relative: &Path) -> io::Result<()> {
         self.project(relative).map(|_| ())
     }

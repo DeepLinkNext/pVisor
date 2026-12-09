@@ -495,6 +495,8 @@ impl KvmContext {
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     fd: VmFd,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    image_index: Option<vm_memory::mmap::MmapRegion>,
     next_mem_slot: u32,
 
     // X86 specific fields.
@@ -554,6 +556,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             supported_cpuid,
@@ -592,6 +596,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -636,6 +642,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -655,6 +663,27 @@ impl Vm {
     #[cfg(target_arch = "x86_64")]
     pub fn supported_msrs(&self) -> &MsrList {
         &self.supported_msrs
+    }
+
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub(crate) fn map_readonly_index(
+        &mut self,
+        start: u64,
+        index: vm_memory::mmap::MmapRegion,
+    ) -> Result<()> {
+        assert!(self.image_index.is_none());
+        let mapping = kvm_userspace_memory_region {
+            slot: self.next_mem_slot,
+            flags: kvm_bindings::KVM_MEM_READONLY,
+            guest_phys_addr: start,
+            memory_size: index.size() as u64,
+            userspace_addr: index.as_ptr() as u64,
+        };
+        // SAFETY: index outlives the VM fd and its registered slot.
+        unsafe { self.fd.set_user_memory_region(mapping) }.map_err(Error::SetUserMemoryRegion)?;
+        self.next_mem_slot += 1;
+        self.image_index = Some(index);
+        Ok(())
     }
 
     /// Protects a complete DAX window before any vCPU starts running.

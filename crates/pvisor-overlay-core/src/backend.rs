@@ -78,7 +78,34 @@ impl UnixIdentity {
     }
 }
 
+/// Content reader for the object IDs exported in a mapped image index.
+pub trait ImageObjects: Send + Sync {
+    /// Read up to size bytes of one regular object from this pinned revision.
+    fn read(
+        &self,
+        object: u64,
+        offset: u64,
+        size: u32,
+        sink: &mut dyn io::Write,
+    ) -> io::Result<usize>;
+}
+
+/// Immutable, page-padded index and the corresponding verified data reader.
+pub struct MappedImage {
+    /// Read-only descriptor for an immutable index starting at offset zero.
+    pub index: Arc<fs::File>,
+    /// Page-aligned bytes to expose to the guest. Host-only data may follow.
+    pub len: usize,
+    /// Retains the pinned backing and interprets this index's object IDs.
+    pub objects: Arc<dyn ImageObjects>,
+}
+
 pub trait ReadOnlyBackend: Send + Sync {
+    /// Export the complete pinned logical namespace, if representable.
+    fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
+        Ok(None)
+    }
+
     /// Populate only native metadata for a checked relative path.
     fn prepare_metadata(&self, relative: &Path) -> io::Result<()>;
     fn prepare_directory(&self, relative: &Path) -> io::Result<()>;
@@ -245,6 +272,11 @@ pub struct StableContentIdentity {
 }
 
 impl StableNamespaceLease {
+    /// Export only through the backend of this exact stable root.
+    pub fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
+        self.attachment.backend.mapped_image()
+    }
+
     pub(crate) fn directory_entries_at(
         &self,
         path: &Path,

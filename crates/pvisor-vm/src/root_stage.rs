@@ -183,7 +183,7 @@ mod tests {
         root.commit_batch(window, window.metadata()?.len().saturating_sub(4096))
     }
 
-    fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
+    pub(super) fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
         let scratch = tempfile::tempdir_in(temp.path())?;
         let base = scratch.path().join("wal");

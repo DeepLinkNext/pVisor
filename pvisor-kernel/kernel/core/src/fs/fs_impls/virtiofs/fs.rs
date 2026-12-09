@@ -4,6 +4,8 @@
 //!
 //! This module defines the filesystem type and objects for virtio-fs.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use aster_fuse::{
     EntryReply, FUSE_ROOT_ID, FuseFileHandle, FuseNodeId, GetattrFlags, GetattrOperation,
     GetattrReq, Kstatfs, StatfsOperation,
@@ -14,8 +16,10 @@ use device_id::DeviceId;
 use super::{
     data_object::LowerObjects,
     dir_index::DirIndex,
+    image_index::ImageIndex,
     inode::{InodeCache, VirtioFsInode},
     wal_stage::{self, WalStage},
+    wal_stream::Journal,
 };
 use crate::{
     fs::{
@@ -83,15 +87,21 @@ impl FsType for VirtioFsType {
 pub(super) struct VirtioFs {
     sb: SuperBlock,
     root: Arc<VirtioFsInode>,
+    image: Option<ImageIndex>,
     tag: String,
     session: Arc<FuseSession>,
     dir_index: DirIndex,
     inode_cache: InodeCache,
     lower_objects: spin::Once<Mutex<LowerObjects>>,
-    wal_stage: spin::Once<Mutex<WalStage>>,
-    wal_commit: Mutex<()>,
+    wal: spin::Once<WalMount>,
     pending_forgets: Mutex<PendingForgets>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
+}
+
+struct WalMount {
+    stage: Mutex<WalStage>,
+    journal: Arc<Journal>,
+    supervisor_drains: AtomicBool,
 }
 
 type ForgetEntries = Vec<(FuseNodeId, u64)>;
@@ -121,6 +131,7 @@ impl PendingForgets {
 
 impl VirtioFs {
     fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
+        let image = ImageIndex::mount(&tag)?;
         let wal_config = (tag == wal_stage::TAG).then(wal_stage::config).flatten();
         let session = FuseSession::new(device, wal_config.is_some())
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
@@ -128,53 +139,82 @@ impl VirtioFs {
         let anon_device_id =
             AnonDeviceId::acquire().expect("no device ID is available for virtiofs");
         let container_dev_id = anon_device_id.id();
-        let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
-
-        // TODO: Update the super block fields based on `statfs` reply.
-        // For now, we set only the fields required by VFS when mounting the filesystem.
-        // No update is made for these fields later.
-        let sb = SuperBlock::from((container_dev_id, statfs));
-
-        let root_attr = session.do_fuse_op(
-            FUSE_ROOT_ID,
-            GetattrOperation::new(GetattrReq::new(
-                GetattrFlags::empty(),
-                FuseFileHandle::new(0),
-            )),
-        )?;
+        let (sb, image_root, root_attr) = if let Some(image) = &image {
+            let mut sb = SuperBlock::new(VIRTIOFS_MAGIC, BLOCK_SIZE, NAME_MAX, container_dev_id);
+            sb.files = image.nodes();
+            (sb, Some(image.metadata(1, container_dev_id)?), None)
+        } else {
+            let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
+            let attr = session.do_fuse_op(
+                FUSE_ROOT_ID,
+                GetattrOperation::new(GetattrReq::new(
+                    GetattrFlags::empty(),
+                    FuseFileHandle::new(0),
+                )),
+            )?;
+            (
+                SuperBlock::from((container_dev_id, statfs)),
+                None,
+                Some(attr),
+            )
+        };
 
         let fs = Arc::new_cyclic(|weak_fs| {
-            let root = VirtioFsInode::new_root(
-                root_attr,
-                weak_fs.clone(),
-                container_dev_id,
-                session.bump_attr_version(),
-            );
+            let root = if let Some(metadata) = image_root {
+                VirtioFsInode::new_image(metadata, weak_fs.clone(), session.bump_attr_version())
+            } else {
+                VirtioFsInode::new_root(
+                    root_attr.unwrap(),
+                    weak_fs.clone(),
+                    container_dev_id,
+                    session.bump_attr_version(),
+                )
+            };
             let inode_cache = InodeCache::new(&root);
 
             Self {
                 sb,
                 root,
+                image,
                 tag,
                 dir_index: DirIndex::new(session.clone()),
                 session,
                 inode_cache,
                 lower_objects: spin::Once::new(),
-                wal_stage: spin::Once::new(),
-                wal_commit: Mutex::new(()),
+                wal: spin::Once::new(),
                 pending_forgets: Mutex::new(PendingForgets::default()),
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
         });
         if let Some(config) = wal_config {
             let stage = WalStage::load(&fs, &fs.root, config)?;
-            fs.wal_stage.call_once(|| Mutex::new(stage));
+            fs.wal.call_once(|| WalMount {
+                journal: stage.idle_pages.journal.clone(),
+                stage: Mutex::new(stage),
+                supervisor_drains: AtomicBool::new(false),
+            });
         }
         Ok(fs)
     }
 
+    // PID 1 retains this mount across chroot. Older supervisors use blocking syncfs.
+    pub(super) fn supervisor_drain(&self) -> Result<()> {
+        let wal = self.wal.get().ok_or(Errno::ENODEV)?;
+        let end = {
+            let _stage = wal.stage.lock();
+            wal.journal.submit()
+        };
+        wal.journal.wait(end)?;
+        wal.supervisor_drains.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
-        self.wal_stage.get()
+        self.wal.get().map(|wal| &wal.stage)
+    }
+
+    pub(super) fn image(&self) -> Option<&ImageIndex> {
+        self.image.as_ref()
     }
 
     pub(super) fn session(&self) -> &Arc<FuseSession> {
@@ -274,12 +314,15 @@ impl FileSystem for VirtioFs {
     }
 
     fn sync(&self) -> Result<()> {
-        if let Some(stage) = self.wal_stage() {
-            // Keep this cursor published until the host acknowledges it. New writes can
-            // append beyond that prefix while the host is replaying it.
-            let _commit = self.wal_commit.lock();
-            stage.lock().publish_batch()?;
-            return self.session.syncfs().map_err(Error::from);
+        if let Some(wal) = self.wal.get() {
+            let end = wal.journal.submit();
+            if !wal.supervisor_drains.load(Ordering::Acquire) {
+                wal.journal.wait(end)?;
+            }
+            return Ok(());
+        }
+        if self.image.is_some() {
+            return Ok(());
         }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not

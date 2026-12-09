@@ -31,8 +31,6 @@ impl From<Error> for WireError {
 pub struct Writer {
     view: Namespace,
     bytes: Vec<u8>,
-    #[cfg(test)]
-    published: usize,
     capacity: usize,
 }
 
@@ -41,8 +39,6 @@ impl Writer {
         Self {
             view,
             bytes: Vec::new(),
-            #[cfg(test)]
-            published: 0,
             capacity,
         }
     }
@@ -69,37 +65,13 @@ impl Writer {
     ) -> Result<Outcome, E> {
         drop(self.view.drain_records());
         self.bytes.clear();
-        self.append(operation, |writer| stage(&writer.bytes))
-    }
-
-    /// Publish the encoded transaction after admission, before mutating the namespace.
-    #[cfg(test)]
-    pub fn commit_with<E: From<WireError>>(
-        &mut self,
-        operation: Operation,
-        publish: impl FnOnce(usize, &[u8]) -> Result<(), E>,
-    ) -> Result<Outcome, E> {
-        self.append(operation, |writer| writer.checkpoint(publish))
-    }
-
-    /// Publish all admitted frames since the last successful checkpoint as one prefix.
-    #[cfg(test)]
-    pub fn checkpoint<E>(
-        &mut self,
-        publish: impl FnOnce(usize, &[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let pending = &self.bytes[self.published..];
-        if !pending.is_empty() {
-            publish(self.published, pending)?;
-            self.published = self.bytes.len();
-        }
-        Ok(())
+        self.append(operation, stage)
     }
 
     fn append<E: From<WireError>>(
         &mut self,
         operation: Operation,
-        before_apply: impl FnOnce(&mut Self) -> Result<(), E>,
+        before_apply: impl FnOnce(&[u8]) -> Result<(), E>,
     ) -> Result<Outcome, E> {
         let outcome = self.view.outcome(&operation).map_err(WireError::from)?;
         if outcome == Outcome::NoChange {
@@ -116,7 +88,7 @@ impl Writer {
         self.view.reserve().map_err(WireError::from)?;
         let result = encode(&record, &mut self.bytes, self.capacity)
             .map_err(E::from)
-            .and_then(|()| before_apply(self));
+            .and_then(|()| before_apply(&self.bytes[start..]));
         if let Err(error) = result {
             self.bytes.truncate(start);
             return Err(error);
@@ -646,6 +618,7 @@ mod tests {
             Err(WireError::Capacity)
         );
         assert_eq!(writer.view().record_count(), 0);
+        assert!(writer.bytes().is_empty());
         assert_eq!(writer.view().lookup(1, b"source"), Ok(Some(10)));
 
         let mut log = Vec::new();
@@ -833,77 +806,61 @@ mod tests {
     }
 
     #[test]
-    fn failed_publish_does_not_change_the_namespace_or_advance_sequence() {
-        let mut guest = Writer::new(baseline(), MAX_FRAME);
-        assert_eq!(
-            guest.commit_with(rename(), |_, _| Err(WireError::Invalid)),
-            Err(WireError::Invalid)
-        );
-        assert!(guest.view().records().is_empty());
-        assert!(guest.bytes().is_empty());
-        assert_eq!(guest.view().lookup(1, b"source"), Ok(Some(10)));
-        guest.commit(rename()).unwrap();
-        assert_eq!(guest.view().records()[0].sequence, 0);
-    }
-
-    #[test]
-    fn checkpoints_batch_frames_and_retry_only_the_unpublished_tail() {
+    fn streamed_batches_replay_only_the_new_prefix_and_retry_a_rejected_frame() {
         let mut guest = Writer::new(baseline(), MAX_FRAME);
         let mut host = baseline();
         let mut cursor = 0;
-        let mut window = Vec::new();
-        let idle = |_, _: &[u8]| -> Result<(), WireError> { panic!("empty publication") };
-        guest.checkpoint(idle).unwrap();
-        guest.commit(rename()).unwrap();
+        let mut prefix = Vec::new();
+        let mut append = |frame: &[u8]| {
+            prefix.extend_from_slice(frame);
+            Ok::<_, WireError>(())
+        };
+        guest.commit_stream(rename(), &mut append).unwrap();
         guest
-            .commit(Operation::Create {
-                directory: 1,
-                name: b"next".to_vec(),
-                mode: 0o600,
-                owner: None,
-            })
+            .commit_stream(
+                Operation::Create {
+                    directory: 1,
+                    name: b"next".to_vec(),
+                    mode: 0o600,
+                    owner: None,
+                },
+                append,
+            )
             .unwrap();
         assert_eq!(guest.view().lookup(2, b"target"), Ok(Some(10)));
         assert_eq!(host.lookup(2, b"target"), Ok(Some(20)));
-        guest
-            .checkpoint(|offset, frames| {
-                assert_eq!(offset, 0);
-                window.extend_from_slice(frames);
-                Ok::<_, WireError>(())
-            })
-            .unwrap();
-        replay_prefix(&mut host, &window, &mut cursor).unwrap();
-        assert_eq!(host.records(), guest.view().records());
-        assert_eq!(host.records().len(), 2);
+        replay_prefix(&mut host, &prefix, &mut cursor).unwrap();
+        assert_eq!(cursor, prefix.len());
+        assert_eq!(host.lookup(2, b"target"), Ok(Some(10)));
+        assert_eq!(host.lookup(1, b"next"), Ok(Some(21)));
+        assert_eq!(host.record_count(), 2);
 
         guest
-            .commit(Operation::Unlink {
-                directory: 1,
-                name: b"next".to_vec(),
-            })
+            .commit_stream(
+                Operation::Unlink {
+                    directory: 1,
+                    name: b"next".to_vec(),
+                },
+                |frame| {
+                    prefix.extend_from_slice(frame);
+                    Ok::<_, WireError>(())
+                },
+            )
             .unwrap();
-        let mut failed_tail = Vec::new();
+        let previous_end = cursor;
         assert_eq!(
-            guest.checkpoint(|offset, frames| {
-                assert_eq!(offset, cursor);
-                failed_tail.extend_from_slice(frames);
-                Err(WireError::Invalid)
-            }),
-            Err(WireError::Invalid)
+            replay_prefix(&mut host, &prefix[..prefix.len() - 1], &mut cursor),
+            Err(WireError::Truncated),
         );
+        assert_eq!(cursor, previous_end);
+        assert_eq!(host.record_count(), 2);
         assert_eq!(host.lookup(1, b"next"), Ok(Some(21)));
         assert_eq!(guest.view().lookup(1, b"next"), Ok(None));
-        guest
-            .checkpoint(|offset, frames| {
-                assert_eq!(offset, cursor);
-                assert_eq!(frames, failed_tail);
-                window.extend_from_slice(frames);
-                Ok::<_, WireError>(())
-            })
-            .unwrap();
-        guest.checkpoint(idle).unwrap();
-        replay_prefix(&mut host, &window, &mut cursor).unwrap();
-        assert_eq!(host.records(), guest.view().records());
+
+        replay_prefix(&mut host, &prefix, &mut cursor).unwrap();
+        assert_eq!(cursor, prefix.len());
+        assert_eq!(host.record_count(), guest.view().record_count());
+        assert_eq!(host.lookup(1, b"next"), Ok(None));
     }
 
     #[test]

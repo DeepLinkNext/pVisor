@@ -1,0 +1,299 @@
+use anyhow::ensure;
+use bincode::{Decode, Encode};
+use pvisor_overlay_core::backend::{FileType, ImageObjects, MappedImage};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::UNIX_EPOCH,
+};
+
+use super::{ContentReader, RemoteFs, io_error};
+use crate::image::cache::{backend::ContentObject, protocol::hash};
+
+// The guest reader is in fs/fs_impls/virtiofs/image_index.rs.
+const MAGIC: &[u8; 8] = b"PVIMETA1";
+const RECORD_BYTES: usize = 64;
+const DIRENT_BYTES: usize = 12;
+const ALIGNMENT: usize = 16 * 1024;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct Objects {
+    reader: Arc<ContentReader>,
+    entries: Vec<Option<Object>>,
+    cache: Option<PathBuf>,
+}
+
+#[derive(Decode, Encode)]
+struct Object {
+    inode: u64,
+    size: u64,
+    path: Vec<u8>,
+}
+
+impl ImageObjects for Objects {
+    fn read(&self, object: u64, offset: u64, size: u32, sink: &mut dyn Write) -> io::Result<usize> {
+        let entry = usize::try_from(object)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|index| self.entries.get(index))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        let cache = self
+            .cache
+            .as_ref()
+            .map(|root| root.join(&hash(&entry.path)[7..]));
+        self.reader
+            .read_object(
+                ContentObject {
+                    inode: entry.inode,
+                    size: entry.size,
+                    path: &entry.path,
+                    cache: cache.as_deref(),
+                },
+                offset,
+                size,
+                sink,
+            )
+            .map_err(io_error)
+    }
+}
+
+struct Record {
+    parent: u32,
+    start: u32,
+    count: u32,
+}
+
+pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>> {
+    if !source.digest.starts_with("pvisor-image-pack:v1:") {
+        return Ok(None);
+    }
+
+    // Local pools share the cache directory across all pack revisions.
+    let revision = hash(source.digest.as_bytes());
+    let path = source
+        .cache
+        .join(format!("guest-index-v1-{}", &revision[7..]));
+    match open_cached(&path, source) {
+        Ok(Some(image)) => return Ok(Some(image)),
+        Ok(None) => {}
+        Err(error) => crate::diagnostics::diagnostic(format_args!(
+            "pVisor image: rebuilding invalid cached guest index: {error:#}"
+        )),
+    }
+    fs::create_dir_all(&source.cache)?;
+    let Some((file, len, entries)) = build(source)? else {
+        return Ok(None);
+    };
+    let index = open_read_only(file.path())?;
+    file.persist(path)?;
+    Ok(Some(mapped(source, index, len, entries)))
+}
+
+fn open_read_only(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn open_cached(path: &Path, source: &RemoteFs) -> anyhow::Result<Option<MappedImage>> {
+    let mut index = match open_read_only(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = index.metadata()?;
+    // SAFETY: geteuid has no parameters or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o277 == 0,
+        "unsafe cached guest image index"
+    );
+    ensure!(
+        metadata.len() >= ALIGNMENT as u64 + 8 && metadata.len() <= 2 * MAX_BYTES as u64 + 8,
+        "invalid cached guest image index size"
+    );
+    let mut header = [0; 16];
+    index.read_exact(&mut header)?;
+    ensure!(&header[..8] == MAGIC, "invalid cached image index format");
+    let count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    index.seek(SeekFrom::End(-8))?;
+    let mut len = [0; 8];
+    index.read_exact(&mut len)?;
+    let len = usize::try_from(u64::from_le_bytes(len))?;
+    ensure!(
+        (ALIGNMENT..=MAX_BYTES).contains(&len)
+            && len.is_multiple_of(ALIGNMENT)
+            && len as u64 + 8 < metadata.len()
+            && count > 0
+            && 16 + count * RECORD_BYTES <= len,
+        "invalid cached image index layout"
+    );
+    index.seek(SeekFrom::Start(len as u64))?;
+    let mut table = Vec::new();
+    (&mut index)
+        .take(metadata.len() - len as u64 - 8)
+        .read_to_end(&mut table)?;
+    let config = bincode::config::standard().with_limit::<MAX_BYTES>();
+    let ((revision, entries), consumed): ((String, Vec<Option<Object>>), _) =
+        bincode::decode_from_slice(&table, config)?;
+    ensure!(
+        revision == source.digest && entries.len() == count && consumed == table.len(),
+        "invalid image object table"
+    );
+    Ok(Some(mapped(source, index, len, entries)))
+}
+
+fn mapped(source: &RemoteFs, index: File, len: usize, entries: Vec<Option<Object>>) -> MappedImage {
+    MappedImage {
+        index: Arc::new(index),
+        len,
+        objects: Arc::new(Objects {
+            reader: source.reader.clone(),
+            entries,
+            cache: (!source.client.is_local_pool()).then(|| source.cache.clone()),
+        }),
+    }
+}
+
+fn build(
+    source: &mut RemoteFs,
+) -> anyhow::Result<Option<(tempfile::NamedTempFile, usize, Vec<Option<Object>>)>> {
+    let mut nodes = vec![source.node(1)?.clone()];
+    let mut records = vec![Record {
+        parent: 1,
+        start: 0,
+        count: 0,
+    }];
+    let mut aliases = HashMap::from([(nodes[0].object_id, 1u32)]);
+    let mut dirents = Vec::new();
+    let mut strings = Vec::new();
+    let mut position = 0;
+    while position < nodes.len() {
+        let node = &nodes[position];
+        if node.attr.kind == FileType::Directory {
+            let available = (MAX_BYTES - dirents.len()) / DIRENT_BYTES;
+            let Some(mut children) = source.guest_children(node, available)? else {
+                return Ok(None);
+            };
+            children
+                .sort_unstable_by(|(left, _), (right, _)| left.as_bytes().cmp(right.as_bytes()));
+            records[position].start = u32::try_from(dirents.len() / DIRENT_BYTES)?;
+            records[position].count = u32::try_from(children.len())?;
+            for (name, child) in children {
+                let name = name.as_bytes();
+                if name.len() > 255
+                    || std::str::from_utf8(name).is_err()
+                    || !matches!(
+                        child.attr.kind,
+                        FileType::Directory | FileType::RegularFile | FileType::Symlink
+                    )
+                {
+                    return Ok(None);
+                }
+                let id = if let Some(id) = aliases.get(&child.object_id) {
+                    if child.attr.kind == FileType::Directory {
+                        return Ok(None);
+                    }
+                    *id
+                } else {
+                    let id = u32::try_from(nodes.len() + 1)?;
+                    aliases.insert(child.object_id, id);
+                    nodes.push(child);
+                    records.push(Record {
+                        parent: u32::try_from(position + 1)?,
+                        start: 0,
+                        count: 0,
+                    });
+                    id
+                };
+                dirents.extend_from_slice(&id.to_le_bytes());
+                dirents.extend_from_slice(&u32::try_from(strings.len())?.to_le_bytes());
+                dirents.extend_from_slice(&u32::try_from(name.len())?.to_le_bytes());
+                strings.extend_from_slice(name);
+            }
+        }
+        if 16 + nodes.len() * RECORD_BYTES + dirents.len() + strings.len() > MAX_BYTES {
+            return Ok(None);
+        }
+        position += 1;
+    }
+
+    let mut file = tempfile::NamedTempFile::new_in(&source.cache)?;
+    let len = {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        writer.write_all(MAGIC)?;
+        writer.write_all(&u32::try_from(nodes.len())?.to_le_bytes())?;
+        writer.write_all(&u32::try_from(dirents.len() / DIRENT_BYTES)?.to_le_bytes())?;
+        for (node, record) in nodes.iter().zip(records) {
+            let attr = &node.attr;
+            let Ok(time) = attr.mtime.duration_since(UNIX_EPOCH) else {
+                return Ok(None);
+            };
+            let (link_offset, link_len) = match node.target.as_deref() {
+                Some(target) if std::str::from_utf8(target).is_ok() => {
+                    let offset = u32::try_from(strings.len())?;
+                    strings.extend_from_slice(target);
+                    (offset, u32::try_from(target.len())?)
+                }
+                Some(_) => return Ok(None),
+                None => (0, 0),
+            };
+            writer.write_all(&attr.size.to_le_bytes())?;
+            writer.write_all(&time.as_secs().to_le_bytes())?;
+            for value in [
+                time.subsec_nanos(),
+                attr.kind.mode() | u32::from(attr.perm),
+                attr.uid,
+                attr.gid,
+                attr.nlink,
+                record.parent,
+                record.start,
+                record.count,
+                link_offset,
+                link_len,
+                attr.rdev,
+                0,
+            ] {
+                writer.write_all(&value.to_le_bytes())?;
+            }
+        }
+        writer.write_all(&dirents)?;
+        writer.write_all(&strings)?;
+        writer.flush()?;
+        (16 + nodes.len() * RECORD_BYTES + dirents.len() + strings.len())
+            .next_multiple_of(ALIGNMENT)
+    };
+    if len > MAX_BYTES {
+        return Ok(None);
+    }
+    let entries: Vec<_> = nodes
+        .into_iter()
+        .map(|node| {
+            (node.attr.kind == FileType::RegularFile).then_some(Object {
+                inode: node.attr.ino,
+                size: node.attr.size,
+                path: node.path,
+            })
+        })
+        .collect();
+    let table = bincode::encode_to_vec((&source.digest, &entries), bincode::config::standard())?;
+    if table.len() > MAX_BYTES {
+        return Ok(None);
+    }
+    file.as_file_mut().seek(SeekFrom::Start(len as u64))?;
+    file.write_all(&table)?;
+    file.write_all(&(len as u64).to_le_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.as_file().sync_all()?;
+    Ok(Some((file, len, entries)))
+}

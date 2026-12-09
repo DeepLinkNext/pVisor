@@ -2,7 +2,10 @@ use std::{
     ffi::c_void,
     fs,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, PermissionsExt},
+    },
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -82,6 +85,59 @@ fn commit(root: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
+fn detached_file(root: &fs::File) -> io::Result<()> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/orphan")?;
+    file.write_all_at(b"old", 0)?;
+    fs::hard_link("/orphan", "/orphan-alias")?;
+    fs::remove_file("/orphan")?;
+    assert_eq!(fs::read("/orphan-alias")?, b"old");
+    fs::write("/replacement", b"new")?;
+    fs::rename("/replacement", "/orphan-alias")?;
+    commit(root)?;
+
+    file.set_permissions(fs::Permissions::from_mode(0o640))?;
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o640);
+    assert_eq!(fs::read("/orphan-alias")?, b"new");
+    file.set_len(4096)?;
+    assert_eq!(file.metadata()?.len(), 4096);
+    file.write_all_at(b"tail", 4092)?;
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, 4092)?;
+    assert_eq!(&bytes, b"tail");
+    // SAFETY: The private read-only mapping covers one full page of this file.
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 2, file.as_raw_fd(), 0) };
+    assert_ne!(page as isize, -1);
+    drop(file);
+    fs::remove_file("/orphan-alias")?;
+    commit(root)?;
+    // SAFETY: The mapping remains live through both reads and is then unmapped once.
+    unsafe {
+        let data = std::slice::from_raw_parts(page.cast::<u8>(), 4096);
+        assert_eq!(&data[..3], b"old");
+        assert_eq!(&data[4092..], b"tail");
+        assert_eq!(munmap(page, 4096), 0);
+    }
+    Ok(())
+}
+
+fn detached_directory(root: &fs::File) -> io::Result<()> {
+    let path = "/detached-dir";
+    fs::create_dir(path)?;
+    let dir = fs::File::open(path)?;
+    fs::remove_dir(path)?;
+    fs::create_dir(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    dir.set_permissions(fs::Permissions::from_mode(0o710))?;
+    commit(root)?;
+    assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o710);
+    assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o755);
+    fs::remove_dir(path)
+}
+
 fn assert_children(dir: &str, expected: &[&str]) -> io::Result<()> {
     let mut names = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -91,10 +147,36 @@ fn assert_children(dir: &str, expected: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn wait_for(path: &str) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !Path::new(path).try_exists()? {
+        assert!(Instant::now() < deadline, "timed out waiting for {path}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn async_writeback() -> io::Result<()> {
+    let root = fs::File::open("/")?;
+    fs::write("/prior", b"published")?;
+    commit(&root)?;
+    wait_for("/work/unavailable")?;
+    fs::write("/queued", b"queued")?;
+    commit(&root)?;
+    assert_eq!(fs::read("/queued")?, b"queued");
+    fs::write("/work/returned", b"")?;
+    wait_for("/work/exit")?;
+    fs::write("/final", b"without explicit syncfs")
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
+    if std::env::args().nth(1).as_deref() == Some("async-writeback") {
+        assert!(wal);
+        return async_writeback();
+    }
     let wide: Vec<_> = (0..300)
         .map(|number| format!("entry-{number:03}"))
         .collect();
@@ -141,6 +223,8 @@ fn main() -> io::Result<()> {
     assert_eq!(fs::File::create("/large-write")?.write(&data)?, data.len());
     assert_eq!(fs::read("/large-write")?, data);
     write_across_fault()?;
+    detached_file(&root)?;
+    detached_directory(&root)?;
     commit(&root)?;
     fs::hard_link("/batch-data", "/batch-alias")?;
     fs::write("/batch-data", b"second")?;
@@ -155,11 +239,7 @@ fn main() -> io::Result<()> {
     fs::write("/work/volume-only", b"volume only")?;
     commit(&root)?;
     if Path::new("/work/observe").try_exists()? {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !Path::new("/work/observed").try_exists()? {
-            assert!(Instant::now() < deadline, "host did not retain checkpoint");
-            thread::sleep(Duration::from_millis(25));
-        }
+        wait_for("/work/observed")?;
     }
     println!("CHECKPOINT_OK");
     Ok(())

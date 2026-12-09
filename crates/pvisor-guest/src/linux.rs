@@ -638,7 +638,7 @@ fn startup_profile_enabled(config: &GuestConfig) -> bool {
         .is_some_and(|value| value == "1")
 }
 
-fn enter_wal_root() -> io::Result<()> {
+fn enter_wal_root(wal_root: &mut Option<File>) -> io::Result<()> {
     mount(
         "pvisor-root-lower",
         Path::new("/lower"),
@@ -646,6 +646,7 @@ fn enter_wal_root() -> io::Result<()> {
         libc::MS_RDONLY,
     )?;
     mount("pvisor-wal-stage", Path::new("/wal"), "virtiofs", 0)?;
+    wal_root.insert(File::open("/wal")?).sync_all()?;
     // The private host upper can have different native permissions from the image.
     use std::os::unix::fs::{MetadataExt, fchown};
     let lower = fs::metadata("/lower")?;
@@ -682,7 +683,7 @@ fn enter_deferred_root() -> io::Result<()> {
     std::env::set_current_dir("/")
 }
 
-fn run() -> io::Result<i32> {
+fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     // The opt-in bit lives in the virtual config, unavailable until it is read.
     // This one entry timestamp also accounts for config I/O when profiling is on.
     let entry = Instant::now();
@@ -701,7 +702,7 @@ fn run() -> io::Result<i32> {
     let mut config_span = startup_profile::Span::since("guest.config", profiling.then_some(entry));
     config.validate()?; // Validate before any configuration side effects.
     if std::env::var("PVISOR_ROOT_WAL").as_deref() == Ok("1") {
-        enter_wal_root()?;
+        enter_wal_root(wal_root)?;
     }
     config_span.complete();
     let mut startup = startup_profile::Span::start("guest.initialize", profiling);
@@ -956,6 +957,7 @@ pub fn main() {
         })?;
         Ok(token)
     })();
+    let mut wal_root = None;
     let mut code = match token
         .as_ref()
         .map_err(|error| io::Error::other(error.to_string()))
@@ -963,7 +965,7 @@ pub fn main() {
             if std::env::var(DEFERRED_ROOT_ENV).as_deref() == Ok("1") {
                 enter_deferred_root()?;
             }
-            run()
+            run(&mut wal_root)
         }) {
         Ok(code) => code,
         Err(error) => {
@@ -979,6 +981,12 @@ pub fn main() {
         code = 125;
     }
     unsafe { libc::sync() };
+    if let Some(wal_root) = wal_root
+        && let Err(error) = wal_root.sync_all()
+    {
+        eprintln!("root stage writeback failed: {error}");
+        code = 125;
+    }
     if let Ok(token) = token {
         let report = pvisor_guest::api::GuestExitReport::report(&token, code).and_then(|bytes| {
             check(unsafe {

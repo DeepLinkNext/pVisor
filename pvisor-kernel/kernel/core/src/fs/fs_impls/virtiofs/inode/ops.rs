@@ -893,7 +893,9 @@ impl Drop for VirtioFsInode {
     fn drop(&mut self) {
         if let Some(fs) = self.fs.upgrade() {
             fs.remove_inode_from_cache(self);
-            fs.defer_forget(self.nodeid(), self.lookup_count.drain());
+            if fs.image().is_none() {
+                fs.defer_forget(self.nodeid(), self.lookup_count.drain());
+            }
         }
     }
 }

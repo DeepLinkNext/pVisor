@@ -592,9 +592,10 @@ without extending that deadline. A mode change refreshes or invalidates the
 cached result; an expired result and files with set-ID bits keep the normal
 privilege checks.
 
-`syncfs` sends `FUSE_SYNCFS` and propagates backend errors to the caller and
+On ordinary virtio-fs mounts, `syncfs` sends `FUSE_SYNCFS` and propagates backend errors to the caller and
 the guest supervisor's exit check. A legacy server's `ENOSYS` retains the
-write-through behavior and is not a durable-stage acknowledgement.
+write-through behavior and is not a durable-stage acknowledgement. For the RNGK WAL
+root, `syncfs` queues an ordered prefix and PID 1 waits for publication at exit.
 
 The [write-path probe](tests/write_path.rs) runs as UID/GID 1000 without
 effective capabilities. It tests set-ID clearing after `chmod`, then writes

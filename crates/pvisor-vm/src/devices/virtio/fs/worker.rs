@@ -639,8 +639,9 @@ fn object_read_barriers_setting_defaults_off_and_is_strict() {
     assert!(object_read_barriers_enabled(Some(OsStr::new("true"))).is_err());
 }
 
-enum OverlayRole {
+pub(super) enum OverlayRole {
     Root,
+    MappedImageLower(Arc<dyn pvisor_overlay_core::backend::ImageObjects>),
     WalImageLower {
         image_reads: bool,
         image_batch_reads: bool,
@@ -669,12 +670,15 @@ fn overlay_server(
     );
     inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
     inner.configure_directory_names_cache(profile.directory_names_cache);
-    if let OverlayRole::WalImageLower {
-        image_reads,
-        image_batch_reads,
-    } = role
-    {
-        inner.enable_image_directory(image_reads, image_batch_reads, profile.guest_cache)?;
+    match role {
+        OverlayRole::MappedImageLower(objects) => inner.set_image_objects(objects),
+        OverlayRole::WalImageLower {
+            image_reads,
+            image_batch_reads,
+        } => {
+            inner.enable_image_directory(image_reads, image_batch_reads, profile.guest_cache)?;
+        }
+        _ => {}
     }
     inner.configure_prepared_copy_up(profile.prepared_copy_up);
     inner.configure_logical_directory_cache(profile.logical_directory_cache, restoring)?;
@@ -719,8 +723,7 @@ pub(super) struct FsWorkerConfig {
     pub mem: GuestMemoryMmap,
     pub allow_idmap: bool,
     pub shm_region: Option<VirtioShmRegion>,
-    pub image_reads: bool,
-    pub image_batch_reads: bool,
+    pub overlay_role: OverlayRole,
     pub check_mountpoint: bool,
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
@@ -746,8 +749,7 @@ impl FsWorker {
             mem,
             allow_idmap,
             shm_region,
-            image_reads,
-            image_batch_reads,
+            overlay_role,
             check_mountpoint,
             negative_entry_ttl,
             passthrough_cfg,
@@ -768,14 +770,7 @@ impl FsWorker {
                 *cfg,
                 &inode_alloc,
                 &profile,
-                match (fs_tag.as_str(), read_only) {
-                    ("/dev/root", _) => OverlayRole::Root,
-                    ("pvisor-root-lower", true) => OverlayRole::WalImageLower {
-                        image_reads,
-                        image_batch_reads,
-                    },
-                    _ => OverlayRole::Mount,
-                },
+                overlay_role,
                 restoring,
                 shm_region.is_some(),
                 virtual_entries,
@@ -1237,8 +1232,7 @@ mod tests {
             mem,
             allow_idmap: false,
             shm_region: None,
-            image_reads: false,
-            image_batch_reads: false,
+            overlay_role: OverlayRole::Mount,
             check_mountpoint: false,
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,

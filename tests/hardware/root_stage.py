@@ -48,6 +48,65 @@ def verify(root, upper, volume):
     assert not (root / "repo/volume-only").exists()
 
 
+def async_writeback(root, binary, env, recover):
+    control = root / ("retry" if recover else "fail")
+    control.mkdir()
+    instances = root / "store/instances"
+    existing = set(instances.iterdir())
+    args = [
+        binary,
+        "run",
+        "--name",
+        control.name,
+        "--cpus",
+        "1",
+        "--memory",
+        "256m",
+        "--network",
+        "none",
+        "-v",
+        f"{control}:/work:rw",
+        "wal:local",
+        "async-writeback",
+    ]
+    with subprocess.Popen(args, cwd=root, env=env) as proc:
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 45
+            while not predicate():
+                assert proc.poll() is None, f"early guest exit {proc.returncode}"
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("guest writeback handshake")
+                time.sleep(0.01)
+
+        try:
+            wait_for(
+                lambda: any(
+                    (p / "upper/prior").exists() for p in set(instances.iterdir()) - existing
+                )
+            )
+            (instance,) = set(instances.iterdir()) - existing
+            upper = instance / "upper"
+            saved = instance / "saved-upper"
+            upper.rename(saved)
+            (control / "unavailable").touch()
+            wait_for(lambda: (control / "returned").exists())
+            assert not (saved / "queued").exists()
+            if recover:
+                saved.rename(upper)
+            (control / "exit").touch()
+            assert proc.wait(timeout=45) == (0 if recover else 125)
+            if recover:
+                assert (upper / "queued").read_bytes() == b"queued"
+                assert (upper / "final").read_bytes() == b"without explicit syncfs"
+            else:
+                assert (saved / "prior").read_bytes() == b"published"
+                assert not (saved / "final").exists()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def docker(root, binary):
     def cli(*args):
         result = subprocess.run(
@@ -90,6 +149,8 @@ def docker(root, binary):
     assert "RESTART_OK" in cli("start", "-a", "verify")
     assert (root / "repo/source").read_bytes() == b"original"
     assert not (root / "repo/volume-only").exists()
+    for recover in (False, True):
+        async_writeback(root, binary, env, recover)
 
 
 def executor(root, binary):

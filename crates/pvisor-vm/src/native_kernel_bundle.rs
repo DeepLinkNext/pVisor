@@ -11,6 +11,8 @@ struct Metadata {
     format: u32,
     #[serde(default)]
     root_stage_wal: u32,
+    #[serde(default)]
+    mapped_image_lower: bool,
     kernel: String,
     architecture: String,
     boot_protocol: String,
@@ -27,7 +29,10 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>, u64, u64, u32)> {
+pub(crate) fn load(
+    directory: &Path,
+    architecture: &str,
+) -> io::Result<(Vec<u8>, u64, u64, u32, bool)> {
     use std::io::Read;
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
@@ -48,7 +53,7 @@ pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>,
         _ => {
             return Err(invalid(
                 "unsupported Rust native kernel architecture".into(),
-            ))
+            ));
         }
     };
     if metadata.format != 1
@@ -92,6 +97,7 @@ pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>,
         metadata.guest_addr,
         metadata.entry_addr,
         metadata.root_stage_wal,
+        metadata.mapped_image_lower,
     ))
 }
 
@@ -123,8 +129,10 @@ mod tests {
     fn bundle_retains_exact_bytes_and_addresses() {
         let directory = tempfile::tempdir().unwrap();
         bundle(directory.path());
-        let (bytes, guest, entry, wal_version) = load(directory.path(), "x86_64").unwrap();
+        let (bytes, guest, entry, wal_version, mapped_image_lower) =
+            load(directory.path(), "x86_64").unwrap();
         assert_eq!(wal_version, 0);
+        assert!(!mapped_image_lower);
         assert_eq!(bytes, vec![0xab; 8192]);
         assert_eq!(guest, 0x0020_0000);
         assert_eq!(entry, 0x0020_1200);
@@ -156,6 +164,7 @@ mod tests {
                 "kernel": "rust-native",
                 "architecture": "aarch64",
                 "boot_protocol": "linux-arm64",
+                "mapped_image_lower": true,
                 "guest_addr": 0x8020_0000u64,
                 "entry_addr": 0x8020_0000u64,
                 "size": bytes.len(),
@@ -166,7 +175,8 @@ mod tests {
         .unwrap();
         let result = load(directory.path(), "aarch64");
         if corrupt.is_none() {
-            let (loaded, guest, entry, _) = result.unwrap();
+            let (loaded, guest, entry, _, mapped_image_lower) = result.unwrap();
+            assert!(mapped_image_lower);
             assert_eq!(loaded, bytes);
             assert_eq!((guest, entry), (0x8020_0000, 0x8020_0000));
         } else {

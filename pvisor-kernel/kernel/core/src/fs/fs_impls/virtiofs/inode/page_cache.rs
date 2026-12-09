@@ -27,6 +27,7 @@ use crate::{
 #[derive(Clone)]
 enum PageReadSource {
     Image,
+    MappedImage,
     Open(Arc<VirtioFsOpenHandle>),
 }
 
@@ -34,6 +35,10 @@ impl PageReadSource {
     fn request(&self, offset: usize, size: usize) -> ReadReq {
         let (fh, flags) = match self {
             Self::Image => (FuseFileHandle::new(0), 0),
+            Self::MappedImage => (
+                FuseFileHandle::new(super::super::image_index::OBJECT_READ_HANDLE),
+                0,
+            ),
             Self::Open(handle) => (handle.fh(), handle.file_flags()),
         };
         ReadReq::new(fh, offset as u64, size as u32, flags)
@@ -306,6 +311,9 @@ impl VirtioFsInode {
     }
 
     fn page_read_source(&self) -> Result<PageReadSource> {
+        if self.fs_ref().image().is_some() {
+            return Ok(PageReadSource::MappedImage);
+        }
         if let Some(open_handle) = self.open_handles.find_readable_handle() {
             return Ok(PageReadSource::Open(open_handle));
         }

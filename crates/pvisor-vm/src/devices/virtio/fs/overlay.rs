@@ -15,11 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
+use pvisor_overlay_core::{BackingIdentity, BackingResolution, OverlayCore};
 use pvisor_overlay_core::{
     backend,
     service::{FilesystemService, OpenBacking, UpperNamespaceMutation},
 };
-use pvisor_overlay_core::{BackingIdentity, BackingResolution, OverlayCore};
 
 use super::super::linux_errno::linux_error;
 use super::bindings;
@@ -375,7 +375,9 @@ impl Nodes {
     }
 
     fn set_canonical(&mut self, inode: u64, path: &Path) {
-        let path = self.by_path.get_key_value(path)
+        let path = self
+            .by_path
+            .get_key_value(path)
             .map(|(registered, _)| registered.clone())
             .unwrap_or_else(|| Arc::from(path));
         self.by_inode.insert(inode, path);
@@ -1218,6 +1220,7 @@ pub struct OverlayFs {
     stable_namespace_leases: HashMap<usize, backend::StableNamespaceLease>,
     logical_data_cache: bool,
     image_directory: Option<ImageDirectoryCache>,
+    image_objects: Option<Arc<dyn backend::ImageObjects>>,
     directory_names_cache_enabled: bool,
     // Entry plus a version under one mutex. Every mutation admission bumps
     // and clears the entry; a sharded admission also bumps and clears at
@@ -1959,6 +1962,7 @@ impl OverlayFs {
             stable_namespace_leases: HashMap::new(),
             logical_data_cache: false,
             image_directory: None,
+            image_objects: None,
             directory_names_cache_enabled: false,
             directory_names_cache: Mutex::new(DirectoryNamesCache {
                 entry: None,
@@ -2238,7 +2242,10 @@ impl OverlayFs {
         let mut nodes = self.nodes.lock().unwrap();
         let paths = nodes
             .ordered_paths
-            .range::<Path, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .range::<Path, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|path| path.starts_with(prefix))
             .cloned()
             .collect::<Vec<_>>();
@@ -2821,6 +2828,10 @@ impl OverlayFs {
         );
     }
 
+    pub(super) fn set_image_objects(&mut self, objects: Arc<dyn backend::ImageObjects>) {
+        self.image_objects = Some(objects);
+    }
+
     pub(super) fn enable_image_directory(
         &mut self,
         image_reads: bool,
@@ -2962,20 +2973,20 @@ impl OverlayFs {
     ) -> io::Result<()> {
         for (index, (name, attr)) in names.enumerate().skip(offset as usize) {
             let path = OverlayCore::child(directory, name).map_err(linux_error)?;
-            let entry = if let Some(entry) = attr.and_then(|attr| self.image_file_entry(&path, attr))
-            {
-                entry
-            } else {
-                let Some(backing) = self
-                    .core
-                    .directory_entry_for_backing_lookup(directory, name)
-                    .map_err(linux_error)?
-                else {
-                    continue;
+            let entry =
+                if let Some(entry) = attr.and_then(|attr| self.image_file_entry(&path, attr)) {
+                    entry
+                } else {
+                    let Some(backing) = self
+                        .core
+                        .directory_entry_for_backing_lookup(directory, name)
+                        .map_err(linux_error)?
+                    else {
+                        continue;
+                    };
+                    let inode = self.inode_for_backing(path.clone(), &backing);
+                    self.entry_on_backing(ctx, &path, inode, &backing)?
                 };
-                let inode = self.inode_for_backing(path.clone(), &backing);
-                self.entry_on_backing(ctx, &path, inode, &backing)?
-            };
             let inode = entry.inode;
             self.acquire_guest_lookup(inode);
             let added = add_entry(
@@ -4081,7 +4092,7 @@ impl FileSystem for OverlayFs {
                 "cannot replace a negotiated read-only flush-elision session by restoring state",
             ));
         }
-        use super::snapshot::{invalid, FsSnapshot};
+        use super::snapshot::{FsSnapshot, invalid};
         let FsSnapshot::Overlay(state) = state else {
             return Err(invalid("overlay filesystem type mismatch"));
         };
@@ -5346,6 +5357,14 @@ impl FileSystem for OverlayFs {
         flags: u32,
     ) -> io::Result<usize> {
         let _span = self.profile.span("read");
+        if let Some(objects) = &self.image_objects {
+            if handle != u64::MAX || flags != 0 || lock_owner.is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            return objects
+                .read(inode, offset, size, &mut w)
+                .map_err(linux_error);
+        }
         if handle == 0 && self.image_directory.as_ref().is_some_and(|s| s.image_reads) {
             if flags != 0 || lock_owner.is_some() {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -6381,7 +6400,7 @@ mod tests {
 
         #[test]
         fn private_symlink_chown_preserves_target_and_survives_rename_and_reopen() {
-            use std::os::unix::fs::{symlink, MetadataExt};
+            use std::os::unix::fs::{MetadataExt, symlink};
             let (temp, fs, root) = fixture(Some(b"0:0:040755"));
             let lower = temp.path().join("lower");
             let upper = temp.path().join("upper");
@@ -6437,9 +6456,10 @@ mod tests {
             );
             fs.rename(root, fuse::ROOT_ID, c"link", fuse::ROOT_ID, c"moved", 0)
                 .unwrap();
-            assert!(fs
-                .lookup(root, fuse::ROOT_ID, c".wh..pvisor-socket-metadata")
-                .is_err());
+            assert!(
+                fs.lookup(root, fuse::ROOT_ID, c".wh..pvisor-socket-metadata")
+                    .is_err()
+            );
             drop(fs);
             let reopened = OverlayFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
             reopened.init(FsOptions::empty()).unwrap();
@@ -6519,9 +6539,10 @@ mod tests {
             );
             let name = c".wh..pvisor-socket-metadata";
             assert!(fs.lookup(root, fuse::ROOT_ID, name).is_err());
-            assert!(fs
-                .mkdir(root, fuse::ROOT_ID, name, 0o700, 0, Extensions::default())
-                .is_err());
+            assert!(
+                fs.mkdir(root, fuse::ROOT_ID, name, 0o700, 0, Extensions::default())
+                    .is_err()
+            );
             let handle = fs.opendir(root, fuse::ROOT_ID, 0).unwrap().0.unwrap();
             fs.readdir(root, fuse::ROOT_ID, handle, 4096, 0, |entry| {
                 assert!(!entry.name.starts_with(b".wh."));
@@ -7086,7 +7107,13 @@ mod tests {
             fs.release(ctx, entry.inode, flags, handle, false, false, None)
                 .unwrap();
             fs.forget(ctx, entry.inode, 2);
-            assert!(!fs.nodes.lock().unwrap().lookup_refs.contains_key(&entry.inode));
+            assert!(
+                !fs.nodes
+                    .lock()
+                    .unwrap()
+                    .lookup_refs
+                    .contains_key(&entry.inode)
+            );
         }
 
         #[test]
@@ -7533,8 +7560,8 @@ mod tests {
                 (host.uid(), host.gid())
             );
             assert_eq!(entry.attr.st_mode & 0o7777, 0o755);
-            assert!(fs
-                .mkdir(
+            assert!(
+                fs.mkdir(
                     ctx,
                     fuse::ROOT_ID,
                     c"private",
@@ -7542,7 +7569,8 @@ mod tests {
                     0,
                     Extensions::default()
                 )
-                .is_err());
+                .is_err()
+            );
             assert!(!temp.path().join("upper/private").exists());
         }
     }
@@ -7959,12 +7987,13 @@ mod tests {
                 std::fs::read(temp.path().join("lower/tmp/pvisor-host-0/secret")).unwrap(),
                 b"host authority"
             );
-            assert!(!fs
-                .nodes
-                .lock()
-                .unwrap()
-                .by_path
-                .contains_key(Path::new("tmp/pvisor-host-0/secret")));
+            assert!(
+                !fs.nodes
+                    .lock()
+                    .unwrap()
+                    .by_path
+                    .contains_key(Path::new("tmp/pvisor-host-0/secret"))
+            );
         }
     }
 
@@ -7992,12 +8021,13 @@ mod tests {
             (0, 0, Duration::ZERO, TTL)
         );
         assert_eq!(fs.nodes.lock().unwrap().by_inode.len(), count);
-        assert!(!fs
-            .nodes
-            .lock()
-            .unwrap()
-            .by_path
-            .contains_key(Path::new("missing")));
+        assert!(
+            !fs.nodes
+                .lock()
+                .unwrap()
+                .by_path
+                .contains_key(Path::new("missing"))
+        );
         let wire = super::super::fuse::EntryOut::from(missing);
         assert_eq!((wire.nodeid, wire.entry_valid, wire.attr_valid), (0, 1, 0));
         let existing = fs.lookup(ctx, fuse::ROOT_ID, c"existing").unwrap();
@@ -8126,9 +8156,11 @@ mod tests {
         fs.configure_negative_entry_cache(true, true, false, vec![])
             .unwrap();
         let before = fs.capture_state().unwrap();
-        assert!(!serde_json::to_string(&before)
-            .unwrap()
-            .contains("negative_entry_cache"));
+        assert!(
+            !serde_json::to_string(&before)
+                .unwrap()
+                .contains("negative_entry_cache")
+        );
         fs.restore_state(&before).unwrap();
         fs.lookup(root_context(), fuse::ROOT_ID, c"missing")
             .unwrap();
@@ -8521,7 +8553,7 @@ mod tests {
         body: &[u8],
     ) -> (vm_memory::GuestMemoryMmap, vm_memory::GuestAddress, usize) {
         use super::super::descriptor_utils::{
-            create_descriptor_chain, DescriptorType, OwnedDescriptorChain,
+            DescriptorType, OwnedDescriptorChain, create_descriptor_chain,
         };
         use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
@@ -8829,10 +8861,11 @@ mod tests {
             ..Default::default()
         };
         let fs = PassthroughFs::new(config.clone(), Arc::new(InodeAllocator::new())).unwrap();
-        assert!(fs
-            .init(FsOptions::WRITEBACK_CACHE)
-            .unwrap()
-            .contains(FsOptions::WRITEBACK_CACHE));
+        assert!(
+            fs.init(FsOptions::WRITEBACK_CACHE)
+                .unwrap()
+                .contains(FsOptions::WRITEBACK_CACHE)
+        );
         let ctx = root_context();
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
         let flags = (libc::O_WRONLY | libc::O_APPEND) as u32;
@@ -8958,9 +8991,10 @@ mod tests {
             std::fs::read(temp.path().join("lower/file")).unwrap(),
             b"original"
         );
-        assert!(fs
-            .setattr(ctx, inode, attrs, replacement_handle, SetattrValid::MTIME)
-            .is_err());
+        assert!(
+            fs.setattr(ctx, inode, attrs, replacement_handle, SetattrValid::MTIME)
+                .is_err()
+        );
         fs.release(ctx, inode, 0, handle, false, false, None)
             .unwrap();
         fs.release(
@@ -9102,12 +9136,14 @@ mod tests {
             )
         );
         assert_eq!(std::fs::read(&lower).unwrap(), b"immutable");
-        assert!(fs
-            .setattr(ctx, inode, attrs, None, SetattrValid::SIZE)
-            .is_err());
-        assert!(fs
-            .setattr(ctx, inode + 9999, attrs, None, SetattrValid::MTIME)
-            .is_err());
+        assert!(
+            fs.setattr(ctx, inode, attrs, None, SetattrValid::SIZE)
+                .is_err()
+        );
+        assert!(
+            fs.setattr(ctx, inode + 9999, attrs, None, SetattrValid::MTIME)
+                .is_err()
+        );
         fs.forget(ctx, inode, 1);
         assert!(fs.getattr(ctx, inode, None).is_err());
     }
@@ -9125,9 +9161,10 @@ mod tests {
         let ctx = root_context();
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"victim").unwrap().inode;
         let mut attrs = fs.getattr(ctx, inode, None).unwrap().0;
-        assert!(fs
-            .rename(ctx, fuse::ROOT_ID, c"missing", fuse::ROOT_ID, c"victim", 0)
-            .is_err());
+        assert!(
+            fs.rename(ctx, fuse::ROOT_ID, c"missing", fuse::ROOT_ID, c"victim", 0)
+                .is_err()
+        );
         assert!(fs.detached_writeback.lock().unwrap().is_empty());
         assert!(fs.capture_state().is_ok());
         fs.rename(ctx, fuse::ROOT_ID, c"source", fuse::ROOT_ID, c"victim", 0)
@@ -9304,10 +9341,11 @@ mod tests {
             Some("1"),
         )
         .unwrap();
-        assert!(fs
-            .init(FsOptions::WRITEBACK_CACHE | FsOptions::PVISOR_WRITEBACK)
-            .unwrap()
-            .contains(FsOptions::PVISOR_WRITEBACK));
+        assert!(
+            fs.init(FsOptions::WRITEBACK_CACHE | FsOptions::PVISOR_WRITEBACK)
+                .unwrap()
+                .contains(FsOptions::PVISOR_WRITEBACK)
+        );
         let ctx = root_context();
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
         let (handle, flags) = fs.open(ctx, inode, false, libc::O_RDWR as u32).unwrap();
@@ -9403,7 +9441,7 @@ mod tests {
         use pvisor_overlay_core::backend::{
             BackendAttachment, FileAttr, FileType, ReadOnlyBackend,
         };
-        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::sync::mpsc::{Receiver, Sender, channel};
         struct Source {
             root: PathBuf,
             entered: Sender<()>,
@@ -9693,9 +9731,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(native
-            .lease_handle(lease.handle.inode, lease.handle.handle)
-            .is_err());
+        assert!(
+            native
+                .lease_handle(lease.handle.inode, lease.handle.handle)
+                .is_err()
+        );
         let mut writer = ReadWriter {
             gate: None,
             bytes: Vec::new(),
@@ -10740,9 +10780,10 @@ mod tests {
         let attachment =
             BackendAttachment::new(&temp.path().join("lower"), Arc::new(UnavailableProjection))
                 .unwrap();
-        assert!(fs
-            .lower_data_object_with_identity(inode, handle, opened.data_identity)
-            .is_none());
+        assert!(
+            fs.lower_data_object_with_identity(inode, handle, opened.data_identity)
+                .is_none()
+        );
         assert!(fs.lower_data_objects.lock().unwrap().ids.is_empty());
         let before = fs.profile.report().unwrap();
         assert_eq!(
@@ -10788,18 +10829,22 @@ mod tests {
             .open_for_reply(ctx, ordinary, false, libc::O_RDONLY as u32, true)
             .unwrap();
         assert!(ordinary_reply.data_object.is_some());
-        assert!(ordinary_reply
-            .options
-            .contains(OpenOptions::PVISOR_LOCAL_FLUSH));
+        assert!(
+            ordinary_reply
+                .options
+                .contains(OpenOptions::PVISOR_LOCAL_FLUSH)
+        );
         let virtual_inode = fs.lookup(ctx, fuse::ROOT_ID, c"synthetic").unwrap().inode;
         let virtual_reply = fs
             .open_for_reply(ctx, virtual_inode, false, libc::O_RDONLY as u32, true)
             .unwrap();
         assert!(virtual_reply.data_object.is_none());
         assert_eq!(virtual_reply.handle, Some(0));
-        assert!(!virtual_reply
-            .options
-            .contains(OpenOptions::PVISOR_LOCAL_FLUSH));
+        assert!(
+            !virtual_reply
+                .options
+                .contains(OpenOptions::PVISOR_LOCAL_FLUSH)
+        );
         let profile = fs
             .diagnostic_profiles()
             .into_iter()
@@ -10862,9 +10907,11 @@ mod tests {
             let key = LowerDataKey::Native((1, 2, index as u64 + 3, 4, 5));
             assert_eq!(table.register(key).unwrap().0.id, index as u32 + 1);
         }
-        assert!(table
-            .register(LowerDataKey::Native((2, 2, 3, 4, 5)))
-            .is_none());
+        assert!(
+            table
+                .register(LowerDataKey::Native((2, 2, 3, 4, 5)))
+                .is_none()
+        );
         assert_eq!(table.register(first), Some((a, false))); // hit still works at limit
         assert_eq!(table.ids.len(), MAX_LOWER_DATA_OBJECTS);
         let mut layers = LowerDataObjects::default();
@@ -10898,10 +10945,11 @@ mod tests {
         std::fs::hard_link(lower.join("linked"), lower.join("alias")).unwrap();
         let mut fs = local_flush_fixture(temp.path(), true, false);
         fs.configure_lower_data_cache(true, true, false).unwrap();
-        assert!(fs
-            .init(FsOptions::PVISOR_DATA_OBJECT)
-            .unwrap()
-            .contains(FsOptions::PVISOR_DATA_OBJECT));
+        assert!(
+            fs.init(FsOptions::PVISOR_DATA_OBJECT)
+                .unwrap()
+                .contains(FsOptions::PVISOR_DATA_OBJECT)
+        );
         let ctx = root_context();
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
         let (h1, opts) = fs.open(ctx, inode, false, libc::O_RDONLY as u32).unwrap();
@@ -11152,14 +11200,22 @@ mod tests {
             config.apply_target = Some(lower.to_str().unwrap().into());
             config.preimage_dir = Some(journal.to_str().unwrap().into());
         }
-        let mut fs =
-            OverlayFs::build_with_writeback(config, Arc::new(InodeAllocator::new()), false, Some("0"))
-                .unwrap();
+        let mut fs = OverlayFs::build_with_writeback(
+            config,
+            Arc::new(InodeAllocator::new()),
+            false,
+            Some("0"),
+        )
+        .unwrap();
         fs.configure_host_writeback(host_writeback, false).unwrap();
-        fs.configure_readonly_flush_elision(true, true, false).unwrap();
+        fs.configure_readonly_flush_elision(true, true, false)
+            .unwrap();
         let negotiated = fs.init(FsOptions::PVISOR_LOCAL_FLUSH).unwrap();
         let qualified = stage && !host_writeback;
-        assert_eq!(negotiated.contains(FsOptions::PVISOR_LOCAL_FLUSH), qualified);
+        assert_eq!(
+            negotiated.contains(FsOptions::PVISOR_LOCAL_FLUSH),
+            qualified
+        );
         let ctx = root_context();
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"input").unwrap().inode;
         for (flags, expected) in [
@@ -11170,8 +11226,16 @@ mod tests {
             let (handle, opts) = fs.open(ctx, inode, false, flags as u32).unwrap();
             assert_eq!(opts.contains(OpenOptions::PVISOR_LOCAL_FLUSH), expected);
             assert!(!opts.contains(OpenOptions::KEEP_CACHE));
-            fs.release(ctx, inode, flags as u32, handle.unwrap(), false, false, None)
-                .unwrap();
+            fs.release(
+                ctx,
+                inode,
+                flags as u32,
+                handle.unwrap(),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
         }
         assert_eq!(std::fs::read(lower.join("input")).unwrap(), b"original");
         assert_eq!(std::fs::read(upper.join("input")).unwrap(), b"original");
@@ -12129,9 +12193,10 @@ mod tests {
         let ctx = root_context();
         let entry = fs.lookup(ctx, fuse::ROOT_ID, c"dir").unwrap();
         for _ in 0..16 {
-            assert!(fs
-                .open(ctx, entry.inode, false, libc::O_WRONLY as u32)
-                .is_err());
+            assert!(
+                fs.open(ctx, entry.inode, false, libc::O_WRONLY as u32)
+                    .is_err()
+            );
         }
         assert!(fs.handles.lock().unwrap().is_empty());
         let super::super::snapshot::FsSnapshot::Overlay(snapshot) = fs.capture_state().unwrap()
@@ -12143,10 +12208,12 @@ mod tests {
                 panic!("expected a native layer");
             };
             assert!(native.handles.is_empty());
-            assert!(native
-                .inodes
-                .iter()
-                .all(|inode| inode.inode == fuse::ROOT_ID));
+            assert!(
+                native
+                    .inodes
+                    .iter()
+                    .all(|inode| inode.inode == fuse::ROOT_ID)
+            );
         }
     }
 
@@ -12276,26 +12343,35 @@ mod tests {
                     panic!("overlay")
                 };
                 let mut changed = saved.clone();
-                assert!(changed
-                    .rebind_roots(|p| Ok(p.to_owned()), &[], false, &[])
-                    .is_err());
+                assert!(
+                    changed
+                        .rebind_roots(|p| Ok(p.to_owned()), &[], false, &[])
+                        .is_err()
+                );
                 let mut changed = saved.clone();
                 changed
-                    .rebind_roots(|p| Ok(p.to_owned()), &[], true, std::slice::from_ref(&lower))
+                    .rebind_roots(
+                        |p| Ok(p.to_owned()),
+                        &[],
+                        true,
+                        std::slice::from_ref(&lower),
+                    )
                     .unwrap();
                 let mut changed = saved.clone();
-                assert!(changed
-                    .rebind_roots(
-                        |p| Ok(if Path::new(p) == lower {
-                            format!("{p}-copy")
-                        } else {
-                            p.to_owned()
-                        }),
-                        &[],
-                        false,
-                        std::slice::from_ref(&lower)
-                    )
-                    .is_err());
+                assert!(
+                    changed
+                        .rebind_roots(
+                            |p| Ok(if Path::new(p) == lower {
+                                format!("{p}-copy")
+                            } else {
+                                p.to_owned()
+                            }),
+                            &[],
+                            false,
+                            std::slice::from_ref(&lower)
+                        )
+                        .is_err()
+                );
                 std::fs::write(lower.join("referenced"), b"bad content").unwrap();
                 assert!(fs.restore_state(&snapshot).is_err());
                 assert!(snapshot.verify_frozen_backing().is_err());
@@ -12407,21 +12483,24 @@ mod tests {
         .unwrap();
         fs.init(FsOptions::empty()).unwrap();
         let ctx = root_context();
-        assert!(fs
-            .lookup(ctx, fuse::ROOT_ID, &CString::new("private.key").unwrap())
-            .is_err());
+        assert!(
+            fs.lookup(ctx, fuse::ROOT_ID, &CString::new("private.key").unwrap())
+                .is_err()
+        );
         let alias = fs
             .lookup(ctx, fuse::ROOT_ID, &CString::new("alias").unwrap())
             .unwrap();
-        assert!(fs
-            .open(ctx, alias.inode, false, libc::O_RDONLY as u32)
-            .is_err());
+        assert!(
+            fs.open(ctx, alias.inode, false, libc::O_RDONLY as u32)
+                .is_err()
+        );
         let env = fs
             .lookup(ctx, fuse::ROOT_ID, &CString::new(".env").unwrap())
             .unwrap();
-        assert!(fs
-            .open(ctx, env.inode, false, libc::O_RDONLY as u32)
-            .is_ok());
+        assert!(
+            fs.open(ctx, env.inode, false, libc::O_RDONLY as u32)
+                .is_ok()
+        );
     }
 
     fn exclusive_upper_config(root: &Path) -> Config {
@@ -12687,15 +12766,16 @@ mod tests {
             fs.lookup(ctx, fuse::ROOT_ID, c"newlink").unwrap().inode,
             link.inode
         );
-        assert!(fs
-            .symlink(
+        assert!(
+            fs.symlink(
                 ctx,
                 c"file",
                 fuse::ROOT_ID,
                 c"newlink",
                 Extensions::default()
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             fs.lookup(ctx, fuse::ROOT_ID, c"newlink").unwrap().inode,
             link.inode
@@ -13300,9 +13380,36 @@ mod tests {
             }
             config.lower_mutability =
                 vec![pvisor_overlay_core::LayerMutability::Mutable; config.lower_dirs.len()];
+            // The same read-only attachment can serve an external volume or the root image.
+            {
+                use crate::devices::virtio::{Fs, VirtioDevice};
+                let mut eligible = config.clone();
+                eligible.access_policy = Default::default();
+                let device = |tag: &str| {
+                    Fs::new(
+                        tag.into(),
+                        eligible.semantics,
+                        None,
+                        Arc::new(0.into()),
+                        true,
+                        Vec::new(),
+                        Some(eligible.clone()),
+                    )
+                    .unwrap()
+                };
+                let volume = device("volume");
+                let mut lower = device(crate::vmm::resources::WAL_LOWER_TAG);
+                assert_eq!(lower.avail_features(), volume.avail_features());
+                lower.enable_root_image_lower();
+                assert_eq!(
+                    lower.avail_features() != volume.avail_features(),
+                    stable && !per_layer
+                );
+            }
             let mut fs = OverlayFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
             assert!(fs.configure_logical_directory_cache(true, true).is_err());
-            fs.configure_logical_directory_cache(!per_layer, false).unwrap();
+            fs.configure_logical_directory_cache(!per_layer, false)
+                .unwrap();
             assert_eq!(fs.supports_directory_image(), stable && !per_layer);
             assert!(!fs.physical_lowers_immutable());
             fs.configure_directory_names_cache(true);
@@ -13325,21 +13432,22 @@ mod tests {
             fs.configure_lower_data_cache(true, true, false).unwrap();
             let data_contract = stable && cfg!(target_os = "linux");
             let negotiated = fs.init(FsOptions::PVISOR_DATA_OBJECT).unwrap();
-            assert_eq!(negotiated.contains(FsOptions::PVISOR_DATA_OBJECT), data_contract);
-            let ctx = root_context();
-            let page = super::super::guest_index::read_directory_page(
-                &fs,
-                ctx,
-                fuse::ROOT_ID,
-                0,
-                4096,
+            assert_eq!(
+                negotiated.contains(FsOptions::PVISOR_DATA_OBJECT),
+                data_contract
             );
+            let ctx = root_context();
+            let page =
+                super::super::guest_index::read_directory_page(&fs, ctx, fuse::ROOT_ID, 0, 4096);
             if stable && !per_layer {
                 let mut page = page.unwrap();
                 assert!(page.complete && !page.records.is_empty());
                 super::super::guest_index::cancel_directory_page(&fs, ctx, &mut page);
             } else {
-                assert_eq!(page.unwrap_err().raw_os_error(), Some(bindings::LINUX_ENOSYS));
+                assert_eq!(
+                    page.unwrap_err().raw_os_error(),
+                    Some(bindings::LINUX_ENOSYS)
+                );
             }
             let entry = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap();
             let receipt = fs
@@ -13348,8 +13456,13 @@ mod tests {
             assert_eq!(receipt.data_object.is_some(), data_contract);
             if per_layer {
                 let preimages = pvisor_overlay_core::load_preimages(&journal).unwrap();
-                let expected = pvisor_overlay_core::fingerprint_at(&target, Path::new("file")).unwrap();
-                assert!(preimages.iter().any(|p| p.path == b"file" && p.state == expected));
+                let expected =
+                    pvisor_overlay_core::fingerprint_at(&target, Path::new("file")).unwrap();
+                assert!(
+                    preimages
+                        .iter()
+                        .any(|p| p.path == b"file" && p.state == expected)
+                );
             }
             fs.release(
                 ctx,
@@ -13365,8 +13478,8 @@ mod tests {
             assert_eq!(entry.attr.st_gid, 2345);
             assert_eq!(entry.attr.st_mode as u32 & 0o7777, 0o755);
             fs.access(ctx, entry.inode, libc::X_OK as u32).unwrap();
-            assert!(fs
-                .access(
+            assert!(
+                fs.access(
                     Context {
                         uid: 3456,
                         gid: 3456,
@@ -13375,7 +13488,8 @@ mod tests {
                     entry.inode,
                     libc::W_OK as u32
                 )
-                .is_err());
+                .is_err()
+            );
             let handle = fs
                 .open(ctx, entry.inode, false, libc::O_RDONLY as u32)
                 .unwrap()

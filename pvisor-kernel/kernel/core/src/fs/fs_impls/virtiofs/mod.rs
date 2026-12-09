@@ -7,6 +7,7 @@ mod dir;
 mod dir_index;
 mod file;
 mod fs;
+mod image_index;
 mod inode;
 mod open_handle;
 mod pvisor_ioctl;

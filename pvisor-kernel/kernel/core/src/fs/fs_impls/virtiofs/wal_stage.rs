@@ -59,9 +59,13 @@ pub(super) struct WalStage {
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
     metadata: BTreeMap<u64, Metadata>,
+    detached: Arc<DetachedInodes>,
 }
 
-struct Directory {
+pub(super) type DetachedInodes = SpinLock<BTreeMap<u64, (Metadata, Option<Directory>)>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Directory {
     id: u64,
     parent_ino: u64,
 }
@@ -69,7 +73,7 @@ struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
-    journal: Mutex<Journal>,
+    pub(super) journal: Arc<Journal>,
 }
 
 struct PageWriteGuard<'a>(&'a BaselineReader);
@@ -103,7 +107,7 @@ impl BaselineReader {
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
         if edits.overlaps(start..end) {
-            let journal = self.idle.journal.lock();
+            let journal = &self.idle.journal;
             let mut buf = Vec::new();
             buf.try_reserve_exact(end - start)
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
@@ -120,7 +124,6 @@ impl BaselineReader {
                 page.writer().write(&mut src);
                 page.set_up_to_date();
             }
-            drop(journal);
             drop(edits);
             self.remember_clean(first, pages.len());
             return Ok(());
@@ -391,11 +394,12 @@ impl WalStage {
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
-                journal: Mutex::new(Journal::new(fs.session().clone())),
+                journal: Arc::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,
             directories,
             metadata,
+            detached: Arc::new(SpinLock::new(BTreeMap::new())),
         })
     }
 
@@ -508,9 +512,11 @@ impl WalStage {
         Ok(names)
     }
 
-    fn directory(&self, ino: u64) -> Result<&Directory> {
+    fn directory(&self, ino: u64) -> Result<Directory> {
         self.directories
             .get(&ino)
+            .copied()
+            .or_else(|| self.detached.lock().get(&ino).and_then(|entry| entry.1))
             .ok_or_else(|| Error::new(Errno::ENOTDIR))
     }
 
@@ -529,7 +535,16 @@ impl WalStage {
         self.metadata
             .get(&ino)
             .copied()
+            .or_else(|| self.detached.lock().get(&ino).map(|entry| entry.0))
             .ok_or_else(|| Error::new(Errno::EIO))
+    }
+
+    fn edit_metadata(&mut self, ino: u64, edit: impl FnOnce(&mut Metadata)) {
+        if let Some(attrs) = self.metadata.get_mut(&ino) {
+            edit(attrs);
+        } else {
+            edit(&mut self.detached.lock().get_mut(&ino).unwrap().0);
+        }
     }
 
     pub(super) fn can_write_baseline(&self, ino: u64) -> bool {
@@ -556,13 +571,14 @@ impl WalStage {
         let object = self.baseline_object(inode.ino())?;
         let old_size = self.metadata(inode.ino())?.size;
         let mut pages = inode.wal_pages(old_size, &self.idle_pages)?.lock();
-        self.write(object, &mut pages, offset, append, reader)
+        self.write(inode.ino(), object, &mut pages, offset, append, reader)
     }
 
     pub(super) fn resize_baseline(&mut self, inode: &VirtioFsInode, size: usize) -> Result<()> {
         let object = self.baseline_object(inode.ino())?;
         let old_size = self.metadata(inode.ino())?.size;
         self.resize(
+            inode.ino(),
             object,
             &mut inode.wal_pages(old_size, &self.idle_pages)?.lock(),
             size,
@@ -694,7 +710,12 @@ impl WalStage {
                 attrs
             }
         };
-        let inode = Arc::new(WalInode::new(fs, object, node));
+        let inode = Arc::new(WalInode::new(
+            fs,
+            object,
+            node,
+            Arc::downgrade(&self.detached),
+        ));
         attrs.uid = owner;
         attrs.gid = group;
         self.metadata.insert(inode.ino(), attrs);
@@ -705,6 +726,7 @@ impl WalStage {
 
     pub(super) fn write(
         &mut self,
+        ino: u64,
         object: u64,
         pages: &mut WalPages,
         offset: usize,
@@ -714,7 +736,7 @@ impl WalStage {
         if !reader.has_remain() {
             return Ok(0);
         }
-        let mut old_len = self.metadata(self.objects[&object].ino())?.size;
+        let mut old_len = self.metadata(ino)?.size;
         let offset = if append { old_len } else { offset };
         let length = reader
             .remain()
@@ -732,11 +754,12 @@ impl WalStage {
                     Err(_) => break,
                 };
             written += copied;
+            old_len = old_len.max(offset + written);
             if copied < chunk {
                 break;
             }
-            old_len = old_len.max(offset + written);
         }
+        self.update_size(ino, old_len, pages);
         Ok(written)
     }
 
@@ -766,7 +789,7 @@ impl WalStage {
         let end = offset + copied;
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
         let payload =
-            self.idle_pages.journal.lock().len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET;
+            self.idle_pages.journal.len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET;
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
         self.commit(Operation::Write {
@@ -784,16 +807,21 @@ impl WalStage {
         apply(data);
         drop(lease);
         pages.baseline.remember_clean(touched.start, touched.len());
-        self.update_size(object, old_len.max(end), pages);
         reader.skip(copied);
         Ok(copied)
     }
 
-    pub(super) fn resize(&mut self, object: u64, pages: &mut WalPages, size: usize) -> Result<()> {
+    pub(super) fn resize(
+        &mut self,
+        ino: u64,
+        object: u64,
+        pages: &mut WalPages,
+        size: usize,
+    ) -> Result<()> {
         if size as u64 > MAX_FILE_BYTES {
             return_errno!(Errno::EFBIG);
         }
-        let old_len = self.metadata(self.objects[&object].ino())?.size;
+        let old_len = self.metadata(ino)?.size;
         if old_len == size {
             return Ok(());
         }
@@ -808,21 +836,23 @@ impl WalStage {
             pages.cache.clear_resident_tail(size);
         }
         pages.cache.resize_from_backing(size, old_len).unwrap();
-        self.update_size(object, size, pages);
+        self.update_size(ino, size, pages);
         Ok(())
     }
 
-    fn update_size(&mut self, object: u64, size: usize, pages: &WalPages) {
+    fn update_size(&mut self, ino: u64, size: usize, pages: &WalPages) {
         let now = RealTimeCoarseClock::get().read_time();
-        let attrs = self.metadata.get_mut(&self.objects[&object].ino()).unwrap();
-        attrs.size = size;
-        attrs.nr_sectors_allocated = if self.objects[&object].ino() & LOCAL_INO != 0 {
+        let sectors = if ino & LOCAL_INO != 0 {
             pages.baseline.edits.lock().allocated_pages() * (PAGE_SIZE / 512)
         } else {
             size.div_ceil(512)
         };
-        attrs.last_modify_at = now;
-        attrs.last_meta_change_at = now;
+        self.edit_metadata(ino, |attrs| {
+            attrs.size = size;
+            attrs.nr_sectors_allocated = sectors;
+            attrs.last_modify_at = now;
+            attrs.last_meta_change_at = now;
+        });
     }
 
     pub(super) fn readdir(
@@ -868,11 +898,8 @@ impl WalStage {
         }
         let ino = source.ino();
         let object = self.object_id(ino)?;
-        if !self
-            .objects
-            .get(&object)
-            .is_some_and(|inode| Arc::ptr_eq(inode, source))
-        {
+        let inode = self.objects.get(&object).ok_or(Errno::ENOENT)?;
+        if !Arc::ptr_eq(inode, source) {
             return_errno!(Errno::EXDEV);
         }
         self.commit(Operation::Link {
@@ -998,11 +1025,13 @@ impl WalStage {
             gid: gid.into(),
             mode: mode.bits(),
         })?;
-        let attrs = self.metadata.get_mut(&ino).unwrap();
-        attrs.uid = uid;
-        attrs.gid = gid;
-        attrs.mode = mode;
-        attrs.last_meta_change_at = RealTimeCoarseClock::get().read_time();
+        let now = RealTimeCoarseClock::get().read_time();
+        self.edit_metadata(ino, |attrs| {
+            attrs.uid = uid;
+            attrs.gid = gid;
+            attrs.mode = mode;
+            attrs.last_meta_change_at = now;
+        });
         Ok(())
     }
 
@@ -1175,16 +1204,11 @@ impl WalStage {
         Ok(())
     }
 
-    pub(super) fn publish_batch(&mut self) -> Result<()> {
-        self.idle_pages.journal.lock().publish_batch()
-    }
-
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
         let exchange = matches!(op, Operation::Exchange { .. });
         let result = self.writer.commit_stream(op, |frame| {
             self.idle_pages
                 .journal
-                .lock()
                 .append(frame)
                 .map_err(StageError::Kernel)
         });
@@ -1224,6 +1248,14 @@ impl WalStage {
                 attrs.nr_hard_links - 1
             };
             attrs.last_meta_change_at = RealTimeCoarseClock::get().read_time();
+            // Open files and private mappings own the detached inode independently.
+            if attrs.nr_hard_links == 0 && inode.ino() & LOCAL_INO != 0 {
+                let ino = inode.ino();
+                let attrs = self.metadata.remove(&ino).unwrap();
+                let directory = self.directories.remove(&ino);
+                self.detached.lock().insert(ino, (attrs, directory));
+                self.objects.remove(&object);
+            }
         }
         Ok(outcome)
     }

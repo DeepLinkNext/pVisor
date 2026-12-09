@@ -2,7 +2,10 @@
 
 use core::time::Duration;
 
-use super::{fs::VirtioFs, wal_stage::WalPages};
+use super::{
+    fs::VirtioFs,
+    wal_stage::{DetachedInodes, WalPages},
+};
 use crate::fs::vfs::xattr::{XattrName, XattrSetFlags};
 use crate::{
     fs::{
@@ -33,15 +36,22 @@ pub(super) struct WalInode {
     object: u64,
     node: WalNode,
     extension: Extension,
+    detached: Weak<DetachedInodes>,
 }
 
 impl WalInode {
-    pub(super) fn new(fs: &Arc<VirtioFs>, object: u64, node: WalNode) -> Self {
+    pub(super) fn new(
+        fs: &Arc<VirtioFs>,
+        object: u64,
+        node: WalNode,
+        detached: Weak<DetachedInodes>,
+    ) -> Self {
         Self {
             fs: Arc::downgrade(fs),
             object,
             node,
             extension: Extension::new(),
+            detached,
         }
     }
 
@@ -56,6 +66,15 @@ impl WalInode {
 
     fn fs_ref(&self) -> Arc<VirtioFs> {
         self.fs.upgrade().unwrap()
+    }
+}
+
+impl Drop for WalInode {
+    fn drop(&mut self) {
+        // Unlink can release the final reference while holding the stage lock.
+        if let Some(detached) = self.detached.upgrade() {
+            detached.lock().remove(&self.ino());
+        }
     }
 }
 
@@ -78,6 +97,7 @@ impl FileOps for WalInode {
             return_errno!(Errno::EOPNOTSUPP);
         }
         self.fs_ref().wal_stage().unwrap().lock().write(
+            self.ino(),
             self.object,
             &mut self.pages()?.lock(),
             offset,
@@ -101,6 +121,7 @@ impl Inode for WalInode {
 
     fn resize(&self, _dentry: &Dentry, size: usize) -> Result<()> {
         self.fs_ref().wal_stage().unwrap().lock().resize(
+            self.ino(),
             self.object,
             &mut self.pages()?.lock(),
             size,

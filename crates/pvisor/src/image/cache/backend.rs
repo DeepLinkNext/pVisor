@@ -753,15 +753,33 @@ impl RemoteFs {
         Ok(entries)
     }
 
+    pub(super) fn guest_children(
+        &mut self,
+        node: &Node,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<(OsString, Node)>>> {
+        let directory = node.attr.ino;
+        self.nodes.entry(directory).or_insert_with(|| node.clone());
+        self.collect_directory(directory, limit, |node, name| (name, node))
+    }
+
     pub(super) fn directory_attributes(
         &mut self,
         ino: u64,
         limit: usize,
     ) -> anyhow::Result<Option<Vec<(OsString, FileAttr)>>> {
+        self.collect_directory(ino, limit, |node, name| (name, node.attr))
+    }
+
+    fn collect_directory<T>(
+        &mut self,
+        ino: u64,
+        limit: usize,
+        mut entry: impl FnMut(Node, OsString) -> T,
+    ) -> anyhow::Result<Option<Vec<T>>> {
         let mut entries = Vec::new();
         loop {
-            let page =
-                self.map_directory_page(ino, entries.len() + 2, |node, name| (name, node.attr))?;
+            let page = self.map_directory_page(ino, entries.len() + 2, &mut entry)?;
             if page.is_empty() {
                 return Ok(Some(entries));
             }
@@ -801,12 +819,20 @@ pub(super) struct ContentReader {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     shared: Option<super::portable::shared_pages::SharedReader>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct ContentObject<'a> {
+    pub(super) inode: u64,
+    pub(super) size: u64,
+    pub(super) path: &'a [u8],
+    pub(super) cache: Option<&'a Path>,
+}
+
 impl ContentReader {
-    fn block(&self, node: &Node, index: u64) -> anyhow::Result<(Arc<[u8]>, bool)> {
-        if let Some(bytes) = self.hot.lock().unwrap().get(node.attr.ino, index) {
+    fn block(&self, object: ContentObject<'_>, index: u64) -> anyhow::Result<(Arc<[u8]>, bool)> {
+        if let Some(bytes) = self.hot.lock().unwrap().get(object.inode, index) {
             return Ok((bytes, true));
         }
-        let directory = &node.cache;
+        let directory = object.cache.context("missing content cache path")?;
         fs::create_dir_all(directory)?;
         let path = directory.join(index.to_string());
         // Persistent lock inodes prevent unlink/reopen from splitting flock
@@ -823,7 +849,7 @@ impl ContentReader {
         let offset = index
             .checked_mul(MAX_READ as u64)
             .context("cache block offset overflow")?;
-        let length = node.attr.size.saturating_sub(offset).min(MAX_READ as u64) as usize;
+        let length = object.size.saturating_sub(offset).min(MAX_READ as u64) as usize;
         match fs::read(&path) {
             Ok(bytes)
                 if bytes.len() == length + 32
@@ -833,7 +859,7 @@ impl ContentReader {
                 self.hot
                     .lock()
                     .unwrap()
-                    .insert(node.attr.ino, index, body.clone());
+                    .insert(object.inode, index, body.clone());
                 return Ok((body, true));
             }
             Ok(_) => {
@@ -844,7 +870,7 @@ impl ContentReader {
         }
         let (response, body) = self.client.request(CacheRequest::Read {
             digest: self.digest.clone(),
-            path: node.path.clone(),
+            path: object.path.to_vec(),
             offset,
             length: length as u32,
         })?;
@@ -859,7 +885,7 @@ impl ContentReader {
         self.downloads
             .lock()
             .unwrap()
-            .received(&node.path, body.len());
+            .received(object.path, body.len());
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
         temporary.write_all(&checksum)?;
         temporary.write_all(&body)?;
@@ -868,7 +894,7 @@ impl ContentReader {
         self.hot
             .lock()
             .unwrap()
-            .insert(node.attr.ino, index, body.clone());
+            .insert(object.inode, index, body.clone());
         Ok((body, false))
     }
 
@@ -894,14 +920,34 @@ impl ContentReader {
             node.attr.kind == FileType::RegularFile,
             "read requires a regular file"
         );
-        let end = offset.saturating_add(u64::from(size)).min(node.attr.size);
+        self.read_object(
+            ContentObject {
+                inode: node.attr.ino,
+                size: node.attr.size,
+                path: &node.path,
+                cache: Some(&node.cache),
+            },
+            offset,
+            size,
+            sink,
+        )
+    }
+
+    pub(super) fn read_object(
+        &self,
+        object: ContentObject<'_>,
+        offset: u64,
+        size: u32,
+        sink: &mut dyn std::io::Write,
+    ) -> anyhow::Result<usize> {
+        let end = offset.saturating_add(u64::from(size)).min(object.size);
         let mut cursor = offset;
         while cursor < end {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if node.attr.size > u64::from(MAX_READ)
+            if object.size > u64::from(MAX_READ)
                 && let Some(shared) = &self.shared
                 && let Some(count) =
-                    shared.read(&self.digest, node, cursor, (end - cursor) as usize, sink)?
+                    shared.read(&self.digest, object, cursor, (end - cursor) as usize, sink)?
             {
                 cursor += count as u64;
                 continue;
@@ -910,18 +956,18 @@ impl ContentReader {
                 let length = (end - cursor).min(u64::from(MAX_READ)) as u32;
                 let bytes =
                     self.client
-                        .read_local_pool(&self.digest, &node.path, cursor, length)?;
+                        .read_local_pool(&self.digest, object.path, cursor, length)?;
                 ensure!(bytes.len() == length as usize, "short verified image range");
                 sink.write_all(&bytes)?;
                 cursor += u64::from(length);
                 continue;
             }
-            let (bytes, cached) = self.block(node, cursor / u64::from(MAX_READ))?;
+            let (bytes, cached) = self.block(object, cursor / u64::from(MAX_READ))?;
             let begin = (cursor % u64::from(MAX_READ)) as usize;
             let count = (end - cursor).min((bytes.len() - begin) as u64) as usize;
             sink.write_all(&bytes[begin..begin + count])?;
             if cached {
-                self.downloads.lock().unwrap().cached(&node.path, count);
+                self.downloads.lock().unwrap().cached(object.path, count);
             }
             cursor += count as u64;
         }

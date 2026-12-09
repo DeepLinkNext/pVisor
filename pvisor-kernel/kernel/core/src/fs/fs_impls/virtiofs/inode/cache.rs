@@ -31,6 +31,20 @@ impl InodeCache {
         (inode.generation() == generation && inode.public_image_file).then_some(inode)
     }
 
+    pub(super) fn image_inode(
+        &self,
+        node: FuseNodeId,
+        create: impl FnOnce() -> Result<Arc<VirtioFsInode>>,
+    ) -> Result<Arc<VirtioFsInode>> {
+        let mut inodes = self.inodes.write();
+        if let Some(inode) = inodes.get(&node).and_then(Weak::upgrade) {
+            return Ok(inode);
+        }
+        let inode = create()?;
+        inodes.insert(node, Arc::downgrade(&inode));
+        Ok(inode)
+    }
+
     /// Looks up an inode by FUSE node ID and validates its generation.
     pub(in virtiofs) fn lookup_inode(
         &self,

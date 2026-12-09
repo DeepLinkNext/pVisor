@@ -21,7 +21,7 @@ use super::defs::REQ_INDEX;
 use super::overlay::Config as OverlayConfig;
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
-use super::worker::FsWorker;
+use super::worker::{FsWorker, OverlayRole};
 use super::{defs, defs::uapi};
 use crate::devices::virtio::InterruptTransport;
 use crate::devices::virtio::passthrough::PermissionSemantics;
@@ -111,6 +111,7 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     overlay_cfg: Option<OverlaySource>,
     wal_spool: Option<Arc<super::server::WalSpool>>,
+    image_objects: Option<Arc<dyn pvisor_overlay_core::backend::ImageObjects>>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry>,
     worker_thread: Option<JoinHandle<FsWorker>>,
@@ -162,33 +163,42 @@ impl Fs {
         self.wal_spool = Some(Arc::new(super::server::WalSpool::new(file, stage)));
     }
 
+    pub(crate) fn set_image_objects(
+        &mut self,
+        objects: Arc<dyn pvisor_overlay_core::backend::ImageObjects>,
+    ) {
+        self.image_objects = Some(objects);
+    }
+
+    pub(crate) fn enable_root_image_lower(&mut self) {
+        let Some(OverlaySource::Config(cfg)) = &self.overlay_cfg else {
+            return;
+        };
+        if self.read_only
+            && cfg.preimage_dir.is_none()
+            && cfg.semantics == PermissionSemantics::LinuxComplete
+            && cfg.access_policy.same_rules(&Default::default())
+            && cfg.lower_dirs.iter().any(|root| {
+                pvisor_overlay_core::backend::stable_namespace(std::path::Path::new(root))
+                    .is_ok_and(|lease| lease.is_some())
+            })
+        {
+            self.avail_features |= IMAGE_READ_FEATURE;
+            if self.profile.image_batch_read && self.profile.guest_cache {
+                self.avail_features |= IMAGE_BATCH_READ_FEATURE;
+            }
+            if self.profile.image_dir_eof && self.profile.guest_cache {
+                self.avail_features |= IMAGE_DIR_EOF_FEATURE;
+            }
+        }
+    }
+
     pub(crate) fn new_with_profile(
         device_config: &crate::vmm::vmm_config::fs::FsDeviceConfig,
         exit_code: Arc<AtomicI32>,
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
-        if device_config.fs_id == "pvisor-root-lower" && device_config.read_only {
-            if let Some(OverlaySource::Config(cfg)) = &device_config.overlay {
-                let eligible = cfg.preimage_dir.is_none()
-                    && cfg.semantics == PermissionSemantics::LinuxComplete
-                    && cfg.access_policy.same_rules(&Default::default());
-                if eligible
-                    && cfg.lower_dirs.iter().any(|root| {
-                        pvisor_overlay_core::backend::stable_namespace(std::path::Path::new(root))
-                            .is_ok_and(|lease| lease.is_some())
-                    })
-                {
-                    avail_features |= IMAGE_READ_FEATURE;
-                    if profile.image_batch_read && profile.guest_cache {
-                        avail_features |= IMAGE_BATCH_READ_FEATURE;
-                    }
-                    if profile.image_dir_eof && profile.guest_cache {
-                        avail_features |= IMAGE_DIR_EOF_FEATURE;
-                    }
-                }
-            }
-        }
         if cfg!(target_os = "macos")
             && device_config.fs_id == "/dev/root"
             && device_config.shared_dir.is_some()
@@ -299,6 +309,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             overlay_cfg: device_config.overlay.clone(),
             wal_spool: None,
+            image_objects: None,
             read_only: device_config.read_only,
             virtual_entries: device_config.virtual_entries.clone(),
             worker_thread: None,
@@ -613,20 +624,33 @@ impl VirtioDevice for Fs {
         }
 
         let virtual_entries = self.virtual_entries.clone();
+        let tag = String::from_utf8_lossy(&self.config.tag);
+        let tag = tag.trim_end_matches('\0');
+        let overlay_role = if let Some(objects) = &self.image_objects {
+            OverlayRole::MappedImageLower(objects.clone())
+        } else if self.avail_features & IMAGE_READ_FEATURE != 0 {
+            OverlayRole::WalImageLower {
+                image_reads: self.acked_features & IMAGE_READ_FEATURE != 0,
+                image_batch_reads: self.acked_features
+                    & self.avail_features
+                    & IMAGE_BATCH_READ_FEATURE
+                    != 0,
+            }
+        } else if tag == "/dev/root" {
+            OverlayRole::Root
+        } else {
+            OverlayRole::Mount
+        };
         let worker = FsWorker::new(super::worker::FsWorkerConfig {
             profile: self.profile.clone(),
-            fs_tag: String::from_utf8_lossy(&self.config.tag)
-                .trim_end_matches('\0')
-                .into(),
+            fs_tag: tag.into(),
             queues: worker_queues,
             queue_evts,
             interrupt: interrupt.clone(),
             mem: mem.clone(),
             allow_idmap: self.allow_idmap,
             shm_region: self.shm_region.clone(),
-            image_reads: self.acked_features & self.avail_features & IMAGE_READ_FEATURE != 0,
-            image_batch_reads: self.acked_features & self.avail_features & IMAGE_BATCH_READ_FEATURE
-                != 0,
+            overlay_role,
             check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
             negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
                 self.passthrough_cfg

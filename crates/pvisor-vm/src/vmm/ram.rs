@@ -9,6 +9,8 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMem
 
 pub use crate::api::RamReclaim;
 
+pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 20));
+
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
 // HVF maps whole 16 KiB host pages. The payload still starts at byte 4096.
@@ -91,6 +93,19 @@ pub(crate) fn map_diagnostic_window(
         .ok_or_else(|| std::io::Error::other("invalid direct ring address"))?;
     memory
         .insert_region(Arc::new(region))
+        .map_err(std::io::Error::other)
+}
+
+pub(crate) fn image_index_mapping(
+    file: Arc<File>,
+    size: usize,
+) -> std::io::Result<vm_memory::mmap::MmapRegion> {
+    vm_memory::mmap::MmapRegionBuilder::new(size)
+        .with_file_offset(FileOffset::from_arc(file, 0))
+        // HVF requires a write-capable host VM region. Guest access is read-only.
+        .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+        .with_mmap_flags(libc::MAP_PRIVATE)
+        .build()
         .map_err(std::io::Error::other)
 }
 

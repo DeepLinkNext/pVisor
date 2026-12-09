@@ -379,8 +379,10 @@ impl Replica {
             self.parents.remove(&(id + 1));
         }
         let created = self.stage.tree.apply(record)?;
-        if let Some(id) = removed.filter(|&id| self.stage.tree.file_path(id).is_none()) {
+        if let Some(id) = removed.filter(|id| !self.stage.tree.names.contains_key(id)) {
             changes.writable.retain(|(key, _)| *key != id);
+            self.stage.tree.guest_attrs.remove(&id);
+            self.stage.tree.whiteouts.remove(&id);
         }
         match (record.operation(), record.result()) {
             (Mkdir { directory, .. }, Outcome::Created(id)) => {
@@ -541,5 +543,93 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn replay_releases_object_indexes_only_after_the_last_name() -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let mut apply = |replica: &mut Replica, ops: Vec<Operation>| -> io::Result<()> {
+            for op in ops {
+                writer.commit(op).unwrap();
+            }
+            let bytes = writer.bytes();
+            replica.advance(bytes.len(), 0, |buf, offset| {
+                buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+                Ok(())
+            })
+        };
+        let create = |name: &[u8]| Operation::Create {
+            directory: 2,
+            name: name.to_vec(),
+            mode: 0o644,
+            owner: Some((123, 456)),
+        };
+        let unlink = |name: &[u8]| Operation::Unlink {
+            directory: 2,
+            name: name.to_vec(),
+        };
+        apply(
+            &mut replica,
+            vec![
+                create(b"file"),
+                Operation::Link {
+                    directory: 2,
+                    name: b"alias".to_vec(),
+                    object: 3,
+                },
+                unlink(b"file"),
+                Operation::Write {
+                    object: 3,
+                    offset: 0,
+                    data: b"live".to_vec(),
+                },
+            ],
+        )?;
+        assert_eq!(fs::read(replica.upper().join("alias"))?, b"live");
+        assert!(replica.stage.tree.guest_attrs.contains_key(&3));
+
+        apply(
+            &mut replica,
+            vec![
+                create(b"new"),
+                Operation::Rename {
+                    from_directory: 2,
+                    from: b"new".to_vec(),
+                    to_directory: 2,
+                    to: b"alias".to_vec(),
+                    replace: true,
+                },
+                Operation::SetAttrs {
+                    object: 3,
+                    uid: 7,
+                    gid: 8,
+                    mode: 0o600,
+                },
+                Operation::Write {
+                    object: 3,
+                    offset: 0,
+                    data: b"orphan".to_vec(),
+                },
+                Operation::Whiteout {
+                    directory: 2,
+                    name: b"hidden".to_vec(),
+                },
+            ],
+        )?;
+        assert_eq!(fs::read(replica.upper().join("alias"))?, b"");
+        assert!(replica.upper().join(".wh.hidden").is_file());
+        apply(&mut replica, vec![unlink(b"alias"), unlink(b"hidden")])?;
+        let tree = &replica.stage.tree;
+        assert!(tree.names.is_empty());
+        assert!(tree.guest_attrs.is_empty());
+        assert!(tree.whiteouts.is_empty());
+        assert_eq!(fs::read_dir(replica.upper())?.count(), 0);
+        Ok(())
     }
 }
