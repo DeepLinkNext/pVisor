@@ -19,41 +19,10 @@ pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", targe
     4096 + 1024 * 1024
 };
 
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) fn validate_workspace_tree(root: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let mut pending = vec![root.to_path_buf()];
-    let mut count = 0;
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let attrs = entry.path().symlink_metadata()?;
-            count += 1;
-            if count > 4096
-                || entry.file_name().to_str().is_none()
-                || !(attrs.is_dir() || attrs.is_file() && attrs.nlink() == 1)
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "checkpoint baseline requires at most 4096 UTF-8 entries, directories and unaliased regular files",
-                ));
-            }
-            if attrs.is_dir() {
-                pending.push(entry.path());
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn workspace_window() -> std::io::Result<(File, File)> {
+pub(crate) fn root_wal_window() -> std::io::Result<File> {
     use nix::fcntl::{FcntlArg, SealFlag, fcntl};
     use nix::sys::memfd::{MFdFlags, memfd_create};
-    use std::os::fd::AsRawFd;
 
     let writer = File::from(memfd_create(
         c"pvisor-wal",
@@ -64,73 +33,38 @@ pub(crate) fn workspace_window() -> std::io::Result<(File, File)> {
         &writer,
         FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL),
     )?;
-    let reader = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))?;
-    Ok((writer, reader))
+    Ok(writer)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn workspace_window() -> std::io::Result<(File, File)> {
-    let named = tempfile::NamedTempFile::new()?;
-    named.as_file().set_len(WAL_WINDOW_SIZE as u64)?;
-    let reader = File::open(named.path())?;
-    Ok((named.into_file(), reader))
+pub(crate) fn root_wal_window() -> std::io::Result<File> {
+    let file = tempfile::tempfile()?;
+    file.set_len(WAL_WINDOW_SIZE as u64)?;
+    Ok(file)
 }
 
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
-    open_diagnostic_window("PVISOR_DIAG_NATIVE_DIRECT_RING", DIRECT_RING_SIZE)
-}
-
-pub(crate) fn open_diagnostic_window(setting: &str, size: usize) -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use nix::fcntl::{FcntlArg, SealFlag, fcntl};
 
-        let path = std::env::var_os(setting).ok_or(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "diagnostic window missing",
-        ))?;
+        let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
+        )?;
         let file = File::options().read(true).write(true).open(path)?;
         let required = SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL;
-        if file.metadata()?.len() != size as u64
+        if file.metadata()?.len() != DIRECT_RING_SIZE as u64
             || !SealFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GET_SEALS)?).contains(required)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "diagnostic window needs a fixed-size sealed memfd",
+                "direct ring needs a fixed-size sealed memfd",
             ));
         }
         Ok(Arc::new(file))
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-        if setting != "PVISOR_DIAG_NATIVE_WAL_WINDOW" {
-            return Err(std::io::ErrorKind::Unsupported.into());
-        }
-        let path =
-            PathBuf::from(std::env::var_os(setting).ok_or(std::io::ErrorKind::InvalidInput)?);
-        if !path.is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "expected absolute WAL window path",
-            ));
-        }
-        let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-        let pending = tempfile::NamedTempFile::new_in(parent)?;
-        pending.as_file().set_len(size as u64)?;
-        pending
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        Ok(Arc::new(pending.persist_noclobber(path)?))
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    )))]
-    {
-        let _ = (setting, size);
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 pub(crate) fn map_direct_ring(

@@ -311,13 +311,6 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         self.inner.syncfs(ctx)
     }
 
-    fn read_immutable_file(&self, ctx: Context, inode: Inode, size: usize) -> io::Result<Vec<u8>> {
-        if self.is_virtual(inode) {
-            return Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS));
-        }
-        self.inner.read_immutable_file(ctx, inode, size)
-    }
-
     fn read_image_batch(
         &self,
         ctx: Context,

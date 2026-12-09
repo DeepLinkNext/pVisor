@@ -11,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CAPACITY: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -52,12 +51,8 @@ struct Stage {
 struct StageTree {
     directories: BTreeMap<u64, PathBuf>,
     directory_modes: BTreeMap<u64, Permissions>,
-    first_new_object: u64,
     names: BTreeMap<u64, BTreeSet<(u64, OsString)>>,
-    writable_baseline: BTreeSet<u64>,
-    files: BTreeMap<u64, File>,
     guest_attrs: BTreeMap<u64, (u32, u32, u16)>,
-    new_files_only: bool,
     whiteouts: BTreeSet<u64>,
 }
 
@@ -68,13 +63,7 @@ impl Stage {
             .any(|(name, value)| name == b"user.overlay.opaque" && value == b"y")
     }
 
-    fn create(
-        source: &Path,
-        stage: &Path,
-        baseline: u64,
-        generation: u64,
-        new_files_only: bool,
-    ) -> io::Result<Self> {
+    fn create(source: &Path, stage: &Path, baseline: u64, generation: u64) -> io::Result<Self> {
         let source = source.canonicalize()?;
         let parent = stage
             .parent()
@@ -100,10 +89,8 @@ impl Stage {
             names.sort_unstable_by_key(|entry| entry.file_name());
             let target = directories[&directory].clone();
             directory_modes.insert(directory, fs::metadata(&source)?.permissions());
-            if !new_files_only {
-                if let Some(value) = guest_stat::read(&source)? {
-                    guest_stat::write(&target, &value)?;
-                }
+            if let Some(value) = guest_stat::read(&source)? {
+                guest_stat::write(&target, &value)?;
             }
             for entry in names {
                 let name = entry.file_name();
@@ -118,40 +105,37 @@ impl Stage {
                     fs::DirBuilder::new().mode(0o700).create(&destination)?;
                     directories.insert(object + 1, destination);
                     pending.push_back((object + 1, entry.path()));
-                } else if kind.is_file() {
-                    if !new_files_only {
-                        let attrs = entry.path().symlink_metadata()?;
-                        if attrs.nlink() != 1 {
-                            return Err(invalid("unsupported baseline alias"));
-                        }
-                        fs::copy(entry.path(), &destination)?;
-                        // Darwin's file copy includes xattrs. Linux copies regular file data and mode.
-                        #[cfg(target_os = "linux")]
-                        if let Some(value) = guest_stat::read(&entry.path())? {
-                            let private_mode = attrs.mode() & 0o200 == 0;
-                            if private_mode {
-                                fs::set_permissions(&destination, Permissions::from_mode(0o600))?;
-                            }
-                            guest_stat::write(&destination, &value)?;
-                            if private_mode {
-                                fs::set_permissions(&destination, attrs.permissions())?;
-                            }
-                        }
-                        if attrs.len() <= MAX_FILE_BYTES
-                            && attrs.mode() & 0o200 != 0
-                            && attrs.mode() & 0o6000 == 0
-                        {
-                            writable_baseline.insert(object);
-                        }
-                        file_names.insert(object, BTreeSet::from([(directory, name.clone())]));
-                    }
-                } else {
+                } else if !kind.is_file() {
                     return Err(invalid("unsupported baseline type"));
+                } else {
+                    let attrs = entry.path().symlink_metadata()?;
+                    if attrs.nlink() != 1 {
+                        return Err(invalid("unsupported baseline alias"));
+                    }
+                    fs::copy(entry.path(), &destination)?;
+                    // Darwin's file copy includes xattrs. Linux copies regular file data and mode.
+                    #[cfg(target_os = "linux")]
+                    if let Some(value) = guest_stat::read(&entry.path())? {
+                        let private_mode = attrs.mode() & 0o200 == 0;
+                        if private_mode {
+                            fs::set_permissions(&destination, Permissions::from_mode(0o600))?;
+                        }
+                        guest_stat::write(&destination, &value)?;
+                        if private_mode {
+                            fs::set_permissions(&destination, attrs.permissions())?;
+                        }
+                    }
+                    if attrs.len() <= MAX_FILE_BYTES
+                        && attrs.mode() & 0o200 != 0
+                        && attrs.mode() & 0o6000 == 0
+                    {
+                        writable_baseline.insert(object);
+                    }
+                    file_names.insert(object, BTreeSet::from([(directory, name.clone())]));
                 }
                 entries.push((directory, key.to_vec(), object));
             }
         }
-        let first_new_object = entries.len() as u64 + 1;
         let mut view = Namespace::new(
             baseline,
             generation,
@@ -165,12 +149,8 @@ impl Stage {
             tree: StageTree {
                 directories,
                 directory_modes,
-                first_new_object,
                 names: file_names,
-                writable_baseline,
-                files: BTreeMap::new(),
                 guest_attrs: BTreeMap::new(),
-                new_files_only,
                 whiteouts: BTreeSet::new(),
             },
             view,
@@ -336,17 +316,6 @@ impl StageTree {
         Some(self.directories[dir].join(name))
     }
 
-    fn pin(&mut self, object: u64) -> io::Result<()> {
-        if self.writable_baseline.contains(&object) && !self.files.contains_key(&object) {
-            let path = self
-                .file_path(object)
-                .ok_or_else(|| invalid("missing baseline file"))?;
-            self.files
-                .insert(object, OpenOptions::new().write(true).open(path)?);
-        }
-        Ok(())
-    }
-
     fn add_name(&mut self, object: u64, directory: u64, name: &[u8]) {
         self.names
             .entry(object)
@@ -386,33 +355,9 @@ impl StageTree {
         Ok(())
     }
 
-    fn apply(&mut self, record: &Record) -> io::Result<()> {
-        if self.new_files_only {
-            let supported = match record.result() {
-                Outcome::Unlinked(object) => object >= self.first_new_object,
-                Outcome::Renamed { object, replaced } => {
-                    object >= self.first_new_object
-                        && replaced.is_none_or(|other| other >= self.first_new_object)
-                }
-                _ => {
-                    !matches!(record.operation(), Operation::SetAttrs { object, .. } | Operation::Chmod { object, .. } | Operation::Link { object, .. } if *object < self.first_new_object)
-                }
-            };
-            if !supported {
-                return Err(invalid(
-                    "new-files-only stage cannot mutate a baseline object",
-                ));
-            }
-        }
+    fn apply(&mut self, record: &Record) -> io::Result<Option<File>> {
         match record.operation() {
-            Operation::DirectoryXattr { directory, .. } => {
-                if self.new_files_only && directory.saturating_sub(1) < self.first_new_object {
-                    return Err(invalid(
-                        "new-files-only stage cannot change baseline attributes",
-                    ));
-                }
-                Ok(())
-            }
+            Operation::DirectoryXattr { .. } => Ok(()),
             Operation::Exchange {
                 from_directory,
                 from,
@@ -530,11 +475,6 @@ impl StageTree {
                 let permissions = Permissions::from_mode(u32::from(*mode));
                 if let Some(mode) = self.directory_modes.get_mut(&(object + 1)) {
                     *mode = permissions;
-                    return Ok(());
-                }
-                self.pin(*object)?;
-                if let Some(file) = self.files.get(object) {
-                    file.set_permissions(permissions)?;
                 } else if let Some(path) = self.file_path(*object) {
                     fs::set_permissions(path, permissions)?;
                 }
@@ -545,7 +485,6 @@ impl StageTree {
                     return Err(invalid("missing unlinked object"));
                 };
                 let target = self.path(*directory, name);
-                self.pin(object)?;
                 fs::remove_file(target)?;
                 self.remove_name(object, *directory, name);
                 Ok(())
@@ -567,9 +506,6 @@ impl StageTree {
                     (Some(_), Ok(attrs)) if *replace && attrs.is_dir() == is_directory => {}
                     (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
                     _ => return Err(invalid("rename destination differs from WAL")),
-                }
-                if let Some(other) = replaced {
-                    self.pin(other)?;
                 }
                 fs::rename(&source, &destination)?;
                 if let Some(other) = replaced {
@@ -607,29 +543,14 @@ impl StageTree {
                     .mode(u32::from(*mode))
                     .open(self.path(*directory, name))?;
                 file.set_permissions(Permissions::from_mode(u32::from(*mode)))?;
-                self.files.insert(object, file);
                 self.add_name(object, *directory, name);
-                Ok(())
+                return Ok(Some(file));
             }
-            Operation::Write {
-                object,
-                offset,
-                data,
-            } => {
-                self.pin(*object)?;
-                self.files
-                    .get(object)
-                    .ok_or_else(|| invalid("unknown writable object"))?
-                    .write_all_at(data, *offset)
+            Operation::Write { .. } | Operation::Resize { .. } => {
+                return Err(invalid("data operation reached namespace replay"));
             }
-            Operation::Resize { object, size } => {
-                self.pin(*object)?;
-                self.files
-                    .get(object)
-                    .ok_or_else(|| invalid("unknown writable object"))?
-                    .set_len(*size)
-            }
-        }
+        }?;
+        Ok(None)
     }
 }
 
@@ -660,15 +581,11 @@ fn read_frames(
     Ok(())
 }
 
-fn published_end(window: &File, previous: usize, streaming: bool) -> io::Result<usize> {
+fn published_end(window: &File, previous: usize) -> io::Result<usize> {
     let mut bytes = [0; 8];
     window.read_exact_at(&mut bytes, 0)?;
     let end = u64::from_le_bytes(bytes);
-    let cap = if streaming {
-        window.metadata()?.len().saturating_sub(4096)
-    } else {
-        CAPACITY
-    };
+    let cap = window.metadata()?.len().saturating_sub(4096);
     if end > cap || end < previous as u64 {
         return Err(invalid("published cursor out of bounds or went backwards"));
     }

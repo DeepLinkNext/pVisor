@@ -31,8 +31,6 @@ use crate::vmm::vmm_config::fs::OverlaySource;
 const IMAGE_DIR_EOF_FEATURE: u64 = 1 << 12;
 const IMAGE_BATCH_READ_FEATURE: u64 = 1 << 13;
 const IMAGE_READ_FEATURE: u64 = 1 << 14;
-const IMMUTABLE_FILE_READ_FEATURE: u64 = 1 << 15;
-const WAL_RESIDENT_OPEN_FEATURE: u64 = 1 << 16;
 const CHECK_MOUNTPOINT_FEATURE: u64 = 1 << 17;
 // Older native guests interpret a zero-node LOOKUP as a positive inode.
 const NEGATIVE_ENTRY_FEATURE: u64 = 1 << 18;
@@ -159,11 +157,9 @@ impl Fs {
     pub(crate) fn attach_wal_spool(
         &mut self,
         file: Arc<std::fs::File>,
-        root_stage: Option<Arc<crate::root_stage::RootStage>>,
+        stage: Arc<crate::root_stage::RootStage>,
     ) {
-        let mut spool = super::server::WalSpool::new(file);
-        spool.root_stage = root_stage;
-        self.wal_spool = Some(Arc::new(spool));
+        self.wal_spool = Some(Arc::new(super::server::WalSpool::new(file, stage)));
     }
 
     pub(crate) fn new_with_profile(
@@ -192,17 +188,6 @@ impl Fs {
                     }
                 }
             }
-        }
-        // Plain read-only physical opens on this backend have no per-PID policy.
-        if cfg!(target_os = "macos")
-            && device_config.read_only
-            && device_config.keep_file_pages
-            && device_config.shared_dir.is_some()
-            && device_config.overlay.is_none()
-            && !device_config.managed
-            && device_config.virtual_entries.is_empty()
-        {
-            avail_features |= WAL_RESIDENT_OPEN_FEATURE | IMMUTABLE_FILE_READ_FEATURE;
         }
         if cfg!(target_os = "macos")
             && device_config.fs_id == "/dev/root"
@@ -351,8 +336,6 @@ impl Fs {
                 | SMP_INLINE_FEATURES
                 | NEGATIVE_ENTRY_FEATURE
                 | CHECK_MOUNTPOINT_FEATURE
-                | WAL_RESIDENT_OPEN_FEATURE
-                | IMMUTABLE_FILE_READ_FEATURE
                 | IMAGE_DIR_EOF_FEATURE
                 | IMAGE_BATCH_READ_FEATURE
                 | IMAGE_READ_FEATURE);
@@ -641,11 +624,6 @@ impl VirtioDevice for Fs {
             mem: mem.clone(),
             allow_idmap: self.allow_idmap,
             shm_region: self.shm_region.clone(),
-            #[cfg(target_os = "macos")]
-            immutable_reads: self.avail_features
-                & self.acked_features
-                & IMMUTABLE_FILE_READ_FEATURE
-                != 0,
             image_reads: self.acked_features & self.avail_features & IMAGE_READ_FEATURE != 0,
             image_batch_reads: self.acked_features & self.avail_features & IMAGE_BATCH_READ_FEATURE
                 != 0,
@@ -818,46 +796,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs.avail_features() & READ_INDEX_FEATURE != 0, offered);
-    }
-
-    #[rstest::rstest]
-    #[case::immutable(true, true, true)]
-    #[case::ordinary_read_only(true, false, false)]
-    #[case::writable(false, false, false)]
-    fn wal_resident_open_requires_certified_backing(
-        #[case] read_only: bool,
-        #[case] keep_file_pages: bool,
-        #[case] eligible: bool,
-    ) {
-        let mut fs = Fs::new_with_profile(
-            &crate::vmm::vmm_config::fs::FsDeviceConfig {
-                fs_id: "baseline".into(),
-                semantics: PermissionSemantics::LinuxComplete,
-                shared_dir: Some("/shared".into()),
-                shm_size: None,
-                read_only,
-                managed: false,
-                keep_file_pages,
-                metadata_ttl: Duration::from_secs(60),
-                virtual_entries: vec![],
-                overlay: None,
-            },
-            Arc::new(AtomicI32::new(0)),
-            Arc::new(crate::env::fs::FsProfile::parse(|_| None).unwrap()),
-        )
-        .unwrap();
-        assert_eq!(
-            fs.avail_features() & WAL_RESIDENT_OPEN_FEATURE != 0,
-            eligible && cfg!(target_os = "macos"),
-        );
-        assert_eq!(
-            fs.avail_features() & IMMUTABLE_FILE_READ_FEATURE != 0,
-            eligible && cfg!(target_os = "macos"),
-        );
-        let old_offer =
-            fs.avail_features() & !(WAL_RESIDENT_OPEN_FEATURE | IMMUTABLE_FILE_READ_FEATURE);
-        fs.restore_transport(1, old_offer).unwrap();
-        assert_eq!(fs.avail_features(), old_offer);
     }
 
     #[test]

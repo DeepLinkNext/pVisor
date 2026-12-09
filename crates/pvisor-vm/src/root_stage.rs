@@ -71,6 +71,10 @@ impl RootStage {
         }
     }
 
+    pub(crate) fn session_ids(&self) -> (u64, u64) {
+        (self.template.baseline, self.template.generation)
+    }
+
     pub(crate) fn write_masks(&self, window: &File) -> io::Result<()> {
         if let Some(mask) = &self.template.mask {
             window.write_all_at(mask.as_bytes(), model::ROOT_MASK_OFFSET as u64 + 8)?;
@@ -117,7 +121,7 @@ impl RootStage {
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
-        let end = published_end(window, last.end, true)?;
+        let end = published_end(window, last.end)?;
         if end as u64 > staged_end {
             return Err(invalid("root WAL cursor exceeds staged bytes"));
         }
@@ -334,12 +338,74 @@ mod tests {
                 data: vec![9],
             })
             .unwrap();
+        writer
+            .commit(Operation::Write {
+                object: id,
+                offset: 5,
+                data: vec![8],
+            })
+            .unwrap();
         let bytes = writer.bytes();
         assert!(bytes.len() > end);
         assert!(publish(&bytes[..bytes.len() - 1]).is_err());
         assert_eq!(fs::read(root.target.join("data"))?, [0, 1, 2, 3, 4]);
         publish(bytes)?;
-        assert_eq!(fs::read(root.target.join("alias"))?, [0, 0, 0, 0, 9]);
+        assert_eq!(fs::read(root.target.join("alias"))?, [0, 0, 0, 0, 9, 8]);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn replay_keeps_pending_bytes_when_it_evicts_and_reopens_a_file() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut objects = Vec::new();
+        for name in b'a'..=b'i' {
+            let Outcome::Created(id) = writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: vec![name],
+                    mode: 0o640,
+                    owner: None,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            objects.push(id);
+        }
+        for offset in [0, 1] {
+            for (index, &object) in objects.iter().enumerate() {
+                writer
+                    .commit(Operation::Write {
+                        object,
+                        offset,
+                        data: vec![b'a' + index as u8],
+                    })
+                    .unwrap();
+            }
+        }
+        for offset in [4, 2] {
+            writer
+                .commit(Operation::Write {
+                    object: objects[0],
+                    offset,
+                    data: vec![b'a'],
+                })
+                .unwrap();
+        }
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(writer.bytes(), 4096)?;
+        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        commit(&root, &window)?;
+        for name in b'a'..=b'i' {
+            let path = root.target.join(char::from(name).to_string());
+            let expected = if name == b'a' {
+                b"aaa\0a".as_slice()
+            } else {
+                &[name, name]
+            };
+            assert_eq!(fs::read(&path)?, expected);
+            assert_eq!(fs::metadata(path)?.mode() & 0o777, 0o640);
+        }
         Ok(())
     }
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use aster_fuse::{
     EntryReply, FUSE_ROOT_ID, FuseInitFlags, FuseNodeId, ReadReq,
     ops::read_index::ReaddirplusOperation,
@@ -46,7 +45,7 @@ const CAPACITY: usize = 1024 * 1024;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
-pub(super) fn config() -> Option<(u64, u64, bool)> {
+pub(super) fn config() -> Option<(u64, u64)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     return crate::device::wal_stage_config();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -55,9 +54,7 @@ pub(super) fn config() -> Option<(u64, u64, bool)> {
 
 pub(super) struct WalStage {
     writer: Writer,
-    checkpoint: bool,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
-    dirty_pages: usize,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
@@ -72,28 +69,20 @@ struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
-    journal: Option<Mutex<Journal>>,
+    journal: Mutex<Journal>,
 }
 
-pub(super) struct PageLease {
-    reader: Arc<BaselineReader>,
-    writing: bool,
-}
+struct PageWriteGuard<'a>(&'a BaselineReader);
 
-impl Drop for PageLease {
+impl Drop for PageWriteGuard<'_> {
     fn drop(&mut self) {
-        if self.writing {
-            self.reader.writing.store(false, Ordering::Release);
-        } else {
-            self.reader.leases.fetch_sub(1, Ordering::Release);
-        }
+        self.0.writing.store(false, Ordering::Release);
     }
 }
 
 pub(super) struct BaselineReader {
     edits: Mutex<Extents>,
     weak_self: Weak<Self>,
-    leases: AtomicUsize,
     writing: core::sync::atomic::AtomicBool,
     inode: Weak<VirtioFsInode>,
     end: AtomicUsize,
@@ -103,14 +92,18 @@ pub(super) struct BaselineReader {
 }
 
 impl BaselineReader {
+    fn write_guard(&self) -> PageWriteGuard<'_> {
+        let _guard = self.idle.queue.lock();
+        self.writing.store(true, Ordering::Relaxed);
+        PageWriteGuard(self)
+    }
+
     fn fill(&self, first: usize, pages: &[LockedCachePage]) -> Result<()> {
         let start = first * PAGE_SIZE;
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
-        if let Some(journal) = &self.idle.journal
-            && edits.overlaps(start..end)
-        {
-            let journal = journal.lock();
+        if edits.overlaps(start..end) {
+            let journal = self.idle.journal.lock();
             let mut buf = Vec::new();
             buf.try_reserve_exact(end - start)
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
@@ -230,8 +223,6 @@ impl BaselineReader {
             let idx = key.1;
             if let Some(owner) = owner.upgrade()
                 && (owner.writing.load(Ordering::Acquire)
-                    || (owner.leases.load(Ordering::Acquire) != 0
-                        && idx * PAGE_SIZE < owner.end.load(Ordering::Acquire))
                     || owner
                         .cache
                         .get()
@@ -266,19 +257,10 @@ impl PageCacheBackend for BaselineReader {
 
 pub(super) struct WalPages {
     cache: PageCache,
-    dirty: BTreeSet<usize>,
-    baseline: Option<Arc<BaselineReader>>,
+    baseline: Arc<BaselineReader>,
 }
 
 impl WalPages {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            cache: PageCache::new_anon(0)?,
-            dirty: BTreeSet::new(),
-            baseline: None,
-        })
-    }
-
     pub(super) fn from_baseline(
         inode: Weak<VirtioFsInode>,
         size: usize,
@@ -288,7 +270,6 @@ impl WalPages {
             edits: Mutex::new(Extents::default()),
             weak_self: weak.clone(),
             writing: core::sync::atomic::AtomicBool::new(false),
-            leases: AtomicUsize::new(0),
             inode,
             end: AtomicUsize::new(size),
             handles: OpenHandles::new(),
@@ -302,59 +283,12 @@ impl WalPages {
         reader.cache.call_once(|| Arc::downgrade(cache.as_vmo()));
         Ok(Self {
             cache,
-            dirty: BTreeSet::new(),
-            baseline: Some(reader),
+            baseline: reader,
         })
-    }
-
-    fn lease(&self, writing: bool) -> Option<PageLease> {
-        let reader = self.baseline.as_ref()?;
-        let _guard = reader.idle.queue.lock();
-        if writing {
-            reader.writing.store(true, Ordering::Relaxed);
-        } else {
-            reader.leases.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(PageLease {
-            reader: reader.clone(),
-            writing,
-        })
-    }
-
-    pub(super) fn resident_lease(&self) -> Option<PageLease> {
-        let lease = self.lease(false)?;
-        let count = lease.reader.end.load(Ordering::Acquire).div_ceil(PAGE_SIZE);
-        (count <= CAPACITY / PAGE_SIZE
-            && (0..count).all(|idx| self.cache.as_vmo().page_is_ready(idx)))
-        .then_some(lease)
-    }
-
-    pub(super) fn read_immutable_file(
-        &mut self,
-        inode: &VirtioFsInode,
-        size: usize,
-        credentials: (u32, u32, u32),
-    ) -> Result<bool> {
-        let reader = self.baseline.as_ref().unwrap();
-        if size == 0
-            || size > PAGE_SIZE
-            || reader.edits.lock().overlaps(0..size)
-            || reader.end.load(Ordering::Acquire) != size
-            || self.cache.as_vmo().page_is_ready(0)
-        {
-            return Ok(false);
-        }
-        let fs = inode.fs_ref();
-        let session = fs.session();
-        let buf = session.alloc_read_buf(size)?;
-        session.read_immutable_file(inode.nodeid(), size as u32, buf.clone(), credentials)?;
-        self.cache.seed_first_page(buf.reader()?.limit(size))?;
-        reader.remember_clean(0, 1);
-        Ok(true)
     }
 
     pub(super) fn bind(&self, handle: &Arc<super::open_handle::VirtioFsOpenHandle>) {
-        self.baseline.as_ref().unwrap().handles.insert(handle);
+        self.baseline.handles.insert(handle);
     }
 
     pub(super) fn vmo(&self) -> Arc<Vmo> {
@@ -378,7 +312,7 @@ impl WalStage {
     pub(super) fn load(
         fs: &Arc<VirtioFs>,
         root: &Arc<VirtioFsInode>,
-        (baseline, generation, checkpoint): (u64, u64, bool),
+        (baseline, generation): (u64, u64),
     ) -> Result<Self> {
         let mut entries = Vec::new();
         let mut objects: BTreeMap<u64, Arc<dyn Inode>> = BTreeMap::new();
@@ -433,30 +367,15 @@ impl WalStage {
                 objects.insert(object, inode);
             }
         }
-        let journal = ostd::boot::boot_info()
-            .kernel_cmdline
-            .split_ascii_whitespace()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "pvisor_wal_stream=1")
-            .then(|| Mutex::new(Journal::new(fs.session().clone())));
         let mut namespace = Namespace::new(
             baseline,
             generation,
             directories.values().map(|dir| dir.id).collect(),
             entries,
-            if journal.is_some() {
-                usize::MAX
-            } else {
-                CAPACITY
-            },
+            usize::MAX,
         )
         .map_err(|_| Error::new(Errno::EINVAL))?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if ostd::boot::boot_info()
-            .kernel_cmdline
-            .split_ascii_whitespace()
-            .take_while(|a| *a != "--")
-            .any(|a| a == "PVISOR_ROOT_WAL=1")
         {
             let bytes = crate::device::wal_header_bytes(super::wal_namespace::ROOT_MASK_OFFSET)?;
             if !bytes.is_empty() {
@@ -469,12 +388,10 @@ impl WalStage {
         namespace.admit_baseline_writes(baseline_objects.values().copied());
         Ok(Self {
             writer: Writer::new(namespace, CAPACITY),
-            checkpoint,
             objects,
-            dirty_pages: 0,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
-                journal,
+                journal: Mutex::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,
             directories,
@@ -670,11 +587,11 @@ impl WalStage {
         mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
         let node = match kind {
-            InodeType::File => WalNode::File(Mutex::new(if self.idle_pages.journal.is_some() {
-                WalPages::from_baseline(Weak::new(), 0, self.idle_pages.clone())?
-            } else {
-                WalPages::new()?
-            })),
+            InodeType::File => WalNode::File(Mutex::new(WalPages::from_baseline(
+                Weak::new(),
+                0,
+                self.idle_pages.clone(),
+            )?)),
             InodeType::Dir => WalNode::Directory,
             _ => return Err(Error::new(Errno::EOPNOTSUPP)),
         };
@@ -797,22 +714,50 @@ impl WalStage {
         if !reader.has_remain() {
             return Ok(0);
         }
-        let old_len = self.metadata(self.objects[&object].ino())?.size;
+        let mut old_len = self.metadata(self.objects[&object].ino())?.size;
         let offset = if append { old_len } else { offset };
         let length = reader
             .remain()
-            .min(CHUNK_BYTES)
             .min((MAX_FILE_BYTES as usize).saturating_sub(offset));
         if length == 0 {
             return_errno!(Errno::EFBIG);
         }
+        let mut written = 0;
+        while written < length {
+            let chunk = (length - written).min(CHUNK_BYTES);
+            let copied =
+                match self.write_chunk(object, pages, offset + written, old_len, chunk, reader) {
+                    Ok(copied) => copied,
+                    Err(error) if written == 0 => return Err(error),
+                    Err(_) => break,
+                };
+            written += copied;
+            if copied < chunk {
+                break;
+            }
+            old_len = old_len.max(offset + written);
+        }
+        Ok(written)
+    }
+
+    fn write_chunk(
+        &mut self,
+        object: u64,
+        pages: &mut WalPages,
+        offset: usize,
+        old_len: usize,
+        length: usize,
+        reader: &mut VmReader,
+    ) -> Result<usize> {
         let mut data = Vec::new();
         data.try_reserve_exact(length)
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(length, 0);
+        // A failed page-cache preparation or journal append leaves this range unwritten.
+        let mut source = reader.clone();
         let copied = match VmWriter::from(data.as_mut_slice())
             .to_fallible()
-            .write_fallible(reader)
+            .write_fallible(&mut source)
         {
             Ok(copied) | Err((_, copied @ 1..)) => copied,
             Err((error, 0)) => return Err(error.into()),
@@ -820,27 +765,10 @@ impl WalStage {
         data.truncate(copied);
         let end = offset + copied;
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        let payload = self
-            .idle_pages
-            .journal
-            .as_ref()
-            .map(|log| log.lock().len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET);
-        let additional = if payload.is_none() {
-            let count = touched
-                .clone()
-                .filter(|idx| !pages.dirty.contains(idx))
-                .count();
-            if self.dirty_pages + count > CAPACITY / PAGE_SIZE {
-                return_errno!(Errno::ENOSPC);
-            }
-            count
-        } else {
-            0
-        };
-        let _lease = pages.lease(true);
-        let apply = pages
-            .cache
-            .prepare_file_write(offset..end, old_len, payload.is_some())?;
+        let payload =
+            self.idle_pages.journal.lock().len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET;
+        let lease = pages.baseline.write_guard();
+        let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
         self.commit(Operation::Write {
             object,
             offset: offset as u64,
@@ -852,28 +780,12 @@ impl WalStage {
         else {
             unreachable!();
         };
-        if let Some(source) = payload {
-            pages
-                .baseline
-                .as_ref()
-                .unwrap()
-                .edits
-                .lock()
-                .replace(offset..end, source);
-        }
+        pages.baseline.edits.lock().replace(offset..end, payload);
         apply(data);
-        drop(_lease);
-        if payload.is_some() {
-            pages
-                .baseline
-                .as_ref()
-                .unwrap()
-                .remember_clean(touched.start, touched.len());
-        } else {
-            pages.dirty.extend(touched);
-            self.dirty_pages += additional;
-        }
+        drop(lease);
+        pages.baseline.remember_clean(touched.start, touched.len());
         self.update_size(object, old_len.max(end), pages);
+        reader.skip(copied);
         Ok(copied)
     }
 
@@ -889,14 +801,11 @@ impl WalStage {
             object,
             size: size as u64,
         })?;
-        let _lease = pages.lease(true);
+        let _lease = pages.baseline.write_guard();
         if size < old_len {
-            if let Some(reader) = &pages.baseline {
-                reader.end.fetch_min(size, Ordering::AcqRel);
-                reader.edits.lock().truncate(size);
-            }
+            pages.baseline.end.fetch_min(size, Ordering::AcqRel);
+            pages.baseline.edits.lock().truncate(size);
             pages.cache.clear_resident_tail(size);
-            self.dirty_pages -= pages.dirty.split_off(&size.div_ceil(PAGE_SIZE)).len();
         }
         pages.cache.resize_from_backing(size, old_len).unwrap();
         self.update_size(object, size, pages);
@@ -908,10 +817,7 @@ impl WalStage {
         let attrs = self.metadata.get_mut(&self.objects[&object].ino()).unwrap();
         attrs.size = size;
         attrs.nr_sectors_allocated = if self.objects[&object].ino() & LOCAL_INO != 0 {
-            pages.baseline.as_ref().map_or_else(
-                || pages.dirty.len(),
-                |pager| pager.edits.lock().allocated_pages(),
-            ) * (PAGE_SIZE / 512)
+            pages.baseline.edits.lock().allocated_pages() * (PAGE_SIZE / 512)
         } else {
             size.div_ceil(512)
         };
@@ -1265,36 +1171,23 @@ impl WalStage {
     }
 
     pub(super) fn sync_file(&self) -> Result<()> {
-        if !self.checkpoint {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
+        // File sync is local. Only syncfs submits the pending WAL batch.
         Ok(())
     }
 
-    pub(super) fn publish_for_sync(&mut self) -> Result<bool> {
-        self.sync_file()?;
-        if let Some(journal) = &self.idle_pages.journal {
-            let mut journal = journal.lock();
-            journal.checkpoint()?;
-            return Ok(journal.is_root_stage());
-        }
-        self.writer.checkpoint(publish)?;
-        Ok(false)
+    pub(super) fn publish_batch(&mut self) -> Result<()> {
+        self.idle_pages.journal.lock().publish_batch()
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
         let exchange = matches!(op, Operation::Exchange { .. });
-        let result = if let Some(journal) = &self.idle_pages.journal {
-            self.writer.commit_stream(op, |frame| {
-                journal.lock().append(frame).map_err(StageError::Kernel)
-            })
-        } else if self.checkpoint {
-            self.writer.commit(op).map_err(StageError::Wire)
-        } else {
-            self.writer.commit_with(op, |offset, bytes| {
-                publish(offset, bytes).map_err(StageError::Kernel)
-            })
-        };
+        let result = self.writer.commit_stream(op, |frame| {
+            self.idle_pages
+                .journal
+                .lock()
+                .append(frame)
+                .map_err(StageError::Kernel)
+        });
         let outcome = result.map_err(|err| match err {
             StageError::Kernel(error) => error,
             StageError::Wire(WireError::Capacity | WireError::State(NamespaceError::Full)) => {
@@ -1344,15 +1237,5 @@ enum StageError {
 impl From<WireError> for StageError {
     fn from(error: WireError) -> Self {
         Self::Wire(error)
-    }
-}
-
-fn publish(offset: usize, bytes: &[u8]) -> Result<()> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    return crate::device::publish_wal_bytes(offset, bytes);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (offset, bytes);
-        Err(Error::new(Errno::EOPNOTSUPP))
     }
 }

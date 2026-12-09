@@ -40,7 +40,6 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     implicit_init: bool,
     deferred_root: bool,
     prefer_root_wal: bool,
-    workspace_ids: Option<(u64, u64)>,
     guest_idle: bool,
     disable_proactive_compaction: bool,
     idle_offload_minimum: std::time::Duration,
@@ -71,7 +70,6 @@ impl<B: Backend> Builder<B> {
             implicit_init: cfg!(feature = "init-blob"),
             deferred_root: false,
             prefer_root_wal: false,
-            workspace_ids: None,
             guest_idle: false,
             disable_proactive_compaction: false,
             idle_offload_minimum: std::time::Duration::from_secs(1),
@@ -326,27 +324,6 @@ impl<B: Backend> Builder<B> {
         self.resources.dhcp_client |= options.guest_dhcp;
         Ok(())
     }
-    fn validate_wal_profile(&self) -> io::Result<()> {
-        if !self.resources.rust_native_kernel
-            || !cfg!(any(
-                all(target_os = "linux", target_arch = "x86_64"),
-                all(target_os = "macos", target_arch = "aarch64")
-            ))
-            || cfg!(any(feature = "tee", feature = "efi", feature = "aws-nitro"))
-            || self.resources.snapshot_profile
-            || self.resources.ram_backing.is_some()
-            || self.resources.shared_kernel_base.is_some()
-            || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
-            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "WAL window requires Linux x86_64 or Apple Silicon RNGK with private RAM and no other shared windows",
-            ));
-        }
-        Ok(())
-    }
-
     #[cfg(all(
         not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
         any(
@@ -366,28 +343,28 @@ impl<B: Backend> Builder<B> {
         )
     ))]
     fn prepare_root_stage(&mut self) -> io::Result<()> {
+        use crate::vmm::resources::{RootWal, WAL_STAGE_TAG};
+        use rand::TryRngCore;
         use std::{
             fs,
-            os::unix::fs::{MetadataExt, PermissionsExt},
+            os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
             path::Path,
         };
         if !cfg!(pvisor_root_stage_wal_v1)
             || !self.prefer_root_wal
             || !self.implicit_init
-            || self.workspace_ids.is_some()
-            || self.validate_wal_profile().is_err()
+            || !self.resources.rust_native_kernel
+            || self.resources.snapshot_profile
             || self.resources.machine_restore.is_some()
-            || [
-                "PVISOR_DIAG_NATIVE_WAL_WINDOW",
-                "PVISOR_DIAG_NATIVE_WAL_STAGE",
-            ]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some())
+            || self.resources.ram_backing.is_some()
+            || self.resources.shared_kernel_base.is_some()
+            || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
+            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
             || self
                 .resources
                 .fs
                 .iter()
-                .any(|f| matches!(f.fs_id.as_str(), "pvisor-wal-stage" | "pvisor-root-lower"))
+                .any(|f| matches!(f.fs_id.as_str(), WAL_STAGE_TAG | "pvisor-root-lower"))
         {
             return Ok(());
         }
@@ -517,7 +494,6 @@ impl<B: Backend> Builder<B> {
         let work = scratch.path().join("lower-work");
         fs::create_dir(&upper)?;
         fs::create_dir(&work)?;
-        let observer = self.checkpoint_workspace(&baseline)?;
         let mut lower = self.resources.fs[index].clone();
         lower.fs_id = "pvisor-root-lower".into();
         lower.read_only = true;
@@ -535,6 +511,17 @@ impl<B: Backend> Builder<B> {
         };
         cfg.upper_dir = utf8(&upper)?;
         cfg.work_dir = Some(utf8(&work)?);
+
+        let window = Arc::new(crate::vmm::ram::root_wal_window()?);
+        window.write_all_at(b"GWNSPL01", 8)?;
+        let mut rng = rand::rngs::OsRng;
+        let baseline_id = rng.try_next_u64().map_err(io::Error::other)?;
+        let generation = rng.try_next_u64().map_err(io::Error::other)?;
+        let stage =
+            crate::root_stage::RootStage::new(scratch, target, baseline_id, generation, mask);
+        stage.write_masks(&window)?;
+
+        self.read_only_filesystem(WAL_STAGE_TAG, &baseline, true)?;
         self.resources.add_fs_device(lower);
         let boot = &mut self.resources.fs[index];
         boot.overlay = None;
@@ -550,15 +537,10 @@ impl<B: Backend> Builder<B> {
                 },
             });
         }
-        let root = crate::root_stage::RootStage::new(
-            scratch,
-            target,
-            observer.baseline,
-            observer.generation,
-            mask,
-        );
-        root.write_masks(self.resources.wal_window.as_ref().unwrap())?;
-        self.resources.root_stage = Some(Arc::new(root));
+        self.resources.root_wal = Some(RootWal {
+            window,
+            stage: Arc::new(stage),
+        });
         Ok(())
     }
 
@@ -634,64 +616,19 @@ impl<B: Backend> Builder<B> {
                 all(target_os = "macos", target_arch = "aarch64")
             )
         ))]
-        {
-            if uses_default_cmdline {
-                self.prepare_root_stage()?;
-            }
-            if self.resources.root_stage.is_some() {
-                command
-                    .prolog
-                    .get_or_insert_with(String::new)
-                    .push_str(" PVISOR_ROOT_WAL=1");
-            }
+        if uses_default_cmdline {
+            self.prepare_root_stage()?;
         }
-        let wal_stage = std::env::var("PVISOR_DIAG_NATIVE_WAL_STAGE").ok();
-        let diagnostic_window = std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_some();
-        if self.workspace_ids.is_some()
-            && (diagnostic_window || std::env::var_os("PVISOR_DIAG_NATIVE_WAL_STAGE").is_some())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "workspace already owns its WAL window",
-            ));
-        }
-        if std::env::var_os("PVISOR_DIAG_NATIVE_WAL_STAGE").is_some()
-            && wal_stage.as_deref().is_none_or(|value| {
-                let ids = value.strip_suffix(",checkpoint").unwrap_or(value);
-                !ids.split_once(',').is_some_and(|(baseline, generation)| {
-                    baseline.parse::<u64>().is_ok() && generation.parse::<u64>().is_ok()
-                }) || std::env::var_os("PVISOR_DIAG_NATIVE_WAL_WINDOW").is_none()
-                    || !self.resources.fs.iter().any(|fs| {
-                        fs.fs_id == "pvisor-wal-stage" && fs.read_only && fs.shared_dir.is_some()
-                    })
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WAL stage requires baseline,generation[,checkpoint], a WAL window and the read-only pvisor-wal-stage share",
-            ));
-        }
-        if diagnostic_window || self.workspace_ids.is_some() {
-            self.validate_wal_profile()?;
-            if diagnostic_window {
-                self.resources.wal_window = Some(crate::vmm::ram::open_diagnostic_window(
-                    "PVISOR_DIAG_NATIVE_WAL_WINDOW",
-                    crate::vmm::ram::WAL_WINDOW_SIZE,
-                )?);
-            }
-            let wal_stage = self
-                .workspace_ids
-                .map(|(baseline, generation)| format!("{baseline},{generation},checkpoint"))
-                .or(wal_stage);
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if let Some(wal) = &self.resources.root_wal {
+            use std::fmt::Write as _;
             let prolog = command.prolog.get_or_insert_with(String::new);
-            prolog.push_str(" pvisor_wal_window=1");
-            if self.resources.wal_stream {
-                prolog.push_str(" pvisor_wal_stream=1");
-            }
-            if let Some(stage) = wal_stage {
-                use std::fmt::Write as _;
-                write!(prolog, " pvisor_wal_stage={stage}").unwrap();
-            }
+            let (baseline, generation) = wal.stage.session_ids();
+            write!(
+                prolog,
+                " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint"
+            )
+            .unwrap();
         }
         if self.resources.rust_native_kernel {
             let prolog = command.prolog.get_or_insert_with(String::new);
@@ -927,59 +864,6 @@ impl<B: Backend> Builder<B> {
 mod firmware_tests {
     use super::*;
 
-    #[cfg(all(
-        not(any(feature = "tee", feature = "aws-nitro", feature = "efi")),
-        any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )
-    ))]
-    #[rstest::rstest]
-    fn checkpoint_workspace_requires_a_supported_frozen_stage() {
-        use std::os::unix::fs::{FileExt, symlink};
-
-        let tree = tempfile::tempdir().unwrap();
-        let mut builder = Builder::<NativeBackend>::new(1, 256).unwrap();
-        builder.resources.rust_native_kernel = false;
-        assert_eq!(
-            builder
-                .checkpoint_workspace(tree.path())
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-        builder.resources.rust_native_kernel = true;
-        let alias = tree.path().join("alias");
-        symlink("missing", &alias).unwrap();
-        assert_eq!(
-            builder
-                .checkpoint_workspace(tree.path())
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-        std::fs::remove_file(alias).unwrap();
-        assert!(builder.resources.fs.is_empty());
-        assert!(builder.resources.wal_window.is_none());
-        let stage = builder.checkpoint_workspace(tree.path()).unwrap();
-        let mut cursor = [1; 8];
-        stage.window.read_exact_at(&mut cursor, 0).unwrap();
-        assert_eq!(cursor, [0; 8]);
-        assert!(stage.window.write_at(&[1], 0).is_err());
-        assert_eq!(
-            builder.workspace_ids,
-            Some((stage.baseline, stage.generation))
-        );
-        assert!(builder.resources.fs[0].read_only);
-        assert!(
-            builder
-                .virtual_file("pvisor-wal-stage", "/extra", Vec::new(), 0o444, false)
-                .is_err()
-        );
-        assert!(builder.checkpoint_workspace(tree.path()).is_err());
-        assert_eq!(builder.resources.fs.len(), 1);
-    }
-
     #[test]
     fn task_stdio_replaces_implicit_console_and_validates() {
         let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
@@ -1121,51 +1005,6 @@ impl<B: Backend> Builder<B> {
             virtual_entries: Vec::new(),
         })
     }
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    pub(crate) fn checkpoint_workspace(
-        &mut self,
-        baseline: &std::path::Path,
-    ) -> io::Result<crate::api::WorkspaceCheckpoint> {
-        use rand::TryRngCore;
-        self.validate_wal_profile()?;
-        if [
-            "PVISOR_DIAG_NATIVE_WAL_WINDOW",
-            "PVISOR_DIAG_NATIVE_WAL_STAGE",
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "checkpoint workspace conflicts with diagnostic WAL settings",
-            ));
-        }
-        if !baseline.is_absolute() || !std::fs::symlink_metadata(baseline)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected an absolute baseline directory",
-            ));
-        }
-        crate::vmm::ram::validate_workspace_tree(baseline)?;
-        let (backing, window) = crate::vmm::ram::workspace_window()?;
-        std::os::unix::fs::FileExt::write_all_at(&backing, b"GWNSPL01", 8)?;
-        let mut rng = rand::rngs::OsRng;
-        let baseline_id = rng.try_next_u64().map_err(io::Error::other)?;
-        let generation = rng.try_next_u64().map_err(io::Error::other)?;
-        self.read_only_filesystem("pvisor-wal-stage", baseline, true)?;
-        self.resources.wal_window = Some(Arc::new(backing));
-        self.resources.wal_stream = true;
-        self.workspace_ids = Some((baseline_id, generation));
-        Ok(crate::api::WorkspaceCheckpoint {
-            window,
-            baseline: baseline_id,
-            generation,
-        })
-    }
-
     pub(crate) fn read_only_filesystem(
         &mut self,
         tag: &str,
@@ -1394,12 +1233,6 @@ impl<B: Backend> Builder<B> {
         mode: u32,
         one_shot: bool,
     ) -> io::Result<()> {
-        if self.workspace_ids.is_some() && tag == "pvisor-wal-stage" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "checkpoint workspace requires an exact physical baseline",
-            ));
-        }
         if self.deferred_root && matches!(tag, "/dev/root" | pvisor_guest::api::DEFERRED_ROOT_TAG) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1651,12 +1484,7 @@ mod contract_tests {
     #[case::periodic_override(1, Some("0"), None, "")]
     #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
     #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
-    #[case::explicit_tickless(
-        1,
-        Some("1"),
-        Some("1"),
-        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
-    )]
+    #[case::explicit_tickless(1, Some("1"), Some("1"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
     #[case::smp_default(2, None, None, " pvisor_wall_deadline=1")]
     #[case::four_vcpu_default(4, None, None, " pvisor_wall_deadline=1")]
     #[case::smp_periodic_override(4, Some("0"), None, "")]
@@ -1677,11 +1505,7 @@ mod contract_tests {
             ""
         };
         assert_eq!(
-            native_timer_args(
-                vcpus,
-                tickless.map(OsStr::new),
-                wall_deadline.map(OsStr::new)
-            ),
+            native_timer_args(vcpus, tickless.map(OsStr::new), wall_deadline.map(OsStr::new)),
             expected
         );
     }
@@ -1722,13 +1546,11 @@ mod contract_tests {
     #[test]
     fn custom_init_preserves_the_explicit_empty_legacy_command_contract() {
         let result = command_line::<<NativeBackend as Backend>::Arch>(&command()).unwrap();
-        assert!(
-            result
-                .prolog
-                .as_deref()
-                .unwrap()
-                .ends_with(" init=/init.pvisor")
-        );
+        assert!(result
+            .prolog
+            .as_deref()
+            .unwrap()
+            .ends_with(" init=/init.pvisor"));
         assert_eq!(
             result.krun_env.as_deref(),
             Some(" KRUN_INIT=/payload KRUN_WORKDIR=/   ")

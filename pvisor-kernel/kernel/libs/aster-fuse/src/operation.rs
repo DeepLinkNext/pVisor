@@ -142,8 +142,6 @@ pub enum FuseOpcode {
     ReadIndex = 53,
     /// Validate a pinned root child by name without acquiring a lookup reference.
     CheckMountpoint = 0x5056_0001,
-    /// Authorize an open and return a complete single-page immutable file.
-    ReadImmutableFile = 0x5056_0002,
     WalRead = 0x5056_0003,
     WalAppend = 0x5056_0004,
     ReadImageBatch = 0x5056_0005,

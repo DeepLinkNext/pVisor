@@ -460,13 +460,6 @@ impl Vmo {
         self.size.load(Ordering::Acquire)
     }
 
-    pub(crate) fn page_is_ready(&self, idx: usize) -> bool {
-        self.pages
-            .lock()
-            .load(idx as u64)
-            .is_some_and(|p| !p.state().is_uninit())
-    }
-
     /// Drop a clean file page, preserving private COW copies. The caller
     /// excludes buffered writes and resizing while reclaiming the slot.
     pub(crate) fn reclaim_clean_page(&self, idx: usize) -> bool {

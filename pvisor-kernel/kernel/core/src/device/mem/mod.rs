@@ -34,9 +34,7 @@ use device_id::{DeviceId, MajorId, MinorId};
 use file::MemFile;
 pub(crate) use file::{getrandom, geturandom};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) use file::{
-    publish_wal_bytes, publish_wal_cursor, stage_wal_bytes, wal_header_bytes, wal_stage_config,
-};
+pub(crate) use file::{publish_wal_cursor, stage_wal_bytes, wal_header_bytes, wal_stage_config};
 use spin::Once;
 
 use super::{
@@ -67,15 +65,8 @@ pub(super) fn init_in_first_kthread() {
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "pvisor_wal_window=1")
     {
-        let result = file::init_wal_window().and_then(|()| {
-            if wal_stage_config().is_some() {
-                Ok(())
-            } else {
-                add_device(MemFile::Wal)
-            }
-        });
-        if let Err(error) = result {
-            warn!("WAL diagnostic device unavailable: {:?}", error);
+        if let Err(error) = file::init_wal_window() {
+            warn!("WAL window unavailable: {:?}", error);
         }
     }
 }
@@ -94,7 +85,6 @@ impl Class for MemClass {
                 mkmod!(a + rw)
             }
             MemFile::Kmsg => mkmod!(a + r, u + w),
-            MemFile::Wal => mkmod!(u + w),
             _ => return None,
         };
         Some(DevNode {

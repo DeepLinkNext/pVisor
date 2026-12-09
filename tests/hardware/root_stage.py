@@ -31,6 +31,8 @@ def verify(root, upper, volume):
     expected = bytearray(original)
     expected[65534:65538] = b"edit"
     assert (upper / "copy-target").read_bytes() == expected
+    assert (upper / "large-write").read_bytes() == bytes([0x73]) * (1024 * 1024)
+    assert (upper / "fault-write").read_bytes() == bytes([0x53]) * (20 * 1024) + b"!"
     assert (root / "context/tree/copy-target").read_bytes() == original
     assert not (upper / "copy-original").exists()
     assert (upper / ".wh.deleted").is_file()

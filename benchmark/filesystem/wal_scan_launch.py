@@ -30,4 +30,4 @@ if arm != "vfs-control":
     raise ValueError(arm)
 
 driver = os.environ["SCAN_DRIVER"]
-os.execv(driver, [driver, str(root), "-", arm, operation, tree])
+os.execv(driver, [driver, str(root), tree, operation])

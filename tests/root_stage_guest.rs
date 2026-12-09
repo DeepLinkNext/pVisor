@@ -1,5 +1,7 @@
 use std::{
-    fs, io,
+    ffi::c_void,
+    fs,
+    io::{self, Write},
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::Path,
     thread,
@@ -8,6 +10,69 @@ use std::{
 
 unsafe extern "C" {
     fn syncfs(fd: i32) -> i32;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn write(fd: i32, data: *const c_void, len: usize) -> isize;
+}
+
+const FAULT_PREFIX: usize = 20 * 1024;
+
+fn assert_fault_bytes() -> io::Result<()> {
+    let bytes = fs::read("/fault-write")?;
+    assert_eq!(bytes.len(), FAULT_PREFIX + 1);
+    assert!(bytes[..FAULT_PREFIX].iter().all(|&byte| byte == 0x53));
+    assert_eq!(bytes[FAULT_PREFIX], b'!');
+    Ok(())
+}
+
+fn write_across_fault() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const PROT_NONE: i32 = 0;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
+    const EFAULT: i32 = 14;
+    let mut file = fs::File::create("/fault-write")?;
+    let len = FAULT_PREFIX + PAGE;
+    // SAFETY: Request a new private anonymous mapping owned by this probe.
+    let addr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ_WRITE,
+            MAP_PRIVATE_ANONYMOUS,
+            -1,
+            0,
+        )
+    }
+    .cast::<u8>();
+    assert!(
+        !addr.is_null() && addr as usize != usize::MAX,
+        "mmap failed"
+    );
+    // SAFETY: Initialize the mapped prefix before protecting the last page.
+    let guard = unsafe {
+        addr.write_bytes(0x53, FAULT_PREFIX);
+        addr.add(FAULT_PREFIX)
+    };
+    // SAFETY: The guard is a page-aligned subrange of our mapping.
+    assert_eq!(unsafe { mprotect(guard.cast(), PAGE, PROT_NONE) }, 0);
+    let fd = file.as_raw_fd();
+    // SAFETY: Raw write lets the guest kernel handle the fault without a Rust slice
+    // over the guard page. The file descriptor and mapping stay live until return.
+    let (prefix, rejected, error) = unsafe {
+        let prefix = write(fd, addr.cast(), len);
+        let rejected = write(fd, guard.cast(), 1);
+        (prefix, rejected, io::Error::last_os_error())
+    };
+    // SAFETY: Release exactly the range returned by mmap.
+    assert_eq!(unsafe { munmap(addr.cast(), len) }, 0);
+    assert_eq!(prefix, FAULT_PREFIX as isize);
+    assert_eq!(rejected, -1);
+    assert_eq!(error.raw_os_error(), Some(EFAULT));
+    file.write_all(b"!")?;
+    assert_fault_bytes()
 }
 
 fn commit(root: &fs::File) -> io::Result<()> {
@@ -52,6 +117,8 @@ fn main() -> io::Result<()> {
         assert!(!Path::new("/work/volume-only").try_exists()?);
         assert_eq!(fs::read("/batch-alias")?, b"third");
         assert!(!Path::new("/batch-data").try_exists()?);
+        assert_eq!(fs::read("/large-write")?, vec![0x73; 1024 * 1024]);
+        assert_fault_bytes()?;
         println!("RESTART_OK");
         return Ok(());
     }
@@ -70,6 +137,10 @@ fn main() -> io::Result<()> {
         .open("/copy-target")?
         .write_all_at(b"edit", 65534)?;
     fs::write("/batch-data", b"first")?;
+    let data = vec![0x73; 1024 * 1024];
+    assert_eq!(fs::File::create("/large-write")?.write(&data)?, data.len());
+    assert_eq!(fs::read("/large-write")?, data);
+    write_across_fault()?;
     commit(&root)?;
     fs::hard_link("/batch-data", "/batch-alias")?;
     fs::write("/batch-data", b"second")?;

@@ -136,15 +136,15 @@ impl ZeroCopyWriter for &mut OwnedReadBuffer {
 pub(super) struct WalSpool {
     file: Arc<File>,
     end: Mutex<u64>,
-    pub(super) root_stage: Option<Arc<crate::root_stage::RootStage>>,
+    stage: Arc<crate::root_stage::RootStage>,
 }
 
 impl WalSpool {
-    pub(super) fn new(file: Arc<File>) -> Self {
+    pub(super) fn new(file: Arc<File>, stage: Arc<crate::root_stage::RootStage>) -> Self {
         Self {
             file,
             end: Mutex::new(1 << 20),
-            root_stage: None,
+            stage,
         }
     }
 
@@ -361,7 +361,6 @@ impl<F: FileSystem + Sync> Server<F> {
         let label = match in_header.opcode {
             x if x == Opcode::WalAppend as u32 => "WAL_APPEND",
             x if x == Opcode::WalRead as u32 => "WAL_READ",
-            x if x == Opcode::ReadImmutableFile as u32 => "READ_IMMUTABLE_FILE",
             x if x == Opcode::ReadImageBatch as u32 => "READ_IMAGE_BATCH",
             x if x == Opcode::CheckMountpoint as u32 => "CHECK_MOUNTPOINT",
             x if x == Opcode::Lookup as u32 => "LOOKUP",
@@ -417,7 +416,6 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::WalRead as u32 || x == Opcode::WalAppend as u32 => {
                 self.wal_io(in_header, r, w)
             }
-            x if x == Opcode::ReadImmutableFile as u32 => self.read_immutable_file(in_header, r, w),
             x if x == Opcode::ReadImageBatch as u32 => self.read_image_batch(in_header, r, w),
             x if x == Opcode::CheckMountpoint as u32 => self.check_mountpoint(in_header, r, w),
             x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
@@ -546,32 +544,6 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn read_immutable_file(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
-        if header.len as usize != size_of::<InHeader>() + size_of::<ReadIn>() {
-            return reply_error(io::Error::from_raw_os_error(libc::EINVAL), header.unique, w);
-        }
-        let arg: ReadIn = r.read_obj().map_err(Error::DecodeMessage)?;
-        if arg.size == 0
-            || arg.size > super::fuse::IMMUTABLE_READ_BYTES
-            || arg.offset != 0
-            || arg.fh != 0
-            || arg.flags != 0
-            || arg.read_flags != 0
-            || arg.lock_owner != 0
-            || arg.padding != 0
-        {
-            return reply_error(io::Error::from_raw_os_error(libc::EINVAL), header.unique, w);
-        }
-        match self.fs.read_immutable_file(
-            Context::from(header),
-            header.nodeid.into(),
-            arg.size as usize,
-        ) {
-            Ok(bytes) => reply_ok(None::<u8>, Some(&bytes), header.unique, w),
-            Err(error) => reply_error(error, header.unique, w),
-        }
-    }
-
     fn read_image_batch(&self, header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
         let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
         let body_len = (header.len as usize).saturating_sub(size_of::<InHeader>());
@@ -587,7 +559,7 @@ impl<F: FileSystem + Sync> Server<F> {
         for i in 0..count {
             let file: ImageRead = r.read_obj().map_err(Error::DecodeMessage)?;
             if file.nodeid <= ROOT_ID
-                || !(1..=IMMUTABLE_READ_BYTES).contains(&file.size)
+                || !(1..=IMAGE_BATCH_FILE_BYTES).contains(&file.size)
                 || file.padding != 0
                 || files[..i].iter().any(|other| other.nodeid == file.nodeid)
             {
@@ -1361,13 +1333,11 @@ impl<F: FileSystem + Sync> Server<F> {
         }
         let _: SyncfsIn = r.read_obj().map_err(Error::DecodeMessage)?;
         let result = match self.wal_spool.as_deref() {
-            Some(WalSpool {
-                file,
-                end,
-                root_stage: Some(root),
-            }) => {
-                let staged_end = *end.lock().unwrap();
-                root.commit_batch(file, staged_end)
+            Some(spool) => {
+                let staged_end = *spool.end.lock().unwrap();
+                spool
+                    .stage
+                    .commit_batch(&spool.file, staged_end)
                     .map_err(crate::devices::virtio::linux_errno::linux_error)
             }
             _ => self.fs.syncfs(Context::from(in_header)),
@@ -4172,10 +4142,17 @@ mod wal_spool_tests {
     use super::*;
     use rstest::rstest;
 
+    fn spool(file: File) -> io::Result<WalSpool> {
+        let scratch = tempfile::tempdir()?;
+        let target = scratch.path().join("upper");
+        let stage = crate::root_stage::RootStage::new(scratch, target, 1, 1, None);
+        Ok(WalSpool::new(Arc::new(file), Arc::new(stage)))
+    }
+
     #[rstest]
     fn append_is_contiguous_and_retries_preserve_existing_bytes() -> io::Result<()> {
         let start = 1 << 20;
-        let spool = WalSpool::new(Arc::new(tempfile::tempfile()?));
+        let spool = spool(tempfile::tempfile()?)?;
         spool.append(start, b"first")?;
         spool.append(start, b"first")?;
         spool.append(start + 1, b"ir")?;
@@ -4201,7 +4178,7 @@ mod wal_spool_tests {
     #[rstest]
     fn failed_write_leaves_the_staged_end_unchanged() -> io::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
-        let spool = WalSpool::new(Arc::new(File::open(file.path())?));
+        let spool = spool(File::open(file.path())?)?;
         let start = 1 << 20;
         assert!(spool.append(start, b"x").is_err());
         assert_eq!(*spool.end.lock().unwrap(), start);

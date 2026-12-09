@@ -4,7 +4,7 @@ on:
     paths:
       - ".github/workflows/wal-cold-scan.yml"
       - "benchmark/filesystem/wal_scan_*"
-      - "benchmark/filesystem/guest_wal_ram_driver.rs"
+      - "benchmark/filesystem/wal_scan_driver.rs"
       - "crates/pvisor/src/docker*/**"
       - "crates/pvisor/src/docker.rs"
       - "crates/pvisor/src/image/**"

@@ -804,7 +804,6 @@ pub enum Opcode {
     /// Validate a pinned root child by name without acquiring a lookup reference.
     CheckMountpoint = 0x5056_0001,
     /// Authorize an open and return a complete single-page immutable file.
-    ReadImmutableFile = 0x5056_0002,
     WalRead = 0x5056_0003,
     WalAppend = 0x5056_0004,
     ReadImageBatch = 0x5056_0005,
@@ -1014,7 +1013,7 @@ pub struct FlushIn {
 unsafe impl ByteValued for FlushIn {}
 
 /// Maximum payload returned by the negotiated single-page immutable read.
-pub(super) const IMMUTABLE_READ_BYTES: u32 = 4096;
+pub(super) const IMAGE_BATCH_FILE_BYTES: u32 = 4096;
 pub(super) const MAX_IMAGE_BATCH_FILES: usize = 16;
 
 #[repr(C)]

@@ -278,11 +278,8 @@ impl FileSystem for VirtioFs {
             // Keep this cursor published until the host acknowledges it. New writes can
             // append beyond that prefix while the host is replaying it.
             let _commit = self.wal_commit.lock();
-            let materialize_root = stage.lock().publish_for_sync()?;
-            if materialize_root {
-                self.session.syncfs()?;
-            }
-            return Ok(());
+            stage.lock().publish_batch()?;
+            return self.session.syncfs().map_err(Error::from);
         }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not

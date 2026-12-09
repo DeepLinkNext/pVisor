@@ -719,8 +719,6 @@ pub(super) struct FsWorkerConfig {
     pub mem: GuestMemoryMmap,
     pub allow_idmap: bool,
     pub shm_region: Option<VirtioShmRegion>,
-    #[cfg(target_os = "macos")]
-    pub immutable_reads: bool,
     pub image_reads: bool,
     pub image_batch_reads: bool,
     pub check_mountpoint: bool,
@@ -748,8 +746,6 @@ impl FsWorker {
             mem,
             allow_idmap,
             shm_region,
-            #[cfg(target_os = "macos")]
-            immutable_reads,
             image_reads,
             image_batch_reads,
             check_mountpoint,
@@ -815,8 +811,6 @@ impl FsWorker {
                     }
                 }
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                #[cfg(target_os = "macos")]
-                let inner = inner.with_immutable_reads(immutable_reads);
                 #[cfg(target_os = "linux")]
                 let inner = {
                     let mut inner = inner;
@@ -1243,8 +1237,6 @@ mod tests {
             mem,
             allow_idmap: false,
             shm_region: None,
-            #[cfg(target_os = "macos")]
-            immutable_reads: false,
             image_reads: false,
             image_batch_reads: false,
             check_mountpoint: false,

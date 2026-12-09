@@ -1,5 +1,38 @@
 //! A private materialization can be advanced only while its upper is off the published path.
 use super::*;
+use std::collections::VecDeque;
+
+const MAX_REPLAY_FILES: usize = 8;
+const MAX_WRITE_BYTES: usize = 256 * 1024;
+
+struct ReplayFile {
+    file: File,
+    offset: u64,
+    data: Vec<u8>,
+}
+
+impl ReplayFile {
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if offset != self.offset + self.data.len() as u64
+            || self.data.len() + bytes.len() > MAX_WRITE_BYTES
+        {
+            self.flush()?;
+        }
+        if self.data.is_empty() {
+            self.offset = offset;
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.data.is_empty() {
+            self.file.write_all_at(&self.data, self.offset)?;
+            self.data.clear();
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Replica {
     scratch: tempfile::TempDir,
@@ -13,11 +46,36 @@ pub(super) struct Replica {
 
 #[derive(Default)]
 struct Changes {
-    // A descriptor never crosses publication of its private upper.
-    writable: Option<(u64, File)>,
+    // Descriptors and pending bytes are scoped to this private batch.
+    writable: VecDeque<(u64, ReplayFile)>,
     dirs: BTreeSet<u64>,
     owners: BTreeSet<u64>,
     whiteouts: BTreeSet<u64>,
+}
+
+impl Changes {
+    fn cache_file(&mut self, id: u64, file: File) -> io::Result<&mut ReplayFile> {
+        if self.writable.len() == MAX_REPLAY_FILES {
+            let (_, mut evicted) = self.writable.pop_front().unwrap();
+            evicted.flush()?;
+        }
+        self.writable.push_back((
+            id,
+            ReplayFile {
+                file,
+                offset: 0,
+                data: Vec::new(),
+            },
+        ));
+        Ok(&mut self.writable.back_mut().unwrap().1)
+    }
+
+    fn flush_writes(&mut self) -> io::Result<()> {
+        for (_, file) in &mut self.writable {
+            file.flush()?;
+        }
+        Ok(())
+    }
 }
 
 impl Replica {
@@ -28,7 +86,6 @@ impl Replica {
             &scratch.path().join("tree"),
             root.baseline,
             root.generation,
-            false,
         )?;
         if let Some(spec) = &root.mask {
             stage
@@ -36,8 +93,6 @@ impl Replica {
                 .set_root_masks(spec)
                 .map_err(|_| invalid("invalid root exclusions"))?;
         }
-        // Root batches reopen live names on demand. The model disallows relinking dead objects.
-        stage.tree.writable_baseline.clear();
         let dirs = &stage.tree.directories;
         let ids: BTreeMap<_, _> = dirs
             .iter()
@@ -115,6 +170,7 @@ impl Replica {
                 .ok_or_else(|| invalid("missing WAL record"))?;
             self.apply(&record, &mut changes)
         })?;
+        changes.flush_writes()?;
         self.finish(changes)?;
         self.end = end;
         Ok(())
@@ -156,6 +212,35 @@ impl Replica {
         Ok(())
     }
 
+    fn writable<'a>(
+        &self,
+        object: u64,
+        changes: &'a mut Changes,
+    ) -> io::Result<Option<&'a mut ReplayFile>> {
+        if let Some(index) = changes.writable.iter().position(|(id, _)| *id == object) {
+            let entry = changes.writable.remove(index).unwrap();
+            changes.writable.push_back(entry);
+            return Ok(Some(&mut changes.writable.back_mut().unwrap().1));
+        }
+        self.open_object(object, changes)?;
+        let Some(path) = self.stage.tree.file_path(object) else {
+            return Ok(None);
+        };
+        let perms = path.symlink_metadata()?.permissions();
+        let readonly = perms.mode() & 0o200 == 0;
+        if readonly {
+            fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if readonly {
+            file.set_permissions(perms)?;
+        }
+        changes.cache_file(object, file).map(Some)
+    }
+
     fn unmark_opaque(&mut self, dir: u64, changes: &mut Changes) -> io::Result<()> {
         self.open_dir(dir, changes)?;
         if self.opaque_markers.remove(&dir) {
@@ -193,32 +278,26 @@ impl Replica {
 
     fn apply(&mut self, record: &Record, changes: &mut Changes) -> io::Result<()> {
         use Operation::*;
+        if let Write {
+            object,
+            offset,
+            data,
+        } = record.operation()
+        {
+            if let Some(file) = self.writable(*object, changes)? {
+                file.write(*offset, data)?;
+            }
+            return Ok(());
+        }
+        // Writes to distinct objects commute. Other operations retain their WAL order.
+        changes.flush_writes()?;
         match record.operation() {
-            Write { object, .. } | Resize { object, .. } => {
-                if changes.writable.as_ref().map(|(id, _)| id) != Some(object) {
-                    self.open_object(*object, changes)?;
-                    let Some(path) = self.stage.tree.file_path(*object) else {
-                        return Ok(());
-                    };
-                    let perms = path.symlink_metadata()?.permissions();
-                    if perms.mode() & 0o200 == 0 {
-                        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-                    }
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(path)?;
-                    if perms.mode() & 0o200 == 0 {
-                        file.set_permissions(perms)?;
-                    }
-                    changes.writable = Some((*object, file));
+            Write { .. } => unreachable!(),
+            Resize { object, size } => {
+                if let Some(file) = self.writable(*object, changes)? {
+                    file.file.set_len(*size)?;
                 }
-                let (_, file) = changes.writable.as_ref().unwrap();
-                return match record.operation() {
-                    Write { offset, data, .. } => file.write_all_at(data, *offset),
-                    Resize { size, .. } => file.set_len(*size),
-                    _ => unreachable!(),
-                };
+                return Ok(());
             }
             DirectoryXattr {
                 directory,
@@ -299,13 +378,9 @@ impl Replica {
             self.unmark_opaque(id + 1, changes)?;
             self.parents.remove(&(id + 1));
         }
-        self.stage.tree.apply(record)?;
-        if let Some(id) = removed {
-            if changes.writable.as_ref().is_some_and(|(key, _)| *key == id)
-                && self.stage.tree.file_path(id).is_none()
-            {
-                changes.writable = None;
-            }
+        let created = self.stage.tree.apply(record)?;
+        if let Some(id) = removed.filter(|&id| self.stage.tree.file_path(id).is_none()) {
+            changes.writable.retain(|(key, _)| *key != id);
         }
         match (record.operation(), record.result()) {
             (Mkdir { directory, .. }, Outcome::Created(id)) => {
@@ -314,7 +389,9 @@ impl Replica {
                 changes.owners.insert(id);
             }
             (Create { .. }, Outcome::Created(id)) => {
-                changes.writable = self.stage.tree.files.remove(&id).map(|file| (id, file));
+                if let Some(file) = created {
+                    changes.cache_file(id, file)?;
+                }
                 changes.owners.insert(id);
             }
             (Whiteout { .. }, Outcome::Created(id)) => {

@@ -31,6 +31,7 @@ impl From<Error> for WireError {
 pub struct Writer {
     view: Namespace,
     bytes: Vec<u8>,
+    #[cfg(test)]
     published: usize,
     capacity: usize,
 }
@@ -40,6 +41,7 @@ impl Writer {
         Self {
             view,
             bytes: Vec::new(),
+            #[cfg(test)]
             published: 0,
             capacity,
         }
@@ -49,10 +51,12 @@ impl Writer {
         &self.view
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
+    #[cfg(test)]
     pub fn commit(&mut self, operation: Operation) -> Result<Outcome, WireError> {
         self.append(operation, |_| Ok(()))
     }
@@ -69,6 +73,7 @@ impl Writer {
     }
 
     /// Publish the encoded transaction after admission, before mutating the namespace.
+    #[cfg(test)]
     pub fn commit_with<E: From<WireError>>(
         &mut self,
         operation: Operation,
@@ -78,6 +83,7 @@ impl Writer {
     }
 
     /// Publish all admitted frames since the last successful checkpoint as one prefix.
+    #[cfg(test)]
     pub fn checkpoint<E>(
         &mut self,
         publish: impl FnOnce(usize, &[u8]) -> Result<(), E>,

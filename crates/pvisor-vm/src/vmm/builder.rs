@@ -777,7 +777,11 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         } else {
             Box::new(std::io::stderr())
         };
-        serial_devices.push(setup_serial_device(event_manager, None, Some(diagnostics))?);
+        serial_devices.push(setup_serial_device(
+            event_manager,
+            None,
+            Some(diagnostics),
+        )?);
     }
 
     // Raw terminal mode is installed after Vmm construction.
@@ -1116,9 +1120,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         &mut vmm,
         event_manager,
         intc.clone(),
-        vm_resources
-            .rust_native_kernel
-            .then(|| _shm_manager.regions()),
+        vm_resources.rust_native_kernel.then(|| _shm_manager.regions()),
     )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
@@ -1876,10 +1878,15 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         }
     };
 
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    let wal_window = vm_resources.root_wal.as_ref().map(|wal| &wal.window);
+    #[cfg(any(feature = "tee", feature = "aws-nitro"))]
+    let wal_window: Option<&Arc<std::fs::File>> = None;
+
     let guest_mem = if let Some(file) = &vm_resources.direct_ring {
         crate::vmm::ram::map_direct_ring(guest_mem, file.clone())
             .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
-    } else if let Some(file) = &vm_resources.wal_window {
+    } else if let Some(file) = wal_window {
         crate::vmm::ram::map_diagnostic_window(
             guest_mem,
             file.clone(),
@@ -2292,15 +2299,17 @@ fn attach_fs_devices(
         ));
 
         fs.lock().unwrap().set_managed(config.managed);
-        if resources.wal_stream && config.fs_id == "pvisor-wal-stage" {
-            if let Some(root) = resources.root_stage.clone() {
-                vmm.exit_observers
-                    .push(Arc::new(Mutex::new(move || root.cleanup())));
-            }
-            fs.lock().unwrap().attach_wal_spool(
-                resources.wal_window.as_ref().unwrap().clone(),
-                resources.root_stage.clone(),
-            );
+        if let Some(wal) = resources
+            .root_wal
+            .as_ref()
+            .filter(|_| config.fs_id == super::resources::WAL_STAGE_TAG)
+        {
+            let stage = wal.stage.clone();
+            vmm.exit_observers
+                .push(Arc::new(Mutex::new(move || stage.cleanup())));
+            fs.lock()
+                .unwrap()
+                .attach_wal_spool(wal.window.clone(), wal.stage.clone());
         }
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),

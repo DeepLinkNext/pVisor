@@ -17,7 +17,6 @@ pub(super) struct Journal {
     session: Arc<FuseSession>,
     base: usize,
     published: usize,
-    root_stage: bool,
     tail: Vec<u8>,
 }
 
@@ -27,11 +26,6 @@ impl Journal {
             session,
             base: 0,
             published: 0,
-            root_stage: ostd::boot::boot_info()
-                .kernel_cmdline
-                .split_ascii_whitespace()
-                .take_while(|a| *a != "--")
-                .any(|a| a == "PVISOR_ROOT_WAL=1"),
             tail: Vec::new(),
         }
     }
@@ -79,7 +73,7 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn checkpoint(&mut self) -> Result<()> {
+    pub(super) fn publish_batch(&mut self) -> Result<()> {
         self.flush()?;
         if self.base != self.published {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -89,10 +83,6 @@ impl Journal {
             self.published = self.base;
         }
         Ok(())
-    }
-
-    pub(super) fn is_root_stage(&self) -> bool {
-        self.root_stage
     }
 
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {

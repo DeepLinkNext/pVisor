@@ -483,16 +483,6 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
-    /// Authorizes a plain read-only open and returns the complete immutable file.
-    fn read_immutable_file(
-        &self,
-        _ctx: Context,
-        _inode: Self::Inode,
-        _size: usize,
-    ) -> io::Result<Vec<u8>> {
-        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
-    }
-
     /// Streams complete public image files from the specified directory.
     fn read_image_batch(
         &self,

@@ -1515,26 +1515,8 @@ not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
 The Rust guest can reuse pages for eligible immutable Image Pack files through
 the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
-On a read-only local pool, a backward jump between partially read Image Pack
-chunks or a second decode of a partially read chunk enables private page backing
-for that file. A requested partial chunk enters this backing after frame and
-plaintext verification. A successful transfer frees the corresponding decoded
-heap entry so that the two caches need only one retained copy of those bytes.
-The guest can read or fault ranges through the usual permission-checked path.
-In-process pool reads consume verified ranges directly. Cache protocol responses
-carry a body digest for the receiver to verify across the transport.
-The 8 MiB decoded heap cache still serves forward streams. Each reader can hold
-one unnamed host temporary file with up to 4,096 one-MiB slots, allocated on
-demand and recycled in insertion order. The OS can reclaim its file pages.
-Temporary I/O failure falls back to the verified pack, and the last close
-releases the backing. Neither the image format nor a persisted stage refers to it.
-When the local image store's cache component is running, readers of large
-files can acquire shared blocks through its same-user Unix socket. The
-component loads and verifies a block on demand, then hands out read-only
-descriptors to the same unlinked file. The kernel can reclaim the backing
-pages, and the owner can evict entries within the existing slot limit.
-Readers with an open descriptor retain that immutable block through eviction.
-An unavailable component leaves the local verified reader in use.
+Cold faults still fetch decoded data over virtio-fs; the compressed pack is not
+directly mapped into guest memory.
 Copy-up may materialize a whole file in the projection before copying into upper;
 normal projection teardown removes it. Old directory records, missing platform
 fields and retired raw/paged V1 storage are rejected. Pinned prerelease radix V2
@@ -1784,29 +1766,6 @@ Failure never publishes a partial stage. Unsupported special files
 and file capabilities fail explicitly. See the CLI README for the Dockerfile
 subset, lack of instruction caching and platform validation limits.
 
-### Rootfs, volumes and the rootfs stage
-
-The **rootfs** supplies the base tree at `/` from an OCI image or an explicitly
-immutable local directory. The **rootfs stage** is the container's private
-writable upper. A guest edit to an image file such as `/etc/profile` goes into
-that upper. Deleting an image file records its removal in the upper. The base
-tree can then serve another container.
-
-A **volume** mounted with `-v` has its own filesystem at the guest mount point.
-With `-v /repo:/work`, writing `/work/main.c` updates the host bind source.
-With the explicit `:stage` bind mode described below, the same write goes to
-that volume's private upper and reaches `/repo` on apply. In both cases the
-rootfs stage contains only edits made on the root filesystem.
-
-On Apple Silicon/HVF and Linux x86-64/KVM, Docker and the VM executor select
-guest WAL automatically for an eligible fresh rootfs stage. The VM needs a
-compatible RNGK bundle, private RAM and the built-in supervisor. The executor
-accepts an OCI image or a leased immutable rootfs generation. Its normal
-file-backed RAM and machine checkpoint profiles use the host overlay.
-A populated stage also opens through the host overlay, including on container
-restart. Mount sync publishes a complete sparse upper before returning. The
-supervisor runs this barrier before reporting workload completion.
-
 ### Generation-scoped staged binds (Linux only)
 
 The pVisor extension `run -v HOST:GUEST:stage` stages an existing explicit host
@@ -1946,10 +1905,7 @@ Unix client, preserving single-threaded namespace setup.
   reuse up to four connections per client. TCP uses NODELAY on both endpoints.
   Idle client streams expire after four seconds, before the server's five-second
   idle timeout. Authorization is checked on every envelope; bodies remain
-  length-bounded and SHA-256 verified. The server reuses the Image Pack digest
-  when the whole response is one authenticated slot or chunk. Disk cache writes
-  reuse the verified response digest. Cache reloads verify the stored bytes.
-  Fully framed application errors preserve
+  length-bounded and SHA-256 verified. Fully framed application errors preserve
   their error kinds and permit reuse; framing, transport or integrity errors
   discard the stream. Ordinary cache clients do not replay failed actual requests;
     the private bridge's pinned read clients have the bounded exception below.

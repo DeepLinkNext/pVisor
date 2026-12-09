@@ -140,14 +140,6 @@ impl ReadOperation {
             read_req: req,
         }
     }
-
-    /// Requests a checked read-only open and a complete file in one reply.
-    pub fn immutable_file(size: u32) -> Self {
-        Self {
-            opcode: FuseOpcode::ReadImmutableFile,
-            read_req: ReadReq::new(FuseFileHandle::new(0), 0, size, 0),
-        }
-    }
 }
 
 impl FuseOperation for ReadOperation {

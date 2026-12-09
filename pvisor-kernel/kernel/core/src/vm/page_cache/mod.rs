@@ -369,22 +369,6 @@ impl PageCache {
         Ok(page.try_lock().filter(|page| page.state().is_uninit()))
     }
 
-    /// Supply a clean page from an authenticated short-file read. Zero the EOF tail.
-    pub(crate) fn seed_first_page(
-        &mut self,
-        reader: &mut VmReader<ostd::mm::Infallible>,
-    ) -> Result<()> {
-        let page = self.0.commit_on_internal(0, vmo::CommitMode::Overwrite)?;
-        page.ensure_init(|page| {
-            let mut dst = page.writer();
-            dst.write(reader);
-            let remaining = dst.avail();
-            dst.fill_zeros(remaining);
-            page.set_up_to_date();
-            Ok(())
-        })
-    }
-
     /// Clear a retained EOF page without reading or allocating a missing page.
     pub(crate) fn clear_resident_tail(&self, eof: usize) {
         let tail = eof % PAGE_SIZE;

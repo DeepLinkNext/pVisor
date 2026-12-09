@@ -48,7 +48,7 @@ pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>,
         _ => {
             return Err(invalid(
                 "unsupported Rust native kernel architecture".into(),
-            ));
+            ))
         }
     };
     if metadata.format != 1

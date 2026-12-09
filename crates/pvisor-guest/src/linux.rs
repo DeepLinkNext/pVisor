@@ -1010,10 +1010,8 @@ fn sync_writeback_mounts() -> io::Result<()> {
     File::open("/proc/self/mounts")?
         .take((1 << 20) + 1)
         .read_to_end(&mut mounts)?;
-    let skip_volatile_wal = fs::read_to_string("/proc/cmdline")
-        .is_ok_and(|cmdline| crate::mounts::skip_wal_sync(&cmdline));
     let mut failed = None;
-    for path in crate::mounts::writeback_mounts(&mounts, skip_volatile_wal)? {
+    for path in crate::mounts::writeback_mounts(&mounts)? {
         let result =
             File::open(&path).and_then(|file| check(unsafe { libc::syncfs(file.as_raw_fd()) }));
         if let Err(error) = result {

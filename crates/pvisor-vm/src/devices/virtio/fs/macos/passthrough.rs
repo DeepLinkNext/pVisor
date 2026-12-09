@@ -63,7 +63,6 @@ struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
-    regular: bool,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
 }
@@ -992,36 +991,6 @@ impl PassthroughFs {
         Ok(file)
     }
 
-    pub(in crate::devices::virtio::fs) fn read_immutable_file_data(
-        &self,
-        inode: Inode,
-        size: usize,
-    ) -> io::Result<Vec<u8>> {
-        use std::os::unix::fs::{FileExt, MetadataExt};
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
-        if !data.regular {
-            return Err(einval());
-        }
-        let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?;
-        let attr = file.metadata().map_err(linux_error)?;
-        if !attr.is_file()
-            || attr.ino() != data.ino
-            || attr.dev() != data.dev as u64
-            || attr.len() != size as u64
-        {
-            return Err(linux_error(io::Error::from_raw_os_error(libc::ESTALE)));
-        }
-        let mut bytes = vec![0; size];
-        file.read_exact_at(&mut bytes, 0).map_err(linux_error)?;
-        Ok(bytes)
-    }
-
     fn do_readdir<F>(
         &self,
         inode: Inode,
@@ -1699,7 +1668,6 @@ impl FileSystem for PassthroughFs {
                     inode: saved.inode,
                     ino: identity.ino,
                     dev: identity.dev as i32,
-                    regular: identity.mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG),
                     refcount: AtomicU64::new(saved.refs),
                     unlinked_fd: AtomicI64::new(-1),
                 }),
@@ -1850,7 +1818,6 @@ impl FileSystem for PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
-                regular: false,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
             }),
@@ -2024,7 +1991,6 @@ impl FileSystem for PassthroughFs {
                         inode,
                         ino: st.st_ino,
                         dev: st.st_dev,
-                        regular: st.st_mode & libc::S_IFMT == libc::S_IFREG,
                         refcount: AtomicU64::new(1),
                         unlinked_fd: AtomicI64::new(-1),
                     }),

@@ -49,14 +49,14 @@ mod vmm;
 
 #[path = "api.rs"]
 pub mod api;
+mod env;
+mod experimental_kernel;
 #[cfg(unix)]
 #[path = "backend.rs"]
 mod backend;
 #[cfg(unix)]
 #[path = "builder.rs"]
 mod builder;
-mod env;
-mod experimental_kernel;
 #[path = "firmware.rs"]
 mod firmware;
 #[cfg(unix)]
