@@ -16,8 +16,7 @@ logs.mkdir()
 launcher = Path(__file__).with_name("wal_scan_launch.py")
 with (out / "trials.tsv").open() as stream:
     (expected,) = {
-        (int(row["files"]), int(row["bytes"]))
-        for row in csv.DictReader(stream, delimiter="\t")
+        (int(row["files"]), int(row["bytes"])) for row in csv.DictReader(stream, delimiter="\t")
     }
 
 mapped_arm = "rootfs-wal"
@@ -148,8 +147,12 @@ for i in range(12):
         )
 
 print("### First scan in the mapped-image Docker WAL rootfs")
-print("Medians of 12 diagnostic blocks. Guest phases and mapped host clocks come from the same scan.")
-print("| Guest phase | WAL calls | Native ext4 ms | Legacy directory ms | Mapped WAL ms | Paired gap ms |")
+print(
+    "Medians of 12 diagnostic blocks. Guest phases and mapped host clocks come from the same scan."
+)
+print(
+    "| Guest phase | WAL calls | Native ext4 ms | Legacy directory ms | Mapped WAL ms | Paired gap ms |"
+)
 print("|---|---:|---:|---:|---:|---:|")
 for key in ("directory", "open", "stat", "read", "read_cpu", "close", "other", "total"):
     native = [block["native"][key][1] / 1e6 for block in guest]
@@ -185,7 +188,9 @@ for key, stat in (
 
 print("\n### Mapped read latency")
 print("READ spans include image object lookup, data retrieval and copying into the reply.")
-print("The residual includes guest page handling, virtio notification and scheduling. Thread CPU is guest-accounted.")
+print(
+    "The residual includes guest page handling, virtio notification and scheduling. Thread CPU is guest-accounted."
+)
 print("| Clock | Full scan minus directory walk ms |")
 print("|---|---:|")
 read_cost = []
@@ -194,27 +199,39 @@ for block, phase in zip(mapped, guest, strict=True):
     idle = block["walk"]
     read = active["READ", "total_ns"] - idle["READ", "total_ns"]
     data = active["image_object_read", "total_ns"] - idle["image_object_read", "total_ns"]
-    copy = active["image_object_reply_copy", "total_ns"] - idle["image_object_reply_copy", "total_ns"]
+    copy = (
+        active["image_object_reply_copy", "total_ns"] - idle["image_object_reply_copy", "total_ns"]
+    )
     publish = active["read_publish", "total_ns"] - idle["read_publish", "total_ns"]
     wal_read = phase[mapped_arm]["read"][1]
     read_cost.append((data - copy, copy, read - data, publish, wal_read - read - publish))
 for name, values in zip(
-    ("Object lookup and source", "Reply buffer copy", "Other host READ handling",
-     "Used-ring publication and interrupt", "Guest read wall outside measured host work"),
+    (
+        "Object lookup and source",
+        "Reply buffer copy",
+        "Other host READ handling",
+        "Used-ring publication and interrupt",
+        "Guest read wall outside measured host work",
+    ),
     zip(*read_cost, strict=True),
     strict=True,
 ):
     print(f"| {name} | {median(values) / 1e6:.2f} |")
 
 print("\n### Previous virtio-fs lower")
-print("Matched idle boot subtracted per block. Each control changes one option on the previous lower.")
+print(
+    "Matched idle boot subtracted per block. Each control changes one option on the previous lower."
+)
 sizes = [
-    block["scan"]["backend_read_into_bytes", "units"] - block["idle"]["backend_read_into_bytes", "units"]
+    block["scan"]["backend_read_into_bytes", "units"]
+    - block["idle"]["backend_read_into_bytes", "units"]
     for block in legacy[legacy_arm]
 ]
 assert median(sizes) > 0, sizes
 print(f"Previous lower delivered {median(sizes):g} bytes above idle.")
-print("| Operation | Legacy walk calls | Default walk calls | Legacy full scan calls | Default full scan calls |")
+print(
+    "| Operation | Legacy walk calls | Default walk calls | Legacy full scan calls | Default full scan calls |"
+)
 print("|---|---:|---:|---:|---:|")
 for op in ("OPENDIR", "READDIRPLUS", "RELEASEDIR"):
     counts = [
