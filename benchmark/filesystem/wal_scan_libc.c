@@ -14,11 +14,12 @@
 
 enum phase { DIRECTORY, OPEN, STAT, READ, CLOSE, PHASES };
 static uint64_t calls[PHASES], duration[PHASES];
+static uint64_t read_cpu;
 static int active, nested;
 
-static uint64_t now(void) {
+static uint64_t now(clockid_t clock) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts)) abort();
+    if (clock_gettime(clock, &ts)) abort();
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
@@ -29,6 +30,7 @@ void scan_profile_end(void) {
     const char *names[] = {"directory", "open", "stat", "read", "close"};
     for (int i = 0; i < PHASES; i++)
         printf("PHASE %s %" PRIu64 " %" PRIu64 "\n", names[i], calls[i], duration[i]);
+    printf("READ_CPU %" PRIu64 "\n", read_cpu);
     fflush(stdout);
 }
 
@@ -36,10 +38,12 @@ void scan_profile_end(void) {
 #define MEASURE(phase, type, expr) do { \
     if (!active || nested) return (expr); \
     nested = 1; \
-    uint64_t start = now(); \
+    uint64_t start = now(CLOCK_MONOTONIC); \
+    uint64_t cpu_start = (phase == READ) ? now(CLOCK_THREAD_CPUTIME_ID) : 0; \
     type result = (expr); \
     int saved_errno = errno; \
-    duration[phase] += now() - start; \
+    if (phase == READ) read_cpu += now(CLOCK_THREAD_CPUTIME_ID) - cpu_start; \
+    duration[phase] += now(CLOCK_MONOTONIC) - start; \
     calls[phase]++; \
     nested = 0; \
     errno = saved_errno; \

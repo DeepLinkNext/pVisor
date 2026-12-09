@@ -18,6 +18,7 @@ print()
 print(
     "Docker arms scan /repo in the same immutable image; the control bundle omits root-stage WAL admission."
 )
+print("The directory and unbatched controls use the previous virtio-fs image lower.")
 print()
 print("| Arm | Scans | Files | Bytes | Median ms |")
 print("|---|---:|---:|---:|---:|")

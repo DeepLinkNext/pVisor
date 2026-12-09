@@ -40,12 +40,28 @@ fn main() -> io::Result<()> {
     let dir = match arm.as_str() {
         "native" => ".",
         "vfs-control" => "/stage",
-        "rootfs-wal" | "rootfs-control" => {
+        "rootfs-wal"
+        | "rootfs-control"
+        | "rootfs-wal-legacy"
+        | "rootfs-wal-unbatched"
+        | "rootfs-wal-dir-legacy" => {
             let cmdline = fs::read_to_string("/proc/cmdline")?;
             let wal = cmdline
                 .split_ascii_whitespace()
                 .any(|word| word == "PVISOR_ROOT_WAL=1");
-            assert_eq!(wal, arm == "rootfs-wal", "unexpected root stage: {cmdline}");
+            let mapped = cmdline
+                .split_ascii_whitespace()
+                .any(|word| word.starts_with("pvisor_image_index="));
+            assert_eq!(
+                wal,
+                arm != "rootfs-control",
+                "unexpected root stage: {cmdline}"
+            );
+            assert_eq!(
+                mapped,
+                arm == "rootfs-wal",
+                "unexpected image lower: {cmdline}"
+            );
             "/repo"
         }
         _ => return Err(io::Error::other("unknown scan arm")),

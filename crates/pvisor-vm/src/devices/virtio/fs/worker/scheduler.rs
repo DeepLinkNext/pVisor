@@ -333,7 +333,12 @@ impl Runtime {
                 );
                 let len = self.execution.handle(&request);
                 self.lanes[owner].started.store(0, Ordering::Release);
-                self.publish(request, len);
+                if request.header.opcode == Opcode::Read as u32 {
+                    let _span = self.profile.span("read_publish");
+                    self.publish(request, len);
+                } else {
+                    self.publish(request, len);
+                }
                 self.lanes[owner].stealable.store(false, Ordering::Release);
                 self.lanes[owner].busy.store(false, Ordering::Release);
                 continue;

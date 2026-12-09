@@ -65,11 +65,19 @@ jobs:
           jq -e 'select(.root_stage_wal == 1) | .root_stage_wal = 0' "$native/kernel.json" > "$control/kernel.json"
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$control" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-control"
+          # Keep the earlier batching and directory checks on the real FUSE lower.
+          legacy="$RUNNER_TEMP/legacy-lower-bundle"
+          mkdir "$legacy"
+          ln -s "$native/kernel.bin" "$legacy/kernel.bin"
+          jq -e 'select(.mapped_image_lower == true) | .mapped_image_lower = false' "$native/kernel.json" > "$legacy/kernel.json"
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$legacy" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-legacy"
           sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
-            "$RUNNER_TEMP"/pvisor-rootfs-{control,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
+            "$RUNNER_TEMP"/pvisor-rootfs-{control,legacy,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
           {
             echo "SCAN_DOCKER=$RUNNER_TEMP/pvisor-rootfs-wal"
             echo "SCAN_DOCKER_CONTROL=$RUNNER_TEMP/pvisor-rootfs-control"
+            echo "SCAN_DOCKER_LEGACY=$RUNNER_TEMP/pvisor-rootfs-legacy"
             echo "PVISOR_DOCKER_HOME=$RUNNER_TEMP/scan-containers"
             echo "PVISOR_IMAGE_STORE=$RUNNER_TEMP/scan-images"
           } >> "$GITHUB_ENV"
@@ -121,7 +129,7 @@ jobs:
           cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
-          for arm in native vfs-control rootfs-control rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal; do
+          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal; do
             timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
             grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
             cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"

@@ -6,25 +6,31 @@ from pathlib import Path
 
 arm = sys.argv[1]
 operation = sys.argv[2] if len(sys.argv) > 2 else "scan"
-probe = "probe-phases" if operation == "phases" else "probe"
-if operation == "phases":
-    operation = "scan"
+probe = "probe"
+if operation == "phases" or operation.startswith("phases-"):
+    probe = "probe-phases"
+    operation = operation.removeprefix("phases-") if operation != "phases" else "scan"
 root = Path(os.environ["SCAN_ROOT"])
 tree = os.environ["SCAN_TREE"]
 if arm == "native":
     os.chdir(tree)
     os.execv(root / probe, [probe, arm, operation])
-if arm in ("rootfs-control", "rootfs-wal", "rootfs-wal-unbatched", "rootfs-wal-dir-legacy"):
-    cli = os.environ["SCAN_DOCKER_CONTROL" if arm == "rootfs-control" else "SCAN_DOCKER"]
+docker_arms = {
+    "rootfs-control": "SCAN_DOCKER_CONTROL",
+    "rootfs-wal": "SCAN_DOCKER",
+    "rootfs-wal-legacy": "SCAN_DOCKER_LEGACY",
+    "rootfs-wal-unbatched": "SCAN_DOCKER_LEGACY",
+    "rootfs-wal-dir-legacy": "SCAN_DOCKER_LEGACY",
+}
+if arm in docker_arms:
+    cli = os.environ[docker_arms[arm]]
     args = [cli, "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none"]
     if probe == "probe-phases":
         args.extend(["--entrypoint", "/probe-phases"])
     if arm == "rootfs-wal-unbatched":
         os.environ["PVISOR_VM_FS_IMAGE_BATCH_READ"] = "0"
-        arm = "rootfs-wal"
     if arm == "rootfs-wal-dir-legacy":
         os.environ["PVISOR_VM_FS_IMAGE_DIR_EOF"] = "0"
-        arm = "rootfs-wal"
     os.execv(cli, [*args, "scan-repo:local", arm, operation])
 if arm != "vfs-control":
     raise ValueError(arm)

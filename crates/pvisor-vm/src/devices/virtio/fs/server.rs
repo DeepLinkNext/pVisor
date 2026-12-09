@@ -241,6 +241,11 @@ impl<F: FileSystem + Sync> Server<F> {
 
     pub(super) fn configure_profile_scope(&mut self, scope: &str) {
         self.guest_exit_enabled = scope == "/dev/root";
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if scope == crate::vmm::resources::WAL_LOWER_TAG {
+            self.profile.add("root_image_lower", 1);
+            self.dispatch_profile.add("root_image_lower", 1);
+        }
         if self.profile.report().is_some() {
             self.profile_scope = Some(
                 if scope == "/dev/root" {

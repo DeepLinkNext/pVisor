@@ -32,6 +32,22 @@ use super::inode_alloc::InodeAllocator;
 use super::passthrough::{self, PassthroughFs};
 use super::write_buffer::{Target as BufferedWriteTarget, WriteBuffer, WriteBufferOptions};
 
+struct ImageReplyWriter<'a> {
+    writer: &'a mut dyn io::Write,
+    profile: &'a pvisor_overlay_core::profile::Profile,
+}
+
+impl io::Write for ImageReplyWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _span = self.profile.span("image_object_reply_copy");
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 const TTL: Duration = Duration::from_secs(1);
 use crate::env::fs::{DEFAULT_DIRECTORY_CACHE_CAPACITY, MAX_DIRECTORY_CACHE_CAPACITY};
 const MAX_DIRECTORY_NAMES_BYTES: usize = 4 << 20;
@@ -5361,9 +5377,26 @@ impl FileSystem for OverlayFs {
             if handle != u64::MAX || flags != 0 || lock_owner.is_some() {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
-            return objects
-                .read(inode, offset, size, &mut w)
-                .map_err(linux_error);
+            let started = self.profile.timestamp();
+            let count = if started.is_some() {
+                let mut writer = ImageReplyWriter {
+                    writer: &mut w,
+                    profile: &self.profile,
+                };
+                objects.read(inode, offset, size, &mut writer)
+            } else {
+                objects.read(inode, offset, size, &mut w)
+            };
+            self.profile.record_since("image_object_read", started);
+            let count = count.map_err(linux_error)?;
+            self.profile.add("image_object_read_bytes", count as u64);
+            if size == 4096 {
+                self.profile.add("image_object_one_page_reads", 1);
+                if offset == 0 && (1..4096).contains(&count) {
+                    self.profile.add("image_object_short_first_pages", 1);
+                }
+            }
+            return Ok(count);
         }
         if handle == 0 && self.image_directory.as_ref().is_some_and(|s| s.image_reads) {
             if flags != 0 || lock_owner.is_some() {
