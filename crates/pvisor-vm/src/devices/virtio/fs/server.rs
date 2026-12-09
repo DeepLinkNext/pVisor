@@ -359,6 +359,8 @@ impl<F: FileSystem + Sync> Server<F> {
         let (in_header, r) = message;
 
         let label = match in_header.opcode {
+            x if x == Opcode::WalAppend as u32 => "WAL_APPEND",
+            x if x == Opcode::WalRead as u32 => "WAL_READ",
             x if x == Opcode::ReadImmutableFile as u32 => "READ_IMMUTABLE_FILE",
             x if x == Opcode::ReadImageBatch as u32 => "READ_IMAGE_BATCH",
             x if x == Opcode::CheckMountpoint as u32 => "CHECK_MOUNTPOINT",

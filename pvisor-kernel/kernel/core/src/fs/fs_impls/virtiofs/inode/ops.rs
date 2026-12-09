@@ -35,7 +35,7 @@ use crate::{
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags},
         utils::DirentVisitor,
-        vfs::inode::{Inode, Metadata},
+        vfs::inode::{Inode, Metadata, read_dir_to_end},
     },
     prelude::*,
     time::clocks::MonotonicCoarseClock,
@@ -661,7 +661,7 @@ impl VirtioFsInode {
                 .contains(FuseInitFlags::DO_READDIRPLUS)
             && handle.open_flags().contains(FuseOpenFlags::FOPEN_CACHE_DIR)
         {
-            match self.read_image_entries(handle, offset, request_eof) {
+            match self.read_image_entries(handle.fh(), handle.file_flags(), offset, request_eof) {
                 Ok(entries) => Some(entries),
                 Err(err) if matches!(err.error(), Errno::ENOMEM | Errno::ENOSYS) => None,
                 Err(err) => return Err(err),
@@ -686,6 +686,44 @@ impl VirtioFsInode {
             (entries, complete)
         };
 
+        let page = Self::visit_dir_page(entries, offset, visitor, complete)?;
+        self.expire_attr_cache();
+        Ok(page)
+    }
+
+    pub(super) fn read_image_dir_to_end(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
+        let fs = self.fs_ref();
+        let can_read_image = fs
+            .session()
+            .negotiated_flags()
+            .contains(FuseInitFlags::DO_READDIRPLUS);
+        let fh = FuseFileHandle::new(0);
+        let mut handle = None;
+        read_dir_to_end(|offset| {
+            if can_read_image && handle.is_none() {
+                match self.read_image_entries(fh, 0, offset, true) {
+                    Ok((entries, complete)) => {
+                        return Self::visit_dir_page(entries, offset, visitor, complete);
+                    }
+                    Err(err)
+                        if matches!(err.error(), Errno::ENOMEM | Errno::ENOSYS | Errno::EBADF) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let open = match handle {
+                Some(ref open) => open,
+                None => handle.insert(self.open_directory_for_read()?),
+            };
+            self.readdir(open, offset, visitor, true)
+        })
+    }
+
+    fn visit_dir_page(
+        entries: Vec<FuseDirEntry>,
+        offset: usize,
+        visitor: &mut dyn DirentVisitor,
+        complete: bool,
+    ) -> Result<(usize, bool)> {
         let mut next = offset;
         let mut consumed = true;
         for entry in &entries {
@@ -705,14 +743,13 @@ impl VirtioFsInode {
         let advance = next
             .checked_sub(offset)
             .ok_or_else(|| Error::new(Errno::EIO))?;
-        self.expire_attr_cache();
-
         Ok((advance, complete && consumed))
     }
 
     fn read_image_entries(
         &self,
-        handle: &VirtioFsOpenHandle,
+        fh: FuseFileHandle,
+        flags: u32,
         offset: usize,
         request_eof: bool,
     ) -> Result<(Vec<FuseDirEntry>, bool)> {
@@ -720,12 +757,7 @@ impl VirtioFsInode {
         let session = fs.session();
         let started = MonotonicCoarseClock::get().read_time();
         let version = session.snapshot_attr_version();
-        let request = ReadReq::new(
-            handle.fh(),
-            offset as u64,
-            MAX_READDIR_BYTES as u32,
-            handle.file_flags(),
-        );
+        let request = ReadReq::new(fh, offset as u64, MAX_READDIR_BYTES as u32, flags);
         let page = if request_eof {
             session.do_fuse_op(self.nodeid(), ReaddirplusOperation::with_eof(request))?
         } else {

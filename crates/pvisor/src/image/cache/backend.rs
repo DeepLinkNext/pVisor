@@ -152,6 +152,11 @@ impl RemoteFs {
             digest: digest.clone(),
             downloads: downloads.clone(),
             hot: Mutex::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shared: client
+                .local_directory()
+                .filter(|_| client.is_local_pool())
+                .and_then(super::portable::shared_pages::SharedReader::discover),
         });
         let mut fs = Self {
             downloads,
@@ -793,6 +798,8 @@ pub(super) struct ContentReader {
     digest: String,
     downloads: Arc<Mutex<super::progress::Downloads>>,
     hot: Mutex<HotBlocks>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shared: Option<super::portable::shared_pages::SharedReader>,
 }
 impl ContentReader {
     fn block(&self, node: &Node, index: u64) -> anyhow::Result<(Arc<[u8]>, bool)> {
@@ -886,14 +893,20 @@ impl ContentReader {
         let end = offset.saturating_add(u64::from(size)).min(node.attr.size);
         let mut cursor = offset;
         while cursor < end {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if node.attr.size > u64::from(MAX_READ)
+                && let Some(shared) = &self.shared
+                && let Some(count) =
+                    shared.read(&self.digest, node, cursor, (end - cursor) as usize, sink)?
+            {
+                cursor += count as u64;
+                continue;
+            }
             if self.client.is_local_pool() {
                 let length = (end - cursor).min(u64::from(MAX_READ)) as u32;
-                let (_, bytes) = self.client.request(CacheRequest::Read {
-                    digest: self.digest.clone(),
-                    path: node.path.clone(),
-                    offset: cursor,
-                    length,
-                })?;
+                let bytes =
+                    self.client
+                        .read_local_pool(&self.digest, &node.path, cursor, length)?;
                 ensure!(bytes.len() == length as usize, "short verified image range");
                 sink.write_all(&bytes)?;
                 cursor += u64::from(length);

@@ -141,9 +141,7 @@ impl DataCache {
         Some(item)
     }
     fn put(&mut self, key: String, value: Arc<Cached>) {
-        if let Some(old) = self.entries.pop(&key) {
-            self.bytes -= old.retained_bytes();
-        }
+        self.remove(&key);
         let bytes = value.retained_bytes();
         while self.bytes + bytes > 8 * 1024 * 1024 || self.entries.len() >= 4096 {
             if self.pop_lru().is_none() {
@@ -152,6 +150,11 @@ impl DataCache {
         }
         self.bytes += bytes;
         self.entries.put(key, value);
+    }
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.pop(key) {
+            self.bytes -= old.retained_bytes();
+        }
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
@@ -257,6 +260,18 @@ fn pack(staging: &std::path::Path, digests: &[String]) -> anyhow::Result<(Vec<u8
 }
 
 impl PortableCache {
+    pub(super) fn release_backed_frame(&self, object: &str, reference: &FrameRef, slot: &Slot) {
+        let key = format!("{object}:{}", reference.offset);
+        let mut cache = self.blobs.lock().unwrap();
+        if cache
+            .entries
+            .peek(&key)
+            .is_some_and(|frame| Arc::ptr_eq(frame, slot.frame()))
+        {
+            cache.remove(&key);
+        }
+    }
+
     fn admit_data(&self, key: String, value: Cached) -> Arc<Cached> {
         let mut cache = self.blobs.lock().unwrap();
         let value = Arc::new(value);

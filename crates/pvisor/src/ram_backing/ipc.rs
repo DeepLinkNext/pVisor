@@ -734,7 +734,15 @@ impl<'a> DeadlineStream<'a> {
 }
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn receive_fork_fd(stream: &mut UnixStream) -> io::Result<std::os::fd::OwnedFd> {
-    DeadlineStream::new(stream, Duration::from_secs(30))?.receive_mapping_fd()
+    receive_mapping_fd(stream, Duration::from_secs(30))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn receive_mapping_fd(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> io::Result<std::os::fd::OwnedFd> {
+    DeadlineStream::new(stream, timeout)?.receive_mapping_fd()
 }
 
 impl Read for DeadlineStream<'_> {

@@ -37,6 +37,8 @@ pub(crate) struct Metrics {
     prepares: AtomicU64,
     reads: AtomicU64,
     metadata_reads: AtomicU64,
+    verified_block_hits: AtomicU64,
+    verified_block_loads: AtomicU64,
     stat_or_list: AtomicU64,
     bytes: AtomicU64,
     errors: AtomicU64,
@@ -55,6 +57,8 @@ impl Metrics {
             prepares: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             metadata_reads: AtomicU64::new(0),
+            verified_block_hits: AtomicU64::new(0),
+            verified_block_loads: AtomicU64::new(0),
             stat_or_list: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -65,6 +69,14 @@ impl Metrics {
 
     fn add(counter: &AtomicU64, value: u64) {
         counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    pub(super) fn observe_verified_block(&self, hit: bool) {
+        if hit {
+            Self::add(&self.verified_block_hits, 1);
+        } else {
+            Self::add(&self.verified_block_loads, 1);
+        }
     }
 
     pub(crate) fn observe(
@@ -111,6 +123,8 @@ impl Metrics {
             "prepares": self.prepares.load(Ordering::Relaxed),
             "reads": self.reads.load(Ordering::Relaxed),
             "metadata_reads": self.metadata_reads.load(Ordering::Relaxed),
+            "verified_block_hits": self.verified_block_hits.load(Ordering::Relaxed),
+            "verified_block_loads": self.verified_block_loads.load(Ordering::Relaxed),
             "stat_or_list": self.stat_or_list.load(Ordering::Relaxed),
             "bytes": self.bytes.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),

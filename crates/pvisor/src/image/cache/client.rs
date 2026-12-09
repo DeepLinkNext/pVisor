@@ -400,6 +400,24 @@ impl CacheClient {
         self.request_timeout(request, TIMEOUT)
     }
 
+    pub(super) fn read_local_pool(
+        &self,
+        digest: &str,
+        path: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            bail!("local image read requires an in-process cache");
+        };
+        ensure!(
+            self.is_local_pool(),
+            "local image read requires a local pool"
+        );
+        let (bytes, _) = cache.read_verified(digest, path, offset, length)?;
+        Ok(bytes)
+    }
+
     /// Prepare an OCI image in a writable filesystem cache using a trusted local
     /// directory of config and layer blobs named by lowercase SHA-256. On a cache
     /// miss the registry still resolves the manifest. Every needed blob must be

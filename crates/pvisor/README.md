@@ -1515,15 +1515,26 @@ not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
 The Rust guest can reuse pages for eligible immutable Image Pack files through
 the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
-On a read-only local pool, a second decode of the same partially read Image Pack
-chunk admits that file's chunk index to a private page backing. Subsequent
-partially requested chunks are saved there after frame and plaintext verification.
+On a read-only local pool, a backward jump between partially read Image Pack
+chunks or a second decode of a partially read chunk enables private page backing
+for that file. A requested partial chunk enters this backing after frame and
+plaintext verification. A successful transfer frees the corresponding decoded
+heap entry so that the two caches need only one retained copy of those bytes.
 The guest can read or fault ranges through the usual permission-checked path.
+In-process pool reads consume verified ranges directly. Cache protocol responses
+carry a body digest for the receiver to verify across the transport.
 The 8 MiB decoded heap cache still serves forward streams. Each reader can hold
 one unnamed host temporary file with up to 4,096 one-MiB slots, allocated on
 demand and recycled in insertion order. The OS can reclaim its file pages.
 Temporary I/O failure falls back to the verified pack, and the last close
 releases the backing. Neither the image format nor a persisted stage refers to it.
+When the local image store's cache component is running, readers of large
+files can acquire shared blocks through its same-user Unix socket. The
+component loads and verifies a block on demand, then hands out read-only
+descriptors to the same unlinked file. The kernel can reclaim the backing
+pages, and the owner can evict entries within the existing slot limit.
+Readers with an open descriptor retain that immutable block through eviction.
+An unavailable component leaves the local verified reader in use.
 Copy-up may materialize a whole file in the projection before copying into upper;
 normal projection teardown removes it. Old directory records, missing platform
 fields and retired raw/paged V1 storage are rejected. Pinned prerelease radix V2

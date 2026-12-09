@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, RwLock, Weak},
 };
 
-const MAX_SLOTS: usize = 4096;
+pub(super) const MAX_SLOTS: usize = 4096;
 
 pub(super) struct VerifiedPages {
     history: Mutex<History>,
@@ -22,13 +22,30 @@ pub(super) struct VerifiedPages {
 
 struct History {
     observed: LruCache<Chunk, Weak<Cached>>,
-    refaulting_files: LruCache<Digest, ()>,
+    access: LruCache<Digest, Access>,
+}
+
+enum Access {
+    Forward(u64),
+    Reuse,
 }
 
 impl History {
-    fn admit(&mut self, file_index: &Digest, chunk: &Chunk, slot: &Slot) -> bool {
-        if self.refaulting_files.get(file_index).is_some() {
-            return true;
+    fn admit(&mut self, file_index: &Digest, ordinal: u64, chunk: &Chunk, slot: &Slot) -> bool {
+        if self.access.len() == MAX_SLOTS && !self.access.contains(file_index) {
+            self.access.pop_lru();
+        }
+        let access = self
+            .access
+            .get_or_insert_mut(*file_index, || Access::Forward(ordinal));
+        match access {
+            Access::Reuse => return true,
+            Access::Forward(previous) if ordinal < *previous => {
+                // A backward jump between partial chunks can reuse decoded pages.
+                *access = Access::Reuse;
+                return true;
+            }
+            Access::Forward(previous) => *previous = ordinal,
         }
         let frame = Arc::downgrade(slot.frame());
         match self.observed.get(chunk) {
@@ -44,10 +61,7 @@ impl History {
         }
         // The same chunk has been decoded twice. Retain partial reads of this file.
         self.observed.pop(chunk);
-        if self.refaulting_files.len() == MAX_SLOTS {
-            self.refaulting_files.pop_lru();
-        }
-        self.refaulting_files.put(*file_index, ());
+        *access = Access::Reuse;
         true
     }
 }
@@ -62,7 +76,7 @@ impl VerifiedPages {
         Self {
             history: Mutex::new(History {
                 observed: LruCache::unbounded(),
-                refaulting_files: LruCache::unbounded(),
+                access: LruCache::unbounded(),
             }),
             backing: RwLock::new(None),
         }
@@ -90,14 +104,25 @@ impl VerifiedPages {
         true
     }
 
-    pub(super) fn retain(&self, file_index: &Digest, chunk: &Chunk, bytes: &Slot) {
-        if !self.history.lock().unwrap().admit(file_index, chunk, bytes) {
-            return;
+    pub(super) fn retain(
+        &self,
+        file_index: &Digest,
+        ordinal: u64,
+        chunk: &Chunk,
+        bytes: &Slot,
+    ) -> bool {
+        if !self
+            .history
+            .lock()
+            .unwrap()
+            .admit(file_index, ordinal, chunk, bytes)
+        {
+            return false;
         }
         let mut guard = self.backing.write().unwrap();
         if guard.is_none() {
             let Ok(file) = tempfile::tempfile() else {
-                return;
+                return false;
             };
             *guard = Some(Backing {
                 file,
@@ -106,7 +131,7 @@ impl VerifiedPages {
         }
         let backing = guard.as_mut().unwrap();
         if backing.slots.contains(chunk) {
-            return;
+            return true;
         }
         let base = if backing.slots.len() == MAX_SLOTS {
             backing.slots.pop_lru().unwrap().1
@@ -116,8 +141,9 @@ impl VerifiedPages {
         // A failed or partial write must never publish a slot or leave its old key live.
         if backing.file.write_all_at(bytes, base).is_err() {
             *guard = None;
-            return;
+            return false;
         }
         backing.slots.put(chunk.clone(), base);
+        true
     }
 }

@@ -342,6 +342,7 @@ impl PortableCache {
     pub(super) fn read_v1_chunk(
         &self,
         file_index: &Digest,
+        ordinal: u64,
         chunk: &Chunk,
         range: std::ops::Range<u64>,
         body: &mut Vec<u8>,
@@ -370,8 +371,9 @@ impl PortableCache {
         )?;
         if (offset != 0 || end != size)
             && let Some(pages) = &self.verified_pages
+            && pages.retain(file_index, ordinal, chunk, &bytes)
         {
-            pages.retain(file_index, chunk, &bytes);
+            self.release_backed_frame(&chunk.blob.key(), &chunk.frame, &bytes);
         }
         body.extend_from_slice(&bytes[offset as usize..end as usize]);
         Ok(())
@@ -587,7 +589,7 @@ mod tests {
             }
             out.clear();
             cache
-                .read_v1_chunk(&[1; 32], &chunk, 0..end, &mut out)
+                .read_v1_chunk(&[1; 32], 0, &chunk, 0..end, &mut out)
                 .unwrap();
             assert_eq!(out, plaintext[..end as usize]);
         }
@@ -596,6 +598,7 @@ mod tests {
         let mut tail = vec![17];
         let hit = cache.read_v1_chunk(
             &[1; 32],
+            0,
             &chunk,
             u64::from(size) - 2..u64::from(size),
             &mut tail,
@@ -606,7 +609,7 @@ mod tests {
                 let sibling = store_chunk(&cache, &[file; 12]);
                 let mut prefix = Vec::new();
                 cache
-                    .read_v1_chunk(&[file; 32], &sibling, 0..3, &mut prefix)
+                    .read_v1_chunk(&[file; 32], 1, &sibling, 0..3, &mut prefix)
                     .unwrap();
                 assert_eq!(prefix, [file; 3]);
                 let pages = cache.verified_pages.as_ref().unwrap();
@@ -617,18 +620,56 @@ mod tests {
             changed.digest[0] ^= 1;
             assert!(
                 cache
-                    .read_v1_chunk(&[1; 32], &changed, 0..2, &mut tail)
+                    .read_v1_chunk(&[1; 32], 0, &changed, 0..2, &mut tail)
                     .is_err()
             );
             assert!(
                 cache
-                    .read_v1_chunk(&[1; 32], &chunk, 0..u64::from(size) + 1, &mut tail)
+                    .read_v1_chunk(&[1; 32], 0, &chunk, 0..u64::from(size) + 1, &mut tail)
                     .is_err()
             );
         } else {
             assert!(hit.is_err());
             assert_eq!(tail, [17]);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::forward([0, 1], false)]
+    #[case::backward([1, 0], true)]
+    fn an_out_of_order_partial_read_retains_verified_bytes(
+        #[case] order: [usize; 2],
+        #[case] retained: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = super::super::super::pool::PoolStorage::open(dir.path().into(), true).unwrap();
+        let cache = PortableCache::new(Storage::Pool(Arc::new(pool)), None, true);
+        let chunks = [store_chunk(&cache, b"first"), store_chunk(&cache, b"later")];
+        let file = [1; 32];
+        for index in order {
+            cache
+                .read_v1_chunk(&file, index as u64, &chunks[index], 0..1, &mut Vec::new())
+                .unwrap();
+        }
+        let second_request = order[1];
+        let chunk = &chunks[second_request];
+        fs::remove_file(dir.path().join(chunk.blob.key())).unwrap();
+        assert_eq!(
+            cache
+                .load_data_frame(
+                    &chunk.blob.key(),
+                    chunk.blob.bytes,
+                    &chunk.frame,
+                    MAX_PACK_FRAME_RAW,
+                )
+                .is_err(),
+            retained
+        );
+        *cache.blobs.lock().unwrap() = content::DataCache::new();
+        let mut out = Vec::new();
+        let result = cache.read_v1_chunk(&file, second_request as u64, chunk, 1..5, &mut out);
+        assert_eq!(result.is_ok(), retained);
+        assert_eq!(out, if retained { b"irst".as_slice() } else { &[] });
     }
 
     #[rstest::rstest]

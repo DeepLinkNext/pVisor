@@ -1060,8 +1060,7 @@ impl FileOps for VirtioFsInode {
                     .map(|advance| (advance, false))
             });
         }
-        let handle = self.open_directory_for_read()?;
-        read_dir_to_end(|offset| self.readdir(&handle, offset, visitor, true))
+        self.read_image_dir_to_end(visitor)
     }
 }
 

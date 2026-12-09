@@ -2316,10 +2316,11 @@ attributes and lookup references for public image files until the original
 reply deadlines. The server supplies single-link regular file attributes
 directly from the pinned listing. Other directories use ordinary enumeration.
 The guest still resolves upper overrides, whiteouts and opaque directories.
-An OverlayFS traversal of this lower retains one directory handle through all
-pages. When the guest requests an exhaustion flag, the final READDIRPLUS page
-ends the traversal even if it contains entries. The flag is scoped to the
-image lower. Set
+An OverlayFS traversal of a pinned directory with read and search permission
+for all mode classes uses handle-free READDIRPLUS. The host checks that the
+image exclusively owns the directory. Other directories retain one handle
+through all pages if the feature is negotiated. The final READDIRPLUS page
+can end the traversal even when it contains entries. Set
 `PVISOR_VM_FS_IMAGE_DIR_EOF=0` for the per-page handle comparison.
 A negotiated range read on this private, read-only device resolves the inode
 against the selected lower and reads the pinned image content at the requested
@@ -2344,7 +2345,9 @@ independent upper trees, each with its own validated WAL position. It applies
 the missing records to the private tree and atomically exchanges that upper
 with the visible one. That exchange acknowledges the guest commit. A background
 thread catches up the retired tree using the frozen mapped prefix and append-only
-host spool. An unchanged cursor returns immediately. A later commit with new
+host spool. The guest serializes sync calls through acknowledgement and releases
+its namespace and journal locks after publishing the cursor. An unchanged cursor
+returns immediately. A later commit with new
 records waits for the previous refresh before reusing its private upper. VM
 cleanup waits for the worker before removing scratch storage.
 The second tree consumes additional stage storage; it shares no writable inodes

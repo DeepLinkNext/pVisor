@@ -1271,14 +1271,15 @@ impl WalStage {
         Ok(())
     }
 
-    pub(super) fn sync_fs(&mut self) -> Result<()> {
+    pub(super) fn publish_for_sync(&mut self) -> Result<bool> {
         self.sync_file()?;
         if let Some(journal) = &self.idle_pages.journal {
             let mut journal = journal.lock();
             journal.checkpoint()?;
-            return journal.materialize_root();
+            return Ok(journal.is_root_stage());
         }
-        self.writer.checkpoint(publish)
+        self.writer.checkpoint(publish)?;
+        Ok(false)
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {

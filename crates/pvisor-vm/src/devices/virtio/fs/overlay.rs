@@ -2849,6 +2849,22 @@ impl OverlayFs {
     }
 
     fn image_directory_names(&self, path: &Path) -> io::Result<Option<DirectoryNames>> {
+        let Some(directory) = self.load_image_directory(path)? else {
+            return Ok(None);
+        };
+        let (names, types) = directory
+            .entries
+            .iter()
+            .map(|(name, attr)| (name.as_bytes().to_vec(), Self::dtype(attr.kind.mode())))
+            .unzip();
+        Ok(Some(DirectoryNames {
+            path: path.to_owned(),
+            names: Arc::new(names),
+            types: Arc::new(types),
+        }))
+    }
+
+    fn load_image_directory(&self, path: &Path) -> io::Result<Option<Arc<ImageDirectory>>> {
         let Some(slot) = &self.image_directory else {
             return Ok(None);
         };
@@ -2889,16 +2905,7 @@ impl OverlayFs {
             }
             directory
         };
-        let (names, types) = directory
-            .entries
-            .iter()
-            .map(|(name, attr)| (name.as_bytes().to_vec(), Self::dtype(attr.kind.mode())))
-            .unzip();
-        Ok(Some(DirectoryNames {
-            path: path.to_owned(),
-            names: Arc::new(names),
-            types: Arc::new(types),
-        }))
+        Ok(Some(directory))
     }
 
     fn listed_attributes(&self, path: &Path) -> Option<backend::FileAttr> {
@@ -2921,6 +2928,72 @@ impl OverlayFs {
             .as_ref()
             .filter(|dir| dir.path == path)
             .cloned()
+    }
+
+    fn read_image_directory(&self, inode: u64) -> io::Result<Arc<ImageDirectory>> {
+        let unavailable = || io::Error::from_raw_os_error(bindings::LINUX_ENOSYS);
+        let image = self
+            .image_directory
+            .as_ref()
+            .filter(|image| image.directory_plus && image.stable_siblings)
+            .ok_or_else(unavailable)?;
+        let path = self.path(inode)?;
+        // Restricted directories retain the ordinary open path.
+        let attr = match backend::attributes(&image.root.join(&path)) {
+            Ok(attr) => attr,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(unavailable()),
+            Err(error) => return Err(linux_error(error)),
+        };
+        if !attr.is_some_and(|attr| {
+            attr.kind == backend::FileType::Directory && attr.perm & 0o555 == 0o555
+        }) {
+            return Err(unavailable());
+        }
+        self.load_image_directory(&path)?.ok_or_else(unavailable)
+    }
+
+    fn emit_directory_plus<'a>(
+        &self,
+        ctx: Context,
+        directory: &Path,
+        names: impl Iterator<Item = (&'a OsStr, Option<&'a backend::FileAttr>)>,
+        offset: u64,
+        mut add_entry: impl FnMut(DirEntry, Entry) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        for (index, (name, attr)) in names.enumerate().skip(offset as usize) {
+            let path = OverlayCore::child(directory, name).map_err(linux_error)?;
+            let entry = if let Some(entry) = attr.and_then(|attr| self.image_file_entry(&path, attr))
+            {
+                entry
+            } else {
+                let Some(backing) = self
+                    .core
+                    .directory_entry_for_backing_lookup(directory, name)
+                    .map_err(linux_error)?
+                else {
+                    continue;
+                };
+                let inode = self.inode_for_backing(path.clone(), &backing);
+                self.entry_on_backing(ctx, &path, inode, &backing)?
+            };
+            let inode = entry.inode;
+            self.acquire_guest_lookup(inode);
+            let added = add_entry(
+                DirEntry {
+                    ino: inode,
+                    offset: (index + 1) as u64,
+                    #[allow(clippy::useless_conversion)] // mode_t differs by platform
+                    type_: Self::dtype(u32::from(entry.attr.st_mode)),
+                    name: name.as_bytes(),
+                },
+                entry,
+            );
+            if !matches!(added, Ok(n) if n != 0) {
+                self.forget_guest_lookup(inode, 1);
+                return added.map(|_| ());
+            }
+        }
+        Ok(())
     }
 
     fn read_handle<W: io::Write + ZeroCopyWriter>(
@@ -5733,7 +5806,7 @@ impl FileSystem for OverlayFs {
     fn readdirplus<F>(
         &self,
         ctx: Context,
-        _inode: u64,
+        inode: u64,
         handle: u64,
         _size: u32,
         offset: u64,
@@ -5744,58 +5817,23 @@ impl FileSystem for OverlayFs {
     {
         let _span = self.profile.span("readdirplus");
         let _operation = self.read_operation()?;
+        if handle == 0 {
+            let image = self.read_image_directory(inode)?;
+            let names = image
+                .entries
+                .iter()
+                .map(|(name, attr)| (name.as_os_str(), Some(attr)));
+            return self.emit_directory_plus(ctx, &image.path, names, offset, add_entry);
+        }
         let directory = self.handles.lock().unwrap().get(&handle).cloned();
         if let Some(Handle::DirectoryNames { parent, names, .. }) = directory {
             let directory = self.path(parent)?;
             let image = self.image_directory_for_plus(&directory);
-            for (index, name) in names.iter().enumerate().skip(offset as usize) {
-                let entry_name = OsStr::from_bytes(name);
-                let path = OverlayCore::child(&directory, entry_name).map_err(linux_error)?;
-                let entry = if let Some(entry) = image
-                    .as_ref()
-                    .and_then(|dir| dir.attributes(entry_name))
-                    .and_then(|attr| self.image_file_entry(&path, attr))
-                {
-                    entry
-                } else {
-                    let Some(backing) = self
-                        .core
-                        .directory_entry_for_backing_lookup(&directory, entry_name)
-                        .map_err(linux_error)?
-                    else {
-                        continue;
-                    };
-                    let inode = self.inode_for_backing(path.clone(), &backing);
-                    self.entry_on_backing(ctx, &path, inode, &backing)?
-                };
-                let inode = entry.inode;
-                self.acquire_guest_lookup(inode);
-                let added = add_entry(
-                    DirEntry {
-                        ino: inode,
-                        offset: (index + 1) as u64,
-                        // The projected mode carries virtual device types.
-                        type_: Self::dtype({
-                            #[allow(clippy::useless_conversion)] // mode_t differs by platform
-                            u32::from(entry.attr.st_mode)
-                        }),
-                        name,
-                    },
-                    entry,
-                );
-                match added {
-                    Ok(0) => {
-                        self.forget_guest_lookup(inode, 1);
-                        break;
-                    }
-                    Err(error) => {
-                        self.forget_guest_lookup(inode, 1);
-                        return Err(error);
-                    }
-                    Ok(_) => {}
-                }
-            }
-            return Ok(());
+            let names = names.iter().map(|name| {
+                let name = OsStr::from_bytes(name);
+                (name, image.as_ref().and_then(|dir| dir.attributes(name)))
+            });
+            return self.emit_directory_plus(ctx, &directory, names, offset, add_entry);
         }
         let items = match self.handles.lock().unwrap().get(&handle) {
             Some(Handle::Directory(items)) => items.clone(),

@@ -89,6 +89,7 @@ pub(super) struct VirtioFs {
     inode_cache: InodeCache,
     lower_objects: spin::Once<Mutex<LowerObjects>>,
     wal_stage: spin::Once<Mutex<WalStage>>,
+    wal_commit: Mutex<()>,
     pending_forgets: Mutex<PendingForgets>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
 }
@@ -160,6 +161,7 @@ impl VirtioFs {
                 inode_cache,
                 lower_objects: spin::Once::new(),
                 wal_stage: spin::Once::new(),
+                wal_commit: Mutex::new(()),
                 pending_forgets: Mutex::new(PendingForgets::default()),
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
@@ -273,7 +275,14 @@ impl FileSystem for VirtioFs {
 
     fn sync(&self) -> Result<()> {
         if let Some(stage) = self.wal_stage() {
-            return stage.lock().sync_fs();
+            // Keep this cursor published until the host acknowledges it. New writes can
+            // append beyond that prefix while the host is replaying it.
+            let _commit = self.wal_commit.lock();
+            let materialize_root = stage.lock().publish_for_sync()?;
+            if materialize_root {
+                self.session.syncfs()?;
+            }
+            return Ok(());
         }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not

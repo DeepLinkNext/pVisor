@@ -2,7 +2,7 @@ use super::*;
 use crate::image::oci::{ImageStore, PreparedImage};
 use std::fs;
 
-fn fixture() -> (tempfile::TempDir, PortableCache, ImageStore, PreparedImage) {
+pub(super) fn fixture() -> (tempfile::TempDir, PortableCache, ImageStore, PreparedImage) {
     let tmp = tempfile::tempdir().unwrap();
     let cache = PortableCache::new(
         Storage::filesystem(tmp.path().join("shared"), true).unwrap(),
@@ -27,7 +27,7 @@ fn fixture() -> (tempfile::TempDir, PortableCache, ImageStore, PreparedImage) {
     };
     (tmp, cache, store, image)
 }
-fn read_handle(cache: &PortableCache) -> String {
+pub(super) fn read_handle(cache: &PortableCache) -> String {
     match cache
         .prepare("example:test", "amd64", false, None)
         .unwrap()
@@ -748,15 +748,36 @@ fn corrupt_content_is_not_served_and_read_only_never_prepares_missing_images() {
     let (tmp, cache, store, image) = fixture();
     let (canonical, _) = crate::image::oci::cache_reference("example:test").unwrap();
     cache.publish(&store, &image, "amd64", &canonical).unwrap();
-    let index = cache
-        .load(&Handle::parse(&read_handle(&cache)).unwrap())
-        .unwrap();
+    let handle = read_handle(&cache);
+    let index = cache.load(&Handle::parse(&handle).unwrap()).unwrap();
     let binary::Content::PackedFrame(packed) = index.entry(b"small").unwrap().content.unwrap()
     else {
         panic!()
     };
-    let blob_key = packed.object().0;
-    fs::write(tmp.path().join("shared").join(blob_key), b"corrupt").unwrap();
+    let shared = tmp.path().join("shared");
+    let local = super::super::CacheClient::configured_pool(&shared, true).unwrap();
+    assert_eq!(
+        local.read_local_pool(&handle, b"small", 1, 3).unwrap(),
+        b"mal"
+    );
+    assert!(
+        local
+            .read_local_pool(&handle, b"small", 5, 1)
+            .unwrap()
+            .is_empty()
+    );
+    let blob = shared.join(packed.object().0);
+    let mut bytes = fs::read(&blob).unwrap();
+    bytes[0] ^= 1;
+    fs::write(blob, bytes).unwrap();
+    let fresh = super::super::CacheClient::configured_pool(&shared, true).unwrap();
+    assert!(
+        fresh
+            .read_local_pool(&handle, b"small", 1, 3)
+            .unwrap_err()
+            .to_string()
+            .contains("cache data digest mismatch")
+    );
     assert!(
         cache
             .request(Request::Read {

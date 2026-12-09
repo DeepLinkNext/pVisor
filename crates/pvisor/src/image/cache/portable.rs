@@ -19,6 +19,8 @@ mod gc;
 #[cfg(test)]
 mod measurement;
 mod publish;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod shared_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use publish::supports_extracted_run;
 #[cfg(test)]
@@ -445,79 +447,8 @@ impl PortableCache {
                 offset,
                 length,
             } => {
-                validate_path(&path)?;
-                ensure!(
-                    length > 0 && length <= MAX_READ,
-                    "read length must be 1..={MAX_READ}"
-                );
-                let image = self.load(&Handle::parse(&digest)?)?;
-                let entry = image.entry(&path)?;
-                let Response::Metadata { kind, size, .. } = &entry.metadata else {
-                    bail!("invalid file record")
-                };
-                ensure!(kind == "file", "only regular files can be read");
-                let end = offset.saturating_add(length as u64).min(*size);
-                let mut body = Vec::with_capacity(end.saturating_sub(offset) as usize);
-                let mut full_slot_digest = None;
-                if offset < end {
-                    match entry.content.context("file lacks content")? {
-                        binary::Content::Empty => bail!("nonempty file has empty content"),
-                        binary::Content::Packed(packed) => {
-                            let digest = entry.digest.context("file lacks digest")?;
-                            let slot = self.read_packed(&packed, &digest, *size, offset, end)?;
-                            body.extend_from_slice(&slot);
-                            if offset == 0 && end == *size {
-                                full_slot_digest = Some(digest);
-                            }
-                        }
-                        binary::Content::PackedFrame(packed) => {
-                            let digest = entry.digest.context("file lacks digest")?;
-                            let slot = self.read_v1_packed(&packed, &digest, *size, offset, end)?;
-                            body.extend_from_slice(&slot);
-                            if offset == 0 && end == *size {
-                                full_slot_digest = Some(digest);
-                            }
-                        }
-                        binary::Content::Chunks(root) => {
-                            let chunk_bytes = u64::from(CHUNK_BYTES);
-                            ensure!(
-                                root.count == size.div_ceil(chunk_bytes),
-                                "file chunk count mismatch"
-                            );
-                            for ordinal in offset / chunk_bytes..=(end - 1) / chunk_bytes {
-                                let chunk = image.chunk(&root, ordinal)?;
-                                let len = chunk.len();
-                                let position = ordinal * chunk_bytes;
-                                binary::check_chunk_len(len, *size, ordinal)?;
-                                let start = offset.saturating_sub(position);
-                                let stop = end.min(position + len as u64) - position;
-                                match chunk {
-                                    binary::LocatedChunk::Legacy(digest, len) => {
-                                        let bytes = self.read_chunk(
-                                            &digest,
-                                            len,
-                                            start as usize,
-                                            stop as usize,
-                                        )?;
-                                        body.extend_from_slice(&bytes);
-                                    }
-                                    binary::LocatedChunk::V1(chunk) => {
-                                        self.read_v1_chunk(
-                                            &root.digest,
-                                            &chunk,
-                                            start..stop,
-                                            &mut body,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ensure!(
-                    body.len() as u64 == end.saturating_sub(offset),
-                    "incomplete cache file"
-                );
+                let (body, full_slot_digest) =
+                    self.read_verified(&digest, &path, offset, length)?;
                 // A full-slot read is already covered by the slot digest.
                 let sha256 = match full_slot_digest {
                     Some(digest) => frames::digest_string(&digest),
@@ -533,6 +464,86 @@ impl PortableCache {
             }
         }
     }
+    pub(super) fn read_verified(
+        &self,
+        digest: &str,
+        path: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> anyhow::Result<(Vec<u8>, Option<frames::Digest>)> {
+        validate_path(path)?;
+        ensure!(
+            length > 0 && length <= MAX_READ,
+            "read length must be 1..={MAX_READ}"
+        );
+        let image = self.load(&Handle::parse(digest)?)?;
+        let entry = image.entry(path)?;
+        let Response::Metadata { kind, size, .. } = &entry.metadata else {
+            bail!("invalid file record")
+        };
+        ensure!(kind == "file", "only regular files can be read");
+        let end = offset.saturating_add(length as u64).min(*size);
+        let mut body = Vec::with_capacity(end.saturating_sub(offset) as usize);
+        let mut full_slot_digest = None;
+        if offset < end {
+            match entry.content.context("file lacks content")? {
+                binary::Content::Empty => bail!("nonempty file has empty content"),
+                binary::Content::Packed(packed) => {
+                    let digest = entry.digest.context("file lacks digest")?;
+                    let slot = self.read_packed(&packed, &digest, *size, offset, end)?;
+                    body.extend_from_slice(&slot);
+                    if offset == 0 && end == *size {
+                        full_slot_digest = Some(digest);
+                    }
+                }
+                binary::Content::PackedFrame(packed) => {
+                    let digest = entry.digest.context("file lacks digest")?;
+                    let slot = self.read_v1_packed(&packed, &digest, *size, offset, end)?;
+                    body.extend_from_slice(&slot);
+                    if offset == 0 && end == *size {
+                        full_slot_digest = Some(digest);
+                    }
+                }
+                binary::Content::Chunks(root) => {
+                    let chunk_bytes = u64::from(CHUNK_BYTES);
+                    ensure!(
+                        root.count == size.div_ceil(chunk_bytes),
+                        "file chunk count mismatch"
+                    );
+                    for ordinal in offset / chunk_bytes..=(end - 1) / chunk_bytes {
+                        let chunk = image.chunk(&root, ordinal)?;
+                        let len = chunk.len();
+                        let position = ordinal * chunk_bytes;
+                        binary::check_chunk_len(len, *size, ordinal)?;
+                        let start = offset.saturating_sub(position);
+                        let stop = end.min(position + len as u64) - position;
+                        match chunk {
+                            binary::LocatedChunk::Legacy(digest, len) => {
+                                let bytes =
+                                    self.read_chunk(&digest, len, start as usize, stop as usize)?;
+                                body.extend_from_slice(&bytes);
+                            }
+                            binary::LocatedChunk::V1(chunk) => {
+                                self.read_v1_chunk(
+                                    &root.digest,
+                                    ordinal,
+                                    &chunk,
+                                    start..stop,
+                                    &mut body,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(
+            body.len() as u64 == end.saturating_sub(offset),
+            "incomplete cache file"
+        );
+        Ok((body, full_slot_digest))
+    }
+
     fn metadata(
         &self,
         handle: &str,

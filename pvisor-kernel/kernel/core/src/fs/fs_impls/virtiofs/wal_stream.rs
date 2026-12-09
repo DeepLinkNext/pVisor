@@ -91,11 +91,8 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn materialize_root(&self) -> Result<()> {
-        if self.root_stage {
-            self.session.syncfs()?;
-        }
-        Ok(())
+    pub(super) fn is_root_stage(&self) -> bool {
+        self.root_stage
     }
 
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
