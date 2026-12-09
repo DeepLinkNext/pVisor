@@ -1016,6 +1016,13 @@ fn vm_runner_main() -> Result<i32> {
         .collect();
     arm_parent_death_cleanup(&plan.id, &bridge_ports)?;
 
+    // The VM runner is the container process from kubelet's perspective:
+    // place it in the kubelet-provided cgroup before reporting readiness so
+    // host accounting, limits, and Cilium's cgroup-scoped socket LB cover it.
+    if let Some(cgroup) = plan.cgroup.as_ref() {
+        attach_cgroup(cgroup, std::process::id()).context("attach VM runner cgroup")?;
+    }
+
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(std::io::Error::last_os_error()).context("unshare(CLONE_NEWNS)");
     }

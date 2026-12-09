@@ -14,6 +14,7 @@ use crate::inject::InjectionPlan;
 use crate::spec::ANNOTATION_PREFIX;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -454,6 +455,9 @@ pub(crate) fn normalize_cgroup_path(path: &str) -> String {
         segments.push(format!("{}-{}.scope", parts[1], parts[2]));
         return segments.join("/");
     }
+    if !trimmed.contains('/') && trimmed.ends_with(".slice") {
+        return slice_chain(trimmed).join("/");
+    }
     trimmed.replace(':', "/")
 }
 
@@ -833,6 +837,32 @@ fn plan_vm_shape(
         }
     }
     Ok(config)
+}
+
+/// A host cgroup memory limit also covers the VMM. When the workload's limit
+/// is below the guest shape plus the hypervisor reserve, keep the cgroup for
+/// accounting but leave the memory limit unenforced instead of OOM-killing a
+/// VM that the existing shape policy intentionally boots at the reserve floor.
+#[cfg(any(feature = "vm", test))]
+fn clamp_vm_memory(cgroup: &mut Option<CgroupPlan>, shape: VmConfig, warnings: &mut Vec<String>) {
+    let Some(limit) = cgroup
+        .as_ref()
+        .and_then(|cgroup| cgroup.memory_max.as_deref())
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let required =
+        u64::from(shape.ram_mib) * 1024 * 1024 + u64::from(VM_RAM_RESERVE_MIB) * 1024 * 1024;
+    if required > limit {
+        warnings.push(format!(
+            "container memory limit {limit} bytes is below the {} MiB guest plus {VM_RAM_RESERVE_MIB} MiB reserve; VM memory limit is not enforced on the runner",
+            shape.ram_mib
+        ));
+        if let Some(cgroup) = cgroup.as_mut() {
+            cgroup.memory_max = None;
+        }
+    }
 }
 
 #[cfg(any(feature = "vm", test))]
@@ -1286,6 +1316,8 @@ pub(crate) struct PodSandboxConfig {
     pub(crate) dns_servers: Vec<String>,
     pub(crate) dns_searches: Vec<String>,
     pub(crate) dns_options: Vec<String>,
+    /// LinuxPodSandboxConfig.cgroup_parent, the kubelet-managed pod cgroup.
+    pub(crate) cgroup_parent: Option<String>,
 }
 
 impl PodSandboxConfig {
@@ -1312,12 +1344,13 @@ impl PodSandboxConfig {
     }
 }
 
-/// Minimal protobuf reader for `runtime.v1.PodSandboxConfig` bytes: only the
-/// hostname (field 2, string) and the nested DNSConfig (field 4: servers 1,
-/// searches 2, options 3, all repeated strings) are decoded; every other
-/// field - including unknown wire types future CRI versions may add - is
-/// skipped without interpretation, and any malformed varint or length ends
-/// the parse with the fields collected so far.
+/// Minimal protobuf reader for `runtime.v1.PodSandboxConfig` bytes: the
+/// hostname (field 2, string), the nested DNSConfig (field 4: servers 1,
+/// searches 2, options 3, all repeated strings) and the Linux cgroup parent
+/// (field 8 -> cgroup_parent 1) are decoded; every other field - including
+/// unknown wire types future CRI versions may add - is skipped without
+/// interpretation, and any malformed varint or length ends the parse with the
+/// fields collected so far.
 pub(crate) fn parse_pod_sandbox_config(bytes: &[u8]) -> PodSandboxConfig {
     let mut config = PodSandboxConfig::default();
     let mut cursor = 0;
@@ -1330,10 +1363,28 @@ pub(crate) fn parse_pod_sandbox_config(bytes: &[u8]) -> PodSandboxConfig {
         match (field, wire) {
             (2, 2) => config.hostname = Some(String::from_utf8_lossy(payload).into_owned()),
             (4, 2) => parse_dns_config(payload, &mut config),
+            (8, 2) => parse_linux_pod_sandbox_config(payload, &mut config),
             _ => {}
         }
     }
     config
+}
+
+fn parse_linux_pod_sandbox_config(bytes: &[u8], config: &mut PodSandboxConfig) {
+    let mut cursor = 0;
+    while let Some((field, wire, consumed)) = read_tag(bytes, cursor) {
+        cursor += consumed;
+        let Some((payload, next)) = read_field(bytes, cursor, wire) else {
+            break;
+        };
+        cursor = next;
+        if field == 1 && wire == 2 {
+            let parent = String::from_utf8_lossy(payload).into_owned();
+            if !parent.is_empty() {
+                config.cgroup_parent = Some(parent);
+            }
+        }
+    }
 }
 
 fn parse_dns_config(bytes: &[u8], config: &mut PodSandboxConfig) {
@@ -1438,9 +1489,8 @@ fn validate_spec_constraints(
                 "devices",
             ],
         )?;
-        // VM tasks ignore host-cgroup resources and OCI system/bind mounts; VM sizing uses io.pvisor.vm.*.
-        // The guest retains its own /etc/hosts, /etc/hostname, /etc/resolv.conf and /dev/termination-log.
-        // The host branch validates the resource fields it enforces.
+        // VM tasks use cgroupsPath/resources to place the host runner; other
+        // host-side fields remain no-ops and the guest keeps its own view.
         if value["root"]["readonly"] == true {
             return Err(PlanError::UnsupportedConstraint("VM root.readonly".into()));
         }
@@ -1462,60 +1512,65 @@ fn validate_spec_constraints(
                 "sysctl",
             ],
         )?;
-        let resources = &linux["resources"];
-        reject_other_fields(
-            resources,
-            "linux.resources.",
-            &["pids", "memory", "cpu", "devices", "unified"],
-        )?;
-        // Kubelet on cgroup v2 populates `unified` for every pod container;
-        // only the controls the cgroup writer actually enforces are
-        // accepted, everything else keeps failing closed.
-        for key in linux["resources"]["unified"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| key.as_str())
-        {
-            if !SUPPORTED_UNIFIED_KEYS.contains(&key) {
-                return Err(PlanError::UnsupportedConstraint(format!(
-                    "linux.resources.unified.{key}"
-                )));
-            }
-        }
-        for device in linux["resources"]["devices"].as_array().unwrap_or(&vec![]) {
-            let access = device["access"].as_str().unwrap_or("");
-            if access.is_empty()
-                || !access.chars().all(|c| matches!(c, 'r' | 'w' | 'm'))
-                || access
-                    .chars()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != access.len()
-            {
-                return Err(PlanError::UnsupportedConstraint(
-                    "linux.resources.devices[].access".into(),
-                ));
-            }
-            if let Some(typ) = device["type"].as_str()
-                && !matches!(typ, "c" | "b" | "a")
-            {
-                return Err(PlanError::UnsupportedConstraint(
-                    "linux.resources.devices[].type".into(),
-                ));
-            }
-        }
-        reject_other_fields(
-            &resources["memory"],
-            "linux.resources.memory.",
-            &["limit", "swap"],
-        )?;
-        reject_other_fields(
-            &resources["cpu"],
-            "linux.resources.cpu.",
-            &["quota", "period", "shares"],
-        )?;
     }
+    validate_cgroup_resources(linux)?;
+    Ok(())
+}
+
+fn validate_cgroup_resources(linux: &Value) -> Result<(), PlanError> {
+    let resources = &linux["resources"];
+    reject_other_fields(
+        resources,
+        "linux.resources.",
+        &["pids", "memory", "cpu", "devices", "unified"],
+    )?;
+    // Kubelet on cgroup v2 populates `unified` for every pod container;
+    // only the controls the cgroup writer actually enforces are accepted,
+    // everything else keeps failing closed.
+    for key in linux["resources"]["unified"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.as_str())
+    {
+        if !SUPPORTED_UNIFIED_KEYS.contains(&key) {
+            return Err(PlanError::UnsupportedConstraint(format!(
+                "linux.resources.unified.{key}"
+            )));
+        }
+    }
+    for device in linux["resources"]["devices"].as_array().unwrap_or(&vec![]) {
+        let access = device["access"].as_str().unwrap_or("");
+        if access.is_empty()
+            || !access.chars().all(|c| matches!(c, 'r' | 'w' | 'm'))
+            || access
+                .chars()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != access.len()
+        {
+            return Err(PlanError::UnsupportedConstraint(
+                "linux.resources.devices[].access".into(),
+            ));
+        }
+        if let Some(typ) = device["type"].as_str()
+            && !matches!(typ, "c" | "b" | "a")
+        {
+            return Err(PlanError::UnsupportedConstraint(
+                "linux.resources.devices[].type".into(),
+            ));
+        }
+    }
+    reject_other_fields(
+        &resources["memory"],
+        "linux.resources.memory.",
+        &["limit", "swap"],
+    )?;
+    reject_other_fields(
+        &resources["cpu"],
+        "linux.resources.cpu.",
+        &["quota", "period", "shares"],
+    )?;
     Ok(())
 }
 
@@ -1554,11 +1609,8 @@ pub(crate) fn build_plan(
             .unwrap_or_default()
     };
     let linux = spec.linux().as_ref();
-    let cgroup = if disposition == ExecutionDisposition::Host {
-        plan_cgroup(spec)?
-    } else {
-        None
-    };
+    #[cfg_attr(not(any(feature = "vm", test)), allow(unused_mut))]
+    let mut cgroup = plan_cgroup(spec)?;
     let devices: Vec<DeviceRulePlan> = linux
         .and_then(|l| l.resources().as_ref())
         .and_then(|r| r.devices().clone())
@@ -1643,6 +1695,10 @@ pub(crate) fn build_plan(
     } else {
         VmConfig::default()
     };
+    #[cfg(any(feature = "vm", test))]
+    if disposition == ExecutionDisposition::Vm {
+        clamp_vm_memory(&mut cgroup, vm_shape, &mut warnings);
+    }
     // The service resolves the egress posture and exposure budget from the
     // annotations plus node config after build_plan (see service.rs Create);
     // the plan literal carries the all-off defaults for every other consumer.
@@ -1813,6 +1869,11 @@ mod tests {
         message.push(4 << 3 | 2);
         message.push(dns.len() as u8);
         message.extend_from_slice(&dns);
+        let mut linux = Vec::new();
+        linux.extend(string_field(1, "kubepods-burstable-pod123.slice"));
+        message.push(8 << 3 | 2);
+        message.push(linux.len() as u8);
+        message.extend_from_slice(&linux);
         message.extend([9 << 3 | 1, 0, 0, 0, 0, 0, 0, 0, 0]); // fixed64
         message.extend([13 << 3 | 5, 0, 0, 0, 0]); // fixed32
         message.extend([7 << 3, 150, 2]); // varint 270
@@ -1821,6 +1882,10 @@ mod tests {
         assert_eq!(config.dns_servers, ["10.96.0.10", "10.96.0.11"]);
         assert_eq!(config.dns_searches, ["svc.cluster.local"]);
         assert_eq!(config.dns_options, ["ndots:5"]);
+        assert_eq!(
+            config.cgroup_parent.as_deref(),
+            Some("kubepods-burstable-pod123.slice")
+        );
         assert_eq!(
             config.resolv_conf_contents().unwrap(),
             "search svc.cluster.local\nnameserver 10.96.0.10\nnameserver 10.96.0.11\noptions ndots:5\n"
@@ -1941,10 +2006,22 @@ mod tests {
 
     #[test]
     fn unsupported_container_constraints_fail_closed_for_host_and_vm() {
-        let both_rejected = [(
-            "hooks",
-            serde_json::json!({"hooks":{"prestart":[{"path":"/bin/true"}]}}),
-        )];
+        let both_rejected = [
+            (
+                "hooks",
+                serde_json::json!({"hooks":{"prestart":[{"path":"/bin/true"}]}}),
+            ),
+            // VM tasks now use cgroupsPath/resources for the host runner
+            // cgroup, so unsupported cgroup controls fail closed there too.
+            (
+                "linux.resources.unified",
+                serde_json::json!({"linux":{"resources":{"unified":{"memory.high":"1024"}}}}),
+            ),
+            (
+                "linux.resources.memory.reservation",
+                serde_json::json!({"linux":{"resources":{"memory":{"reservation":1024}}}}),
+            ),
+        ];
         for (field, patch) in both_rejected {
             for vm in [false, true] {
                 let mut value = serde_json::to_value(minimal_spec()).unwrap();
@@ -1967,10 +2044,9 @@ mod tests {
 
     #[test]
     fn host_lsm_constraints_are_no_ops_for_vm_only() {
-        // Seccomp filters, SELinux mount labels and cgroup resource details
-        // (unified maps, swap) are host-kernel concepts a guest cannot
-        // execute or install; VM tasks accept them as no-ops while the host
-        // path keeps failing closed on them.
+        // Seccomp filters and SELinux mount labels describe the host kernel a
+        // guest cannot execute or install; VM tasks accept them as no-ops
+        // while the host path keeps failing closed on them.
         let host_only_rejected = [
             (
                 "linux.seccomp",
@@ -1979,14 +2055,6 @@ mod tests {
             (
                 "linux.mountLabel",
                 serde_json::json!({"linux":{"mountLabel":"system_u:object_r:container_file_t:s0"}}),
-            ),
-            (
-                "linux.resources.unified",
-                serde_json::json!({"linux":{"resources":{"unified":{"memory.high":"1024"}}}}),
-            ),
-            (
-                "linux.resources.memory.reservation",
-                serde_json::json!({"linux":{"resources":{"memory":{"reservation":1024}}}}),
             ),
         ];
         for (field, patch) in host_only_rejected {
@@ -2207,6 +2275,12 @@ mod tests {
             normalize_cgroup_path("kubepods-besteffort-podabc.slice:cri-containerd:c1"),
             "kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podabc.slice/\
              cri-containerd-c1.scope"
+        );
+        // PodSandboxConfig.cgroup_parent is often the bare pod slice; resolve
+        // its systemd parent chain the same way.
+        assert_eq!(
+            normalize_cgroup_path("kubepods-besteffort-podabc.slice"),
+            "kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podabc.slice"
         );
         assert_eq!(
             normalize_cgroup_path("burstable.slice:pod123:abc"),
@@ -2572,7 +2646,13 @@ mod tests {
                     build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).unwrap();
                 assert_eq!(plan.vm_config().ram_mib, ram);
                 assert_eq!(plan.vm_config().cpus, cpus);
-                assert!(plan.warnings.is_empty());
+                assert!(
+                    plan.warnings
+                        .iter()
+                        .any(|warning| warning.contains("not enforced on the runner")),
+                    "{:?}",
+                    plan.warnings
+                );
             }
         }
     }
@@ -2592,7 +2672,10 @@ mod tests {
             let expected_cpu = (quota as u128).div_ceil(period as u128).clamp(1, 255) as u8;
             proptest::prop_assert_eq!(plan.vm_config().cpus, expected_cpu);
             proptest::prop_assert_eq!(plan.vm_config().ram_mib, ram);
-            proptest::prop_assert_eq!(plan.warnings.is_empty(), 5120u64 <= u64::from(ram) + 256);
+            proptest::prop_assert_eq!(
+                plan.warnings.is_empty(),
+                u64::from(ram) + u64::from(VM_RAM_RESERVE_MIB) == 5120
+            );
         }
     }
 

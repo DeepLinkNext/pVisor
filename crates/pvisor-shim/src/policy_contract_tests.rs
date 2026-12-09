@@ -186,14 +186,34 @@ fn host_device_validation_reaches_the_actual_compiler() {
 }
 
 #[test]
-fn vm_ignored_host_resources_do_not_create_a_host_cgroup() {
+fn vm_host_resources_plan_a_runner_cgroup() {
     let mut input = base();
     input["annotations"] = json!({"io.pvisor.executor":"vm"});
-    input["linux"] =
-        json!({"cgroupsPath":"ignored", "resources":{"memory":{"limit":1000,"swap":999}}});
+    input["linux"] = json!({"cgroupsPath":"ignored", "resources":{"memory":{"limit":1073741824}}});
     let planned = plan(input).unwrap();
     assert!(planned.wants_vm());
-    assert!(planned.cgroup.is_none());
+    let cgroup = planned.cgroup.expect("VM runner cgroup");
+    assert_eq!(cgroup.path.as_deref(), Some("ignored"));
+    assert_eq!(cgroup.memory_max.as_deref(), Some("1073741824"));
+}
+
+#[test]
+fn vm_memory_above_cgroup_limit_is_left_unenforced() {
+    let mut input = base();
+    input["annotations"] = json!({"io.pvisor.executor":"vm", "io.pvisor.vm.memory-mib":"1024"});
+    input["linux"] = json!({"cgroupsPath":"ignored", "resources":{"memory":{"limit":1073741824}}});
+    let planned = plan(input).unwrap();
+    let cgroup = planned.cgroup.expect("VM runner cgroup");
+    assert_eq!(cgroup.path.as_deref(), Some("ignored"));
+    assert!(cgroup.memory_max.is_none());
+    assert!(
+        planned
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not enforced on the runner")),
+        "{:?}",
+        planned.warnings
+    );
 }
 
 #[test]

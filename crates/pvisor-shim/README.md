@@ -23,10 +23,23 @@ implements the lifecycle every caller needs (`create`/`start`/`kill`/
 `wait`/`delete`/`state`/`pids`/`connect`/`shutdown`), exec into running
 tasks (`Exec` -> `Start(exec_id)` with `TaskExecAdded`/`TaskExecStarted`
 events), shim-owned FIFO/PTY IO with `CloseIO` (stdin keepalive, so
-`docker run -i` sees EOF) and `ResizePty`, task events, and a cgroup v2
-subset (pids/memory/cpu). The host pod-level Sandbox API is described below.
-Stats, pause/resume and checkpointing are not implemented — the generated
-ttrpc trait defaults report them as unsupported, which containerd tolerates.
+`docker run -i` sees EOF) and `ResizePty`, task events, a cgroup v2
+limits subset (pids/memory/cpu), and the CRI stats RPCs
+(`Task.Stats` plus `Sandbox.SandboxMetrics`). The host pod-level Sandbox
+API is described below. Pause/resume and checkpointing are not implemented —
+the generated ttrpc trait defaults report them as unsupported, which
+containerd tolerates.
+
+`Task.Stats` reads the task's cgroup v2 directory and returns the
+`io.containerd.cgroups.v2.Metrics` payload containerd CRI expects.
+`Sandbox.SandboxMetrics` reads the pod cgroup parent carried by
+`PodSandboxConfig.linux.cgroup_parent`. Host tasks and VM runners use the
+same cgroup path; the VM runner is attached before readiness, so kubelet,
+cAdvisor and Cilium's cgroup-scoped socket LB see it. With
+`PodAndContainerStatsFromCRI` disabled, kubelet's cAdvisor/Summary path
+reads the same cgroup, so `kubectl top` works once metrics-server scrapes
+the node. Tasks without a planned cgroup report `FAILED_PRECONDITION`
+rather than the shim's own cgroup.
 
 ## Public Rust entry
 
@@ -78,7 +91,18 @@ kind: RuntimeClass
 metadata:
   name: pvisor
 handler: pvisor
+overhead:
+  podFixed:
+    cpu: 250m
+    memory: 256Mi
 ```
+
+`overhead.podFixed` covers the VMM's fixed host cost. Kubelet adds it to
+the pod's effective requests and limits, so node scheduling accounting and
+the pod cgroup limits include it; the runner's container cgroup still gets
+the container's own limits. Overhead does not change the pod QoS class,
+which is derived from container resources. `kubectl top` and the Summary
+API report measured cgroup usage, not the fixed overhead reservation.
 
 ### Docker (23.0+)
 
@@ -190,8 +214,10 @@ Standard containerd/CRI Linux fields (namespaces, resources, cgroupsPath,
 masked/readonly paths, sysctls, seccomp, SELinux mount labels, system mounts
 like proc/sysfs/tmpfs) and host-LSM process fields (`apparmorProfile`,
 `selinuxLabel`, `oomScoreAdj`) are accepted as no-ops for VM tasks — the
-guest kernel cannot honor host constraints — while `root.readonly=true` and
-hostname configuration are rejected (the runner does not install them).
+guest kernel cannot honor host constraints — except `cgroupsPath`/`resources`,
+which place the runner/VMM in the kubelet container cgroup and apply the
+supported host limits (see the cgroup limitations below). `root.readonly=true`
+and hostname configuration are rejected (the runner does not install them).
 Bind mounts: file binds (kubelet's `/etc/hosts`, `/etc/hostname`,
 `/etc/resolv.conf`, `/dev/termination-log`) are accepted as no-ops and the
 guest keeps its rootfs's own files for those paths, while directory binds
@@ -565,12 +591,25 @@ requires container-level reattach support and is not fully supported.
   `memory.swap.max`/`memory.oom.group` — every other `unified` control is
   rejected, and so are swap reservations, cpuset, block IO, huge pages,
   network and RDMA. A usable cgroup path and write permissions are
-  required; setup errors fail task creation. Creating a leaf cgroup
+  required; setup errors fail task creation. A path that exists before
+  task creation (kubelet/containerd-owned) is attached only. A missing
+  leaf and its missing ancestors are created by the shim and removed on
+  Delete after killing any remaining subtree processes; pre-existing
+  ancestors with other children are left in place. Creating a leaf cgroup
   enables the needed controllers on its parent's `cgroup.subtree_control`
   (what runc's systemd driver otherwise does). Systemd-style
   `slice:prefix:id` paths translate to the slice's parent chain plus one
   `<prefix>-<id>.scope` entry — the layout kubelet's systemd cgroup driver
-  produces — **not** delegated through systemd.
+  produces — **not** delegated through systemd. VM tasks use the same plan
+  to place the runner/VMM in the kubelet container cgroup: memory/cpu/pids
+  limits apply to the VMM, not inside the guest. On the CRI path kubelet
+  applies `podPidsLimit` to the pod cgroup; it counts the runner's host
+  tasks, including VMM threads, and remains hierarchical even though the
+  container cgroup has no pids controller. The shim writes `pids.max` on
+  the runner only when the OCI resources carry `pids.limit` (for example a
+  standalone task). A memory limit below the guest shape plus reserve
+  keeps the cgroup for accounting but leaves `memory.max` unenforced with
+  a planning warning.
 - OCI `memory.swap` is a combined memory+swap total: with a positive memory
   limit, an equal total writes `memory.swap.max=0`; a larger total writes
   the difference. A smaller total or a positive total without a nonzero
@@ -578,8 +617,11 @@ requires container-level reattach support and is not fully supported.
   except that an unlimited memory limit (`-1`) also sets swap to `max`;
   swap `-1` is unlimited. With memory limit `-1`, a positive swap value is
   used directly. Values below `-1` are rejected. An explicit supported
-  unified value overrides a valid OCI conversion; VM host-resource metadata
-  remains ignored and does not create a host cgroup.
+  unified value overrides a valid OCI conversion; kubelet's
+  `memory.swap.max`/`memory.oom.group` values are applied to the runner
+  cgroup as received, while pod-level values remain kubelet-owned. VM
+  host-resource metadata is planned onto the runner cgroup and does not
+  limit guest-internal usage.
 - Nonempty host `linux.resources.devices` rules are applied in order as
   permission-bit updates: allow adds and deny removes `r`, `w` or `m` for
   matching devices. The final mask must cover every bit of an operation
@@ -592,7 +634,7 @@ requires container-level reattach support and is not fully supported.
   lowering does not emulate every cgroup-v1 device-controller quirk. The
   loader requires kernel support for the generated eBPF instructions
   (including JMP32); load/attach failures fail task creation.
-- Stats, pause/resume, and checkpointing are unimplemented.
+- Pause/resume and checkpointing are unimplemented.
 - VM exec: no tty, and the process starts at `Exec` time (see above).
 - Kubelet's cgroup mount arrives typed `cgroup` even on cgroup-v2-only
   kernels; it is mounted as the unified hierarchy (runc's mapping).
