@@ -71,6 +71,12 @@ struct Record {
     count: u32,
 }
 
+struct BuiltIndex {
+    file: tempfile::NamedTempFile,
+    len: usize,
+    entries: Vec<Option<Object>>,
+}
+
 pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>> {
     if !source.digest.starts_with("pvisor-image-pack:v1:") {
         return Ok(None);
@@ -89,7 +95,7 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
         )),
     }
     fs::create_dir_all(&source.cache)?;
-    let Some((file, len, entries)) = build(source)? else {
+    let Some(BuiltIndex { file, len, entries }) = build(source)? else {
         return Ok(None);
     };
     let index = open_read_only(file.path())?;
@@ -164,9 +170,7 @@ fn mapped(source: &RemoteFs, index: File, len: usize, entries: Vec<Option<Object
     }
 }
 
-fn build(
-    source: &mut RemoteFs,
-) -> anyhow::Result<Option<(tempfile::NamedTempFile, usize, Vec<Option<Object>>)>> {
+fn build(source: &mut RemoteFs) -> anyhow::Result<Option<BuiltIndex>> {
     let mut nodes = vec![source.node(1)?.clone()];
     let mut records = vec![Record {
         parent: 1,
@@ -295,5 +299,5 @@ fn build(
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
-    Ok(Some((file, len, entries)))
+    Ok(Some(BuiltIndex { file, len, entries }))
 }

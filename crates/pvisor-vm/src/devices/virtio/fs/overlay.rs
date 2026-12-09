@@ -1072,7 +1072,8 @@ impl LowerDataObjects {
     }
 }
 
-fn public_image_flag(mode: u32) -> u32 {
+fn public_image_flag(mode: impl Into<u32>) -> u32 {
+    let mode = mode.into();
     if mode & 0o170000 == 0o100000 && mode & 0o444 == 0o444 {
         fuse::ATTR_PUBLIC_IMAGE_FILE
     } else {
@@ -2595,7 +2596,7 @@ impl OverlayFs {
                 && !backing.entry.resolved.is_upper
                 && src.root.join(path) == backing.entry.resolved.path
         }) {
-            entry.attr_flags |= public_image_flag(entry.attr.st_mode as u32);
+            entry.attr_flags |= public_image_flag(entry.attr.st_mode);
         }
         // Native mount boundaries belong to a backing layer, not this merged
         // namespace. Copy-up may replace that layer without replacing the object.
