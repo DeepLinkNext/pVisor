@@ -244,7 +244,7 @@ mod tests {
         file.write_all_at(&(first as u64).to_le_bytes(), 0)?;
         commit(&root, &file)?;
         assert!(target.join(".wh.rebuilt").is_file());
-        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        assert_eq!(fs::read_dir(target)?.count(), 1);
         // A subsequent publication cannot revise already acknowledged mapped frames.
         file.write_all_at(b"abcd", 4096)?;
         writer
