@@ -228,11 +228,17 @@ updating a projected ConfigMap and the guest sees the updates), read-write
 volumes as plain passthrough. Only the operator-managed payloads share is
 physically immutable and DAX-mapped. Snapshotter
 request mounts used to materialize the rootfs are distinct from OCI spec
-mounts and remain accepted. VM CPU/RAM annotations select VM shape; they
-are not enforcement of OCI cgroup limits: an absent annotation sizes the
-guest from the workload's own limit (minus the hypervisor reserve), and an
-annotation that pins the guest below the container limits beyond that
-reserve records a planning warning — the guest cannot use the difference. The `io.pvisor.vm.log` annotation
+mounts and remain accepted. In pod-network egress mode the runner also uses
+the synthesized `/etc/resolv.conf` bind for host-side re-resolution (see
+"VM egress networking" below). VM CPU/RAM annotations select VM shape. The
+workload's own OCI resources additionally place and limit the host runner:
+memory/cpu/pids limits apply to the VMM, while the guest does not enforce
+those limits internally. An absent annotation sizes the guest from the
+workload's limit (minus the hypervisor reserve); a memory limit below the
+guest plus reserve keeps the cgroup for accounting but leaves `memory.max`
+unenforced with a planning warning. An annotation that pins the guest below
+the container limits beyond that reserve records a planning warning — the
+guest cannot use the difference. The `io.pvisor.vm.log` annotation
 (optional log filter, or `1` for `debug`) makes the VM runner write VMM and
 early console diagnostics to `<bundle>/pvisor-vm.log` instead of stderr.
 
@@ -254,8 +260,20 @@ never silently disables policy. Egress rides pvisor-overlaynet's virtio-net
 smoltcp backend: the device is the guest's only network path, DNS is served
 synthetically from the in-VM router (`/etc/resolv.conf` points at
 192.0.2.1), every TCP flow terminates on the host and is re-originated only
-when policy authorizes it, and per-task counters are logged at task delete
-(`vm network snapshot ...`).
+when policy authorizes it, and per-task counters are logged when the
+network owner shuts down (`vm network snapshot ...`).
+
+When the task has a CRI pod network namespace, the overlaynet
+`pvisor-smoltcp` worker — not the VMM — joins that namespace and the runner
+binds the pod's `/etc/resolv.conf` in its private mount namespace. The
+host-side re-originated sockets therefore use the pod IP, traverse the CNI
+veth, and are visible to Cilium eBPF egress policy and ClusterIP/DNS
+translation. The guest still keeps its synthetic `192.0.2.x` address and
+synthetic DNS answers; arbitrary inbound ports, UDP/ICMP, the guest's own
+view of the pod IP and real ClusterIP answers remain unsupported. A plain
+`ctr` task without a pod netns keeps the host-network-namespace behavior.
+OpenSandbox gate policy, dynamic patch (through the sidecar policy API) and
+bridge ingress are unchanged.
 
 VM RAM dedup (feature `vm`): `io.pvisor.vm.ram-dedup: "true"` (default off,
 only the literal `true` opts in) registers the task's guest RAM as KSM
@@ -509,9 +527,14 @@ regression, not a mystery.
   The gate stays a live channel for the task's lifetime: a runner
   thread applies its first read too, covering updates during initial VM setup,
   then hot-swaps the compiled overlaynet policy on every change (a rule set that fails to compile keeps the previous policy and is
-  logged). The sidecar's own runtime API can only update nftables inside
-  the pod netns, which VM traffic never traverses — republishing the gate
-  file is the dynamic-policy contract for VM workloads. The sidecar rule
+  logged). The sidecar's runtime API updates nftables inside the pod netns
+  and exposes `GET /policy` on `127.0.0.1:18080` (authenticated with
+  `OPENSANDBOX-EGRESS-AUTH`). The runner polls that API from the pod netns
+  and hot-swaps the overlaynet policy, so dynamic `patch_egress_rules`
+  reaches the guest; the boot-time gate file remains the initial/fallback
+  policy for older sidecars. In pod-network egress mode the overlaynet
+  worker's re-originated sockets also traverse the pod netns, so the
+  sidecar rules see the same destinations. The sidecar rule
   syntax has no private-address opt-in, so the pod-level
   `io.pvisor.vm.network.allow-private: "true"` annotation carries it for
   gate tasks (annotation-driven tasks use per-entry `private:` prefixes
@@ -572,8 +595,13 @@ requires container-level reattach support and is not fully supported.
 
 ## Limitations (deliberate)
 
-- Exec joins the init process's namespaces via `setns`; it needs `CAP_SYS_ADMIN`
-  (rootful containerd). Rootless exec is not supported yet.
+- Joining namespaces via `setns` — exec into the init namespaces and the
+  pod-network egress worker joining the pod netns — needs `CAP_SYS_ADMIN`
+  in the user namespace that owns the target namespace (rootful containerd
+  here). Rootless stacks that retain `CAP_SYS_ADMIN` inside their own user
+  namespace may be supportable, but this shim does not validate that case;
+  without any `CAP_SYS_ADMIN`, `setns` is rejected by the kernel and the
+  shim fails explicitly instead of falling back.
 - Pod-level sandboxes share host namespaces as described above; per-pod VMs
   are unsupported.
 - Seccomp profiles, nonempty OCI hooks, device

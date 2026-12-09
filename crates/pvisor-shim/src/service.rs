@@ -60,6 +60,8 @@ use crate::fifo::ContainerIo;
 #[cfg(feature = "vm")]
 use crate::plan::ExecPlan;
 use crate::plan::{IoPlan, MountPlan, build_exec_plan, build_plan, build_sandbox_plan};
+#[cfg(feature = "vm")]
+use crate::plan::{NamespaceKind, VmNetworkMode};
 use crate::sockets::control_socket_path;
 use crate::spec::load_bundle_spec;
 use crate::state::{ExecEntry, ExitInfo, ExitTarget, TaskEntry, TaskStatus};
@@ -1055,8 +1057,21 @@ impl Task for PvisorTask {
         // `io.pvisor.executor=vm` routes the task to the libkrun runner;
         // everything else (lifecycle, events, kill, wait) is identical.
         #[cfg(feature = "vm")]
-        let vm_network = if wants_vm && plan.egress_gate.is_none() {
-            crate::network::VmNetworkAttachment::start(&plan)
+        let runner_owns_network = wants_vm
+            && plan.egress_gate.is_none()
+            && plan.vm_network.mode != VmNetworkMode::Off
+            && plan
+                .namespaces
+                .iter()
+                .any(|ns| ns.kind == NamespaceKind::Network && ns.path.is_some());
+        #[cfg(feature = "vm")]
+        if runner_owns_network {
+            crate::network::VmNetworkAttachment::validate(&plan)
+                .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, format!("{error:#}")))?;
+        }
+        #[cfg(feature = "vm")]
+        let vm_network = if wants_vm && plan.egress_gate.is_none() && !runner_owns_network {
+            crate::network::VmNetworkAttachment::start(&plan, None)
                 .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, format!("{error:#}")))?
         } else {
             None

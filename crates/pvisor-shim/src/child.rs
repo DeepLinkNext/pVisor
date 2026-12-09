@@ -1008,6 +1008,12 @@ fn lift_descriptor_limit() {
 fn vm_runner_main() -> Result<i32> {
     lift_descriptor_limit();
     let plan: ContainerPlan = read_plan(ENV_PLAN)?;
+    let pod_netns = pod_netns_path(&plan);
+    let has_net_fd = std::env::var(ENV_VM_NET_FD).is_ok();
+    let runner_owns_network = plan.egress_gate.is_none()
+        && plan.vm_network.mode != crate::plan::VmNetworkMode::Off
+        && pod_netns.is_some()
+        && !has_net_fd;
     let start_fd = fd_from_env(ENV_START_FD)?;
     let bridge_ports: Vec<u16> = plan
         .injections
@@ -1030,6 +1036,17 @@ fn vm_runner_main() -> Result<i32> {
     // Spec mounts (proc/sysfs/...) are guest-kernel business in a VM; only
     // the snapshotter rootfs entries need materializing.
     mount::apply_mounts(&plan.rootfs_mounts, &plan.rootfs)?;
+
+    // Host-side egress re-resolution runs on the overlaynet worker. Point the
+    // runner's private resolver at the pod's CoreDNS before that backend starts.
+    if plan.egress_gate.is_some() || runner_owns_network {
+        bind_pod_resolv_conf(&plan);
+    }
+    let owned_attachment = if runner_owns_network {
+        crate::network::VmNetworkAttachment::start(&plan, pod_netns.clone())?
+    } else {
+        None
+    };
 
     // Readiness: this process is the task pid from containerd's point of
     // view, and it stays alive for the whole VM lifetime.
@@ -1144,16 +1161,30 @@ fn vm_runner_main() -> Result<i32> {
                 &boot_rules,
                 &plan.id,
                 allow_private,
+                pod_netns.clone(),
             ) {
                 Ok(attachment) => {
-                    // The sidecar's runtime API only updates nftables in
-                    // the pod netns, which VM traffic never traverses;
-                    // republishing the gate is the dynamic-policy channel.
+                    // The gate file is the boot-time/legacy channel; the
+                    // sidecar policy API is the live channel for dynamic
+                    // POST/PATCH when the sidecar exposes it.
                     crate::network::watch_gate(
                         attachment.egress_runtime().clone(),
                         gate,
                         allow_private,
                     );
+                    let token = plan
+                        .annotations
+                        .get("opensandbox.io/egress-auth-token")
+                        .filter(|token| !token.is_empty())
+                        .cloned();
+                    if let (Some(netns), Some(token)) = (pod_netns.as_deref(), token) {
+                        crate::network::watch_sidecar_policy(
+                            attachment.egress_runtime().clone(),
+                            netns.to_string(),
+                            token,
+                            allow_private,
+                        );
+                    }
                     Some(attachment)
                 }
                 Err(error) => {
@@ -1168,8 +1199,12 @@ fn vm_runner_main() -> Result<i32> {
         None => None,
     };
     #[cfg(feature = "vm")]
-    let network = if let Some(attachment) = gated_attachment.as_ref() {
-        attachment.guest_stream().ok()
+    let network = if plan.egress_gate.is_some() {
+        gated_attachment
+            .as_ref()
+            .and_then(|attachment| attachment.guest_stream().ok())
+    } else if let Some(attachment) = owned_attachment.as_ref() {
+        Some(attachment.guest_stream()?)
     } else if plan.vm_network.mode != crate::plan::VmNetworkMode::Off {
         let fd = fd_from_env(ENV_VM_NET_FD)?;
         Some(unsafe { crate::network::stream_from_fd(fd) })
@@ -1185,6 +1220,12 @@ fn vm_runner_main() -> Result<i32> {
         .map(|fds| (fds.stdin, fds.stdout, fds.stderr));
 
     let result = crate::vm::boot_vm(&plan, network, stdio);
+    if let Some(attachment) = owned_attachment {
+        log_network_snapshot(&plan.id, attachment);
+    }
+    if let Some(attachment) = gated_attachment {
+        log_network_snapshot(&plan.id, attachment);
+    }
     // Belt and braces next to the delete-path unlink: a task whose delete
     // never arrives (shim crash, force teardown) still leaves no control or
     // bridge sockets behind once its runner exits.
@@ -1195,6 +1236,55 @@ fn vm_runner_main() -> Result<i32> {
         }
     }
     result
+}
+
+#[cfg(feature = "vm")]
+fn pod_netns_path(plan: &ContainerPlan) -> Option<String> {
+    plan.namespaces
+        .iter()
+        .find(|namespace| namespace.kind == NamespaceKind::Network)
+        .and_then(|namespace| namespace.path.as_ref())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Point the runner's private resolver at the pod's CoreDNS. The bind stays
+/// inside the runner's private mount namespace; a missing or unusable source
+/// keeps the host resolver and is reported instead of blocking the boot.
+#[cfg(feature = "vm")]
+fn bind_pod_resolv_conf(plan: &ContainerPlan) {
+    let Some(source) = plan
+        .mounts
+        .iter()
+        .find(|mount| mount.destination == Path::new("/etc/resolv.conf"))
+        .and_then(|mount| mount.source.as_deref())
+    else {
+        eprintln!(
+            "pvisor shim: task {} has no pod resolv.conf source; host resolver retained",
+            plan.id
+        );
+        return;
+    };
+    if let Err(error) = mount::bind_file(Path::new(source), Path::new("/etc/resolv.conf")) {
+        eprintln!(
+            "pvisor shim: task {}: bind pod resolv.conf {source}: {error:#}",
+            plan.id
+        );
+    }
+}
+
+#[cfg(feature = "vm")]
+fn log_network_snapshot(id: &str, attachment: crate::network::VmNetworkAttachment) {
+    match attachment.shutdown() {
+        Ok(snapshot) => eprintln!(
+            "pvisor shim: vm network snapshot for {id}: flows_opened={} denied={} connect_failures={} dns_queries={} targets={:?}",
+            snapshot.tcp_flows_opened,
+            snapshot.tcp_flows_denied,
+            snapshot.tcp_connect_failures,
+            snapshot.dns_queries,
+            snapshot.targets
+        ),
+        Err(error) => eprintln!("pvisor shim: vm network shutdown for {id}: {error:#}"),
+    }
 }
 
 /// Sockets the parent-death handler unlinks, precomputed as C strings: the
@@ -1688,7 +1778,7 @@ fn ns_identity(fd: RawFd) -> Option<(u64, u64)> {
     Some((stat.st_dev, stat.st_ino))
 }
 
-fn setns_by_path(path: &str, kind: NamespaceKind) -> Result<()> {
+pub(crate) fn setns_by_path(path: &str, kind: NamespaceKind) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let name = kind.proc_ns_name();

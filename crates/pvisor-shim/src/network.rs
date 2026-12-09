@@ -40,7 +40,7 @@ pub(crate) fn egress_gate_path(sandbox_id: &str) -> PathBuf {
 
 /// The OpenSandbox egress policy as the server hands it to the sidecar:
 /// `{"defaultAction": "allow"|"deny", "egress": [{"action", "target"}]}`.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct EgressRules {
     #[serde(rename = "defaultAction", default)]
     pub(crate) default_action: String,
@@ -48,7 +48,7 @@ pub(crate) struct EgressRules {
     pub(crate) egress: Vec<EgressRule>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct EgressRule {
     pub(crate) action: String,
     pub(crate) target: String,
@@ -127,8 +127,28 @@ fn egress_rules_config(
 
 impl VmNetworkAttachment {
     /// Compile the task's network plan and start the backend. Returns `None`
-    /// when the task did not opt into egress.
-    pub(crate) fn start(plan: &ContainerPlan) -> anyhow::Result<Option<Self>> {
+    /// when the task did not opt into egress. `netns` is the pod namespace the
+    /// host-side egress worker must join before creating any socket.
+    pub(crate) fn start(
+        plan: &ContainerPlan,
+        netns: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(config) = Self::config_for_plan(plan)? else {
+            return Ok(None);
+        };
+        Self::from_config(config, &plan.id, netns).map(Some)
+    }
+
+    /// Compile the annotation policy without creating sockets, so Create can
+    /// fail before a runner is spawned.
+    pub(crate) fn validate(plan: &ContainerPlan) -> anyhow::Result<()> {
+        if let Some(config) = Self::config_for_plan(plan)? {
+            let _ = pvisor_core::NetworkPolicy::compile(&config)?;
+        }
+        Ok(())
+    }
+
+    fn config_for_plan(plan: &ContainerPlan) -> anyhow::Result<Option<pvisor_core::NetworkConfig>> {
         let network = plan.vm_network.clone();
         if network.mode == VmNetworkMode::Off {
             return Ok(None);
@@ -155,7 +175,7 @@ impl VmNetworkAttachment {
                 allow_private_ips: entry.private,
             });
         }
-        Self::from_config(config, &plan.id).map(Some)
+        Ok(Some(config))
     }
 
     /// Compile an attachment from the OpenSandbox sidecar policy. See
@@ -166,11 +186,16 @@ impl VmNetworkAttachment {
         rules: &EgressRules,
         run_id: &str,
         allow_private: bool,
+        netns: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::from_config(egress_rules_config(rules, allow_private)?, run_id)
+        Self::from_config(egress_rules_config(rules, allow_private)?, run_id, netns)
     }
 
-    fn from_config(config: pvisor_core::NetworkConfig, run_id: &str) -> anyhow::Result<Self> {
+    fn from_config(
+        config: pvisor_core::NetworkConfig,
+        run_id: &str,
+        netns: Option<String>,
+    ) -> anyhow::Result<Self> {
         let policy = pvisor_core::NetworkPolicy::compile(&config)?;
         let controller = std::sync::Arc::new(pvisor_core::PolicyControlController);
         let egress = pvisor_overlaynet::api::EgressRuntime::with_bandwidth_registry(
@@ -188,6 +213,18 @@ impl VmNetworkAttachment {
         let (transport, guest_stream) = std::os::unix::net::UnixStream::pair()?;
         transport.set_nonblocking(true)?;
         let backend = pvisor_overlaynet::api::VmNetwork::start_with_io(vm_config, move || {
+            // The factory runs on the pvisor-smoltcp worker thread. setns is
+            // per-thread, so only this worker joins the pod namespace while
+            // the runner, VMM and bridge proxies stay in the host namespace.
+            if let Some(path) = netns.as_deref() {
+                crate::child::setns_by_path(path, crate::plan::NamespaceKind::Network).map_err(
+                    |error| {
+                        std::io::Error::other(format!(
+                            "join pod network namespace {path}: {error:#}"
+                        ))
+                    },
+                )?;
+            }
             tokio::net::UnixStream::from_std(transport)
         })?;
         Ok(Self {
@@ -249,6 +286,98 @@ pub(crate) unsafe fn stream_from_fd(fd: RawFd) -> std::os::unix::net::UnixStream
 /// How the gate watcher polls a republished egress policy.
 const GATE_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
+/// The OpenSandbox egress sidecar's local policy API response. The sidecar
+/// updates this on every POST/PATCH; it does not rewrite the boot-time gate.
+#[derive(serde::Deserialize)]
+struct SidecarPolicyResponse {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    policy: Option<EgressRules>,
+}
+
+/// Spawn the dynamic-policy watcher against the OpenSandbox sidecar's local
+/// policy API. The sidecar's nftables and this API live in the pod netns, so
+/// the watcher thread joins that namespace before polling. A missing/unready
+/// API or an uncompileable policy keeps the previous (boot-time) policy.
+pub(crate) fn watch_sidecar_policy(
+    egress: pvisor_overlaynet::api::EgressRuntime,
+    netns: String,
+    token: String,
+    allow_private: bool,
+) {
+    if token.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("pvisor-egress-api".into())
+        .spawn(move || {
+            if crate::child::setns_by_path(&netns, crate::plan::NamespaceKind::Network).is_err() {
+                return;
+            }
+            let mut last = None;
+            loop {
+                std::thread::sleep(GATE_WATCH_INTERVAL);
+                let Some(rules) = fetch_sidecar_policy(&token) else {
+                    continue;
+                };
+                let Ok(rendered) = serde_json::to_string(&rules) else {
+                    continue;
+                };
+                if last.as_deref() == Some(rendered.as_str()) {
+                    continue;
+                }
+                let applied = egress_rules_config(&rules, allow_private)
+                    .and_then(|config| pvisor_core::NetworkPolicy::compile(&config))
+                    .map(|policy| egress.replace_policy(policy));
+                match applied {
+                    Ok(()) => {
+                        last = Some(rendered);
+                        eprintln!("pvisor shim: egress policy hot-swapped from sidecar API");
+                    }
+                    Err(error) => eprintln!(
+                        "pvisor shim: sidecar policy rejected, keeping previous policy: {error:#}"
+                    ),
+                }
+            }
+        })
+        .expect("spawn sidecar policy watcher");
+}
+
+fn fetch_sidecar_policy(token: &str) -> Option<EgressRules> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect_timeout(
+        &"127.0.0.1:18080".parse().ok()?,
+        std::time::Duration::from_secs(2),
+    )
+    .ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    let request = format!(
+        "GET /policy HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\
+         OPENSANDBOX-EGRESS-AUTH: {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let body = response.split_once("\r\n\r\n")?.1;
+    let parsed: SidecarPolicyResponse = serde_json::from_str(body).ok()?;
+    if parsed
+        .mode
+        .as_deref()
+        .is_some_and(|mode| mode != "enforcing")
+    {
+        return None;
+    }
+    parsed.policy
+}
+
 /// Spawn the dynamic-policy watcher for a gated VM attachment.
 ///
 /// VM egress policy is compiled once from the sidecar's gate file because the
@@ -303,11 +432,24 @@ pub(crate) fn watch_gate(
 
 #[cfg(test)]
 mod tests {
-    use super::{EgressRule, EgressRules, egress_rules_config};
+    use super::{EgressRule, EgressRules, SidecarPolicyResponse, egress_rules_config};
     use pvisor_core::network::DenyReason;
     use pvisor_core::{
         NetworkAccessRequest, NetworkPolicy, NetworkTransport, PolicyControlController,
     };
+
+    #[test]
+    fn sidecar_policy_response_reads_nested_policy() {
+        let response: SidecarPolicyResponse = serde_json::from_str(
+            r#"{"status":"ok","mode":"enforcing","enforcementMode":"dns+nft","policy":{"egress":[{"action":"allow","target":"10.99.54.253:8080"}],"defaultAction":"deny"}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.mode.as_deref(), Some("enforcing"));
+        let rules = response.policy.expect("policy");
+        assert_eq!(rules.default_action, "deny");
+        assert_eq!(rules.egress.len(), 1);
+        assert_eq!(rules.egress[0].target, "10.99.54.253:8080");
+    }
     use pvisor_overlaynet::api::EgressControl;
 
     fn rules(default_action: &str, egress: &[(&str, &str)]) -> EgressRules {
