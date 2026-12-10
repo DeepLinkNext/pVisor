@@ -30,7 +30,7 @@ const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
 const ALIGNMENT: usize = 16 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-const PACKED_FILE_BYTES: usize = 52;
+const PACKED_FILE_BYTES: usize = 20;
 const LZ4_BLOCK: u32 = 1 << 31;
 
 struct Objects {
@@ -103,7 +103,7 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
             Ok("1" | "pages")
         );
     let prefix = if with_frames {
-        "guest-index-v3-blobs"
+        "guest-index-v4-blobs"
     } else {
         "guest-index-v2"
     };
@@ -365,7 +365,6 @@ fn build(
 struct PackedFile {
     record: usize,
     slot: u32,
-    digest: [u8; 32],
 }
 
 fn append_packed_frames(
@@ -380,7 +379,7 @@ fn append_packed_frames(
         let Some(object) = object.as_ref().filter(|o| (1..=65536).contains(&o.size)) else {
             continue;
         };
-        let Some((frame, slot, digest)) = object
+        let Some((frame, slot)) = object
             .content
             .as_ref()
             .and_then(ObjectContent::packed_frame)
@@ -395,11 +394,7 @@ fn append_packed_frames(
             existing.descriptor() == (&key, encoded, decoded, count),
             "inconsistent packed frame references"
         );
-        files.push(PackedFile {
-            record,
-            slot,
-            digest,
-        });
+        files.push(PackedFile { record, slot });
     }
     file.seek(SeekFrom::Start(cursor as u64))?;
     let mut decoder = zstd::bulk::Decompressor::new()?;
@@ -448,7 +443,6 @@ fn append_packed_frames(
             ] {
                 file.write_all(&value.to_le_bytes())?;
             }
-            file.write_all(&entry.digest)?;
             cursor += PACKED_FILE_BYTES;
         }
     }

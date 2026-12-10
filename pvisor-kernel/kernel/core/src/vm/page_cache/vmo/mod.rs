@@ -470,15 +470,18 @@ impl Vmo {
             let mut pages = self.pages.lock();
             let mut slot = pages.cursor_mut(idx as u64);
             let Some(page) = slot.load() else { return true };
-            if page.state().is_dirty() {
-                return true;
-            }
-            if !page.state().is_up_to_date() {
+            let Some(locked) = page.clone().try_lock() else {
+                return false;
+            };
+            if !locked.state().is_up_to_date() {
                 return false;
             }
-            slot.remove().unwrap().clone()
+            locked.set_evicted();
+            slot.remove();
+            locked
         };
         mappings.unmap_frame(idx * PAGE_SIZE, page.paddr());
+        drop(page);
         true
     }
 

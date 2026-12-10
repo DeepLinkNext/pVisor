@@ -4,14 +4,6 @@
 
 use core::{ops::Range, time::Duration};
 
-use device_id::DeviceId;
-use hashbrown::HashMap;
-use ostd::{
-    io::IoMem,
-    mm::{CachePolicy, VmIo},
-};
-use sha2::{Digest, Sha256};
-
 use crate::{
     fs::{
         file::{InodeMode, InodeType},
@@ -21,6 +13,12 @@ use crate::{
     prelude::*,
     vm::page_cache::Vmo,
 };
+use device_id::DeviceId;
+use hashbrown::HashMap;
+use ostd::{
+    io::IoMem,
+    mm::{CachePolicy, VmIo},
+};
 
 pub(super) const TAG: &str = "pvisor-root-lower";
 pub(super) const OBJECT_READ_HANDLE: u64 = u64::MAX;
@@ -29,7 +27,7 @@ const GPA: usize = (1 << 32) + (2 << 20);
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
-const PACKED_FILE_BYTES: usize = 52;
+const PACKED_FILE_BYTES: usize = 20;
 const MAX_FRAME_RAW: usize = 64 * 1024 + 8192;
 const MAX_FRAME_ENCODED: usize = MAX_FRAME_RAW + 4096;
 const CACHED_FRAMES: usize = 32;
@@ -76,35 +74,27 @@ struct ImagePages {
 }
 
 impl ImagePages {
-    fn remember(
-        &mut self,
-        vmo: &Weak<Vmo>,
-        entries: impl ExactSizeIterator<Item = CachedImagePage>,
-    ) -> Result<()> {
-        let count = entries.len();
+    fn reclaim_count(&self, count: usize) -> usize {
         let deficit = self
             .free_reserve
             .saturating_sub(osdk_frame_allocator::load_total_free_size());
         let target = (self.pages.len() + count)
             .saturating_sub(deficit.div_ceil(PAGE_SIZE))
             .clamp(count, self.budget.max(count));
-        let mut attempts = self.pages.len();
-        while self.pages.len() + count > target && attempts != 0 {
-            let (owner, page) = self.pages.pop_front().unwrap();
-            if owner
-                .upgrade()
-                .is_some_and(|vmo| !vmo.reclaim_immutable_page(page.index, page.paddr))
-            {
-                self.pages.push_back((owner, page));
-            }
-            attempts -= 1;
+        (self.pages.len() + count).saturating_sub(target)
+    }
+
+    fn take_reclaim_candidates(
+        &mut self,
+        count: usize,
+        candidates: &mut VecDeque<(Weak<Vmo>, CachedImagePage)>,
+    ) {
+        for _ in 0..self.reclaim_count(count) {
+            let Some(page) = self.pages.pop_front() else {
+                break;
+            };
+            candidates.push_back(page);
         }
-        if self.pages.len() + count > self.budget {
-            return_errno!(Errno::ENOMEM);
-        }
-        self.pages.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
-        self.pages.extend(entries.map(|page| (vmo.clone(), page)));
-        Ok(())
     }
 }
 
@@ -114,7 +104,6 @@ pub(super) struct PackedDescriptor {
     decoded: usize,
     slot: usize,
     count: usize,
-    digest: [u8; 32],
 }
 
 #[derive(Default)]
@@ -122,7 +111,6 @@ struct DecodedFrame {
     raw: Vec<u8>,
     payload: usize,
     offsets: Vec<u32>,
-    digests: Vec<spin::Once<[u8; 32]>>,
 }
 
 pub(super) struct PackedFile {
@@ -176,11 +164,6 @@ impl DecodedFrame {
             return_errno!(Errno::EIO);
         }
         self.payload = self.raw.len() - bytes.len();
-        self.digests.clear();
-        self.digests
-            .try_reserve(count - 1)
-            .map_err(|_| Errno::ENOMEM)?;
-        self.digests.resize_with(count - 1, spin::Once::new);
         Ok(())
     }
 }
@@ -318,7 +301,6 @@ impl ImageIndex {
             decoded,
             slot,
             count,
-            digest: wire[20..].try_into().unwrap(),
         })
         .map_err(|_| Errno::ENOMEM)?;
         Ok(Some(packed))
@@ -326,10 +308,47 @@ impl ImageIndex {
 
     pub(super) fn remember_pages(
         &self,
-        vmo: &Weak<Vmo>,
-        pages: impl ExactSizeIterator<Item = CachedImagePage>,
+        pages: impl ExactSizeIterator<Item = (Weak<Vmo>, CachedImagePage)>,
     ) -> Result<()> {
-        self.clean.lock().remember(vmo, pages)
+        let count = pages.len();
+        let mut new_pages = VecDeque::new();
+        new_pages.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+        new_pages.extend(pages);
+
+        let mut candidates = VecDeque::new();
+        let mut busy = VecDeque::new();
+        {
+            let mut clean = self.clean.lock();
+            let reclaim_count = clean.reclaim_count(count);
+            candidates
+                .try_reserve(reclaim_count)
+                .map_err(|_| Errno::ENOMEM)?;
+            busy.try_reserve(reclaim_count).map_err(|_| Errno::ENOMEM)?;
+            clean.take_reclaim_candidates(count, &mut candidates);
+        }
+
+        for (owner, page) in candidates {
+            if owner
+                .upgrade()
+                .is_some_and(|vmo| !vmo.reclaim_immutable_page(page.index, page.paddr))
+            {
+                busy.push_back((owner, page));
+            }
+        }
+
+        let mut clean = self.clean.lock();
+        clean
+            .pages
+            .try_reserve(busy.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        clean.pages.extend(busy);
+        clean
+            .pages
+            .try_reserve(new_pages.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        // A busy page stays tracked; later admissions retry it after the fault completes.
+        clean.pages.extend(new_pages);
+        Ok(())
     }
 
     pub(super) fn packed_file(
@@ -345,11 +364,6 @@ impl ImageIndex {
         let range = frame.payload + frame.offsets[slot] as usize
             ..frame.payload + frame.offsets[slot + 1] as usize;
         if range.len() != size {
-            return_errno!(Errno::EIO);
-        }
-        let digest =
-            frame.digests[slot].call_once(|| Sha256::digest(&frame.raw[range.clone()]).into());
-        if *digest != descriptor.digest {
             return_errno!(Errno::EIO);
         }
         Ok(PackedFile { frame, range })

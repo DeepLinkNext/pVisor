@@ -47,14 +47,13 @@ impl ImageFrame {
 }
 
 impl Packed {
-    pub(super) fn image_frame(self, digest: Digest) -> (ImageFrame, u32, Digest) {
+    pub(super) fn image_frame(self) -> (ImageFrame, u32) {
         (
             ImageFrame {
                 blob: self.blob,
                 frame: self.frame,
             },
             self.slot,
-            digest,
         )
     }
 

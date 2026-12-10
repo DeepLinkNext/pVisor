@@ -111,7 +111,7 @@ def compare(output, env, operation, files, size, passes):
 
 def check_pressure_mapping():
     root = Path(pressure_env["PVISOR_DOCKER_HOME"])
-    (artifact,) = (root / "images" / "projections").glob("*/guest-index-v3-blobs-*")
+    (artifact,) = (root / "images" / "projections").glob("*/guest-index-v4-blobs-*")
     data = artifact.read_bytes()
     assert data.startswith(b"PVIMETA1")
     nodes, entries = struct.unpack_from("<II", data, 8)

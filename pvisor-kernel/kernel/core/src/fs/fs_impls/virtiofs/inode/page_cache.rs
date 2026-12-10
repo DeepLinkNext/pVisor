@@ -284,13 +284,35 @@ impl VirtioFsInode {
         };
         let fs = self.fs_ref();
         let image = fs.image().ok_or(Errno::EIO)?;
-        image.remember_pages(
-            vmo,
-            pages.enumerate().map(|(offset, page)| CachedImagePage {
-                index: first + offset,
-                paddr: page.paddr(),
-            }),
-        )
+        image.remember_pages(pages.enumerate().map(|(offset, page)| {
+            (
+                vmo.clone(),
+                CachedImagePage {
+                    index: first + offset,
+                    paddr: page.paddr(),
+                },
+            )
+        }))
+    }
+
+    fn remember_image_page_batch(pages: &[(Arc<Self>, LockedCachePage, usize)]) -> Result<()> {
+        let Some((inode, _, _)) = pages.first() else {
+            return Ok(());
+        };
+        let fs = inode.fs_ref();
+        let image = fs.image().ok_or(Errno::EIO)?;
+        let mut entries = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        for (inode, page, _) in pages {
+            let vmo = inode.image_vmo.get().ok_or(Errno::EIO)?;
+            entries.push((
+                vmo.clone(),
+                CachedImagePage {
+                    index: 0,
+                    paddr: page.paddr(),
+                },
+            ));
+        }
+        image.remember_pages(entries.into_iter())
     }
 
     fn packed_image_file(&self) -> Result<Option<super::super::image_index::PackedFile>> {
@@ -350,6 +372,9 @@ impl VirtioFsInode {
             buffers.push(buf);
         }
         if session.read_image_batch(parent, &files, buffers).is_err() {
+            return;
+        }
+        if Self::remember_image_page_batch(&pages).is_err() {
             return;
         }
         for (_inode, page, size) in pages {

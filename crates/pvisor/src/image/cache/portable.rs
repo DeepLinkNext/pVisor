@@ -339,11 +339,11 @@ pub(super) struct ObjectContent {
 }
 
 impl ObjectContent {
-    pub(super) fn packed_frame(&self) -> Option<(ImageFrame, u32, frames::Digest)> {
+    pub(super) fn packed_frame(&self) -> Option<(ImageFrame, u32)> {
         let binary::Content::PackedFrame(packed) = &self.content else {
             return None;
         };
-        Some(packed.clone().image_frame(self.digest))
+        Some(packed.clone().image_frame())
     }
 }
 
