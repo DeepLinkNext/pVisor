@@ -119,6 +119,13 @@ impl Rmap {
                         _ => None,
                     };
                     if actual != Some(expected) {
+                        warn!(
+                            "skip page-cache unmap: offset={:#x} range={:#x?} actual={:?} expected={:#x}",
+                            vmo_range.start,
+                            mapped_range,
+                            actual,
+                            expected,
+                        );
                         continue;
                     }
                 }
