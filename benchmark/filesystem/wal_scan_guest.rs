@@ -71,7 +71,6 @@ fn main() -> io::Result<()> {
     if operation == "verify" {
         let mut manifest = Vec::new();
         scan(Path::new("."), &mut |path| {
-            eprintln!("VERIFY {}", path.display());
             let data = fs::read(path).map_err(|error| {
                 io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
             })?;

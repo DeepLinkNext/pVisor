@@ -109,11 +109,18 @@ impl Rmap {
                     .vm_space()
                     .cursor_mut(&preempt_guard, &addr_range)
                     .unwrap();
-                if let Some(expected) = frame
-                    && !matches!(cursor_mut.query().unwrap().1,
-                        Some(VmQueriedItem::MappedRam { frame, .. }) if frame.paddr() == expected)
-                {
-                    continue;
+                if let Some(expected) = frame {
+                    let (mapped_range, item) = cursor_mut.query().unwrap();
+                    let actual = match item {
+                        Some(VmQueriedItem::MappedRam { frame, .. }) => addr_range
+                            .start
+                            .checked_sub(mapped_range.start)
+                            .and_then(|offset| frame.paddr().checked_add(offset)),
+                        _ => None,
+                    };
+                    if actual != Some(expected) {
+                        continue;
+                    }
                 }
                 rss_delta.add(
                     RssType::File,
