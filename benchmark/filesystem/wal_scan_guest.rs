@@ -134,7 +134,9 @@ fn timed_scan() -> io::Result<()> {
     let (mut files, mut bytes) = (0u64, 0u64);
     let start = Instant::now();
     scan(Path::new("."), &mut |path| {
-        let data = fs::read(path)?;
+        let data = fs::read(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+        })?;
         files += 1;
         bytes += data.len() as u64;
         std::hint::black_box(data);
