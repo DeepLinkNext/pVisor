@@ -181,6 +181,8 @@ jobs:
         run: |
           artifact="$(find "$PVISOR_DOCKER_HOME/images/projections" -name 'guest-index-v3-blobs-*' -type f -print -quit || true)"
           if [ -n "$artifact" ]; then
+            result="$(python3 benchmark/filesystem/wal_scan_launch.py rootfs-wal idle)"
+            [ "$result" = IDLE ]
             python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'Skipped: the 128 MiB pressure image did not produce an LZ4 mapping artifact.' | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
