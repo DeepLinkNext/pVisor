@@ -179,6 +179,7 @@ jobs:
           SCAN_CPUS: "1"
           SCAN_OUTPUT: ${{ runner.temp }}/scan-output/pressure
         run: |
+          mkdir -p "$SCAN_OUTPUT"
           artifact="$(find "$PVISOR_DOCKER_HOME/images/projections" -name 'guest-index-v5-zstd-*' -type f -print -quit || true)"
           if [ -n "$artifact" ]; then
             result="$(python3 benchmark/filesystem/wal_scan_launch.py rootfs-wal idle)"

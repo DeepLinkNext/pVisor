@@ -138,6 +138,7 @@ fn timed_scan() -> io::Result<()> {
         let mut file = fs::File::open(path).map_err(|error| {
             io::Error::new(error.kind(), format!("open {}: {error}", path.display()))
         })?;
+        file.metadata()?;
         loop {
             let count = file.read(&mut buffer).map_err(|error| {
                 io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
