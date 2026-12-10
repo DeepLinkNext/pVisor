@@ -71,7 +71,9 @@ fn main() -> io::Result<()> {
     if operation == "verify" {
         let mut manifest = Vec::new();
         scan(Path::new("."), &mut |path| {
-            let data = fs::read(path)?;
+            let data = fs::read(path).map_err(|error| {
+                io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+            })?;
             let mut hash = DefaultHasher::new();
             data.hash(&mut hash);
             manifest.push((path.to_owned(), hash.finish()));
