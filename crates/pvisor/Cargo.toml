@@ -51,7 +51,6 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zstd.workspace = true
-lz4_flex = { version = "0.13.1", default-features = false, features = ["safe-encode"] }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls", "stream"] }
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]

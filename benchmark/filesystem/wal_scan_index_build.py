@@ -15,13 +15,13 @@ store = Path(os.environ["PVISOR_DOCKER_HOME"])
 assert store.parent == Path(os.environ["RUNNER_TEMP"]), store
 assert store.name in {"scan-containers", "scan-pressure-containers"}, store
 launcher = Path(__file__).with_name("wal_scan_launch.py")
-arms = ("rootfs-wal", "rootfs-wal-blobs")
+arms = ("rootfs-wal", "rootfs-wal-zstd")
 paths = {}
 revisions = set()
 for path in (store / "images" / "projections").glob("*/guest-index-v*-*"):
-    match = re.fullmatch(r"guest-index-(v2|v3-blobs)-([0-9a-f]{64})", path.name)
+    match = re.fullmatch(r"guest-index-(v2|v5-zstd)-([0-9a-f]{64})", path.name)
     if match:
-        arm = arms[match[1] == "v3-blobs"]
+        arm = arms[match[1] == "v5-zstd"]
         assert arm not in paths and path.is_file() and not path.is_symlink(), path
         paths[arm] = path
         revisions.add(match[2])
@@ -37,7 +37,6 @@ with (output / "index-build.tsv").open("w") as stream:
             "arm",
             "generation_ns",
             "pack_frames_ns",
-            "transcode_frames_ns",
             "mapped_bytes",
             "wall_ns",
         )
@@ -69,12 +68,10 @@ with (output / "index-build.tsv").open("w") as stream:
             generation = profile["generate"]
             assert generation["calls"] == 1
             packed = profile.get("pack_frames", {}).get("total_ns", 0)
-            assert (packed > 0) == (arm == "rootfs-wal-blobs")
-            transcode = profile.get("transcode_frames", {}).get("total_ns", 0)
-            assert (transcode > 0) == (arm == "rootfs-wal-blobs") and transcode <= packed
+            assert (packed > 0) == (arm == "rootfs-wal-zstd")
             mapped = profile["mapped_bytes"]["units"]
             assert 0 < mapped < path.stat().st_size
-            sample = (generation["total_ns"], packed, transcode, mapped, wall)
+            sample = (generation["total_ns"], packed, mapped, wall)
             table.writerow((block, arm, *sample))
             stream.flush()
             samples[arm].append(sample)
@@ -83,15 +80,15 @@ print("### First host generation of the mapped image artifact")
 print("Eight paired blocks with a warm Image Pack and a missing mapping artifact.")
 print("Generation includes index construction, file sync and publication. The guest exits at IDLE.")
 print(
-    "| Arm | Generation ms | Frame preparation ms | Zstd to LZ4 ms | Mapped bytes | CLI wall ms |"
+    "| Arm | Generation ms | Zstd frame mapping ms | Mapped bytes | CLI wall ms |"
 )
-print("|---|---:|---:|---:|---:|---:|")
+print("|---|---:|---:|---:|---:|")
 for arm, rows in samples.items():
-    generation, packed, transcode, mapped, wall = [
+    generation, packed, mapped, wall = [
         median(column) for column in zip(*rows, strict=True)
     ]
     print(
-        f"| {arm} | {generation / 1e6:.2f} | {packed / 1e6:.2f} | {transcode / 1e6:.2f} | {mapped:.0f} | {wall / 1e6:.2f} |"
+        f"| {arm} | {generation / 1e6:.2f} | {packed / 1e6:.2f} | {mapped:.0f} | {wall / 1e6:.2f} |"
     )
 delta = median(on[0] - off[0] for off, on in zip(*samples.values(), strict=True))
-print(f"\nPaired extra generation time with mapped blobs: {delta / 1e6:+.2f} ms.")
+print(f"\nPaired extra generation time with mapped Zstd frames: {delta / 1e6:+.2f} ms.")

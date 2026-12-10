@@ -41,7 +41,7 @@ fn main() -> io::Result<()> {
         "native" => ".",
         "vfs-control" => "/stage",
         "rootfs-wal"
-        | "rootfs-wal-blobs"
+        | "rootfs-wal-zstd"
         | "rootfs-control"
         | "rootfs-wal-legacy"
         | "rootfs-wal-unbatched"
@@ -60,7 +60,7 @@ fn main() -> io::Result<()> {
             );
             assert_eq!(
                 mapped,
-                matches!(arm.as_str(), "rootfs-wal" | "rootfs-wal-blobs"),
+                matches!(arm.as_str(), "rootfs-wal" | "rootfs-wal-zstd"),
                 "unexpected image lower: {cmdline}"
             );
             "/repo"

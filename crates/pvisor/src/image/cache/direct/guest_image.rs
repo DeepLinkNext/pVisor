@@ -31,7 +31,7 @@ const DIRENT_BYTES: usize = 12;
 const ALIGNMENT: usize = 16 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const PACKED_FILE_BYTES: usize = 20;
-const LZ4_BLOCK: u32 = 1 << 31;
+const ZSTD_FRAME: u32 = 1 << 31;
 
 struct Objects {
     reader: Arc<ContentReader>,
@@ -99,11 +99,11 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
     let local = source.client.local_image(&source.digest)?;
     let with_frames = local.is_some()
         && matches!(
-            std::env::var("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref(),
+            std::env::var("PVISOR_EXPERIMENTAL_IMAGE_ZSTD").as_deref(),
             Ok("1" | "pages")
         );
     let prefix = if with_frames {
-        "guest-index-v4-blobs"
+        "guest-index-v5-zstd"
     } else {
         "guest-index-v2"
     };
@@ -349,7 +349,7 @@ fn build(
     }
     let len = if with_frames {
         let _frames = profile.span("pack_frames");
-        append_packed_frames(file.as_file_mut(), len, source, &entries, profile)?
+        append_packed_frames(file.as_file_mut(), len, source, &entries)?
     } else {
         len
     };
@@ -372,7 +372,6 @@ fn append_packed_frames(
     mut cursor: usize,
     source: &RemoteFs,
     entries: &[Option<Object>],
-    profile: &Profile,
 ) -> anyhow::Result<usize> {
     let mut frames = BTreeMap::<[u8; 32], (ImageFrame, Vec<PackedFile>)>::new();
     for (record, object) in entries.iter().enumerate() {
@@ -397,9 +396,6 @@ fn append_packed_frames(
         files.push(PackedFile { record, slot });
     }
     file.seek(SeekFrom::Start(cursor as u64))?;
-    let mut decoder = zstd::bulk::Decompressor::new()?;
-    let mut raw = Vec::new();
-    let mut block = Vec::new();
     for (frame, files) in frames.into_values() {
         let (_, encoded, decoded, count) = frame.descriptor();
         // Every slot must belong to the selected revision before exposing the frame.
@@ -412,24 +408,14 @@ fn append_packed_frames(
             compressed.len() == encoded as usize,
             "incorrect Image Pack frame size"
         );
-        let bytes = {
-            let _transcode = profile.span("transcode_frames");
-            raw.resize(decoded as usize, 0);
-            ensure!(
-                decoder.decompress_to_buffer(&compressed, raw.as_mut_slice())? == raw.len(),
-                "incorrect decoded Image Pack frame size"
-            );
-            block.resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
-            lz4_flex::block::compress_into(&raw, &mut block)?
-        };
-        let next = cursor + bytes + files.len() * PACKED_FILE_BYTES;
+        let next = cursor + compressed.len() + files.len() * PACKED_FILE_BYTES;
         if next > MAX_BYTES {
             continue;
         }
-        file.write_all(&block[..bytes])?;
+        file.write_all(&compressed)?;
         let frame_offset = cursor as u32;
-        cursor += bytes;
-        let block_length = u32::try_from(bytes)? | LZ4_BLOCK;
+        cursor += compressed.len();
+        let block_length = encoded | ZSTD_FRAME;
         for entry in files {
             // Byte 60 of each metadata record is reserved for this descriptor.
             let record_field = 16 + entry.record * RECORD_BYTES + 60;

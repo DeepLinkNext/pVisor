@@ -23,7 +23,7 @@ fn main() {
         "vfs-control",
         "rootfs-control",
         "rootfs-wal",
-        "rootfs-wal-blobs",
+        "rootfs-wal-zstd",
         "rootfs-wal-unbatched",
         "rootfs-wal-dir-legacy",
     ];

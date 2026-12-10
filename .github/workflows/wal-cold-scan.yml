@@ -130,7 +130,7 @@ jobs:
           cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
-          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-blobs; do
+          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-zstd; do
             timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
             grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
             cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
@@ -167,7 +167,7 @@ jobs:
           PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: Measure first LZ4 artifact generation for the 128 MiB fixture
+      - name: Measure first Zstd artifact generation for the 128 MiB fixture
         if: always()
         env:
           PVISOR_GUEST_KERNEL: rust-native
@@ -179,13 +179,13 @@ jobs:
           SCAN_CPUS: "1"
           SCAN_OUTPUT: ${{ runner.temp }}/scan-output/pressure
         run: |
-          artifact="$(find "$PVISOR_DOCKER_HOME/images/projections" -name 'guest-index-v3-blobs-*' -type f -print -quit || true)"
+          artifact="$(find "$PVISOR_DOCKER_HOME/images/projections" -name 'guest-index-v5-zstd-*' -type f -print -quit || true)"
           if [ -n "$artifact" ]; then
             result="$(python3 benchmark/filesystem/wal_scan_launch.py rootfs-wal idle)"
             [ "$result" = IDLE ]
             python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'Skipped: the 128 MiB pressure image did not produce an LZ4 mapping artifact.' | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
+            echo 'Skipped: the 128 MiB pressure image did not produce a Zstd mapping artifact.' | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
         if: always()

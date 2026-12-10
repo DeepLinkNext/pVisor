@@ -18,14 +18,14 @@ if arm == "native":
 docker_arms = {
     "rootfs-control": "SCAN_DOCKER_CONTROL",
     "rootfs-wal": "SCAN_DOCKER",
-    "rootfs-wal-blobs": "SCAN_DOCKER",
+    "rootfs-wal-zstd": "SCAN_DOCKER",
     "rootfs-wal-legacy": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-unbatched": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-dir-legacy": "SCAN_DOCKER_LEGACY",
 }
 if arm in docker_arms:
     cli = os.environ[docker_arms[arm]]
-    os.environ["PVISOR_EXPERIMENTAL_IMAGE_BLOBS"] = "1" if arm == "rootfs-wal-blobs" else "0"
+    os.environ["PVISOR_EXPERIMENTAL_IMAGE_ZSTD"] = "1" if arm == "rootfs-wal-zstd" else "0"
     cpus = os.environ.get("SCAN_CPUS", "2")
     tag = os.environ.get("SCAN_IMAGE_TAG", "scan-repo:local")
     args = [cli, "run", "--rm", "--cpus", cpus, "--memory", "256m", "--network", "none"]

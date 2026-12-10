@@ -52,12 +52,13 @@ subprocess.run(
 )
 
 launcher = Path(__file__).with_name("wal_scan_launch.py")
-arms = ("native", "rootfs-wal-blobs")
+arms = ("native", "rootfs-wal-zstd")
 rng = random.Random(266)
 
 
 def run(output, env, arm, operation, sample):
-    with (output / (sample + ".err")).open("w") as err:
+    error_path = output / (sample + ".err")
+    with error_path.open("w") as err:
         result = subprocess.run(
             [sys.executable, launcher, arm, operation],
             check=False,
@@ -70,7 +71,10 @@ def run(output, env, arm, operation, sample):
         )
     (output / (sample + ".out")).write_text(result.stdout)
     if result.returncode != 0:
-        raise RuntimeError(f"{arm} {operation} exited with status {result.returncode}")
+        detail = error_path.read_text().strip()
+        raise RuntimeError(
+            f"{arm} {operation} exited with status {result.returncode}: {detail}"
+        )
     return result.stdout.splitlines()
 
 
@@ -111,7 +115,7 @@ def compare(output, env, operation, files, size, passes):
 
 def check_pressure_mapping():
     root = Path(pressure_env["PVISOR_DOCKER_HOME"])
-    (artifact,) = (root / "images" / "projections").glob("*/guest-index-v4-blobs-*")
+    (artifact,) = (root / "images" / "projections").glob("*/guest-index-v5-zstd-*")
     data = artifact.read_bytes()
     assert data.startswith(b"PVIMETA1")
     nodes, entries = struct.unpack_from("<II", data, 8)
@@ -131,15 +135,15 @@ def check_pressure_mapping():
         assert descriptor > 0, node
         (length,) = struct.unpack_from("<I", data, descriptor + 4)
         assert length >> 31, node
-    assert run(pressure_out, pressure_env, "rootfs-wal", "idle", "metadata-control") == ["IDLE"]
-    print("\nAll 4,096 pressure files have an LZ4 mapping descriptor.")
+    assert run(pressure_out, pressure_env, "rootfs-wal-zstd", "idle", "metadata-control") == ["IDLE"]
+    print("\nAll 4,096 pressure files have a Zstd frame descriptor.")
 
 
 print("### 256 MiB KVM guest pressure scan and repeated repository scan")
 print("Paired with native Linux ext4 on the same runner, 12 blocks. Guest has one vCPU.")
 print("Each arm begins in a fresh process. The two repository passes share a process and VM.")
 print("Host input is warm. Timings exclude boot, image generation and digest verification.")
-print("| Workload | Native ext4 ms | WAL LZ4 ms | Paired gap ms [95% interval] |")
+print("| Workload | Native ext4 ms | WAL Zstd ms | Paired gap ms [95% interval] |")
 print("|---|---:|---:|---:|")
 compare(pressure_out, pressure_env, "scan", 4096, 128 * 1024 * 1024, 1)
 small_out = out / "repeated"

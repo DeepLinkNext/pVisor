@@ -31,7 +31,7 @@ const PACKED_FILE_BYTES: usize = 20;
 const MAX_FRAME_RAW: usize = 64 * 1024 + 8192;
 const MAX_FRAME_ENCODED: usize = MAX_FRAME_RAW + 4096;
 const CACHED_FRAMES: usize = 32;
-const LZ4_BLOCK: u32 = 1 << 31;
+const ZSTD_FRAME: u32 = 1 << 31;
 
 // Format emitted by pvisor/src/image/cache/direct/guest_image.rs.
 pub(super) struct ImageIndex {
@@ -111,6 +111,7 @@ struct DecodedFrame {
     raw: Vec<u8>,
     payload: usize,
     offsets: Vec<u32>,
+    decoder: ruzstd::decoding::FrameDecoder,
 }
 
 pub(super) struct PackedFile {
@@ -126,8 +127,12 @@ impl PackedFile {
 
 impl DecodedFrame {
     fn decode(&mut self, encoded: &[u8], decoded: usize) -> Result<()> {
+        zstd_window_size(encoded)?;
         resize_buffer(&mut self.raw, decoded)?;
-        if lz4_flex::block::decompress_into(encoded, &mut self.raw).map_err(|_| Errno::EIO)?
+        if self
+            .decoder
+            .decode_all(encoded, &mut self.raw)
+            .map_err(|_| Errno::EIO)?
             != decoded
         {
             return_errno!(Errno::EIO);
@@ -201,6 +206,57 @@ impl Record {
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn zstd_window_size(encoded: &[u8]) -> Result<usize> {
+    let descriptor = *encoded.get(4).ok_or(Errno::EIO)?;
+    if encoded.get(..4) != Some(&[0x28, 0xb5, 0x2f, 0xfd]) || descriptor & 0x18 != 0 {
+        return_errno!(Errno::EIO);
+    }
+
+    let single_segment = descriptor & 0x20 != 0;
+    let mut cursor = 5;
+    let window = if single_segment {
+        None
+    } else {
+        let descriptor = *encoded.get(cursor).ok_or(Errno::EIO)?;
+        cursor += 1;
+        let base = 1u64 << (10 + (descriptor >> 3));
+        Some(base + (base / 8) * u64::from(descriptor & 7))
+    };
+
+    cursor += match descriptor & 3 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let content_size_bytes = match (descriptor >> 6, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let content_size = if content_size_bytes == 0 {
+        None
+    } else {
+        let end = cursor.checked_add(content_size_bytes).ok_or(Errno::EIO)?;
+        let bytes = encoded.get(cursor..end).ok_or(Errno::EIO)?;
+        let mut value = [0u8; 8];
+        value[..content_size_bytes].copy_from_slice(bytes);
+        let value = u64::from_le_bytes(value) + u64::from(content_size_bytes == 2) * 256;
+        Some(value)
+    };
+    let window = if single_segment {
+        content_size.ok_or(Errno::EIO)?
+    } else {
+        window.ok_or(Errno::EIO)?
+    };
+    if window == 0 || window > MAX_FRAME_RAW as u64 {
+        return_errno!(Errno::EIO);
+    }
+    Ok(window as usize)
 }
 
 impl ImageIndex {
@@ -279,10 +335,10 @@ impl ImageIndex {
         self.memory.read_bytes(descriptor, &mut wire)?;
         let offset = word(&wire, 0) as usize;
         let length = word(&wire, 4);
-        if length & LZ4_BLOCK == 0 {
+        if length & ZSTD_FRAME == 0 {
             return Ok(None);
         }
-        let encoded = (length & !LZ4_BLOCK) as usize;
+        let encoded = (length & !ZSTD_FRAME) as usize;
         let decoded = word(&wire, 8) as usize;
         let slot = word(&wire, 12) as usize;
         let count = word(&wire, 16) as usize;
@@ -551,5 +607,29 @@ impl ImageIndex {
             emitted += 1;
         }
         Ok(emitted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zstd_window_size;
+
+    #[test]
+    fn accepts_bounded_single_segment_and_windowed_frames() {
+        assert_eq!(
+            zstd_window_size(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 3]).unwrap(),
+            3
+        );
+        assert_eq!(
+            zstd_window_size(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00]).unwrap(),
+            1024
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_unbounded_frame_headers_before_decode() {
+        assert!(zstd_window_size(&[0x28, 0xb5, 0x2f, 0xfd, 0x20]).is_err());
+        assert!(zstd_window_size(&[0, 0, 0, 0, 0x20, 3]).is_err());
+        assert!(zstd_window_size(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38]).is_err());
     }
 }
