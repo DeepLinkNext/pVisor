@@ -70,6 +70,7 @@ fn main() -> io::Result<()> {
     env::set_current_dir(dir)?;
     if operation == "verify" {
         let mut manifest = Vec::new();
+        let mut verified = 0usize;
         scan(Path::new("."), &mut |path| {
             let data = fs::read(path).map_err(|error| {
                 io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
@@ -77,6 +78,10 @@ fn main() -> io::Result<()> {
             let mut hash = DefaultHasher::new();
             data.hash(&mut hash);
             manifest.push((path.to_owned(), hash.finish()));
+            verified += 1;
+            if verified.is_multiple_of(128) {
+                eprintln!("verified {verified}: {}", path.display());
+            }
             Ok(())
         })?;
         manifest.sort_unstable();
