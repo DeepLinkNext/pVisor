@@ -6,9 +6,10 @@
 //! start/kill/wait/delete/state/pids/connect/shutdown for init processes,
 //! exec (`Exec` -> `Start(exec_id)` -> `Wait`/`Kill`/`Delete` with
 //! `TaskExecAdded`/`TaskExecStarted` events), `CloseIO` (stdin keepalive)
-//! and `ResizePty` (retained PTY master). Stats, pause/resume and
-//! checkpointing are not implemented yet (the generated trait defaults
-//! report them as unsupported).
+//! and `ResizePty` (retained PTY master), and CRI stats through
+//! `Task.Stats`/`Sandbox.SandboxMetrics`. Pause/resume and checkpointing
+//! are not implemented yet (the generated trait defaults report them as
+//! unsupported).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,18 +27,20 @@ use containerd_shim_protos::api::{
     CloseIORequest, ConnectRequest, ConnectResponse, CreateTaskRequest, CreateTaskResponse,
     DeleteRequest, DeleteResponse, Empty, ExecProcessRequest, KillRequest, Mount, PidsRequest,
     PidsResponse, ProcessInfo, ResizePtyRequest, ShutdownRequest, StartRequest, StartResponse,
-    StateRequest, StateResponse, Status, WaitRequest, WaitResponse,
+    StateRequest, StateResponse, StatsRequest, StatsResponse, Status, WaitRequest, WaitResponse,
 };
 use containerd_shim_protos::events::task::{
     TaskCreate, TaskDelete, TaskExecAdded, TaskExecStarted, TaskExit, TaskStart,
 };
+use containerd_shim_protos::protobuf::well_known_types::any::Any;
 use containerd_shim_protos::protobuf::well_known_types::timestamp::Timestamp;
 use containerd_shim_protos::protobuf::{Message, MessageDyn};
 use containerd_shim_protos::sandbox_api::{
     CreateSandboxRequest, CreateSandboxResponse, PingRequest, PingResponse, PlatformRequest,
-    PlatformResponse, SandboxStatusRequest, SandboxStatusResponse, ShutdownSandboxRequest,
-    ShutdownSandboxResponse, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
-    StopSandboxResponse, WaitSandboxRequest, WaitSandboxResponse,
+    PlatformResponse, SandboxMetricsRequest, SandboxMetricsResponse, SandboxStatusRequest,
+    SandboxStatusResponse, ShutdownSandboxRequest, ShutdownSandboxResponse, StartSandboxRequest,
+    StartSandboxResponse, StopSandboxRequest, StopSandboxResponse, WaitSandboxRequest,
+    WaitSandboxResponse,
 };
 use containerd_shim_protos::sandbox_async::Sandbox;
 use containerd_shim_protos::shim_async::Task;
@@ -57,6 +60,8 @@ use crate::fifo::ContainerIo;
 #[cfg(feature = "vm")]
 use crate::plan::ExecPlan;
 use crate::plan::{IoPlan, MountPlan, build_exec_plan, build_plan, build_sandbox_plan};
+#[cfg(feature = "vm")]
+use crate::plan::{NamespaceKind, VmNetworkMode};
 use crate::sockets::control_socket_path;
 use crate::spec::load_bundle_spec;
 use crate::state::{ExecEntry, ExitInfo, ExitTarget, TaskEntry, TaskStatus};
@@ -69,6 +74,28 @@ use pvisor_guest::api::{
 
 fn notify_exit(sender: &watch::Sender<Option<ExitInfo>>, exit: ExitInfo) {
     sender.send_replace(Some(exit));
+}
+
+async fn collect_metrics_any(dir: PathBuf) -> ttrpc::Result<Any> {
+    tokio::task::spawn_blocking(move || {
+        let metrics = crate::stats::collect(&dir)?;
+        crate::stats::encode(&metrics)
+    })
+    .await
+    .map_err(|error| rpc_error(Code::INTERNAL, format!("collect cgroup metrics: {error}")))?
+    .map_err(|error| {
+        let not_found = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+        let code = if not_found {
+            Code::NOT_FOUND
+        } else {
+            Code::INTERNAL
+        };
+        rpc_error(code, format!("collect cgroup metrics: {error:#}"))
+    })
 }
 
 fn already_started_exec_pid(entry: &ExecEntry, vm: bool) -> Option<u32> {
@@ -107,6 +134,11 @@ struct LiveTask {
     internal: Option<InternalChild>,
     io: ContainerIo,
     execs: HashMap<String, LiveExec>,
+    /// Host cgroup the task's init process (or VM runner) was attached to.
+    cgroup: Option<crate::plan::CgroupPlan>,
+    /// Highest cgroup directory the shim creates; kubelet/containerd-owned
+    /// paths exist before Create and are never removed by the shim.
+    cgroup_created_root: Option<PathBuf>,
     /// Host-side egress backend when the VM task opted into networking;
     /// shut down when the task is deleted.
     #[cfg(feature = "vm")]
@@ -122,6 +154,8 @@ struct SandboxState {
     /// The sandbox bundle directory (holder plan scratch space); reported
     /// by the Task service's sandbox-id fallback for containerd restore.
     bundle: PathBuf,
+    /// `PodSandboxConfig.linux.cgroup_parent`, when the CRI server supplied it.
+    cgroup_parent: Option<String>,
     internal: InternalChild,
     exit_tx: watch::Sender<Option<ExitInfo>>,
     created_at: SystemTime,
@@ -921,6 +955,11 @@ impl Task for PvisorTask {
         plan.injections = crate::inject::resolve(&plan.annotations, &plan.rootfs, &occupied_mounts)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
         let wants_vm = plan.wants_vm();
+        let cgroup_created_root = plan
+            .cgroup
+            .as_ref()
+            .and_then(crate::cgroup::cgroup_dir)
+            .and_then(|dir| crate::cgroup::first_missing(&dir));
         // VM pod volumes shadow rootfs staging; Create delivers payloads to the volume's host source.
         // Synthetic installers copy nothing; existing real-installer output is retained.
         if wants_vm {
@@ -1018,8 +1057,21 @@ impl Task for PvisorTask {
         // `io.pvisor.executor=vm` routes the task to the libkrun runner;
         // everything else (lifecycle, events, kill, wait) is identical.
         #[cfg(feature = "vm")]
-        let vm_network = if wants_vm && plan.egress_gate.is_none() {
-            crate::network::VmNetworkAttachment::start(&plan)
+        let runner_owns_network = wants_vm
+            && plan.egress_gate.is_none()
+            && plan.vm_network.mode != VmNetworkMode::Off
+            && plan
+                .namespaces
+                .iter()
+                .any(|ns| ns.kind == NamespaceKind::Network && ns.path.is_some());
+        #[cfg(feature = "vm")]
+        if runner_owns_network {
+            crate::network::VmNetworkAttachment::validate(&plan)
+                .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, format!("{error:#}")))?;
+        }
+        #[cfg(feature = "vm")]
+        let vm_network = if wants_vm && plan.egress_gate.is_none() && !runner_owns_network {
+            crate::network::VmNetworkAttachment::start(&plan, None)
                 .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, format!("{error:#}")))?
         } else {
             None
@@ -1161,6 +1213,8 @@ impl Task for PvisorTask {
                 internal: Some(internal),
                 io: owned_io,
                 execs: HashMap::new(),
+                cgroup: plan.cgroup.clone(),
+                cgroup_created_root,
                 vm: wants_vm,
                 #[cfg(feature = "vm")]
                 vm_network,
@@ -1338,6 +1392,29 @@ impl Task for PvisorTask {
                 return Err(not_found(&req.id));
             }
         }
+    }
+
+    async fn stats(&self, _ctx: &TtrpcContext, req: StatsRequest) -> ttrpc::Result<StatsResponse> {
+        let cgroup = {
+            let tasks = self.inner.tasks.lock().expect("tasks mutex");
+            let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
+            live.cgroup.clone()
+        };
+        let Some(cgroup) = cgroup else {
+            return Err(rpc_error(
+                Code::FAILED_PRECONDITION,
+                format!("task {} has no cgroup", req.id),
+            ));
+        };
+        let dir = crate::cgroup::cgroup_dir(&cgroup).ok_or_else(|| {
+            rpc_error(
+                Code::FAILED_PRECONDITION,
+                format!("task {} has no cgroup path", req.id),
+            )
+        })?;
+        let mut response = StatsResponse::new();
+        response.set_stats(collect_metrics_any(dir).await?);
+        Ok(response)
     }
 
     async fn exec(&self, _ctx: &TtrpcContext, req: ExecProcessRequest) -> ttrpc::Result<Empty> {
@@ -1591,6 +1668,12 @@ impl Task for PvisorTask {
                 Err(error) => warn!("vm network shutdown for {}: {error:#}", req.id),
             }
         }
+        if let Some(created_root) = live.cgroup_created_root.as_ref()
+            && let Some(dir) = live.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir)
+            && let Err(error) = crate::cgroup::remove(&dir, created_root)
+        {
+            warn!("remove task cgroup for {}: {error}", req.id);
+        }
 
         let mut event = TaskDelete::new();
         event.set_container_id(req.id.clone());
@@ -1792,10 +1875,12 @@ impl Sandbox for PvisorSandbox {
         // for containers (see plan::synthesize_pod_file_mounts).
         let bundle = PvisorTask::resolve_bundle(&req.bundle_path)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, format!("{error:#}")))?;
+        let mut cgroup_parent = None;
         if let Some(options) = req.options.as_ref()
             && options.type_url.contains("PodSandboxConfig")
         {
             let pod_config = crate::plan::parse_pod_sandbox_config(&options.value);
+            cgroup_parent = pod_config.cgroup_parent.clone();
             if let Some(resolv) = pod_config.resolv_conf_contents()
                 && std::fs::write(bundle.join("etc-resolv.conf"), &resolv).is_err()
             {
@@ -1850,6 +1935,7 @@ impl Sandbox for PvisorSandbox {
         *self.inner.sandbox.lock().expect("sandbox mutex") = Some(SandboxState {
             id: req.sandbox_id.clone(),
             bundle: bundle.clone(),
+            cgroup_parent,
             internal,
             exit_tx,
             created_at: SystemTime::now(),
@@ -1994,6 +2080,46 @@ impl Sandbox for PvisorSandbox {
         _req: PingRequest,
     ) -> ttrpc::Result<PingResponse> {
         Ok(PingResponse::new())
+    }
+
+    async fn sandbox_metrics(
+        &self,
+        _ctx: &TtrpcContext,
+        req: SandboxMetricsRequest,
+    ) -> ttrpc::Result<SandboxMetricsResponse> {
+        let parent = {
+            let sandbox = self.inner.sandbox.lock().expect("sandbox mutex");
+            let Some(state) = sandbox.as_ref().filter(|state| state.id == req.sandbox_id) else {
+                return Err(rpc_error(
+                    Code::NOT_FOUND,
+                    format!("sandbox {} not found", req.sandbox_id),
+                ));
+            };
+            state.cgroup_parent.clone()
+        };
+        let Some(parent) = parent else {
+            return Err(rpc_error(
+                Code::FAILED_PRECONDITION,
+                format!("sandbox {} has no cgroup parent", req.sandbox_id),
+            ));
+        };
+        let cgroup = crate::plan::CgroupPlan {
+            path: Some(crate::plan::normalize_cgroup_path(&parent)),
+            ..Default::default()
+        };
+        let dir = crate::cgroup::cgroup_dir(&cgroup).ok_or_else(|| {
+            rpc_error(
+                Code::FAILED_PRECONDITION,
+                format!("sandbox {} has no cgroup path", req.sandbox_id),
+            )
+        })?;
+        let data = collect_metrics_any(dir).await?;
+        let mut response = SandboxMetricsResponse::new();
+        let metric = response.mut_metrics();
+        metric.set_timestamp(timestamp_from(SystemTime::now()));
+        metric.set_id(req.sandbox_id);
+        metric.set_data(data);
+        Ok(response)
     }
 
     async fn sandbox_status(

@@ -23,10 +23,23 @@ implements the lifecycle every caller needs (`create`/`start`/`kill`/
 `wait`/`delete`/`state`/`pids`/`connect`/`shutdown`), exec into running
 tasks (`Exec` -> `Start(exec_id)` with `TaskExecAdded`/`TaskExecStarted`
 events), shim-owned FIFO/PTY IO with `CloseIO` (stdin keepalive, so
-`docker run -i` sees EOF) and `ResizePty`, task events, and a cgroup v2
-subset (pids/memory/cpu). The host pod-level Sandbox API is described below.
-Stats, pause/resume and checkpointing are not implemented — the generated
-ttrpc trait defaults report them as unsupported, which containerd tolerates.
+`docker run -i` sees EOF) and `ResizePty`, task events, a cgroup v2
+limits subset (pids/memory/cpu), and the CRI stats RPCs
+(`Task.Stats` plus `Sandbox.SandboxMetrics`). The host pod-level Sandbox
+API is described below. Pause/resume and checkpointing are not implemented —
+the generated ttrpc trait defaults report them as unsupported, which
+containerd tolerates.
+
+`Task.Stats` reads the task's cgroup v2 directory and returns the
+`io.containerd.cgroups.v2.Metrics` payload containerd CRI expects.
+`Sandbox.SandboxMetrics` reads the pod cgroup parent carried by
+`PodSandboxConfig.linux.cgroup_parent`. Host tasks and VM runners use the
+same cgroup path; the VM runner is attached before readiness, so kubelet,
+cAdvisor and Cilium's cgroup-scoped socket LB see it. With
+`PodAndContainerStatsFromCRI` disabled, kubelet's cAdvisor/Summary path
+reads the same cgroup, so `kubectl top` works once metrics-server scrapes
+the node. Tasks without a planned cgroup report `FAILED_PRECONDITION`
+rather than the shim's own cgroup.
 
 ## Public Rust entry
 
@@ -78,7 +91,18 @@ kind: RuntimeClass
 metadata:
   name: pvisor
 handler: pvisor
+overhead:
+  podFixed:
+    cpu: 250m
+    memory: 256Mi
 ```
+
+`overhead.podFixed` covers the VMM's fixed host cost. Kubelet adds it to
+the pod's effective requests and limits, so node scheduling accounting and
+the pod cgroup limits include it; the runner's container cgroup still gets
+the container's own limits. Overhead does not change the pod QoS class,
+which is derived from container resources. `kubectl top` and the Summary
+API report measured cgroup usage, not the fixed overhead reservation.
 
 ### Docker (23.0+)
 
@@ -190,8 +214,10 @@ Standard containerd/CRI Linux fields (namespaces, resources, cgroupsPath,
 masked/readonly paths, sysctls, seccomp, SELinux mount labels, system mounts
 like proc/sysfs/tmpfs) and host-LSM process fields (`apparmorProfile`,
 `selinuxLabel`, `oomScoreAdj`) are accepted as no-ops for VM tasks — the
-guest kernel cannot honor host constraints — while `root.readonly=true` and
-hostname configuration are rejected (the runner does not install them).
+guest kernel cannot honor host constraints — except `cgroupsPath`/`resources`,
+which place the runner/VMM in the kubelet container cgroup and apply the
+supported host limits (see the cgroup limitations below). `root.readonly=true`
+and hostname configuration are rejected (the runner does not install them).
 Bind mounts: file binds (kubelet's `/etc/hosts`, `/etc/hostname`,
 `/etc/resolv.conf`, `/dev/termination-log`) are accepted as no-ops and the
 guest keeps its rootfs's own files for those paths, while directory binds
@@ -202,11 +228,17 @@ updating a projected ConfigMap and the guest sees the updates), read-write
 volumes as plain passthrough. Only the operator-managed payloads share is
 physically immutable and DAX-mapped. Snapshotter
 request mounts used to materialize the rootfs are distinct from OCI spec
-mounts and remain accepted. VM CPU/RAM annotations select VM shape; they
-are not enforcement of OCI cgroup limits: an absent annotation sizes the
-guest from the workload's own limit (minus the hypervisor reserve), and an
-annotation that pins the guest below the container limits beyond that
-reserve records a planning warning — the guest cannot use the difference. The `io.pvisor.vm.log` annotation
+mounts and remain accepted. In pod-network egress mode the runner also uses
+the synthesized `/etc/resolv.conf` bind for host-side re-resolution (see
+"VM egress networking" below). VM CPU/RAM annotations select VM shape. The
+workload's own OCI resources additionally place and limit the host runner:
+memory/cpu/pids limits apply to the VMM, while the guest does not enforce
+those limits internally. An absent annotation sizes the guest from the
+workload's limit (minus the hypervisor reserve); a memory limit below the
+guest plus reserve keeps the cgroup for accounting but leaves `memory.max`
+unenforced with a planning warning. An annotation that pins the guest below
+the container limits beyond that reserve records a planning warning — the
+guest cannot use the difference. The `io.pvisor.vm.log` annotation
 (optional log filter, or `1` for `debug`) makes the VM runner write VMM and
 early console diagnostics to `<bundle>/pvisor-vm.log` instead of stderr.
 
@@ -228,8 +260,20 @@ never silently disables policy. Egress rides pvisor-overlaynet's virtio-net
 smoltcp backend: the device is the guest's only network path, DNS is served
 synthetically from the in-VM router (`/etc/resolv.conf` points at
 192.0.2.1), every TCP flow terminates on the host and is re-originated only
-when policy authorizes it, and per-task counters are logged at task delete
-(`vm network snapshot ...`).
+when policy authorizes it, and per-task counters are logged when the
+network owner shuts down (`vm network snapshot ...`).
+
+When the task has a CRI pod network namespace, the overlaynet
+`pvisor-smoltcp` worker — not the VMM — joins that namespace and the runner
+binds the pod's `/etc/resolv.conf` in its private mount namespace. The
+host-side re-originated sockets therefore use the pod IP, traverse the CNI
+veth, and are visible to Cilium eBPF egress policy and ClusterIP/DNS
+translation. The guest still keeps its synthetic `192.0.2.x` address and
+synthetic DNS answers; arbitrary inbound ports, UDP/ICMP, the guest's own
+view of the pod IP and real ClusterIP answers remain unsupported. A plain
+`ctr` task without a pod netns keeps the host-network-namespace behavior.
+OpenSandbox gate policy, dynamic patch (through the sidecar policy API) and
+bridge ingress are unchanged.
 
 VM RAM dedup (feature `vm`): `io.pvisor.vm.ram-dedup: "true"` (default off,
 only the literal `true` opts in) registers the task's guest RAM as KSM
@@ -483,9 +527,14 @@ regression, not a mystery.
   The gate stays a live channel for the task's lifetime: a runner
   thread applies its first read too, covering updates during initial VM setup,
   then hot-swaps the compiled overlaynet policy on every change (a rule set that fails to compile keeps the previous policy and is
-  logged). The sidecar's own runtime API can only update nftables inside
-  the pod netns, which VM traffic never traverses — republishing the gate
-  file is the dynamic-policy contract for VM workloads. The sidecar rule
+  logged). The sidecar's runtime API updates nftables inside the pod netns
+  and exposes `GET /policy` on `127.0.0.1:18080` (authenticated with
+  `OPENSANDBOX-EGRESS-AUTH`). The runner polls that API from the pod netns
+  and hot-swaps the overlaynet policy, so dynamic `patch_egress_rules`
+  reaches the guest; the boot-time gate file remains the initial/fallback
+  policy for older sidecars. In pod-network egress mode the overlaynet
+  worker's re-originated sockets also traverse the pod netns, so the
+  sidecar rules see the same destinations. The sidecar rule
   syntax has no private-address opt-in, so the pod-level
   `io.pvisor.vm.network.allow-private: "true"` annotation carries it for
   gate tasks (annotation-driven tasks use per-entry `private:` prefixes
@@ -546,8 +595,13 @@ requires container-level reattach support and is not fully supported.
 
 ## Limitations (deliberate)
 
-- Exec joins the init process's namespaces via `setns`; it needs `CAP_SYS_ADMIN`
-  (rootful containerd). Rootless exec is not supported yet.
+- Joining namespaces via `setns` — exec into the init namespaces and the
+  pod-network egress worker joining the pod netns — needs `CAP_SYS_ADMIN`
+  in the user namespace that owns the target namespace (rootful containerd
+  here). Rootless stacks that retain `CAP_SYS_ADMIN` inside their own user
+  namespace may be supportable, but this shim does not validate that case;
+  without any `CAP_SYS_ADMIN`, `setns` is rejected by the kernel and the
+  shim fails explicitly instead of falling back.
 - Pod-level sandboxes share host namespaces as described above; per-pod VMs
   are unsupported.
 - Seccomp profiles, nonempty OCI hooks, device
@@ -565,12 +619,25 @@ requires container-level reattach support and is not fully supported.
   `memory.swap.max`/`memory.oom.group` — every other `unified` control is
   rejected, and so are swap reservations, cpuset, block IO, huge pages,
   network and RDMA. A usable cgroup path and write permissions are
-  required; setup errors fail task creation. Creating a leaf cgroup
+  required; setup errors fail task creation. A path that exists before
+  task creation (kubelet/containerd-owned) is attached only. A missing
+  leaf and its missing ancestors are created by the shim and removed on
+  Delete after killing any remaining subtree processes; pre-existing
+  ancestors with other children are left in place. Creating a leaf cgroup
   enables the needed controllers on its parent's `cgroup.subtree_control`
   (what runc's systemd driver otherwise does). Systemd-style
   `slice:prefix:id` paths translate to the slice's parent chain plus one
   `<prefix>-<id>.scope` entry — the layout kubelet's systemd cgroup driver
-  produces — **not** delegated through systemd.
+  produces — **not** delegated through systemd. VM tasks use the same plan
+  to place the runner/VMM in the kubelet container cgroup: memory/cpu/pids
+  limits apply to the VMM, not inside the guest. On the CRI path kubelet
+  applies `podPidsLimit` to the pod cgroup; it counts the runner's host
+  tasks, including VMM threads, and remains hierarchical even though the
+  container cgroup has no pids controller. The shim writes `pids.max` on
+  the runner only when the OCI resources carry `pids.limit` (for example a
+  standalone task). A memory limit below the guest shape plus reserve
+  keeps the cgroup for accounting but leaves `memory.max` unenforced with
+  a planning warning.
 - OCI `memory.swap` is a combined memory+swap total: with a positive memory
   limit, an equal total writes `memory.swap.max=0`; a larger total writes
   the difference. A smaller total or a positive total without a nonzero
@@ -578,8 +645,11 @@ requires container-level reattach support and is not fully supported.
   except that an unlimited memory limit (`-1`) also sets swap to `max`;
   swap `-1` is unlimited. With memory limit `-1`, a positive swap value is
   used directly. Values below `-1` are rejected. An explicit supported
-  unified value overrides a valid OCI conversion; VM host-resource metadata
-  remains ignored and does not create a host cgroup.
+  unified value overrides a valid OCI conversion; kubelet's
+  `memory.swap.max`/`memory.oom.group` values are applied to the runner
+  cgroup as received, while pod-level values remain kubelet-owned. VM
+  host-resource metadata is planned onto the runner cgroup and does not
+  limit guest-internal usage.
 - Nonempty host `linux.resources.devices` rules are applied in order as
   permission-bit updates: allow adds and deny removes `r`, `w` or `m` for
   matching devices. The final mask must cover every bit of an operation
@@ -592,7 +662,7 @@ requires container-level reattach support and is not fully supported.
   lowering does not emulate every cgroup-v1 device-controller quirk. The
   loader requires kernel support for the generated eBPF instructions
   (including JMP32); load/attach failures fail task creation.
-- Stats, pause/resume, and checkpointing are unimplemented.
+- Pause/resume and checkpointing are unimplemented.
 - VM exec: no tty, and the process starts at `Exec` time (see above).
 - Kubelet's cgroup mount arrives typed `cgroup` even on cgroup-v2-only
   kernels; it is mounted as the unified hierarchy (runc's mapping).

@@ -6,6 +6,7 @@
 //! onto directories.
 
 use crate::plan::CgroupPlan;
+use std::path::{Path, PathBuf};
 
 /// Default mount point of the cgroup v2 unified hierarchy.
 pub(crate) const UNIFIED_MOUNT: &str = "/sys/fs/cgroup";
@@ -41,6 +42,85 @@ pub(crate) fn cgroup_dir(plan: &CgroupPlan) -> Option<std::path::PathBuf> {
         return None;
     }
     Some(std::path::Path::new(UNIFIED_MOUNT).join(path))
+}
+
+/// Highest missing directory in `dir`'s ancestry below the unified mount.
+///
+/// A task whose leaf already exists belongs to kubelet/containerd; one whose
+/// ancestry is missing is created by the shim and may be removed on Delete.
+pub(crate) fn first_missing(dir: &Path) -> Option<PathBuf> {
+    first_missing_below(dir, Path::new(UNIFIED_MOUNT))
+}
+
+fn first_missing_below(dir: &Path, stop: &Path) -> Option<PathBuf> {
+    let mut missing = None;
+    let mut current = dir;
+    while current != stop {
+        if current.exists() {
+            break;
+        }
+        missing = Some(current.to_path_buf());
+        current = current.parent()?;
+    }
+    missing
+}
+
+/// Remove a shim-created cgroup leaf and the empty directories it created.
+///
+/// `created_root` is the highest directory that did not exist at Create.
+/// Ancestors with other children are left in place.
+pub(crate) fn remove(dir: &Path, created_root: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    // Descendants may outlive the stopped init (for example injected
+    // siblings); the cgroup is shim-owned, so kill its whole subtree.
+    let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
+    remove_created_dirs(dir, created_root)
+}
+
+fn remove_created_dirs(dir: &Path, created_root: &Path) -> std::io::Result<()> {
+    let mut current: &Path = dir;
+    loop {
+        match remove_dir_retry(current) {
+            Ok(()) => {}
+            Err(error) if current != dir && is_cgroup_in_use(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if current == created_root {
+            return Ok(());
+        }
+        current = match current.parent() {
+            Some(parent) => parent,
+            None => return Ok(()),
+        };
+        if !current.starts_with(created_root) {
+            return Ok(());
+        }
+    }
+}
+
+fn remove_dir_retry(path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..10 {
+        match std::fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("remove cgroup timed out")))
+}
+
+fn is_cgroup_in_use(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTEMPTY) | Some(libc::EBUSY)
+    )
 }
 
 #[cfg(test)]
@@ -90,6 +170,32 @@ mod tests {
             ..CgroupPlan::default()
         };
         assert!(cgroup_dir(&empty).is_none());
+    }
+
+    #[test]
+    fn first_missing_reports_highest_created_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        std::fs::create_dir(base.join("a")).unwrap();
+        let leaf = base.join("a/b/c");
+        assert_eq!(first_missing_below(&leaf, base), Some(base.join("a/b")));
+        std::fs::create_dir_all(&leaf).unwrap();
+        assert_eq!(first_missing_below(&leaf, base), None);
+    }
+
+    #[test]
+    fn remove_deletes_created_empty_directories_only() {
+        let root = tempfile::tempdir().unwrap();
+        let created = root.path().join("a");
+        let leaf = created.join("b/c");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::create_dir(created.join("sibling")).unwrap();
+
+        remove_created_dirs(&leaf, &created).unwrap();
+
+        assert!(!leaf.exists());
+        assert!(!created.join("b").exists());
+        assert!(created.join("sibling").exists());
     }
 }
 

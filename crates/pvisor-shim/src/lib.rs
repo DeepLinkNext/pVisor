@@ -37,6 +37,8 @@ mod sockets;
 mod spec;
 #[cfg(any(target_os = "linux", test))]
 mod state;
+#[cfg(target_os = "linux")]
+mod stats;
 #[cfg(all(target_os = "linux", feature = "vm"))]
 mod vm;
 

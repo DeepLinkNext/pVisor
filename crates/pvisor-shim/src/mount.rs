@@ -94,6 +94,11 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(feature = "vm")]
+    pub(crate) fn bind_file(source: &Path, target: &Path) -> Result<()> {
+        mount(Some(source), target, None, libc::MS_BIND, None)
+    }
+
     fn source_display(
         source: Option<&std::ffi::CString>,
         fs_type: Option<&std::ffi::CString>,
@@ -463,6 +468,8 @@ mod linux {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "vm"))]
+pub(crate) use linux::bind_file;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     apply_masked_paths, apply_mounts, apply_readonly_paths, apply_sysctls,
