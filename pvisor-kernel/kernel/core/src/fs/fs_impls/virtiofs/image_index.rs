@@ -2,13 +2,16 @@
 
 //! Read-only metadata of the pinned Image Pack mounted as the rootfs lower.
 
-use core::time::Duration;
+use core::{num::NonZeroUsize, ops::Range, time::Duration};
 
 use device_id::DeviceId;
+use lru::LruCache;
 use ostd::{
     io::IoMem,
     mm::{CachePolicy, VmIo},
 };
+use ruzstd::{decoding::StreamingDecoder, io::Read};
+use sha2::{Digest, Sha256};
 
 use crate::{
     fs::{
@@ -26,6 +29,10 @@ const GPA: usize = (1 << 32) + (2 << 20);
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
+const PACKED_FILE_BYTES: usize = 52;
+const MAX_FRAME_RAW: usize = 64 * 1024 + 8192;
+const MAX_FRAME_ENCODED: usize = MAX_FRAME_RAW + 4096;
+const CACHED_FRAMES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 // Format emitted by pvisor/src/image/cache/direct/guest_image.rs.
 pub(super) struct ImageIndex {
@@ -34,6 +41,81 @@ pub(super) struct ImageIndex {
     dirents: usize,
     strings: usize,
     len: usize,
+    frames: Mutex<LruCache<usize, Arc<DecodedFrame>>>,
+}
+
+struct DecodedFrame {
+    raw: Vec<u8>,
+    payload: usize,
+    offsets: Vec<u32>,
+    digests: Mutex<Vec<Option<[u8; 32]>>>,
+}
+
+pub(super) struct PackedFile {
+    frame: Arc<DecodedFrame>,
+    range: Range<usize>,
+}
+
+impl PackedFile {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.frame.raw[self.range.clone()]
+    }
+}
+
+impl DecodedFrame {
+    fn decode(encoded: &[u8], decoded: usize) -> Result<Self> {
+        validate_frame_header(encoded, decoded)?;
+        let mut decoder = StreamingDecoder::new(encoded).map_err(|_| Errno::EIO)?;
+        let mut raw = vec![0; decoded];
+        decoder.read_exact(&mut raw).map_err(|_| Errno::EIO)?;
+        if decoder.read(&mut [0]).map_err(|_| Errno::EIO)? != 0 || !decoder.into_inner().is_empty()
+        {
+            return_errno!(Errno::EIO);
+        }
+        // The authenticated Image Pack Data::Slots frame encodes variant 0,
+        // its offsets vector and a final byte vector.
+        let config = bincode::config::standard().with_limit::<MAX_FRAME_RAW>();
+        let ((variant, offsets, bytes), consumed): ((u32, Vec<u32>, &[u8]), usize) =
+            bincode::borrow_decode_from_slice(&raw, config).map_err(|_| Errno::EIO)?;
+        if variant != 0
+            || consumed != raw.len()
+            || offsets.len() < 2
+            || offsets.len() > 1025
+            || offsets.first() != Some(&0)
+            || offsets.last().copied() != Some(bytes.len() as u32)
+            || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return_errno!(Errno::EIO);
+        }
+        let payload = raw.len() - bytes.len();
+        let digests = Mutex::new(vec![None; offsets.len() - 1]);
+        Ok(Self {
+            raw,
+            payload,
+            offsets,
+            digests,
+        })
+    }
+}
+
+fn validate_frame_header(bytes: &[u8], decoded: usize) -> Result<()> {
+    let Some((&descriptor, fields)) = bytes
+        .strip_prefix(b"\x28\xb5\x2f\xfd")
+        .and_then(<[_]>::split_first)
+    else {
+        return_errno!(Errno::EIO);
+    };
+    // Single-segment frames without a dictionary have a window equal to the content size.
+    if descriptor & 0x23 != 0x20 {
+        return_errno!(Errno::EIO);
+    }
+    let size_bytes = 1usize << (descriptor >> 6);
+    let mut size = [0; 8];
+    size[..size_bytes].copy_from_slice(fields.get(..size_bytes).ok_or(Errno::EIO)?);
+    if u64::from_le_bytes(size) + if size_bytes == 2 { 256 } else { 0 } != decoded as u64 {
+        return_errno!(Errno::EIO);
+    }
+    Ok(())
 }
 
 struct Record {
@@ -98,6 +180,7 @@ impl ImageIndex {
             dirents,
             strings,
             len,
+            frames: Mutex::new(LruCache::new(CACHED_FRAMES)),
         };
         if image.record(1)?.type_()? != InodeType::Dir {
             return_errno!(Errno::EIO);
@@ -107,6 +190,62 @@ impl ImageIndex {
 
     pub(super) fn nodes(&self) -> usize {
         self.nodes
+    }
+
+    pub(super) fn packed_file(&self, id: u64) -> Result<Option<PackedFile>> {
+        let record = self.record(id)?;
+        let descriptor = record.word(60) as usize;
+        if descriptor == 0 {
+            return Ok(None);
+        }
+        if record.type_()? != InodeType::File
+            || descriptor < self.strings
+            || descriptor + PACKED_FILE_BYTES > self.len
+        {
+            return_errno!(Errno::EIO);
+        }
+        let mut wire = [0; PACKED_FILE_BYTES];
+        self.memory.read_bytes(descriptor, &mut wire)?;
+        let offset = word(&wire, 0) as usize;
+        let encoded = word(&wire, 4) as usize;
+        let decoded = word(&wire, 8) as usize;
+        let slot = word(&wire, 12) as usize;
+        let count = word(&wire, 16) as usize;
+        if offset < self.strings
+            || offset + encoded > descriptor
+            || !(1..=MAX_FRAME_ENCODED).contains(&encoded)
+            || !(1..=MAX_FRAME_RAW).contains(&decoded)
+            || slot >= count
+            || count > 1024
+        {
+            return_errno!(Errno::EIO);
+        }
+        let cached = self.frames.lock().get(&offset).cloned();
+        let frame = if let Some(cached) = cached {
+            cached
+        } else {
+            let mut bytes = vec![0; encoded];
+            self.memory.read_bytes(offset, &mut bytes)?;
+            let frame = Arc::new(DecodedFrame::decode(&bytes, decoded)?);
+            self.frames.lock().put(offset, frame.clone());
+            frame
+        };
+        if frame.offsets.len() != count + 1 || frame.raw.len() != decoded {
+            return_errno!(Errno::EIO);
+        }
+        let range = frame.payload + frame.offsets[slot] as usize
+            ..frame.payload + frame.offsets[slot + 1] as usize;
+        if range.len() as u64 != record.wide(0) {
+            return_errno!(Errno::EIO);
+        }
+        let digest = {
+            let mut digests = frame.digests.lock();
+            *digests[slot].get_or_insert_with(|| Sha256::digest(&frame.raw[range.clone()]).into())
+        };
+        if digest[..] != wire[20..] {
+            return_errno!(Errno::EIO);
+        }
+        Ok(Some(PackedFile { frame, range }))
     }
 
     fn record(&self, id: u64) -> Result<Record> {

@@ -129,7 +129,7 @@ jobs:
           cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
-          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal; do
+          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-blobs; do
             timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
             grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
             cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
@@ -153,6 +153,12 @@ jobs:
           PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           python3 benchmark/filesystem/wal_scan_profile.py | tee "$SCAN_OUTPUT/profile.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure first generation of the mapped image artifacts
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

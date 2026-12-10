@@ -1,6 +1,7 @@
 //! V2 compressed directory radix indexes and content-only seekable blobs.
 use super::storage::{MAX_OBJECT, Storage, StoredObject};
 use super::{ImageTotals, MAX_READ, Request, Response, hash};
+pub(super) use aggregate::ImageFrame;
 use anyhow::{Context, bail, ensure};
 use lru::LruCache;
 use pvisor_journal::api::{DurableFiles, Persistence};
@@ -332,6 +333,21 @@ pub(super) struct PortableCache {
     flights: frames::Flights,
 }
 impl PortableCache {
+    pub(super) fn packed_image_file(
+        &self,
+        image: &str,
+        path: &[u8],
+    ) -> anyhow::Result<Option<(ImageFrame, u32, [u8; 32])>> {
+        validate_path(path)?;
+        let entry = self.load(&Handle::parse(image)?)?.entry(path)?;
+        let Some(binary::Content::PackedFrame(packed)) = entry.content else {
+            return Ok(None);
+        };
+        Ok(Some(
+            packed.image_frame(entry.digest.context("file lacks digest")?),
+        ))
+    }
+
     pub(super) fn published(
         &self,
         image: &str,

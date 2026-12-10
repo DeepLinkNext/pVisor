@@ -415,6 +415,27 @@ impl CacheClient {
         Ok(bytes)
     }
 
+    pub(super) fn packed_image_file(
+        &self,
+        image: &str,
+        path: &[u8],
+    ) -> anyhow::Result<Option<(super::portable::ImageFrame, u32, [u8; 32])>> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            return Ok(None);
+        };
+        cache.packed_image_file(image, path)
+    }
+
+    pub(super) fn image_frame_bytes(
+        &self,
+        frame: &super::portable::ImageFrame,
+    ) -> anyhow::Result<Vec<u8>> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            bail!("mapped image frames require a local pool");
+        };
+        cache.image_frame_bytes(frame)
+    }
+
     /// Prepare an OCI image in a writable filesystem cache using a trusted local
     /// directory of config and layer blobs named by lowercase SHA-256. On a cache
     /// miss the registry still resolves the manifest. Every needed blob must be

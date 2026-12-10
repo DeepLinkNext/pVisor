@@ -31,6 +31,15 @@ enum PageReadSource {
     Open(Arc<VirtioFsOpenHandle>),
 }
 
+fn fill_packed_page(bytes: &[u8], index: usize, page: LockedCachePage) {
+    let start = index * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(bytes.len());
+    let mut writer = page.writer();
+    writer.write(&mut VmReader::from(&bytes[start..end]));
+    writer.fill_zeros(PAGE_SIZE - (end - start));
+    page.set_up_to_date();
+}
+
 impl PageReadSource {
     fn request(&self, offset: usize, size: usize) -> ReadReq {
         let (fh, flags) = match self {
@@ -53,6 +62,10 @@ impl PageCacheBackend for VirtioFsInode {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         validate_page_range(idx, 1, self.size())?;
+        if let Some(file) = self.packed_image_file()? {
+            fill_packed_page(file.bytes(), idx, locked_page);
+            return Ok(());
+        }
 
         let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
@@ -67,6 +80,12 @@ impl PageCacheBackend for VirtioFsInode {
     fn read_pages_async(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
         let start_idx = pages.start_idx();
         validate_page_range(start_idx, pages.len(), self.size())?;
+        if let Some(file) = self.packed_image_file()? {
+            for (offset, page) in pages.enumerate() {
+                fill_packed_page(file.bytes(), start_idx + offset, page);
+            }
+            return Ok(());
+        }
 
         let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
@@ -243,6 +262,13 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
+    fn packed_image_file(&self) -> Result<Option<super::super::image_index::PackedFile>> {
+        match self.fs_ref().image() {
+            Some(image) => image.packed_file(self.nodeid().as_u64()),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn try_read_image_batch(&self) {
         let fs = self.fs_ref();
         let session = fs.session();

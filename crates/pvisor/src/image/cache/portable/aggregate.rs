@@ -30,7 +30,34 @@ pub(super) struct Packed {
     slot: u32,
 }
 
+pub(in crate::image::cache) struct ImageFrame {
+    blob: Blob,
+    frame: FrameRef,
+}
+
+impl ImageFrame {
+    pub(in crate::image::cache) fn descriptor(&self) -> (&Digest, u32, u32, u64) {
+        (
+            &self.frame.digest,
+            self.frame.encoded,
+            self.frame.decoded,
+            self.frame.count,
+        )
+    }
+}
+
 impl Packed {
+    pub(super) fn image_frame(self, digest: Digest) -> (ImageFrame, u32, Digest) {
+        (
+            ImageFrame {
+                blob: self.blob,
+                frame: self.frame,
+            },
+            self.slot,
+            digest,
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn object(&self) -> (String, u64) {
         (self.blob.key(), self.blob.bytes)
@@ -319,6 +346,30 @@ pub(super) fn plan(
 }
 
 impl PortableCache {
+    pub(in crate::image::cache) fn image_frame_bytes(
+        &self,
+        image: &ImageFrame,
+    ) -> anyhow::Result<Vec<u8>> {
+        let frame = &image.frame;
+        ensure!(
+            image.blob.bytes <= MAX_OBJECT as u64,
+            "image blob exceeds limit"
+        );
+        frames::validate(frame, image.blob.bytes, MAX_PACK_FRAME_RAW)?;
+        self.storage.verified(
+            &image.blob.key(),
+            Some(frame.offset..frame.offset + u64::from(frame.encoded)),
+            frame.encoded as usize,
+            |bytes| {
+                ensure!(
+                    bytes.len() == frame.encoded as usize && frames::digest(bytes) == frame.digest,
+                    "cache data digest mismatch"
+                );
+                Ok(())
+            },
+        )
+    }
+
     pub(super) fn read_v1_packed(
         &self,
         packed: &Packed,

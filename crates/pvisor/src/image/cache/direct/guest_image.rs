@@ -1,13 +1,16 @@
 use anyhow::ensure;
 use bincode::{Decode, Encode};
-use pvisor_overlay_core::backend::{FileType, ImageObjects, MappedImage};
+use pvisor_overlay_core::{
+    backend::{FileType, ImageObjects, MappedImage},
+    profile::Profile,
+};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,7 +18,7 @@ use std::{
 };
 
 use super::{ContentReader, RemoteFs, io_error};
-use crate::image::cache::{backend::ContentObject, protocol::hash};
+use crate::image::cache::{backend::ContentObject, portable::ImageFrame, protocol::hash};
 
 // The guest reader is in fs/fs_impls/virtiofs/image_index.rs.
 const MAGIC: &[u8; 8] = b"PVIMETA1";
@@ -23,6 +26,7 @@ const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
 const ALIGNMENT: usize = 16 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const PACKED_FILE_BYTES: usize = 52;
 
 struct Objects {
     reader: Arc<ContentReader>,
@@ -84,9 +88,14 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
 
     // Local pools share the cache directory across all pack revisions.
     let revision = hash(source.digest.as_bytes());
-    let path = source
-        .cache
-        .join(format!("guest-index-v1-{}", &revision[7..]));
+    let with_frames = source.client.is_local_pool()
+        && std::env::var_os("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref() == Some("1".as_ref());
+    let prefix = if with_frames {
+        "guest-index-v1-blobs"
+    } else {
+        "guest-index-v1"
+    };
+    let path = source.cache.join(format!("{prefix}-{}", &revision[7..]));
     match open_cached(&path, source) {
         Ok(Some(image)) => return Ok(Some(image)),
         Ok(None) => {}
@@ -94,12 +103,15 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
             "pVisor image: rebuilding invalid cached guest index: {error:#}"
         )),
     }
+    let profile = Profile::from_env("image-index-build");
+    let _generation = profile.span("generate");
     fs::create_dir_all(&source.cache)?;
-    let Some(BuiltIndex { file, len, entries }) = build(source)? else {
+    let Some(BuiltIndex { file, len, entries }) = build(source, with_frames, &profile)? else {
         return Ok(None);
     };
     let index = open_read_only(file.path())?;
     file.persist(path)?;
+    profile.add("mapped_bytes", len as u64);
     Ok(Some(mapped(source, index, len, entries)))
 }
 
@@ -170,7 +182,11 @@ fn mapped(source: &RemoteFs, index: File, len: usize, entries: Vec<Option<Object
     }
 }
 
-fn build(source: &mut RemoteFs) -> anyhow::Result<Option<BuiltIndex>> {
+fn build(
+    source: &mut RemoteFs,
+    with_frames: bool,
+    profile: &Profile,
+) -> anyhow::Result<Option<BuiltIndex>> {
     let mut nodes = vec![source.node(1)?.clone()];
     let mut records = vec![Record {
         parent: 1,
@@ -293,6 +309,12 @@ fn build(source: &mut RemoteFs) -> anyhow::Result<Option<BuiltIndex>> {
     if table.len() > MAX_BYTES {
         return Ok(None);
     }
+    let len = if with_frames {
+        let _frames = profile.span("pack_frames");
+        append_packed_frames(file.as_file_mut(), len, source, &entries)?
+    } else {
+        len
+    };
     file.as_file_mut().seek(SeekFrom::Start(len as u64))?;
     file.write_all(&table)?;
     file.write_all(&(len as u64).to_le_bytes())?;
@@ -300,4 +322,70 @@ fn build(source: &mut RemoteFs) -> anyhow::Result<Option<BuiltIndex>> {
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
     Ok(Some(BuiltIndex { file, len, entries }))
+}
+
+struct PackedFile {
+    record: usize,
+    slot: u32,
+    digest: [u8; 32],
+}
+
+fn append_packed_frames(
+    file: &mut File,
+    mut cursor: usize,
+    source: &RemoteFs,
+    entries: &[Option<Object>],
+) -> anyhow::Result<usize> {
+    let mut frames = BTreeMap::<[u8; 32], (ImageFrame, Vec<PackedFile>)>::new();
+    for (record, object) in entries.iter().enumerate() {
+        let Some(object) = object.as_ref().filter(|o| (1..=65536).contains(&o.size)) else {
+            continue;
+        };
+        let Some((frame, slot, digest)) = source
+            .client
+            .packed_image_file(&source.digest, &object.path)?
+        else {
+            continue;
+        };
+        let (key, encoded, decoded, count) = frame.descriptor();
+        let key = *key;
+        ensure!(u64::from(slot) < count, "invalid packed image file slot");
+        let (existing, files) = frames.entry(key).or_insert_with(|| (frame, Vec::new()));
+        ensure!(
+            existing.descriptor() == (&key, encoded, decoded, count),
+            "inconsistent packed frame references"
+        );
+        files.push(PackedFile {
+            record,
+            slot,
+            digest,
+        });
+    }
+    file.seek(SeekFrom::Start(cursor as u64))?;
+    for (frame, files) in frames.into_values() {
+        let (_, encoded, decoded, count) = frame.descriptor();
+        // Every slot must belong to the selected revision before exposing the frame.
+        let slots = files.iter().map(|file| file.slot).collect::<BTreeSet<_>>();
+        if slots.len() as u64 != count {
+            continue;
+        }
+        let next = cursor + encoded as usize + files.len() * PACKED_FILE_BYTES;
+        if next > MAX_BYTES {
+            continue;
+        }
+        file.write_all(&source.client.image_frame_bytes(&frame)?)?;
+        let frame_offset = cursor as u32;
+        cursor += encoded as usize;
+        for entry in files {
+            // Byte 60 of each metadata record is reserved for this descriptor.
+            let record_field = 16 + entry.record * RECORD_BYTES + 60;
+            file.write_all_at(&(cursor as u32).to_le_bytes(), record_field as u64)?;
+            for value in [frame_offset, encoded, decoded, entry.slot, count as u32] {
+                file.write_all(&value.to_le_bytes())?;
+            }
+            file.write_all(&entry.digest)?;
+            cursor += PACKED_FILE_BYTES;
+        }
+    }
+    Ok(cursor.next_multiple_of(ALIGNMENT))
 }
