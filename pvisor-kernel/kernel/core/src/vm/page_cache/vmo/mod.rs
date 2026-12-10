@@ -501,6 +501,7 @@ impl Vmo {
             if locked.state().is_dirty() {
                 return false;
             }
+            locked.set_evicted();
             slot.remove();
             locked
         };
