@@ -161,7 +161,12 @@ impl VirtioFs {
 
         let fs = Arc::new_cyclic(|weak_fs| {
             let root = if let Some(metadata) = image_root {
-                VirtioFsInode::new_image(metadata, weak_fs.clone(), session.bump_attr_version())
+                VirtioFsInode::new_image(
+                    metadata,
+                    weak_fs.clone(),
+                    session.bump_attr_version(),
+                    None,
+                )
             } else {
                 VirtioFsInode::new_root(
                     root_attr.unwrap(),

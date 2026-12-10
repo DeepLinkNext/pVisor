@@ -19,25 +19,23 @@ docker_arms = {
     "rootfs-control": "SCAN_DOCKER_CONTROL",
     "rootfs-wal": "SCAN_DOCKER",
     "rootfs-wal-blobs": "SCAN_DOCKER",
-    "rootfs-wal-blobs-page-cache": "SCAN_DOCKER",
     "rootfs-wal-legacy": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-unbatched": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-dir-legacy": "SCAN_DOCKER_LEGACY",
 }
 if arm in docker_arms:
     cli = os.environ[docker_arms[arm]]
-    os.environ["PVISOR_EXPERIMENTAL_IMAGE_BLOBS"] = {
-        "rootfs-wal-blobs": "1",
-        "rootfs-wal-blobs-page-cache": "pages",
-    }.get(arm, "0")
-    args = [cli, "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none"]
+    os.environ["PVISOR_EXPERIMENTAL_IMAGE_BLOBS"] = "1" if arm == "rootfs-wal-blobs" else "0"
+    cpus = os.environ.get("SCAN_CPUS", "2")
+    tag = os.environ.get("SCAN_IMAGE_TAG", "scan-repo:local")
+    args = [cli, "run", "--rm", "--cpus", cpus, "--memory", "256m", "--network", "none"]
     if probe == "probe-phases":
         args.extend(["--entrypoint", "/probe-phases"])
     if arm == "rootfs-wal-unbatched":
         os.environ["PVISOR_VM_FS_IMAGE_BATCH_READ"] = "0"
     if arm == "rootfs-wal-dir-legacy":
         os.environ["PVISOR_VM_FS_IMAGE_DIR_EOF"] = "0"
-    os.execv(cli, [*args, "scan-repo:local", arm, operation])
+    os.execv(cli, [*args, tag, arm, operation])
 if arm != "vfs-control":
     raise ValueError(arm)
 

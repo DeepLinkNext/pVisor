@@ -763,6 +763,22 @@ fn verified_range_digest_covers_only_the_returned_bytes(
         .unwrap();
     assert_eq!(body, vec![42; expected_length as usize]);
     assert_eq!(digest, reuses_digest.then(|| frames::digest(&body)));
+    let local = cache.local_image(&handle).unwrap();
+    let children = local.children(b"", 16).unwrap().unwrap();
+    let entry = children
+        .iter()
+        .find(|entry| entry.name == b"large")
+        .unwrap();
+    let Response::Metadata { size, .. } = entry.metadata else {
+        panic!("missing local object metadata");
+    };
+    let mut sink = Vec::new();
+    let content = entry.content.as_ref().unwrap();
+    let resolved_digest = cache
+        .read_content(&local, content, size, offset, length, &mut sink)
+        .unwrap();
+    assert_eq!((sink, resolved_digest), (body, digest));
+
     let (response, body) = cache
         .request(Request::Read {
             digest: handle,

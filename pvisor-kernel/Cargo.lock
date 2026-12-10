@@ -136,6 +136,7 @@ dependencies = [
  "keyable-arc",
  "loongArch64",
  "lru",
+ "lz4_flex",
  "osdk-frame-allocator",
  "osdk-heap-allocator",
  "ostd",
@@ -144,7 +145,6 @@ dependencies = [
  "rand",
  "ring-buffer",
  "riscv",
- "ruzstd",
  "sha2",
  "short-vis-path",
  "smallvec",
@@ -974,6 +974,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1345,12 +1351,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ruzstd"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "same-file"

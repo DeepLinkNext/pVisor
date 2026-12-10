@@ -24,17 +24,16 @@ fn main() {
         "rootfs-control",
         "rootfs-wal",
         "rootfs-wal-blobs",
-        "rootfs-wal-blobs-page-cache",
         "rootfs-wal-unbatched",
         "rootfs-wal-dir-legacy",
     ];
     let mut block = 0;
-    group.bench_function("eight-arm-block", |b| {
+    group.bench_function("seven-arm-block", |b| {
         b.iter_custom(|iterations| {
             let mut total = Duration::ZERO;
             for _ in 0..iterations {
                 // Rotate all arms through the order between paired blocks.
-                for offset in [0, 1, 7, 2, 6, 3, 5, 4] {
+                for offset in [0, 1, 6, 2, 5, 3, 4] {
                     let arm = arms[(block + offset) % arms.len()];
                     let log = fs::File::create(data.join(format!("{block}-{arm}.stderr"))).unwrap();
                     let result = Command::new("timeout")

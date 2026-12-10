@@ -31,7 +31,6 @@ for arm in (
     "rootfs-wal-unbatched",
     "rootfs-wal",
     "rootfs-wal-blobs",
-    "rootfs-wal-blobs-page-cache",
 ):
     samples = [row for row in rows if row["arm"] == arm and int(row["block"]) > 0]
     assert len(samples) == 24
@@ -47,7 +46,7 @@ for arm in ("rootfs-control", "rootfs-wal-dir-legacy", "rootfs-wal-unbatched", "
     print(f"| {arm} | {statistics.median(delta):+.2f} |")
 print("\n| Docker WAL with mapped blobs minus comparison | Median paired difference (ms) |")
 print("|---|---:|")
-for arm in ("rootfs-wal-blobs-page-cache", "rootfs-wal", "native"):
+for arm in ("rootfs-wal", "native"):
     delta = [ms - times[arm][block] for block, ms in times["rootfs-wal-blobs"].items()]
     print(f"| {arm} | {statistics.median(delta):+.2f} |")
 print()

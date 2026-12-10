@@ -396,7 +396,7 @@ impl PortableCache {
         ordinal: u64,
         chunk: &Chunk,
         range: std::ops::Range<u64>,
-        body: &mut Vec<u8>,
+        sink: &mut dyn std::io::Write,
     ) -> anyhow::Result<()> {
         let (offset, end) = (range.start, range.end);
         let size = u64::from(chunk.bytes);
@@ -405,10 +405,12 @@ impl PortableCache {
             "invalid large-file frame slot count"
         );
         ensure!(offset <= end && end <= size, "chunk read out of range");
-        if let Some(pages) = &self.verified_pages
-            && pages.read(chunk, range, body)
-        {
-            return Ok(());
+        if let Some(pages) = &self.verified_pages {
+            let mut bytes = Vec::new();
+            if pages.read(chunk, range, &mut bytes) {
+                sink.write_all(&bytes)?;
+                return Ok(());
+            }
         }
         let bytes = self.read_v1_slot(
             &chunk.blob,
@@ -426,7 +428,7 @@ impl PortableCache {
         {
             self.release_backed_frame(&chunk.blob.key(), &chunk.frame, &bytes);
         }
-        body.extend_from_slice(&bytes[offset as usize..end as usize]);
+        sink.write_all(&bytes[offset as usize..end as usize])?;
         Ok(())
     }
 

@@ -12,6 +12,7 @@ on:
       - "crates/pvisor-overlayfs/**"
       - "crates/pvisor-overlay-core/**"
       - "pvisor-kernel/kernel/core/src/fs/**"
+      - "pvisor-kernel/kernel/core/src/vm/page_cache/**"
   workflow_dispatch:
 
 permissions:
@@ -85,7 +86,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           sudo chown "$(id -u):$(id -g)" /dev/kvm
-          truncate -s 128M scan.ext4
+          truncate -s 384M scan.ext4
           mkfs.ext4 -q -F scan.ext4
           mkdir scan-mount
           sudo mount -o loop scan.ext4 scan-mount
@@ -129,7 +130,7 @@ jobs:
           cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
           printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
           "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
-          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-blobs-page-cache rootfs-wal-blobs; do
+          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-blobs; do
             timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
             grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
             cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
@@ -153,10 +154,29 @@ jobs:
           PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           python3 benchmark/filesystem/wal_scan_profile.py | tee "$SCAN_OUTPUT/profile.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare 256 MiB guest pressure and repeated scans with ext4
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_CACHE_SERVER: "off"
+        run: |
+          python3 benchmark/filesystem/wal_scan_reclaim.py | tee "$SCAN_OUTPUT/reclaim.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure first generation of the mapped image artifacts
         env:
           PVISOR_GUEST_KERNEL: rust-native
           PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure first LZ4 artifact generation for the 128 MiB fixture
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_CACHE_SERVER: "off"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/scan-pressure-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/scan-pressure-images
+          SCAN_IMAGE_TAG: scan-pressure:local
+          SCAN_CPUS: "1"
+          SCAN_OUTPUT: ${{ runner.temp }}/scan-output/pressure
         run: |
           python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

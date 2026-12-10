@@ -18,7 +18,11 @@ use std::{
 };
 
 use super::{ContentReader, RemoteFs, io_error};
-use crate::image::cache::{backend::ContentObject, portable::ImageFrame, protocol::hash};
+use crate::image::cache::{
+    backend::{ContentObject, GuestChild},
+    portable::{ImageFrame, LocalImage, ObjectContent},
+    protocol::hash,
+};
 
 // The guest reader is in fs/fs_impls/virtiofs/image_index.rs.
 const MAGIC: &[u8; 8] = b"PVIMETA1";
@@ -27,11 +31,13 @@ const DIRENT_BYTES: usize = 12;
 const ALIGNMENT: usize = 16 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const PACKED_FILE_BYTES: usize = 52;
+const LZ4_BLOCK: u32 = 1 << 31;
 
 struct Objects {
     reader: Arc<ContentReader>,
     entries: Vec<Option<Object>>,
     cache: Option<PathBuf>,
+    local: Option<LocalImage>,
 }
 
 #[derive(Decode, Encode)]
@@ -39,6 +45,7 @@ struct Object {
     inode: u64,
     size: u64,
     path: Vec<u8>,
+    content: Option<ObjectContent>,
 }
 
 impl ImageObjects for Objects {
@@ -64,6 +71,7 @@ impl ImageObjects for Objects {
                 offset,
                 size,
                 sink,
+                self.local.as_ref().zip(entry.content.as_ref()),
             )
             .map_err(io_error)
     }
@@ -88,18 +96,19 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
 
     // Local pools share the cache directory across all pack revisions.
     let revision = hash(source.digest.as_bytes());
-    let with_frames = source.client.is_local_pool()
+    let local = source.client.local_image(&source.digest)?;
+    let with_frames = local.is_some()
         && matches!(
             std::env::var("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref(),
             Ok("1" | "pages")
         );
     let prefix = if with_frames {
-        "guest-index-v1-blobs"
+        "guest-index-v3-blobs"
     } else {
-        "guest-index-v1"
+        "guest-index-v2"
     };
     let path = source.cache.join(format!("{prefix}-{}", &revision[7..]));
-    match open_cached(&path, source) {
+    match open_cached(&path, source, local.as_ref()) {
         Ok(Some(image)) => return Ok(Some(image)),
         Ok(None) => {}
         Err(error) => crate::diagnostics::diagnostic(format_args!(
@@ -109,13 +118,15 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
     let profile = Profile::from_env("image-index-build");
     let _generation = profile.span("generate");
     fs::create_dir_all(&source.cache)?;
-    let Some(BuiltIndex { file, len, entries }) = build(source, with_frames, &profile)? else {
+    let Some(BuiltIndex { file, len, entries }) =
+        build(source, local.as_ref(), with_frames, &profile)?
+    else {
         return Ok(None);
     };
     let index = open_read_only(file.path())?;
     file.persist(path)?;
     profile.add("mapped_bytes", len as u64);
-    Ok(Some(mapped(source, index, len, entries)))
+    Ok(Some(mapped(source, index, len, entries, local)))
 }
 
 fn open_read_only(path: &Path) -> io::Result<File> {
@@ -125,7 +136,11 @@ fn open_read_only(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn open_cached(path: &Path, source: &RemoteFs) -> anyhow::Result<Option<MappedImage>> {
+fn open_cached(
+    path: &Path,
+    source: &RemoteFs,
+    local: Option<&LocalImage>,
+) -> anyhow::Result<Option<MappedImage>> {
     let mut index = match open_read_only(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -167,51 +182,70 @@ fn open_cached(path: &Path, source: &RemoteFs) -> anyhow::Result<Option<MappedIm
     let ((revision, entries), consumed): ((String, Vec<Option<Object>>), _) =
         bincode::decode_from_slice(&table, config)?;
     ensure!(
-        revision == source.digest && entries.len() == count && consumed == table.len(),
+        revision == source.digest
+            && entries.len() == count
+            && consumed == table.len()
+            && entries
+                .iter()
+                .flatten()
+                .all(|entry| entry.content.is_some() == local.is_some()),
         "invalid image object table"
     );
-    Ok(Some(mapped(source, index, len, entries)))
+    Ok(Some(mapped(source, index, len, entries, local.cloned())))
 }
 
-fn mapped(source: &RemoteFs, index: File, len: usize, entries: Vec<Option<Object>>) -> MappedImage {
+fn mapped(
+    source: &RemoteFs,
+    index: File,
+    len: usize,
+    entries: Vec<Option<Object>>,
+    local: Option<LocalImage>,
+) -> MappedImage {
     MappedImage {
         index: Arc::new(index),
         len,
         objects: Arc::new(Objects {
             reader: source.reader.clone(),
             entries,
-            cache: (!source.client.is_local_pool()).then(|| source.cache.clone()),
+            cache: local.is_none().then(|| source.cache.clone()),
+            local,
         }),
     }
 }
 
 fn build(
     source: &mut RemoteFs,
+    local: Option<&LocalImage>,
     with_frames: bool,
     profile: &Profile,
 ) -> anyhow::Result<Option<BuiltIndex>> {
-    let mut nodes = vec![source.node(1)?.clone()];
+    let mut nodes = vec![(source.node(1)?.clone(), None)];
     let mut records = vec![Record {
         parent: 1,
         start: 0,
         count: 0,
     }];
-    let mut aliases = HashMap::from([(nodes[0].object_id, 1u32)]);
+    let mut aliases = HashMap::from([(nodes[0].0.object_id, 1u32)]);
     let mut dirents = Vec::new();
     let mut strings = Vec::new();
     let mut position = 0;
     while position < nodes.len() {
-        let node = &nodes[position];
+        let node = &nodes[position].0;
         if node.attr.kind == FileType::Directory {
             let available = (MAX_BYTES - dirents.len()) / DIRENT_BYTES;
-            let Some(mut children) = source.guest_children(node, available)? else {
+            let Some(mut children) = source.guest_children(node, available, local)? else {
                 return Ok(None);
             };
             children
-                .sort_unstable_by(|(left, _), (right, _)| left.as_bytes().cmp(right.as_bytes()));
+                .sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
             records[position].start = u32::try_from(dirents.len() / DIRENT_BYTES)?;
             records[position].count = u32::try_from(children.len())?;
-            for (name, child) in children {
+            for GuestChild {
+                name,
+                node: child,
+                content,
+            } in children
+            {
                 let name = name.as_bytes();
                 if name.len() > 255
                     || std::str::from_utf8(name).is_err()
@@ -230,7 +264,7 @@ fn build(
                 } else {
                     let id = u32::try_from(nodes.len() + 1)?;
                     aliases.insert(child.object_id, id);
-                    nodes.push(child);
+                    nodes.push((child, content));
                     records.push(Record {
                         parent: u32::try_from(position + 1)?,
                         start: 0,
@@ -256,7 +290,7 @@ fn build(
         writer.write_all(MAGIC)?;
         writer.write_all(&u32::try_from(nodes.len())?.to_le_bytes())?;
         writer.write_all(&u32::try_from(dirents.len() / DIRENT_BYTES)?.to_le_bytes())?;
-        for (node, record) in nodes.iter().zip(records) {
+        for ((node, _), record) in nodes.iter().zip(records) {
             let attr = &node.attr;
             let Ok(time) = attr.mtime.duration_since(UNIX_EPOCH) else {
                 return Ok(None);
@@ -300,11 +334,12 @@ fn build(
     }
     let entries: Vec<_> = nodes
         .into_iter()
-        .map(|node| {
+        .map(|(node, content)| {
             (node.attr.kind == FileType::RegularFile).then_some(Object {
                 inode: node.attr.ino,
                 size: node.attr.size,
                 path: node.path,
+                content,
             })
         })
         .collect();
@@ -314,7 +349,7 @@ fn build(
     }
     let len = if with_frames {
         let _frames = profile.span("pack_frames");
-        append_packed_frames(file.as_file_mut(), len, source, &entries)?
+        append_packed_frames(file.as_file_mut(), len, source, &entries, profile)?
     } else {
         len
     };
@@ -338,15 +373,17 @@ fn append_packed_frames(
     mut cursor: usize,
     source: &RemoteFs,
     entries: &[Option<Object>],
+    profile: &Profile,
 ) -> anyhow::Result<usize> {
     let mut frames = BTreeMap::<[u8; 32], (ImageFrame, Vec<PackedFile>)>::new();
     for (record, object) in entries.iter().enumerate() {
         let Some(object) = object.as_ref().filter(|o| (1..=65536).contains(&o.size)) else {
             continue;
         };
-        let Some((frame, slot, digest)) = source
-            .client
-            .packed_image_file(&source.digest, &object.path)?
+        let Some((frame, slot, digest)) = object
+            .content
+            .as_ref()
+            .and_then(ObjectContent::packed_frame)
         else {
             continue;
         };
@@ -365,6 +402,9 @@ fn append_packed_frames(
         });
     }
     file.seek(SeekFrom::Start(cursor as u64))?;
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    let mut raw = Vec::new();
+    let mut block = Vec::new();
     for (frame, files) in frames.into_values() {
         let (_, encoded, decoded, count) = frame.descriptor();
         // Every slot must belong to the selected revision before exposing the frame.
@@ -372,18 +412,40 @@ fn append_packed_frames(
         if slots.len() as u64 != count {
             continue;
         }
-        let next = cursor + encoded as usize + files.len() * PACKED_FILE_BYTES;
+        let compressed = source.client.image_frame_bytes(&frame)?;
+        ensure!(
+            compressed.len() == encoded as usize,
+            "incorrect Image Pack frame size"
+        );
+        let bytes = {
+            let _transcode = profile.span("transcode_frames");
+            raw.resize(decoded as usize, 0);
+            ensure!(
+                decoder.decompress_to_buffer(&compressed, raw.as_mut_slice())? == raw.len(),
+                "incorrect decoded Image Pack frame size"
+            );
+            block.resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
+            lz4_flex::block::compress_into(&raw, &mut block)?
+        };
+        let next = cursor + bytes + files.len() * PACKED_FILE_BYTES;
         if next > MAX_BYTES {
             continue;
         }
-        file.write_all(&source.client.image_frame_bytes(&frame)?)?;
+        file.write_all(&block[..bytes])?;
         let frame_offset = cursor as u32;
-        cursor += encoded as usize;
+        cursor += bytes;
+        let block_length = u32::try_from(bytes)? | LZ4_BLOCK;
         for entry in files {
             // Byte 60 of each metadata record is reserved for this descriptor.
             let record_field = 16 + entry.record * RECORD_BYTES + 60;
             file.write_all_at(&(cursor as u32).to_le_bytes(), record_field as u64)?;
-            for value in [frame_offset, encoded, decoded, entry.slot, count as u32] {
+            for value in [
+                frame_offset,
+                block_length,
+                decoded,
+                entry.slot,
+                count as u32,
+            ] {
                 file.write_all(&value.to_le_bytes())?;
             }
             file.write_all(&entry.digest)?;

@@ -415,15 +415,32 @@ impl CacheClient {
         Ok(bytes)
     }
 
-    pub(super) fn packed_image_file(
+    pub(super) fn local_image(
         &self,
-        image: &str,
-        path: &[u8],
-    ) -> anyhow::Result<Option<(super::portable::ImageFrame, u32, [u8; 32])>> {
+        digest: &str,
+    ) -> anyhow::Result<Option<super::portable::LocalImage>> {
+        match &self.transport {
+            CacheTransport::Objects(cache) if self.is_local_pool() => {
+                cache.local_image(digest).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn read_local_object(
+        &self,
+        image: &super::portable::LocalImage,
+        content: &super::portable::ObjectContent,
+        size: u64,
+        offset: u64,
+        length: u32,
+        sink: &mut dyn std::io::Write,
+    ) -> anyhow::Result<()> {
         let CacheTransport::Objects(cache) = &self.transport else {
-            return Ok(None);
+            bail!("local image read requires an in-process cache");
         };
-        cache.packed_image_file(image, path)
+        cache.read_content(image, content, size, offset, length, sink)?;
+        Ok(())
     }
 
     pub(super) fn image_frame_bytes(

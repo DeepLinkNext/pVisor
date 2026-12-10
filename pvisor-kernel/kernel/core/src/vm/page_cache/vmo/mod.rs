@@ -482,6 +482,33 @@ impl Vmo {
         true
     }
 
+    /// Reclaims the registered frame of a read-only backend, including an
+    /// abandoned, uninitialized frame after a failed read.
+    pub(crate) fn reclaim_immutable_page(&self, idx: usize, paddr: usize) -> bool {
+        let Some(mut mappings) = self.rmap.try_lock() else {
+            return false;
+        };
+        let page = {
+            let mut pages = self.pages.lock();
+            let mut slot = pages.cursor_mut(idx as u64);
+            let Some(page) = slot.load() else { return true };
+            if page.paddr() != paddr {
+                return true;
+            }
+            let Some(locked) = page.clone().try_lock() else {
+                return false;
+            };
+            if locked.state().is_dirty() {
+                return false;
+            }
+            slot.remove();
+            locked
+        };
+        mappings.unmap_frame(idx * PAGE_SIZE, paddr);
+        drop(page);
+        true
+    }
+
     /// Counts populated slots (including uninitialized pages) up to a retention limit.
     pub(crate) fn resident_pages_up_to(&self, limit: usize) -> usize {
         let pages = self.pages.lock();
@@ -599,8 +626,10 @@ impl Vmo {
         let page_idx_range = get_page_idx_range(&range);
         let mut current_idx = page_idx_range.start;
         let mut page_offset = offset % PAGE_SIZE;
-        let mut page_batch =
-            Vec::with_capacity(min(page_idx_range.len(), Self::PAGE_BATCH_CAPACITY));
+        let mut page_batch = Vec::new();
+        page_batch
+            .try_reserve_exact(min(page_idx_range.len(), Self::PAGE_BATCH_CAPACITY))
+            .map_err(|_| Errno::ENOMEM)?;
 
         while current_idx < page_idx_range.end {
             self.collect_pages(
@@ -1104,7 +1133,10 @@ impl<'a> BackedVmo<'a> {
 
     /// Fill only adjacent absent pages inside the caller's bounded read batch.
     fn fill_missing_read_pages(&self, range: Range<usize>) -> Result<()> {
-        let mut pending = Vec::with_capacity(range.len());
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(range.len())
+            .map_err(|_| Errno::ENOMEM)?;
         {
             let mut pages = self.pages.lock();
             if range.end > self.size().div_ceil(PAGE_SIZE) {

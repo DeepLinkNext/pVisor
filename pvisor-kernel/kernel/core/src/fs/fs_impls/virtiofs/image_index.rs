@@ -2,15 +2,14 @@
 
 //! Read-only metadata of the pinned Image Pack mounted as the rootfs lower.
 
-use core::{num::NonZeroUsize, ops::Range, time::Duration};
+use core::{ops::Range, time::Duration};
 
 use device_id::DeviceId;
-use lru::LruCache;
+use hashbrown::HashMap;
 use ostd::{
     io::IoMem,
     mm::{CachePolicy, VmIo},
 };
-use ruzstd::{decoding::StreamingDecoder, io::Read};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -20,6 +19,7 @@ use crate::{
         vfs::inode::Metadata,
     },
     prelude::*,
+    vm::page_cache::Vmo,
 };
 
 pub(super) const TAG: &str = "pvisor-root-lower";
@@ -32,7 +32,8 @@ const DIRENT_BYTES: usize = 12;
 const PACKED_FILE_BYTES: usize = 52;
 const MAX_FRAME_RAW: usize = 64 * 1024 + 8192;
 const MAX_FRAME_ENCODED: usize = MAX_FRAME_RAW + 4096;
-const CACHED_FRAMES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+const CACHED_FRAMES: usize = 32;
+const LZ4_BLOCK: u32 = 1 << 31;
 
 // Format emitted by pvisor/src/image/cache/direct/guest_image.rs.
 pub(super) struct ImageIndex {
@@ -41,15 +42,87 @@ pub(super) struct ImageIndex {
     dirents: usize,
     strings: usize,
     len: usize,
-    buffered_from_frames: bool,
-    frames: Mutex<LruCache<usize, Arc<DecodedFrame>>>,
+    frames: RwMutex<FrameCache>,
+    clean: Mutex<ImagePages>,
 }
 
+type FrameKey = (usize, usize, usize);
+type FrameLoad = Mutex<Option<Result<Arc<DecodedFrame>>>>;
+
+struct FrameCache {
+    decoded: VecDeque<(FrameKey, Arc<DecodedFrame>)>,
+    loading: HashMap<FrameKey, Arc<FrameLoad>>,
+    input: Vec<u8>,
+}
+
+impl FrameCache {
+    fn get(&self, key: FrameKey) -> Option<Arc<DecodedFrame>> {
+        self.decoded
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, frame)| frame.clone())
+    }
+}
+
+pub(super) struct CachedImagePage {
+    pub(super) index: usize,
+    pub(super) paddr: usize,
+}
+
+struct ImagePages {
+    budget: usize,
+    free_reserve: usize,
+    pages: VecDeque<(Weak<Vmo>, CachedImagePage)>,
+}
+
+impl ImagePages {
+    fn remember(
+        &mut self,
+        vmo: &Weak<Vmo>,
+        entries: impl ExactSizeIterator<Item = CachedImagePage>,
+    ) -> Result<()> {
+        let count = entries.len();
+        let deficit = self
+            .free_reserve
+            .saturating_sub(osdk_frame_allocator::load_total_free_size());
+        let target = (self.pages.len() + count)
+            .saturating_sub(deficit.div_ceil(PAGE_SIZE))
+            .clamp(count, self.budget.max(count));
+        let mut attempts = self.pages.len();
+        while self.pages.len() + count > target && attempts != 0 {
+            let (owner, page) = self.pages.pop_front().unwrap();
+            if owner
+                .upgrade()
+                .is_some_and(|vmo| !vmo.reclaim_immutable_page(page.index, page.paddr))
+            {
+                self.pages.push_back((owner, page));
+            }
+            attempts -= 1;
+        }
+        if self.pages.len() + count > self.budget {
+            return_errno!(Errno::ENOMEM);
+        }
+        self.pages.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+        self.pages.extend(entries.map(|page| (vmo.clone(), page)));
+        Ok(())
+    }
+}
+
+pub(super) struct PackedDescriptor {
+    offset: usize,
+    encoded: usize,
+    decoded: usize,
+    slot: usize,
+    count: usize,
+    digest: [u8; 32],
+}
+
+#[derive(Default)]
 struct DecodedFrame {
     raw: Vec<u8>,
     payload: usize,
     offsets: Vec<u32>,
-    digests: Mutex<Vec<Option<[u8; 32]>>>,
+    digests: Vec<spin::Once<[u8; 32]>>,
 }
 
 pub(super) struct PackedFile {
@@ -64,58 +137,59 @@ impl PackedFile {
 }
 
 impl DecodedFrame {
-    fn decode(encoded: &[u8], decoded: usize) -> Result<Self> {
-        validate_frame_header(encoded, decoded)?;
-        let mut decoder = StreamingDecoder::new(encoded).map_err(|_| Errno::EIO)?;
-        let mut raw = vec![0; decoded];
-        decoder.read_exact(&mut raw).map_err(|_| Errno::EIO)?;
-        if decoder.read(&mut [0]).map_err(|_| Errno::EIO)? != 0 || !decoder.into_inner().is_empty()
+    fn decode(&mut self, encoded: &[u8], decoded: usize) -> Result<()> {
+        resize_buffer(&mut self.raw, decoded)?;
+        if lz4_flex::block::decompress_into(encoded, &mut self.raw).map_err(|_| Errno::EIO)?
+            != decoded
         {
             return_errno!(Errno::EIO);
         }
-        // The authenticated Image Pack Data::Slots frame encodes variant 0,
-        // its offsets vector and a final byte vector.
+
+        // An Image Pack Slots frame is a variant, a vector of offsets and a byte vector.
         let config = bincode::config::standard().with_limit::<MAX_FRAME_RAW>();
-        let ((variant, offsets, bytes), consumed): ((u32, Vec<u32>, &[u8]), usize) =
-            bincode::borrow_decode_from_slice(&raw, config).map_err(|_| Errno::EIO)?;
-        if variant != 0
-            || consumed != raw.len()
-            || offsets.len() < 2
-            || offsets.len() > 1025
-            || offsets.first() != Some(&0)
-            || offsets.last().copied() != Some(bytes.len() as u32)
-            || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+        let mut wire = self.raw.as_slice();
+        let (variant, consumed) =
+            bincode::decode_from_slice::<u32, _>(wire, config).map_err(|_| Errno::EIO)?;
+        wire = &wire[consumed..];
+        let (count, consumed) =
+            bincode::decode_from_slice::<u64, _>(wire, config).map_err(|_| Errno::EIO)?;
+        wire = &wire[consumed..];
+        if variant != 0 || !(2..=1025).contains(&count) {
+            return_errno!(Errno::EIO);
+        }
+        let count = count as usize;
+        self.offsets.clear();
+        self.offsets.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+        for _ in 0..count {
+            let (offset, consumed) =
+                bincode::decode_from_slice::<u32, _>(wire, config).map_err(|_| Errno::EIO)?;
+            self.offsets.push(offset);
+            wire = &wire[consumed..];
+        }
+        let (bytes, consumed) =
+            bincode::borrow_decode_from_slice::<&[u8], _>(wire, config).map_err(|_| Errno::EIO)?;
+        if consumed != wire.len()
+            || self.offsets.first() != Some(&0)
+            || self.offsets.last().copied() != Some(bytes.len() as u32)
+            || self.offsets.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return_errno!(Errno::EIO);
         }
-        let payload = raw.len() - bytes.len();
-        let digests = Mutex::new(vec![None; offsets.len() - 1]);
-        Ok(Self {
-            raw,
-            payload,
-            offsets,
-            digests,
-        })
+        self.payload = self.raw.len() - bytes.len();
+        self.digests.clear();
+        self.digests
+            .try_reserve(count - 1)
+            .map_err(|_| Errno::ENOMEM)?;
+        self.digests.resize_with(count - 1, spin::Once::new);
+        Ok(())
     }
 }
 
-fn validate_frame_header(bytes: &[u8], decoded: usize) -> Result<()> {
-    let Some((&descriptor, fields)) = bytes
-        .strip_prefix(b"\x28\xb5\x2f\xfd")
-        .and_then(<[_]>::split_first)
-    else {
-        return_errno!(Errno::EIO);
-    };
-    // Single-segment frames without a dictionary have a window equal to the content size.
-    if descriptor & 0x23 != 0x20 {
-        return_errno!(Errno::EIO);
-    }
-    let size_bytes = 1usize << (descriptor >> 6);
-    let mut size = [0; 8];
-    size[..size_bytes].copy_from_slice(fields.get(..size_bytes).ok_or(Errno::EIO)?);
-    if u64::from_le_bytes(size) + if size_bytes == 2 { 256 } else { 0 } != decoded as u64 {
-        return_errno!(Errno::EIO);
-    }
+fn resize_buffer(buffer: &mut Vec<u8>, length: usize) -> Result<()> {
+    buffer
+        .try_reserve_exact(length.saturating_sub(buffer.len()))
+        .map_err(|_| Errno::ENOMEM)?;
+    buffer.resize(length, 0);
     Ok(())
 }
 
@@ -155,7 +229,6 @@ impl ImageIndex {
             .kernel_cmdline
             .split_ascii_whitespace()
             .take_while(|arg| *arg != "--");
-        let buffered_from_frames = !args.clone().any(|arg| arg == "pvisor_image_page_cache=1");
         let Some(len) = args.find_map(|arg| arg.strip_prefix("pvisor_image_index=")) else {
             return Ok(None);
         };
@@ -175,14 +248,27 @@ impl ImageIndex {
         if nodes == 0 || strings > len {
             return_errno!(Errno::EIO);
         }
+        let mut decoded = VecDeque::new();
+        decoded
+            .try_reserve_exact(CACHED_FRAMES)
+            .map_err(|_| Errno::ENOMEM)?;
         let image = Self {
             memory,
             nodes,
             dirents,
             strings,
             len,
-            buffered_from_frames,
-            frames: Mutex::new(LruCache::new(CACHED_FRAMES)),
+            frames: RwMutex::new(FrameCache {
+                decoded,
+                loading: HashMap::new(),
+                input: Vec::new(),
+            }),
+            clean: Mutex::new(ImagePages {
+                // Leave room for application memory and contiguous kernel allocations.
+                budget: crate::vm::mem_total() / 8 / PAGE_SIZE,
+                free_reserve: crate::vm::mem_total() / 16,
+                pages: VecDeque::new(),
+            }),
         };
         if image.record(1)?.type_()? != InodeType::Dir {
             return_errno!(Errno::EIO);
@@ -194,26 +280,7 @@ impl ImageIndex {
         self.nodes
     }
 
-    pub(super) fn read_packed_at(
-        &self,
-        id: u64,
-        offset: usize,
-        writer: &mut VmWriter,
-    ) -> Result<Option<usize>> {
-        if !self.buffered_from_frames {
-            return Ok(None);
-        }
-        let Some(file) = self.packed_file(id)? else {
-            return Ok(None);
-        };
-        let bytes = file.bytes().get(offset..).unwrap_or_default();
-        match VmReader::from(bytes).to_fallible().read_fallible(writer) {
-            Ok(n) | Err((_, n @ 1..)) => Ok(Some(n)),
-            Err((err, _)) => Err(err.into()),
-        }
-    }
-
-    pub(super) fn packed_file(&self, id: u64) -> Result<Option<PackedFile>> {
+    pub(super) fn packed_descriptor(&self, id: u64) -> Result<Option<Box<PackedDescriptor>>> {
         let record = self.record(id)?;
         let descriptor = record.word(60) as usize;
         if descriptor == 0 {
@@ -228,7 +295,11 @@ impl ImageIndex {
         let mut wire = [0; PACKED_FILE_BYTES];
         self.memory.read_bytes(descriptor, &mut wire)?;
         let offset = word(&wire, 0) as usize;
-        let encoded = word(&wire, 4) as usize;
+        let length = word(&wire, 4);
+        if length & LZ4_BLOCK == 0 {
+            return Ok(None);
+        }
+        let encoded = (length & !LZ4_BLOCK) as usize;
         let decoded = word(&wire, 8) as usize;
         let slot = word(&wire, 12) as usize;
         let count = word(&wire, 16) as usize;
@@ -241,32 +312,100 @@ impl ImageIndex {
         {
             return_errno!(Errno::EIO);
         }
-        let cached = self.frames.lock().get(&offset).cloned();
-        let frame = if let Some(cached) = cached {
-            cached
-        } else {
-            let mut bytes = vec![0; encoded];
-            self.memory.read_bytes(offset, &mut bytes)?;
-            let frame = Arc::new(DecodedFrame::decode(&bytes, decoded)?);
-            self.frames.lock().put(offset, frame.clone());
-            frame
-        };
-        if frame.offsets.len() != count + 1 || frame.raw.len() != decoded {
+        let packed = Box::try_new(PackedDescriptor {
+            offset,
+            encoded,
+            decoded,
+            slot,
+            count,
+            digest: wire[20..].try_into().unwrap(),
+        })
+        .map_err(|_| Errno::ENOMEM)?;
+        Ok(Some(packed))
+    }
+
+    pub(super) fn remember_pages(
+        &self,
+        vmo: &Weak<Vmo>,
+        pages: impl ExactSizeIterator<Item = CachedImagePage>,
+    ) -> Result<()> {
+        self.clean.lock().remember(vmo, pages)
+    }
+
+    pub(super) fn packed_file(
+        &self,
+        descriptor: &PackedDescriptor,
+        size: usize,
+    ) -> Result<PackedFile> {
+        let frame = self.decoded_frame(descriptor)?;
+        if frame.offsets.len() != descriptor.count + 1 || frame.raw.len() != descriptor.decoded {
             return_errno!(Errno::EIO);
         }
+        let slot = descriptor.slot;
         let range = frame.payload + frame.offsets[slot] as usize
             ..frame.payload + frame.offsets[slot + 1] as usize;
-        if range.len() as u64 != record.wide(0) {
+        if range.len() != size {
             return_errno!(Errno::EIO);
         }
-        let digest = {
-            let mut digests = frame.digests.lock();
-            *digests[slot].get_or_insert_with(|| Sha256::digest(&frame.raw[range.clone()]).into())
+        let digest =
+            frame.digests[slot].call_once(|| Sha256::digest(&frame.raw[range.clone()]).into());
+        if *digest != descriptor.digest {
+            return_errno!(Errno::EIO);
+        }
+        Ok(PackedFile { frame, range })
+    }
+
+    fn decoded_frame(&self, descriptor: &PackedDescriptor) -> Result<Arc<DecodedFrame>> {
+        let key = (descriptor.offset, descriptor.encoded, descriptor.decoded);
+        if let Some(frame) = self.frames.read().get(key) {
+            return Ok(frame);
+        }
+        let load = {
+            let mut frames = self.frames.write();
+            if let Some(frame) = frames.get(key) {
+                return Ok(frame);
+            }
+            if let Some(load) = frames.loading.get(&key) {
+                load.clone()
+            } else {
+                frames.loading.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                let load = Arc::try_new(Mutex::new(None)).map_err(|_| Errno::ENOMEM)?;
+                frames.loading.insert(key, load.clone());
+                load
+            }
         };
-        if digest[..] != wire[20..] {
-            return_errno!(Errno::EIO);
+        let mut result = load.lock();
+        if let Some(result) = result.as_ref() {
+            return result.clone();
         }
-        Ok(Some(PackedFile { frame, range }))
+        let (mut input, reusable) = {
+            let mut frames = self.frames.write();
+            let recycled = (frames.decoded.len() == CACHED_FRAMES)
+                .then(|| frames.decoded.pop_front().unwrap().1);
+            (core::mem::take(&mut frames.input), recycled)
+        };
+        let decoded: Result<_> = (|| {
+            resize_buffer(&mut input, descriptor.encoded)?;
+            self.memory.read_bytes(descriptor.offset, &mut input)?;
+            let mut frame = reusable
+                .and_then(|frame| Arc::try_unwrap(frame).ok())
+                .unwrap_or_default();
+            frame.decode(&input, descriptor.decoded)?;
+            Ok(Arc::try_new(frame).map_err(|_| Errno::ENOMEM)?)
+        })();
+        *result = Some(decoded.clone());
+        let mut frames = self.frames.write();
+        if input.capacity() > frames.input.capacity() {
+            frames.input = input;
+        }
+        if let Ok(frame) = &decoded {
+            if frames.decoded.len() == CACHED_FRAMES {
+                frames.decoded.pop_front();
+            }
+            frames.decoded.push_back((key, frame.clone()));
+        }
+        frames.loading.remove(&key);
+        decoded
     }
 
     fn record(&self, id: u64) -> Result<Record> {

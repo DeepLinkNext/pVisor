@@ -100,7 +100,7 @@ impl VmoOptions {
             ..
         } = self;
         let vmo = alloc_vmo(size, flags, backend)?;
-        Ok(Arc::new(vmo))
+        Arc::try_new(vmo).map_err(|_| Errno::ENOMEM.into())
     }
 }
 

@@ -1,5 +1,8 @@
 //! Shared lazy image metadata and verified content, independent of transport.
-use super::{CacheClient, MAX_READ, Request as CacheRequest, Response, hash};
+use super::{
+    CacheClient, MAX_READ, Request as CacheRequest, Response, hash,
+    portable::{LocalImage, ObjectContent},
+};
 use anyhow::{Context, ensure};
 use fs2::FileExt;
 use pvisor_overlay_core::backend::{FileAttr, FileType};
@@ -21,6 +24,12 @@ pub(super) struct Node {
     pub(super) target: Option<Vec<u8>>,
     pub(super) override_stat: Vec<u8>,
     pub(super) cache: PathBuf,
+}
+
+pub(super) struct GuestChild {
+    pub(super) name: OsString,
+    pub(super) node: Node,
+    pub(super) content: Option<ObjectContent>,
 }
 
 // File identity is the outer key; 1 MiB block indices only have meaning within it.
@@ -757,10 +766,34 @@ impl RemoteFs {
         &mut self,
         node: &Node,
         limit: usize,
-    ) -> anyhow::Result<Option<Vec<(OsString, Node)>>> {
+        local: Option<&LocalImage>,
+    ) -> anyhow::Result<Option<Vec<GuestChild>>> {
+        if let Some(local) = local {
+            let Some(children) = local.children(&node.path, limit)? else {
+                return Ok(None);
+            };
+            let mut entries = Vec::with_capacity(children.len());
+            for child in children {
+                let mut path = node.path.clone();
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(&child.name);
+                entries.push(GuestChild {
+                    name: OsString::from_vec(child.name),
+                    node: self.make_node(path, child.metadata, false)?,
+                    content: child.content,
+                });
+            }
+            return Ok(Some(entries));
+        }
         let directory = node.attr.ino;
         self.nodes.entry(directory).or_insert_with(|| node.clone());
-        self.collect_directory(directory, limit, |node, name| (name, node))
+        self.collect_directory(directory, limit, |node, name| GuestChild {
+            name,
+            node,
+            content: None,
+        })
     }
 
     pub(super) fn directory_attributes(
@@ -930,6 +963,7 @@ impl ContentReader {
             offset,
             size,
             sink,
+            None,
         )
     }
 
@@ -939,6 +973,7 @@ impl ContentReader {
         offset: u64,
         size: u32,
         sink: &mut dyn std::io::Write,
+        local: Option<(&LocalImage, &ObjectContent)>,
     ) -> anyhow::Result<usize> {
         let end = offset.saturating_add(u64::from(size)).min(object.size);
         let mut cursor = offset;
@@ -954,11 +989,22 @@ impl ContentReader {
             }
             if self.client.is_local_pool() {
                 let length = (end - cursor).min(u64::from(MAX_READ)) as u32;
-                let bytes =
-                    self.client
-                        .read_local_pool(&self.digest, object.path, cursor, length)?;
-                ensure!(bytes.len() == length as usize, "short verified image range");
-                sink.write_all(&bytes)?;
+                if let Some((image, content)) = local {
+                    self.client.read_local_object(
+                        image,
+                        content,
+                        object.size,
+                        cursor,
+                        length,
+                        sink,
+                    )?;
+                } else {
+                    let bytes =
+                        self.client
+                            .read_local_pool(&self.digest, object.path, cursor, length)?;
+                    ensure!(bytes.len() == length as usize, "short verified image range");
+                    sink.write_all(&bytes)?;
+                }
                 cursor += u64::from(length);
                 continue;
             }

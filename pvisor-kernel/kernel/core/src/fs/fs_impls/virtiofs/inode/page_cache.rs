@@ -13,10 +13,13 @@ use aster_virtio::device::filesystem::{
     pool::{FuseReplyBuf, FuseReplyBufs, FuseRequestBuf, FuseRequestBufs},
 };
 use io_util::batch::IoBatch;
-use ostd::mm::{Segment, io::util::HasVmReaderWriter};
+use ostd::mm::{HasPaddr, Segment, io::util::HasVmReaderWriter};
 use smallvec::SmallVec;
 
-use super::{super::open_handle::VirtioFsOpenHandle, VirtioFsInode};
+use super::{
+    super::{image_index::CachedImagePage, open_handle::VirtioFsOpenHandle},
+    VirtioFsInode,
+};
 use crate::{
     fs::file::AccessMode,
     prelude::*,
@@ -62,6 +65,7 @@ impl PageCacheBackend for VirtioFsInode {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         validate_page_range(idx, 1, self.size())?;
+        self.remember_image_pages(idx, core::iter::once(&locked_page))?;
         if let Some(file) = self.packed_image_file()? {
             fill_packed_page(file.bytes(), idx, locked_page);
             return Ok(());
@@ -80,9 +84,16 @@ impl PageCacheBackend for VirtioFsInode {
     fn read_pages_async(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
         let start_idx = pages.start_idx();
         validate_page_range(start_idx, pages.len(), self.size())?;
-        if let Some(file) = self.packed_image_file()? {
-            for (offset, page) in pages.enumerate() {
-                fill_packed_page(file.bytes(), start_idx + offset, page);
+        if self.packed.is_some() {
+            while pages.len() != 0 {
+                let first = pages.start_idx();
+                let mut batch = SmallVec::<[_; 16]>::new();
+                batch.extend((&mut pages).take(batch.inline_size()));
+                self.remember_image_pages(first, batch.iter())?;
+                let file = self.packed_image_file()?.ok_or(Errno::EIO)?;
+                for (offset, page) in batch.into_iter().enumerate() {
+                    fill_packed_page(file.bytes(), first + offset, page);
+                }
             }
             return Ok(());
         }
@@ -104,6 +115,7 @@ impl PageCacheBackend for VirtioFsInode {
                 chunk.push(locked_page)?;
             }
 
+            self.remember_image_pages(chunk_start, chunk.pages.iter())?;
             let read_req = handle.request(read_offset, read_len);
             submit_read_chunk(&session, nodeid, handle.clone(), read_req, chunk, io_batch)?;
         }
@@ -262,11 +274,34 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
+    fn remember_image_pages<'a>(
+        &self,
+        first: usize,
+        pages: impl ExactSizeIterator<Item = &'a LockedCachePage>,
+    ) -> Result<()> {
+        let Some(vmo) = self.image_vmo.get() else {
+            return Ok(());
+        };
+        let fs = self.fs_ref();
+        let image = fs.image().ok_or(Errno::EIO)?;
+        image.remember_pages(
+            vmo,
+            pages.enumerate().map(|(offset, page)| CachedImagePage {
+                index: first + offset,
+                paddr: page.paddr(),
+            }),
+        )
+    }
+
     fn packed_image_file(&self) -> Result<Option<super::super::image_index::PackedFile>> {
-        match self.fs_ref().image() {
-            Some(image) => image.packed_file(self.nodeid().as_u64()),
-            None => Ok(None),
-        }
+        let Some(packed) = &self.packed else {
+            return Ok(None);
+        };
+        self.fs_ref()
+            .image()
+            .ok_or(Errno::EIO)?
+            .packed_file(packed, self.size())
+            .map(Some)
     }
 
     pub(super) fn try_read_image_batch(&self) {

@@ -42,7 +42,6 @@ fn main() -> io::Result<()> {
         "vfs-control" => "/stage",
         "rootfs-wal"
         | "rootfs-wal-blobs"
-        | "rootfs-wal-blobs-page-cache"
         | "rootfs-control"
         | "rootfs-wal-legacy"
         | "rootfs-wal-unbatched"
@@ -61,18 +60,8 @@ fn main() -> io::Result<()> {
             );
             assert_eq!(
                 mapped,
-                matches!(
-                    arm.as_str(),
-                    "rootfs-wal" | "rootfs-wal-blobs" | "rootfs-wal-blobs-page-cache"
-                ),
+                matches!(arm.as_str(), "rootfs-wal" | "rootfs-wal-blobs"),
                 "unexpected image lower: {cmdline}"
-            );
-            assert_eq!(
-                cmdline
-                    .split_ascii_whitespace()
-                    .any(|word| word == "pvisor_image_page_cache=1"),
-                arm == "rootfs-wal-blobs-page-cache",
-                "unexpected buffered image reads: {cmdline}"
             );
             "/repo"
         }
@@ -119,7 +108,18 @@ fn main() -> io::Result<()> {
         println!("SINGLE {}", data.len());
         return Ok(());
     }
-    assert_eq!(operation, "scan");
+    let passes = match operation.as_str() {
+        "scan" => 1,
+        "scan-twice" => 2,
+        _ => return Err(io::Error::other("unexpected scan operation")),
+    };
+    for _ in 0..passes {
+        timed_scan()?;
+    }
+    Ok(())
+}
+
+fn timed_scan() -> io::Result<()> {
     #[cfg(scan_libc_profile)]
     unsafe {
         scan_profile_begin()

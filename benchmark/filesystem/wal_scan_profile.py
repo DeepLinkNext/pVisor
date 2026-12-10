@@ -21,7 +21,6 @@ with (out / "trials.tsv").open() as stream:
 
 mapped_arm = "rootfs-wal"
 blob_arm = "rootfs-wal-blobs"
-blob_pages_arm = "rootfs-wal-blobs-page-cache"
 legacy_arm = "rootfs-wal-legacy"
 legacy_dir = "rootfs-wal-dir-legacy"
 unbatched = "rootfs-wal-unbatched"
@@ -119,7 +118,7 @@ def capture(block, arm, mode, host=False):
 
 guest = []
 mapped = []
-blobs = {arm: [] for arm in (blob_arm, blob_pages_arm)}
+blobs = []
 legacy = {arm: [] for arm in (legacy_arm, legacy_dir, unbatched)}
 phase_orders = list(itertools.permutations(("native", mapped_arm, legacy_dir)))
 mapped_orders = list(itertools.permutations(("phases-idle", "phases-walk", "phases")))
@@ -142,15 +141,14 @@ for i in range(12):
     guest.append(phase_block)
     mapped.append(mapped_block)
     modes = ("walk", "scan") if i % 2 == 0 else ("scan", "walk")
-    for arm in blobs if i % 2 == 0 else reversed(blobs):
-        block = {}
-        for mode in modes:
-            phase, block[mode] = capture(
-                i, arm, "phases" if mode == "scan" else "phases-walk", host=True
-            )
-            if mode == "scan":
-                phase_block[arm] = phase
-        blobs[arm].append(block)
+    blob_block = {}
+    for mode in modes:
+        phase, blob_block[mode] = capture(
+            i, blob_arm, "phases" if mode == "scan" else "phases-walk", host=True
+        )
+        if mode == "scan":
+            phase_block[blob_arm] = phase
+    blobs.append(blob_block)
     for arm in legacy_orders[i % len(legacy_orders)]:
         legacy[arm].append(
             {
@@ -177,7 +175,7 @@ for key in ("directory", "open", "stat", "read", "read_cpu", "close", "other", "
         f"{median(w - n for n, w in zip(native, wal, strict=True)):.2f} |"
     )
 
-for block in (*mapped, *blobs[blob_arm], *blobs[blob_pages_arm]):
+for block in (*mapped, *blobs):
     for counters in block.values():
         assert all(counters[op, "calls"] == 0 for op in (*metadata, "OPEN", "RELEASE")), counters
         assert counters["READ_IMAGE_BATCH", "calls"] == 0, counters
@@ -203,7 +201,7 @@ print("\n### Mapped blobs and object reads")
 print("Each scan uses a fresh VM. Subtract the matching directory walk to exclude startup reads.")
 print("| Arm | Full VM READ | Scan READ | Scan object bytes |")
 print("|---|---:|---:|---:|")
-for arm, blocks in ((mapped_arm, mapped), *blobs.items()):
+for arm, blocks in ((mapped_arm, mapped), (blob_arm, blobs)):
     full = median(b["scan"]["READ", "calls"] for b in blocks)
     requests = median(b["scan"]["READ", "calls"] - b["walk"]["READ", "calls"] for b in blocks)
     size = median(
@@ -212,7 +210,7 @@ for arm, blocks in ((mapped_arm, mapped), *blobs.items()):
         for b in blocks
     )
     print(f"| {arm} | {full:g} | {requests:g} | {size:g} |")
-for off, on in zip(mapped, blobs[blob_arm], strict=True):
+for off, on in zip(mapped, blobs, strict=True):
     for op, stat in (("READ", "calls"), ("image_object_read_bytes", "units")):
         assert (
             0
@@ -220,17 +218,14 @@ for off, on in zip(mapped, blobs[blob_arm], strict=True):
             < (off["scan"][op, stat] - off["walk"][op, stat])
         ), (op, stat, off, on)
 
-print("\n### Buffered read from decoded frames")
-print("| Guest phase | Native ext4 ms | Blob page cache ms | Blob direct ms | Paired savings ms |")
-print("|---|---:|---:|---:|---:|")
+print("\n### Mapped blobs with inode page cache")
+print("| Guest phase | Native ext4 ms | Mapped blobs ms | Paired gap ms |")
+print("|---|---:|---:|---:|")
 for key in ("directory", "open", "stat", "read", "read_cpu", "close", "other", "total"):
     ext4 = [block["native"][key][1] / 1e6 for block in guest]
-    pages = [block[blob_pages_arm][key][1] / 1e6 for block in guest]
-    direct = [block[blob_arm][key][1] / 1e6 for block in guest]
-    savings = median(p - d for p, d in zip(pages, direct, strict=True))
-    print(
-        f"| {key} | {median(ext4):.2f} | {median(pages):.2f} | {median(direct):.2f} | {savings:+.2f} |"
-    )
+    blob = [block[blob_arm][key][1] / 1e6 for block in guest]
+    gap = median(b - n for n, b in zip(ext4, blob, strict=True))
+    print(f"| {key} | {median(ext4):.2f} | {median(blob):.2f} | {gap:+.2f} |")
 
 print("\n### Mapped read latency")
 print("READ spans include image object lookup, data retrieval and copying into the reply.")

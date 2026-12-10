@@ -38,6 +38,7 @@ pub(super) use metadata::metadata_from_attr;
 use super::{
     file::{CachePolicy, VirtioFsFile},
     fs::VirtioFs,
+    image_index::PackedDescriptor,
     open_handle::{OpenHandles, VirtioFsOpenHandle},
     valid_until,
     wal_stage::WalPages,
@@ -71,6 +72,8 @@ pub(super) struct VirtioFsInode {
     type_: InodeType,
     lookup_count: LookupCount,
     public_image_file: bool,
+    packed: Option<Box<PackedDescriptor>>,
+    image_vmo: spin::Once<Weak<Vmo>>,
     /// The size of this inode.
     ///
     /// This field is intentionally kept outside `inner` to avoid deadlocks.
@@ -135,6 +138,7 @@ impl VirtioFsInode {
             Duration::MAX,
             valid_until(root_attr.attr_valid(), root_attr.attr_valid_nsec()),
             attr_version,
+            None,
         )
     }
 
@@ -149,6 +153,7 @@ impl VirtioFsInode {
             valid_until(entry_reply.entry_valid(), entry_reply.entry_valid_nsec()),
             valid_until(entry_reply.attr_valid(), entry_reply.attr_valid_nsec()),
             fs.session().bump_attr_version(),
+            None,
         )
     }
 
@@ -156,6 +161,7 @@ impl VirtioFsInode {
         metadata: Metadata,
         fs: Weak<VirtioFs>,
         version: AttrVersion,
+        packed: Option<Box<PackedDescriptor>>,
     ) -> Arc<Self> {
         Self::new(
             FuseNodeId::new(metadata.ino),
@@ -166,6 +172,7 @@ impl VirtioFsInode {
             Duration::MAX,
             Duration::MAX,
             version,
+            packed,
         )
     }
 
@@ -178,6 +185,7 @@ impl VirtioFsInode {
         entry_valid_until: Duration,
         attr_valid_until: Duration,
         attr_version: AttrVersion,
+        packed: Option<Box<PackedDescriptor>>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
             nodeid,
@@ -185,6 +193,8 @@ impl VirtioFsInode {
             type_: metadata.type_,
             lookup_count: LookupCount::initial(),
             public_image_file,
+            packed,
+            image_vmo: spin::Once::new(),
             size: AtomicUsize::new(metadata.size),
             inner: RwMutex::new(InodeInner {
                 page_cache: None,
@@ -221,8 +231,12 @@ impl VirtioFsInode {
 
     fn ensure_page_cache<'a>(&self, inner: &'a mut InodeInner) -> Result<&'a mut InodePages> {
         if inner.page_cache.is_none() {
+            let pages = PageCache::new_with_backend(self.size(), self.weak_self.clone())?;
+            if self.fs_ref().image().is_some() {
+                self.image_vmo.call_once(|| Arc::downgrade(pages.as_vmo()));
+            }
             inner.page_cache = Some(InodePages {
-                pages: PageCache::new_with_backend(self.size(), self.weak_self.clone())?,
+                pages,
                 exposed: false,
             });
         }
@@ -643,6 +657,11 @@ impl Inode for VirtioFsInode {
                     metadata,
                     Arc::downgrade(&fs),
                     fs.session().bump_attr_version(),
+                    if metadata.type_ == InodeType::File {
+                        image.packed_descriptor(id)?
+                    } else {
+                        None
+                    },
                 ))
             })?;
             let metadata = inode.cached_metadata();
@@ -1052,12 +1071,9 @@ impl FileOps for VirtioFsInode {
             );
         }
 
-        if let Some(image) = self.fs_ref().image() {
+        if self.fs_ref().image().is_some() {
             if offset >= self.size() || writer.avail() == 0 {
                 return Ok(0);
-            }
-            if let Some(n) = image.read_packed_at(self.ino(), offset, writer)? {
-                return Ok(n);
             }
             return self.read_inode_pages(offset, core::slice::from_mut(writer));
         }
