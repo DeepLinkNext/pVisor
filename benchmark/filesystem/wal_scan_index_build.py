@@ -79,14 +79,10 @@ with (output / "index-build.tsv").open("w") as stream:
 print("### First host generation of the mapped image artifact")
 print("Eight paired blocks with a warm Image Pack and a missing mapping artifact.")
 print("Generation includes index construction, file sync and publication. The guest exits at IDLE.")
-print(
-    "| Arm | Generation ms | Zstd frame mapping ms | Mapped bytes | CLI wall ms |"
-)
+print("| Arm | Generation ms | Zstd frame mapping ms | Mapped bytes | CLI wall ms |")
 print("|---|---:|---:|---:|---:|")
 for arm, rows in samples.items():
-    generation, packed, mapped, wall = [
-        median(column) for column in zip(*rows, strict=True)
-    ]
+    generation, packed, mapped, wall = [median(column) for column in zip(*rows, strict=True)]
     print(
         f"| {arm} | {generation / 1e6:.2f} | {packed / 1e6:.2f} | {mapped:.0f} | {wall / 1e6:.2f} |"
     )

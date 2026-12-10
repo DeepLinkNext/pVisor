@@ -72,9 +72,7 @@ def run(output, env, arm, operation, sample):
     (output / (sample + ".out")).write_text(result.stdout)
     if result.returncode != 0:
         detail = error_path.read_text().strip()
-        raise RuntimeError(
-            f"{arm} {operation} exited with status {result.returncode}: {detail}"
-        )
+        raise RuntimeError(f"{arm} {operation} exited with status {result.returncode}: {detail}")
     return result.stdout.splitlines()
 
 
@@ -135,7 +133,9 @@ def check_pressure_mapping():
         assert descriptor > 0, node
         (length,) = struct.unpack_from("<I", data, descriptor + 4)
         assert length >> 31, node
-    assert run(pressure_out, pressure_env, "rootfs-wal-zstd", "idle", "metadata-control") == ["IDLE"]
+    assert run(pressure_out, pressure_env, "rootfs-wal-zstd", "idle", "metadata-control") == [
+        "IDLE"
+    ]
     print("\nAll 4,096 pressure files have a Zstd frame descriptor.")
 
 

@@ -2,7 +2,7 @@
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    io::{self, Read},
     path::Path,
     time::Instant,
 };
@@ -132,14 +132,23 @@ fn timed_scan() -> io::Result<()> {
         scan_profile_begin()
     };
     let (mut files, mut bytes) = (0u64, 0u64);
+    let mut buffer = [0; 64 * 1024];
     let start = Instant::now();
     scan(Path::new("."), &mut |path| {
-        let data = fs::read(path).map_err(|error| {
-            io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+        let mut file = fs::File::open(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("open {}: {error}", path.display()))
         })?;
+        loop {
+            let count = file.read(&mut buffer).map_err(|error| {
+                io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+            })?;
+            if count == 0 {
+                break;
+            }
+            bytes += count as u64;
+            std::hint::black_box(&buffer[..count]);
+        }
         files += 1;
-        bytes += data.len() as u64;
-        std::hint::black_box(data);
         Ok(())
     })?;
     let elapsed = start.elapsed().as_nanos();
