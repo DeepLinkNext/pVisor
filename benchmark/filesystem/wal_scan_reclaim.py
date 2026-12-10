@@ -60,7 +60,7 @@ def run(output, env, arm, operation, sample):
     with (output / (sample + ".err")).open("w") as err:
         result = subprocess.run(
             [sys.executable, launcher, arm, operation],
-            check=True,
+            check=False,
             capture_output=False,
             text=True,
             stdout=subprocess.PIPE,
@@ -69,6 +69,8 @@ def run(output, env, arm, operation, sample):
             timeout=90,
         )
     (output / (sample + ".out")).write_text(result.stdout)
+    if result.returncode != 0:
+        raise RuntimeError(f"{arm} {operation} exited with status {result.returncode}")
     return result.stdout.splitlines()
 
 
