@@ -19,13 +19,17 @@ docker_arms = {
     "rootfs-control": "SCAN_DOCKER_CONTROL",
     "rootfs-wal": "SCAN_DOCKER",
     "rootfs-wal-blobs": "SCAN_DOCKER",
+    "rootfs-wal-blobs-page-cache": "SCAN_DOCKER",
     "rootfs-wal-legacy": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-unbatched": "SCAN_DOCKER_LEGACY",
     "rootfs-wal-dir-legacy": "SCAN_DOCKER_LEGACY",
 }
 if arm in docker_arms:
     cli = os.environ[docker_arms[arm]]
-    os.environ["PVISOR_EXPERIMENTAL_IMAGE_BLOBS"] = str(int(arm == "rootfs-wal-blobs"))
+    os.environ["PVISOR_EXPERIMENTAL_IMAGE_BLOBS"] = {
+        "rootfs-wal-blobs": "1",
+        "rootfs-wal-blobs-page-cache": "pages",
+    }.get(arm, "0")
     args = [cli, "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none"]
     if probe == "probe-phases":
         args.extend(["--entrypoint", "/probe-phases"])

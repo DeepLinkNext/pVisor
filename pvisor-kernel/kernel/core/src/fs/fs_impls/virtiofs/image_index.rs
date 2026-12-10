@@ -41,6 +41,7 @@ pub(super) struct ImageIndex {
     dirents: usize,
     strings: usize,
     len: usize,
+    buffered_from_frames: bool,
     frames: Mutex<LruCache<usize, Arc<DecodedFrame>>>,
 }
 
@@ -150,12 +151,12 @@ impl ImageIndex {
         if tag != TAG {
             return Ok(None);
         }
-        let Some(len) = ostd::boot::boot_info()
+        let mut args = ostd::boot::boot_info()
             .kernel_cmdline
             .split_ascii_whitespace()
-            .take_while(|arg| *arg != "--")
-            .find_map(|arg| arg.strip_prefix("pvisor_image_index="))
-        else {
+            .take_while(|arg| *arg != "--");
+        let buffered_from_frames = !args.clone().any(|arg| arg == "pvisor_image_page_cache=1");
+        let Some(len) = args.find_map(|arg| arg.strip_prefix("pvisor_image_index=")) else {
             return Ok(None);
         };
         let len = len.parse::<usize>().map_err(|_| Errno::EINVAL)?;
@@ -180,6 +181,7 @@ impl ImageIndex {
             dirents,
             strings,
             len,
+            buffered_from_frames,
             frames: Mutex::new(LruCache::new(CACHED_FRAMES)),
         };
         if image.record(1)?.type_()? != InodeType::Dir {
@@ -190,6 +192,25 @@ impl ImageIndex {
 
     pub(super) fn nodes(&self) -> usize {
         self.nodes
+    }
+
+    pub(super) fn read_packed_at(
+        &self,
+        id: u64,
+        offset: usize,
+        writer: &mut VmWriter,
+    ) -> Result<Option<usize>> {
+        if !self.buffered_from_frames {
+            return Ok(None);
+        }
+        let Some(file) = self.packed_file(id)? else {
+            return Ok(None);
+        };
+        let bytes = file.bytes().get(offset..).unwrap_or_default();
+        match VmReader::from(bytes).to_fallible().read_fallible(writer) {
+            Ok(n) | Err((_, n @ 1..)) => Ok(Some(n)),
+            Err((err, _)) => Err(err.into()),
+        }
     }
 
     pub(super) fn packed_file(&self, id: u64) -> Result<Option<PackedFile>> {

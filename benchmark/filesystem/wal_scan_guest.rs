@@ -42,6 +42,7 @@ fn main() -> io::Result<()> {
         "vfs-control" => "/stage",
         "rootfs-wal"
         | "rootfs-wal-blobs"
+        | "rootfs-wal-blobs-page-cache"
         | "rootfs-control"
         | "rootfs-wal-legacy"
         | "rootfs-wal-unbatched"
@@ -60,8 +61,18 @@ fn main() -> io::Result<()> {
             );
             assert_eq!(
                 mapped,
-                matches!(arm.as_str(), "rootfs-wal" | "rootfs-wal-blobs"),
+                matches!(
+                    arm.as_str(),
+                    "rootfs-wal" | "rootfs-wal-blobs" | "rootfs-wal-blobs-page-cache"
+                ),
                 "unexpected image lower: {cmdline}"
+            );
+            assert_eq!(
+                cmdline
+                    .split_ascii_whitespace()
+                    .any(|word| word == "pvisor_image_page_cache=1"),
+                arm == "rootfs-wal-blobs-page-cache",
+                "unexpected buffered image reads: {cmdline}"
             );
             "/repo"
         }

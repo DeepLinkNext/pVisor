@@ -643,6 +643,9 @@ impl<B: Backend> Builder<B> {
             .unwrap();
             if let Some(image) = &wal.image {
                 write!(prolog, " pvisor_image_index={}", image.len).unwrap();
+                if std::env::var("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref() == Ok("pages") {
+                    prolog.push_str(" pvisor_image_page_cache=1");
+                }
             }
         }
         if self.resources.rust_native_kernel {

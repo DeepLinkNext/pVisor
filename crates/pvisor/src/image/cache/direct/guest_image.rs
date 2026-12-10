@@ -89,7 +89,10 @@ pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>>
     // Local pools share the cache directory across all pack revisions.
     let revision = hash(source.digest.as_bytes());
     let with_frames = source.client.is_local_pool()
-        && std::env::var_os("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref() == Some("1".as_ref());
+        && matches!(
+            std::env::var("PVISOR_EXPERIMENTAL_IMAGE_BLOBS").as_deref(),
+            Ok("1" | "pages")
+        );
     let prefix = if with_frames {
         "guest-index-v1-blobs"
     } else {

@@ -1052,7 +1052,13 @@ impl FileOps for VirtioFsInode {
             );
         }
 
-        if self.fs_ref().image().is_some() {
+        if let Some(image) = self.fs_ref().image() {
+            if offset >= self.size() || writer.avail() == 0 {
+                return Ok(0);
+            }
+            if let Some(n) = image.read_packed_at(self.ino(), offset, writer)? {
+                return Ok(n);
+            }
             return self.read_inode_pages(offset, core::slice::from_mut(writer));
         }
         if self.public_image_file && (status_flags - StatusFlags::O_NOATIME).is_empty() {
