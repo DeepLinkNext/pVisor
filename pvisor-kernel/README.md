@@ -73,6 +73,9 @@ export PVISOR_GUEST_KERNEL=rust-native
 Selection applies to the existing Docker-compatible and Agent VM workflows,
 not a separate public execution command.
 
+Thread creation accepts `CLONE_SYSVSEM` for libc compatibility. No semaphore
+undo state is shared: operations that request `SEM_UNDO` fail with `EINVAL`.
+
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers

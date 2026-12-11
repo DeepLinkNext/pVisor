@@ -50,7 +50,8 @@ bitflags! {
         const CLONE_PARENT  = 0x00008000;       /* Set if we want to have the same parent as the cloner.  */
         const CLONE_THREAD  = 0x00010000;       /* Set to add to same thread group.  */
         const CLONE_NEWNS   = 0x00020000;       /* Set to create new namespace.  */
-        const CLONE_SYSVSEM = 0x00040000;       /* Set to shared SVID SEM_UNDO semantics.  */
+        // Accepted for compatibility; semaphore operations with SEM_UNDO fail explicitly.
+        const CLONE_SYSVSEM = 0x00040000;
         const CLONE_SETTLS  = 0x00080000;       /* Set TLS info.  */
         const CLONE_PARENT_SETTID = 0x00100000; /* Store TID in userlevel buffer before MM copy.  */
         const CLONE_CHILD_CLEARTID = 0x00200000;/* Register exit futex and memory location to clear.  */
@@ -378,9 +379,6 @@ fn clone_child_task(
         ..
     } = ctx;
 
-    // Clone system V semaphore
-    clone_sysvsem(clone_flags)?;
-
     // Clone VMAR
     let child_vmar = thread_local
         .vmar()
@@ -527,9 +525,6 @@ fn clone_child_process(
 
     // Clone signal dispositions
     let child_sig_dispositions = clone_sighand(process.sig_dispositions(), clone_flags);
-
-    // Clone System V semaphore
-    clone_sysvsem(clone_flags)?;
 
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
@@ -760,13 +755,6 @@ fn clone_sighand(
         let sig_dispositions = sig_dispositions.lock();
         Arc::new(Mutex::new(*sig_dispositions))
     }
-}
-
-fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {
-    if clone_flags.contains(CloneFlags::CLONE_SYSVSEM) {
-        warn!("CLONE_SYSVSEM is not supported now");
-    }
-    Ok(())
 }
 
 fn clone_pidfd(

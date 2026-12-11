@@ -257,6 +257,9 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
+- **`git add -A` 并行预扫描诊断：** 用相同 Git 仓库分别对照并行预加载和串行检查、1 和 4 vCPU，以及 RNGK 单核 tickless 与周期 tick。校验最终 Git 树，不将关闭预加载当作跳过文件检查。预扫描和线程阶段使用独立的 Trace2 样本归因。
+- **`git add -A` 路径诊断：** 复用编译与 Git 本地对照的输入和计时边界。在 RNGK WAL 与 Firecracker 各自比较普通 `.git`、仅索引放 tmpfs、仅新对象放 tmpfs、两者均放 tmpfs。只测 `git add -A`，并核对最终索引树。Git Trace2 和系统调用跟踪使用独立 VM，不纳入延迟对照。
+- **RNGK WAL 编译与 Git 本地对照：** 同机同预算，以相同用户态工具链和 zlib 1.3.1 工作树对比 RNGK Image Pack rootfs stage 的 WAL 开关，以 Firecracker + ext4 作整条路径参照。分别计时从零构建 `libz.a`、单文件增量构建、`git status`、`git grep` 和 `git add`；每种工作流使用新 VM，不把启动或退出发布计入命令时钟。核对归档内容、Git 输出和索引。报告随机平衡区组的中位数和配对区间，保留 `.data/` 下的制品、日志和样本，不将对照差异归因于单一文件系统。
 - **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以[普通根和混合工作区](evidence/native-guest-immutable-lower.md#automatic-reuse-in-a-mixed-workspace)对照自动逐文件复用、关闭缓存和独占 passthrough。
 - **RNGK zlib 扫描与增量编译 CI：** 同一冻结 zlib 1.3.1 工作树、同一 Rust native kernel，配对比较 Linux ext4、普通 rootfs stage 和 WAL rootfs stage。扫描复用仓库首扫实验；编译先在每个新环境中生成 `libz.a`，再改动 `adler32.c`，计时重编该对象并更新 archive。guest 通过只读工具 volumes 使用 runner 的同一编译工具链，生成物留在 rootfs stage；VM 启动和初始完整编译不计入增量编译时钟。每臂 24 个平衡轮转配对，校验只编译目标源文件及对象/archive 非空；CI artifact 保存逐轮时钟、Criterion 记录、工具链版本和完整日志。结果仅作 B-FS-ENG 工程回归，不进入用户性能页。
 - **共享路径复测：** 同一 Rust native 制品和不可变程序根，4 vCPU / 256 MiB、CPU 2–5，比较普通直通、独占直通（1 秒 TTL）和 immutable lower + 私有 stage 上三遍真实 `rg`。每臂独立副本、宿主页缓存不清空；1 预热组、18 次平衡随机区组。核对每轮完整输出及宿主输入文件内容不变；独立 profile VM 分别执行 0–3 轮，用相邻前缀的最终请求数之差估计分轮增量，不混入耗时。[复现](vm/shared-paths.md)。
