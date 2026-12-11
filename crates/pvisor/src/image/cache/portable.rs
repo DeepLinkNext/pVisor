@@ -636,8 +636,11 @@ impl PortableCache {
             None => crate::image::store::LocalStore::discover(self.local_store.clone())?,
         };
         let staging = import_store.staging()?;
-        let store = crate::image::oci::ImageStore::new(Some(staging.path().to_owned()))?
+        let mut store = crate::image::oci::ImageStore::new(Some(staging.path().to_owned()))?
             .with_seeded_blobs(seeded_blobs);
+        if let Some(credentials) = crate::image::oci::docker_config_credentials(image)? {
+            store.set_registry_credentials(credentials);
+        }
         let prepared =
             store.prepare_with_refresh(image, architecture, refresh || observed.is_some())?;
         if let Some(local) = local {
