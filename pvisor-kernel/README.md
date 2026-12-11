@@ -276,6 +276,11 @@ userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
 
+An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
+reclaimable clean file pages, independent of the WAL transfer window. Evicted
+pages can be reconstructed from the lower and the journal. This budget does
+not change file synchronization or host publication.
+
 ### Immutable lower data in the Rust guest
 
 Linux-hosted Rust guests automatically use the

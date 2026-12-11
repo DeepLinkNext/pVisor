@@ -41,7 +41,8 @@ use crate::{
 
 const ROOT: u64 = 1;
 const MAX_ENTRIES: usize = 4096;
-const CAPACITY: usize = 1024 * 1024;
+const FRAME_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_CLEAN_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
@@ -73,6 +74,7 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
+    page_budget: usize,
     pub(super) journal: Arc<Journal>,
 }
 
@@ -219,7 +221,7 @@ impl BaselineReader {
         }
         let attempts = idle.len().min(16);
         for _ in 0..attempts {
-            if idle.len() <= CAPACITY / PAGE_SIZE {
+            if idle.len() <= self.idle.page_budget {
                 break;
             }
             let (key, owner) = idle.pop_lru().unwrap();
@@ -390,10 +392,11 @@ impl WalStage {
         }
         namespace.admit_baseline_writes(baseline_objects.values().copied());
         Ok(Self {
-            writer: Writer::new(namespace, CAPACITY),
+            writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
+                page_budget: (crate::vm::mem_total() / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,

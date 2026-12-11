@@ -169,13 +169,54 @@ fn async_writeback() -> io::Result<()> {
     fs::write("/final", b"without explicit syncfs")
 }
 
+fn read_wal_cache(mib: usize) -> io::Result<()> {
+    const BLOCK: usize = 4096;
+    let blocks = mib * 1024 * 1024 / BLOCK;
+    let mut file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/wal-cache-probe")?;
+    let mut buf = [0; BLOCK];
+    for block in 0..blocks {
+        buf.fill((block % 251) as u8);
+        buf[..4].copy_from_slice(&(block as u32).to_le_bytes());
+        file.write_all(&buf)?;
+    }
+    file.sync_all()?;
+    for stride in [1, 641] {
+        for i in 0..blocks {
+            let block = i * stride % blocks;
+            file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
+            assert_eq!(buf[..4], (block as u32).to_le_bytes());
+            assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+        }
+    }
+    // The next host request emits a cumulative filesystem profile.
+    thread::sleep(Duration::from_millis(300));
+    commit(&fs::File::open("/")?)?;
+    println!("WAL_CACHE_OK {mib}");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
-    if std::env::args().nth(1).as_deref() == Some("async-writeback") {
-        assert!(wal);
-        return async_writeback();
+    match std::env::args().nth(1).as_deref() {
+        Some("async-writeback") => {
+            assert!(wal);
+            return async_writeback();
+        }
+        Some("wal-cache-4m") => {
+            assert!(wal);
+            return read_wal_cache(4);
+        }
+        Some("wal-cache-16m") => {
+            assert!(wal);
+            return read_wal_cache(16);
+        }
+        _ => {}
     }
     let wide: Vec<_> = (0..300)
         .map(|number| format!("entry-{number:03}"))
