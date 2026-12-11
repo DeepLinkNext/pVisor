@@ -258,6 +258,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
 - **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以[普通根和混合工作区](evidence/native-guest-immutable-lower.md#automatic-reuse-in-a-mixed-workspace)对照自动逐文件复用、关闭缓存和独占 passthrough。
+- **RNGK zlib 扫描与增量编译 CI：** 同一冻结 zlib 1.3.1 工作树、同一 Rust native kernel，配对比较 Linux ext4、普通 rootfs stage 和 WAL rootfs stage。扫描复用仓库首扫实验；编译先在每个新环境中生成 `libz.a`，再改动 `adler32.c`，计时重编该对象并更新 archive。guest 通过只读工具 volumes 使用 runner 的同一编译工具链，生成物留在 rootfs stage；VM 启动和初始完整编译不计入增量编译时钟。每臂 24 个平衡轮转配对，校验只编译目标源文件及对象/archive 非空；CI artifact 保存逐轮时钟、Criterion 记录、工具链版本和完整日志。结果仅作 B-FS-ENG 工程回归，不进入用户性能页。
 - **共享路径复测：** 同一 Rust native 制品和不可变程序根，4 vCPU / 256 MiB、CPU 2–5，比较普通直通、独占直通（1 秒 TTL）和 immutable lower + 私有 stage 上三遍真实 `rg`。每臂独立副本、宿主页缓存不清空；1 预热组、18 次平衡随机区组。核对每轮完整输出及宿主输入文件内容不变；独立 profile VM 分别执行 0–3 轮，用相邻前缀的最终请求数之差估计分轮增量，不混入耗时。[复现](vm/shared-paths.md)。
 - **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/rust-kernel-filesystem.md)。共享 rootfs VM API 结果不填充九运行时用户表。
 - **Rust native 写路径：** [配对实验](evidence/rust-kernel-write-path.md)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。

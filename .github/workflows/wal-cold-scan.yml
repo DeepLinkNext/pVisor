@@ -3,7 +3,12 @@ on:
   pull_request:
     paths:
       - ".github/workflows/wal-cold-scan.yml"
+      - "benchmark/REGISTRY.md"
+      - "benchmark/criterion/Cargo.toml"
+      - "benchmark/filesystem/README.md"
       - "benchmark/filesystem/wal_scan_*"
+      - "benchmark/filesystem/wal_scan_launch.py"
+      - "benchmark/filesystem/wal_zlib_build_*"
       - "benchmark/filesystem/wal_scan_driver.rs"
       - "crates/pvisor/src/docker*/**"
       - "crates/pvisor/src/docker.rs"
@@ -43,7 +48,7 @@ jobs:
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
           cargo build --locked --release \
             --manifest-path benchmark/criterion/Cargo.toml --target-dir target --no-default-features \
-            --features vm-probes --bin wal-scan-bench --bin wal-scan-driver
+            --features vm-probes --bin wal-scan-bench --bin wal-zlib-build-bench --bin wal-scan-driver
           mkdir -p "$RUNNER_TEMP/scan-root/stage" "$RUNNER_TEMP/scan-output"
           rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/scan-root/probe"
@@ -73,8 +78,11 @@ jobs:
           jq -e 'select(.mapped_image_lower == true) | .mapped_image_lower = false' "$native/kernel.json" > "$legacy/kernel.json"
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$legacy" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-legacy"
-          sha256sum target/release/wal-scan-{driver,bench} "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
+          sha256sum target/release/wal-scan-{driver,bench} target/release/wal-zlib-build-bench "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
             "$RUNNER_TEMP"/pvisor-rootfs-{control,legacy,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
+          sha256sum benchmark/filesystem/wal_scan_guest.rs benchmark/filesystem/wal_scan_launch.py \
+            benchmark/filesystem/wal_zlib_build_bench.rs benchmark/filesystem/wal_zlib_build_report.py \
+            > "$RUNNER_TEMP/scan-output/harness.sha256"
           {
             echo "SCAN_DOCKER=$RUNNER_TEMP/pvisor-rootfs-wal"
             echo "SCAN_DOCKER_CONTROL=$RUNNER_TEMP/pvisor-rootfs-control"
@@ -148,6 +156,44 @@ jobs:
           done
           (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
           python3 benchmark/filesystem/wal_scan_report.py | tee "$SCAN_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the zlib workload image with a read-only compiler volume
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          context="$RUNNER_TEMP/scan-build-context"
+          mkdir -p "$context/tree"/{bin,dev,etc,lib,lib64,proc,repo,run,sbin,sys,tmp,usr}
+          touch "$context/tree/usr/.readonly-toolchain-mount"
+          python3 - "$SCAN_TREE" "$context/tree/repo" <<'PY'
+          import shutil
+          import sys
+          from pathlib import Path
+
+          shutil.copytree(
+              Path(sys.argv[1]),
+              Path(sys.argv[2]),
+              ignore=shutil.ignore_patterns(".git", "*.o", "libz.a"),
+          )
+          PY
+          cp "$SCAN_ROOT/probe" "$context/tree/probe"
+          printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENV PATH=/usr/bin:/bin:/usr/sbin:/sbin' \
+            'WORKDIR /repo' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
+          "$SCAN_DOCKER" build --network none -t scan-zlib-build:local "$context"
+          {
+            echo "SCAN_BUILD_IMAGE_TAG=scan-zlib-build:local"
+            gcc --version > "$SCAN_OUTPUT/compiler-version.txt"
+            make --version | head -n 1 >> "$SCAN_OUTPUT/compiler-version.txt"
+            findmnt -T /usr > "$SCAN_OUTPUT/compiler-mount.txt"
+          } >> "$GITHUB_ENV"
+      - name: Compare zlib incremental build on ext4, ordinary rootfs stage and WAL rootfs stage
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          SCAN_CPUS: "1"
+        run: |
+          target/release/wal-zlib-build-bench "$SCAN_OUTPUT"
+          python3 benchmark/filesystem/wal_zlib_build_report.py | tee "$SCAN_OUTPUT/zlib-build.md" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
       - name: Profile the Docker WAL rootfs against native ext4
         env:
           PVISOR_GUEST_KERNEL: rust-native

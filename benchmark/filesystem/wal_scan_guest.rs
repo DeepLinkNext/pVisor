@@ -2,9 +2,10 @@
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
-    time::Instant,
+    process::Command,
+    time::{Duration, Instant, SystemTime},
 };
 
 fn scan(dir: &Path, visit: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
@@ -68,6 +69,10 @@ fn main() -> io::Result<()> {
         _ => return Err(io::Error::other("unknown scan arm")),
     };
     env::set_current_dir(dir)?;
+    if operation == "zlib-build" {
+        incremental_zlib_build()?;
+        return Ok(());
+    }
     if operation == "verify" {
         let mut manifest = Vec::new();
         let mut verified = 0usize;
@@ -158,5 +163,85 @@ fn timed_scan() -> io::Result<()> {
         scan_profile_end()
     };
     println!("SCAN {files} {bytes} {elapsed}");
+    Ok(())
+}
+
+fn incremental_zlib_build() -> io::Result<()> {
+    for entry in fs::read_dir(".")? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "o") {
+            fs::remove_file(path)?;
+        }
+    }
+    match fs::remove_file("libz.a") {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let make = || {
+        Command::new("/usr/bin/make")
+            .args([
+                "-f",
+                "Makefile.in",
+                "CC=gcc",
+                "CFLAGS=-O2 -DHAVE_UNISTD_H",
+                "ARFLAGS=rcD",
+                "libz.a",
+            ])
+            .output()
+    };
+    let priming = make()?;
+    if !priming.status.success() {
+        return Err(io::Error::other(format!(
+            "zlib priming build failed: {}",
+            String::from_utf8_lossy(&priming.stderr)
+        )));
+    }
+    eprintln!(
+        "ZLIB_PRIMING_STDOUT:\n{}",
+        String::from_utf8_lossy(&priming.stdout)
+    );
+    eprintln!(
+        "ZLIB_PRIMING_STDERR:\n{}",
+        String::from_utf8_lossy(&priming.stderr)
+    );
+    let mut source = fs::OpenOptions::new().append(true).open("adler32.c")?;
+    source.write_all(b"\n/* WAL incremental-build fixture */\n")?;
+    source.set_times(
+        fs::FileTimes::new()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
+    )?;
+    let start = Instant::now();
+    let rebuilt = make()?;
+    let elapsed = start.elapsed().as_nanos();
+    if !rebuilt.status.success() {
+        return Err(io::Error::other(format!(
+            "zlib incremental build failed: {}",
+            String::from_utf8_lossy(&rebuilt.stderr)
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&rebuilt.stdout);
+    eprintln!("ZLIB_INCREMENTAL_STDOUT:\n{stdout}");
+    eprintln!(
+        "ZLIB_INCREMENTAL_STDERR:\n{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    let compiled_sources = stdout
+        .lines()
+        .filter(|line| line.contains(" -c ") && line.ends_with(".c"))
+        .count();
+    if compiled_sources != 1 || !stdout.lines().any(|line| line.contains("adler32.c")) {
+        return Err(io::Error::other(format!(
+            "expected one incremental adler32.c compile, got {compiled_sources}: {stdout}"
+        )));
+    }
+    let object_bytes = fs::metadata("adler32.o")?.len();
+    let archive_bytes = fs::metadata("libz.a")?.len();
+    if object_bytes == 0 || archive_bytes == 0 {
+        return Err(io::Error::other(
+            "zlib incremental build produced empty artifacts",
+        ));
+    }
+    println!("ZLIB_BUILD {elapsed} {object_bytes} {archive_bytes}");
     Ok(())
 }
