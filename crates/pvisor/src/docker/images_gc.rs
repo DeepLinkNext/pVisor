@@ -85,11 +85,44 @@ impl Store {
             .local_pool_roots(&catalog, &instances)?
             .into_iter()
             .collect();
-        for handle in extra_roots {
+        self.add_local_roots(&mut roots, extra_roots)?;
+        self.prune_pool_roots(roots, options)
+    }
+
+    /// Reclaim the pool using exactly `roots`; catalog tags and container
+    /// instances are not added implicitly. An owner with a separate durable
+    /// catalog uses this so build/intermediate entries cannot pin old revisions.
+    /// Handles without a local revision are ignored.
+    pub fn prune_images_with_exact_roots(
+        &self,
+        roots: &[String],
+        options: &PoolPruneOptions,
+    ) -> anyhow::Result<PoolPruneReport> {
+        let _guard = self.lock()?;
+        self.ensure_no_retired_instances()?;
+        let mut selected = BTreeSet::new();
+        self.add_local_roots(&mut selected, roots)?;
+        self.prune_pool_roots(selected, options)
+    }
+
+    fn add_local_roots(
+        &self,
+        roots: &mut BTreeSet<String>,
+        handles: &[String],
+    ) -> anyhow::Result<()> {
+        for handle in handles {
             if crate::image::cache::pool_contains_handle(&self.images.pool(), handle)? {
                 roots.insert(handle.clone());
             }
         }
+        Ok(())
+    }
+
+    fn prune_pool_roots(
+        &self,
+        roots: BTreeSet<String>,
+        options: &PoolPruneOptions,
+    ) -> anyhow::Result<PoolPruneReport> {
         let roots: Vec<_> = roots.into_iter().collect();
         let mut report = self.images.prune_pool(&roots, options)?;
         if !options.dry_run {
@@ -221,6 +254,32 @@ mod tests {
         // The kept handle remains addressable through the pool.
         let pool = store.images.pool();
         assert!(crate::image::cache::pool_contains_handle(&pool, &roots[0]).unwrap());
+    }
+
+    #[test]
+    fn exact_roots_ignore_catalog_and_instance_pins() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::open(temporary.path().join("docker")).unwrap();
+        let source = ImageStore::new(Some(temporary.path().join("source"))).unwrap();
+        let keep = publish(&store, &source, "prepared:keep", b'e', b"keep");
+        let stale = publish(&store, &source, "prepared:stale", b'f', b"stale");
+        store
+            .save_catalog(&BTreeMap::from([
+                (image_reference_key(&keep.reference).unwrap(), keep.clone()),
+                (image_reference_key(&stale.reference).unwrap(), stale),
+            ]))
+            .unwrap();
+        let report = store
+            .prune_images_with_exact_roots(
+                std::slice::from_ref(&keep.cache.handle),
+                &PoolPruneOptions {
+                    all: true,
+                    ..PoolPruneOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.removed_revisions, 1);
+        assert_eq!(store.pool_usage().unwrap().revisions, 1);
     }
 
     #[test]

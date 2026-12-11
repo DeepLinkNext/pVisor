@@ -83,6 +83,10 @@ fn invoke_commit_hook(hook: Option<&CommitHook>, point: CommitPoint) -> anyhow::
 }
 
 impl Store {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(crate) fn open(directory: &Path) -> anyhow::Result<(Self, Registry)> {
         fs::create_dir_all(directory)?;
         check_directory(directory)?;

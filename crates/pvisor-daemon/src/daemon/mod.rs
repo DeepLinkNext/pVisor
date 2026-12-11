@@ -930,7 +930,12 @@ impl DaemonService for Daemon {
         max_bytes: Option<u64>,
         cache_endpoint: Option<String>,
     ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-        crate::image_maintenance::start_image_maintenance(images_dir, max_bytes, cache_endpoint)
+        crate::image_maintenance::start_image_maintenance(
+            images_dir,
+            self.store.directory().to_owned(),
+            max_bytes,
+            cache_endpoint,
+        )
     }
 
     fn start_maintenance(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {

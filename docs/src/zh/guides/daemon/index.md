@@ -10,7 +10,7 @@
 
 前置检查会实际写入 controller 并调用 KVM API。没有 host、OCI 命令或 registry-pull 降级。
 
-创建请求使用本机 `images_dir/<key>.json` 中的模板 key，创建期间不从 registry 拉取或整体解压镜像。先用 `prepare-image` 准备可信镜像并固定 revision；实际部署优先使用 digest。基础镜像应包含 `/bin/sh`、`/bin/sleep` 和工作负载所需工具；E2B shell 命令还需要 `/bin/bash`。
+创建请求使用本机 `images_dir/<key>.json` 中的模板 key，创建期间不从 registry 拉取或整体解压镜像。先用 `prepare-image` 准备可信镜像并固定 revision；实际部署优先使用 digest。私有 registry 使用 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。基础镜像应包含 `/bin/sh`、`/bin/sleep` 和工作负载所需工具；E2B shell 命令还需要 `/bin/bash`。
 
 新模板默认使用 `pvisor-guest` 的 Rust 进程/文件引擎。主机 supervisor 将 SDK 协议转换为仅主机可访问的 guest 控制请求，不需要自行编写 vsock bootstrap。显式 `--execd`/`--envd` 选择上游服务后端；每个模板都必须带固定的 V2 池 binding；独立 rootfs manifest 会被拒绝，见[镜像合同](../../design/daemon/operations.md#image-contract)。
 
@@ -162,7 +162,7 @@ OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CON
 
 ## 自动镜像维护 {#image-maintenance}
 
-sandbox 服务在启动后立即回收 prepared 镜像存储，此后每六小时执行一次。`<images-dir>/<name>.json` 中的所有 prepared 模板都是 GC 根，不会因为“没有 sandbox 使用”而被删除；回收对象仅限未引用 revision、内容对象、废弃导入和过期投影。manifest 损坏时本轮不删除任何内容。
+sandbox 服务在启动后立即回收 prepared 镜像存储，此后每六小时执行一次。`<images-dir>/<name>.json` 中的 prepared 模板，以及持久化 sandbox 记录中固定的 image handle，都是 GC 根。覆盖或刷新模板不会回收仍在运行或待恢复 sandbox 使用的 revision；回收对象仅限未引用 revision、内容对象、废弃导入和过期投影。manifest 或 sandbox 记录损坏时本轮不删除任何内容。
 
 `--images-max-bytes N` 为 prepared 存储设置软目标。能够满足时回收会停在目标以内；被引用数据永远不会为满足目标而删除；如果仅引用数据就超过目标，指标会报告 `over_quota`。
 
@@ -204,7 +204,7 @@ JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用
 
 原生 OverlayNet 提供 VM 出口网络。OpenSandbox 网络策略请求不受支持，会被拒绝；拒绝请求不会将出口改为 deny-all。
 
-宿主账户、daemon/firmware 和预制镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。秘密不进入 supervisor argv 或宿主环境，但保存在私有记录中。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
+宿主账户、daemon/firmware 和预制镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
 
 ## 原生 Session、缓存与压力调度 {#native}
 
@@ -222,7 +222,7 @@ Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 
 | 已有记录的 v1 registry 缺原生 `owner.json` | 保留旧状态／容器；使用全新原生状态，或通过旧 Podman daemon 清理全部 sandbox 后切换 |
 | v2 header 缺原生 `owner.json`，即使 map 为空 | 恢复原始归属状态；不要删除 `records/`、预留或伪造 marker |
 | 状态目录忙 | 其他 daemon 持有独占锁；不要删锁或状态绕过 |
-| 镜像不可用 | 先在本机准备镜像；不支持自动 pull 或 image auth |
+| 镜像不可用 | 先在本机准备镜像；创建时不支持自动 pull。`prepare-image` 从 Docker config 读取私有 registry 凭据。 |
 | SDK 创建无法就绪 | 确认模板后端、guest 绑定与主进程状态；显式上游模板另查 execd/envd 初始化和 bridge |
 | 外部端点不可达 | TLS 代理路由、domain/protocol、`--public-endpoint` 与端点提供的 headers |
 | 失败/pause 后准入仍满 | Failed/uncertain/paused 保留硬预留；查询并确认删除 |

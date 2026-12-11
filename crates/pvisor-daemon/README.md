@@ -359,10 +359,12 @@ authorize cache requests.
 
 Sandbox serving owns the prepared image store under `<images-dir>/store`. It runs
 reclamation immediately after startup and every six hours; no timer, cron, or CLI
-call is required. Every `<images-dir>/<name>.json` manifest handle is a GC root, so
-published templates are never deleted as unreferenced data. Unreferenced revisions,
-content objects, abandoned imports, and stale projections are reclaimed. A malformed
-manifest pauses that sweep without deleting anything.
+call is required. Every `<images-dir>/<name>.json` manifest handle and every image
+handle pinned by a durable sandbox `identity.json` or `preparing.json` is a GC root.
+Replacing or refreshing a template therefore cannot reclaim a revision still used
+by a running or recovering sandbox. Unreferenced revisions, content objects,
+abandoned imports, and stale projections are reclaimed. A malformed manifest or
+sandbox image record pauses that sweep without deleting anything.
 
 `--images-max-bytes` is a soft target for this store. Reclamation stops at the target
 when possible; referenced data is never deleted to satisfy it, and the metrics
@@ -800,9 +802,11 @@ pvisor-daemon prepare-image --name ubuntu --image ubuntu:24.04 \
   --execd /tmp/execd --images-dir /srv/pvi
 ```
 
-Prefer a digest-pinned base in deployments. `prepare-image` checks Linux x86-64
-ELF/static linkage, embeds the daemon-built static vsock supervisor, builds into
-the shared pool, and atomically publishes `<name>.json` after success. The operator
+Prefer a digest-pinned base in deployments. `prepare-image` reads private registry
+credentials from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`).
+It checks Linux x86-64 ELF/static linkage, embeds the daemon-built static vsock
+supervisor, builds into the shared pool, and atomically publishes `<name>.json`
+after success. The operator
 is responsible for the trusted execd version/source; ELF checks do not authenticate
 its provenance. Build/pre-publication failures preserve the previous manifest;
 pulled/published cache objects can remain. An error during rename/directory sync
@@ -1081,9 +1085,12 @@ policies remain unsupported and rejected. Do not infer deny-all egress from a VM
 label or health checks. Trust the host account, daemon/firmware and prepared image;
 private state and same-UID IPC do not defend against hostile host-UID/root code.
 Loopback publications may be reachable by other local users: use real service
-authentication and host controls. Workload secrets stay out of supervisor argv
-and host environment, but persist in private records accessible to trusted owners.
-No security audit or hostile multi-user assurance is claimed.
+authentication and host controls. Workload and lifecycle secrets stay out of
+supervisor argv and guest environment. The supervisor inherits only storage/TLS/
+proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`,
+proxy variables and `HOME`) needed by remote lazy readers; these remain trusted
+host configuration and are never guest-visible. No security audit or hostile
+multi-user assurance is claimed.
 
 ## State, concurrency and failure behavior
 

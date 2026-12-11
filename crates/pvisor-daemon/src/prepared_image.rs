@@ -13,6 +13,7 @@ pub struct PrepareImage {
     #[arg(long)]
     name: String,
     /// Registry base image, preferably pinned by sha256 manifest digest.
+    /// Private registries use `DOCKER_CONFIG` or `$HOME/.docker/config.json`.
     #[arg(long)]
     image: String,
     /// Trusted statically linked Linux execd from the pinned OpenSandbox release.
@@ -108,7 +109,8 @@ impl PrepareImage {
             );
         }
         PreparedCatalog::new(self.images_dir).prepare(&self.name, |store_root| {
-            let store = pvisor::docker::Store::open(store_root.clone())?;
+            let mut store = pvisor::docker::Store::open(store_root.clone())?;
+            store.use_docker_config_credentials(&self.image)?;
             let context = tempfile::tempdir()?;
             if !native_guest {
                 for (name, bytes) in [
@@ -157,6 +159,12 @@ impl PrepareImage {
                     output: None,
                 },
             )?;
+            // Prepared images are rooted by templates, not by the store's Docker
+            // catalog. Remove build inputs and outputs so they cannot pin old
+            // revisions or become dangling after maintenance.
+            for entry in store.images()? {
+                store.rmi(&entry.reference, true)?;
+            }
             Ok(PreparedImage {
                 rootfs: store_root,
                 entrypoint: if native_guest {

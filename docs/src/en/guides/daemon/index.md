@@ -10,7 +10,7 @@ You need Linux x86_64, a usable `/dev/kvm`, trusted absolute paths, and a writab
 
 Preflight checks perform real controller writes and KVM API calls. There is no host, OCI-command or registry-pull fallback.
 
-Create requests use a local template key in `images_dir/<key>.json`; creation performs no registry pull or complete image extraction. First use `prepare-image` to prepare a trusted image and pin its revision; prefer digests in deployments. The base must contain `/bin/sh`, `/bin/sleep` and the workload tools; E2B shell commands also require `/bin/bash`.
+Create requests use a local template key in `images_dir/<key>.json`; creation performs no registry pull or complete image extraction. First use `prepare-image` to prepare a trusted image and pin its revision; prefer digests in deployments. Private registries use Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The base must contain `/bin/sh`, `/bin/sleep` and the workload tools; E2B shell commands also require `/bin/bash`.
 
 New templates use the Rust process/file engine in `pvisor-guest` by default. The host supervisor translates SDK protocols into host-only guest control requests; you do not need to write a vsock bootstrap. Explicit `--execd`/`--envd` selects upstream services. Every template requires a pinned V2 pool binding; standalone-rootfs manifests are rejected; see the [image contract](../../design/daemon/operations.md#image-contract).
 
@@ -163,10 +163,12 @@ Add `--cache` for a separate cache endpoint, configured with `--cache-listen` an
 ## Automatic image maintenance {#image-maintenance}
 
 Sandbox serving reclaims its prepared image store immediately after startup and
-every six hours. Prepared `<images-dir>/<name>.json` templates are GC roots, so
-they are not removed as unreferenced data; only unreferenced revisions, content
-objects, abandoned imports and stale projections are reclaimed. A malformed
-manifest pauses that sweep without deleting anything.
+every six hours. Prepared `<images-dir>/<name>.json` templates and the pinned
+image handles in durable sandbox records are GC roots. Replacing or refreshing
+a template therefore does not reclaim a revision still used by a running or
+recovering sandbox; only unreferenced revisions, content objects, abandoned
+imports and stale projections are reclaimed. A malformed manifest or sandbox
+record pauses that sweep without deleting anything.
 
 `--images-max-bytes N` sets a soft target for the prepared store. Reclamation
 stops at the target when possible, never deletes referenced data, and reports
@@ -214,7 +216,7 @@ See [actual controls and physical memory](../../design/daemon/index.md#reservati
 
 Native OverlayNet provides VM egress networking. OpenSandbox network-policy requests are unsupported and rejected; a rejected request does not switch egress to deny-all.
 
-The host account, daemon/firmware and prepared images must be trusted. Private state and same-UID IPC do not stop hostile same-UID or root code. Other local users may reach loopback publications; configure service authentication and host access controls. Secrets stay out of supervisor argv and the host environment but are kept in private records. No security-audit results exist; hostile multi-user isolation is out of scope.
+The host account, daemon/firmware and prepared images must be trusted. Private state and same-UID IPC do not stop hostile same-UID or root code. Other local users may reach loopback publications; configure service authentication and host access controls. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; those values are trusted host configuration, not guest-visible. No security-audit results exist; hostile multi-user isolation is out of scope.
 
 ## Native Sessions, cache and pressure scheduling {#native}
 
@@ -232,7 +234,7 @@ The Linux pressure service accepts explicit enrollment from owners of ordinary O
 | A v1 registry with records lacks the native `owner.json` | Retain old state/containers; use fresh native state, or clean all sandboxes through the old Podman daemon before switching |
 | A v2 header lacks the native `owner.json`, even with an empty map | Restore the original ownership state; do not delete `records/`, reservations or forge markers |
 | State directory busy | Another daemon holds the exclusive lock; do not delete locks or state to bypass |
-| Image unavailable | Prepare the image locally first; automatic pull and image auth are unsupported |
+| Image unavailable | Prepare the image locally first; create-time automatic pull is unsupported. `prepare-image` reads private registry credentials from Docker config. |
 | SDK create never becomes ready | Check template backend, guest binding and entrypoint state; explicit upstream templates also require execd/envd initialization and bridges |
 | External endpoint unreachable | TLS proxy routing, domain/protocol, `--public-endpoint` and the endpoint-provided headers |
 | Admission still full after failure/pause | Failed/uncertain/paused retain hard reservations; query and confirm deletion |

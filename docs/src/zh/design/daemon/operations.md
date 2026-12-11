@@ -30,7 +30,7 @@ pvisor-daemon serve --sandbox \
 
 ## 预制镜像合同 {#image-contract}
 
-`prepare-image` 将 registry 镜像准备到共享压缩池，固定 revision 后原子发布本机模板 manifest。Create 只打开该 revision 的 lazy projection，保留其 owner 到 VM 清理完成；完整解压和 registry pull 不在创建路径上。模板 key、准备命令与 SDK 示例见[操作指南](../../guides/daemon/index.md#install)。
+`prepare-image` 将 registry 镜像准备到共享压缩池，固定 revision 后原子发布本机模板 manifest。私有 registry 凭据来自 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。Create 只打开该 revision 的 lazy projection，保留其 owner 到 VM 清理完成；完整解压和 registry pull 不在创建路径上。模板 key、准备命令与 SDK 示例见[操作指南](../../guides/daemon/index.md#install)。
 
 新模板默认 `native_guest: true`：`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
 
@@ -61,7 +61,7 @@ OpenSandbox 基线：**1.1.0**、`release-1.1.0`、commit `b1a29cf93a823a95913f7
 
 ## 信任边界 {#security}
 
-原生 OverlayNet 提供 VM 出口网络；OpenSandbox 网络策略请求仍不支持并被拒绝，不等于 deny-all egress。宿主账户、daemon/firmware 和预制镜像属于可信输入；私有状态与同 UID IPC 不防御敌对宿主 UID/root 代码。其他本机用户可能访问 loopback 发布，仍需真实服务鉴权与宿主控制。秘密不进入 supervisor argv 或宿主环境，但保存在私有记录中。不承诺安全审计或敌对多用户隔离。
+原生 OverlayNet 提供 VM 出口网络；OpenSandbox 网络策略请求仍不支持并被拒绝，不等于 deny-all egress。宿主账户、daemon/firmware 和预制镜像属于可信输入；私有状态与同 UID IPC 不防御敌对宿主 UID/root 代码。其他本机用户可能访问 loopback 发布，仍需真实服务鉴权与宿主控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。不承诺安全审计或敌对多用户隔离。
 
 ## 故障处理 {#runbook}
 

@@ -65,7 +65,7 @@ data/sha256/<aa>/<bb>/<plaintext-chunk-sha256>
 | 单 metadata 对象／控制对象 | 64 MiB／1 MiB |
 | 单解压 frame | 约 1 MiB（大文件块及编码开销）；普通索引叶目标 64 KiB |
 | 每个已加载镜像索引 LRU | 16 MiB 解码驻留预算／4,096 项 |
-| PortableCache 内容 LRU | 64 MiB／4,096 项 |
+| PortableCache 内容 LRU | 8 MiB／4,096 项 |
 | PortableCache 已加载镜像 | 4 个 |
 
 预算随最后一个活动引用释放，不因淘汰而提前解除计量。一个 `index.bin` 仍有 64 MiB 上限，达到条目上限之前也可能因长名称／属性而拒绝发布。发布器的元数据规划仍为 O(N) 内存，编码内容临时落盘、八个上传 worker 有界；没有实现外部排序或无限容量索引。

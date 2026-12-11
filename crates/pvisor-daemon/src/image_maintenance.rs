@@ -3,6 +3,7 @@ use crate::api::{PreparedCatalog, PreparedCatalogService};
 use pvisor::docker::{PoolPruneOptions, PoolPruneReport, PoolUsage, Store};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +37,7 @@ struct CacheStats {
 
 struct ImageMaintenance {
     images_dir: PathBuf,
+    state_dir: PathBuf,
     store: Store,
     max_bytes: Option<u64>,
     cache: Option<CacheStats>,
@@ -54,7 +56,13 @@ fn now_ms() -> u64 {
 fn error_text(error: &anyhow::Error) -> String {
     let mut text = format!("{error:#}");
     if text.len() > ERROR_LIMIT {
-        text.truncate(ERROR_LIMIT);
+        let end = text
+            .char_indices()
+            .map(|(index, character)| index + character.len_utf8())
+            .take_while(|end| *end <= ERROR_LIMIT)
+            .last()
+            .unwrap_or(0);
+        text.truncate(end);
         text.push_str("...");
     }
     text
@@ -63,6 +71,7 @@ fn error_text(error: &anyhow::Error) -> String {
 impl ImageMaintenance {
     fn new(
         images_dir: PathBuf,
+        state_dir: PathBuf,
         max_bytes: Option<u64>,
         cache_endpoint: Option<String>,
     ) -> anyhow::Result<Self> {
@@ -70,6 +79,7 @@ impl ImageMaintenance {
         let usage = store.pool_usage().ok();
         Ok(Self {
             images_dir,
+            state_dir,
             store,
             max_bytes,
             cache: cache_endpoint.map(|endpoint| CacheStats {
@@ -99,12 +109,14 @@ impl ImageMaintenance {
         let result = (|| {
             let catalog = PreparedCatalog::new(self.images_dir.clone()).list()?;
             let pool = self.store.image_pool_location();
-            let roots: Vec<_> = catalog
+            let mut roots: BTreeSet<_> = catalog
                 .into_iter()
                 .filter(|(_, image)| image.cache.location == pool)
                 .map(|(_, image)| image.cache.handle)
                 .collect();
-            self.store.prune_images_with_roots(
+            roots.extend(crate::runtime::active_image_handles(&self.state_dir)?);
+            let roots: Vec<_> = roots.into_iter().collect();
+            self.store.prune_images_with_exact_roots(
                 &roots,
                 &PoolPruneOptions {
                     all: false,
@@ -238,20 +250,24 @@ async fn run(maintenance: Arc<ImageMaintenance>) {
 
 /// Start periodic reclamation of daemon prepared templates.
 ///
-/// The catalog manifests under `images_dir` are treated as roots, so published
-/// templates are never removed as unreferenced data. Unreferenced revisions,
-/// content objects, abandoned imports and stale projections are reclaimed.
-/// `max_bytes` is a soft target for the prepared store; if referenced data
-/// exceeds it the GC reports `over_quota` but does not delete references.
-/// `cache_endpoint` enables optional cache-worker counters in the metrics
-/// snapshot. The task runs immediately and then every six hours.
+/// The catalog manifests under `images_dir` and the image pins of durable
+/// sandbox records under `state_dir` are roots. Replacing a template therefore
+/// cannot reclaim a revision still used by a running or recovering sandbox.
+/// Unreferenced revisions, content objects, abandoned imports and stale
+/// projections are reclaimed. `max_bytes` is a soft target for the prepared
+/// store; if referenced data exceeds it the GC reports `over_quota` but does
+/// not delete references. `cache_endpoint` enables optional cache-worker
+/// counters in the metrics snapshot. The task runs immediately and then every
+/// six hours.
 pub(crate) fn start_image_maintenance(
     images_dir: PathBuf,
+    state_dir: PathBuf,
     max_bytes: Option<u64>,
     cache_endpoint: Option<String>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let maintenance = Arc::new(ImageMaintenance::new(
         images_dir,
+        state_dir,
         max_bytes,
         cache_endpoint,
     )?);
@@ -270,10 +286,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn error_text_truncates_at_a_character_boundary() {
+        let error = anyhow::anyhow!("{}中", "a".repeat(ERROR_LIMIT - 1));
+        let text = error_text(&error);
+        assert!(text.is_char_boundary(text.len() - 3));
+        assert!(text.ends_with("..."));
+        assert!(text.len() <= ERROR_LIMIT + 3);
+    }
+
+    #[test]
     fn empty_prepared_store_sweep_is_safe_and_reports_metrics() {
         let temporary = tempfile::tempdir().unwrap();
         let images = temporary.path().join("images");
-        let maintenance = ImageMaintenance::new(images, Some(0), None).unwrap();
+        let state = temporary.path().join("state");
+        let maintenance = ImageMaintenance::new(images, state, Some(0), None).unwrap();
         let report = maintenance.run_once().unwrap();
         assert_eq!(report.removed_revisions, 0);
         assert_eq!(report.removed_objects, 0);
@@ -290,7 +316,7 @@ mod tests {
 mod prepared_tests {
     use super::*;
     use pvisor::docker::build::{BuildOptions, build};
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, os::unix::fs::OpenOptionsExt, path::Path};
 
     fn build_image(store: &Store, context: &std::path::Path) -> pvisor::docker::Image {
         std::fs::create_dir_all(context).unwrap();
@@ -322,6 +348,36 @@ mod prepared_tests {
         .unwrap()
     }
 
+    fn age_revisions(pool: &Path) {
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        for image in std::fs::read_dir(pool.join("meta")).unwrap() {
+            let image = image.unwrap().path();
+            for platform in std::fs::read_dir(image.join("platforms")).unwrap() {
+                let platform = platform.unwrap().path();
+                for revision in std::fs::read_dir(platform.join("revisions")).unwrap() {
+                    let revision = revision.unwrap().path();
+                    std::fs::File::open(&revision)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    fn write_state_pin(state: &Path, name: &str, prepared: &crate::api::PreparedImage) {
+        let directory = state.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join("identity.json"))
+            .unwrap();
+        serde_json::to_writer(&mut file, &serde_json::json!({"image": prepared})).unwrap();
+        file.sync_all().unwrap();
+    }
+
     #[test]
     fn prepared_manifest_handles_are_gc_roots() {
         let temporary = tempfile::tempdir().unwrap();
@@ -345,11 +401,52 @@ mod prepared_tests {
             serde_json::to_vec(&prepared).unwrap(),
         )
         .unwrap();
-        let maintenance = ImageMaintenance::new(images, Some(0), None).unwrap();
+        let state = temporary.path().join("state");
+        let maintenance = ImageMaintenance::new(images, state, Some(0), None).unwrap();
         let report = maintenance.run_once().unwrap();
         assert_eq!(report.removed_revisions, 0);
         let value = maintenance.snapshot();
         assert_eq!(value["gc"]["runs"], 1);
         assert!(value["pool"]["revisions"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn active_sandbox_pin_prevents_reclaiming_a_replaced_template() {
+        let temporary = tempfile::tempdir().unwrap();
+        let images = temporary.path().join("images");
+        let state = temporary.path().join("state");
+        let store = Store::open(images.join("store")).unwrap();
+        let image = build_image(&store, &temporary.path().join("context"));
+        let prepared = crate::api::PreparedImage {
+            rootfs: images.join("store"),
+            entrypoint: vec![],
+            cmd: vec![],
+            env: BTreeMap::new(),
+            library_dir: None,
+            e2b: None,
+            pooled_image: image,
+            native_opensandbox: false,
+            native_e2b: false,
+            native_guest: false,
+        };
+        for image in store.images().unwrap() {
+            store.rmi(&image.reference, true).unwrap();
+        }
+        write_state_pin(&state, "running", &prepared);
+        age_revisions(&store.image_pool_location());
+
+        let maintenance = ImageMaintenance::new(images, state.clone(), Some(0), None).unwrap();
+        let report = maintenance.run_once().unwrap();
+        assert_eq!(report.removed_revisions, 0);
+        assert!(
+            maintenance.snapshot()["pool"]["revisions"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+
+        std::fs::remove_dir_all(&state).unwrap();
+        let report = maintenance.run_once().unwrap();
+        assert_eq!(report.removed_revisions, 1);
     }
 }
