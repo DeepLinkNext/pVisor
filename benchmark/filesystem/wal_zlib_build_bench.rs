@@ -18,8 +18,9 @@ fn main() {
     group
         .sample_size(24)
         .sampling_mode(SamplingMode::Flat)
-        .warm_up_time(Duration::from_millis(1))
-        .measurement_time(Duration::from_millis(100));
+        // Keep one three-arm block per Criterion sample; VM launches are outside the returned clock.
+        .warm_up_time(Duration::from_nanos(1))
+        .measurement_time(Duration::from_nanos(1));
     let arms = ["native", "rootfs-control", "rootfs-wal-zstd"];
     let mut block = 0;
     group.bench_function("three-arm-block", |bencher| {
