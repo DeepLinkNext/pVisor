@@ -167,6 +167,16 @@ fn timed_scan() -> io::Result<()> {
 }
 
 fn incremental_zlib_build() -> io::Result<()> {
+    let baseline_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    for entry in fs::read_dir(".")? {
+        let path = entry?.path();
+        let extension = path.extension().and_then(|value| value.to_str());
+        if matches!(extension, Some("c" | "h"))
+            || path.file_name().is_some_and(|name| name == "Makefile.in")
+        {
+            fs::File::open(path)?.set_times(fs::FileTimes::new().set_modified(baseline_time))?;
+        }
+    }
     for entry in fs::read_dir(".")? {
         let path = entry?.path();
         if path.extension().is_some_and(|extension| extension == "o") {

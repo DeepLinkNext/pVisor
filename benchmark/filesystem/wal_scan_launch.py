@@ -44,7 +44,7 @@ if arm in docker_arms:
     memory = "512m" if operation == "zlib-build" else "256m"
     args = [cli, "run", "--rm", "--cpus", cpus, "--memory", memory, "--network", "none"]
     if operation == "zlib-build":
-        for mount in ("/usr", "/lib", "/lib64"):
+        for mount in ("/usr", "/lib", "/lib64", "/bin"):
             args.extend(["-v", f"{mount}:{mount}:ro"])
     if probe == "probe-phases":
         args.extend(["--entrypoint", "/probe-phases"])
