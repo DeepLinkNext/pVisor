@@ -28,7 +28,7 @@ struct Args {
     /// exclusive ownership of the rootfs for the VM lifetime.
     #[arg(long)]
     root_metadata_ttl_ms: Option<u64>,
-    /// Empty fixture directory, disjoint from rootfs; mount a fresh overlay at /work.
+    /// Empty fixture directory, disjoint from rootfs; use it for a fresh rootfs stage.
     #[arg(long)]
     stage_workspace: Option<PathBuf>,
     /// Route stdin, stdout and stderr through the named virtio-serial ports (requires pipes).
@@ -62,16 +62,6 @@ fn run(args: Args) -> anyhow::Result<()> {
     } else if VmPlatform::embedded_kernel().is_none() {
         vm.set_firmware_path(VmPlatform::resolve_firmware_path(None)?)?;
     }
-    if let Some(ttl_ms) = args.root_metadata_ttl_ms {
-        vm.filesystem_with_metadata_ttl(
-            "/dev/root",
-            &root,
-            0,
-            std::time::Duration::from_millis(ttl_ms),
-        )?;
-    } else {
-        vm.filesystem("/dev/root", &root, 0)?;
-    }
     if args.task_stdio {
         vm.task_stdio(0, 1, 2)?;
     }
@@ -91,34 +81,33 @@ fn run(args: Args) -> anyhow::Result<()> {
             stage.read_dir()?.next().is_none(),
             "stage workspace must be empty"
         );
-        let lower = stage.join("lower");
         let upper = stage.join("upper");
         let work = stage.join("work");
-        for directory in [&lower, &upper, &work] {
+        for directory in [&upper, &work] {
             std::fs::create_dir(directory)?;
         }
-        vm.overlay(
-            "benchmark-stage",
-            OverlayConfig {
-                lower_dirs: vec![lower],
-                lower_mutability: vec![LayerMutability::Immutable],
-                upper_dir: upper,
-                work_dir: Some(work),
-                preimage_dir: None,
-                apply_target: None,
-                baseline_lower: None,
-                baseline_content_index: None,
-                excluded_paths: vec![],
-                access_policy: Default::default(),
-                semantics: PermissionSemantics::LinuxComplete,
-            },
+        vm.stage_rootfs(OverlayConfig {
+            lower_dirs: vec![root.clone()],
+            lower_mutability: vec![LayerMutability::Immutable],
+            upper_dir: upper,
+            work_dir: Some(work),
+            preimage_dir: None,
+            apply_target: None,
+            baseline_lower: None,
+            baseline_content_index: None,
+            excluded_paths: vec![],
+            access_policy: Default::default(),
+            semantics: PermissionSemantics::LinuxComplete,
+        })?;
+    } else if let Some(ttl_ms) = args.root_metadata_ttl_ms {
+        vm.filesystem_with_metadata_ttl(
+            "/dev/root",
+            &root,
             0,
+            std::time::Duration::from_millis(ttl_ms),
         )?;
-        config.shares.push(pvisor_guest::api::GuestShare {
-            tag: "benchmark-stage".into(),
-            path: "/work".into(),
-            read_only: false,
-        });
+    } else {
+        vm.filesystem("/dev/root", &root, 0)?;
     }
     if let Some(readonly) = args.readonly {
         let readonly = readonly.canonicalize()?;
@@ -176,16 +165,18 @@ mod tests {
             ("--memory", "0"),
             ("--memory", "65537"),
         ] {
-            assert!(Cli::try_parse_from([
-                "vm_api_case",
-                "--rootfs",
-                "root",
-                option,
-                value,
-                "--",
-                "/probe"
-            ])
-            .is_err());
+            assert!(
+                Cli::try_parse_from([
+                    "vm_api_case",
+                    "--rootfs",
+                    "root",
+                    option,
+                    value,
+                    "--",
+                    "/probe"
+                ])
+                .is_err()
+            );
         }
         assert!(Cli::try_parse_from(["vm_api_case", "--rootfs", "root"]).is_err());
     }

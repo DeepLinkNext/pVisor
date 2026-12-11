@@ -72,20 +72,22 @@ vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负�
 管道往返测的是 IPC 和调度，不是跨核扩展能力或网络延迟。
 
 tmpfs 在 guest 内单独挂载，用 `statfs` 验证 `TMPFS_MAGIC`，不假设 `/tmp` 是 tmpfs。
-磁盘项要求证据目录在宿主磁盘上的 ext4、XFS 或 btrfs。pVisor 的四个 `disk-*` 项和
-`fs-metadata-tree` 在 `/work` 使用 virtio-fs Stage：空的不可变 lower，每个 VM 新建独占
-upper 和 work，不配置 review/apply 日志或目标；退出后检查 lower 和被挂载覆盖的根目录
-`/work` 没有写入。原探针不变，因此覆写仍测已填满的 upper 文件，而不是首次 copy-up。
-Firecracker 仍使用独占 ext4 镜像、virtio-blk 和 Writeback 模式以传递 flush。这里测的是
-各自文件路径的读写，不是裸盘带宽、断电持久性或等价 Stage 语义。
+磁盘项要求证据目录在宿主磁盘上的 ext4、XFS 或 btrfs。四个 `disk-*` 项和
+`fs-metadata-tree` 都在 `/work` 测。基线保留独立的 virtio-fs `/work` overlay；候选 Rust
+native RNGK 把整棵 rootfs 作为不可变 lower，以独占 upper/work 调用 `stage_rootfs`，从而测
+WAL rootfs stage。Linux 固件使用同一 rootfs overlay 配置，但不启用 RNGK WAL。
+各 VM 都使用新 stage，不含 review/apply；退出后验证 lower 中的 `/work` 未被修改。
+Firecracker 仍使用独占 ext4 镜像、virtio-blk 和 Writeback 模式以传递 flush。各后端的
+stage 路径不同，这组门禁用于检查候选变化，不作为等价 stage 实现的基准排名。
+这里测的是各自文件路径的读写，不是裸盘带宽或断电持久性。
 
 ## 本地复现
 
 需要可读写的 `/dev/kvm`、`e2fsprogs`、支持静态链接的 C 编译器和两套被测制品。
 在**各自版本**的 checkout 里分别准备 Linux 固件和 Rust kernel。构建宿主 GNU 目标的
-VM API 运行器前，将候选 checkout 的 `crates/pvisor-vm/src/probes/vm_api_case.rs`
-复制到基线 checkout 的同一路径（CI 也用同一份探针适配器）。两个运行器必须支持
-`--stage-workspace`；比较工具不会读取旧的直通 `vm_guest` 基线。
+VM API 运行器时保留各自 checkout 中的 `vm_api_case`：基线适配器挂载原 `/work` overlay，
+候选适配器通过 `stage_rootfs` 选择 WAL rootfs stage。两个版本使用相同的
+`--stage-workspace` 命令行和 workload；比较工具不会读取旧的直通 `vm_guest` 基线。
 
 ```sh
 mise run fw -- build --target x86_64-unknown-linux-musl  # 记下输出的 Linux 固件文件路径

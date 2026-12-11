@@ -125,10 +125,11 @@ jobs:
             # Reuse this revision's content-addressed firmware builds.
             fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
             native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --build-dir "$build/pvisor-kernel")"
-            # Run the same probe adapter against each revision's VM implementation.
-            if [[ "$repo" != "$GITHUB_WORKSPACE" ]]; then
-              cp "$GITHUB_WORKSPACE/crates/pvisor-vm/src/probes/vm_api_case.rs" crates/pvisor-vm/src/probes/vm_api_case.rs
+            if [[ "$COHORT" == candidate ]]; then
+              jq -e '.root_stage_wal == 1' "$native/kernel.json" >/dev/null
             fi
+            # Keep each revision's probe adapter: the candidate routes staged
+            # file workloads through rootfs WAL; the base lacks that API.
             PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release -p pvisor-vm --example vm_api_case
             mkdir "$artifact/vm"
             cp "$fw" "$artifact/vm/libkrunfw.so.5"
