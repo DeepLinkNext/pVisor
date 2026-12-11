@@ -30,7 +30,7 @@ An occupied v1 registry or a v2 header without the native `owner.json` marker is
 
 ## Prepared image contract {#image-contract}
 
-`prepare-image` prepares a registry image in the shared compressed pool, pins its revision and atomically publishes a local template manifest. Create opens that revision's lazy projection and retains its owner until VM cleanup completes. Registry pulls and complete extraction are outside creation. See the [user guide](../../guides/daemon/index.md#install) for keys, preparation commands and SDK examples.
+`prepare-image` prepares a registry image in the shared compressed pool, pins its revision and atomically publishes a local template manifest. Private registry credentials come from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). Create opens that revision's lazy projection and retains its owner until VM cleanup completes. Registry pulls and complete extraction are outside creation. See the [user guide](../../guides/daemon/index.md#install) for keys, preparation commands and SDK examples.
 
 New templates default to `native_guest: true`. The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
 
@@ -61,7 +61,7 @@ The same service also supports a partial local E2B Python SDK **2.59.0** profile
 
 ## Trust boundary {#security}
 
-Native OverlayNet supplies VM outbound networking; OpenSandbox network-policy requests remain unsupported and rejected, not deny-all egress. Trust the host account, daemon/firmware and prepared image; private state and same-UID IPC do not protect against hostile host-UID/root code. Other local users may reach loopback publications, so real service authentication and host controls remain necessary. Secrets stay out of supervisor argv and host environment but persist in private records. No security audit or hostile multi-user assurance is claimed.
+Native OverlayNet supplies VM outbound networking; OpenSandbox network-policy requests remain unsupported and rejected, not deny-all egress. Trust the host account, daemon/firmware and prepared image; private state and same-UID IPC do not protect against hostile host-UID/root code. Other local users may reach loopback publications, so real service authentication and host controls remain necessary. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; these are trusted host configuration and never guest-visible. No security audit or hostile multi-user assurance is claimed.
 
 ## Failure handling {#runbook}
 

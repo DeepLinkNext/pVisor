@@ -154,7 +154,7 @@ pvisor image prune-staging           # 清理进程崩溃遗留的导入暂存�
 
 ### 5.1 预制模板与创建沙箱
 
-daemon 在创建沙箱时不拉取、不解包镜像。运维人员先准备模板，模板会固定一个池中的 revision；之后每次创建沙箱都直接打开这个 revision，按需读取。
+daemon 在创建沙箱时不拉取、不解包镜像。运维人员先准备模板，模板会固定一个池中的 revision；之后每次创建沙箱都直接打开这个 revision，按需读取。私有 registry 的基础镜像通过 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）认证。
 
 ```bash
 # 准备模板：下载基础镜像、写入 daemon 的共享压缩存储，并固定 revision
@@ -198,7 +198,7 @@ asyncio.run(main())
 
 ### 5.2 自动维护与指标
 
-`serve --sandbox` 启动后立即执行一次镜像回收，之后每 6 小时一次。所有 `images_dir/<name>.json` 中的模板都是回收的根，不会因为"当前没有沙箱使用"而被删除；回收对象只有未引用的 revision、内容对象、废弃导入和过期投影。`--images-max-bytes` 给模板存储设定软目标，被引用的数据永远不会为满足目标而删除。
+`serve --sandbox` 启动后立即执行一次镜像回收，之后每 6 小时一次。`images_dir/<name>.json` 中的模板，以及持久化 sandbox 记录中固定的 image handle，都是回收的根；覆盖或刷新模板不会删除仍在运行或待恢复 sandbox 使用的 revision。回收对象只有未引用的 revision、内容对象、废弃导入和过期投影。`--images-max-bytes` 给模板存储设定软目标，被引用的数据永远不会为满足目标而删除。
 
 ```bash
 curl --fail-with-body -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \

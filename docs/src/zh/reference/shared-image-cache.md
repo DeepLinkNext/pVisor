@@ -98,7 +98,7 @@ s3://your-bucket/pvisor-cache/
 
 发布先写并校验全部共享内容、镜像元数据与 COMMIT，再 CAS 更新自身平台的 HEAD。同一旧 HEAD 只有一个发布者能提交；冲突明确失败，不盲目覆盖。损坏的已存在不可变对象也拒绝复用，不覆盖其他镜像正在使用的数据。失败会留下尚未引用的版本/对象。上传完成记录保留在 uploads，清理留给离线维护。
 
-打开只获取控制对象、root.bin 与根目录 frame，不完整解析文件列表。lookup/readdir 按需取独立压缩索引 frame；V1 内容读取只取所需的压缩帧范围。索引 LRU 限制为 16 MiB 解码驻留，内容为 64 MiB／4,096 项；非池读取器可将编码 frame 持久保存到 <user-cache>/pvisor/cache-v2/objects/<location-hash>/。本地池普通读取没有持久 raw 镜像副本。本地缓存损坏后重新获取；远端缺失、损坏和鉴权失败明确报错，不填零、不改走 registry。
+打开只获取控制对象、root.bin 与根目录 frame，不完整解析文件列表。lookup/readdir 按需取独立压缩索引 frame；V1 内容读取只取所需的压缩帧范围。索引 LRU 限制为 16 MiB 解码驻留，内容为 8 MiB／4,096 项；非池读取器可将编码 frame 持久保存到 <user-cache>/pvisor/cache-v2/objects/<location-hash>/。本地池普通读取没有持久 raw 镜像副本。本地缓存损坏后重新获取；远端缺失、损坏和鉴权失败明确报错，不填零、不改走 registry。
 
 读写模式的可变 tag HEAD 在五分钟内复用；--refresh 由发布端显式更新。只读模式始终使用已发布 HEAD，无 registry 查询。每个任务固定返回的 image_handle，旧 revision 保留时仍可读取。IMAGE@sha256:… 是独立引用，需要另行发布其 meta；持有 tag 返回的 image_handle 已能固定那个版本。
 
@@ -162,7 +162,7 @@ cargo run --locked -p pvisor --example cache_probe -- \
 显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 V2 池。显式 rootfs 目录和原生容器执行保持原有行为。
 
 VM 客户端将不可变只读 lower 直接接入 virtio-fs 文件服务，保留现有的可写 upper，不建立中间宿主 FUSE 挂载。host 工具仍通过 FUSE 适配器访问同一后端。元数据按需获取，并在后端使用期间保留在内存中。`metadata_generation` 固定为 revision 的 COMMIT 摘要；socket/文件系统/S3 客户端可持久缓存校验过的属性和目录页，重建 OCI 解包目录不改变已发布 revision。socket/文件系统/S3 客户端将内容以 1 MiB 块缓存到 `<user-cache>/pvisor/blocks/<endpoint-hash>/<read-handle-hash>/`，
-按文件/块为键。macOS 上 `<user-cache>` 为 `~/Library/Caches`；Linux 上为 `$XDG_CACHE_HOME`，通常为 `~/.cache`。此块缓存独立于 `--image-store` 和 `PVISOR_IMAGE_STORE`。小文件占用一个不填充的块；大文件只获取被访问的块。每个后端都会在按文件为键的内存缓存中保留已校验内容，上限 64 MiB 和 4096 块，FIFO 淘汰。热读只复制请求的切片，不重新打开或重新哈希磁盘块。内存未命中时，磁盘块会再次校验；磁盘损坏不会改变已校验并保留在内存中的字节。新块经校验和后原子发布，并通过文件锁在本地进程间共享；损坏的磁盘块会被重新获取。VM 维护私有元数据投影和稀疏占位文件，但 guest READ 使用后端内容，不读取空洞。内核预读可能获取相邻字节，copy-up 和文件摘要需要完整原文件，完整快照或自包含目录导出会补齐全树；普通按需读取不提取完整镜像。
+按文件/块为键。macOS 上 `<user-cache>` 为 `~/Library/Caches`；Linux 上为 `$XDG_CACHE_HOME`，通常为 `~/.cache`。此块缓存独立于 `--image-store` 和 `PVISOR_IMAGE_STORE`。小文件占用一个不填充的块；大文件只获取被访问的块。每个后端都会在按文件为键的内存缓存中保留已校验内容，上限 8 MiB 和 4096 块，FIFO 淘汰。热读只复制请求的切片，不重新打开或重新哈希磁盘块。内存未命中时，磁盘块会再次校验；磁盘损坏不会改变已校验并保留在内存中的字节。新块经校验和后原子发布，并通过文件锁在本地进程间共享；损坏的磁盘块会被重新获取。VM 维护私有元数据投影和稀疏占位文件，但 guest READ 使用后端内容，不读取空洞。内核预读可能获取相邻字节，copy-up 和文件摘要需要完整原文件，完整快照或自包含目录导出会补齐全树；普通按需读取不提取完整镜像。
 
 直接后端在 VM 运行期间保持接入，结束后释放私有投影；host FUSE 的挂载则保持到使用者退出。缓存的块保留。服务失败后缓存数据仍可读取，但缺失的块会以 I/O 错误失败。摘要和端点在一次运行期间固定；运行中途不会回退到 registry。缓存端点/令牌会从隐式继承的 guest 环境变量中移除。
 
@@ -213,7 +213,7 @@ TCP 要求至少 16 字节的令牌，且只接受字面 loopback IP 端点。�
 | `open` | `handle`, `architecture` | `prepared` |
 | `metadata` | `handle`, `object_name`, `offset`, `length` | `data` + bytes |
 
-`prepare` 为客户端架构请求 Linux 镜像，与服务端架构无关。已发布的 V2 HEAD 记录平台摘要和启动配置，不依赖持久 raw 准备记录。本地池标签可离线使用到显式刷新或替换；可写文件系统/S3 后端对可变 HEAD 复用五分钟，对不可变摘要 HEAD 则复用到 refresh。设 `refresh: true` 强制 registry 解析。导入失败保留旧 HEAD，并清理临时目录。registry 连接超时为 10 秒，阻塞请求及 body 读取超时为 30 秒。瞬态 blob 传输失败用新临时文件重试一次；429/503 按不超过十秒的 Retry-After 重试一次；过期标签不会静默回退到陈旧数据。本地引用/平台锁串行化本地导入；远程 HEAD 通过条件更新发布。`read`、`stat`、`list` 要求已发布的不可变句柄，不隐式拉取镜像。
+`prepare` 为客户端架构请求 Linux 镜像，与服务端架构无关。缓存 worker 从 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）读取私有 registry 凭据。已发布的 V2 HEAD 记录平台摘要和启动配置，不依赖持久 raw 准备记录。本地池标签可离线使用到显式刷新或替换；可写文件系统/S3 后端对可变 HEAD 复用五分钟，对不可变摘要 HEAD 则复用到 refresh。设 `refresh: true` 强制 registry 解析。导入失败保留旧 HEAD，并清理临时目录。registry 连接超时为 10 秒，阻塞请求及 body 读取超时为 30 秒。瞬态 blob 传输失败用新临时文件重试一次；429/503 按不超过十秒的 Retry-After 重试一次；过期标签不会静默回退到陈旧数据。本地引用/平台锁串行化本地导入；远程 HEAD 通过条件更新发布。`read`、`stat`、`list` 要求已发布的不可变句柄，不隐式拉取镜像。
 
 目录页包含与 `stat` 相同的属性，避免为每个子项单独请求。页最多 256 个条目，并会缩小以适应 JSON
 帧上限（含长字节数组名和符号链接目标）。目录属性为必填字段，仅包含名字的响应会被拒绝。持久化的页在多次挂载间保留其属性。

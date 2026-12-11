@@ -65,7 +65,7 @@ Open reads only controls, the root descriptor and root-directory frame. Path loo
 | Individual metadata/control object | 64 MiB/1 MiB |
 | Decoded frame | Approximately 1 MiB including large-chunk encoding overhead; ordinary index leaves target 64 KiB |
 | Index LRU per loaded image | 16 MiB decoded residency budget/4,096 entries |
-| PortableCache content LRU | 64 MiB/4,096 entries |
+| PortableCache content LRU | 8 MiB/4,096 entries |
 | Loaded images per PortableCache | 4 |
 
 Charges survive eviction until the last active reference is released. One `index.bin` still has a 64 MiB limit: long names/attributes can cause rejection before the entry limit. Publication metadata planning still requires O(N) memory; encoded content is staged to disk and eight upload workers are bounded. External sorting and unbounded index capacity are not implemented.

@@ -1889,7 +1889,7 @@ Unix client, preserving single-threaded namespace setup.
   cache frames may be refetched. Decoded nodes have a 16 MiB/4,096-entry LRU;
   evicted allocations held by active readers live until their last `Arc` is
   released. These caps bound cache retention, not all active-reader memory. Content
-  frames have a separate 64 MiB/4,096-entry cache. Same-key misses coalesce with
+  frames have a separate 8 MiB/4,096-entry cache. Same-key misses coalesce with
   bounded concurrent admission. Persistent encoded disk caches have no total
   eviction quota. Initial immutable-object,
   header and root-page reads are synchronous: runner lower reconstruction happens
