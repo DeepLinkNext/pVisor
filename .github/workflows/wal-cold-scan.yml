@@ -162,7 +162,7 @@ jobs:
           PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           context="$RUNNER_TEMP/scan-build-context"
-          mkdir -p "$context/tree"/{bin,dev,etc,lib,lib64,proc,repo,run,sbin,sys,tmp,usr}
+          mkdir -p "$context/tree"/{bin,dev,etc,lib,lib64,proc,run,sbin,sys,tmp,usr}
           touch "$context/tree/usr/.readonly-toolchain-mount"
           python3 - "$SCAN_TREE" "$context/tree/repo" <<'PY'
           import shutil
