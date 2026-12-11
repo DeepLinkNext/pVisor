@@ -37,7 +37,7 @@ use crate::api::{
 };
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -245,6 +245,40 @@ pub struct NativeRuntime {
     operations: SandboxLocks,
 }
 
+/// Storage, TLS and proxy configuration needed by remote lazy image readers.
+/// Lifecycle, cache and unrelated host secrets remain outside the supervisor.
+/// The supervisor is a trusted host process; these values never enter guest env.
+fn supervisor_environment(
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    const EXACT: &[&str] = &[
+        "HOME",
+        "XDG_CACHE_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "PVISOR_GCS_ENDPOINT",
+    ];
+    env.into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                EXACT.contains(&key)
+                    || key.starts_with("AWS_")
+                    || key.starts_with("GOOGLE_")
+                    || key.starts_with("GCS_")
+                    || key.starts_with("CLOUDSDK_")
+            })
+        })
+        .collect()
+}
+
 impl NativeRuntime {
     fn directory(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
@@ -266,6 +300,7 @@ impl NativeRuntime {
         let mut command = Command::new(&self.config.executable);
         command
             .env_clear()
+            .envs(supervisor_environment(std::env::vars_os()))
             .env("TMPDIR", directory.join("run/tmp"))
             .args(["native-supervisor", "--sandbox-dir"])
             .arg(directory)
@@ -2554,6 +2589,47 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     ensure!(bytes.len() <= IPC_LIMIT, "native record exceeds size limit");
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid native record"))
 }
+
+#[derive(Deserialize)]
+struct StoredImagePin {
+    image: PreparedImage,
+}
+
+/// Immutable image handles pinned by durable sandbox preparation or identity.
+/// Image maintenance treats these as GC roots so replacing a template cannot
+/// delete a revision still used by a running or recovering sandbox.
+pub(crate) fn active_image_handles(directory: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut handles = BTreeSet::new();
+    for entry in entries {
+        let sandbox = entry?.path();
+        let metadata = fs::symlink_metadata(&sandbox)?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        // A tombstone proves native absence; its lingering identity is not a reader.
+        if sandbox.join("tombstone.json").try_exists()? {
+            continue;
+        }
+        for name in ["preparing.json", "identity.json"] {
+            let record = sandbox.join(name);
+            match fs::symlink_metadata(&record) {
+                Ok(metadata) if metadata.is_file() => {
+                    let pin: StoredImagePin = read_json(&record)?;
+                    handles.insert(pin.image.pooled_image.cache.handle);
+                }
+                Ok(_) => bail!("sandbox image record is not a regular file"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(handles.into_iter().collect())
+}
 /// Publish immutable records without replacement. hard_link makes the final
 /// name atomic while preserving create-new semantics; fsync both file and dir.
 fn publish_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -2896,6 +2972,21 @@ mod tests {
             },
             operations: SandboxLocks::default(),
         }
+    }
+
+    #[test]
+    fn active_image_handles_read_preparation_and_identity_but_skip_tombstones() {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, directory) = identity_fixture(temp.path());
+        let state = directory.parent().unwrap();
+        let handle = identity.image.pooled_image.cache.handle.clone();
+
+        publish_new(&directory.join("preparing.json"), &identity).unwrap();
+        publish_new(&directory.join("identity.json"), &identity).unwrap();
+        assert_eq!(active_image_handles(state).unwrap(), vec![handle]);
+
+        publish_new(&directory.join("tombstone.json"), &serde_json::json!({})).unwrap();
+        assert!(active_image_handles(state).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4460,5 +4551,43 @@ mod tests {
         assert!(constant_time_equal("abc", "abc"));
         assert!(!constant_time_equal("abc", "abd"));
         assert!(!constant_time_equal("abc", "abcd"));
+    }
+
+    #[test]
+    fn supervisor_inherits_storage_config_but_not_lifecycle_secrets() {
+        let input = [
+            ("OPEN_SANDBOX_API_KEY", "secret"),
+            ("E2B_API_KEY", "secret"),
+            ("PVISOR_CACHE_TOKEN", "secret"),
+            ("PATH", "/usr/bin"),
+            ("AWS_ACCESS_KEY_ID", "key"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("AWS_ENDPOINT", "https://s3.example"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/run/secrets/gcp.json"),
+            ("HOME", "/home/user"),
+            ("SSL_CERT_FILE", "/etc/pki/private.pem"),
+            ("HTTPS_PROXY", "http://proxy"),
+        ];
+        let environment = supervisor_environment(
+            input
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+        let keys: Vec<_> = environment
+            .iter()
+            .map(|(key, _)| key.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_ENDPOINT",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "HOME",
+                "SSL_CERT_FILE",
+                "HTTPS_PROXY",
+            ]
+        );
     }
 }
