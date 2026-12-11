@@ -593,7 +593,11 @@ fn published_end(window: &File, previous: usize) -> io::Result<usize> {
     let mut bytes = [0; 8];
     window.read_exact_at(&mut bytes, 0)?;
     let end = u64::from_le_bytes(bytes);
-    let cap = window.metadata()?.len().saturating_sub(4096);
+    let len = window.metadata()?.len();
+    let mapped = len
+        .saturating_sub(WAL_HEADER_SIZE as u64)
+        .min(WAL_MAPPED_PAYLOAD as u64);
+    let cap = mapped + len.saturating_sub(WAL_WINDOW_SIZE as u64);
     if end > cap || end < previous as u64 {
         return Err(invalid("published cursor out of bounds or went backwards"));
     }

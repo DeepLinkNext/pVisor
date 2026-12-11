@@ -138,7 +138,7 @@ impl Replica {
             if copied > 0 {
                 buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
             }
-            window.read_exact_at(&mut buf[copied..], 4096 + (offset + copied) as u64)
+            read_staged_wal(window, (offset + copied) as u64, &mut buf[copied..])
         })
     }
 

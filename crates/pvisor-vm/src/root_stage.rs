@@ -8,6 +8,27 @@ mod batch;
 use batch::Replica;
 use std::{sync::Arc, thread};
 
+use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
+
+pub(crate) fn wal_spool_offset(offset: u64) -> u64 {
+    debug_assert!(offset >= WAL_MAPPED_PAYLOAD as u64);
+    WAL_WINDOW_SIZE as u64 + (offset - WAL_MAPPED_PAYLOAD as u64)
+}
+
+pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+    let mapped = (WAL_MAPPED_PAYLOAD as u64)
+        .saturating_sub(offset)
+        .min(bytes.len() as u64) as usize;
+    let (prefix, tail) = bytes.split_at_mut(mapped);
+    if !prefix.is_empty() {
+        file.read_exact_at(prefix, WAL_HEADER_SIZE as u64 + offset)?;
+    }
+    if !tail.is_empty() {
+        file.read_exact_at(tail, wal_spool_offset(offset + mapped as u64))?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Publication {
     end: usize,
@@ -136,10 +157,10 @@ impl RootStage {
         let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
         let old_len = mapped.len();
-        let size = end.min(crate::vmm::ram::WAL_WINDOW_SIZE - 4096);
+        let size = end.min(WAL_MAPPED_PAYLOAD);
         mapped.resize(size, 0);
         let result = window
-            .read_exact_at(&mut mapped[old_len..], 4096 + old_len as u64)
+            .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
             .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
             .and_then(|()| exchange(&candidate.upper(), &self.target));
         if let Err(err) = result {
@@ -198,7 +219,7 @@ mod tests {
             2,
             vec![1, 2, 3],
             vec![(1, b"upper".to_vec(), 1), (1, b"work".to_vec(), 2)],
-            32,
+            128,
         )
         .unwrap();
         let writer = model::wire::Writer::new(view, 64 * 1024);
@@ -274,6 +295,67 @@ mod tests {
         assert!(target.join(".wh.rebuilt").is_file());
         Ok(())
     }
+
+    #[rstest::rstest]
+    fn a_batch_crossing_the_shared_window_is_replayed_into_both_replicas() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        let mut end = 0;
+        let mut stage = |op| {
+            let mut bytes = Vec::new();
+            let outcome = writer
+                .commit_stream(op, |frame| {
+                    bytes.extend_from_slice(frame);
+                    Ok::<(), model::wire::WireError>(())
+                })
+                .unwrap();
+            let mapped = WAL_MAPPED_PAYLOAD.saturating_sub(end).min(bytes.len());
+            if mapped != 0 {
+                window.write_all_at(&bytes[..mapped], (WAL_HEADER_SIZE + end) as u64)?;
+            }
+            if mapped < bytes.len() {
+                let spool = WAL_WINDOW_SIZE + (end + mapped - WAL_MAPPED_PAYLOAD);
+                window.write_all_at(&bytes[mapped..], spool as u64)?;
+            }
+            end += bytes.len();
+            Ok::<_, io::Error>((outcome, end))
+        };
+        let (Outcome::Created(object), _) = stage(Operation::Create {
+            directory: 2,
+            name: b"data".to_vec(),
+            mode: 0o644,
+            owner: None,
+        })? else {
+            unreachable!()
+        };
+        let publish = |end: usize| {
+            window.write_all_at(&(end as u64).to_le_bytes(), 0)?;
+            root.commit_batch(&window, end as u64)
+        };
+        let mut expected = Vec::new();
+        let mut previous = 0;
+        for byte in 0..=65 {
+            let (_, end) = stage(Operation::Write {
+                object,
+                offset: expected.len() as u64,
+                data: vec![byte; model::CHUNK_BYTES],
+            })?;
+            expected.resize(expected.len() + model::CHUNK_BYTES, byte);
+            let crossed = previous < WAL_MAPPED_PAYLOAD && end >= WAL_MAPPED_PAYLOAD;
+            if byte == 0 || crossed || byte == 65 {
+                publish(end)?;
+                assert_eq!(fs::read(root.target.join("data"))?, expected);
+            }
+            previous = end;
+        }
+        let mut publication = root.cursor.lock().unwrap();
+        assert_eq!(publication.mapped.len(), WAL_MAPPED_PAYLOAD);
+        let spare = publication.take_spare().expect("refresh must succeed");
+        assert_eq!(fs::read(spare.upper().join("data"))?, expected);
+        Ok(())
+    }
+
     #[rstest::rstest]
     fn alternating_batches_reuse_uppers_and_retry_after_partial_application() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;

@@ -56,6 +56,9 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` 可关闭。Linux 固件不收到该启动参数，
 沿用原接收路径。
 
+Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
+宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
+
 ## 设备支持范围
 
 产品构建选择默认 `init-blob` 和可选 `net`，使用 KVM/HVF/WHP、

@@ -13,12 +13,14 @@ pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 
 
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
-// HVF maps whole 16 KiB host pages. The payload still starts at byte 4096.
+pub(crate) const WAL_HEADER_SIZE: usize = 4096;
+pub(crate) const WAL_MAPPED_PAYLOAD: usize = 1024 * 1024;
+// HVF maps whole 16 KiB host pages, including padding after the WAL payload.
 pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
 {
-    16 * 1024 + 1024 * 1024
+    16 * 1024 + WAL_MAPPED_PAYLOAD
 } else {
-    4096 + 1024 * 1024
+    WAL_HEADER_SIZE + WAL_MAPPED_PAYLOAD
 };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

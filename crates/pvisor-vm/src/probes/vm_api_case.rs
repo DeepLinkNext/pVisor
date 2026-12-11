@@ -165,18 +165,16 @@ mod tests {
             ("--memory", "0"),
             ("--memory", "65537"),
         ] {
-            assert!(
-                Cli::try_parse_from([
-                    "vm_api_case",
-                    "--rootfs",
-                    "root",
-                    option,
-                    value,
-                    "--",
-                    "/probe"
-                ])
-                .is_err()
-            );
+            assert!(Cli::try_parse_from([
+                "vm_api_case",
+                "--rootfs",
+                "root",
+                option,
+                value,
+                "--",
+                "/probe"
+            ])
+            .is_err());
         }
         assert!(Cli::try_parse_from(["vm_api_case", "--rootfs", "root"]).is_err());
     }

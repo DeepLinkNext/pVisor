@@ -132,7 +132,7 @@ impl ZeroCopyWriter for &mut OwnedReadBuffer {
     }
 }
 
-// The first MiB shares the existing guest RAM window. The rest is append-only.
+// The first MiB of payload shares guest RAM. The rest is host-only and append-only.
 pub(super) struct WalSpool {
     file: Arc<File>,
     end: Mutex<u64>,
@@ -143,7 +143,7 @@ impl WalSpool {
     pub(super) fn new(file: Arc<File>, stage: Arc<crate::root_stage::RootStage>) -> Self {
         Self {
             file,
-            end: Mutex::new(1 << 20),
+            end: Mutex::new(crate::vmm::ram::WAL_MAPPED_PAYLOAD as u64),
             stage,
         }
     }
@@ -151,16 +151,21 @@ impl WalSpool {
     fn append(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         let mut end = self.end.lock().unwrap();
+        let start = crate::vmm::ram::WAL_MAPPED_PAYLOAD as u64;
         let next = offset
             .checked_add(bytes.len() as u64)
-            .filter(|n| *n <= i64::MAX as u64 - 4096)
+            .filter(|n| {
+                *n <= i64::MAX as u64 - (crate::vmm::ram::WAL_WINDOW_SIZE as u64 - start)
+            })
             .ok_or_else(einval)?;
         if offset == *end {
-            self.file.write_all_at(bytes, 4096 + offset)?;
+            self.file
+                .write_all_at(bytes, crate::root_stage::wal_spool_offset(offset))?;
             *end = next;
-        } else if offset >= 1 << 20 && next <= *end {
+        } else if offset >= start && next <= *end {
             let mut prior = vec![0; bytes.len()];
-            self.file.read_exact_at(&mut prior, 4096 + offset)?;
+            self.file
+                .read_exact_at(&mut prior, crate::root_stage::wal_spool_offset(offset))?;
             if prior != bytes {
                 return Err(einval());
             }
@@ -171,14 +176,13 @@ impl WalSpool {
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
         if offset
             .checked_add(bytes.len() as u64)
             .is_none_or(|n| n > *self.end.lock().unwrap())
         {
             return Err(einval());
         }
-        self.file.read_exact_at(bytes, 4096 + offset)
+        crate::root_stage::read_staged_wal(&self.file, offset, bytes)
     }
 }
 
@@ -4145,7 +4149,9 @@ mod guest_cache_tests {
 #[cfg(test)]
 mod wal_spool_tests {
     use super::*;
+    use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
     use rstest::rstest;
+    use std::os::unix::fs::FileExt;
 
     fn spool(file: File) -> io::Result<WalSpool> {
         let scratch = tempfile::tempdir()?;
@@ -4156,7 +4162,7 @@ mod wal_spool_tests {
 
     #[rstest]
     fn append_is_contiguous_and_retries_preserve_existing_bytes() -> io::Result<()> {
-        let start = 1 << 20;
+        let start = WAL_MAPPED_PAYLOAD as u64;
         let spool = spool(tempfile::tempfile()?)?;
         spool.append(start, b"first")?;
         spool.append(start, b"first")?;
@@ -4184,10 +4190,30 @@ mod wal_spool_tests {
     fn failed_write_leaves_the_staged_end_unchanged() -> io::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let spool = spool(File::open(file.path())?)?;
-        let start = 1 << 20;
+        let start = WAL_MAPPED_PAYLOAD as u64;
         assert!(spool.append(start, b"x").is_err());
         assert_eq!(*spool.end.lock().unwrap(), start);
         assert!(spool.read(start, &mut [0]).is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    fn reading_across_the_mapping_skips_host_page_padding() -> io::Result<()> {
+        let file = tempfile::tempfile()?;
+        file.set_len(WAL_WINDOW_SIZE as u64)?;
+        let start = WAL_MAPPED_PAYLOAD as u64;
+        let mapped_end = (WAL_HEADER_SIZE + WAL_MAPPED_PAYLOAD) as u64;
+        file.write_all_at(b"before", mapped_end - 6)?;
+        let spool = spool(file)?;
+
+        spool.append(start, b"after")?;
+
+        let mut read = [0; 11];
+        spool.read(start - 6, &mut read)?;
+        assert_eq!(&read, b"beforeafter");
+        let mut padding = vec![0xff; WAL_WINDOW_SIZE - WAL_HEADER_SIZE - WAL_MAPPED_PAYLOAD];
+        spool.file.read_exact_at(&mut padding, mapped_end)?;
+        assert!(padding.iter().all(|&byte| byte == 0));
         Ok(())
     }
 }
