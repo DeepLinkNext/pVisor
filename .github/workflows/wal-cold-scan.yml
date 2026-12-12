@@ -68,7 +68,11 @@ jobs:
           control="$RUNNER_TEMP/control-bundle"
           mkdir "$control"
           ln -s "$native/kernel.bin" "$control/kernel.bin"
-          jq -e 'select(.root_stage_wal == 1) | .root_stage_wal = 0' "$native/kernel.json" > "$control/kernel.json"
+          wal_abi="$(cat pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
+          jq -e --argjson abi "$wal_abi" \
+            'if .root_stage_wal == $abi then .root_stage_wal = 0
+             else error("root_stage_wal: expected \($abi), found \(.root_stage_wal)") end' \
+            "$native/kernel.json" > "$control/kernel.json"
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$control" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-control"
           # Keep the earlier batching and directory checks on the real FUSE lower.

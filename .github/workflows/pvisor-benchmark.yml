@@ -126,7 +126,10 @@ jobs:
             fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
             native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --build-dir "$build/pvisor-kernel")"
             if [[ "$COHORT" == candidate ]]; then
-              jq -e '.root_stage_wal == 1' "$native/kernel.json" >/dev/null
+              wal_abi="$(cat pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
+              jq -e --argjson abi "$wal_abi" \
+                '.root_stage_wal == $abi or error("root_stage_wal: expected \($abi), found \(.root_stage_wal)")' \
+                "$native/kernel.json" >/dev/null
             fi
             # Keep each revision's probe adapter: the candidate routes staged
             # file workloads through rootfs WAL; the base lacks that API.
