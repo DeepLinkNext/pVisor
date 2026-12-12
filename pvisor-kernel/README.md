@@ -84,6 +84,8 @@ At most one block is reserved until the host returns the descriptor. A
 simultaneous free while that slot is occupied is not retried, and small
 free blocks are not reported. Returned blocks are not offered again by
 the return operation. There is no periodic scan or balloon inflation.
+The allocator defers the reporter wake to a softirq: waking a task can use
+the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.
 
 For a KVM check, build `vm_api_case` with the native bundle as described under
