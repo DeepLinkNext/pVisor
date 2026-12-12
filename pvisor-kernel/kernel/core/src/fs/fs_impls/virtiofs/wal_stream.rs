@@ -14,8 +14,20 @@ use crate::{
     thread::work_queue::{self, WorkPriority},
 };
 
-const WINDOW: usize = 1 << 20;
+const MAPPED_BYTES: usize = 1 << 20;
+const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
 const TRANSFER: usize = 64 << 10;
+const _: () = assert!(super::wal_namespace::wire::MAX_FRAME <= TRANSFER);
+
+fn reserve_transfer(bytes: &mut Vec<u8>, additional: usize) -> Result<()> {
+    let len = bytes.len() + additional;
+    if len > bytes.capacity() {
+        bytes
+            .try_reserve_exact(len.next_power_of_two() - bytes.len())
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
+    }
+    Ok(())
+}
 
 // Each sealed prefix stays readable in the guest until the worker accepts it.
 struct Segment {
@@ -28,11 +40,20 @@ struct Stream {
     end: usize,
     released: usize,
     published: usize,
+    checkpoint: usize,
     acknowledged: usize,
     pending: VecDeque<Segment>,
     tail: Vec<u8>,
     running: bool,
-    error: Option<Error>,
+    // A submit racing an in-flight failure requests another attempt.
+    submissions: usize,
+    transfer_error: Option<Error>,
+    publish_error: Option<Error>,
+}
+
+enum Action {
+    Transfer { offset: usize, bytes: Arc<Vec<u8>> },
+    Publish { previous: usize, end: usize },
 }
 
 impl Stream {
@@ -42,6 +63,22 @@ impl Stream {
                 bytes: Arc::new(core::mem::take(&mut self.tail)),
                 commit,
             });
+        }
+    }
+
+    fn next(&self) -> Option<Action> {
+        if self.checkpoint > self.acknowledged && self.publish_error.is_none() {
+            Some(Action::Publish {
+                previous: self.published,
+                end: self.checkpoint,
+            })
+        } else if self.transfer_error.is_none() {
+            self.pending.front().map(|segment| Action::Transfer {
+                offset: self.released,
+                bytes: segment.bytes.clone(),
+            })
+        } else {
+            None
         }
     }
 }
@@ -69,10 +106,10 @@ impl Journal {
         // Bound both payload and metadata for a producer issuing many tiny syncs.
         let mut s = self.progress.wait_until(|| {
             let s = self.stream.lock();
-            if s.end - s.released + frame.len() <= 2 * WINDOW && s.pending.len() < 128 {
+            if s.end - s.released + frame.len() <= BUFFER_BYTES && s.pending.len() < 128 {
                 Some(Ok(s))
             } else {
-                s.error.map(Err)
+                s.transfer_error.map(Err)
             }
         })?;
         let end = s
@@ -80,19 +117,20 @@ impl Journal {
             .checked_add(frame.len())
             .filter(|&n| n <= i64::MAX as usize - PAGE_SIZE)
             .ok_or(Errno::EFBIG)?;
-        if s.tail.len() + frame.len() > WINDOW {
-            let mut next = Vec::new();
-            next.try_reserve(frame.len())
-                .map_err(|_| Error::new(Errno::ENOMEM))?;
+
+        // Bound contiguous allocations to one transfer. A frame can span
+        // transfers, but reserve both pieces before changing the stream.
+        let (prefix, suffix) = frame.split_at(frame.len().min(TRANSFER - s.tail.len()));
+        let mut next = Vec::new();
+        reserve_transfer(&mut next, suffix.len())?;
+        reserve_transfer(&mut s.tail, prefix.len())?;
+        s.tail.extend_from_slice(prefix);
+        if !suffix.is_empty() {
+            next.extend_from_slice(suffix);
             s.seal(false);
             s.tail = next;
             self.start(&mut s);
-        } else {
-            s.tail
-                .try_reserve(frame.len())
-                .map_err(|_| Error::new(Errno::ENOMEM))?;
         }
-        s.tail.extend_from_slice(frame);
         s.end = end;
         Ok(())
     }
@@ -100,7 +138,9 @@ impl Journal {
     pub(super) fn submit(self: &Arc<Self>) -> usize {
         let mut s = self.stream.lock();
         s.seal(true);
-        s.error = None;
+        s.submissions = s.submissions.wrapping_add(1);
+        s.transfer_error = None;
+        s.publish_error = None;
         self.start(&mut s);
         s.end
     }
@@ -111,13 +151,13 @@ impl Journal {
             if s.acknowledged >= end {
                 Some(Ok(()))
             } else {
-                s.error.map(Err)
+                s.publish_error.or(s.transfer_error).map(Err)
             }
         })
     }
 
     fn start(self: &Arc<Self>, s: &mut Stream) {
-        if s.running || s.pending.is_empty() || s.error.is_some() {
+        if s.running || s.next().is_none() {
             return;
         }
         s.running = true;
@@ -127,65 +167,69 @@ impl Journal {
 
     fn run(&self) {
         loop {
-            let (offset, bytes, commit, published) = {
+            let (action, submission) = {
                 let mut s = self.stream.lock();
-                let Some(segment) = s.pending.front() else {
+                let Some(action) = s.next() else {
                     s.running = false;
                     return;
                 };
-                (
-                    s.released,
-                    segment.bytes.clone(),
-                    segment.commit,
-                    s.published,
-                )
+                (action, s.submissions)
             };
-            let end = offset + bytes.len();
-            let result = (|| -> Result<()> {
-                // A lost or failed commit reply retries the already published cursor.
-                if end > published {
-                    self.transfer(offset, &bytes)?;
-                    if commit {
-                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        crate::device::publish_wal_cursor(published, end)?;
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                        return_errno!(Errno::EOPNOTSUPP);
-                        self.stream.lock().published = end;
+            match action {
+                Action::Transfer { offset, bytes } => {
+                    let result = self.transfer(offset, &bytes);
+                    let mut s = self.stream.lock();
+                    match result {
+                        Ok(()) => {
+                            let segment = s.pending.pop_front().unwrap();
+                            s.released = offset + bytes.len();
+                            if segment.commit {
+                                s.checkpoint = s.released;
+                            }
+                        }
+                        Err(err) if s.submissions == submission => s.transfer_error = Some(err),
+                        Err(_) => {}
                     }
+                    self.progress.wake_all();
                 }
-                if commit {
-                    self.session.syncfs()?;
+                Action::Publish { previous, end } => {
+                    let result = self.publish(previous, end);
+                    let mut s = self.stream.lock();
+                    match result {
+                        Ok(()) => s.acknowledged = end,
+                        Err(err) if s.submissions == submission => s.publish_error = Some(err),
+                        Err(_) => {}
+                    }
+                    // A failed exchange must not stop staging later segments.
+                    self.progress.wake_all();
                 }
-                Ok(())
-            })();
-            let mut s = self.stream.lock();
-            if let Err(err) = result {
-                s.error = Some(err);
-                s.running = false;
-                self.progress.wake_all();
-                return;
             }
-            s.pending.pop_front();
-            s.released = end;
-            if commit {
-                s.acknowledged = end;
-            }
-            self.progress.wake_all();
         }
     }
 
+    fn publish(&self, previous: usize, end: usize) -> Result<()> {
+        // A lost reply can retry the same cursor without restaging its bytes.
+        if end > previous {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            crate::device::publish_wal_cursor(previous, end)?;
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            return_errno!(Errno::EOPNOTSUPP);
+            self.stream.lock().published = end;
+        }
+        self.session.syncfs().map_err(Error::from)
+    }
+
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        let mapped = WINDOW.saturating_sub(offset).min(bytes.len());
+        let mapped = MAPPED_BYTES.saturating_sub(offset).min(bytes.len());
         if mapped != 0 {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             crate::device::stage_wal_bytes(offset, &bytes[..mapped])?;
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             return_errno!(Errno::EOPNOTSUPP);
         }
-        let mut pos = offset + mapped;
-        for chunk in bytes[mapped..].chunks(TRANSFER) {
-            self.session.wal_append(pos as u64, chunk)?;
-            pos += chunk.len();
+        if mapped < bytes.len() {
+            self.session
+                .wal_append((offset + mapped) as u64, &bytes[mapped..])?;
         }
         Ok(())
     }
