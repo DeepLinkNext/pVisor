@@ -164,7 +164,10 @@ jobs:
         env:
           PVISOR_GUEST_KERNEL: rust-native
           PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
         run: |
+          install -d -m 700 "$PVISOR_DOCKER_HOME" "$PVISOR_IMAGE_STORE"
           context="$RUNNER_TEMP/scan-build-context"
           mkdir -p "$context/tree"/{bin,dev,etc,lib,lib64,proc,run,sbin,sys,tmp,usr}
           touch "$context/tree/usr/.readonly-toolchain-mount"
@@ -193,6 +196,8 @@ jobs:
         env:
           PVISOR_GUEST_KERNEL: rust-native
           PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
           SCAN_CPUS: "1"
         run: |
           target/release/wal-zlib-build-bench "$SCAN_OUTPUT"
