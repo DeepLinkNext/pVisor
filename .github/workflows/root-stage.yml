@@ -10,6 +10,7 @@ on:
       - "pvisor-kernel/**"
       - "tests/hardware/root_stage.py"
       - "tests/root_stage_guest.rs"
+      - "tests/root_wal_chaos_guest.rs"
   workflow_dispatch:
 
 permissions:
@@ -90,3 +91,5 @@ jobs:
           "$cli" stop -t 0 permissions
           store="$PVISOR_DOCKER_HOME/instances"
           test "$(cat "$store"/*/upper/checkpoint-value)" = saved
+      - name: WAL staging under temporary publication failure
+        run: python3 tests/hardware/root_stage.py chaos target/debug/pvisor "$RUNNER_TEMP/probe" --rounds 4 --waves 10

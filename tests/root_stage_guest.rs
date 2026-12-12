@@ -22,6 +22,8 @@ unsafe extern "C" {
 
 const FAULT_PREFIX: usize = 20 * 1024;
 
+mod root_wal_chaos_guest;
+
 fn assert_fault_bytes() -> io::Result<()> {
     let bytes = fs::read("/fault-write")?;
     assert_eq!(bytes.len(), FAULT_PREFIX + 1);
@@ -114,6 +116,13 @@ fn detached_file(root: &fs::File) -> io::Result<()> {
     drop(file);
     fs::remove_file("/orphan-alias")?;
     commit(root)?;
+    let mut pressure = fs::File::create_new("/detached-pressure")?;
+    let block = [0xa6; 64 * 1024];
+    for _ in 0..256 {
+        pressure.write_all(&block)?;
+    }
+    drop(pressure);
+    fs::remove_file("/detached-pressure")?;
     // SAFETY: The mapping remains live through both reads and is then unmapped once.
     unsafe {
         let data = std::slice::from_raw_parts(page.cast::<u8>(), 4096);
@@ -204,6 +213,14 @@ fn main() -> io::Result<()> {
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-chaos") => {
+            let mut args = std::env::args().skip(2);
+            return root_wal_chaos_guest::run(
+                wal,
+                args.next().unwrap().parse().unwrap(),
+                args.next().unwrap().parse().unwrap(),
+            );
+        }
         Some("async-writeback") => {
             assert!(wal);
             return async_writeback();
