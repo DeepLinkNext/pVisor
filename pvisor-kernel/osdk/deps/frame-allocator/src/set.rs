@@ -26,6 +26,21 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         self.total_size
     }
 
+    pub(crate) fn drain_into<const DEST_ORDER: BuddyOrder>(
+        &mut self,
+        dest: &mut BuddySet<DEST_ORDER>,
+    ) {
+        assert!(DEST_ORDER >= MAX_ORDER);
+        for (order, list) in self.lists.iter_mut().enumerate().rev() {
+            while let Some(head) = list.pop_front() {
+                let addr = head.paddr();
+                head.reset_as_unused();
+                dest.insert_chunk(addr, order);
+            }
+        }
+        self.total_size = 0;
+    }
+
     /// Inserts a free chunk into the set.
     pub(crate) fn insert_chunk(&mut self, addr: Paddr, order: BuddyOrder) -> (Paddr, BuddyOrder) {
         debug_assert!(order < MAX_ORDER);
@@ -136,6 +151,26 @@ mod test {
     use super::*;
     use crate::test::MockMemoryRegion;
     use ostd::prelude::ktest;
+
+    #[ktest]
+    fn draining_pools_coalesces_split_buddies() {
+        let size = size_of_order(2);
+        let region = MockMemoryRegion::alloc(2 * size);
+        let addr = region.paddr().next_multiple_of(size);
+        let mut left = BuddySet::<2>::new_empty();
+        let mut right = BuddySet::<2>::new_empty();
+        let mut global = BuddySet::<3>::new_empty();
+        left.insert_chunk(addr, 1);
+        right.insert_chunk(addr + size_of_order(1), 1);
+        left.drain_into(&mut global);
+        assert_eq!(global.alloc_chunk(2), None);
+        right.drain_into(&mut global);
+        assert_eq!(global.alloc_chunk(2), Some(addr));
+        assert_eq!(
+            left.total_size() + right.total_size() + global.total_size(),
+            0
+        );
+    }
 
     #[ktest]
     fn buddy_set_insert_alloc() {
