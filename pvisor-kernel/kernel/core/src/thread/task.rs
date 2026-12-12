@@ -23,12 +23,12 @@ use crate::{
     vm::vmar::is_userspace_vaddr,
 };
 
-/// create new task with userspace and parent process
-pub(crate) fn create_new_user_task(
+/// Prepares task options for a user thread.
+pub(crate) fn user_task_options(
     user_ctx: Box<UserContext>,
     thread_ref: Arc<Thread>,
     thread_local: ThreadLocal,
-) -> Task {
+) -> TaskOptions {
     let user_task_entry = move |user_ctx: UserContext| {
         let current_task = Task::current().unwrap();
         let current_thread = current_task.as_thread().unwrap();
@@ -131,8 +131,6 @@ pub(crate) fn create_new_user_task(
     })
     .data(thread_ref)
     .local_data(thread_local)
-    .build()
-    .expect("spawn task failed")
 }
 
 impl UserModeHooks for Context<'_> {

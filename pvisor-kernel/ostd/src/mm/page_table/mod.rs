@@ -47,6 +47,8 @@ pub enum PageTableError {
     InvalidVaddr(Vaddr),
     /// Using virtual address not aligned.
     UnalignedVaddr,
+    /// Insufficient memory for a page table node.
+    NoMemory,
 }
 
 /// The configurations of a page table.

@@ -68,11 +68,12 @@ impl<C: PageTableConfig> PageTableNode<C> {
 
     /// Allocates a new empty page table node.
     pub(super) fn alloc(level: PagingLevel) -> Self {
+        Self::try_alloc(level).expect("Failed to allocate a page table node")
+    }
+
+    pub(super) fn try_alloc(level: PagingLevel) -> crate::Result<Self> {
         let meta = PageTablePageMeta::new(level);
-        FrameAllocOptions::new()
-            .zeroed(true)
-            .alloc_frame_with(meta)
-            .expect("Failed to allocate a page table node")
+        FrameAllocOptions::new().zeroed(true).alloc_frame_with(meta)
     }
 
     /// Activates the page table assuming it is a root page table.
