@@ -170,8 +170,10 @@ fn async_writeback() -> io::Result<()> {
     fs::write("/prior", b"published")?;
     commit(&root)?;
     wait_for("/work/unavailable")?;
-    fs::write("/queued", b"queued")?;
-    commit(&root)?;
+    let mut queued = fs::File::create_new("/queued")?;
+    queued.write_all(b"queued")?;
+    assert_eq!(queued.sync_all().unwrap_err().raw_os_error(), Some(2));
+    assert_eq!(commit(&root).unwrap_err().raw_os_error(), Some(2));
     assert_eq!(fs::read("/queued")?, b"queued");
     fs::write("/work/returned", b"")?;
     wait_for("/work/exit")?;
@@ -213,6 +215,10 @@ fn main() -> io::Result<()> {
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-quota") => {
+            assert!(wal);
+            return root_wal_chaos_guest::exhaust_budget();
+        }
         Some("wal-chaos") => {
             let mut args = std::env::args().skip(2);
             return root_wal_chaos_guest::run(

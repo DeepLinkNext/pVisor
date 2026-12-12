@@ -284,8 +284,9 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
-        if let Some(stage) = self.inode.fs_ref().wal_stage() {
-            return stage.lock().sync_file();
+        let fs = self.inode.fs_ref();
+        if fs.wal_stage().is_some() {
+            return fs.sync_wal();
         }
         if !matches!(self.cache_policy, CachePolicy::Lower(_)) {
             self.inode.sync(mode)?;

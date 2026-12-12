@@ -933,15 +933,9 @@ impl Inode for VirtioFsInode {
     }
 
     fn sync(&self, _mode: SyncMode) -> Result<()> {
-        if self.type_ == InodeType::Dir
-            && let Some(stage) = self.fs_ref().wal_stage()
-        {
-            if self.nodeid() == FUSE_ROOT_ID
-                && crate::process::Process::current().is_some_and(|p| p.pid() == 1)
-            {
-                return self.fs_ref().supervisor_drain();
-            }
-            return stage.lock().sync_file();
+        let fs = self.fs_ref();
+        if self.type_ == InodeType::Dir && fs.wal_stage().is_some() {
+            return fs.sync_wal();
         }
         let mut inner = self.inner.write();
         let Some(page_cache) = inner.writeback_cache() else {

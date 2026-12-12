@@ -276,7 +276,8 @@ temporarily moves the published upper out of reach, writes past the guest WAL
 buffer limit and checks the previous upper before restoring it. It compares
 published bytes, sparse-write contents and link identity, then restarts after
 either a normal exit or a forced stop and verifies the retained upper. This
-tests a publication-path outage, not host storage loss or power-loss durability.
+checks that `fsync` and `syncfs` fail during a publication-path outage, not
+host storage loss or power-loss durability.
 
 `network_cli_chaos.py` exercises catalog operations without VMs or packet-delivery
 claims. Use its `--help` for bounded duration, workload, seed and output options.

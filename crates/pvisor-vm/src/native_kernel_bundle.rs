@@ -4,6 +4,12 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
 const MAX_IMAGE_SIZE: u64 = 256 * 1024 * 1024;
+const ROOT_STAGE_WAL_ABI: &str =
+    include_str!("../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
+
+pub(crate) fn supports_root_stage_wal(version: u32) -> bool {
+    ROOT_STAGE_WAL_ABI.trim().parse() == Ok(version)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +110,15 @@ pub(crate) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case(0, false)]
+    #[case(1, false)]
+    #[case(4, true)]
+    #[case(5, false)]
+    fn wal_admission_requires_the_exact_abi(#[case] version: u32, #[case] expected: bool) {
+        assert_eq!(supports_root_stage_wal(version), expected);
+    }
 
     fn bundle(directory: &Path) {
         let bytes = vec![0xab; 8192];

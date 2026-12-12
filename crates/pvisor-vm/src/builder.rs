@@ -350,7 +350,7 @@ impl<B: Backend> Builder<B> {
             os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
             path::Path,
         };
-        if !cfg!(pvisor_root_stage_wal_v1)
+        if !cfg!(pvisor_root_stage_wal_compatible)
             || !self.prefer_root_wal
             || !self.implicit_init
             || !self.resources.rust_native_kernel
@@ -524,7 +524,7 @@ impl<B: Backend> Builder<B> {
         cfg.work_dir = Some(utf8(&work)?);
 
         let window = Arc::new(crate::vmm::ram::root_wal_window()?);
-        window.write_all_at(b"GWNSPL01", 8)?;
+        window.write_all_at(&crate::root_stage::wal_abi_version().to_le_bytes(), 8)?;
         let mut rng = rand::rngs::OsRng;
         let baseline_id = rng.try_next_u64().map_err(io::Error::other)?;
         let generation = rng.try_next_u64().map_err(io::Error::other)?;
@@ -630,6 +630,20 @@ impl<B: Backend> Builder<B> {
         ))]
         if uses_default_cmdline {
             self.prepare_root_stage()?;
+        }
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|value| value == "1")
+            && self.resources.root_wal.is_none()
+        {
+            let reason = if cfg!(pvisor_root_stage_wal_compatible) {
+                "the selected VM or root filesystem is not eligible"
+            } else {
+                "the embedded kernel does not advertise the host WAL ABI"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("root WAL required: {reason}"),
+            ));
         }
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
         if let Some(wal) = &self.resources.root_wal {

@@ -148,7 +148,7 @@ impl WalSpool {
         }
     }
 
-    fn append(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    fn append(&self, offset: u64, bytes: &[u8]) -> io::Result<bool> {
         use std::os::unix::fs::FileExt;
         let mut end = self.end.lock().unwrap();
         let start = crate::vmm::ram::WAL_MAPPED_PAYLOAD as u64;
@@ -158,10 +158,14 @@ impl WalSpool {
                 *n <= i64::MAX as u64 - (crate::vmm::ram::WAL_WINDOW_SIZE as u64 - start)
             })
             .ok_or_else(einval)?;
+        if next > crate::root_stage::WAL_MAX_BYTES {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         if offset == *end {
             self.file
                 .write_all_at(bytes, crate::root_stage::wal_spool_offset(offset))?;
             *end = next;
+            return Ok(true);
         } else if offset >= start && next <= *end {
             let mut prior = vec![0; bytes.len()];
             self.file
@@ -172,7 +176,7 @@ impl WalSpool {
         } else {
             return Err(einval());
         }
-        Ok(())
+        Ok(false)
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
@@ -234,6 +238,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     pub(super) fn with_wal_spool(mut self, spool: Option<Arc<WalSpool>>) -> Self {
+        if spool.is_some() {
+            self.profile
+                .add("wal_log_limit_bytes", crate::root_stage::WAL_MAX_BYTES);
+        }
         self.wal_spool = spool;
         self
     }
@@ -542,8 +550,18 @@ impl<F: FileSystem + Sync> Server<F> {
         if append {
             r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
             match spool.append(offset, &buf) {
-                Ok(()) => reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w),
-                Err(e) => reply_error(linux_error(e), header.unique, w),
+                Ok(advanced) => {
+                    if advanced {
+                        self.profile.add("wal_spool_bytes", u64::from(size));
+                    }
+                    reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w)
+                }
+                Err(e) => {
+                    if e.raw_os_error() == Some(libc::ENOSPC) {
+                        self.profile.add("wal_append_enospc", 1);
+                    }
+                    reply_error(linux_error(e), header.unique, w)
+                }
             }
         } else {
             match spool.read(offset, &mut buf) {
@@ -4164,9 +4182,9 @@ mod wal_spool_tests {
     fn append_is_contiguous_and_retries_preserve_existing_bytes() -> io::Result<()> {
         let start = WAL_MAPPED_PAYLOAD as u64;
         let spool = spool(tempfile::tempfile()?)?;
-        spool.append(start, b"first")?;
-        spool.append(start, b"first")?;
-        spool.append(start + 1, b"ir")?;
+        assert!(spool.append(start, b"first")?);
+        assert!(!spool.append(start, b"first")?);
+        assert!(!spool.append(start + 1, b"ir")?);
         for (offset, data) in [
             (0, &b"x"[..]),
             (start, b"X"),
@@ -4194,6 +4212,24 @@ mod wal_spool_tests {
         assert!(spool.append(start, b"x").is_err());
         assert_eq!(*spool.end.lock().unwrap(), start);
         assert!(spool.read(start, &mut [0]).is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    fn spool_rejects_over_budget_without_changing_accepted_bytes() -> io::Result<()> {
+        let limit = crate::root_stage::WAL_MAX_BYTES;
+        let spool = spool(tempfile::tempfile()?)?;
+        *spool.end.lock().unwrap() = limit - 1;
+        spool.append(limit - 1, b"x")?;
+        assert_eq!(
+            spool.append(limit, b"y").unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        assert_eq!(*spool.end.lock().unwrap(), limit);
+        spool.append(limit - 1, b"x")?;
+        let mut read = [0];
+        spool.read(limit - 1, &mut read)?;
+        assert_eq!(read, [b'x']);
         Ok(())
     }
 

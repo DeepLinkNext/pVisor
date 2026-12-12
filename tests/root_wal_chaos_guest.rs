@@ -12,6 +12,37 @@ const WORKERS: usize = 4;
 const BLOCK: usize = 4096;
 const SIZE: usize = 1024 * 1024;
 
+pub(super) fn exhaust_budget() -> io::Result<()> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/quota-file")?;
+    let mut expected = vec![0; 4 * SIZE];
+    let mut written = 0;
+    'overwrite: for byte in 0..80u8 {
+        let block = [byte; 16 * 1024];
+        for offset in (0..expected.len()).step_by(block.len()) {
+            match file.write_at(&block, offset as u64) {
+                Ok(count) => {
+                    assert_eq!(count, block.len());
+                    written += count;
+                    expected[offset..offset + count].copy_from_slice(&block);
+                }
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(28));
+                    break 'overwrite;
+                }
+            }
+        }
+    }
+    assert!((253 * SIZE..256 * SIZE).contains(&written));
+    file.sync_all()?;
+    assert!(fs::read("/quota-file")? == expected);
+    println!("WAL_QUOTA_OK");
+    Ok(())
+}
+
 fn pattern(seed: u64, wave: usize, worker: usize, step: usize) -> u8 {
     ((seed % 251 + (wave * 19 + worker * 37 + step * 11) as u64) % 251) as u8
 }
@@ -33,7 +64,15 @@ fn phase<T>(operation: &str, result: io::Result<T>) -> io::Result<T> {
     })
 }
 
-fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize) -> io::Result<()> {
+fn checkpoint(result: io::Result<()>, outage: bool) -> io::Result<()> {
+    if outage {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(2));
+        return Ok(());
+    }
+    result
+}
+
+fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize, outage: bool) -> io::Result<()> {
     let (name, link, sym) = names(wave, worker);
     let temp = format!("/chaos/tmp-{worker}");
     let mut file = fs::File::options()
@@ -56,7 +95,7 @@ fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize) -> io::Result<
         phase("random overwrite", file.write_all_at(&data, offset as u64))?;
         expected[offset..offset + BLOCK].copy_from_slice(&data);
         if step % 4 == 0 {
-            commit(root)?;
+            checkpoint(commit(root), outage)?;
         }
         if step % 3 == 0 {
             let len = offset + BLOCK / 2;
@@ -68,7 +107,7 @@ fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize) -> io::Result<
     file.write_all_at(&[fill; BLOCK], (SIZE + BLOCK) as u64)?;
     expected.resize(SIZE + BLOCK, 0);
     expected.resize(SIZE + 2 * BLOCK, fill);
-    file.sync_all()?;
+    checkpoint(file.sync_all(), outage)?;
     assert!(
         phase("readback", fs::read(&sym))? == expected,
         "wave {wave}, worker {worker}"
@@ -118,7 +157,7 @@ pub(super) fn run(wal: bool, seed: u64, waves: usize) -> io::Result<()> {
             // Queue a publication that cannot succeed before writing past the
             // 2 MiB guest stream limit, with no intervening syncfs to retry it.
             fs::write("/chaos/unpublished", b"outage")?;
-            commit(&root)?;
+            checkpoint(commit(&root), true)?;
             let mut file = fs::File::create_new("/chaos/spool-pressure")?;
             let data = vec![0xa5; SIZE];
             for _ in 0..3 {
@@ -132,7 +171,7 @@ pub(super) fn run(wal: bool, seed: u64, waves: usize) -> io::Result<()> {
             let workers: Vec<_> = (0..WORKERS)
                 .map(|index| {
                     let root = &root;
-                    scope.spawn(move || worker(root, seed, wave, index))
+                    scope.spawn(move || worker(root, seed, wave, index, outage))
                 })
                 .collect();
             for worker in workers {
@@ -142,7 +181,7 @@ pub(super) fn run(wal: bool, seed: u64, waves: usize) -> io::Result<()> {
         })?;
         fs::write("/chaos/checkpoint-next", (wave + 1).to_string())?;
         fs::rename("/chaos/checkpoint-next", "/chaos/checkpoint")?;
-        commit(&root)?;
+        checkpoint(commit(&root), outage)?;
         fs::write(format!("/work/queued-{wave}"), b"")?;
         if outage {
             wait_for(&format!("/work/restored-{wave}"))?;

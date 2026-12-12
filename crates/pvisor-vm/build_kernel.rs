@@ -77,8 +77,9 @@ pub fn embed_kernel() {
 
 fn embed_native_kernel(target: &str) {
     println!("cargo:rerun-if-env-changed=PVISOR_BUILD_NATIVE_KERNEL_BUNDLE");
+    println!("cargo:rerun-if-changed=../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
     println!("cargo:rustc-check-cfg=cfg(pvisor_embedded_native_kernel)");
-    println!("cargo:rustc-check-cfg=cfg(pvisor_root_stage_wal_v1)");
+    println!("cargo:rustc-check-cfg=cfg(pvisor_root_stage_wal_compatible)");
     println!("cargo:rustc-check-cfg=cfg(pvisor_mapped_image_lower)");
     let Some(directory) = env::var_os("PVISOR_BUILD_NATIVE_KERNEL_BUNDLE") else {
         return;
@@ -107,8 +108,8 @@ fn embed_native_kernel(target: &str) {
     if mapped_image_lower {
         println!("cargo:rustc-cfg=pvisor_mapped_image_lower");
     }
-    if root_stage_wal == 1 {
-        println!("cargo:rustc-cfg=pvisor_root_stage_wal_v1");
+    if native_kernel_bundle::supports_root_stage_wal(root_stage_wal) {
+        println!("cargo:rustc-cfg=pvisor_root_stage_wal_compatible");
     }
     println!("cargo:rustc-cfg=pvisor_embedded_native_kernel");
 }

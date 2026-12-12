@@ -31,7 +31,7 @@ use request::{FuseRequest, IndexChange, IndexEpoch, RequestBufs};
 use spin::Once;
 use waiter::{FuseWaiter, ReplyBufs};
 
-pub use self::session::{AttrVersion, FuseSession};
+pub use self::session::{AttrVersion, FuseSession, WalWait};
 use super::config::FileSystemFeatures;
 
 static REQUEST_CREDENTIALS: Once<fn() -> (u32, u32, u32)> = Once::new();
@@ -164,6 +164,7 @@ impl FileSystemDevice {
             data_bufs,
             complete_fn,
             request_credentials(),
+            None,
         )
     }
 
@@ -174,6 +175,7 @@ impl FileSystemDevice {
         data_bufs: Option<FuseDataBuf>,
         complete_fn: Option<FuseCompleteFn>,
         credentials: (u32, u32, u32),
+        wait: Option<&WalWait<'_>>,
     ) -> Result<Arc<FuseWaiter>, FuseError> {
         let opcode = operation.opcode();
         let deferred = complete_fn.is_some();
@@ -182,7 +184,7 @@ impl FileSystemDevice {
         let waiter = request.waiter().clone();
 
         let queue = self.select_request_queue(request.nodeid());
-        queue.add_request(request, opcode, deferred)?;
+        queue.add_request(request, opcode, deferred, wait)?;
 
         Ok(waiter)
     }

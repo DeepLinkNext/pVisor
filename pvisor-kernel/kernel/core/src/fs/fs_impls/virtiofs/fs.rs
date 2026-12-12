@@ -4,8 +4,6 @@
 //!
 //! This module defines the filesystem type and objects for virtio-fs.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use aster_fuse::{
     EntryReply, FUSE_ROOT_ID, FuseFileHandle, FuseNodeId, GetattrFlags, GetattrOperation,
     GetattrReq, Kstatfs, StatfsOperation,
@@ -101,7 +99,6 @@ pub(super) struct VirtioFs {
 struct WalMount {
     stage: Mutex<WalStage>,
     journal: Arc<Journal>,
-    supervisor_drains: AtomicBool,
 }
 
 type ForgetEntries = Vec<(FuseNodeId, u64)>;
@@ -196,22 +193,16 @@ impl VirtioFs {
             fs.wal.call_once(|| WalMount {
                 journal: stage.idle_pages.journal.clone(),
                 stage: Mutex::new(stage),
-                supervisor_drains: AtomicBool::new(false),
             });
         }
         Ok(fs)
     }
 
-    // PID 1 retains this mount across chroot. Older supervisors use blocking syncfs.
-    pub(super) fn supervisor_drain(&self) -> Result<()> {
+    pub(super) fn sync_wal(&self) -> Result<()> {
         let wal = self.wal.get().ok_or(Errno::ENODEV)?;
-        let end = {
-            let _stage = wal.stage.lock();
-            wal.journal.submit()
-        };
-        wal.journal.wait(end)?;
-        wal.supervisor_drains.store(true, Ordering::Release);
-        Ok(())
+        // A frame enters the journal only after the operation is prepared.
+        // Capture its prefix without waiting for an unrelated writer's stage lock.
+        wal.journal.wait(wal.journal.submit())
     }
 
     pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
@@ -319,12 +310,8 @@ impl FileSystem for VirtioFs {
     }
 
     fn sync(&self) -> Result<()> {
-        if let Some(wal) = self.wal.get() {
-            let end = wal.journal.submit();
-            if !wal.supervisor_drains.load(Ordering::Acquire) {
-                wal.journal.wait(end)?;
-            }
-            return Ok(());
+        if self.wal.get().is_some() {
+            return self.sync_wal();
         }
         if self.image.is_some() {
             return Ok(());

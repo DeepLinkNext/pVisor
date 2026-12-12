@@ -9,6 +9,8 @@ pub enum FuseError {
     LengthOverflow,
     MalformedResponse,
     PageFault,
+    /// The caller's transport deadline elapsed.
+    TimedOut,
     /// The FUSE server returned an error.
     RemoteError(i32),
     /// A resource allocation failed.

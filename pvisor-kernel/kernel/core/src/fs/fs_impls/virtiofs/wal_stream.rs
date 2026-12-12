@@ -4,19 +4,26 @@
 //! refer to immutable payload bytes on either side of the in-memory tail.
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::ops::Range;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use ostd::sync::WaitQueue;
 
-use aster_virtio::device::filesystem::device::FuseSession;
+use aster_fuse::FuseError;
+use aster_virtio::device::filesystem::device::{FuseSession, WalWait};
 
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
+    time::{clocks::MonotonicClock, wait::WaitTimeout},
 };
 
 const MAPPED_BYTES: usize = 1 << 20;
 const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
 const TRANSFER: usize = 64 << 10;
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const _: () = assert!(super::wal_namespace::wire::MAX_FRAME <= TRANSFER);
 
 fn reserve_transfer(bytes: &mut Vec<u8>, additional: usize) -> Result<()> {
@@ -87,6 +94,7 @@ pub(super) struct Journal {
     session: Arc<FuseSession>,
     stream: Mutex<Stream>,
     progress: WaitQueue,
+    stalled: AtomicBool,
 }
 
 impl Journal {
@@ -95,6 +103,7 @@ impl Journal {
             session,
             stream: Mutex::new(Stream::default()),
             progress: WaitQueue::new(),
+            stalled: AtomicBool::new(false),
         }
     }
 
@@ -104,19 +113,18 @@ impl Journal {
 
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
         // Bound both payload and metadata for a producer issuing many tiny syncs.
-        let mut s = self.progress.wait_until(|| {
+        let ready = || {
             let s = self.stream.lock();
-            if s.end - s.released + frame.len() <= BUFFER_BYTES && s.pending.len() < 128 {
+            if frame.len() > super::wal_namespace::ROOT_WAL_MAX_BYTES - s.end {
+                Some(Err(Errno::ENOSPC.into()))
+            } else if s.end - s.released + frame.len() <= BUFFER_BYTES && s.pending.len() < 128 {
                 Some(Ok(s))
             } else {
                 s.transfer_error.map(Err)
             }
-        })?;
-        let end = s
-            .end
-            .checked_add(frame.len())
-            .filter(|&n| n <= i64::MAX as usize - PAGE_SIZE)
-            .ok_or(Errno::EFBIG)?;
+        };
+        let mut s = self.wait_for(ready)?;
+        let end = s.end + frame.len();
 
         // Bound contiguous allocations to one transfer. A frame can span
         // transfers, but reserve both pieces before changing the stream.
@@ -146,7 +154,7 @@ impl Journal {
     }
 
     pub(super) fn wait(&self, end: usize) -> Result<()> {
-        self.progress.wait_until(|| {
+        self.wait_for(|| {
             let s = self.stream.lock();
             if s.acknowledged >= end {
                 Some(Ok(()))
@@ -156,8 +164,57 @@ impl Journal {
         })
     }
 
+    fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<Result<T>>) -> Result<T> {
+        let mut ready = || {
+            if self.stalled.load(Ordering::Acquire) {
+                Some(Err(Errno::ETIMEDOUT.into()))
+            } else {
+                ready()
+            }
+        };
+        if let Some(result) = ready() {
+            return result;
+        }
+        match self.progress.wait_until_or_timeout(ready, &STALL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                self.mark_stalled();
+                Err(Errno::ETIMEDOUT.into())
+            }
+        }
+    }
+
+    fn mark_stalled(&self) {
+        self.stalled.store(true, Ordering::Release);
+        self.progress.wake_all();
+    }
+
+    fn wal_io<T>(
+        &self,
+        io: impl FnOnce(&WalWait<'_>) -> core::result::Result<T, FuseError>,
+    ) -> Result<T> {
+        if self.stalled.load(Ordering::Acquire) {
+            return Err(Errno::ETIMEDOUT.into());
+        }
+        let monotonic = MonotonicClock::get();
+        let deadline = monotonic.read_time() + STALL_TIMEOUT;
+        let wait = |queue: &WaitQueue, ready: &mut dyn FnMut() -> bool| {
+            let remaining = deadline.saturating_sub(monotonic.read_time());
+            queue
+                .wait_until_or_timeout(|| ready().then_some(()), &remaining)
+                .is_ok()
+        };
+        match io(&wait) {
+            Err(FuseError::TimedOut) => {
+                self.mark_stalled();
+                Err(Errno::ETIMEDOUT.into())
+            }
+            result => result.map_err(Error::from),
+        }
+    }
+
     fn start(self: &Arc<Self>, s: &mut Stream) {
-        if s.running || s.next().is_none() {
+        if s.running || self.stalled.load(Ordering::Acquire) || s.next().is_none() {
             return;
         }
         s.running = true;
@@ -169,6 +226,10 @@ impl Journal {
         loop {
             let (action, submission) = {
                 let mut s = self.stream.lock();
+                if self.stalled.load(Ordering::Acquire) {
+                    s.running = false;
+                    return;
+                }
                 let Some(action) = s.next() else {
                     s.running = false;
                     return;
@@ -216,7 +277,7 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
             self.stream.lock().published = end;
         }
-        self.session.syncfs().map_err(Error::from)
+        self.wal_io(|wait| self.session.wal_sync(wait))
     }
 
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {
@@ -228,8 +289,10 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
         }
         if mapped < bytes.len() {
-            self.session
-                .wal_append((offset + mapped) as u64, &bytes[mapped..])?;
+            self.wal_io(|wait| {
+                self.session
+                    .wal_append((offset + mapped) as u64, &bytes[mapped..], wait)
+            })?;
         }
         Ok(())
     }
@@ -261,12 +324,17 @@ impl Journal {
             }
         }
         drop(s);
-        let mut pos = offset;
-        for chunk in dst[..stored].chunks_mut(TRANSFER) {
-            self.session.wal_read(pos as u64, chunk)?;
-            pos += chunk.len();
+        if stored == 0 {
+            return Ok(());
         }
-        Ok(())
+        let mut pos = offset;
+        self.wal_io(|wait| {
+            for chunk in dst[..stored].chunks_mut(TRANSFER) {
+                self.session.wal_read(pos as u64, chunk, wait)?;
+                pos += chunk.len();
+            }
+            Ok(())
+        })
     }
 }
 

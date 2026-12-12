@@ -18,6 +18,7 @@ type Entries<T> = BTreeMap<Directory, BTreeMap<Name, T>>;
 
 pub const ROOT_MASK_OFFSET: usize = 16;
 pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
+pub const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub const CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_FILE_BYTES: u64 = i64::MAX as u64;

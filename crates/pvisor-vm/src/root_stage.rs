@@ -6,9 +6,24 @@ include!("root_stage/replay.rs");
 #[path = "root_stage/batch.rs"]
 mod batch;
 use batch::Replica;
-use std::{sync::Arc, thread};
+use std::{
+    os::fd::AsRawFd,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
+
+pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn wal_abi_version() -> u64 {
+    include_str!("../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version")
+        .trim()
+        .parse()
+        .expect("invalid root WAL ABI version")
+}
 
 pub(crate) fn wal_spool_offset(offset: u64) -> u64 {
     debug_assert!(offset >= WAL_MAPPED_PAYLOAD as u64);
@@ -32,6 +47,7 @@ pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io:
 #[derive(Default)]
 struct Publication {
     end: usize,
+    synced: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
     refresh: Option<thread::JoinHandle<io::Result<Replica>>>,
@@ -51,11 +67,20 @@ impl Publication {
             }
         }
     }
-}
 
-impl Drop for Publication {
-    fn drop(&mut self) {
-        self.take_spare();
+    fn wait_for_spare(&mut self, deadline: Instant) -> io::Result<Option<Replica>> {
+        while self
+            .refresh
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        Ok(self.take_spare())
     }
 }
 
@@ -134,22 +159,52 @@ impl RootStage {
 
     pub(crate) fn cleanup(&self) {
         let mut publication = self.cursor.lock().unwrap();
-        publication.take_spare();
+        if publication
+            .wait_for_spare(Instant::now() + REFRESH_TIMEOUT)
+            .is_err()
+        {
+            // The refresh worker still owns a reference to the private scratch.
+            return;
+        }
         if let Err(err) = fs::remove_dir_all(self.template.scratch.path()) {
             log::warn!("remove root WAL scratch: {err}");
         }
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
+        self.commit_batch_with_barrier(window, staged_end, sync_volume)
+    }
+
+    fn commit_batch_with_barrier(
+        &self,
+        window: &Arc<File>,
+        staged_end: u64,
+        barrier: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end)?;
         if end as u64 > staged_end {
             return Err(invalid("root WAL cursor exceeds staged bytes"));
         }
-        if last.end == end {
+        if last.synced == end {
             return Ok(());
         }
-        let mut candidate = match last.take_spare() {
+        // The parent survives the exchange and any permission changes on the upper.
+        let parent = self
+            .target
+            .parent()
+            .ok_or_else(|| invalid("root WAL target has no parent"))?;
+        let volume = File::open(parent)?;
+        if last.end != end {
+            self.publish(&mut last, window, end)?;
+        }
+        barrier(&volume)?;
+        last.synced = end;
+        Ok(())
+    }
+
+    fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
+        let mut candidate = match last.wait_for_spare(Instant::now() + REFRESH_TIMEOUT)? {
             Some(spare) => spare,
             None => Replica::new(&self.template)?,
         };
@@ -196,6 +251,27 @@ impl RootStage {
     }
 }
 
+fn sync_volume(volume: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `volume` pins the backing filesystem for the barrier.
+    let rc = unsafe { libc::syncfs(volume.as_raw_fd()) };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        const SYNC_VOLUME_FULLSYNC: libc::c_int = 1;
+        const SYNC_VOLUME_WAIT: libc::c_int = 2;
+        unsafe extern "C" {
+            fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: `volume` pins the backing filesystem for the barrier.
+        unsafe { fsync_volume_np(volume.as_raw_fd(), SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) }
+    };
+    match rc {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +300,58 @@ mod tests {
         .unwrap();
         let writer = model::wire::Writer::new(view, 64 * 1024);
         Ok((temp, root, writer))
+    }
+
+    #[rstest::rstest]
+    fn a_failed_durability_barrier_is_retried_without_exchanging_again() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        writer
+            .commit(Operation::Mkdir {
+                directory: 2,
+                name: b"published".to_vec(),
+                mode: 0o755,
+                owner: None,
+            })
+            .unwrap();
+        let window = Arc::new(tempfile::tempfile()?);
+        let end = writer.bytes().len() as u64;
+        window.write_all_at(writer.bytes(), WAL_HEADER_SIZE as u64)?;
+        window.write_all_at(&end.to_le_bytes(), 0)?;
+        let first = root.commit_batch_with_barrier(&window, end, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        assert_eq!(first.unwrap_err().raw_os_error(), Some(libc::EIO));
+        let inode = root.target.join("published").metadata()?.ino();
+        assert_eq!(root.cursor.lock().unwrap().end as u64, end);
+        assert_eq!(root.cursor.lock().unwrap().synced, 0);
+        let mut retries = 0;
+        root.commit_batch_with_barrier(&window, end, |_| {
+            retries += 1;
+            Ok(())
+        })?;
+        assert_eq!(retries, 1);
+        assert_eq!(root.target.join("published").metadata()?.ino(), inode);
+        root.commit_batch_with_barrier(&window, end, |_| panic!("already synchronized"))?;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn refresh_deadline_keeps_the_worker_available_for_retry() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut publication = Publication {
+            refresh: Some(thread::spawn(move || {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            publication.wait_for_spare(Instant::now()),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(publication.refresh.is_some());
+        release.send(()).unwrap();
+        assert!(publication.take_spare().is_none());
     }
 
     #[rstest::rstest]

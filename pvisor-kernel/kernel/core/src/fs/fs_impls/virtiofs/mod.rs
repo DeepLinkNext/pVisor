@@ -53,6 +53,9 @@ impl From<FuseError> for Error {
                 Error::with_message(Errno::EIO, "malformed virtiofs response")
             }
             FuseError::PageFault => Error::with_message(Errno::EFAULT, "page fault in virtiofs"),
+            FuseError::TimedOut => {
+                Error::with_message(Errno::ETIMEDOUT, "virtiofs request stalled")
+            }
             FuseError::RemoteError(code) => {
                 let errno = code
                     .checked_neg()

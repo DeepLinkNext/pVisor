@@ -360,7 +360,7 @@ impl Inode for WalInode {
     }
 
     fn sync(&self, _mode: SyncMode) -> Result<()> {
-        self.fs_ref().wal_stage().unwrap().lock().sync_file()
+        self.fs_ref().sync_wal()
     }
 
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {

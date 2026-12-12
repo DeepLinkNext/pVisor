@@ -131,6 +131,19 @@ impl FuseWaiter {
         })
     }
 
+    pub(super) fn wait_wal(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
+        let mut completed = None;
+        let ready = &mut || {
+            completed = self.status.lock().has_completed();
+            completed.is_some()
+        };
+        if !wait(&self.wait_queue, ready) {
+            // The queue owns the submitted request (and all DMA buffers) until used.
+            return Err(FuseError::TimedOut);
+        }
+        Ok(completed.unwrap())
+    }
+
     /// Records completion and wakes waiters.
     pub(super) fn wake_completed(&self, completion: FuseCompletion) {
         let should_wake = {

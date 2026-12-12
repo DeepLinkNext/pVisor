@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 MAX_IMAGE_SIZE = 256 * 1024 * 1024
+WAL_ABI_VERSION_PATH = Path("kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version")
 
 
 def sha256(path: Path) -> str:
@@ -253,12 +254,13 @@ def build(args: argparse.Namespace) -> Path:
         )
         output.mkdir()
         (output / "kernel.bin").write_bytes(image)
+        wal_abi = source / WAL_ABI_VERSION_PATH
         (output / "kernel.json").write_text(
             json.dumps(
                 {
                     "format": 1,
                     "kernel": "rust-native",
-                    "root_stage_wal": 1,
+                    "root_stage_wal": int(wal_abi.read_text()),
                     "mapped_image_lower": True,
                     "architecture": architecture,
                     "boot_protocol": "linux64" if architecture == "x86_64" else "linux-arm64",

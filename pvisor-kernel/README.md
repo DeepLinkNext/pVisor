@@ -600,16 +600,33 @@ without extending that deadline. A mode change refreshes or invalidates the
 cached result; an expired result and files with set-ID bits keep the normal
 privilege checks.
 
-On ordinary virtio-fs mounts, `syncfs` sends `FUSE_SYNCFS` and propagates backend errors to the caller and
-the guest supervisor's exit check. A legacy server's `ENOSYS` retains the
-write-through behavior and is not a durable-stage acknowledgement. For the RNGK WAL
-root, `syncfs` queues an ordered prefix and PID 1 waits for publication at exit.
-If the host cannot publish the upper but can still stage WAL bytes, staging
-continues and releases guest buffer space. A subsequent `syncfs` retries
-publication, which may include later queued checkpoints. A failed final
-publication still fails container completion. The guest stages at most 64 KiB
-per buffer, independently of the 1 MiB shared window, so log growth does not
-require megabyte-sized contiguous allocations.
+On ordinary virtio-fs mounts, `syncfs` sends `FUSE_SYNCFS` and propagates backend
+errors to the caller and the guest supervisor's exit check. A legacy server's
+`ENOSYS` is not a durable-stage acknowledgement.
+
+On an RNGK WAL root, `fsync`, `fdatasync` and `syncfs` wait for publication of
+the ordered prefix and the host backing-filesystem barrier. PID 1 uses the
+same barrier before reporting completion. If the host cannot publish the upper,
+the error reaches the caller; staging can still proceed and another sync can
+retry. A failed final barrier fails container completion. This only covers
+published data, not recovery of unpublished guest WAL.
+
+The guest and host must agree on the WAL ABI before enabling the path.
+An incompatible embedded bundle uses the ordinary root rather than attempting
+WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
+back when the WAL root is unavailable.
+The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
+payload. The full session log is capped at 256 MiB, including metadata;
+operations that cannot fit return `ENOSPC` without discarding accepted data.
+`PVISOR_FS_PROFILE=1` reports the total log limit and newly allocated host
+spool bytes (excluding the mapped prefix and retransmissions). The log is
+not compacted while the VM is running.
+A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
+retrying requests with outstanding DMA.
+
+Task stacks are contiguous in virtual memory, with unmapped guard pages. Their
+backing frames can be discontiguous. If a child stack cannot be allocated,
+`clone` returns the allocation error without publishing a new TID.
 
 After the last name is removed, a live file or private mapping still owns the
 guest inode. The guest keeps subsequent write payloads in the ordered WAL for

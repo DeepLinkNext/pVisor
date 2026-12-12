@@ -1226,11 +1226,6 @@ impl WalStage {
         Ok(())
     }
 
-    pub(super) fn sync_file(&self) -> Result<()> {
-        // File sync is local. Only syncfs submits the pending WAL batch.
-        Ok(())
-    }
-
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
         let exchange = matches!(op, Operation::Exchange { .. });
         let result = self.writer.commit_stream(op, |frame| {

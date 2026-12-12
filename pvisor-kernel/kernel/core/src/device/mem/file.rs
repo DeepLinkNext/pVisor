@@ -34,6 +34,13 @@ pub(super) fn init_wal_window() -> Result<()> {
         GPA..GPA + PAGE_SIZE + WAL_CAPACITY,
         CachePolicy::Writeback,
     )?;
+    let expected: u64 = include_str!("../../fs/fs_impls/virtiofs/wal_abi_version")
+        .trim()
+        .parse()
+        .unwrap();
+    if u64::from_le(memory.read_once::<u64>(8)?) != expected {
+        return_errno_with_message!(Errno::EPROTO, "incompatible root WAL window");
+    }
     WAL_WINDOW.call_once(|| Mutex::new(memory));
     Ok(())
 }

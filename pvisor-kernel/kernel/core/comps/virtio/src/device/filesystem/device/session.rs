@@ -24,7 +24,7 @@ use aster_fuse::{
         write::{WriteOperation, WriteReq},
     },
 };
-use ostd::{info, mm::io::util::HasVmReaderWriter};
+use ostd::{info, mm::io::util::HasVmReaderWriter, sync::WaitQueue};
 use smallvec::smallvec;
 
 use super::{
@@ -52,6 +52,10 @@ pub struct FuseSession {
     /// The extended feature flags selected by `FUSE_INIT`.
     negotiated_flags2: FuseInitFlags2,
 }
+
+/// Waits for WAL descriptor admission or completion.
+/// Returns false only when the wait expires without satisfying the predicate.
+pub type WalWait<'a> = dyn Fn(&WaitQueue, &mut dyn FnMut() -> bool) -> bool + 'a;
 
 impl FuseSession {
     /// Creates a new FUSE session by performing `FUSE_INIT` negotiation with
@@ -219,7 +223,7 @@ impl FuseSession {
     ) -> Result<(OpenReply, Option<u64>, Option<FuseAttrReply>), FuseError> {
         let waiter =
             self.device
-                .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials)?;
+                .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials, None)?;
         let payload_len = waiter.wait().payload_len()?;
         waiter.parse_reply::<OpenOperation>(payload_len)
     }
@@ -301,7 +305,12 @@ impl FuseSession {
     }
 
     /// Retrieves previously staged bytes using the session-private journal.
-    pub fn wal_read(&self, offset: u64, bytes: &mut [u8]) -> Result<(), FuseError> {
+    pub fn wal_read(
+        &self,
+        offset: u64,
+        bytes: &mut [u8],
+        wait: &WalWait<'_>,
+    ) -> Result<(), FuseError> {
         let buf = self.alloc_read_buf(bytes.len())?;
         let mut op = ReadOperation::wal(ReadReq::new(
             FuseFileHandle::new(0),
@@ -309,13 +318,15 @@ impl FuseSession {
             bytes.len() as u32,
             0,
         ));
-        let waiter = self.device.submit_fuse_op(
+        let waiter = self.device.submit_fuse_op_as(
             FUSE_ROOT_ID,
             &mut op,
             Some(FuseDataBuf::Read(smallvec![buf.clone()])),
             None,
+            request_credentials(),
+            Some(wait),
         )?;
-        if waiter.wait().payload_len()? != bytes.len() {
+        if waiter.wait_wal(wait)?.payload_len()? != bytes.len() {
             return Err(FuseError::MalformedResponse);
         }
         buf.reader()
@@ -325,7 +336,12 @@ impl FuseSession {
     }
 
     /// Stages bytes without advancing the supervisor's published cursor.
-    pub fn wal_append(&self, offset: u64, bytes: &[u8]) -> Result<(), FuseError> {
+    pub fn wal_append(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        wait: &WalWait<'_>,
+    ) -> Result<(), FuseError> {
         let buf = self.alloc_write_buf(bytes.len())?;
         buf.writer()
             .unwrap()
@@ -337,13 +353,15 @@ impl FuseSession {
             0,
             aster_fuse::WriteFlags::empty(),
         ));
-        let waiter = self.device.submit_fuse_op(
+        let waiter = self.device.submit_fuse_op_as(
             FUSE_ROOT_ID,
             &mut op,
             Some(FuseDataBuf::Write(smallvec![buf])),
             None,
+            request_credentials(),
+            Some(wait),
         )?;
-        match waiter.wait() {
+        match waiter.wait_wal(wait)? {
             FuseCompletion::Complete(_) => Ok(()),
             FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
             _ => Err(FuseError::MalformedResponse),
@@ -484,7 +502,7 @@ impl FuseSession {
         )?;
         self.device
             .hiprio_queue
-            .add_request(request, operation.opcode(), false)?;
+            .add_request(request, operation.opcode(), false, None)?;
 
         Ok(())
     }
@@ -512,7 +530,7 @@ impl FuseSession {
             )?;
             self.device
                 .hiprio_queue
-                .add_request(request, operation.opcode(), false)?;
+                .add_request(request, operation.opcode(), false, None)?;
         }
         Ok(())
     }
@@ -557,6 +575,20 @@ impl FuseSession {
     /// protocol minor. Unsupported servers reply with `ENOSYS`.
     pub fn syncfs(&self) -> Result<(), FuseError> {
         self.do_fuse_op(FUSE_ROOT_ID, SyncFsOperation)
+    }
+
+    /// Requests publication and backing synchronization of the private WAL.
+    pub fn wal_sync(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
+        let waiter = self.device.submit_fuse_op_as(
+            FUSE_ROOT_ID,
+            &mut SyncFsOperation,
+            None,
+            None,
+            request_credentials(),
+            Some(wait),
+        )?;
+        let payload = waiter.wait_wal(wait)?.payload_len()?;
+        waiter.parse_reply::<SyncFsOperation>(payload)
     }
 }
 

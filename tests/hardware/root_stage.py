@@ -157,6 +157,18 @@ def docker(root, binary):
     assert not (root / "repo/volume-only").exists()
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
+    assert "WAL_QUOTA_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "1",
+        "--memory",
+        "128m",
+        "--network",
+        "none",
+        "wal:local",
+        "wal-quota",
+    )
     for mib in (4, 16):
         output = cli(
             "run",
