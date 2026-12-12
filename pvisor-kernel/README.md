@@ -75,6 +75,9 @@ not a separate public execution command.
 
 Thread creation accepts `CLONE_SYSVSEM` for libc compatibility. No semaphore
 undo state is shared: operations that request `SEM_UNDO` fail with `EINVAL`.
+`set_tid_address` replaces the current thread's clear-on-exit address, or
+cancels the clear when passed null. `clone3` rejects explicit TID selection
+and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to

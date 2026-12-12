@@ -79,29 +79,32 @@ struct Clone3Args {
     /// Location of new TLS
     tls: u64,
     /// Pointer to a pid_t array
-    set_tid: u64,
+    _set_tid: u64,
     /// Number of elements in set_tid
     set_tid_size: u64,
     /// File descriptor for target cgroup of child
-    cgroup: u64,
+    _cgroup: u64,
 }
 
 impl TryFrom<Clone3Args> for CloneArgs {
     type Error = Error;
 
     fn try_from(value: Clone3Args) -> Result<Self> {
-        // TODO: Deal with set_tid, set_tid_size, cgroup
-        if value.set_tid != 0 || value.set_tid_size != 0 {
-            warn!("set_tid is not supported");
+        const CLONE_INTO_CGROUP: u64 = 1 << 33;
+
+        if value.set_tid_size != 0 {
+            return_errno_with_message!(Errno::EOPNOTSUPP, "selecting child TIDs is not supported");
         }
-        if value.cgroup != 0 {
-            warn!("cgroup is not supported");
+        if value.flags & CLONE_INTO_CGROUP != 0 {
+            return_errno_with_message!(Errno::EOPNOTSUPP, "CLONE_INTO_CGROUP is not supported");
         }
 
         // This checks arguments only for the `clone3()` system call.
         // Reference: <https://elixir.bootlin.com/linux/v6.16.9/source/kernel/fork.c#L2843-L2869>.
 
-        let flags = CloneFlags::from_bits(value.flags as u32)
+        let flags = u32::try_from(value.flags)
+            .ok()
+            .and_then(CloneFlags::from_bits)
             .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid clone flags"))?;
         let exit_signal = if value.exit_signal == 0 {
             None
@@ -152,9 +155,6 @@ impl TryFrom<Clone3Args> for CloneArgs {
             stack,
             stack_size,
             tls: value.tls,
-            _set_tid: Some(value.set_tid),
-            _set_tid_size: Some(value.set_tid_size),
-            _cgroup: Some(value.cgroup),
         })
     }
 }

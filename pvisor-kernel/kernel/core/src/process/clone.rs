@@ -98,9 +98,6 @@ bitflags! {
 ///     stack           stack
 ///     ---             stack_size
 ///     tls             tls             See CLONE_SETTLS
-///     ---             set_tid         See below for details
-///     ---             set_tid_size
-///     ---             cgroup          See CLONE_INTO_CGROUP
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CloneArgs {
@@ -112,9 +109,6 @@ pub(crate) struct CloneArgs {
     pub stack: Option<NonZeroU64>,
     pub stack_size: Option<NonZeroU64>,
     pub tls: u64,
-    pub _set_tid: Option<u64>,
-    pub _set_tid_size: Option<u64>,
-    pub _cgroup: Option<u64>,
 }
 
 impl CloneArgs {
