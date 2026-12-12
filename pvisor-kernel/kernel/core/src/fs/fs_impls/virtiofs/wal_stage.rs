@@ -16,7 +16,7 @@ use super::{
     wal_file::{LOCAL_INO, WalInode, WalNode},
     wal_namespace::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
-        wire::{WireError, Writer},
+        wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
     wal_stream::{Extents, Journal},
 };
@@ -739,7 +739,9 @@ impl WalStage {
         if !reader.has_remain() {
             return Ok(0);
         }
-        let mut old_len = self.metadata(ino)?.size;
+        let attrs = self.metadata(ino)?;
+        let named_object = (attrs.nr_hard_links != 0).then_some(object);
+        let mut old_len = attrs.size;
         let offset = if append { old_len } else { offset };
         let length = reader
             .remain()
@@ -750,12 +752,18 @@ impl WalStage {
         let mut written = 0;
         while written < length {
             let chunk = (length - written).min(CHUNK_BYTES);
-            let copied =
-                match self.write_chunk(object, pages, offset + written, old_len, chunk, reader) {
-                    Ok(copied) => copied,
-                    Err(error) if written == 0 => return Err(error),
-                    Err(_) => break,
-                };
+            let copied = match self.write_chunk(
+                named_object,
+                pages,
+                offset + written,
+                old_len,
+                chunk,
+                reader,
+            ) {
+                Ok(copied) => copied,
+                Err(error) if written == 0 => return Err(error),
+                Err(_) => break,
+            };
             written += copied;
             old_len = old_len.max(offset + written);
             if copied < chunk {
@@ -768,7 +776,7 @@ impl WalStage {
 
     fn write_chunk(
         &mut self,
-        object: u64,
+        named_object: Option<u64>,
         pages: &mut WalPages,
         offset: usize,
         old_len: usize,
@@ -791,17 +799,24 @@ impl WalStage {
         data.truncate(copied);
         let end = offset + copied;
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        let payload =
-            self.idle_pages.journal.len() + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET;
+        // Detached bytes still back cache refaults but can never reach a host name.
+        let (op, payload_offset) = match named_object {
+            Some(object) => (
+                Operation::Write {
+                    object,
+                    offset: offset as u64,
+                    data,
+                },
+                WRITE_PAYLOAD_OFFSET,
+            ),
+            None => (Operation::PrivateData { data }, PRIVATE_DATA_PAYLOAD_OFFSET),
+        };
+        let payload = self.idle_pages.journal.len() + payload_offset;
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
-        self.commit(Operation::Write {
-            object,
-            offset: offset as u64,
-            data,
-        })?;
+        self.commit(op)?;
 
-        let Some(Operation::Write { data, .. }) =
+        let Some(Operation::Write { data, .. } | Operation::PrivateData { data }) =
             self.writer.view().records().last().map(|r| r.operation())
         else {
             unreachable!();
@@ -824,14 +839,17 @@ impl WalStage {
         if size as u64 > MAX_FILE_BYTES {
             return_errno!(Errno::EFBIG);
         }
-        let old_len = self.metadata(ino)?.size;
+        let attrs = self.metadata(ino)?;
+        let old_len = attrs.size;
         if old_len == size {
             return Ok(());
         }
-        self.commit(Operation::Resize {
-            object,
-            size: size as u64,
-        })?;
+        if attrs.nr_hard_links != 0 {
+            self.commit(Operation::Resize {
+                object,
+                size: size as u64,
+            })?;
+        }
         let _lease = pages.baseline.write_guard();
         if size < old_len {
             pages.baseline.end.fetch_min(size, Ordering::AcqRel);
@@ -1022,12 +1040,18 @@ impl WalStage {
     }
 
     fn set_attrs(&mut self, ino: u64, uid: Uid, gid: Gid, mode: InodeMode) -> Result<()> {
-        self.commit(Operation::SetAttrs {
-            object: self.object_id(ino)?,
-            uid: uid.into(),
-            gid: gid.into(),
-            mode: mode.bits(),
-        })?;
+        let attrs = self.metadata(ino)?;
+        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+            return_errno!(Errno::EINVAL);
+        }
+        if attrs.nr_hard_links != 0 {
+            self.commit(Operation::SetAttrs {
+                object: self.object_id(ino)?,
+                uid: uid.into(),
+                gid: gid.into(),
+                mode: mode.bits(),
+            })?;
+        }
         let now = RealTimeCoarseClock::get().read_time();
         self.edit_metadata(ino, |attrs| {
             attrs.uid = uid;

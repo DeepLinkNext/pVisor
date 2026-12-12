@@ -465,11 +465,6 @@ impl StageTree {
                 gid,
                 mode,
             } => {
-                // An open, unlinked guest inode has no attributes to materialize.
-                if !self.directories.contains_key(&(object + 1)) && !self.names.contains_key(object)
-                {
-                    return Ok(None);
-                }
                 self.guest_attrs.insert(*object, (*uid, *gid, *mode));
                 if let Some(permissions) = self.directory_modes.get_mut(&(object + 1)) {
                     *permissions = Permissions::from_mode(u32::from(*mode & 0o3777));
@@ -554,7 +549,7 @@ impl StageTree {
                 self.add_name(object, *directory, name);
                 return Ok(Some(file));
             }
-            Operation::Write { .. } | Operation::Resize { .. } => {
+            Operation::Write { .. } | Operation::Resize { .. } | Operation::PrivateData { .. } => {
                 return Err(invalid("data operation reached namespace replay"));
             }
         }?;

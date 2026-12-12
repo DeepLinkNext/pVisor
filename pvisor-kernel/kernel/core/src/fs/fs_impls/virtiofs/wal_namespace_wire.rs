@@ -5,11 +5,12 @@ extern crate alloc;
 use super::{CHUNK_BYTES, Error, Namespace, Operation, Outcome, Record};
 use alloc::vec::Vec;
 
-const MAGIC: &[u8; 4] = b"GWN2";
+const MAGIC: &[u8; 4] = b"GWN3";
 const SEAL: &[u8; 8] = b"COMMIT01";
 const HEADER: usize = 32;
 const FOOTER: usize = 16;
-pub const WRITE_PAYLOAD_OFFSET: usize = HEADER + 1 + 8 + 8;
+pub const PRIVATE_DATA_PAYLOAD_OFFSET: usize = HEADER + 1;
+pub const WRITE_PAYLOAD_OFFSET: usize = PRIVATE_DATA_PAYLOAD_OFFSET + 8 + 8;
 const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
 pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
@@ -169,6 +170,7 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
         }
         Operation::Write { data, .. } => 16 + data.len(),
         Operation::Resize { .. } => 16,
+        Operation::PrivateData { data } => data.len(),
     };
     let length = HEADER + 1 + payload + FOOTER;
     let start = bytes.len();
@@ -346,6 +348,10 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             bytes.push(5);
             bytes.extend(object.to_le_bytes());
             bytes.extend(size.to_le_bytes());
+        }
+        (Operation::PrivateData { data }, Outcome::Data) => {
+            bytes.push(17);
+            bytes.extend_from_slice(data);
         }
         _ => return Err(WireError::Invalid),
     }
@@ -560,6 +566,12 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
             Operation::Resize {
                 object: word(&mut data)?,
                 size: word(&mut data)?,
+            },
+            Outcome::Data,
+        ),
+        17 => (
+            Operation::PrivateData {
+                data: core::mem::take(&mut data).to_vec(),
             },
             Outcome::Data,
         ),
@@ -864,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn data_frames_are_bounded_and_follow_created_objects_after_unlink() {
+    fn private_data_preserves_payload_without_admitting_unlinked_objects() {
         let mut guest = Writer::new(baseline(), 2 * MAX_FRAME);
         let write = |object, offset, len| Operation::Write {
             object,
@@ -890,6 +902,10 @@ mod tests {
             write(object, 0, CHUNK_BYTES + 1),
             write(object, u64::MAX, 1),
             write(object, super::super::MAX_FILE_BYTES, 1),
+            Operation::PrivateData { data: vec![] },
+            Operation::PrivateData {
+                data: vec![7; CHUNK_BYTES + 1],
+            },
         ] {
             assert_eq!(
                 guest.commit(invalid),
@@ -902,14 +918,40 @@ mod tests {
                 name: b"new".to_vec(),
             })
             .unwrap();
-        guest.commit(write(object, 8, CHUNK_BYTES)).unwrap();
-        guest
-            .commit(Operation::Resize { object, size: 19 })
-            .unwrap();
+        let end = guest.bytes().len();
+        for invalid in [
+            write(object, 8, 1),
+            Operation::Resize { object, size: 19 },
+            Operation::SetAttrs {
+                object,
+                uid: 7,
+                gid: 8,
+                mode: 0o600,
+            },
+        ] {
+            assert_eq!(guest.commit(invalid), Err(Error::InvalidData.into()));
+            assert_eq!(guest.bytes().len(), end);
+        }
+        let data = vec![7; CHUNK_BYTES];
+        let operation = Operation::PrivateData { data: data.clone() };
+        assert_eq!(guest.commit(operation), Ok(Outcome::Data));
+        let payload = end + PRIVATE_DATA_PAYLOAD_OFFSET;
+        assert_eq!(&guest.bytes()[payload..payload + data.len()], data);
 
         let mut host = baseline();
         let mut cursor = 0;
+        replay_prefix(&mut host, &guest.bytes()[..end], &mut cursor).unwrap();
+        assert_eq!(
+            replay_prefix(
+                &mut host,
+                &guest.bytes()[..guest.bytes().len() - 1],
+                &mut cursor
+            ),
+            Err(WireError::Truncated)
+        );
+        assert_eq!(cursor, end);
         replay_prefix(&mut host, guest.bytes(), &mut cursor).unwrap();
+        assert_eq!(cursor, guest.bytes().len());
         assert_eq!(host.lookup(1, b"new"), Ok(None));
         assert_eq!(host.records(), guest.view().records());
     }

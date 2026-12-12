@@ -540,13 +540,41 @@ mod tests {
         ] {
             writer.commit(op).unwrap();
         }
+        let first = writer.bytes().len();
         let window = Arc::new(tempfile::tempfile()?);
         window.write_all_at(writer.bytes(), 4096)?;
-        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        window.write_all_at(&(first as u64).to_le_bytes(), 0)?;
         commit(&root, &window)?;
         assert_eq!(fs::read(root.target.join("target"))?, b"new");
         assert_eq!(fs::read(root.target.join("alias"))?, b"p");
         assert!(!root.target.join("source").exists());
+
+        for op in [
+            Operation::Unlink {
+                directory: 2,
+                name: b"alias".to_vec(),
+            },
+            Operation::Write {
+                object: new,
+                offset: 3,
+                data: b"er".to_vec(),
+            },
+            Operation::PrivateData {
+                data: b"old inode, no host name".to_vec(),
+            },
+            Operation::Write {
+                object: new,
+                offset: 5,
+                data: b"!".to_vec(),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        window.write_all_at(&writer.bytes()[first..], 4096 + first as u64)?;
+        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        commit(&root, &window)?;
+        assert_eq!(fs::read(root.target.join("target"))?, b"newer!");
+        assert!(!root.target.join("alias").exists());
         Ok(())
     }
 

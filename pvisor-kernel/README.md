@@ -604,6 +604,18 @@ On ordinary virtio-fs mounts, `syncfs` sends `FUSE_SYNCFS` and propagates backen
 the guest supervisor's exit check. A legacy server's `ENOSYS` retains the
 write-through behavior and is not a durable-stage acknowledgement. For the RNGK WAL
 root, `syncfs` queues an ordered prefix and PID 1 waits for publication at exit.
+If the host cannot publish the upper but can still stage WAL bytes, staging
+continues and releases guest buffer space. A subsequent `syncfs` retries
+publication, which may include later queued checkpoints. A failed final
+publication still fails container completion. The guest stages at most 64 KiB
+per buffer, independently of the 1 MiB shared window, so log growth does not
+require megabyte-sized contiguous allocations.
+
+After the last name is removed, a live file or private mapping still owns the
+guest inode. The guest keeps subsequent write payloads in the ordered WAL for
+cache refaults, without a host object ID; detached size and attribute changes
+stay guest-local. Guest and host namespace models forget the object at its last
+link, so neither retains a history of removed inodes.
 
 The [write-path probe](tests/write_path.rs) runs as UID/GID 1000 without
 effective capabilities. It tests set-ID clearing after `chmod`, then writes

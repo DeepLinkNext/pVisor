@@ -59,6 +59,11 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
+The root WAL is a boot-local protocol between the embedded kernel and host.
+Replay validates and advances past private data frames in order; their bytes
+are retained in the log for guest refaults, not written into the host upper.
+The replay namespace drops objects at their last link.
+
 ## 设备支持范围
 
 产品构建选择默认 `init-blob` 和可选 `net`，使用 KVM/HVF/WHP、

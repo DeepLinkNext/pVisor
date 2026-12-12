@@ -278,6 +278,9 @@ impl Replica {
 
     fn apply(&mut self, record: &Record, changes: &mut Changes) -> io::Result<()> {
         use Operation::*;
+        if matches!(record.operation(), PrivateData { .. }) {
+            return Ok(());
+        }
         if let Write {
             object,
             offset,
@@ -292,7 +295,7 @@ impl Replica {
         // Writes to distinct objects commute. Other operations retain their WAL order.
         changes.flush_writes()?;
         match record.operation() {
-            Write { .. } => unreachable!(),
+            Write { .. } | PrivateData { .. } => unreachable!(),
             Resize { object, size } => {
                 if let Some(file) = self.writable(*object, changes)? {
                     file.file.set_len(*size)?;
@@ -605,15 +608,7 @@ mod tests {
                     to: b"alias".to_vec(),
                     replace: true,
                 },
-                Operation::SetAttrs {
-                    object: 3,
-                    uid: 7,
-                    gid: 8,
-                    mode: 0o600,
-                },
-                Operation::Write {
-                    object: 3,
-                    offset: 0,
+                Operation::PrivateData {
                     data: b"orphan".to_vec(),
                 },
                 Operation::Whiteout {

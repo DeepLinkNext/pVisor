@@ -95,6 +95,10 @@ pub enum Operation {
         object: Object,
         size: u64,
     },
+    // Backing bytes for an unlinked guest file; no host namespace effect.
+    PrivateData {
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,13 +155,6 @@ struct ObjectLinks {
     writable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DetachedKind {
-    WritableFile,
-    ReadOnlyFile,
-    Directory,
-}
-
 pub struct Namespace {
     baseline: u64,
     generation: u64,
@@ -170,8 +167,6 @@ pub struct Namespace {
     delta: Entries<Option<Object>>,
     next_object: Object,
     links: BTreeMap<Object, ObjectLinks>,
-    // Inclusive ID ranges preserve validation of later frames for unlinked FDs.
-    detached: BTreeMap<Object, (Object, DetachedKind)>,
     xattrs: Entries<Vec<u8>>,
     discarded: usize,
     commits: Vec<Record>,
@@ -197,7 +192,6 @@ impl Namespace {
             delta: BTreeMap::new(),
             next_object: 1,
             links: BTreeMap::new(),
-            detached: BTreeMap::new(),
             xattrs: BTreeMap::new(),
             discarded: 0,
             commits: Vec::new(),
@@ -255,15 +249,7 @@ impl Namespace {
     }
 
     fn writable(&self, id: Object) -> bool {
-        match self.links.get(&id) {
-            Some(links) => links.writable,
-            None => self.detached_kind(id) == Some(DetachedKind::WritableFile),
-        }
-    }
-
-    fn detached_kind(&self, id: Object) -> Option<DetachedKind> {
-        let (_, &(end, kind)) = self.detached.range(..=id).next_back()?;
-        (id <= end).then_some(kind)
+        self.links.get(&id).is_some_and(|links| links.writable)
     }
 
     fn is_directory_for_attrs(&self, id: Object) -> Result<bool, Error> {
@@ -275,9 +261,7 @@ impl Namespace {
         } else if self.links.contains_key(&id) {
             Ok(false)
         } else {
-            self.detached_kind(id)
-                .map(|kind| kind == DetachedKind::Directory)
-                .ok_or(Error::InvalidData)
+            Err(Error::InvalidData)
         }
     }
 
@@ -660,6 +644,12 @@ impl Namespace {
                 }
                 Ok(Outcome::Data)
             }
+            Operation::PrivateData { data } => {
+                if data.is_empty() || data.len() > CHUNK_BYTES {
+                    return Err(Error::InvalidData);
+                }
+                Ok(Outcome::Data)
+            }
         }
     }
 
@@ -767,7 +757,7 @@ impl Namespace {
                 Operation::Unlink { directory, name } | Operation::Rmdir { directory, name },
                 Outcome::Unlinked(object),
             ) => {
-                self.detach(object);
+                self.remove_link(object);
                 self.set_delta(*directory, name, None);
             }
             (
@@ -821,7 +811,7 @@ impl Namespace {
                     self.parents.insert(object + 1, (*to_directory, to.clone()));
                 }
                 if let Some(other) = replaced {
-                    self.detach(other);
+                    self.remove_link(other);
                 }
                 self.set_delta(*from_directory, from, None);
                 self.set_delta(*to_directory, to, Some(object));
@@ -830,7 +820,8 @@ impl Namespace {
                 Operation::Write { .. }
                 | Operation::Resize { .. }
                 | Operation::Chmod { .. }
-                | Operation::SetAttrs { .. },
+                | Operation::SetAttrs { .. }
+                | Operation::PrivateData { .. },
                 Outcome::Data,
             ) => {}
             _ => unreachable!("outcome checked before accepting a record"),
@@ -838,46 +829,18 @@ impl Namespace {
         self.commits.push(record);
     }
 
-    fn detach(&mut self, object: Object) {
+    fn remove_link(&mut self, object: Object) {
         let dir = object + 1;
-        let kind = if self.directories.remove(&dir) {
+        if self.directories.remove(&dir) {
             self.parents.remove(&dir);
             self.xattrs.remove(&dir);
             self.delta.remove(&dir);
             self.baseline_names.remove(&dir);
-            DetachedKind::Directory
-        } else if let Some(links) = self.links.get_mut(&object) {
-            if links.count > 1 {
-                links.count -= 1;
-                return;
-            }
-            if links.writable {
-                DetachedKind::WritableFile
-            } else {
-                DetachedKind::ReadOnlyFile
-            }
-        } else {
+        } else if let Some(links) = self.links.get_mut(&object).filter(|links| links.count > 1) {
+            links.count -= 1;
             return;
-        };
+        }
         self.links.remove(&object);
-
-        let mut end = object;
-        if self
-            .detached
-            .get(&(object + 1))
-            .is_some_and(|&(_, next)| next == kind)
-        {
-            end = self.detached.remove(&(object + 1)).unwrap().0;
-        }
-        if let Some((_, (previous_end, previous_kind))) =
-            self.detached.range_mut(..object).next_back()
-        {
-            if *previous_end == object - 1 && *previous_kind == kind {
-                *previous_end = end;
-                return;
-            }
-        }
-        self.detached.insert(object, (end, kind));
     }
 
     fn set_delta(&mut self, directory: Directory, name: &[u8], object: Option<Object>) {
@@ -1000,26 +963,66 @@ mod tests {
     }
 
     #[test]
-    fn transient_names_do_not_accumulate_or_detach_open_objects() {
+    fn mixed_transient_objects_leave_only_the_baseline() {
         let mut ns = setup(usize::MAX);
         for i in 0u32..1024 {
             let name = alloc::format!("temp-{i}").into_bytes();
             let Outcome::Created(object) = ns.commit(create(1, &name)).unwrap() else {
                 unreachable!()
             };
-            ns.commit(Operation::Unlink { directory: 1, name }).unwrap();
-            ns.commit(Operation::Write {
+            let alias = alloc::format!("alias-{i}").into_bytes();
+            ns.commit(Operation::Link {
+                directory: 1,
+                name: alias.clone(),
                 object,
-                offset: 0,
-                data: vec![1],
             })
             .unwrap();
+            ns.commit(Operation::Unlink {
+                directory: 1,
+                name: name.clone(),
+            })
+            .unwrap();
+            assert!(ns.writable(object));
+            ns.commit(Operation::Symlink {
+                directory: 1,
+                name: name.clone(),
+                target: "alias".into(),
+            })
+            .unwrap();
+            ns.commit(Operation::Unlink {
+                directory: 1,
+                name: name.clone(),
+            })
+            .unwrap();
+            ns.commit(Operation::Unlink {
+                directory: 1,
+                name: alias,
+            })
+            .unwrap();
+            ns.commit(Operation::PrivateData { data: vec![1] }).unwrap();
+            let Outcome::Created(dir) = ns
+                .commit(Operation::Mkdir {
+                    directory: 1,
+                    name: name.clone(),
+                    mode: 0o700,
+                    owner: None,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            ns.commit(Operation::Rmdir { directory: 1, name }).unwrap();
+            assert!(!ns.writable(object));
+            for id in [object, dir] {
+                assert_eq!(ns.is_directory_for_attrs(id), Err(Error::InvalidData));
+            }
             drop(ns.drain_records());
         }
         assert!(ns.delta.is_empty());
-        assert_eq!(ns.record_count(), 3 * 1024);
-        assert_eq!(ns.detached.len(), 1);
+        assert!(ns.parents.is_empty());
+        assert_eq!(ns.record_count(), 9 * 1024);
         assert_eq!(ns.links.len(), 2);
+        assert_eq!(ns.directories.len(), 2);
     }
 
     #[test]
@@ -1058,37 +1061,6 @@ mod tests {
     }
 
     #[test]
-    fn detached_ranges_merge_out_of_order_without_admitting_neighbors() {
-        let mut ns = setup(50);
-        for name in [b"a", b"b", b"c"] {
-            ns.commit(create(1, name)).unwrap();
-        }
-        for name in [b"a", b"c", b"b"] {
-            ns.commit(Operation::Unlink {
-                directory: 1,
-                name: name.to_vec(),
-            })
-            .unwrap();
-        }
-        assert_eq!(ns.detached.len(), 1);
-        assert_eq!(
-            ns.detached.get(&21),
-            Some(&(23, DetachedKind::WritableFile))
-        );
-        assert_eq!(ns.detached_kind(20), None);
-        assert_eq!(ns.detached_kind(24), None);
-        ns.commit(Operation::Unlink {
-            directory: 2,
-            name: b"target".to_vec(),
-        })
-        .unwrap();
-        assert!(!ns.writable(20));
-        assert!(ns.writable(23));
-        assert!(!ns.writable(24));
-        assert!(!ns.links.contains_key(&22));
-    }
-
-    #[test]
     fn baseline_write_admission_only_enables_registered_files() {
         let mut ns = Namespace::new(
             1,
@@ -1108,6 +1080,10 @@ mod tests {
                 Err(Error::InvalidData)
             );
         }
+        assert_eq!(
+            ns.commit(Operation::Resize { object: 2, size: 5 }),
+            Ok(Outcome::Data)
+        );
         ns.commit(Operation::Unlink {
             directory: 2,
             name: b"file".to_vec(),
@@ -1115,7 +1091,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             ns.commit(Operation::Resize { object: 2, size: 5 }),
-            Ok(Outcome::Data)
+            Err(Error::InvalidData)
         );
         assert_eq!(
             ns.commit(Operation::Link {
@@ -1156,7 +1132,7 @@ mod tests {
                 object: 1,
                 mode: 0o755
             }),
-            Ok(Outcome::Data)
+            Err(Error::InvalidData)
         );
     }
 
