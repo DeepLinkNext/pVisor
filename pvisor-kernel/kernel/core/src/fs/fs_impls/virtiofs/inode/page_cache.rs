@@ -4,21 +4,58 @@
 
 use core::ops::Deref;
 
-use aster_fuse::{FuseCompletion, FuseNodeId, ReadReq, WriteFlags, WriteReq};
+use aster_fuse::{
+    FuseCompletion, FuseFileHandle, FuseNodeId, ReadReq, WriteFlags, WriteReq,
+    ops::read::{ImageRead, MAX_IMAGE_BATCH_FILES},
+};
 use aster_virtio::device::filesystem::{
     device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST, MAX_WRITE_DATA_PAGES_PER_REQUEST},
     pool::{FuseReplyBuf, FuseReplyBufs, FuseRequestBuf, FuseRequestBufs},
 };
 use io_util::batch::IoBatch;
-use ostd::mm::{Segment, io::util::HasVmReaderWriter};
+use ostd::mm::{HasPaddr, Segment, io::util::HasVmReaderWriter};
 use smallvec::SmallVec;
 
-use super::{super::open_handle::VirtioFsOpenHandle, VirtioFsInode};
+use super::{
+    super::{image_index::CachedImagePage, open_handle::VirtioFsOpenHandle},
+    VirtioFsInode,
+};
 use crate::{
     fs::file::AccessMode,
     prelude::*,
+    process::posix_thread::AsPosixThread,
     vm::page_cache::{CachePage, CachePageExt, LockedCachePage, PageCacheBackend, PageRun},
 };
+
+#[derive(Clone)]
+enum PageReadSource {
+    Image,
+    MappedImage,
+    Open(Arc<VirtioFsOpenHandle>),
+}
+
+fn fill_packed_page(bytes: &[u8], index: usize, page: LockedCachePage) {
+    let start = index * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(bytes.len());
+    let mut writer = page.writer();
+    writer.write(&mut VmReader::from(&bytes[start..end]));
+    writer.fill_zeros(PAGE_SIZE - (end - start));
+    page.set_up_to_date();
+}
+
+impl PageReadSource {
+    fn request(&self, offset: usize, size: usize) -> ReadReq {
+        let (fh, flags) = match self {
+            Self::Image => (FuseFileHandle::new(0), 0),
+            Self::MappedImage => (
+                FuseFileHandle::new(super::super::image_index::OBJECT_READ_HANDLE),
+                0,
+            ),
+            Self::Open(handle) => (handle.fh(), handle.file_flags()),
+        };
+        ReadReq::new(fh, offset as u64, size as u32, flags)
+    }
+}
 
 impl PageCacheBackend for VirtioFsInode {
     fn read_page_async(
@@ -28,32 +65,40 @@ impl PageCacheBackend for VirtioFsInode {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         validate_page_range(idx, 1, self.size())?;
+        self.remember_image_pages(idx, core::iter::once(&locked_page))?;
+        if let Some(file) = self.packed_image_file()? {
+            fill_packed_page(file.bytes(), idx, locked_page);
+            return Ok(());
+        }
 
-        let handle = self.readable_page_handle()?;
+        let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
         let session = self.fs_ref().session().clone();
         let read_offset = idx * PAGE_SIZE;
         let mut chunk = ReadChunk::with_capacity(1);
         chunk.push(locked_page)?;
-        // FIXME: Page-cache I/O should use the current `InodeHandle` status
-        // flags instead of the flags captured in the cached FUSE handle. The
-        // page-cache backend currently receives only the inode, so it cannot
-        // observe per-open status flag changes.
-        let read_req = ReadReq::new(
-            handle.fh(),
-            read_offset as u64,
-            PAGE_SIZE as u32,
-            handle.file_flags(),
-        );
-
+        let read_req = handle.request(read_offset, PAGE_SIZE);
         submit_read_chunk(&session, nodeid, handle, read_req, chunk, io_batch)
     }
 
     fn read_pages_async(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
         let start_idx = pages.start_idx();
         validate_page_range(start_idx, pages.len(), self.size())?;
+        if self.packed.is_some() {
+            while pages.len() != 0 {
+                let first = pages.start_idx();
+                let mut batch = SmallVec::<[_; 16]>::new();
+                batch.extend((&mut pages).take(batch.inline_size()));
+                self.remember_image_pages(first, batch.iter())?;
+                let file = self.packed_image_file()?.ok_or(Errno::EIO)?;
+                for (offset, page) in batch.into_iter().enumerate() {
+                    fill_packed_page(file.bytes(), first + offset, page);
+                }
+            }
+            return Ok(());
+        }
 
-        let handle = self.readable_page_handle()?;
+        let handle = self.page_read_source()?;
         let nodeid = self.nodeid();
         let session = self.fs_ref().session().clone();
 
@@ -70,13 +115,8 @@ impl PageCacheBackend for VirtioFsInode {
                 chunk.push(locked_page)?;
             }
 
-            let read_req = ReadReq::new(
-                handle.fh(),
-                read_offset as u64,
-                read_len as u32,
-                handle.file_flags(),
-            );
-
+            self.remember_image_pages(chunk_start, chunk.pages.iter())?;
+            let read_req = handle.request(read_offset, read_len);
             submit_read_chunk(&session, nodeid, handle.clone(), read_req, chunk, io_batch)?;
         }
 
@@ -234,12 +274,140 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
-    fn readable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
-        if let Some(open_handle) = self.open_handles.find_readable_handle() {
-            return Ok(open_handle);
+    fn remember_image_pages<'a>(
+        &self,
+        first: usize,
+        pages: impl ExactSizeIterator<Item = &'a LockedCachePage>,
+    ) -> Result<()> {
+        let Some(vmo) = self.image_vmo.get() else {
+            return Ok(());
+        };
+        let fs = self.fs_ref();
+        let image = fs.image().ok_or(Errno::EIO)?;
+        image.remember_pages(pages.enumerate().map(|(offset, page)| {
+            (
+                vmo.clone(),
+                CachedImagePage {
+                    index: first + offset,
+                    paddr: page.paddr(),
+                },
+            )
+        }))
+    }
+
+    fn remember_image_page_batch(pages: &[(Arc<Self>, LockedCachePage, usize)]) -> Result<()> {
+        let Some((inode, _, _)) = pages.first() else {
+            return Ok(());
+        };
+        let fs = inode.fs_ref();
+        let image = fs.image().ok_or(Errno::EIO)?;
+        let mut entries = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        for (inode, page, _) in pages {
+            let vmo = inode.image_vmo.get().ok_or(Errno::EIO)?;
+            entries.push((
+                vmo.clone(),
+                CachedImagePage {
+                    index: 0,
+                    paddr: page.paddr(),
+                },
+            ));
+        }
+        image.remember_pages(entries.into_iter())
+    }
+
+    fn packed_image_file(&self) -> Result<Option<super::super::image_index::PackedFile>> {
+        let Some(packed) = &self.packed else {
+            return Ok(None);
+        };
+        self.fs_ref()
+            .image()
+            .ok_or(Errno::EIO)?
+            .packed_file(packed, self.size())
+            .map(Some)
+    }
+
+    pub(super) fn try_read_image_batch(&self) {
+        let fs = self.fs_ref();
+        let session = fs.session();
+        if self.size() > PAGE_SIZE || !session.supports_image_batch_read() {
+            return;
+        }
+        let thread = current_thread!();
+        let Some(task) = thread.as_posix_thread() else {
+            return;
+        };
+        let Some((parent, neighbours)) =
+            fs.dir_index()
+                .image_read_neighbours(self.nodeid(), self.generation(), task.tid())
+        else {
+            return;
+        };
+        let Some(demanded) = self.weak_self.upgrade().and_then(Self::prepare_image_page) else {
+            return;
+        };
+        let mut pages = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        pages.push(demanded);
+        for file in neighbours {
+            let Some(page) = fs
+                .inode_cache()
+                .try_get_image_inode(file.node, file.generation)
+                .and_then(Self::prepare_image_page)
+            else {
+                continue;
+            };
+            pages.push(page);
+        }
+        if pages.len() < 2 {
+            return;
         }
 
+        let mut files = SmallVec::<[_; MAX_IMAGE_BATCH_FILES]>::new();
+        let mut buffers = FuseReplyBufs::with_capacity(pages.len());
+        for (inode, page, size) in &pages {
+            let segment = Segment::from(page.deref().clone()).into();
+            let Ok(buf) = FuseReplyBuf::map_prefix(segment, *size) else {
+                return;
+            };
+            files.push(ImageRead::new(inode.nodeid(), *size as u32));
+            buffers.push(buf);
+        }
+        if session.read_image_batch(parent, &files, buffers).is_err() {
+            return;
+        }
+        if Self::remember_image_page_batch(&pages).is_err() {
+            return;
+        }
+        for (_inode, page, size) in pages {
+            page.writer().skip(size).fill_zeros(PAGE_SIZE - size);
+            page.set_up_to_date();
+        }
+    }
+
+    fn prepare_image_page(inode: Arc<Self>) -> Option<(Arc<Self>, LockedCachePage, usize)> {
+        let mut inner = inode.inner.try_write()?;
+        let size = inode.size();
+        if !(1..=PAGE_SIZE).contains(&size) {
+            return None;
+        }
+        // Never wait for a sibling's inode or page while holding a demanded page.
+        let pages = &inode.ensure_page_cache(&mut inner).ok()?.pages;
+        let page = pages.try_reserve_first_page().ok()??;
+        drop(inner);
+        Some((inode, page, size))
+    }
+
+    fn page_read_source(&self) -> Result<PageReadSource> {
+        if self.fs_ref().image().is_some() {
+            return Ok(PageReadSource::MappedImage);
+        }
+        if let Some(open_handle) = self.open_handles.find_readable_handle() {
+            return Ok(PageReadSource::Open(open_handle));
+        }
+        if self.public_image_file {
+            return Ok(PageReadSource::Image);
+        }
         self.open_transient_handle(AccessMode::O_RDONLY)
+            .map(PageReadSource::Open)
     }
 
     fn writable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
@@ -284,7 +452,7 @@ fn prepare_write_page(
 fn submit_read_chunk(
     session: &FuseSession,
     nodeid: FuseNodeId,
-    handle: Arc<VirtioFsOpenHandle>,
+    handle: PageReadSource,
     read_req: ReadReq,
     chunk: ReadChunk,
     io_batch: &mut IoBatch,

@@ -163,6 +163,49 @@ pub struct GuestOverlay {
     pub(crate) access_policy: pvisor_core::overlay::FileAccessPolicy,
 }
 impl GuestOverlay {
+    pub(crate) fn from_stage(
+        record: &pvisor_core::overlay::OverlayRecord,
+        lowers: Vec<PathBuf>,
+        lower_mutability: Vec<pvisor_core::overlay::LayerMutability>,
+    ) -> Self {
+        Self {
+            lowers,
+            lower_mutability,
+            apply_target: Some(record.target.clone()),
+            baseline_lower: record.baseline_lower.clone(),
+            upper: record.upper.upper_dir.clone(),
+            work: Some(record.upper.work_dir.clone()),
+            preimages: Some(record.stage_dir.join("preimages")),
+            excluded: record.excluded_paths.clone(),
+            access_policy: record.access_policy.clone(),
+        }
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(crate) fn vm_config(
+        &self,
+        baseline_content_index: Option<pvisor_vm::api::BaselineContentIndex>,
+    ) -> pvisor_vm::api::OverlayConfig {
+        use pvisor_vm::api::{OverlayConfig, PermissionSemantics};
+        OverlayConfig {
+            lower_dirs: self.lowers.clone(),
+            lower_mutability: if self.lower_mutability.is_empty() {
+                vec![pvisor_overlay_core::LayerMutability::Mutable; self.lowers.len()]
+            } else {
+                self.lower_mutability.clone()
+            },
+            upper_dir: self.upper.clone(),
+            work_dir: self.work.clone(),
+            preimage_dir: self.preimages.clone(),
+            apply_target: self.apply_target.clone(),
+            baseline_lower: self.baseline_lower.clone(),
+            baseline_content_index,
+            excluded_paths: self.excluded.clone(),
+            access_policy: self.access_policy.clone(),
+            semantics: PermissionSemantics::LinuxComplete,
+        }
+    }
+
     /// Ordered lower layers. Mutability declarations have matching order.
     pub fn lowers(&self) -> &[PathBuf] {
         &self.lowers

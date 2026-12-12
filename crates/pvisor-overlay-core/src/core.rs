@@ -3245,6 +3245,43 @@ impl OverlayCore {
         Ok(names.into_iter().collect())
     }
 
+    /// Read a complete logical inventory only when one immutable image owns the directory.
+    /// Merged directories and policy-filtered views use ordinary per-entry resolution.
+    pub(crate) fn image_directory(
+        &self,
+        rel: &Path,
+        image: &crate::backend::StableNamespaceLease,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, crate::backend::FileAttr)>>> {
+        if !self.access.same_rules(&Default::default()) {
+            return Ok(None);
+        }
+        let Some(parent) = self.resolve_metadata_checked(rel)? else {
+            return Ok(None);
+        };
+        if parent.resolved.is_upper || !parent.metadata.is_dir() {
+            return Ok(None);
+        }
+        for (index, other) in self.layout.lowers.iter().enumerate() {
+            if index + 1 != parent.layer
+                && (self.layout.lower_mutability[index] != LayerMutability::Immutable
+                    || layer_metadata(other, rel)?.is_some())
+            {
+                return Ok(None);
+            }
+        }
+        let Some(mut entries) = image.directory_entries_at(&parent.resolved.path, limit)? else {
+            return Ok(None);
+        };
+        entries.retain(|(name, _)| !Self::is_whiteout_name(name));
+        for (name, _) in &entries {
+            Self::validate_name(name)?;
+        }
+        entries.retain(|(name, _)| !self.is_excluded(&rel.join(name)));
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(Some(entries))
+    }
+
     /// Snapshot names and directory types without allocating child inodes or
     /// reading full child metadata. Types have the same snapshot semantics as
     /// plain READDIR; attribute-bearing replies must resolve fresh metadata.

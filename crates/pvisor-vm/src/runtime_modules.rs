@@ -74,6 +74,13 @@ mod portable;
 #[cfg(unix)]
 #[path = "ram_dedup.rs"]
 mod ram_dedup;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "macos"),
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+#[path = "root_stage.rs"]
+mod root_stage;
 #[cfg(unix)]
 #[path = "shared_kernel.rs"]
 mod shared_kernel;

@@ -120,7 +120,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
 
         const { assert!(C::NR_LEVELS as usize <= MAX_NR_LEVELS) };
 
-        Ok(locking::lock_range(pt, guard, va, min_level))
+        locking::lock_range(pt, guard, va, min_level)
     }
 
     /// Gets the current virtual address.
@@ -427,6 +427,13 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
     ///  - the range being mapped does not affect kernel's memory safety;
     ///  - the physical address to be mapped is valid and safe to use.
     pub(crate) unsafe fn map(&mut self, item: C::Item) {
+        // SAFETY: Same requirements as try_map.
+        unsafe { self.try_map(item) }.expect("Failed to allocate a page table node");
+    }
+
+    /// Maps one item, returning a page table allocation error without
+    /// installing the item. Invariants and safety requirements are those of `map`.
+    pub(crate) unsafe fn try_map(&mut self, item: C::Item) -> crate::Result<()> {
         assert!(self.0.va < self.0.barrier_va.end);
 
         let (_, level, _) = C::item_raw_info(&item);
@@ -462,11 +469,11 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     self.0.push_level(pt_guard);
                 }
                 PteStateRef::Absent => {
-                    let child_guard = cur_entry.alloc_if_none(rcu_guard).unwrap();
+                    let child_guard = cur_entry.try_alloc_if_none(rcu_guard)?.unwrap();
                     self.0.push_level(child_guard);
                 }
                 PteStateRef::Mapped(_) => {
-                    let split_child = cur_entry.split_if_mapped_huge(rcu_guard).unwrap();
+                    let split_child = cur_entry.try_split_if_mapped_huge(rcu_guard)?.unwrap();
                     self.0.push_level(split_child);
                 }
             }
@@ -479,6 +486,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         let _ = self.replace_cur_entry(PteState::Mapped(RcuDrop::new(item)));
 
         self.0.move_forward();
+        Ok(())
     }
 
     /// Finds and removes the first page table fragment in the following range.

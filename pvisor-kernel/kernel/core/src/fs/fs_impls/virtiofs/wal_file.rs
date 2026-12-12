@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use core::time::Duration;
+
+use super::{
+    fs::VirtioFs,
+    wal_stage::{DetachedInodes, WalPages},
+};
+use crate::fs::vfs::xattr::{XattrName, XattrSetFlags};
+use crate::{
+    fs::{
+        file::{InodeMode, InodeType, MappableObject, StatusFlags, SyncMode},
+        utils::DirentVisitor,
+        vfs::{
+            file_system::FileSystem,
+            inode::{Extension, FileOps, Inode, Metadata, MknodType, RenameMode, SymbolicLink},
+            path::Dentry,
+        },
+    },
+    prelude::*,
+    process::{Gid, Uid},
+    vm::{page_cache::Vmo, vmar::FileMmapRequest},
+};
+
+pub(super) const LOCAL_INO: u64 = 1 << 63;
+
+pub(super) enum WalNode {
+    Whiteout,
+    Directory,
+    File(Mutex<WalPages>),
+    Symlink(String),
+}
+
+pub(super) struct WalInode {
+    fs: Weak<VirtioFs>,
+    object: u64,
+    node: WalNode,
+    extension: Extension,
+    detached: Weak<DetachedInodes>,
+}
+
+impl WalInode {
+    pub(super) fn new(
+        fs: &Arc<VirtioFs>,
+        object: u64,
+        node: WalNode,
+        detached: Weak<DetachedInodes>,
+    ) -> Self {
+        Self {
+            fs: Arc::downgrade(fs),
+            object,
+            node,
+            extension: Extension::new(),
+            detached,
+        }
+    }
+
+    fn pages(&self) -> Result<&Mutex<WalPages>> {
+        match &self.node {
+            WalNode::File(pages) => Ok(pages),
+            WalNode::Directory => Err(Error::new(Errno::EISDIR)),
+            WalNode::Whiteout => Err(Error::new(Errno::ENXIO)),
+            WalNode::Symlink(_) => Err(Error::new(Errno::EINVAL)),
+        }
+    }
+
+    fn fs_ref(&self) -> Arc<VirtioFs> {
+        self.fs.upgrade().unwrap()
+    }
+}
+
+impl Drop for WalInode {
+    fn drop(&mut self) {
+        // Unlink can release the final reference while holding the stage lock.
+        if let Some(detached) = self.detached.upgrade() {
+            detached.lock().remove(&self.ino());
+        }
+    }
+}
+
+impl FileOps for WalInode {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, flags: StatusFlags) -> Result<usize> {
+        if flags.contains(StatusFlags::O_DIRECT) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().unwrap().lock();
+        let size = stage.metadata(self.ino())?.size;
+        let pages = self.pages()?.lock();
+        // Writes and truncates take these locks in the same order.
+        drop(stage);
+        pages.read(size, offset, writer)
+    }
+
+    fn write_at(&self, offset: usize, reader: &mut VmReader, flags: StatusFlags) -> Result<usize> {
+        if flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        self.fs_ref().wal_stage().unwrap().lock().write(
+            self.ino(),
+            self.object,
+            &mut self.pages()?.lock(),
+            offset,
+            flags.contains(StatusFlags::O_APPEND),
+            reader,
+        )
+    }
+    fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .readdir(self.ino(), offset, visitor)
+    }
+}
+
+impl Inode for WalInode {
+    fn size(&self) -> usize {
+        self.metadata().unwrap().size
+    }
+
+    fn resize(&self, _dentry: &Dentry, size: usize) -> Result<()> {
+        self.fs_ref().wal_stage().unwrap().lock().resize(
+            self.ino(),
+            self.object,
+            &mut self.pages()?.lock(),
+            size,
+        )
+    }
+
+    fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage
+            .lock()
+            .get_dir_xattr(self.ino(), name.full_name(), out)
+    }
+    fn list_xattr(
+        &self,
+        name: crate::fs::vfs::xattr::XattrNamespace,
+        out: &mut VmWriter,
+    ) -> Result<usize> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage.lock().list_dir_xattr(self.ino(), name, out)
+    }
+    fn set_xattr(
+        &self,
+        _: &Dentry,
+        name: XattrName,
+        input: &mut VmReader,
+        flags: XattrSetFlags,
+    ) -> Result<()> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage
+            .lock()
+            .set_dir_xattr(self.ino(), name.full_name(), Some(input), flags)
+    }
+    fn remove_xattr(&self, _: &Dentry, name: XattrName) -> Result<()> {
+        let fs = self.fs_ref();
+        let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
+        if self.type_() != InodeType::Dir {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        stage.lock().set_dir_xattr(
+            self.ino(),
+            name.full_name(),
+            None,
+            XattrSetFlags::REPLACE_ONLY,
+        )
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .metadata(self.ino())
+    }
+
+    fn ino(&self) -> u64 {
+        LOCAL_INO | self.object
+    }
+
+    fn type_(&self) -> InodeType {
+        match self.node {
+            WalNode::Whiteout => InodeType::CharDevice,
+            WalNode::Directory => InodeType::Dir,
+            WalNode::File(_) => InodeType::File,
+            WalNode::Symlink(_) => InodeType::SymLink,
+        }
+    }
+
+    fn mode(&self) -> Result<InodeMode> {
+        Ok(self.metadata()?.mode)
+    }
+
+    fn set_mode(&self, _dentry: &Dentry, mode: InodeMode) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .chmod(self.ino(), mode)
+    }
+
+    fn set_ownership(&self, _: &Dentry, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .chown(self.ino(), uid, gid)
+    }
+
+    fn owner(&self) -> Result<Uid> {
+        Ok(self.metadata()?.uid)
+    }
+
+    fn set_owner(&self, dentry: &Dentry, uid: Uid) -> Result<()> {
+        self.set_ownership(dentry, Some(uid), None)
+    }
+
+    fn group(&self) -> Result<Gid> {
+        Ok(self.metadata()?.gid)
+    }
+
+    fn set_group(&self, dentry: &Dentry, gid: Gid) -> Result<()> {
+        self.set_ownership(dentry, None, Some(gid))
+    }
+
+    fn atime(&self) -> Duration {
+        self.metadata().unwrap().last_access_at
+    }
+
+    fn set_atime(&self, _dentry: &Dentry, _time: Duration) {}
+
+    fn mtime(&self) -> Duration {
+        self.metadata().unwrap().last_modify_at
+    }
+
+    fn set_mtime(&self, _dentry: &Dentry, _time: Duration) {}
+
+    fn ctime(&self) -> Duration {
+        self.metadata().unwrap().last_meta_change_at
+    }
+
+    fn set_ctime(&self, _dentry: &Dentry, _time: Duration) {}
+
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .lookup(self.ino(), name)
+    }
+
+    fn create(
+        &self,
+        _: &Dentry,
+        name: &str,
+        kind: InodeType,
+        mode: InodeMode,
+    ) -> Result<Arc<dyn Inode>> {
+        let fs = self.fs_ref();
+        fs.wal_stage()
+            .unwrap()
+            .lock()
+            .create(&fs, self.ino(), name, kind, mode)
+    }
+
+    fn create_symlink(
+        &self,
+        _: &Dentry,
+        name: &str,
+        target: &str,
+        mode: InodeMode,
+    ) -> Result<Arc<dyn Inode>> {
+        let fs = self.fs_ref();
+        fs.wal_stage().unwrap().lock().create_node(
+            &fs,
+            self.ino(),
+            name,
+            mode,
+            WalNode::Symlink(target.into()),
+        )
+    }
+
+    fn mknod(
+        &self,
+        _: &Dentry,
+        name: &str,
+        mode: InodeMode,
+        kind: MknodType,
+    ) -> Result<Arc<dyn Inode>> {
+        if !matches!(self.node, WalNode::Directory) {
+            return_errno!(Errno::ENOTDIR);
+        }
+        if !matches!(kind, MknodType::CharDevice(0)) || !mode.is_empty() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let fs = self.fs_ref();
+        fs.wal_stage()
+            .unwrap()
+            .lock()
+            .create_node(&fs, self.ino(), name, mode, WalNode::Whiteout)
+    }
+
+    fn read_link(&self) -> Result<SymbolicLink> {
+        match &self.node {
+            WalNode::Symlink(target) => Ok(SymbolicLink::Plain(target.clone())),
+            _ => Err(Error::new(Errno::EINVAL)),
+        }
+    }
+
+    fn link(&self, _: &Dentry, old: &Dentry, name: &str) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .link(self.ino(), name, old.inode())
+    }
+
+    fn unlink(&self, child: &Dentry) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .unlink(self.ino(), &child.name())
+    }
+
+    fn rmdir(&self, child: &Dentry) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .rmdir(self.ino(), &child.name())
+    }
+
+    fn rename(
+        &self,
+        child: &Dentry,
+        dest: &Dentry,
+        name: &str,
+        _: Option<&Arc<dyn Inode>>,
+        mode: RenameMode,
+    ) -> Result<()> {
+        let fs = self.fs_ref();
+        fs.wal_stage()
+            .unwrap()
+            .lock()
+            .rename_to(&fs, self.ino(), &child.name(), dest, name, mode)
+    }
+
+    fn sync(&self, _mode: SyncMode) -> Result<()> {
+        self.fs_ref().sync_wal()
+    }
+
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        if request.is_shared() {
+            return_errno!(Errno::ENODEV);
+        }
+        Ok(MappableObject::PrivateFile(self.pages()?.lock().vmo()))
+    }
+
+    fn page_cache(&self) -> Option<Arc<Vmo>> {
+        self.pages().ok().map(|pages| pages.lock().vmo())
+    }
+
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        self.fs_ref()
+    }
+
+    fn extension(&self) -> &Extension {
+        &self.extension
+    }
+}

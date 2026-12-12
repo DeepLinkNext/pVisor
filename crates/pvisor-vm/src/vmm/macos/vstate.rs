@@ -21,7 +21,7 @@ use crate::arch::ArchMemoryInfo;
 use crate::devices::legacy::VcpuList;
 use crate::hvf::{HvfVcpu, HvfVm, VcpuExit, Vcpus};
 use crate::utils::eventfd::EventFd;
-use crossbeam_channel::{after, select, unbounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, after, select, unbounded};
 use vm_memory::{
     Address, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
 };
@@ -93,6 +93,7 @@ pub type Result<T> = result::Result<T, Error>;
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     hvf_vm: HvfVm,
+    image_index: Option<vm_memory::mmap::MmapRegion>,
 }
 
 impl Vm {
@@ -100,11 +101,27 @@ impl Vm {
     pub fn new(nested_enabled: bool) -> Result<Self> {
         let hvf_vm = HvfVm::new(nested_enabled).map_err(Error::VmSetup)?;
 
-        Ok(Vm { hvf_vm })
+        Ok(Vm {
+            hvf_vm,
+            image_index: None,
+        })
     }
 
     pub fn hvf_vm(&self) -> &HvfVm {
         &self.hvf_vm
+    }
+
+    pub(crate) fn map_readonly_index(
+        &mut self,
+        start: u64,
+        index: vm_memory::mmap::MmapRegion,
+    ) -> Result<()> {
+        assert!(self.image_index.is_none());
+        self.hvf_vm
+            .map_readonly_memory(index.as_ptr() as u64, start, index.size() as u64)
+            .map_err(Error::SetUserMemoryRegion)?;
+        self.image_index = Some(index);
+        Ok(())
     }
 
     /// Initializes the guest memory.

@@ -30,6 +30,13 @@ jobs:
           evidence="$RUNNER_TEMP/windows-native"
           mkdir "$evidence"
           echo "NATIVE_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+      - name: Install the mise archive extractor
+        shell: pwsh
+        run: |
+          choco install unzip --version=6.0.0.20250209 --yes --no-progress
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            throw 'unzip was not added to PATH'
+          }
       - uses: ./.github/actions/setup-build-env
         with:
           tools: rust python uv github:nextest-rs/nextest

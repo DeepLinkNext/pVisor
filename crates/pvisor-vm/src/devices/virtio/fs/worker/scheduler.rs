@@ -254,7 +254,9 @@ impl Runtime {
             return false;
         };
         if header.opcode != Opcode::Getattr as u32
-            && (getattr_only || header.opcode != Opcode::Lookup as u32)
+            && (getattr_only
+                || (header.opcode != Opcode::Lookup as u32
+                    && header.opcode != Opcode::CheckMountpoint as u32))
         {
             ring.undo_pop();
             return false;
@@ -331,7 +333,12 @@ impl Runtime {
                 );
                 let len = self.execution.handle(&request);
                 self.lanes[owner].started.store(0, Ordering::Release);
-                self.publish(request, len);
+                if request.header.opcode == Opcode::Read as u32 {
+                    let _span = self.profile.span("read_publish");
+                    self.publish(request, len);
+                } else {
+                    self.publish(request, len);
+                }
                 self.lanes[owner].stealable.store(false, Ordering::Release);
                 self.lanes[owner].busy.store(false, Ordering::Release);
                 continue;

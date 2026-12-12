@@ -107,7 +107,7 @@ enum CacheTransport {
         token: Option<String>,
         pool: ConnectionPool,
     },
-    Objects(PortableCache),
+    Objects(Box<PortableCache>),
 }
 
 /// Private host-side runner handoff. Never include this in a guest view.
@@ -286,34 +286,40 @@ impl CacheClient {
             ResolvedSource::Pool(path) | ResolvedSource::Filesystem(path) => Some(path.clone()),
             _ => None,
         };
+        let local_objects = (!pooled).then(dirs::cache_dir).flatten().map(|root| {
+            root.join("pvisor/cache-v2/objects")
+                .join(&hash(address.as_bytes())[7..])
+        });
+        let objects = |storage, local_store, read_only| {
+            CacheTransport::Objects(Box::new(
+                PortableCache::new(storage, local_store, read_only)
+                    .with_local_objects(local_objects),
+            ))
+        };
         let transport = if !mirrors.is_empty() {
             ensure!(read_only, "mirror repositories are read-only");
             let mut locations = vec![address.clone()];
             locations.extend(mirrors);
-            CacheTransport::Objects(PortableCache::new(
-                Storage::mirrors(&locations)?,
-                None,
-                true,
-            ))
+            objects(Storage::mirrors(&locations)?, None, true)
         } else {
             match source {
-                ResolvedSource::Pool(path) => CacheTransport::Objects(PortableCache::new(
+                ResolvedSource::Pool(path) => objects(
                     Storage::Pool(std::sync::Arc::new(super::pool::PoolStorage::open(
                         path, !read_only,
                     )?)),
                     local_store,
                     read_only,
-                )),
-                ResolvedSource::Filesystem(path) => CacheTransport::Objects(PortableCache::new(
+                ),
+                ResolvedSource::Filesystem(path) => objects(
                     Storage::filesystem(path, !read_only)?,
                     local_store,
                     read_only,
-                )),
-                ResolvedSource::Remote => CacheTransport::Objects(PortableCache::new(
+                ),
+                ResolvedSource::Remote => objects(
                     super::location::Repository::parse(&address)?.open(read_only)?,
                     local_store,
                     read_only,
-                )),
+                ),
                 ResolvedSource::Server(endpoint) => CacheTransport::Server {
                     endpoint,
                     token,
@@ -326,17 +332,8 @@ impl CacheClient {
                 },
             }
         };
-        let local_objects = (!pooled).then(dirs::cache_dir).flatten().map(|root| {
-            root.join("pvisor/cache-v2/objects")
-                .join(&hash(address.as_bytes())[7..])
-        });
         Ok(Self {
-            transport: match transport {
-                CacheTransport::Objects(cache) => {
-                    CacheTransport::Objects(cache.with_local_objects(local_objects))
-                }
-                server => server,
-            },
+            transport,
             binding,
             local_directory,
             local_pool: pooled,
@@ -398,6 +395,62 @@ impl CacheClient {
     /// Returned bodies for `Read` and `Metadata` are bounded and SHA-256 checked.
     pub fn request(&self, request: Request) -> anyhow::Result<(Response, Vec<u8>)> {
         self.request_timeout(request, TIMEOUT)
+    }
+
+    pub(super) fn read_local_pool(
+        &self,
+        digest: &str,
+        path: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            bail!("local image read requires an in-process cache");
+        };
+        ensure!(
+            self.is_local_pool(),
+            "local image read requires a local pool"
+        );
+        let (bytes, _) = cache.read_verified(digest, path, offset, length)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn local_image(
+        &self,
+        digest: &str,
+    ) -> anyhow::Result<Option<super::portable::LocalImage>> {
+        match &self.transport {
+            CacheTransport::Objects(cache) if self.is_local_pool() => {
+                cache.local_image(digest).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn read_local_object(
+        &self,
+        image: &super::portable::LocalImage,
+        content: &super::portable::ObjectContent,
+        size: u64,
+        offset: u64,
+        length: u32,
+        sink: &mut dyn std::io::Write,
+    ) -> anyhow::Result<()> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            bail!("local image read requires an in-process cache");
+        };
+        cache.read_content(image, content, size, offset, length, sink)?;
+        Ok(())
+    }
+
+    pub(super) fn image_frame_bytes(
+        &self,
+        frame: &super::portable::ImageFrame,
+    ) -> anyhow::Result<Vec<u8>> {
+        let CacheTransport::Objects(cache) = &self.transport else {
+            bail!("mapped image frames require a local pool");
+        };
+        cache.image_frame_bytes(frame)
     }
 
     /// Prepare an OCI image in a writable filesystem cache using a trusted local

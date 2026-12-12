@@ -58,6 +58,8 @@ struct InodeData {
     // Filesystems such as FSKit do not support /.vol inode paths. Pin the
     // object and ask F_GETPATH for its current name, including after renames.
     path_fd: Option<File>,
+    // Pins the directory identity on volumes where normal lookups use /.vol.
+    mount_fd: Option<File>,
     inode: Inode,
     ino: u64,
     dev: i32,
@@ -540,6 +542,8 @@ pub enum CachePolicy {
     /// opened. This policy should only be selected when the file system has exclusive access to the
     /// directory.
     Always,
+    /// Retain file pages across OPEN on a physically immutable read-only share.
+    ImmutableFiles,
 }
 
 impl FromStr for CachePolicy {
@@ -650,6 +654,7 @@ impl Default for Config {
 /// combination of mount namespaces and the pivot_root system call.
 pub struct PassthroughFs {
     fd_paths: bool,
+    mountpoint_checks: bool,
     inodes: RwLock<MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>>,
     inode_alloc: Arc<InodeAllocator>,
 
@@ -672,6 +677,11 @@ struct NodeCreation {
 }
 
 impl PassthroughFs {
+    pub(in crate::devices::virtio::fs) fn with_mountpoint_checks(mut self, enabled: bool) -> Self {
+        self.mountpoint_checks = enabled;
+        self
+    }
+
     pub(in crate::devices::virtio::fs) fn retain_inode(&self, inode: Inode) -> io::Result<()> {
         let inodes = self.inodes.read().unwrap();
         let data = inodes.get(&inode).ok_or_else(ebadf)?;
@@ -858,6 +868,7 @@ impl PassthroughFs {
 
         Ok(PassthroughFs {
             fd_paths,
+            mountpoint_checks: false,
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             inode_alloc,
 
@@ -931,13 +942,9 @@ impl PassthroughFs {
             return CString::new(bytes).map_err(|_| einval());
         }
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
+        let mut bytes = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
+        bytes.extend_from_slice(name.to_bytes());
+        let cstr = CString::new(bytes).map_err(|_| einval())?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
@@ -990,6 +997,7 @@ impl PassthroughFs {
         handle: Handle,
         size: u32,
         mut offset: u64,
+        plus: bool,
         mut add_entry: F,
     ) -> io::Result<()>
     where
@@ -1013,17 +1021,19 @@ impl PassthroughFs {
         // We use offset == 0 as an indicator of this being either a fresh directory
         // stream or a stream that has been rewound. If that's the case, make sure
         // the cache will be refreshed.
-        if offset == 0 && ds.ready {
-            let fd = data.file.write().unwrap().as_raw_fd();
-            unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        if (offset == 0 && ds.ready) || (plus && !ds.ready) {
+            let file = data.file.read().unwrap();
+            // SAFETY: the directory handle owns this fd for the duration of the seek.
+            if unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) } < 0 && plus {
+                return Err(linux_error(io::Error::last_os_error()));
+            }
             ds.entries.clear();
             ds.ready = false;
         }
 
         if !ds.ready {
-            // Fill the cache on first call
-            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd()) {
-                if ds.entries.is_empty() {
+            if let Err(e) = ds.fill_from_fd(data.file.read().unwrap().as_raw_fd()) {
+                if plus || ds.entries.is_empty() {
                     return Err(e);
                 }
                 // If we got some valid entries before error happened,
@@ -1044,6 +1054,7 @@ impl PassthroughFs {
                         break;
                     }
                 }
+                Err(e) if plus => return Err(e),
                 Err(e) => {
                     warn!(
                         "virtio-fs: error adding entry {}: {:?}",
@@ -1652,6 +1663,7 @@ impl FileSystem for PassthroughFs {
                 saved.inode,
                 key,
                 Arc::new(InodeData {
+                    mount_fd: None,
                     path_fd: Some(pin),
                     inode: saved.inode,
                     ino: identity.ino,
@@ -1802,6 +1814,7 @@ impl FileSystem for PassthroughFs {
                 } else {
                     None
                 },
+                mount_fd: (self.mountpoint_checks && !self.fd_paths).then_some(f),
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
@@ -1811,6 +1824,9 @@ impl FileSystem for PassthroughFs {
         );
 
         let mut opts = FsOptions::empty();
+        if self.cfg.cache_policy == CachePolicy::ImmutableFiles {
+            opts |= capable & FsOptions::DO_READDIRPLUS;
+        }
         let writeback = self.cfg.writeback && capable.contains(FsOptions::WRITEBACK_CACHE);
         self.writeback.store(writeback, Ordering::Relaxed);
         if writeback {
@@ -1847,6 +1863,44 @@ impl FileSystem for PassthroughFs {
         }
     }
 
+    fn check_mountpoint(&self, inode: Inode, name: &CStr) -> io::Result<()> {
+        if !self.mountpoint_checks {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
+        }
+        let table = self.inodes.read().unwrap();
+        let child = table.get(&inode).ok_or_else(ebadf)?;
+        let root = table.get(&fuse::ROOT_ID).ok_or_else(ebadf)?;
+        let fd = root
+            .mount_fd
+            .as_ref()
+            .or(root.path_fd.as_ref())
+            .ok_or_else(ebadf)?;
+        if child.mount_fd.is_none() && child.path_fd.is_none() {
+            return Err(ebadf());
+        }
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: fd and name remain live, and fstatat initializes stat on success.
+        if unsafe {
+            libc::fstatat(
+                fd.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            return Err(linux_error(io::Error::last_os_error()));
+        }
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || stat.st_dev != child.dev
+            || stat.st_ino != child.ino
+        {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
+        Ok(())
+    }
+
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let parent_data = self
             .inodes
@@ -1862,7 +1916,7 @@ impl FileSystem for PassthroughFs {
         debug!(
             "lookup: inode={} path={}",
             st.st_ino,
-            c_path.to_str().unwrap()
+            c_path.to_string_lossy()
         );
 
         let mut attr_flags: u32 = 0;
@@ -1891,7 +1945,7 @@ impl FileSystem for PassthroughFs {
         } else {
             // Construct the path descriptor outside the table lock. Another
             // lookup may win meanwhile; recheck under write lock before insert.
-            let path_fd = if self.fd_paths {
+            let open_pin = || -> io::Result<File> {
                 let fd = unsafe {
                     libc::open(
                         c_path.as_ptr(),
@@ -1911,9 +1965,16 @@ impl FileSystem for PassthroughFs {
                         return Err(linux_error(io::Error::from_raw_os_error(libc::ESTALE)));
                     }
                 }
-                Some(file)
+                Ok(file)
+            };
+            let (path_fd, mount_fd) = if self.fd_paths {
+                (Some(open_pin()?), None)
+            } else if self.mountpoint_checks && parent == fuse::ROOT_ID
+                && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            {
+                (None, open_pin().ok())
             } else {
-                None
+                (None, None)
             };
             let mut inodes = self.inodes.write().unwrap();
             if let Some(data) = inodes.get_alt(&altkey) {
@@ -1926,6 +1987,7 @@ impl FileSystem for PassthroughFs {
                     altkey,
                     Arc::new(InodeData {
                         path_fd,
+                        mount_fd,
                         inode,
                         ino: st.st_ino,
                         dev: st.st_dev,
@@ -2037,7 +2099,7 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry) -> io::Result<usize>,
     {
-        self.do_readdir(inode, handle, size, offset, add_entry)
+        self.do_readdir(inode, handle, size, offset, false, add_entry)
     }
 
     fn readdirplus<F>(
@@ -2052,34 +2114,16 @@ impl FileSystem for PassthroughFs {
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        let mut callback_error = None;
-        self.do_readdir(inode, handle, size, offset, |dir_entry| {
-            // SAFETY: the kernel supplies a NUL-terminated name followed by padding to 8-byte alignment.
-            // CStr::from_bytes_with_nul would reject the trailing padding.
-            let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
-            let result = self.lookup(ctx, inode, name).and_then(|entry| {
-                let lookup_inode = entry.inode;
-                let result = add_entry(dir_entry, entry);
-                if !matches!(&result, Ok(written) if *written != 0) {
-                    self.forget(ctx, lookup_inode, 1);
-                }
-                result
-            });
-            match result {
-                Err(error) => {
-                    // do_readdir treats callback errors as a partial success.
-                    // READDIRPLUS must report failure so an unpublished page
-                    // can release its previously accepted lookup references.
-                    callback_error = Some(error);
-                    Ok(0)
-                }
-                result => result,
+        self.do_readdir(inode, handle, size, offset, true, |dir_entry| {
+            let name = CString::new(dir_entry.name).map_err(|_| einval())?;
+            let entry = self.lookup(ctx, inode, &name)?;
+            let lookup_inode = entry.inode;
+            let result = add_entry(dir_entry, entry);
+            if !matches!(&result, Ok(written) if *written != 0) {
+                self.forget(ctx, lookup_inode, 1);
             }
-        })?;
-        match callback_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            result
+        })
     }
 
     fn open(
@@ -3320,6 +3364,99 @@ mod path_handle_tests {
             },
             5
         );
+    }
+
+    #[rstest::rstest]
+    #[case::buffer_full(false)]
+    #[case::encode_error(true)]
+    fn immutable_readdirplus_returns_unaccepted_lookup(#[case] fail: bool) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = "file-π".as_bytes();
+        let path = root.path().join(std::ffi::OsStr::from_bytes(name));
+        File::create(path).unwrap();
+        let fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                cache_policy: CachePolicy::ImmutableFiles,
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        assert!(
+            fs.init(FsOptions::DO_READDIRPLUS)
+                .unwrap()
+                .contains(FsOptions::DO_READDIRPLUS)
+        );
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let (handle, _) = fs.opendir(ctx, fuse::ROOT_ID, 0).unwrap();
+        let handle = handle.unwrap();
+        let mut rejected = None;
+        let result = fs.readdirplus(ctx, fuse::ROOT_ID, handle, 4096, 0, |d, e| {
+            assert_eq!(d.name, name);
+            assert_eq!(d.ino, e.attr.st_ino);
+            rejected = Some(e.inode);
+            if fail { Err(einval()) } else { Ok(0) }
+        });
+        assert_eq!(result.is_err(), fail);
+        assert!(fs.inodes.read().unwrap().get(&rejected.unwrap()).is_none());
+        let mut accepted = None;
+        fs.readdirplus(ctx, fuse::ROOT_ID, handle, 4096, 0, |d, e| {
+            assert_eq!(d.name, name);
+            accepted = Some(e.inode);
+            Ok(1)
+        })
+        .unwrap();
+        let inode = accepted.unwrap();
+        assert!(fs.inodes.read().unwrap().get(&inode).is_some());
+        fs.forget(ctx, inode, 1);
+        assert!(fs.inodes.read().unwrap().get(&inode).is_none());
+        fs.releasedir(ctx, fuse::ROOT_ID, 0, handle).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::native(false)]
+    #[case::descriptor_paths(true)]
+    fn mountpoint_identity_tracks_the_current_name(#[case] fd_paths: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("mnt");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&directory).unwrap();
+        let mut fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap()
+        .with_mountpoint_checks(true);
+        fs.fd_paths = fd_paths;
+        fs.init(FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let inode = fs.lookup(ctx, fuse::ROOT_ID, c"mnt").unwrap().inode;
+        fs.check_mountpoint(inode, c"mnt").unwrap();
+        std::fs::rename(&directory, &moved).unwrap();
+        assert!(fs.check_mountpoint(inode, c"mnt").is_err());
+        std::os::unix::fs::symlink(&moved, &directory).unwrap();
+        assert!(fs.check_mountpoint(inode, c"mnt").is_err());
+        std::fs::remove_file(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        assert!(fs.check_mountpoint(inode, c"mnt").is_err());
+        std::fs::rename(&moved, &directory).unwrap();
+        fs.check_mountpoint(inode, c"mnt").unwrap();
+        fs.forget(ctx, inode, 1);
+        assert!(fs.check_mountpoint(inode, c"mnt").is_err());
     }
 
     #[test]

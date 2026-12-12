@@ -204,7 +204,7 @@ impl From<ostd::Error> for VmoCommitError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitMode {
+pub(super) enum CommitMode {
     Read,
     Overwrite,
 }
@@ -296,7 +296,11 @@ impl Vmo {
         Ok(())
     }
 
-    fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {
+    pub(super) fn commit_on_internal(
+        &self,
+        page_idx: usize,
+        commit_mode: CommitMode,
+    ) -> Result<CachePage> {
         if let Some(backed_vmo) = self.as_backed_vmo() {
             return backed_vmo.commit_on_internal(page_idx, commit_mode);
         }
@@ -304,7 +308,7 @@ impl Vmo {
         self.commit_on_anonymous(page_idx)
     }
 
-    fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
+    pub(super) fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
         let mut locked_pages = self.pages.lock();
         if page_idx >= self.size().div_ceil(PAGE_SIZE) {
             return_errno_with_message!(Errno::EINVAL, "the offset is outside the VMO");
@@ -456,6 +460,59 @@ impl Vmo {
         self.size.load(Ordering::Acquire)
     }
 
+    /// Drop a clean file page, preserving private COW copies. The caller
+    /// excludes buffered writes and resizing while reclaiming the slot.
+    pub(crate) fn reclaim_clean_page(&self, idx: usize) -> bool {
+        let Some(mut mappings) = self.rmap.try_lock() else {
+            return false;
+        };
+        let page = {
+            let mut pages = self.pages.lock();
+            let mut slot = pages.cursor_mut(idx as u64);
+            let Some(page) = slot.load() else { return true };
+            let Some(locked) = page.clone().try_lock() else {
+                return false;
+            };
+            if !locked.state().is_up_to_date() {
+                return false;
+            }
+            locked.set_evicted();
+            slot.remove();
+            locked
+        };
+        mappings.unmap_frame(idx * PAGE_SIZE, page.paddr());
+        drop(page);
+        true
+    }
+
+    /// Reclaims the registered frame of a read-only backend, including an
+    /// abandoned, uninitialized frame after a failed read.
+    pub(crate) fn reclaim_immutable_page(&self, idx: usize, paddr: usize) -> bool {
+        let Some(mut mappings) = self.rmap.try_lock() else {
+            return false;
+        };
+        let page = {
+            let mut pages = self.pages.lock();
+            let mut slot = pages.cursor_mut(idx as u64);
+            let Some(page) = slot.load() else { return true };
+            if page.paddr() != paddr {
+                return true;
+            }
+            let Some(locked) = page.clone().try_lock() else {
+                return false;
+            };
+            if locked.state().is_dirty() {
+                return false;
+            }
+            locked.set_evicted();
+            slot.remove();
+            locked
+        };
+        mappings.unmap_frame(idx * PAGE_SIZE, paddr);
+        drop(page);
+        true
+    }
+
     /// Counts populated slots (including uninitialized pages) up to a retention limit.
     pub(crate) fn resident_pages_up_to(&self, limit: usize) -> usize {
         let pages = self.pages.lock();
@@ -573,8 +630,10 @@ impl Vmo {
         let page_idx_range = get_page_idx_range(&range);
         let mut current_idx = page_idx_range.start;
         let mut page_offset = offset % PAGE_SIZE;
-        let mut page_batch =
-            Vec::with_capacity(min(page_idx_range.len(), Self::PAGE_BATCH_CAPACITY));
+        let mut page_batch = Vec::new();
+        page_batch
+            .try_reserve_exact(min(page_idx_range.len(), Self::PAGE_BATCH_CAPACITY))
+            .map_err(|_| Errno::ENOMEM)?;
 
         while current_idx < page_idx_range.end {
             self.collect_pages(
@@ -1064,10 +1123,6 @@ impl<'a> BackedVmo<'a> {
         // page fault handler will see the new size after acquiring the lock in `self.pages`.
         let page_idx_range = get_page_idx_range(range);
         let removed_pages = self.remove_pages_in(locked_pages, &page_idx_range);
-        if removed_pages.is_empty() {
-            return Ok(());
-        }
-
         locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);
 
         drop(locked_rmap);
@@ -1082,7 +1137,10 @@ impl<'a> BackedVmo<'a> {
 
     /// Fill only adjacent absent pages inside the caller's bounded read batch.
     fn fill_missing_read_pages(&self, range: Range<usize>) -> Result<()> {
-        let mut pending = Vec::with_capacity(range.len());
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(range.len())
+            .map_err(|_| Errno::ENOMEM)?;
         {
             let mut pages = self.pages.lock();
             if range.end > self.size().div_ceil(PAGE_SIZE) {

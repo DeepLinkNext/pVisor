@@ -1,11 +1,11 @@
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::utils::eventfd::{EventFd, EFD_NONBLOCK};
+use crate::utils::eventfd::{EFD_NONBLOCK, EventFd};
 #[cfg(target_os = "macos")]
 use crate::utils::worker_message::WorkerMessage;
 use virtio_bindings::{virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX};
@@ -15,19 +15,25 @@ use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceState, FsError, QueueConfig, VirtioDevice,
     VirtioShmRegion,
 };
+use super::ExportTable;
 use super::defs::REQ_INDEX;
 #[cfg(test)]
 use super::overlay::Config as OverlayConfig;
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
-use super::worker::FsWorker;
-use super::ExportTable;
+use super::worker::{FsWorker, OverlayRole};
 use super::{defs, defs::uapi};
-use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::devices::virtio::InterruptTransport;
+use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const IMAGE_DIR_EOF_FEATURE: u64 = 1 << 12;
+const IMAGE_BATCH_READ_FEATURE: u64 = 1 << 13;
+const IMAGE_READ_FEATURE: u64 = 1 << 14;
+const CHECK_MOUNTPOINT_FEATURE: u64 = 1 << 17;
+// Older native guests interpret a zero-node LOOKUP as a positive inode.
+const NEGATIVE_ENTRY_FEATURE: u64 = 1 << 18;
 const DATA_OBJECT_FEATURE: u64 = 1 << 19;
 const AUTO_HANDOFF_FEATURE: u64 = 1 << 20;
 const QUEUE_HANDOFF_FEATURE: u64 = 1 << 21;
@@ -36,11 +42,12 @@ const INLINE_METADATA_FEATURE: u64 = 1 << 23;
 const READ_INDEX_FEATURE: u64 = 1 << 24;
 const SMP_INLINE_GETATTR_FEATURE: u64 = 1 << 25;
 const SMP_INLINE_LOOKUP_FEATURE: u64 = 1 << 26;
+const IMMUTABLE_LAZY_OPEN_FEATURE: u64 = 1 << 27;
 const SMP_INLINE_FEATURES: u64 = SMP_INLINE_GETATTR_FEATURE | SMP_INLINE_LOOKUP_FEATURE;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn can_run_handoff_peers() -> bool {
-    use nix::sched::{sched_getaffinity, CpuSet};
+    use nix::sched::{CpuSet, sched_getaffinity};
     use nix::unistd::Pid;
 
     if !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
@@ -103,6 +110,8 @@ pub struct Fs {
     shm_region: Option<VirtioShmRegion>,
     passthrough_cfg: Option<passthrough::Config>,
     overlay_cfg: Option<OverlaySource>,
+    wal_spool: Option<Arc<super::server::WalSpool>>,
+    image_objects: Option<Arc<dyn pvisor_overlay_core::backend::ImageObjects>>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry>,
     worker_thread: Option<JoinHandle<FsWorker>>,
@@ -138,11 +147,50 @@ impl Fs {
                 overlay: overlay_cfg.map(|config| OverlaySource::Config(Box::new(config))),
                 shm_size: None,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
             },
             exit_code,
             Arc::new(profile),
         )
+    }
+
+    pub(crate) fn attach_wal_spool(
+        &mut self,
+        file: Arc<std::fs::File>,
+        stage: Arc<crate::root_stage::RootStage>,
+    ) {
+        self.wal_spool = Some(Arc::new(super::server::WalSpool::new(file, stage)));
+    }
+
+    pub(crate) fn set_image_objects(
+        &mut self,
+        objects: Arc<dyn pvisor_overlay_core::backend::ImageObjects>,
+    ) {
+        self.image_objects = Some(objects);
+    }
+
+    pub(crate) fn enable_root_image_lower(&mut self) {
+        let Some(OverlaySource::Config(cfg)) = &self.overlay_cfg else {
+            return;
+        };
+        if self.read_only
+            && cfg.preimage_dir.is_none()
+            && cfg.semantics == PermissionSemantics::LinuxComplete
+            && cfg.access_policy.same_rules(&Default::default())
+            && cfg.lower_dirs.iter().any(|root| {
+                pvisor_overlay_core::backend::stable_namespace(std::path::Path::new(root))
+                    .is_ok_and(|lease| lease.is_some())
+            })
+        {
+            self.avail_features |= IMAGE_READ_FEATURE;
+            if self.profile.image_batch_read && self.profile.guest_cache {
+                self.avail_features |= IMAGE_BATCH_READ_FEATURE;
+            }
+            if self.profile.image_dir_eof && self.profile.guest_cache {
+                self.avail_features |= IMAGE_DIR_EOF_FEATURE;
+            }
+        }
     }
 
     pub(crate) fn new_with_profile(
@@ -151,6 +199,24 @@ impl Fs {
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        if cfg!(target_os = "macos")
+            && device_config.fs_id == "/dev/root"
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && !device_config.managed
+            && !device_config.read_only
+            && device_config.metadata_ttl.is_zero()
+        {
+            avail_features |= CHECK_MOUNTPOINT_FEATURE;
+        }
+        if !device_config.metadata_ttl.is_zero()
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && !device_config.managed
+            && device_config.virtual_entries.is_empty()
+        {
+            avail_features |= NEGATIVE_ENTRY_FEATURE;
+        }
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) && profile.irq_read_ack {
             avail_features |= super::super::FS_IRQ_READ_ACK;
             if profile.queue_handoff != QueueHandoff::Off
@@ -184,18 +250,32 @@ impl Fs {
             .map(|root_dir| passthrough::Config {
                 root_dir,
                 semantics: device_config.semantics,
+                cache_policy: if device_config.read_only && device_config.keep_file_pages {
+                    passthrough::CachePolicy::ImmutableFiles
+                } else {
+                    passthrough::CachePolicy::Auto
+                },
                 attr_timeout: metadata_timeout,
                 entry_timeout: metadata_timeout,
                 // A nonzero TTL is the caller's exclusive-ownership promise;
                 // synchronous writes then need no close-time FLUSH round trip.
                 #[cfg(target_os = "linux")]
-                no_flush: !metadata_timeout.is_zero(),
+                no_flush: !metadata_timeout.is_zero() && !device_config.read_only,
                 ..Default::default()
             });
 
         let allow_idmap = matches!(device_config.semantics, PermissionSemantics::LinuxComplete);
 
-        let inline_dispatch = (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let inline_platform = profile.rust_native_guest
+            && device_config.fs_id == "/dev/root"
+            && device_config.metadata_ttl.is_zero()
+            && device_config.shared_dir.as_deref().is_some_and(|path| {
+                nix::sys::statfs::statfs(path).is_ok_and(|fs| fs.filesystem_type_name() == "apfs")
+            });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let inline_platform = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let inline_dispatch = (inline_platform
             && profile.inline_metadata
             && !device_config.managed
             && device_config.overlay.is_none()
@@ -228,6 +308,8 @@ impl Fs {
             shm_region: None,
             passthrough_cfg: fs_cfg,
             overlay_cfg: device_config.overlay.clone(),
+            wal_spool: None,
+            image_objects: None,
             read_only: device_config.read_only,
             virtual_entries: device_config.virtual_entries.clone(),
             worker_thread: None,
@@ -260,7 +342,14 @@ impl Fs {
         // Preserve the source's optional doorbells and vendor ID even before DRIVER_OK.
         // Never add a capability disallowed by this host; MMIO checks exact equality.
         self.avail_features &= offered
-            | !(super::super::FS_IRQ_READ_ACK | HANDOFF_FEATURES | SMP_INLINE_FEATURES);
+            | !(super::super::FS_IRQ_READ_ACK
+                | HANDOFF_FEATURES
+                | SMP_INLINE_FEATURES
+                | NEGATIVE_ENTRY_FEATURE
+                | CHECK_MOUNTPOINT_FEATURE
+                | IMAGE_DIR_EOF_FEATURE
+                | IMAGE_BATCH_READ_FEATURE
+                | IMAGE_READ_FEATURE);
         if offered & INLINE_METADATA_FEATURE == 0 {
             self.inline_dispatch = None;
         }
@@ -452,6 +541,17 @@ impl VirtioDevice for Fs {
             && !self.profile.host_writeback
             && self.overlay_cfg.is_some()
             && self.shm_region.is_none();
+        // Only immutable_filesystem creates a read-only passthrough window.
+        // Synthetic entries can have independent authorization and lifetimes.
+        let immutable_lazy_open = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && self.profile.rust_native_guest
+            && self.profile.guest_cache
+            && self.read_only
+            && self.allow_idmap
+            && self.shm_region.is_some()
+            && self.overlay_cfg.is_none()
+            && self.passthrough_cfg.is_some()
+            && self.virtual_entries.is_empty();
         let offered = if inline {
             self.avail_features | INLINE_METADATA_FEATURE
         } else {
@@ -460,6 +560,11 @@ impl VirtioDevice for Fs {
         offered
             | if read_index { READ_INDEX_FEATURE } else { 0 }
             | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
+            | if immutable_lazy_open {
+                IMMUTABLE_LAZY_OPEN_FEATURE
+            } else {
+                0
+            }
     }
 
     fn acked_features(&self) -> u64 {
@@ -519,19 +624,44 @@ impl VirtioDevice for Fs {
         }
 
         let virtual_entries = self.virtual_entries.clone();
+        let tag = String::from_utf8_lossy(&self.config.tag);
+        let tag = tag.trim_end_matches('\0');
+        let overlay_role = if let Some(objects) = &self.image_objects {
+            OverlayRole::MappedImageLower(objects.clone())
+        } else if self.avail_features & IMAGE_READ_FEATURE != 0 {
+            OverlayRole::WalImageLower {
+                image_reads: self.acked_features & IMAGE_READ_FEATURE != 0,
+                image_batch_reads: self.acked_features
+                    & self.avail_features
+                    & IMAGE_BATCH_READ_FEATURE
+                    != 0,
+            }
+        } else if tag == "/dev/root" {
+            OverlayRole::Root
+        } else {
+            OverlayRole::Mount
+        };
         let worker = FsWorker::new(super::worker::FsWorkerConfig {
             profile: self.profile.clone(),
-            fs_tag: String::from_utf8_lossy(&self.config.tag)
-                .trim_end_matches('\0')
-                .into(),
+            fs_tag: tag.into(),
             queues: worker_queues,
             queue_evts,
             interrupt: interrupt.clone(),
             mem: mem.clone(),
             allow_idmap: self.allow_idmap,
             shm_region: self.shm_region.clone(),
+            overlay_role,
+            check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
+            negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
+                self.passthrough_cfg
+                    .as_ref()
+                    .map_or(Duration::ZERO, |cfg| cfg.entry_timeout)
+            } else {
+                Duration::ZERO
+            },
             passthrough_cfg: self.passthrough_cfg.clone(),
             overlay_cfg: self.overlay_cfg.clone(),
+            wal_spool: self.wal_spool.clone(),
             read_only: self.read_only,
             virtual_entries,
             stop_fd: self.worker_stopfd.try_clone().unwrap(),
@@ -589,6 +719,54 @@ impl VirtioDevice for Fs {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::immutable(true, true, true, true, true)]
+    #[case::ordinary_readonly(true, true, false, true, false)]
+    #[case::writable(true, false, true, true, false)]
+    #[case::linux_firmware(false, true, true, true, false)]
+    #[case::disabled(true, true, true, false, false)]
+    fn immutable_lazy_open_offer(
+        #[case] native: bool,
+        #[case] read_only: bool,
+        #[case] window: bool,
+        #[case] cache: bool,
+        #[case] offered: bool,
+    ) {
+        let profile = crate::env::fs::FsProfile::parse_for_guest(native, |key| {
+            (key == crate::env::fs::GUEST_CACHE).then(|| if cache { "1" } else { "0" }.into())
+        })
+        .unwrap();
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "share".into(),
+                semantics: PermissionSemantics::LinuxComplete,
+                shared_dir: Some("/shared".into()),
+                shm_size: window.then_some(2 << 20),
+                read_only,
+                managed: false,
+                keep_file_pages: false,
+                metadata_ttl: Duration::ZERO,
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        if window {
+            fs.set_shm_region(VirtioShmRegion {
+                host_addr: 0,
+                guest_addr: 0,
+                size: 2 << 20,
+            });
+        }
+        assert_eq!(
+            fs.avail_features() & IMMUTABLE_LAZY_OPEN_FEATURE != 0,
+            offered
+        );
+    }
+
     #[rstest::rstest]
     #[case::physical(Some(true), &[], true)]
     #[case::mutable_without_opt_in(Some(false), &[], false)]
@@ -618,6 +796,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: overlay.map(|immutable| {
@@ -650,7 +829,7 @@ mod tests {
             PermissionSemantics::LinuxSimplified,
         ] {
             let profile = Arc::new(crate::env::fs::FsProfile::parse(|_| None).unwrap());
-            let fs = Fs::new_with_profile(
+            let mut fs = Fs::new_with_profile(
                 &crate::vmm::vmm_config::fs::FsDeviceConfig {
                     fs_id: "/dev/root".into(),
                     semantics,
@@ -658,6 +837,7 @@ mod tests {
                     shm_size: None,
                     read_only: false,
                     managed: false,
+                    keep_file_pages: false,
                     metadata_ttl: Duration::from_secs(1),
                     virtual_entries: vec![],
                     overlay: None,
@@ -666,6 +846,10 @@ mod tests {
                 profile,
             )
             .unwrap();
+            assert_ne!(fs.avail_features() & NEGATIVE_ENTRY_FEATURE, 0);
+            let older_offer = fs.avail_features() & !NEGATIVE_ENTRY_FEATURE;
+            fs.restore_transport(1, older_offer).unwrap();
+            assert_eq!(fs.avail_features(), older_offer);
             let cfg = fs.passthrough_cfg.unwrap();
             assert_eq!(cfg.attr_timeout, Duration::from_secs(1));
             assert_eq!(cfg.entry_timeout, Duration::from_secs(1));
@@ -692,6 +876,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                assert_eq!(fs.avail_features() & NEGATIVE_ENTRY_FEATURE, 0);
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
@@ -713,6 +898,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: true,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,
@@ -755,6 +941,50 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[rstest::rstest]
+    #[case::ordinary_root(true, "/dev/root", Duration::ZERO, true)]
+    #[case::linux_guest(false, "/dev/root", Duration::ZERO, false)]
+    #[case::other_share(true, "share", Duration::ZERO, false)]
+    #[case::exclusive_root(true, "/dev/root", Duration::from_secs(1), false)]
+    fn hvf_root_inline_offer(
+        #[case] native: bool,
+        #[case] tag: &str,
+        #[case] ttl: Duration,
+        #[case] eligible: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let apfs = nix::sys::statfs::statfs(root.path())
+            .unwrap()
+            .filesystem_type_name()
+            == "apfs";
+        let profile = crate::env::fs::FsProfile::parse_for_guest(native, |_| None).unwrap();
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: tag.into(),
+                shared_dir: Some(root.path().to_str().unwrap().into()),
+                semantics: PermissionSemantics::LinuxComplete,
+                shm_size: None,
+                read_only: false,
+                managed: false,
+                keep_file_pages: false,
+                metadata_ttl: ttl,
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        assert_eq!(
+            fs.avail_features() & INLINE_METADATA_FEATURE != 0,
+            eligible && apfs
+        );
+        fs.restore_transport(1, fs.avail_features() & !INLINE_METADATA_FEATURE)
+            .unwrap();
+        assert_eq!(fs.avail_features() & INLINE_METADATA_FEATURE, 0);
+    }
+
     #[rstest::rstest]
     #[case::new_multiqueue(4, None, true, true, true)]
     #[case::old_single_queue(1, Some(INLINE_METADATA_FEATURE), true, true, false)]
@@ -791,6 +1021,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,
@@ -866,6 +1097,7 @@ mod tests {
             shm_size: None,
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             virtual_entries: vec![],
             overlay: None,
@@ -875,7 +1107,10 @@ mod tests {
         };
         let mut dev = make(&config);
         let eligible = can_run_handoff_peers();
-        assert_eq!(dev.avail_features() & HANDOFF_FEATURES, if eligible { feature } else { 0 });
+        assert_eq!(
+            dev.avail_features() & HANDOFF_FEATURES,
+            if eligible { feature } else { 0 }
+        );
         for ack in [
             0,
             feature,
@@ -887,7 +1122,10 @@ mod tests {
             assert_eq!(dev.queue_handoff_selected(), QueueHandoff::Off);
         }
         dev.set_acked_features(required);
-        assert_eq!(dev.queue_handoff_selected(), if eligible { mode } else { QueueHandoff::Off });
+        assert_eq!(
+            dev.queue_handoff_selected(),
+            if eligible { mode } else { QueueHandoff::Off }
+        );
         dev.restore_transport(1, !feature).unwrap();
         assert_eq!(dev.queue_handoff_selected(), QueueHandoff::Off);
 
@@ -917,6 +1155,7 @@ mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,
@@ -931,10 +1170,11 @@ mod tests {
         let count = fs.config.num_request_queues;
         assert_eq!(count, 3);
         assert_eq!(fs.queue_config().len(), 4);
-        assert!(fs
-            .queue_config()
-            .iter()
-            .all(|queue| queue.size == defs::QUEUE_SIZE));
+        assert!(
+            fs.queue_config()
+                .iter()
+                .all(|queue| queue.size == defs::QUEUE_SIZE)
+        );
         assert!(fs.configure_request_queues(0).is_err());
         assert!(fs.configure_request_queues(9).is_err());
         assert_eq!(fs.queue_config().len(), 4);

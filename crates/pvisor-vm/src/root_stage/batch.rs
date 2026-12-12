@@ -1,0 +1,630 @@
+//! A private materialization can be advanced only while its upper is off the published path.
+use super::*;
+use std::collections::VecDeque;
+
+const MAX_REPLAY_FILES: usize = 8;
+const MAX_WRITE_BYTES: usize = 256 * 1024;
+
+struct ReplayFile {
+    file: File,
+    offset: u64,
+    data: Vec<u8>,
+}
+
+impl ReplayFile {
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if offset != self.offset + self.data.len() as u64
+            || self.data.len() + bytes.len() > MAX_WRITE_BYTES
+        {
+            self.flush()?;
+        }
+        if self.data.is_empty() {
+            self.offset = offset;
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.data.is_empty() {
+            self.file.write_all_at(&self.data, self.offset)?;
+            self.data.clear();
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Replica {
+    scratch: tempfile::TempDir,
+    stage: Stage,
+    end: usize,
+    parents: BTreeMap<u64, u64>,
+    markers: BTreeMap<u64, BTreeMap<OsString, u64>>,
+    opaque_markers: BTreeSet<u64>,
+    reserved: BTreeSet<(u64, OsString)>,
+}
+
+#[derive(Default)]
+struct Changes {
+    // Descriptors and pending bytes are scoped to this private batch.
+    writable: VecDeque<(u64, ReplayFile)>,
+    dirs: BTreeSet<u64>,
+    owners: BTreeSet<u64>,
+    whiteouts: BTreeSet<u64>,
+}
+
+impl Changes {
+    fn cache_file(&mut self, id: u64, file: File) -> io::Result<&mut ReplayFile> {
+        if self.writable.len() == MAX_REPLAY_FILES {
+            let (_, mut evicted) = self.writable.pop_front().unwrap();
+            evicted.flush()?;
+        }
+        self.writable.push_back((
+            id,
+            ReplayFile {
+                file,
+                offset: 0,
+                data: Vec::new(),
+            },
+        ));
+        Ok(&mut self.writable.back_mut().unwrap().1)
+    }
+
+    fn flush_writes(&mut self) -> io::Result<()> {
+        for (_, file) in &mut self.writable {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Replica {
+    pub(super) fn new(root: &ReplicaTemplate) -> io::Result<Self> {
+        let scratch = tempfile::tempdir_in(root.scratch.path())?;
+        let mut stage = Stage::create(
+            &root.scratch.path().join("wal"),
+            &scratch.path().join("tree"),
+            root.baseline,
+            root.generation,
+        )?;
+        if let Some(spec) = &root.mask {
+            stage
+                .view
+                .set_root_masks(spec)
+                .map_err(|_| invalid("invalid root exclusions"))?;
+        }
+        let dirs = &stage.tree.directories;
+        let ids: BTreeMap<_, _> = dirs
+            .iter()
+            .map(|(&id, path)| (path.as_path(), id))
+            .collect();
+        let parents = dirs
+            .iter()
+            .filter_map(|(&id, path)| Some((id, *ids.get(path.parent()?)?)))
+            .collect();
+        let reserved = dirs
+            .iter()
+            .flat_map(|(&dir, _)| {
+                stage.view.entries(dir).filter_map(move |(name, _)| {
+                    let name = OsStr::from_bytes(name);
+                    reserved_overlay_name(name).then(|| (dir, name.to_owned()))
+                })
+            })
+            .collect();
+        Ok(Self {
+            scratch,
+            stage,
+            end: 0,
+            parents,
+            markers: Default::default(),
+            opaque_markers: Default::default(),
+            reserved,
+        })
+    }
+
+    pub(super) fn upper(&self) -> PathBuf {
+        self.scratch.path().join("tree/upper")
+    }
+
+    pub(super) fn apply_batch(
+        &mut self,
+        end: usize,
+        accepted_end: usize,
+        mapped: &[u8],
+        window: &File,
+    ) -> io::Result<()> {
+        self.advance(end, accepted_end, |buf, offset| {
+            let copied = buf.len().min(mapped.len().saturating_sub(offset));
+            if copied > 0 {
+                buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
+            }
+            read_staged_wal(window, (offset + copied) as u64, &mut buf[copied..])
+        })
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        end: usize,
+        accepted_end: usize,
+        read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut changes = Changes::default();
+        if self.end == 0 {
+            changes
+                .dirs
+                .extend(self.stage.tree.directories.keys().copied());
+        }
+        let mut cursor = self.end;
+        read_frames(&mut cursor, end, read, |frame, next| {
+            let result = if next <= accepted_end {
+                model::wire::replay_verified_frame(&mut self.stage.view, frame)
+            } else {
+                replay_prefix(&mut self.stage.view, frame, &mut 0)
+            };
+            result.map_err(|err| invalid(format!("WAL: {err:?}")))?;
+            let record = self
+                .stage
+                .view
+                .drain_records()
+                .next()
+                .ok_or_else(|| invalid("missing WAL record"))?;
+            self.apply(&record, &mut changes)
+        })?;
+        changes.flush_writes()?;
+        self.finish(changes)?;
+        self.end = end;
+        Ok(())
+    }
+
+    fn open_dir(&self, dir: u64, changes: &mut Changes) -> io::Result<()> {
+        let mut chain = Vec::new();
+        let mut id = dir;
+        while changes.dirs.insert(id) {
+            chain.push(id);
+            let Some(&parent) = self.parents.get(&id) else {
+                break;
+            };
+            id = parent;
+        }
+        for id in chain.into_iter().rev() {
+            if self.stage.tree.directory_modes[&id].mode() & 0o700 != 0o700 {
+                fs::set_permissions(
+                    &self.stage.tree.directories[&id],
+                    Permissions::from_mode(0o700),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_object(&self, id: u64, changes: &mut Changes) -> io::Result<()> {
+        if self.stage.tree.directories.contains_key(&(id + 1)) {
+            self.open_dir(id + 1, changes)?;
+        } else if let Some((dir, _)) = self
+            .stage
+            .tree
+            .names
+            .get(&id)
+            .and_then(|names| names.first())
+        {
+            self.open_dir(*dir, changes)?;
+        }
+        Ok(())
+    }
+
+    fn writable<'a>(
+        &self,
+        object: u64,
+        changes: &'a mut Changes,
+    ) -> io::Result<Option<&'a mut ReplayFile>> {
+        if let Some(index) = changes.writable.iter().position(|(id, _)| *id == object) {
+            let entry = changes.writable.remove(index).unwrap();
+            changes.writable.push_back(entry);
+            return Ok(Some(&mut changes.writable.back_mut().unwrap().1));
+        }
+        self.open_object(object, changes)?;
+        let Some(path) = self.stage.tree.file_path(object) else {
+            return Ok(None);
+        };
+        let perms = path.symlink_metadata()?.permissions();
+        let readonly = perms.mode() & 0o200 == 0;
+        if readonly {
+            fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if readonly {
+            file.set_permissions(perms)?;
+        }
+        changes.cache_file(object, file).map(Some)
+    }
+
+    fn unmark_opaque(&mut self, dir: u64, changes: &mut Changes) -> io::Result<()> {
+        self.open_dir(dir, changes)?;
+        if self.opaque_markers.remove(&dir) {
+            fs::remove_file(self.stage.tree.directories[&dir].join(OPAQUE_MARKER))?;
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, dir: u64, bytes: &[u8], changes: &mut Changes) -> io::Result<()> {
+        self.open_dir(dir, changes)?;
+        let name = OsStr::from_bytes(bytes);
+        let reserved = reserved_overlay_name(name);
+        if reserved {
+            self.reserved.insert((dir, name.to_owned()));
+            self.unmark_opaque(dir, changes)?;
+        }
+        let Some(markers) = self.markers.get_mut(&dir) else {
+            return Ok(());
+        };
+        // A literal .wh.* can temporarily occupy the encoded name during the batch.
+        let names = if reserved {
+            markers.keys().cloned().collect()
+        } else {
+            vec![name.to_owned()]
+        };
+        let path = &self.stage.tree.directories[&dir];
+        for name in names {
+            if let Some(id) = markers.remove(&name) {
+                fs::rename(path.join(whiteout_marker(&name)), path.join(name))?;
+                changes.whiteouts.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, record: &Record, changes: &mut Changes) -> io::Result<()> {
+        use Operation::*;
+        if matches!(record.operation(), PrivateData { .. }) {
+            return Ok(());
+        }
+        if let Write {
+            object,
+            offset,
+            data,
+        } = record.operation()
+        {
+            if let Some(file) = self.writable(*object, changes)? {
+                file.write(*offset, data)?;
+            }
+            return Ok(());
+        }
+        // Writes to distinct objects commute. Other operations retain their WAL order.
+        changes.flush_writes()?;
+        match record.operation() {
+            Write { .. } | PrivateData { .. } => unreachable!(),
+            Resize { object, size } => {
+                if let Some(file) = self.writable(*object, changes)? {
+                    file.file.set_len(*size)?;
+                }
+                return Ok(());
+            }
+            DirectoryXattr {
+                directory,
+                name,
+                value,
+            } => {
+                self.unmark_opaque(*directory, changes)?;
+                let key = std::ffi::CString::new(name.as_slice())?;
+                let path = &self.stage.tree.directories[directory];
+                if let Some(value) = value {
+                    guest_stat::write_named(path, &key, value)?;
+                } else {
+                    remove_xattr(path, &key)?;
+                }
+            }
+            Chmod { object, .. } | SetAttrs { object, .. } => {
+                self.open_object(*object, changes)?;
+                changes.owners.insert(*object);
+            }
+            Rename {
+                from_directory,
+                from,
+                to_directory,
+                to,
+                ..
+            }
+            | Exchange {
+                from_directory,
+                from,
+                to_directory,
+                to,
+            } => {
+                self.entry(*from_directory, from, changes)?;
+                self.entry(*to_directory, to, changes)?;
+                // A cross-parent directory move also changes its ".." entry.
+                if from_directory != to_directory {
+                    let Outcome::Renamed { object, replaced } = record.result() else {
+                        return Err(invalid("missing directory move endpoints"));
+                    };
+                    for id in Some(object).into_iter().chain(replaced) {
+                        if self.stage.tree.directories.contains_key(&(id + 1)) {
+                            self.open_dir(id + 1, changes)?;
+                        }
+                    }
+                }
+            }
+            Link {
+                directory,
+                name,
+                object,
+            } => {
+                self.open_object(*object, changes)?;
+                self.entry(*directory, name, changes)?;
+            }
+            Create {
+                directory, name, ..
+            }
+            | Mkdir {
+                directory, name, ..
+            }
+            | Whiteout { directory, name }
+            | Symlink {
+                directory, name, ..
+            }
+            | Unlink { directory, name }
+            | Rmdir { directory, name } => {
+                self.entry(*directory, name, changes)?;
+            }
+        }
+        let removed = match record.result() {
+            Outcome::Unlinked(id) => Some(id),
+            Outcome::Renamed { replaced, .. } if !matches!(record.operation(), Exchange { .. }) => {
+                replaced
+            }
+            _ => None,
+        };
+        if let Some(id) = removed.filter(|id| self.stage.tree.directories.contains_key(&(id + 1))) {
+            self.unmark_opaque(id + 1, changes)?;
+            self.parents.remove(&(id + 1));
+        }
+        let created = self.stage.tree.apply(record)?;
+        if let Some(id) = removed.filter(|id| !self.stage.tree.names.contains_key(id)) {
+            changes.writable.retain(|(key, _)| *key != id);
+            self.stage.tree.guest_attrs.remove(&id);
+            self.stage.tree.whiteouts.remove(&id);
+        }
+        match (record.operation(), record.result()) {
+            (Mkdir { directory, .. }, Outcome::Created(id)) => {
+                self.parents.insert(id + 1, *directory);
+                changes.dirs.insert(id + 1);
+                changes.owners.insert(id);
+            }
+            (Create { .. }, Outcome::Created(id)) => {
+                if let Some(file) = created {
+                    changes.cache_file(id, file)?;
+                }
+                changes.owners.insert(id);
+            }
+            (Whiteout { .. }, Outcome::Created(id)) => {
+                changes.whiteouts.insert(id);
+            }
+            (
+                Rename {
+                    from_directory,
+                    to_directory,
+                    ..
+                },
+                Outcome::Renamed { object, .. },
+            ) => {
+                self.moved(object, *from_directory, *to_directory, changes)?;
+            }
+            (
+                Exchange {
+                    from_directory,
+                    to_directory,
+                    ..
+                },
+                Outcome::Renamed {
+                    object,
+                    replaced: Some(other),
+                },
+            ) => {
+                self.moved(object, *from_directory, *to_directory, changes)?;
+                self.moved(other, *to_directory, *from_directory, changes)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn moved(
+        &mut self,
+        object: u64,
+        from: u64,
+        parent: u64,
+        changes: &mut Changes,
+    ) -> io::Result<()> {
+        if self.stage.tree.directories.contains_key(&(object + 1)) {
+            self.parents.insert(object + 1, parent);
+            let tree = &self.stage.tree;
+            let upper = self.upper();
+            if tree.directories[&from].starts_with(&upper)
+                != tree.directories[&parent].starts_with(&upper)
+            {
+                let moved = &tree.directories[&(object + 1)];
+                let dirs: Vec<_> = tree
+                    .directories
+                    .iter()
+                    .filter_map(|(&dir, path)| path.starts_with(moved).then_some(dir))
+                    .collect();
+                for dir in dirs {
+                    self.unmark_opaque(dir, changes)?;
+                    if let Some(markers) = self.markers.remove(&dir) {
+                        let path = &self.stage.tree.directories[&dir];
+                        for (name, id) in markers {
+                            fs::rename(path.join(whiteout_marker(&name)), path.join(name))?;
+                            changes.whiteouts.insert(id);
+                        }
+                    }
+                    changes
+                        .whiteouts
+                        .extend(self.stage.view.entries(dir).filter_map(|(_, id)| {
+                            self.stage.tree.whiteouts.contains(&id).then_some(id)
+                        }));
+                }
+            }
+        } else if self.stage.tree.whiteouts.contains(&object) {
+            changes.whiteouts.insert(object);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, mut changes: Changes) -> io::Result<()> {
+        let upper = self.upper();
+        let tree = &self.stage.tree;
+        if tree.directories.get(&2) != Some(&upper)
+            || tree.directories.get(&3) != Some(&self.scratch.path().join("tree/work"))
+        {
+            return Err(invalid("rootfs WAL moved its backing directories"));
+        }
+        self.reserved.retain(|(dir, name)| {
+            tree.directories.contains_key(dir)
+                && self
+                    .stage
+                    .view
+                    .lookup(*dir, name.as_bytes())
+                    .ok()
+                    .flatten()
+                    .is_some()
+        });
+        if self
+            .reserved
+            .iter()
+            .any(|(dir, _)| tree.directories[dir].starts_with(&upper))
+        {
+            return Err(invalid("reserved overlay name in rootfs WAL"));
+        }
+        for object in std::mem::take(&mut changes.whiteouts) {
+            let Some((dir, name)) = tree.names.get(&object).and_then(|names| names.first()) else {
+                continue;
+            };
+            let dir_path = &tree.directories[dir];
+            if !dir_path.starts_with(&upper) {
+                continue;
+            }
+            materialize_whiteout(&dir_path.join(name))?;
+            self.markers
+                .entry(*dir)
+                .or_default()
+                .insert(name.clone(), object);
+        }
+        for object in std::mem::take(&mut changes.owners) {
+            self.open_object(object, &mut changes)?;
+            tree.finish_owner(object)?;
+        }
+        let mut dirs: Vec<_> = changes
+            .dirs
+            .into_iter()
+            .filter_map(|id| Some((id, tree.directories.get(&id)?)))
+            .collect();
+        dirs.sort_unstable_by_key(|(_, path)| core::cmp::Reverse(path.components().count()));
+        for (id, path) in dirs {
+            if path.starts_with(&upper)
+                && self.stage.is_opaque(id)
+                && self.opaque_markers.insert(id)
+            {
+                File::create_new(path.join(OPAQUE_MARKER))?;
+            }
+            fs::set_permissions(path, tree.directory_modes[&id].clone())?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // Both C strings live across the no-follow removal on the private directory.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::lremovexattr(path.as_ptr(), key.as_ptr()) };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::removexattr(path.as_ptr(), key.as_ptr(), libc::XATTR_NOFOLLOW) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn replay_releases_object_indexes_only_after_the_last_name() -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let mut apply = |replica: &mut Replica, ops: Vec<Operation>| -> io::Result<()> {
+            for op in ops {
+                writer.commit(op).unwrap();
+            }
+            let bytes = writer.bytes();
+            replica.advance(bytes.len(), 0, |buf, offset| {
+                buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+                Ok(())
+            })
+        };
+        let create = |name: &[u8]| Operation::Create {
+            directory: 2,
+            name: name.to_vec(),
+            mode: 0o644,
+            owner: Some((123, 456)),
+        };
+        let unlink = |name: &[u8]| Operation::Unlink {
+            directory: 2,
+            name: name.to_vec(),
+        };
+        apply(
+            &mut replica,
+            vec![
+                create(b"file"),
+                Operation::Link {
+                    directory: 2,
+                    name: b"alias".to_vec(),
+                    object: 3,
+                },
+                unlink(b"file"),
+                Operation::Write {
+                    object: 3,
+                    offset: 0,
+                    data: b"live".to_vec(),
+                },
+            ],
+        )?;
+        assert_eq!(fs::read(replica.upper().join("alias"))?, b"live");
+        assert!(replica.stage.tree.guest_attrs.contains_key(&3));
+
+        apply(
+            &mut replica,
+            vec![
+                create(b"new"),
+                Operation::Rename {
+                    from_directory: 2,
+                    from: b"new".to_vec(),
+                    to_directory: 2,
+                    to: b"alias".to_vec(),
+                    replace: true,
+                },
+                Operation::PrivateData {
+                    data: b"orphan".to_vec(),
+                },
+                Operation::Whiteout {
+                    directory: 2,
+                    name: b"hidden".to_vec(),
+                },
+            ],
+        )?;
+        assert_eq!(fs::read(replica.upper().join("alias"))?, b"");
+        assert!(replica.upper().join(".wh.hidden").is_file());
+        apply(&mut replica, vec![unlink(b"alias"), unlink(b"hidden")])?;
+        let tree = &replica.stage.tree;
+        assert!(tree.names.is_empty());
+        assert!(tree.guest_attrs.is_empty());
+        assert!(tree.whiteouts.is_empty());
+        assert_eq!(fs::read_dir(replica.upper())?.count(), 0);
+        Ok(())
+    }
+}

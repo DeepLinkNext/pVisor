@@ -283,6 +283,17 @@ impl FilesystemService {
     pub fn create_symlink(&self, rel: &Path, target: &Path) -> io::Result<()> {
         self.core.create_symlink(rel, target)
     }
+    /// Return immediate image children with revision-pinned attributes for an unmerged directory.
+    /// Returns None for other views or more than `limit` children. Revalidate the merged
+    /// namespace before reuse if any upper or other layer can change.
+    pub fn image_directory(
+        &self,
+        rel: &Path,
+        image: &crate::backend::StableNamespaceLease,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, crate::backend::FileAttr)>>> {
+        self.core.image_directory(rel, image, limit)
+    }
     pub fn directory_candidates(&self, rel: &Path) -> io::Result<Vec<(OsString, u32)>> {
         self.core.directory_candidates(rel)
     }

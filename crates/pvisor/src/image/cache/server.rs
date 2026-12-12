@@ -45,7 +45,7 @@ fn validate_tcp_auth(address: std::net::SocketAddr, token: Option<&str>) -> anyh
     Ok(())
 }
 
-fn ensure_same_user(socket: &UnixStream) -> anyhow::Result<()> {
+pub(super) fn ensure_same_user(socket: &UnixStream) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let uid = {
         let mut uid = 0;
@@ -92,9 +92,9 @@ type ExchangeResult = anyhow::Result<(Response, Vec<u8>)>;
 // Connections keep their sockets and admission permits; workers return results.
 type PrepareTask = (mpsc::SyncSender<ExchangeResult>, Request);
 
-struct ConnectionPermit(Arc<AtomicUsize>);
+pub(super) struct ConnectionPermit(Arc<AtomicUsize>);
 impl ConnectionPermit {
-    fn acquire(active: &Arc<AtomicUsize>) -> anyhow::Result<Self> {
+    pub(super) fn acquire(active: &Arc<AtomicUsize>) -> anyhow::Result<Self> {
         active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < CONNECTION_LIMIT).then_some(count + 1)
@@ -331,6 +331,8 @@ pub(super) fn serve(
     token: Option<String>,
     ready: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let page_socket = super::portable::shared_pages::socket_path(&store.root);
     let store = Arc::new(reader(&store.root)?);
     let token = Arc::new(token);
     // Bind before starting workers so address conflicts fail without orphan workers.
@@ -395,6 +397,15 @@ pub(super) fn serve(
         prepare,
         metrics: Arc::new(Metrics::new()),
     };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(error) = super::portable::shared_pages::start(
+        &page_socket,
+        handlers.store.clone(),
+        handlers.active.clone(),
+        handlers.metrics.clone(),
+    ) {
+        tracing::debug!("shared image pages unavailable: {error:#}");
+    }
     ready()?;
     eprintln!("pVisor cache component listening on {address}");
     match listener {

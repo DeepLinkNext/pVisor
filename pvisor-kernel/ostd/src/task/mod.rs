@@ -177,6 +177,25 @@ impl TaskOptions {
 
     /// Builds a new task without running it immediately.
     pub fn build(self) -> Result<Task> {
+        let stack = KernelStack::new_with_guard_page()?;
+        Ok(self.build_with_stack(stack))
+    }
+
+    /// Builds a task whose options can keep a weak reference to it.
+    ///
+    /// Reserves the kernel stack before calling `options`, returning the
+    /// allocation error without calling the closure if reservation fails.
+    /// The weak reference cannot be upgraded until construction finishes.
+    pub fn build_cyclic(
+        options: impl FnOnce(&alloc::sync::Weak<Task>) -> Self,
+    ) -> Result<Arc<Task>> {
+        let stack = KernelStack::new_with_guard_page()?;
+        Ok(Arc::new_cyclic(|task| {
+            options(task).build_with_stack(stack)
+        }))
+    }
+
+    fn build_with_stack(self, kstack: KernelStack) -> Task {
         // All tasks will enter this function. It is meant to execute the `task_fn` in `Task`.
         //
         // We provide an assembly wrapper for this function as the end of call stack so we
@@ -212,8 +231,6 @@ impl TaskOptions {
             scheduler::exit_current();
         }
 
-        let kstack = KernelStack::new_with_guard_page()?;
-
         let mut ctx = TaskContext::new();
         ctx.set_instruction_pointer(
             crate::arch::task::kernel_task_entry_wrapper as *const () as usize,
@@ -229,7 +246,7 @@ impl TaskOptions {
         // we only need to align the stack pointer to 16 bytes.
         ctx.set_stack_pointer(kstack.end_vaddr() - 16);
 
-        let new_task = Task {
+        Task {
             func: ForceSync::new(Cell::new(self.func)),
             data: self.data.unwrap_or_else(|| Box::new(())),
             local_data: ForceSync::new(self.local_data.unwrap_or_else(|| Box::new(()))),
@@ -239,9 +256,7 @@ impl TaskOptions {
             schedule_info: TaskScheduleInfo {
                 cpu: AtomicCpuId::default(),
             },
-        };
-
-        Ok(new_task)
+        }
     }
 
     /// Builds a new task and runs it immediately.

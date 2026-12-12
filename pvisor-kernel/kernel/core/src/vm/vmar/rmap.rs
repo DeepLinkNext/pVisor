@@ -5,7 +5,7 @@ use core::ops::Range;
 
 use keyable_arc::KeyableWeak;
 use ostd::{
-    mm::{PAGE_SIZE, PageFlags, Vaddr, tlb::TlbFlushOp},
+    mm::{HasPaddr, PAGE_SIZE, Paddr, PageFlags, Vaddr, tlb::TlbFlushOp, vm_space::VmQueriedItem},
     task::disable_preempt,
 };
 
@@ -75,6 +75,15 @@ impl Rmap {
     ///
     /// This method may panic if the offset range is not aligned to the page boundary.
     pub(crate) fn unmap(&mut self, offset: Range<usize>) {
+        self.unmap_matching(offset, None);
+    }
+
+    /// A private mapping may hold its own frame at the same file offset.
+    pub(in crate::vm) fn unmap_frame(&mut self, offset: usize, frame: Paddr) {
+        self.unmap_matching(offset..offset + PAGE_SIZE, Some(frame));
+    }
+
+    fn unmap_matching(&mut self, offset: Range<usize>, frame: Option<Paddr>) {
         debug_assert!(offset.start.is_multiple_of(PAGE_SIZE));
         debug_assert!(offset.end.is_multiple_of(PAGE_SIZE));
 
@@ -100,6 +109,26 @@ impl Rmap {
                     .vm_space()
                     .cursor_mut(&preempt_guard, &addr_range)
                     .unwrap();
+                if let Some(expected) = frame {
+                    let (mapped_range, item) = cursor_mut.query().unwrap();
+                    let actual = match item {
+                        Some(VmQueriedItem::MappedRam { frame, .. }) => addr_range
+                            .start
+                            .checked_sub(mapped_range.start)
+                            .and_then(|offset| frame.paddr().checked_add(offset)),
+                        _ => None,
+                    };
+                    if actual != Some(expected) {
+                        ostd::warn!(
+                            "skip page-cache unmap: offset={:#x} range={:#x?} actual={:?} expected={:#x}",
+                            vmo_range.start,
+                            mapped_range,
+                            actual,
+                            expected,
+                        );
+                        continue;
+                    }
+                }
                 rss_delta.add(
                     RssType::File,
                     -(cursor_mut.unmap(addr_range.len()) as isize),

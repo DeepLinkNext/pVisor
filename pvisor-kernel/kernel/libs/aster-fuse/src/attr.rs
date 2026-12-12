@@ -36,10 +36,15 @@ pub struct Attr {
     rdev: u32,
     /// Preferred block size for I/O.
     blksize: u32,
-    padding: u32,
+    flags: u32,
 }
 
 impl Attr {
+    /// The image-read extension pins the bytes and permits public read access.
+    pub fn public_image_file(&self) -> bool {
+        self.flags & (1 << 31) != 0
+    }
+
     /// Returns the inode number.
     pub fn ino(&self) -> u64 {
         self.ino

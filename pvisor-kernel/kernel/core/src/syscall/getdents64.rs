@@ -12,7 +12,7 @@ use crate::{
             InodeType,
             file_table::{RawFileDesc, get_file_fast},
         },
-        utils::DirentVisitor,
+        utils::{DirentRef, DirentVisitor},
     },
     prelude::*,
 };
@@ -75,7 +75,7 @@ trait DirentHeader: Pod {
 
 struct DirentBufferReader<'a, T: DirentHeader> {
     writer: VmWriter<'a>,
-    record: Vec<u8>,
+    records: Vec<u8>,
     read_len: usize,
     phantom: PhantomData<T>,
 }
@@ -84,9 +84,56 @@ impl<'a, T: DirentHeader> DirentBufferReader<'a, T> {
     pub(crate) fn new(writer: VmWriter<'a>) -> Self {
         Self {
             writer,
-            record: Vec::new(),
+            records: Vec::new(),
             read_len: 0,
             phantom: PhantomData,
+        }
+    }
+
+    fn append(&mut self, entry: &DirentRef<'_>) -> Result<()> {
+        if entry.name.as_bytes().contains(&0) {
+            return_errno_with_message!(Errno::E2BIG, "directory entry contains NUL");
+        }
+        let len = (size_of::<T>() + entry.name.len() + 1).align_up(8);
+        let reclen = u16::try_from(len).map_err(|_| Error::new(Errno::EOVERFLOW))?;
+        let end = self.records.len() + len;
+        if end > self.writer.avail() {
+            return_errno_with_message!(
+                Errno::EINVAL,
+                "the buffer is too small for the directory entry"
+            );
+        }
+        let header = T::new(entry.ino, entry.offset as u64, reclen, entry.type_);
+        self.records.extend_from_slice(header.as_bytes());
+        self.records.extend_from_slice(entry.name.as_bytes());
+        self.records.resize(end, 0);
+        Ok(())
+    }
+
+    fn flush_slots(&mut self, boundaries: &[(usize, usize)], next_slot: &mut usize) -> Result<()> {
+        let Some(&(_, resume_slot)) = boundaries.last() else {
+            return Ok(());
+        };
+        match self
+            .writer
+            .write_fallible(&mut VmReader::from(self.records.as_slice()))
+        {
+            Ok(bytes) => {
+                self.read_len += bytes;
+                *next_slot = resume_slot;
+                self.records.clear();
+                Ok(())
+            }
+            Err((err, copied)) => {
+                // Leave a partly copied record at the cursor for the next call.
+                if let Some(&(bytes, slot)) =
+                    boundaries.iter().rev().find(|&&(end, _)| end <= copied)
+                {
+                    self.read_len += bytes;
+                    *next_slot = slot;
+                }
+                Err(err.into())
+            }
         }
     }
 
@@ -101,29 +148,40 @@ impl<T: DirentHeader> DirentVisitor for DirentBufferReader<'_, T> {
     }
 
     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {
-        if name.as_bytes().contains(&0) {
-            return_errno_with_message!(Errno::E2BIG, "directory entry contains NUL");
-        }
-        let len = (size_of::<T>() + name.len() + 1).align_up(8);
-        let reclen = u16::try_from(len).map_err(|_| Error::new(Errno::EOVERFLOW))?;
-        if self.writer.avail() < len {
-            return_errno_with_message!(
-                Errno::EINVAL,
-                "the buffer is too small for the directory entry"
-            );
-        }
-
-        self.record.clear();
-        self.record.reserve(len);
-        let header = T::new(ino, offset as u64, reclen, type_);
-        self.record.extend_from_slice(header.as_bytes());
-        self.record.extend_from_slice(name.as_bytes());
-        self.record.resize(len, 0);
-        self.writer
-            .write_fallible(&mut VmReader::from(self.record.as_slice()))?;
-        self.read_len += len;
-
+        self.records.clear();
+        self.append(&DirentRef {
+            name,
+            ino,
+            type_,
+            offset,
+        })?;
+        self.read_len += self
+            .writer
+            .write_fallible(&mut VmReader::from(self.records.as_slice()))?;
         Ok(())
+    }
+
+    fn visit_slots(
+        &mut self,
+        entries: &mut dyn Iterator<Item = DirentRef<'_>>,
+        next_slot: &mut usize,
+    ) -> Result<()> {
+        self.records.clear();
+        let mut boundaries = [(0, 0); 32];
+        let mut count = 0;
+        for entry in entries {
+            if let Err(err) = self.append(&entry) {
+                self.flush_slots(&boundaries[..count], next_slot)?;
+                return Err(err);
+            }
+            boundaries[count] = (self.records.len(), entry.offset + 1);
+            count += 1;
+            if count == boundaries.len() {
+                self.flush_slots(&boundaries, next_slot)?;
+                count = 0;
+            }
+        }
+        self.flush_slots(&boundaries[..count], next_slot)
     }
 }
 

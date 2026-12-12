@@ -7,9 +7,15 @@ mod dir;
 mod dir_index;
 mod file;
 mod fs;
+mod image_index;
 mod inode;
 mod open_handle;
 mod pvisor_ioctl;
+mod wal_file;
+#[allow(dead_code)] // The decoder and producer-only API are exercised by host probes.
+mod wal_namespace;
+mod wal_stage;
+mod wal_stream;
 
 use core::time::Duration;
 
@@ -47,6 +53,9 @@ impl From<FuseError> for Error {
                 Error::with_message(Errno::EIO, "malformed virtiofs response")
             }
             FuseError::PageFault => Error::with_message(Errno::EFAULT, "page fault in virtiofs"),
+            FuseError::TimedOut => {
+                Error::with_message(Errno::ETIMEDOUT, "virtiofs request stalled")
+            }
             FuseError::RemoteError(code) => {
                 let errno = code
                     .checked_neg()

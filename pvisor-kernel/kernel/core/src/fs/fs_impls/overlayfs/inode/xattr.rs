@@ -265,6 +265,7 @@ impl OverlayInode {
         ] {
             let names = match self.probe_source_xattr_names(source.real_inode(), namespace) {
                 Ok(names) => names,
+                Err(err) if err.error() == Errno::EOPNOTSUPP => continue,
                 Err(err)
                     if tolerate_errors || matches!(err.error(), Errno::ENODATA | Errno::ERANGE) =>
                 {

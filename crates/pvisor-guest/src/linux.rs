@@ -638,6 +638,37 @@ fn startup_profile_enabled(config: &GuestConfig) -> bool {
         .is_some_and(|value| value == "1")
 }
 
+fn enter_wal_root(wal_root: &mut Option<File>) -> io::Result<()> {
+    mount(
+        "pvisor-root-lower",
+        Path::new("/lower"),
+        "virtiofs",
+        libc::MS_RDONLY,
+    )?;
+    mount("pvisor-wal-stage", Path::new("/wal"), "virtiofs", 0)?;
+    wal_root.insert(File::open("/wal")?).sync_all()?;
+    // The private host upper can have different native permissions from the image.
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let lower = fs::metadata("/lower")?;
+    let upper = File::open("/wal/upper")?;
+    let backing = upper.metadata()?;
+    if (backing.uid(), backing.gid()) != (lower.uid(), lower.gid()) {
+        fchown(&upper, Some(lower.uid()), Some(lower.gid()))?;
+    }
+    if upper.metadata()?.mode() != lower.mode() {
+        upper.set_permissions(lower.permissions())?;
+    }
+    mount_with_options(
+        "overlay",
+        Path::new("/merged"),
+        "overlay",
+        0,
+        Some("lowerdir=/lower,upperdir=/wal/upper,workdir=/wal/work,userxattr"),
+    )?;
+    check(unsafe { libc::chroot(c"/merged".as_ptr()) })?;
+    std::env::set_current_dir("/")
+}
+
 fn enter_deferred_root() -> io::Result<()> {
     let target = Path::new(DEFERRED_ROOT_MOUNTPOINT);
     mount_with_options(
@@ -652,7 +683,7 @@ fn enter_deferred_root() -> io::Result<()> {
     std::env::set_current_dir("/")
 }
 
-fn run() -> io::Result<i32> {
+fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     // The opt-in bit lives in the virtual config, unavailable until it is read.
     // This one entry timestamp also accounts for config I/O when profiling is on.
     let entry = Instant::now();
@@ -670,6 +701,9 @@ fn run() -> io::Result<i32> {
     let profiling = startup_profile_enabled(&config);
     let mut config_span = startup_profile::Span::since("guest.config", profiling.then_some(entry));
     config.validate()?; // Validate before any configuration side effects.
+    if std::env::var("PVISOR_ROOT_WAL").as_deref() == Ok("1") {
+        enter_wal_root(wal_root)?;
+    }
     config_span.complete();
     let mut startup = startup_profile::Span::start("guest.initialize", profiling);
     initialize(config.stdio_ports)?;
@@ -923,6 +957,7 @@ pub fn main() {
         })?;
         Ok(token)
     })();
+    let mut wal_root = None;
     let mut code = match token
         .as_ref()
         .map_err(|error| io::Error::other(error.to_string()))
@@ -930,7 +965,7 @@ pub fn main() {
             if std::env::var(DEFERRED_ROOT_ENV).as_deref() == Ok("1") {
                 enter_deferred_root()?;
             }
-            run()
+            run(&mut wal_root)
         }) {
         Ok(code) => code,
         Err(error) => {
@@ -941,11 +976,17 @@ pub fn main() {
             125
         }
     };
-    if let Err(error) = sync_virtiofs_mounts() {
+    if let Err(error) = sync_writeback_mounts() {
         eprintln!("guest writeback failed: {error}");
         code = 125;
     }
     unsafe { libc::sync() };
+    if let Some(wal_root) = wal_root
+        && let Err(error) = wal_root.sync_all()
+    {
+        eprintln!("root stage writeback failed: {error}");
+        code = 125;
+    }
     if let Ok(token) = token {
         let report = pvisor_guest::api::GuestExitReport::report(&token, code).and_then(|bytes| {
             check(unsafe {
@@ -972,13 +1013,13 @@ pub fn main() {
     }
 }
 
-fn sync_virtiofs_mounts() -> io::Result<()> {
+fn sync_writeback_mounts() -> io::Result<()> {
     let mut mounts = Vec::new();
     File::open("/proc/self/mounts")?
         .take((1 << 20) + 1)
         .read_to_end(&mut mounts)?;
     let mut failed = None;
-    for path in crate::mounts::virtiofs_mounts(&mounts)? {
+    for path in crate::mounts::writeback_mounts(&mounts)? {
         let result =
             File::open(&path).and_then(|file| check(unsafe { libc::syncfs(file.as_raw_fd()) }));
         if let Err(error) = result {

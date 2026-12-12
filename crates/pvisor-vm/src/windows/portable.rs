@@ -96,6 +96,9 @@ impl VmConfiguration for VmBuilder {
     ) -> io::Result<()> {
         Err(unsupported("immutable_filesystem"))
     }
+    fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()> {
+        self.overlay("/dev/root", overlay, 0)
+    }
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()> {
         Err(unsupported("overlay"))
     }

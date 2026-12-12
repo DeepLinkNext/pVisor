@@ -50,7 +50,8 @@ bitflags! {
         const CLONE_PARENT  = 0x00008000;       /* Set if we want to have the same parent as the cloner.  */
         const CLONE_THREAD  = 0x00010000;       /* Set to add to same thread group.  */
         const CLONE_NEWNS   = 0x00020000;       /* Set to create new namespace.  */
-        const CLONE_SYSVSEM = 0x00040000;       /* Set to shared SVID SEM_UNDO semantics.  */
+        // Accepted for compatibility; semaphore operations with SEM_UNDO fail explicitly.
+        const CLONE_SYSVSEM = 0x00040000;
         const CLONE_SETTLS  = 0x00080000;       /* Set TLS info.  */
         const CLONE_PARENT_SETTID = 0x00100000; /* Store TID in userlevel buffer before MM copy.  */
         const CLONE_CHILD_CLEARTID = 0x00200000;/* Register exit futex and memory location to clear.  */
@@ -97,9 +98,6 @@ bitflags! {
 ///     stack           stack
 ///     ---             stack_size
 ///     tls             tls             See CLONE_SETTLS
-///     ---             set_tid         See below for details
-///     ---             set_tid_size
-///     ---             cgroup          See CLONE_INTO_CGROUP
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CloneArgs {
@@ -111,9 +109,6 @@ pub(crate) struct CloneArgs {
     pub stack: Option<NonZeroU64>,
     pub stack_size: Option<NonZeroU64>,
     pub tls: u64,
-    pub _set_tid: Option<u64>,
-    pub _set_tid_size: Option<u64>,
-    pub _cgroup: Option<u64>,
 }
 
 impl CloneArgs {
@@ -378,9 +373,6 @@ fn clone_child_task(
         ..
     } = ctx;
 
-    // Clone system V semaphore
-    clone_sysvsem(clone_flags)?;
-
     // Clone VMAR
     let child_vmar = thread_local
         .vmar()
@@ -465,13 +457,13 @@ fn clone_child_task(
         }
 
         // Deal with SETTID/CLEARTID flags
-        clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
         thread_builder = clone_child_cleartid(thread_builder, clone_args.child_tid, clone_flags);
         thread_builder = clone_child_settid(thread_builder, clone_args.child_tid, clone_flags);
 
-        thread_builder.build()
+        thread_builder.build()?
     };
 
+    clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
     process
         .tasks()
         .lock()
@@ -527,9 +519,6 @@ fn clone_child_process(
 
     // Clone signal dispositions
     let child_sig_dispositions = clone_sighand(process.sig_dispositions(), clone_flags);
-
-    // Clone System V semaphore
-    clone_sysvsem(clone_flags)?;
 
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
@@ -604,7 +593,6 @@ fn clone_child_process(
         }
 
         // Deal with SETTID/CLEARTID flags
-        clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
         child_thread_builder =
             clone_child_cleartid(child_thread_builder, clone_args.child_tid, clone_flags);
         child_thread_builder =
@@ -619,9 +607,10 @@ fn clone_child_process(
             child_sig_dispositions,
             child_user_ns,
             child_thread_builder,
-        )
+        )?
     };
 
+    clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
     clone_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
 
     if let Some(sig) = clone_args.exit_signal {
@@ -762,13 +751,6 @@ fn clone_sighand(
     }
 }
 
-fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {
-    if clone_flags.contains(CloneFlags::CLONE_SYSVSEM) {
-        warn!("CLONE_SYSVSEM is not supported now");
-    }
-    Ok(())
-}
-
 fn clone_pidfd(
     ctx: &Context,
     child: &Arc<Process>,
@@ -842,7 +824,7 @@ fn create_child_process(
     sig_dispositions: Arc<Mutex<SigDispositions>>,
     user_ns: Arc<UserNamespace>,
     thread_builder: PosixThreadBuilder,
-) -> Arc<Process> {
+) -> Result<Arc<Process>> {
     let child_proc = Process::new(
         pid,
         vmar,
@@ -853,10 +835,12 @@ fn create_child_process(
         user_ns,
     );
 
-    let child_task = thread_builder.process(Arc::downgrade(&child_proc)).build();
+    let child_task = thread_builder
+        .process(Arc::downgrade(&child_proc))
+        .build()?;
     child_proc.tasks().lock().insert(child_task).unwrap();
 
-    child_proc
+    Ok(child_proc)
 }
 
 fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {

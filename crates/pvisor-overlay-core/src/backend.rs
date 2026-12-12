@@ -5,6 +5,7 @@
 //! backend and materialized only for copy-up or an owned snapshot export.
 
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -77,10 +78,47 @@ impl UnixIdentity {
     }
 }
 
+/// Content reader for the object IDs exported in a mapped image index.
+pub trait ImageObjects: Send + Sync {
+    /// Read up to size bytes of one regular object from this pinned revision.
+    fn read(
+        &self,
+        object: u64,
+        offset: u64,
+        size: u32,
+        sink: &mut dyn io::Write,
+    ) -> io::Result<usize>;
+}
+
+/// Immutable, page-padded index and the corresponding verified data reader.
+pub struct MappedImage {
+    /// Read-only descriptor for an immutable index starting at offset zero.
+    pub index: Arc<fs::File>,
+    /// Page-aligned bytes to expose to the guest. Host-only data may follow.
+    pub len: usize,
+    /// Retains the pinned backing and interprets this index's object IDs.
+    pub objects: Arc<dyn ImageObjects>,
+}
+
 pub trait ReadOnlyBackend: Send + Sync {
+    /// Export the complete pinned logical namespace, if representable.
+    fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
+        Ok(None)
+    }
+
     /// Populate only native metadata for a checked relative path.
     fn prepare_metadata(&self, relative: &Path) -> io::Result<()>;
     fn prepare_directory(&self, relative: &Path) -> io::Result<()>;
+    /// Complete immediate children of a pinned directory, without projecting them.
+    /// Omit dot entries. Return None if unsupported or the inventory exceeds `limit`.
+    /// Returned names, types and attributes must belong to the same stable revision.
+    fn directory_entries(
+        &self,
+        _relative: &Path,
+        _limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        Ok(None)
+    }
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr>;
     fn read_at(&self, relative: &Path, offset: u64, size: u32) -> io::Result<Vec<u8>>;
     /// Deliver at most `size` verified bytes to this call's borrowed sink.
@@ -234,6 +272,23 @@ pub struct StableContentIdentity {
 }
 
 impl StableNamespaceLease {
+    /// Export only through the backend of this exact stable root.
+    pub fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
+        self.attachment.backend.mapped_image()
+    }
+
+    pub(crate) fn directory_entries_at(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        let Ok(relative) = path.strip_prefix(&self.attachment.root) else {
+            return Ok(None);
+        };
+        crate::OverlayCore::validate_rel(relative)?;
+        self.attachment.backend.directory_entries(relative, limit)
+    }
+
     /// Resolve a regular file's immutable content identity within this revision.
     /// Validates a relative no-parent path, propagates backend/traversal errors,
     /// and returns None for nonregular files. Object IDs are meaningful only

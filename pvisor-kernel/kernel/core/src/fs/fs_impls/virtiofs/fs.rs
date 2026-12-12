@@ -14,7 +14,10 @@ use device_id::DeviceId;
 use super::{
     data_object::LowerObjects,
     dir_index::DirIndex,
+    image_index::ImageIndex,
     inode::{InodeCache, VirtioFsInode},
+    wal_stage::{self, WalStage},
+    wal_stream::Journal,
 };
 use crate::{
     fs::{
@@ -82,13 +85,20 @@ impl FsType for VirtioFsType {
 pub(super) struct VirtioFs {
     sb: SuperBlock,
     root: Arc<VirtioFsInode>,
+    image: Option<ImageIndex>,
     tag: String,
     session: Arc<FuseSession>,
     dir_index: DirIndex,
     inode_cache: InodeCache,
     lower_objects: spin::Once<Mutex<LowerObjects>>,
+    wal: spin::Once<WalMount>,
     pending_forgets: Mutex<PendingForgets>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
+}
+
+struct WalMount {
+    stage: Mutex<WalStage>,
+    journal: Arc<Journal>,
 }
 
 type ForgetEntries = Vec<(FuseNodeId, u64)>;
@@ -118,48 +128,89 @@ impl PendingForgets {
 
 impl VirtioFs {
     fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
-        let session = FuseSession::new(device)
+        let image = ImageIndex::mount(&tag)?;
+        let wal_config = (tag == wal_stage::TAG).then(wal_stage::config).flatten();
+        let session = FuseSession::new(device, wal_config.is_some())
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
 
         let anon_device_id =
             AnonDeviceId::acquire().expect("no device ID is available for virtiofs");
         let container_dev_id = anon_device_id.id();
-        let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
+        let (sb, image_root, root_attr) = if let Some(image) = &image {
+            let mut sb = SuperBlock::new(VIRTIOFS_MAGIC, BLOCK_SIZE, NAME_MAX, container_dev_id);
+            sb.files = image.nodes();
+            (sb, Some(image.metadata(1, container_dev_id)?), None)
+        } else {
+            let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
+            let attr = session.do_fuse_op(
+                FUSE_ROOT_ID,
+                GetattrOperation::new(GetattrReq::new(
+                    GetattrFlags::empty(),
+                    FuseFileHandle::new(0),
+                )),
+            )?;
+            (
+                SuperBlock::from((container_dev_id, statfs)),
+                None,
+                Some(attr),
+            )
+        };
 
-        // TODO: Update the super block fields based on `statfs` reply.
-        // For now, we set only the fields required by VFS when mounting the filesystem.
-        // No update is made for these fields later.
-        let sb = SuperBlock::from((container_dev_id, statfs));
-
-        let root_attr = session.do_fuse_op(
-            FUSE_ROOT_ID,
-            GetattrOperation::new(GetattrReq::new(
-                GetattrFlags::empty(),
-                FuseFileHandle::new(0),
-            )),
-        )?;
-
-        Ok(Arc::new_cyclic(|weak_fs| {
-            let root = VirtioFsInode::new_root(
-                root_attr,
-                weak_fs.clone(),
-                container_dev_id,
-                session.bump_attr_version(),
-            );
+        let fs = Arc::new_cyclic(|weak_fs| {
+            let root = if let Some(metadata) = image_root {
+                VirtioFsInode::new_image(
+                    metadata,
+                    weak_fs.clone(),
+                    session.bump_attr_version(),
+                    None,
+                )
+            } else {
+                VirtioFsInode::new_root(
+                    root_attr.unwrap(),
+                    weak_fs.clone(),
+                    container_dev_id,
+                    session.bump_attr_version(),
+                )
+            };
             let inode_cache = InodeCache::new(&root);
 
             Self {
                 sb,
                 root,
+                image,
                 tag,
                 dir_index: DirIndex::new(session.clone()),
                 session,
                 inode_cache,
                 lower_objects: spin::Once::new(),
+                wal: spin::Once::new(),
                 pending_forgets: Mutex::new(PendingForgets::default()),
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
-        }))
+        });
+        if let Some(config) = wal_config {
+            let stage = WalStage::load(&fs, &fs.root, config)?;
+            fs.wal.call_once(|| WalMount {
+                journal: stage.idle_pages.journal.clone(),
+                stage: Mutex::new(stage),
+            });
+        }
+        Ok(fs)
+    }
+
+    pub(super) fn sync_wal(&self) -> Result<()> {
+        let wal = self.wal.get().ok_or(Errno::ENODEV)?;
+        // A frame enters the journal only after the operation is prepared.
+        // Capture its prefix without waiting for an unrelated writer's stage lock.
+        wal.journal.wait(wal.journal.submit())
+    }
+
+    pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
+        self.wal.get().map(|wal| &wal.stage)
+    }
+
+    pub(super) fn image(&self) -> Option<&ImageIndex> {
+        self.image.as_ref()
     }
 
     pub(super) fn session(&self) -> &Arc<FuseSession> {
@@ -198,6 +249,10 @@ impl VirtioFs {
 
     pub(super) fn dir_index(&self) -> &DirIndex {
         &self.dir_index
+    }
+
+    pub(super) fn inode_cache(&self) -> &InodeCache {
+        &self.inode_cache
     }
 
     /// Returns the device ID of this virtio-fs mount.
@@ -255,6 +310,12 @@ impl FileSystem for VirtioFs {
     }
 
     fn sync(&self) -> Result<()> {
+        if self.wal.get().is_some() {
+            return self.sync_wal();
+        }
+        if self.image.is_some() {
+            return Ok(());
+        }
         match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not
             // an acknowledgement of durable host state.

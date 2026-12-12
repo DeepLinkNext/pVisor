@@ -1,0 +1,310 @@
+use std::{
+    ffi::c_void,
+    fs,
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, PermissionsExt},
+    },
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+unsafe extern "C" {
+    fn syncfs(fd: i32) -> i32;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn write(fd: i32, data: *const c_void, len: usize) -> isize;
+}
+
+const FAULT_PREFIX: usize = 20 * 1024;
+
+mod root_wal_chaos_guest;
+
+fn assert_fault_bytes() -> io::Result<()> {
+    let bytes = fs::read("/fault-write")?;
+    assert_eq!(bytes.len(), FAULT_PREFIX + 1);
+    assert!(bytes[..FAULT_PREFIX].iter().all(|&byte| byte == 0x53));
+    assert_eq!(bytes[FAULT_PREFIX], b'!');
+    Ok(())
+}
+
+fn write_across_fault() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const PROT_NONE: i32 = 0;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
+    const EFAULT: i32 = 14;
+    let mut file = fs::File::create("/fault-write")?;
+    let len = FAULT_PREFIX + PAGE;
+    // SAFETY: Request a new private anonymous mapping owned by this probe.
+    let addr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ_WRITE,
+            MAP_PRIVATE_ANONYMOUS,
+            -1,
+            0,
+        )
+    }
+    .cast::<u8>();
+    assert!(
+        !addr.is_null() && addr as usize != usize::MAX,
+        "mmap failed"
+    );
+    // SAFETY: Initialize the mapped prefix before protecting the last page.
+    let guard = unsafe {
+        addr.write_bytes(0x53, FAULT_PREFIX);
+        addr.add(FAULT_PREFIX)
+    };
+    // SAFETY: The guard is a page-aligned subrange of our mapping.
+    assert_eq!(unsafe { mprotect(guard.cast(), PAGE, PROT_NONE) }, 0);
+    let fd = file.as_raw_fd();
+    // SAFETY: Raw write lets the guest kernel handle the fault without a Rust slice
+    // over the guard page. The file descriptor and mapping stay live until return.
+    let (prefix, rejected, error) = unsafe {
+        let prefix = write(fd, addr.cast(), len);
+        let rejected = write(fd, guard.cast(), 1);
+        (prefix, rejected, io::Error::last_os_error())
+    };
+    // SAFETY: Release exactly the range returned by mmap.
+    assert_eq!(unsafe { munmap(addr.cast(), len) }, 0);
+    assert_eq!(prefix, FAULT_PREFIX as isize);
+    assert_eq!(rejected, -1);
+    assert_eq!(error.raw_os_error(), Some(EFAULT));
+    file.write_all(b"!")?;
+    assert_fault_bytes()
+}
+
+fn commit(root: &fs::File) -> io::Result<()> {
+    if unsafe { syncfs(root.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn detached_file(root: &fs::File) -> io::Result<()> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/orphan")?;
+    file.write_all_at(b"old", 0)?;
+    fs::hard_link("/orphan", "/orphan-alias")?;
+    fs::remove_file("/orphan")?;
+    assert_eq!(fs::read("/orphan-alias")?, b"old");
+    fs::write("/replacement", b"new")?;
+    fs::rename("/replacement", "/orphan-alias")?;
+    commit(root)?;
+
+    file.set_permissions(fs::Permissions::from_mode(0o640))?;
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o640);
+    assert_eq!(fs::read("/orphan-alias")?, b"new");
+    file.set_len(4096)?;
+    assert_eq!(file.metadata()?.len(), 4096);
+    file.write_all_at(b"tail", 4092)?;
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, 4092)?;
+    assert_eq!(&bytes, b"tail");
+    // SAFETY: The private read-only mapping covers one full page of this file.
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 2, file.as_raw_fd(), 0) };
+    assert_ne!(page as isize, -1);
+    drop(file);
+    fs::remove_file("/orphan-alias")?;
+    commit(root)?;
+    let mut pressure = fs::File::create_new("/detached-pressure")?;
+    let block = [0xa6; 64 * 1024];
+    for _ in 0..256 {
+        pressure.write_all(&block)?;
+    }
+    drop(pressure);
+    fs::remove_file("/detached-pressure")?;
+    // SAFETY: The mapping remains live through both reads and is then unmapped once.
+    unsafe {
+        let data = std::slice::from_raw_parts(page.cast::<u8>(), 4096);
+        assert_eq!(&data[..3], b"old");
+        assert_eq!(&data[4092..], b"tail");
+        assert_eq!(munmap(page, 4096), 0);
+    }
+    Ok(())
+}
+
+fn detached_directory(root: &fs::File) -> io::Result<()> {
+    let path = "/detached-dir";
+    fs::create_dir(path)?;
+    let dir = fs::File::open(path)?;
+    fs::remove_dir(path)?;
+    fs::create_dir(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    dir.set_permissions(fs::Permissions::from_mode(0o710))?;
+    commit(root)?;
+    assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o710);
+    assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o755);
+    fs::remove_dir(path)
+}
+
+fn assert_children(dir: &str, expected: &[&str]) -> io::Result<()> {
+    let mut names = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort_unstable();
+    assert_eq!(names, expected, "{dir}");
+    Ok(())
+}
+
+fn wait_for(path: &str) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !Path::new(path).try_exists()? {
+        assert!(Instant::now() < deadline, "timed out waiting for {path}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn async_writeback() -> io::Result<()> {
+    let root = fs::File::open("/")?;
+    fs::write("/prior", b"published")?;
+    commit(&root)?;
+    wait_for("/work/unavailable")?;
+    let mut queued = fs::File::create_new("/queued")?;
+    queued.write_all(b"queued")?;
+    assert_eq!(queued.sync_all().unwrap_err().raw_os_error(), Some(2));
+    assert_eq!(commit(&root).unwrap_err().raw_os_error(), Some(2));
+    assert_eq!(fs::read("/queued")?, b"queued");
+    fs::write("/work/returned", b"")?;
+    wait_for("/work/exit")?;
+    fs::write("/final", b"without explicit syncfs")
+}
+
+fn read_wal_cache(mib: usize) -> io::Result<()> {
+    const BLOCK: usize = 4096;
+    let blocks = mib * 1024 * 1024 / BLOCK;
+    let mut file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/wal-cache-probe")?;
+    let mut buf = [0; BLOCK];
+    for block in 0..blocks {
+        buf.fill((block % 251) as u8);
+        buf[..4].copy_from_slice(&(block as u32).to_le_bytes());
+        file.write_all(&buf)?;
+    }
+    file.sync_all()?;
+    for stride in [1, 641] {
+        for i in 0..blocks {
+            let block = i * stride % blocks;
+            file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
+            assert_eq!(buf[..4], (block as u32).to_le_bytes());
+            assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+        }
+    }
+    // The next host request emits a cumulative filesystem profile.
+    thread::sleep(Duration::from_millis(300));
+    commit(&fs::File::open("/")?)?;
+    println!("WAL_CACHE_OK {mib}");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let wal = fs::read_to_string("/proc/cmdline")?
+        .split_ascii_whitespace()
+        .any(|word| word == "PVISOR_ROOT_WAL=1");
+    match std::env::args().nth(1).as_deref() {
+        Some("wal-quota") => {
+            assert!(wal);
+            return root_wal_chaos_guest::exhaust_budget();
+        }
+        Some("wal-chaos") => {
+            let mut args = std::env::args().skip(2);
+            return root_wal_chaos_guest::run(
+                wal,
+                args.next().unwrap().parse().unwrap(),
+                args.next().unwrap().parse().unwrap(),
+            );
+        }
+        Some("async-writeback") => {
+            assert!(wal);
+            return async_writeback();
+        }
+        Some("wal-cache-4m") => {
+            assert!(wal);
+            return read_wal_cache(4);
+        }
+        Some("wal-cache-16m") => {
+            assert!(wal);
+            return read_wal_cache(16);
+        }
+        _ => {}
+    }
+    let wide: Vec<_> = (0..300)
+        .map(|number| format!("entry-{number:03}"))
+        .collect();
+    let names: Vec<_> = wide.iter().map(String::as_str).collect();
+    assert_children("/wide", &names)?;
+    assert_eq!(fs::read("/wide/entry-299")?, b"299");
+    assert_eq!(fs::read("/work/source")?, b"original");
+    if Path::new("/work/restart").try_exists()? {
+        assert!(!wal);
+        let mut expected = fs::read("/copy-original")?;
+        expected[65534..65538].copy_from_slice(b"edit");
+        assert!(
+            fs::read("/copy-target")? == expected,
+            "copy-up differs after restart"
+        );
+        assert!(!Path::new("/deleted").try_exists()?);
+        assert!(!Path::new("/recreated/last").try_exists()?);
+        assert_children("/recreated", &["new"])?;
+        assert_eq!(fs::read("/recreated/new")?, b"root only");
+        assert!(!Path::new("/work/volume-only").try_exists()?);
+        assert_eq!(fs::read("/batch-alias")?, b"third");
+        assert!(!Path::new("/batch-data").try_exists()?);
+        assert_eq!(fs::read("/large-write")?, vec![0x73; 1024 * 1024]);
+        assert_fault_bytes()?;
+        println!("RESTART_OK");
+        return Ok(());
+    }
+    assert!(wal, "fresh RNGK root stage did not enable WAL");
+    for dir in ["/deleted", "/recreated"] {
+        assert_children(dir, &["last"])?;
+        let last = Path::new(dir).join("last");
+        assert_eq!(fs::read(&last)?, b"image");
+        fs::remove_file(last)?;
+        assert_children(dir, &[])?;
+        fs::remove_dir(dir)?;
+    }
+    let root = fs::File::open("/")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open("/copy-target")?
+        .write_all_at(b"edit", 65534)?;
+    fs::write("/batch-data", b"first")?;
+    let data = vec![0x73; 1024 * 1024];
+    assert_eq!(fs::File::create("/large-write")?.write(&data)?, data.len());
+    assert_eq!(fs::read("/large-write")?, data);
+    write_across_fault()?;
+    detached_file(&root)?;
+    detached_directory(&root)?;
+    commit(&root)?;
+    fs::hard_link("/batch-data", "/batch-alias")?;
+    fs::write("/batch-data", b"second")?;
+    commit(&root)?;
+    fs::remove_file("/batch-data")?;
+    fs::write("/batch-alias", b"third")?;
+    commit(&root)?;
+    fs::create_dir("/recreated")?;
+    fs::write("/recreated/new", b"root only")?;
+    assert_children("/recreated", &["new"])?;
+    fs::write("/work/source", b"edited")?;
+    fs::write("/work/volume-only", b"volume only")?;
+    commit(&root)?;
+    if Path::new("/work/observe").try_exists()? {
+        wait_for("/work/observed")?;
+    }
+    println!("CHECKPOINT_OK");
+    Ok(())
+}

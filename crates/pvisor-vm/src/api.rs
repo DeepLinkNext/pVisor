@@ -214,7 +214,7 @@ pub trait VmConfiguration: Sized {
     /// Copy and validate a trusted kernel payload and guest load/entry addresses.
     /// Successful replacement retains its own bytes; invalid geometry preserves the prior kernel.
     fn embedded_kernel(&mut self, bytes: &[u8], guest_addr: u64, entry_addr: u64)
-        -> io::Result<()>;
+    -> io::Result<()>;
     /// Opt in to the versioned guest idle handoff. Requires a fresh Linux/KVM
     /// x86-64 VM with matching patched Linux firmware (one or two vCPUs) or an
     /// embedded Rust native kernel (one vCPU). Other targets,
@@ -292,8 +292,10 @@ pub trait VmConfiguration: Sized {
     /// the guest cache metadata replies for that long and is valid only when the
     /// caller keeps the directory private to this VM for the attachment lifetime:
     /// no other mount, VM or host writer may change its contents, metadata or
-    /// namespace. Data retains close-to-open caching and mmap support; already-open
-    /// mappings across VMs still require caller synchronization. On Linux, a
+    /// namespace. Supporting guests can cache missing names on plain attachments
+    /// for the same interval. A restored VM requires the matching private
+    /// directory snapshot. Data retains close-to-open caching and mmap support.
+    /// Already-open mappings across VMs require caller synchronization. On Linux, a
     /// writable attachment with nonzero validity also reports close-time FLUSH
     /// as unsupported; writes remain synchronous and explicit fsync still
     /// synchronizes. Use `filesystem`
@@ -375,6 +377,13 @@ pub trait VmConfiguration: Sized {
     /// Attach a writable merged overlay. `shm_size` must be zero; DAX for this
     /// merged view is Unsupported. Failure preserves previous attachments.
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()>;
+    /// Attach a logically immutable image and its VM-exclusive writable stage at `/dev/root`.
+    /// The owner retains a stable lower view for the VM lifetime. Physical layer cache
+    /// declarations and per-volume attachments keep their own contracts. A fresh eligible
+    /// RNGK stage uses a volatile guest journal and publishes a sparse upper at mount sync.
+    /// Other profiles and populated stages use the ordinary root overlay. Configuration
+    /// validation and errors match `overlay`; failure does not attach a filesystem.
+    fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()>;
     /// Boot with the built-in PID 1 and no overlay layers attached. PID 1 mounts
     /// a second virtio-fs device as the workload root before reading launch JSON.
     /// The first FUSE INIT for that mount calls `prepare` once on a filesystem

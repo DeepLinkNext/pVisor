@@ -72,6 +72,13 @@ use super::tee::amdsnp::launch as snp;
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 
+#[cfg(target_arch = "x86_64")]
+const PVPANIC_PORT: u16 = 0x505;
+#[cfg(target_arch = "x86_64")]
+const PVPANIC_PANICKED: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const FC_EXIT_CODE_GUEST_PANIC: u8 = 151;
+
 /// Errors associated with the wrappers over KVM ioctls.
 #[derive(Debug)]
 pub enum Error {
@@ -495,6 +502,8 @@ impl KvmContext {
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     fd: VmFd,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    image_index: Option<vm_memory::mmap::MmapRegion>,
     next_mem_slot: u32,
 
     // X86 specific fields.
@@ -554,6 +563,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             supported_cpuid,
@@ -592,6 +603,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -636,6 +649,8 @@ impl Vm {
 
         Ok(Vm {
             fd: vm_fd,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            image_index: None,
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -655,6 +670,27 @@ impl Vm {
     #[cfg(target_arch = "x86_64")]
     pub fn supported_msrs(&self) -> &MsrList {
         &self.supported_msrs
+    }
+
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub(crate) fn map_readonly_index(
+        &mut self,
+        start: u64,
+        index: vm_memory::mmap::MmapRegion,
+    ) -> Result<()> {
+        assert!(self.image_index.is_none());
+        let mapping = kvm_userspace_memory_region {
+            slot: self.next_mem_slot,
+            flags: kvm_bindings::KVM_MEM_READONLY,
+            guest_phys_addr: start,
+            memory_size: index.size() as u64,
+            userspace_addr: index.as_ptr() as u64,
+        };
+        // SAFETY: index outlives the VM fd and its registered slot.
+        unsafe { self.fd.set_user_memory_region(mapping) }.map_err(Error::SetUserMemoryRegion)?;
+        self.next_mem_slot += 1;
+        self.image_index = Some(index);
+        Ok(())
     }
 
     /// Protects a complete DAX window before any vCPU starts running.
@@ -998,6 +1034,8 @@ pub struct Vcpu {
     #[cfg(target_arch = "x86_64")]
     io_bus: crate::devices::Bus,
     #[cfg(target_arch = "x86_64")]
+    pub(crate) pvpanic_enabled: bool,
+    #[cfg(target_arch = "x86_64")]
     cpuid: CpuId,
     #[cfg(target_arch = "x86_64")]
     msr_list: MsrList,
@@ -1170,6 +1208,7 @@ impl Vcpu {
             mmio_bus: None,
             exit_evt,
             io_bus,
+            pvpanic_enabled: false,
             cpuid,
             msr_list,
             xsave_size: (vm_fd.check_extension_int(Xsave2) as usize)
@@ -1650,7 +1689,9 @@ impl Vcpu {
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
-                    if addr == crate::guest_idle::PORT && data.len() == 4 {
+                    if self.pvpanic_enabled && addr == PVPANIC_PORT && data.len() == 1 {
+                        data[0] = PVPANIC_PANICKED;
+                    } else if addr == crate::guest_idle::PORT && data.len() == 4 {
                         let value = self.idle.as_ref().map_or(0, |idle| idle.probe_cpu(self.id));
                         data.copy_from_slice(&value.to_le_bytes());
                     } else if addr == crate::guest_idle::NATIVE_WAKE_PORT && data.len() == 4 {
@@ -1666,6 +1707,10 @@ impl Vcpu {
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
+                    if let Some(code) = pvpanic_exit_code(self.pvpanic_enabled, addr, data) {
+                        error!("Rust native guest kernel panicked (vCPU {})", self.id);
+                        return Ok(VcpuEmulation::Stopped(code));
+                    }
                     if addr == crate::guest_idle::PORT && data.len() == 4 {
                         return Ok(VcpuEmulation::IdleOffer(u32::from_le_bytes(
                             data.try_into().unwrap(),
@@ -1721,11 +1766,11 @@ impl Vcpu {
                 }
                 VcpuExit::Hlt => {
                     info!("Received KVM_EXIT_HLT signal");
-                    Ok(VcpuEmulation::Stopped)
+                    Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
                 }
                 VcpuExit::Shutdown => {
                     info!("Received KVM_EXIT_SHUTDOWN signal");
-                    Ok(VcpuEmulation::Stopped)
+                    Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
                 }
                 // Documentation specifies that below kvm exits are considered
                 // errors.
@@ -1746,7 +1791,7 @@ impl Vcpu {
                         KVM_SYSTEM_EVENT_RESET => info!("Received KVM_SYSTEM_EVENT_RESET"),
                         _ => error!("Received an unexpected System Event: {event}"),
                     }
-                    Ok(VcpuEmulation::Stopped)
+                    Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
                 }
                 r => {
                     // Unhandled exits fail the vCPU even if KVM reports no error;
@@ -1855,14 +1900,9 @@ impl Vcpu {
                 Ok(VcpuEmulation::Handled) => (),
                 // Emulation was interrupted, check external events.
                 Ok(VcpuEmulation::Interrupted) => break self.event_receiver.try_recv(),
-                // If the guest was rebooted or halted:
-                // - vCPU0 will always exit out of `KVM_RUN` with KVM_EXIT_SHUTDOWN or
-                //   KVM_EXIT_HLT.
-                // - the other vCPUs won't ever exit out of `KVM_RUN`, but they won't consume CPU.
-                // Moreover if we allow the vCPU0 thread to finish execution, this might generate a
-                // seccomp failure because musl calls `sigprocmask` as part of `pthread_exit`.
-                // So we pause vCPU0 and send a signal to the emulation thread to stop the VMM.
-                Ok(VcpuEmulation::Stopped) => return self.exit(FC_EXIT_CODE_OK),
+                // Notify the VMM without exiting this thread: musl may call
+                // sigprocmask during pthread_exit, which seccomp can reject.
+                Ok(VcpuEmulation::Stopped(code)) => return self.exit(code),
                 // Emulation errors lead to vCPU exit.
                 Err(_) => return self.exit(FC_EXIT_CODE_GENERIC_ERROR),
             }
@@ -1984,6 +2024,12 @@ impl Vcpu {
         // State machine reached its end.
         StateMachine::finish()
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pvpanic_exit_code(enabled: bool, port: u16, data: &[u8]) -> Option<u8> {
+    (enabled && port == PVPANIC_PORT && matches!(data, [event] if event & PVPANIC_PANICKED != 0))
+        .then_some(FC_EXIT_CODE_GUEST_PANIC)
 }
 
 // A disconnected response channel means the VMM owner has already gone away.
@@ -2153,7 +2199,7 @@ enum VcpuEmulation {
     IdleOffer(u32),
     Handled,
     Interrupted,
-    Stopped,
+    Stopped(u8),
 }
 
 #[cfg(test)]
@@ -2173,6 +2219,44 @@ mod tests {
     use crate::vmm::resources::VmResources;
 
     use crate::utils::signal::validate_signal_num;
+
+    #[cfg(target_arch = "x86_64")]
+    #[rstest::rstest]
+    #[case::panicked(true, 0x505, &[1], Some(151))]
+    #[case::panicked_with_unknown_bit(true, 0x505, &[0x81], Some(151))]
+    #[case::non_native(false, 0x505, &[1], None)]
+    #[case::wrong_port(true, 0x504, &[1], None)]
+    #[case::wrong_width(true, 0x505, &[1, 0, 0, 0], None)]
+    #[case::no_event(true, 0x505, &[0], None)]
+    #[case::crash_loaded(true, 0x505, &[2], None)]
+    #[case::regular_shutdown(true, 0x505, &[4], None)]
+    fn pvpanic_routes_only_the_native_panic_event(
+        #[case] enabled: bool,
+        #[case] port: u16,
+        #[case] data: &[u8],
+        #[case] expected: Option<u8>,
+    ) {
+        assert_eq!(pvpanic_exit_code(enabled, port, data), expected);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[rstest::rstest]
+    #[case::already_successful(0)]
+    #[case::no_status(i32::MAX)]
+    fn pvpanic_exit_notifies_vmm_and_overrides_guest_status(#[case] guest_status: i32) {
+        let code = pvpanic_exit_code(true, 0x505, &[1]).unwrap();
+        let (sender, receiver) = unbounded();
+        let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
+        assert!(notify_vcpu_exit(&sender, &event, code));
+        assert_eq!(event.read().unwrap(), 1);
+        let VcpuResponse::Exited(code) = receiver.try_recv().unwrap() else {
+            panic!("expected a vCPU exit response");
+        };
+        assert_eq!(
+            super::super::super::shutdown_exit_code(guest_status, code),
+            151
+        );
+    }
 
     #[test]
     fn exit_notification_without_owner_finishes_without_signaling() {
@@ -2390,7 +2474,10 @@ mod tests {
         let exit = collector.snapshot().unwrap();
         assert_eq!(exit.vcpus[0].state, VcpuObservedState::HandlingExit);
         assert_eq!(exit.vcpus[0].transitions, 3);
-        assert!(matches!(cpu.run_emulation(), Ok(VcpuEmulation::Stopped)));
+        assert!(matches!(
+            cpu.run_emulation(),
+            Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
+        ));
         cpu.exit(FC_EXIT_CODE_OK);
         let stopped = collector.snapshot().unwrap();
         assert_eq!(stopped.vcpus[0].state, VcpuObservedState::Stopped);

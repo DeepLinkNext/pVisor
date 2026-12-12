@@ -468,7 +468,7 @@ jobs:
             --task-stdio -- /probe </dev/null)"
           test "$result" = SIGNAL_RETURN_OK
 
-      - name: Rust guest CPU affinity, timer accounting and tmpfs copy/cursor / KVM
+      - name: Rust guest task, timer and tmpfs contracts / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:
           PVISOR_GUEST_KERNEL: rust-native
@@ -482,6 +482,8 @@ jobs:
 
           for source, cpus, args, marker in (
               ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
+              ("set_tid_address", "2", [], b"SET_TID_ADDRESS_OK"),
+              ("clone3_contract", "2", [], b"CLONE3_CONTRACT_OK"),
               ("cpu_runtime", "1", ["ordinary"], b"CPU_RUNTIME_OK"),
               ("tmpfs_copy_cursor", "1", [], b"TMPFS_COPY_CURSOR_OK"),
           ):

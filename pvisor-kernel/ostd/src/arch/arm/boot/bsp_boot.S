@@ -23,6 +23,8 @@ MAIR_0WBWA             = (0xFF << 0)  // Attr0: Normal memory, write-back, write
 MAIR_1DEVICE           = (0x00 << 8)  // Attr1: Device-nGnRnE memory
 
 # System Control Register (SCTLR)
+SCTLR_UCI              = 1 << 26      // EL0 cache maintenance by virtual address
+SCTLR_UCT              = 1 << 15      // EL0 access to cache type register
 SCTLR_I                = 1 << 12      // Instruction access cacheability: Cacheable
 SCTLR_C                = 1 <<  2      // Data access cacheability: Cacheable
 SCTLR_M                = 1 <<  0      // MMU state: Enabled
@@ -102,7 +104,7 @@ die_exception_level:
     dsb     nsh
 
     # Enable MMU and cache.
-    mov     x4, #(SCTLR_I | SCTLR_C | SCTLR_M)
+    ldr     x4, =(SCTLR_UCI | SCTLR_UCT | SCTLR_I | SCTLR_C | SCTLR_M)
     msr     sctlr_el1, x4
     isb
 
