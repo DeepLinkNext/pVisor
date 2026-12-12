@@ -910,6 +910,13 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
             _sender,
         )
         .map_err(StartMicrovmError::Internal)?;
+
+        if vm_resources.rust_native_kernel {
+            kernel_cmdline.insert("pvisor_pvpanic", "1")?;
+            for vcpu in &mut vcpus {
+                vcpu.pvpanic_enabled = true;
+            }
+        }
     }
 
     #[cfg(feature = "tdx")]

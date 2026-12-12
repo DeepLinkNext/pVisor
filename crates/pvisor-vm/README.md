@@ -308,6 +308,27 @@ PID 1 禁用普通 dump，token 仅存在于 PID 1 内存，不写 launch JSON �
 缺失认证状态的正常停机以 125 失败；宿主 vCPU 异常优先于 guest 成功结果，
 不会通过退出码截断将非法数值转换为成功。真实 HVF/KVM 验收与协议单测分别报告。
 
+On x86_64/KVM, only the Rust native profile advertises ISA `pvpanic`. After
+the kernel discovers the device, `poweroff(Failure)` reports `PANICKED` with a
+byte write to port `0x505`. The VMM logs the kernel panic and exits with 151
+even if PID 1 already reported success. Ordinary reboot and workload status
+keep their existing path. This notification does not publish or recover WAL.
+
+For hardware acceptance, compile a disposable x86_64 native bundle with
+`panic!("pvpanic probe")` replacing `restart(ExitCode::Success)` in
+`sys_reboot` (the supervisor reports workload status before this call). For
+a second bundle, inject a panic in `first_kthread` before PID 1 is spawned.
+Embed each bundle in `vm_api_case` as described in the
+[kernel build instructions](../../pvisor-kernel/README.md#x86_64-vcpuram-matrix).
+Set `PVISOR_GUEST_KERNEL=rust-native RUST_LOG=error` and run a static workload
+that exits 0, one KVM VM at a time with 1–2 vCPUs and a bounded watchdog.
+Both injected runs must show the kernel panic and the host log
+`Rust native guest kernel panicked`, with runner exit 151 instead of a
+timeout. Only the pre-PID-1 run should also log
+`VM shutdown without workload status`. Rebuild without the injection and
+check that workloads exiting 0 and 7 retain those codes. The production
+build has no panic injection switch.
+
 退出来源真实回归使用 `guest_exit_case`，只创建临时空 rootfs 并注入静态 workload。
 在 Apple Silicon 构建 workload 和宿主用例：
 
