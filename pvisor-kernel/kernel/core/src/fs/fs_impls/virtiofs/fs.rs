@@ -17,7 +17,7 @@ use super::{
     image_index::ImageIndex,
     inode::{InodeCache, VirtioFsInode},
     wal_stage::{self, WalStage},
-    wal_stream::Journal,
+    wal_stream::{Journal, WriteReservation},
 };
 use crate::{
     fs::{
@@ -208,6 +208,14 @@ impl VirtioFs {
 
     pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
         self.wal.get().map(|wal| &wal.stage)
+    }
+
+    pub(super) fn reserve_wal_write(&self, bytes: usize) -> Result<Option<WriteReservation<'_>>> {
+        self.wal
+            .get()
+            .ok_or(Errno::ENODEV)?
+            .journal
+            .reserve_write(bytes)
     }
 
     pub(super) fn image(&self) -> Option<&ImageIndex> {

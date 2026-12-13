@@ -172,11 +172,13 @@ impl FileOps for VirtioFsFile {
             {
                 return_errno!(Errno::EOPNOTSUPP);
             }
+            let mut reservation = fs.reserve_wal_write(reader.remain())?;
             return stage.lock().write_baseline(
                 &self.inode,
                 offset,
                 status_flags.contains(StatusFlags::O_APPEND),
                 reader,
+                reservation.as_mut(),
             );
         }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();

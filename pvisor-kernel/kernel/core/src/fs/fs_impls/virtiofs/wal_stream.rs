@@ -14,6 +14,7 @@ use ostd::sync::WaitQueue;
 use aster_fuse::FuseError;
 use aster_virtio::device::filesystem::device::{FuseSession, WalWait};
 
+use super::wal_namespace::{CHUNK_BYTES, ROOT_WAL_MAX_BYTES, wire::MAX_FRAME};
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
@@ -23,8 +24,15 @@ use crate::{
 const MAPPED_BYTES: usize = 1 << 20;
 const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
 const TRANSFER: usize = 64 << 10;
+const MAX_SEGMENTS: usize = 128;
+// Leave room for metadata producers, which still append under the stage lock.
+const MAX_RESERVED_WRITE: usize = 256 << 10;
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-const _: () = assert!(super::wal_namespace::wire::MAX_FRAME <= TRANSFER);
+const _: () = {
+    assert!(MAX_FRAME <= TRANSFER);
+    let frames = MAX_RESERVED_WRITE.div_ceil(CHUNK_BYTES);
+    assert!((frames + 1) * MAX_FRAME <= BUFFER_BYTES && frames < MAX_SEGMENTS);
+};
 
 fn reserve_transfer(bytes: &mut Vec<u8>, additional: usize) -> Result<()> {
     let len = bytes.len() + additional;
@@ -51,11 +59,31 @@ struct Stream {
     acknowledged: usize,
     pending: VecDeque<Segment>,
     tail: Vec<u8>,
+    reserved: QueueSpace,
     running: bool,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
     publish_error: Option<Error>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct QueueSpace {
+    bytes: usize,
+    segments: usize,
+}
+
+impl QueueSpace {
+    fn for_write(bytes: usize) -> Option<Self> {
+        if bytes == 0 || bytes > MAX_RESERVED_WRITE {
+            return None;
+        }
+        let frames = bytes.div_ceil(CHUNK_BYTES);
+        Some(Self {
+            bytes: bytes + frames * (MAX_FRAME - CHUNK_BYTES),
+            segments: frames,
+        })
+    }
 }
 
 enum Action {
@@ -64,6 +92,12 @@ enum Action {
 }
 
 impl Stream {
+    fn has_space(&self, space: QueueSpace) -> bool {
+        let segments = self.pending.len() + usize::from(!self.tail.is_empty());
+        self.end - self.released + self.reserved.bytes + space.bytes <= BUFFER_BYTES
+            && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
+    }
+
     fn seal(&mut self, commit: bool) {
         if !self.tail.is_empty() {
             self.pending.push_back(Segment {
@@ -93,6 +127,7 @@ impl Stream {
 pub(super) struct Journal {
     session: Arc<FuseSession>,
     stream: Mutex<Stream>,
+    write_reservation: Mutex<()>,
     progress: WaitQueue,
     stalled: AtomicBool,
 }
@@ -102,6 +137,7 @@ impl Journal {
         Self {
             session,
             stream: Mutex::new(Stream::default()),
+            write_reservation: Mutex::new(()),
             progress: WaitQueue::new(),
             stalled: AtomicBool::new(false),
         }
@@ -111,19 +147,59 @@ impl Journal {
         self.stream.lock().end
     }
 
+    /// Reserves transient queue space for one bounded write before locking the stage.
+    /// The reservation does not stage bytes or move the checkpoint cursor.
+    pub(super) fn reserve_write(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<Option<WriteReservation<'_>>> {
+        let Some(space) = QueueSpace::for_write(bytes) else {
+            return Ok(None);
+        };
+        let exclusive = self.write_reservation.lock();
+        let mut s = self.wait_for(|| {
+            let s = self.stream.lock();
+            if s.end == ROOT_WAL_MAX_BYTES {
+                Some(Err(Errno::ENOSPC.into()))
+            } else if s.has_space(space) {
+                Some(Ok(s))
+            } else {
+                s.transfer_error.map(Err)
+            }
+        })?;
+        s.reserved = space;
+        Ok(Some(WriteReservation {
+            journal: self,
+            _exclusive: exclusive,
+        }))
+    }
+
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
         // Bound both payload and metadata for a producer issuing many tiny syncs.
         let ready = || {
             let s = self.stream.lock();
-            if frame.len() > super::wal_namespace::ROOT_WAL_MAX_BYTES - s.end {
+            if frame.len() > ROOT_WAL_MAX_BYTES - s.end {
                 Some(Err(Errno::ENOSPC.into()))
-            } else if s.end - s.released + frame.len() <= BUFFER_BYTES && s.pending.len() < 128 {
+            } else if s.has_space(QueueSpace {
+                bytes: frame.len(),
+                segments: 1,
+            }) {
                 Some(Ok(s))
             } else {
                 s.transfer_error.map(Err)
             }
         };
         let mut s = self.wait_for(ready)?;
+        self.append_locked(&mut s, frame)
+    }
+
+    fn append_locked(self: &Arc<Self>, s: &mut Stream, frame: &[u8]) -> Result<()> {
+        if self.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
+        if frame.len() > ROOT_WAL_MAX_BYTES - s.end {
+            return_errno!(Errno::ENOSPC);
+        }
         let end = s.end + frame.len();
 
         // Bound contiguous allocations to one transfer. A frame can span
@@ -137,7 +213,7 @@ impl Journal {
             next.extend_from_slice(suffix);
             s.seal(false);
             s.tail = next;
-            self.start(&mut s);
+            self.start(s);
         }
         s.end = end;
         Ok(())
@@ -335,6 +411,76 @@ impl Journal {
             }
             Ok(())
         })
+    }
+}
+
+pub(super) struct WriteReservation<'a> {
+    journal: &'a Arc<Journal>,
+    _exclusive: MutexGuard<'a, ()>,
+}
+
+impl WriteReservation<'_> {
+    pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
+        let mut s = self.journal.stream.lock();
+        debug_assert!(s.reserved.segments > 0 && frame.len() <= s.reserved.bytes);
+        self.journal.append_locked(&mut s, frame)?;
+        s.reserved.bytes -= frame.len();
+        s.reserved.segments -= 1;
+        Ok(())
+    }
+}
+
+impl Drop for WriteReservation<'_> {
+    fn drop(&mut self) {
+        let unused = core::mem::take(&mut self.journal.stream.lock().reserved);
+        if unused.bytes != 0 || unused.segments != 0 {
+            self.journal.progress.wake_all();
+        }
+    }
+}
+
+#[cfg(ktest)]
+mod reservation_tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn credit_covers_the_largest_frame_for_each_write_chunk() {
+        assert!(QueueSpace::for_write(0).is_none());
+        for bytes in [1, CHUNK_BYTES, CHUNK_BYTES + 1, MAX_RESERVED_WRITE] {
+            let credit = QueueSpace::for_write(bytes).unwrap();
+            let frames = bytes.div_ceil(CHUNK_BYTES);
+            assert_eq!(credit.segments, frames);
+            assert_eq!(credit.bytes - bytes, frames * (MAX_FRAME - CHUNK_BYTES));
+        }
+        assert!(QueueSpace::for_write(MAX_RESERVED_WRITE + 1).is_none());
+    }
+
+    #[ktest]
+    fn sealing_a_tail_cannot_consume_reserved_space() {
+        let mut s = Stream {
+            end: MAPPED_BYTES,
+            tail: vec![0; TRANSFER],
+            reserved: QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap(),
+            ..Default::default()
+        };
+        let fits = QueueSpace {
+            bytes: BUFFER_BYTES - s.end - s.reserved.bytes,
+            segments: MAX_SEGMENTS - s.reserved.segments - 1,
+        };
+        let too_many = QueueSpace {
+            segments: fits.segments + 1,
+            ..fits
+        };
+        for seal in [false, true] {
+            if seal {
+                s.seal(true);
+            }
+            assert!(s.has_space(fits));
+            assert!(!s.has_space(too_many));
+            assert_eq!(s.end, MAPPED_BYTES);
+        }
     }
 }
 

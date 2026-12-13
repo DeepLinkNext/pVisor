@@ -18,7 +18,7 @@ use super::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
         wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
-    wal_stream::{Extents, Journal},
+    wal_stream::{Extents, Journal, WriteReservation},
 };
 use crate::{
     fs::{
@@ -567,6 +567,7 @@ impl WalStage {
         offset: usize,
         append: bool,
         reader: &mut VmReader,
+        reservation: Option<&mut WriteReservation<'_>>,
     ) -> Result<usize> {
         if !reader.has_remain() {
             return Ok(0);
@@ -574,7 +575,14 @@ impl WalStage {
         let object = self.baseline_object(inode.ino())?;
         let old_size = self.metadata(inode.ino())?.size;
         let mut pages = inode.wal_pages(old_size, &self.idle_pages)?.lock();
-        self.write(inode.ino(), object, &mut pages, offset, append, reader)
+        self.write(
+            (inode.ino(), object),
+            &mut pages,
+            offset,
+            append,
+            reader,
+            reservation,
+        )
     }
 
     pub(super) fn resize_baseline(&mut self, inode: &VirtioFsInode, size: usize) -> Result<()> {
@@ -729,12 +737,12 @@ impl WalStage {
 
     pub(super) fn write(
         &mut self,
-        ino: u64,
-        object: u64,
+        (ino, object): (u64, u64),
         pages: &mut WalPages,
         offset: usize,
         append: bool,
         reader: &mut VmReader,
+        mut reservation: Option<&mut WriteReservation<'_>>,
     ) -> Result<usize> {
         if !reader.has_remain() {
             return Ok(0);
@@ -752,13 +760,14 @@ impl WalStage {
         let mut written = 0;
         while written < length {
             let chunk = (length - written).min(CHUNK_BYTES);
+            let start = offset + written;
             let copied = match self.write_chunk(
                 named_object,
                 pages,
-                offset + written,
+                start..start + chunk,
                 old_len,
-                chunk,
                 reader,
+                reservation.as_deref_mut(),
             ) {
                 Ok(copied) => copied,
                 Err(error) if written == 0 => return Err(error),
@@ -778,11 +787,13 @@ impl WalStage {
         &mut self,
         named_object: Option<u64>,
         pages: &mut WalPages,
-        offset: usize,
+        range: core::ops::Range<usize>,
         old_len: usize,
-        length: usize,
         reader: &mut VmReader,
+        reservation: Option<&mut WriteReservation<'_>>,
     ) -> Result<usize> {
+        let offset = range.start;
+        let length = range.len();
         let mut data = Vec::new();
         data.try_reserve_exact(length)
             .map_err(|_| Error::new(Errno::ENOMEM))?;
@@ -814,7 +825,7 @@ impl WalStage {
         let payload = self.idle_pages.journal.len() + payload_offset;
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
-        self.commit(op)?;
+        self.commit_with_reservation(op, reservation)?;
 
         let Some(Operation::Write { data, .. } | Operation::PrivateData { data }) =
             self.writer.view().records().last().map(|r| r.operation())
@@ -1227,12 +1238,21 @@ impl WalStage {
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
+        self.commit_with_reservation(op, None)
+    }
+
+    fn commit_with_reservation(
+        &mut self,
+        op: Operation,
+        reservation: Option<&mut WriteReservation<'_>>,
+    ) -> Result<Outcome> {
         let exchange = matches!(op, Operation::Exchange { .. });
         let result = self.writer.commit_stream(op, |frame| {
-            self.idle_pages
-                .journal
-                .append(frame)
-                .map_err(StageError::Kernel)
+            match reservation {
+                Some(reservation) => reservation.append(frame),
+                None => self.idle_pages.journal.append(frame),
+            }
+            .map_err(StageError::Kernel)
         });
         let outcome = result.map_err(|err| match err {
             StageError::Kernel(error) => error,

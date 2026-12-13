@@ -96,13 +96,15 @@ impl FileOps for WalInode {
         if flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC) {
             return_errno!(Errno::EOPNOTSUPP);
         }
-        self.fs_ref().wal_stage().unwrap().lock().write(
-            self.ino(),
-            self.object,
+        let fs = self.fs_ref();
+        let mut reservation = fs.reserve_wal_write(reader.remain())?;
+        fs.wal_stage().unwrap().lock().write(
+            (self.ino(), self.object),
             &mut self.pages()?.lock(),
             offset,
             flags.contains(StatusFlags::O_APPEND),
             reader,
+            reservation.as_mut(),
         )
     }
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {

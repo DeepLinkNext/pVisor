@@ -628,6 +628,9 @@ back when the WAL root is unavailable.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
 payload. The full session log is capped at 256 MiB, including metadata;
 operations that cannot fit return `ENOSPC` without discarding accepted data.
+Data writes up to 256 KiB wait for transient WAL space before taking the
+stage lock. Reserving space does not add bytes to a checkpoint. Larger
+writes still wait for space under the stage lock to keep syscall ordering.
 `PVISOR_FS_PROFILE=1` reports the total log limit and newly allocated host
 spool bytes (excluding the mapped prefix and retransmissions). The log is
 not compacted while the VM is running.
