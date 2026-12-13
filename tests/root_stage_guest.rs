@@ -167,6 +167,77 @@ fn wait_for(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn wal_pipeline(action: &str) -> io::Result<()> {
+    fs::rename("/rename-source", "/wal-barrier")?;
+    let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
+    wait_for("/readonly/go")?;
+    if action == "transfer" {
+        let mut file = fs::File::create_new("/backpressure")?;
+        let mut accepted = 0;
+        loop {
+            match file.write(&[0x5a; 65536]) {
+                Ok(n) => {
+                    assert_eq!(n, 65536);
+                    accepted += n;
+                    // The mapped prefix plus the bounded transient queue.
+                    assert!(accepted <= 3 << 20);
+                }
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(5));
+                    break;
+                }
+            }
+        }
+        assert!(accepted >= 2 << 20);
+        assert!(
+            !first.is_finished(),
+            "suffix failure completed the earlier sync"
+        );
+        println!("WAL_BACKPRESSURE {accepted}");
+        io::stdout().flush()?;
+        first.join().unwrap()?;
+        file.sync_all()?;
+        println!("WAL_PIPELINE_OK");
+        return Ok(());
+    }
+    let start = Instant::now();
+    // Each writer alone exceeds the transient queue. Each append has one
+    // distinctive record, so the host can check for holes and interleaving.
+    fs::File::create_new("/append")?;
+    let mut workers = Vec::new();
+    for id in 0..2u8 {
+        workers.push(thread::spawn(move || -> io::Result<()> {
+            let mut private = fs::File::create_new(format!("/private-{id}"))?;
+            let mut shared = fs::OpenOptions::new().append(true).open("/append")?;
+            for seq in 0..48u8 {
+                private.write_all(&[id + 1; 65536])?;
+                let record = [id * 48 + seq; 4096];
+                assert_eq!(shared.write(&record)?, record.len());
+            }
+            Ok(())
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    assert!(
+        !first.is_finished(),
+        "sync returned before the host barrier"
+    );
+    println!("WAL_STAGED {}", start.elapsed().as_micros());
+    io::stdout().flush()?;
+    let second = fs::File::open("/append")?.sync_all();
+    let result = first.join().unwrap();
+    if action == "fail" {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+    } else {
+        result?;
+    }
+    second?;
+    println!("WAL_PIPELINE_OK");
+    Ok(())
+}
+
 fn async_writeback() -> io::Result<()> {
     let root = fs::File::open("/")?;
     fs::write("/prior", b"published")?;
@@ -380,6 +451,10 @@ fn main() -> io::Result<()> {
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-pipeline") => {
+            assert!(wal);
+            return wal_pipeline(&std::env::args().nth(2).unwrap());
+        }
         Some("wal-identity") => return wal_identity(wal),
         Some("identity-child") => {
             let file = fs::File::open("/identity")?;

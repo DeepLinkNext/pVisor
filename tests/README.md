@@ -261,6 +261,15 @@ Keep resource budgets, fault oracles and cleanup instructions beside each driver
 - [Daemon/SDK chaos](DAEMON_CHAOS.md)
 - [Compose chaos](COMPOSE_CHAOS.md)
 
+The Linux x86_64 WAL pipeline regression uses a dynamically linked
+`vm_api_case` with the native kernel bundle and the same static guest probe
+as the chaos runner. Run `python3 tests/hardware/root_stage.py pipeline
+target/debug/examples/vm_api_case target/root-stage-probe`. The runner compiles
+a test-only `LD_PRELOAD` shim to hold the first marked `syncfs` after exchange.
+It checks that two writers exceed the transient queue while that barrier is
+blocked, then checks the old prefix, ordered appends, transfer and barrier
+errors, retry, and VMM termination. This does not simulate storage power loss.
+
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):
 

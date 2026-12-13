@@ -116,6 +116,107 @@ def async_writeback(root, binary, env, recover):
                 proc.kill()
 
 
+def pipeline(root, binary):
+    shim = root / "barrier.so"
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", Path(__file__).with_name("root_wal_barrier.c"), "-o", shim],
+        check=True,
+        timeout=30,
+    )
+    tree = root / "context/tree"
+    (tree / "readonly").mkdir()
+    for cpus, action in [(1, "release"), (4, "fail"), (1, "transfer"), (4, "stop")]:
+        stage, control = root / f"stage-{action}", root / f"control-{action}"
+        stage.mkdir()
+        control.mkdir()
+        upper = stage / "upper"
+        output = root / f"out-{action}"
+        fault = root / "fail-append"
+        env = dict(
+            os.environ,
+            LD_PRELOAD=str(shim),
+            PVISOR_GUEST_KERNEL="rust-native",
+            PVISOR_REQUIRE_ROOT_WAL="1",
+            PVISOR_VM_FS_WORKERS="2",
+            TEST_WAL_APPEND_FAULT=str(fault),
+        )
+        args = [
+            binary,
+            "--rootfs",
+            tree,
+            "--stage-workspace",
+            stage,
+            "--readonly",
+            control,
+            "--cpus",
+            str(cpus),
+            "--task-stdio",
+            "--",
+            "/probe",
+            "wal-pipeline",
+            action,
+        ]
+        with (
+            output.open("w") as log,
+            subprocess.Popen(
+                args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+            ) as proc,
+        ):
+
+            def wait_for(ready):
+                deadline = time.monotonic() + 10
+                while not ready():
+                    assert proc.poll() is None, output.read_text()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"WAL pipeline stalled: {output.read_text()}")
+                    time.sleep(0.005)
+
+            try:
+                wait_for((stage / "entered").exists)
+                assert (upper / "wal-barrier").read_bytes() == b"source"
+                assert (upper / ".wh.rename-source").is_file()
+                if action == "transfer":
+                    fault.touch()
+                (control / "go").touch()
+                marker = "WAL_BACKPRESSURE" if action == "transfer" else "WAL_STAGED"
+                wait_for(lambda: marker in output.read_text())
+                assert not (upper / "append").exists()
+                assert not (upper / "private-0").exists()
+                assert not (upper / "backpressure").exists()
+                assert "WAL_PIPELINE_OK" not in output.read_text()
+                if action == "stop":
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    assert (upper / "wal-barrier").read_bytes() == b"source"
+                    assert (upper / ".wh.rename-source").is_file()
+                    assert not (upper / "append").exists()
+                    print("stopped during barrier: prefix intact")
+                    continue
+                if action == "transfer":
+                    fault.unlink()
+                (stage / ("fail" if action == "fail" else "release")).touch()
+                assert proc.wait(timeout=30) == 0, output.read_text()
+            finally:
+                if proc.poll() is None:
+                    (stage / "release").touch()
+                    proc.kill()
+        assert "WAL_PIPELINE_OK" in output.read_text()
+        if action == "transfer":
+            accepted = int(output.read_text().split("WAL_BACKPRESSURE ")[1].split()[0])
+            assert (upper / "backpressure").read_bytes() == b"\x5a" * accepted
+            print(f"transfer failed: retry published {accepted} bytes")
+            continue
+        for index in range(2):
+            assert (upper / f"private-{index}").read_bytes() == bytes([index + 1]) * (3 << 20)
+        data = (upper / "append").read_bytes()
+        records = [data[i : i + 4096] for i in range(0, len(data), 4096)]
+        assert len(records) == 96
+        for writer in range(2):
+            own = [record for record in records if record[0] // 48 == writer]
+            assert own == [bytes([writer * 48 + i]) * 4096 for i in range(48)]
+        print(f"{cpus} vCPU, {action}: {output.read_text().strip()}")
+
+
 def docker_env(root):
     return dict(
         os.environ, PVISOR_DOCKER_HOME=str(root / "store"), PVISOR_IMAGE_STORE=str(root / "images")
@@ -399,7 +500,7 @@ def executor(root, binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("entry", choices=["docker", "executor", "chaos"])
+    parser.add_argument("entry", choices=["docker", "executor", "chaos", "pipeline"])
     parser.add_argument("binary", type=Path)
     parser.add_argument("guest", type=Path)
     parser.add_argument("--seed", type=int, default=266)
@@ -412,7 +513,9 @@ if __name__ == "__main__":
         root = Path(directory)
         setup(root, args.guest)
         binary = args.binary.resolve()
-        if args.entry == "chaos":
+        if args.entry == "pipeline":
+            pipeline(root, binary)
+        elif args.entry == "chaos":
             chaos(root, binary, args.seed, args.rounds, args.waves)
             print(
                 f"chaos: {args.rounds} rounds of {args.waves} verified publications and restart passed"

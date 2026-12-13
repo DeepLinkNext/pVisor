@@ -647,9 +647,19 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the stage and reservation locks.
 
+Each sync seals a complete frame prefix. A single background worker stages
+segments in order; a sync caller publishes only after its prefix has arrived.
+Only one caller can advance the shared cursor and wait for the host barrier at
+a time. Later transfers neither move that cursor nor acknowledge a sync.
+WAL `SYNCFS` uses request lane 0, separate from root `WAL_APPEND` and `WAL_READ`
+on lane 1 when at least two request queues are available. With one queue,
+correctness is unchanged but a host barrier still blocks transport.
+
 Publication failure leaves the prior upper in place. Barrier failure after
 exchange leaves the new upper visible but unacknowledged; retrying the same
-prefix retries the barrier without another exchange. A failed write sync does
+prefix retries the barrier without another exchange. Only the publishing
+caller receives its barrier error; another waiter can retry. A failed
+transfer affects only prefixes beyond the staged end. A failed write sync does
 not roll back staged bytes. A failed final sync fails container completion.
 Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
 worker. An unconfirmed transport request instead stalls the generation; its

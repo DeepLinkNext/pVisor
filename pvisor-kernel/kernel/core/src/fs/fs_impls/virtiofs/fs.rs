@@ -207,7 +207,7 @@ impl VirtioFs {
         let wal = self.wal.get().ok_or(Errno::ENODEV)?;
         // A frame enters the journal only after the operation is prepared.
         // Capture its prefix without waiting for an unrelated writer's stage lock.
-        wal.journal.wait(wal.journal.submit())
+        wal.journal.sync()
     }
 
     pub(super) fn finish_wal_write(

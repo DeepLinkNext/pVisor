@@ -183,7 +183,13 @@ impl FileSystemDevice {
             self.prepare_request(nodeid, operation, data_bufs, complete_fn, credentials)?;
         let waiter = request.waiter().clone();
 
-        let queue = self.select_request_queue(request.nodeid());
+        // WAL_APPEND and WAL_READ use FUSE_ROOT_ID (queue 1 when available).
+        // Keep slow WAL barriers off that lane without changing ordinary SYNCFS.
+        let queue = if wait.is_some() && opcode == FuseOpcode::SyncFs {
+            self.request_queues[0].as_ref()
+        } else {
+            self.select_request_queue(request.nodeid())
+        };
         queue.add_request(request, opcode, deferred, wait)?;
 
         Ok(waiter)

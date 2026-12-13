@@ -44,27 +44,21 @@ fn reserve_transfer(bytes: &mut Vec<u8>, additional: usize) -> Result<()> {
     Ok(())
 }
 
-// Each sealed prefix stays readable in the guest until the worker accepts it.
-struct Segment {
-    bytes: Arc<Vec<u8>>,
-    commit: bool,
-}
-
 #[derive(Default)]
 struct Stream {
     end: usize,
     released: usize,
     published: usize,
-    checkpoint: usize,
     acknowledged: usize,
-    pending: VecDeque<Segment>,
+    // Keep the in-flight segment charged and readable until transfer completes.
+    pending: VecDeque<Arc<Vec<u8>>>,
     tail: Vec<u8>,
     reserved: QueueSpace,
-    running: bool,
+    transferring: bool,
+    publishing: bool,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
-    publish_error: Option<Error>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -86,11 +80,6 @@ impl QueueSpace {
     }
 }
 
-enum Action {
-    Transfer { offset: usize, bytes: Arc<Vec<u8>> },
-    Publish { previous: usize, end: usize },
-}
-
 impl Stream {
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
@@ -98,28 +87,21 @@ impl Stream {
             && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
     }
 
-    fn seal(&mut self, commit: bool) {
+    fn seal(&mut self) {
         if !self.tail.is_empty() {
-            self.pending.push_back(Segment {
-                bytes: Arc::new(core::mem::take(&mut self.tail)),
-                commit,
-            });
+            self.pending
+                .push_back(Arc::new(core::mem::take(&mut self.tail)));
         }
     }
 
-    fn next(&self) -> Option<Action> {
-        if self.checkpoint > self.acknowledged && self.publish_error.is_none() {
-            Some(Action::Publish {
-                previous: self.published,
-                end: self.checkpoint,
-            })
-        } else if self.transfer_error.is_none() {
-            self.pending.front().map(|segment| Action::Transfer {
-                offset: self.released,
-                bytes: segment.bytes.clone(),
-            })
+    fn publication_ready(&self, end: usize) -> Option<Result<()>> {
+        if end <= self.acknowledged {
+            Some(Ok(()))
+        } else if end > self.released {
+            // A later transfer failure cannot invalidate a staged prefix.
+            self.transfer_error.map(Err)
         } else {
-            None
+            (!self.publishing).then_some(Ok(()))
         }
     }
 }
@@ -211,7 +193,7 @@ impl Journal {
         s.tail.extend_from_slice(prefix);
         if !suffix.is_empty() {
             next.extend_from_slice(suffix);
-            s.seal(false);
+            s.seal();
             s.tail = next;
             self.start(s);
         }
@@ -219,25 +201,38 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn submit(self: &Arc<Self>) -> usize {
+    pub(super) fn sync(self: &Arc<Self>) -> Result<()> {
         let mut s = self.stream.lock();
-        s.seal(true);
+        let end = s.end;
+        s.seal();
         s.submissions = s.submissions.wrapping_add(1);
         s.transfer_error = None;
-        s.publish_error = None;
         self.start(&mut s);
-        s.end
-    }
+        drop(s);
 
-    pub(super) fn wait(&self, end: usize) -> Result<()> {
-        self.wait_for(|| {
+        // The caller owns the barrier, leaving the work queue free to stage
+        // later segments even on a single vCPU. Only one cursor may be in flight.
+        let mut s = self.wait_for(|| {
             let s = self.stream.lock();
-            if s.acknowledged >= end {
-                Some(Ok(()))
-            } else {
-                s.publish_error.or(s.transfer_error).map(Err)
-            }
-        })
+            s.publication_ready(end).map(|result| result.map(|()| s))
+        })?;
+        if end <= s.acknowledged {
+            return Ok(());
+        }
+        s.publishing = true;
+        let previous = s.published;
+        // A failed barrier may have left a newer cursor visible. Never rewind it.
+        let target = end.max(previous);
+        drop(s);
+        let result = self.publish(previous, target);
+        let mut s = self.stream.lock();
+        if result.is_ok() {
+            s.acknowledged = target;
+        }
+        s.publishing = false;
+        drop(s);
+        self.progress.wake_all();
+        result
     }
 
     fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<Result<T>>) -> Result<T> {
@@ -288,57 +283,44 @@ impl Journal {
     }
 
     fn start(self: &Arc<Self>, s: &mut Stream) {
-        if s.running || self.stalled.load(Ordering::Acquire) || s.next().is_none() {
+        if s.transferring
+            || self.stalled.load(Ordering::Acquire)
+            || s.pending.is_empty()
+            || s.transfer_error.is_some()
+        {
             return;
         }
-        s.running = true;
+        s.transferring = true;
         let journal = self.clone();
         work_queue::submit_work_func(move || journal.run(), WorkPriority::Normal);
     }
 
     fn run(&self) {
         loop {
-            let (action, submission) = {
+            let (offset, bytes, submission) = {
                 let mut s = self.stream.lock();
-                if self.stalled.load(Ordering::Acquire) {
-                    s.running = false;
+                if self.stalled.load(Ordering::Acquire) || s.transfer_error.is_some() {
+                    s.transferring = false;
                     return;
                 }
-                let Some(action) = s.next() else {
-                    s.running = false;
+                let Some(bytes) = s.pending.front() else {
+                    s.transferring = false;
                     return;
                 };
-                (action, s.submissions)
+                (s.released, bytes.clone(), s.submissions)
             };
-            match action {
-                Action::Transfer { offset, bytes } => {
-                    let result = self.transfer(offset, &bytes);
-                    let mut s = self.stream.lock();
-                    match result {
-                        Ok(()) => {
-                            let segment = s.pending.pop_front().unwrap();
-                            s.released = offset + bytes.len();
-                            if segment.commit {
-                                s.checkpoint = s.released;
-                            }
-                        }
-                        Err(err) if s.submissions == submission => s.transfer_error = Some(err),
-                        Err(_) => {}
-                    }
-                    self.progress.wake_all();
+            let result = self.transfer(offset, &bytes);
+            let mut s = self.stream.lock();
+            match result {
+                Ok(()) => {
+                    s.pending.pop_front();
+                    s.released = offset + bytes.len();
                 }
-                Action::Publish { previous, end } => {
-                    let result = self.publish(previous, end);
-                    let mut s = self.stream.lock();
-                    match result {
-                        Ok(()) => s.acknowledged = end,
-                        Err(err) if s.submissions == submission => s.publish_error = Some(err),
-                        Err(_) => {}
-                    }
-                    // A failed exchange must not stop staging later segments.
-                    self.progress.wake_all();
-                }
+                Err(err) if s.submissions == submission => s.transfer_error = Some(err),
+                Err(_) => {}
             }
+            drop(s);
+            self.progress.wake_all();
         }
     }
 
@@ -383,7 +365,7 @@ impl Journal {
             for bytes in s
                 .pending
                 .iter()
-                .map(|seg| seg.bytes.as_slice())
+                .map(|seg| seg.as_slice())
                 .chain(core::iter::once(s.tail.as_slice()))
             {
                 let from = offset.max(base);
@@ -481,7 +463,7 @@ mod reservation_tests {
         };
         for seal in [false, true] {
             if seal {
-                s.seal(true);
+                s.seal();
             }
             assert!(s.has_space(fits));
             assert!(!s.has_space(too_many));
