@@ -23,17 +23,22 @@ pub use self::guard::{DisabledPreemptGuard, disable_preempt};
 pub fn halt_cpu() {
     crate::task::atomic_mode::might_sleep();
 
+    let preempt = disable_preempt();
     let irq_guard = crate::irq::disable_local();
 
-    if cpu_local::need_preempt() {
-        drop(irq_guard);
-    } else {
+    if !cpu_local::need_preempt()
+        && let Some(halted) = crate::sync::try_halt_cpu(&irq_guard)
+    {
         core::mem::forget(irq_guard);
         // IRQs were previously enabled (checked by `might_sleep`). So we can re-enable them now.
         crate::arch::irq::enable_local_and_halt();
+        drop(halted);
+    } else {
+        drop(irq_guard);
     }
 
-    super::scheduler::might_preempt();
+    drop(preempt);
+    finish_idle();
 }
 
 /// Waits in the idle task with a one-shot timer, restoring the compatibility
@@ -71,6 +76,9 @@ pub fn halt_cpu_until(
         crate::timer::enable_idle_clock();
         let start = crate::timer::Jiffies::elapsed().as_u64();
         loop {
+            let Some(halted) = crate::sync::try_halt_cpu(&irq) else {
+                break;
+            };
             let (local_delay, offer_delay) = prepare();
             assert!(
                 local_delay
@@ -86,6 +94,7 @@ pub fn halt_cpu_until(
             core::mem::forget(irq);
             crate::arch::irq::enable_local_and_halt();
             irq = crate::irq::disable_local();
+            drop(halted);
             if !event_timer || cpu_local::need_preempt() {
                 break;
             }
@@ -98,5 +107,11 @@ pub fn halt_cpu_until(
     }
     drop(irq);
     drop(preempt);
+    finish_idle();
+}
+
+fn finish_idle() {
+    // SAFETY: The idle wait checked sleepable context and dropped its guards.
+    unsafe { crate::sync::finish_grace_period() };
     super::scheduler::might_preempt();
 }

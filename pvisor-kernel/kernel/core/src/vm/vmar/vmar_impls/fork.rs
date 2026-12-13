@@ -22,7 +22,9 @@ impl Vmar {
         let new_vmar = VmarHandle::new(ProcessVm::fork_from(&vmar.process_vm, &heap_guard));
 
         {
-            let inner = vmar.inner.read();
+            // Keep parent faults from copying a frame while a sibling CPU can
+            // still write it through a stale writable TLB entry.
+            let inner = vmar.inner.write();
             let mut new_inner = new_vmar.inner.write();
 
             let mut rss_delta = RssDelta::new(&new_vmar);
@@ -54,9 +56,8 @@ impl Vmar {
                 let num_copied =
                     cow_copy_pt(&mut cur_cursor, &mut new_cursor, vm_mapping.map_size());
 
-                // We need to ensure that no writes can be performed to COW
-                // pages only after `fork()` returns. So we can perform a full
-                // TLB flush only when handling the last mapping.
+                // The child is not runnable and parent faults are excluded.
+                // Shoot down stale writes before either can copy the shared frames.
                 if remaining == 0 {
                     cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
                     cur_cursor.flusher().dispatch_tlb_flush();

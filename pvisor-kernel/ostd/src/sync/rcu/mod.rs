@@ -539,6 +539,31 @@ pub(crate) unsafe fn finish_grace_period() {
     }
 }
 
+/// Registers a CPU about to halt, or asks it to report a pending grace period first.
+/// The caller must keep preemption disabled through the halt and guard drop.
+pub(crate) fn try_halt_cpu(irq: &crate::irq::DisabledLocalIrqGuard) -> Option<RcuIdleHalt> {
+    use crate::cpu::PinCurrentCpu;
+
+    if crate::cpu::num_cpus() == 1 {
+        return Some(RcuIdleHalt(None));
+    }
+    let monitor = RCU_MONITOR.get().unwrap();
+    let cpu = irq.current_cpu();
+    monitor
+        .try_register_halt(cpu)
+        .then(|| RcuIdleHalt(Some(cpu)))
+}
+
+pub(crate) struct RcuIdleHalt(Option<crate::cpu::CpuId>);
+
+impl Drop for RcuIdleHalt {
+    fn drop(&mut self) {
+        if let Some(cpu) = self.0 {
+            RCU_MONITOR.get().unwrap().unregister_halt(cpu);
+        }
+    }
+}
+
 static RCU_MONITOR: Once<RcuMonitor> = Once::new();
 
 pub(super) fn init() {

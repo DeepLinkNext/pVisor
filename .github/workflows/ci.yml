@@ -484,6 +484,8 @@ jobs:
               ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
               ("set_tid_address", "2", [], b"SET_TID_ADDRESS_OK"),
               ("clone3_contract", "2", [], b"CLONE3_CONTRACT_OK"),
+              ("fork_cow", "4", [], b"FORK_COW_OK"),
+              ("rcu_idle", "2", [], b"RCU_IDLE_OK"),
               ("cpu_runtime", "1", ["ordinary"], b"CPU_RUNTIME_OK"),
               ("tmpfs_copy_cursor", "1", [], b"TMPFS_COPY_CURSOR_OK"),
           ):

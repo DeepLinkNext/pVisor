@@ -833,6 +833,11 @@ changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
 
+The Linux/KVM probes `tests/fork_cow.c` and `tests/rcu_idle.c` check
+parent/child private writes with active sibling threads and anonymous memory
+reclamation while another vCPU stays idle. A new RCU grace period wakes
+halted x86 vCPUs to report from task context, not from the interrupt handler.
+
 On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
 and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the
 configured CPU count at both sizes. With admission bypassed
