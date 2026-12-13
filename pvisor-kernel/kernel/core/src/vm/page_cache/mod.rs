@@ -105,6 +105,7 @@ use core::{ops::Range, sync::atomic::Ordering};
 use align_ext::AlignExt;
 use io_util::batch::IoBatch;
 use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
+use smallvec::SmallVec;
 
 use crate::prelude::*;
 
@@ -304,7 +305,8 @@ impl PageCache {
     ) -> Result<impl FnOnce(&[u8]) + '_> {
         let first = range.start / PAGE_SIZE;
         let indices = first..range.end.div_ceil(PAGE_SIZE);
-        let mut frames = Vec::new();
+        // An unaligned 16 KiB WAL chunk touches at most five 4 KiB pages.
+        let mut frames = SmallVec::<[CachePage; 5]>::new();
         frames
             .try_reserve_exact(indices.len())
             .map_err(|_| Error::new(Errno::ENOMEM))?;
@@ -319,7 +321,7 @@ impl PageCache {
                 let existing = self.0.pages.lock().load(idx as u64).map(|p| p.clone());
                 match existing {
                     Some(page) => page,
-                    None if self.0.backend.is_some() && start < old_size => {
+                    None if self.0.backend.is_some() && range.start <= start => {
                         CachePage::alloc_uninit()?
                     }
                     None => CachePage::alloc_zero()?,
@@ -347,7 +349,12 @@ impl PageCache {
                 page.writer()
                     .skip(range.start.saturating_sub(start))
                     .write(&mut reader);
-                if range.end < start + PAGE_SIZE && range.end >= old_size {
+                // Private mappings cannot dirty the cache. Fill and truncate
+                // already zero the EOF tail of initialized journal pages.
+                if range.end < start + PAGE_SIZE
+                    && range.end >= old_size
+                    && (!journal_backed || page.state().is_uninit())
+                {
                     let tail = range.end - start;
                     page.writer().skip(tail).fill_zeros(PAGE_SIZE - tail);
                 }

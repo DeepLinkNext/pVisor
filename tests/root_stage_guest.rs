@@ -180,6 +180,36 @@ fn async_writeback() -> io::Result<()> {
     fs::write("/final", b"without explicit syncfs")
 }
 
+fn check_wal_tail() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    let path = "/wal-tail";
+    let mut file = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    for _ in 0..65 {
+        file.write_all(&[0x53; 64])?;
+    }
+    file.set_len((2 * PAGE) as u64)?;
+    let mut expected = vec![0; 2 * PAGE];
+    expected[..65 * 64].fill(0x53);
+    assert!(fs::read(path)? == expected, "nonzero append tail");
+    file.set_len(73)?;
+    file.write_all_at(&[0x37; 16 * 1024], 97)?;
+    file.write_all_at(b"!", (6 * PAGE + 7) as u64)?;
+    file.set_len((7 * PAGE) as u64)?;
+    expected.truncate(73);
+    expected.resize(7 * PAGE, 0);
+    expected[97..97 + 16 * 1024].fill(0x37);
+    expected[6 * PAGE + 7] = b'!';
+    assert!(
+        fs::read(path)? == expected,
+        "WAL tail or sparse hole mismatch"
+    );
+    fs::remove_file(path)
+}
+
 fn read_wal_cache(mib: usize) -> io::Result<()> {
     const BLOCK: usize = 4096;
     let blocks = mib * 1024 * 1024 / BLOCK;
@@ -269,6 +299,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     assert!(wal, "fresh RNGK root stage did not enable WAL");
+    check_wal_tail()?;
     for dir in ["/deleted", "/recreated"] {
         assert_children(dir, &["last"])?;
         let last = Path::new(dir).join("last");
