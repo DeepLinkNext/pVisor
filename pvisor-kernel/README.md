@@ -294,6 +294,18 @@ reclaimable clean file pages, independent of the WAL transfer window. Evicted
 pages can be reconstructed from the lower and the journal. This budget does
 not change file synchronization or host publication.
 
+For the WAL root's pinned lower, OverlayFS reuses lookup attributes while
+checking whiteouts. A nonempty, single-link regular file from a single lower
+can store its projected inode number in the merged directory snapshot.
+Resuming an invalidated snapshot retains its cookies and resolves projected
+identities again. Upper entries, hard links and mutable layers keep their
+ordinary identity rules.
+
+When an internal scan of that lower fits in one nonempty `READDIR` page,
+the mount remembers the last such directory in its request scope and avoids
+opening a new `READINDEX` window there. Wider scans and unscanned directories
+retain demand-based admission. This hint neither caches names nor changes TTLs.
+
 ### Immutable lower data in the Rust guest
 
 Linux-hosted Rust guests automatically use the

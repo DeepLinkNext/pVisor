@@ -574,7 +574,8 @@ impl DirDentry<'_> {
         self.lookup_child_observed(name, None).map(|(dentry, _)| dentry)
     }
 
-    pub(super) fn lookup_child_observed(
+    /// The optional metadata belongs to this lookup only, not a new cache lifetime.
+    pub(in crate::fs) fn lookup_child_observed(
         &self,
         name: &str,
         mount: Option<&super::Mount>,

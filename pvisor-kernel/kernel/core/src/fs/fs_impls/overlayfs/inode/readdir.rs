@@ -6,9 +6,8 @@
 //! bottom-up merge over the layers `lookup` already materialized. The snapshot lives in the
 //! directory's transaction-lock payload, which holds `None` while no current snapshot exists;
 //! a mutation that changes the visible name set clears that payload, so the next read merges
-//! again. Nothing here resolves a child's identity or re-reads opaqueness: a layer's own
-//! enumeration answer supplies each entry's type and inode number, and the layer list is taken
-//! exactly as `lookup` built it.
+//! again. A stable lower file can supply its projected identity during the whiteout probe.
+//! Other deferred identities are resolved while emitting.
 //!
 //! ## Cookies
 //!
@@ -18,9 +17,11 @@
 //! inode number `0` in the snapshot and is resolved while emitting, through the same lookup that
 //! `stat` uses. The two dot names are not entries here: cookies `1` and `2` are reserved for them.
 
-use hashbrown::HashMap;
+use core::hash::BuildHasher;
 
-use super::{OverlayInode, xattr::OverlayXattrType};
+use hashbrown::{HashTable, hash_map::DefaultHashBuilder};
+
+use super::{OverlayInode, RealObject, xattr::OverlayXattrType};
 use crate::{
     fs::{
         file::InodeType,
@@ -143,18 +144,20 @@ impl OverlayInode {
         };
 
         let mut entries: Vec<ReaddirEntry> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut index = HashTable::new();
+        let hasher = DefaultHashBuilder::default();
         // Bottom-up: the lowers run lowest first, and the upper folds in last so that it wins.
         let layers = self.lowers.iter().rev().chain(self.upper.get());
         for layer in layers {
             let layer_index = layer.layer_index();
-            let mut layer_entries = read_layer_entries(layer.dentry(), layer_index)?;
-            for entry in &mut layer_entries {
-                if defer_all || (layer_index == 0 && dir_is_impure) {
-                    entry.overlay_ino = 0;
-                }
-            }
-            fold_layer_entries(&mut entries, &mut index, layer_entries);
+            let dir = layer.dentry().as_dir_dentry_or_err()?;
+            dir.inode().read_all_dirents(&mut LayerEntryVisitor {
+                layer_index,
+                defer_ino: defer_all || (layer_index == 0 && dir_is_impure),
+                entries: &mut entries,
+                index: &mut index,
+                hasher: &hasher,
+            })?;
         }
         drop(index);
         self.resolve_entry_whiteouts(&mut entries)?;
@@ -167,19 +170,43 @@ impl OverlayInode {
     /// Probes each position's winner for whiteout form, so emit can suppress it in place.
     fn resolve_entry_whiteouts(&self, entries: &mut [ReaddirEntry]) -> Result<()> {
         let fs = self.fs_arc();
+        let stable_lower = matches!(self.lowers.as_slice(), [lower]
+            if lower.real_inode().fs().has_stable_namespace());
         for entry in entries {
             // Only these two forms can carry a whiteout here, so every other type skips the probe.
             if !matches!(entry.type_, InodeType::CharDevice | InodeType::File) {
                 continue;
             }
             let layer_dir = self.layer_dir(entry.layer_index)?;
-            let child = match layer_dir.as_dir_dentry_or_err()?.lookup_child(&entry.name) {
+            let (child, observed) = match layer_dir
+                .as_dir_dentry_or_err()?
+                .lookup_child_observed(&entry.name, None)
+            {
                 Ok(child) => child,
                 // A name the layer no longer holds is no whiteout; the merge owns that verdict.
                 Err(err) if err.error() == Errno::ENOENT => continue,
                 Err(err) => return Err(err),
             };
-            entry.is_whiteout = fs.is_whiteout(&child)?;
+            if entry.layer_index == 0 || !stable_lower {
+                entry.is_whiteout = fs.is_whiteout(&child)?;
+                continue;
+            }
+            let metadata = match observed {
+                Some(metadata) => metadata,
+                None => child.inode().metadata()?,
+            };
+            entry.is_whiteout = fs.is_whiteout_with_metadata(&child, &metadata)?;
+            // A lower-only file projects without an origin lookup or directory allocation.
+            if entry.overlay_ino == 0
+                && entry.type_ == InodeType::File
+                && metadata.type_ == InodeType::File
+                && metadata.size != 0
+                && metadata.nr_hard_links == 1
+            {
+                let real = RealObject::new_lower(entry.layer_index, child);
+                let id = fs.identity().real_id_of(&real);
+                entry.overlay_ino = fs.identity().project(id, false).ino;
+            }
         }
         Ok(())
     }
@@ -224,58 +251,35 @@ impl OverlayInode {
     }
 }
 
-/// Collects one layer's enumeration answer into candidates; collecting itself never fails.
-struct LayerEntryVisitor {
+/// The index stores positions, not a second copy of each name.
+struct LayerEntryVisitor<'a> {
     layer_index: usize,
-    entries: Vec<ReaddirEntry>,
+    defer_ino: bool,
+    entries: &'a mut Vec<ReaddirEntry>,
+    index: &'a mut HashTable<usize>,
+    hasher: &'a DefaultHashBuilder,
 }
 
-impl DirentVisitor for LayerEntryVisitor {
+impl DirentVisitor for LayerEntryVisitor<'_> {
     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, _offset: usize) -> Result<()> {
-        // A vanished name is the merge's business, not an error here: some layers swallow them.
-        self.entries
-            .push(ReaddirEntry::new(name, type_, self.layer_index, ino));
-        Ok(())
-    }
-}
-
-/// Reads one layer directory to exhaustion into candidates, in that layer's own order.
-fn read_layer_entries(layer_dir: &Arc<Dentry>, layer_index: usize) -> Result<Vec<ReaddirEntry>> {
-    let dir = layer_dir.as_dir_dentry_or_err()?;
-    let mut visitor = LayerEntryVisitor {
-        layer_index,
-        entries: Vec::new(),
-    };
-    dir.inode().read_all_dirents(&mut visitor)?;
-    // The two dot names are positions of their own, not entries any layer can contribute.
-    let mut entries = visitor.entries;
-    entries.retain(|entry| !is_dot_or_dotdot(&entry.name));
-    Ok(entries)
-}
-
-/// Folds one layer's candidates into the accumulator, applying the merge order.
-///
-/// A name is answered by the highest layer that holds it.
-fn fold_layer_entries(
-    entries: &mut Vec<ReaddirEntry>,
-    index: &mut HashMap<String, usize>,
-    layer: Vec<ReaddirEntry>,
-) {
-    for source in layer {
-        let position = if let Some(position) = index.get(source.name()).copied() {
-            position
+        if is_dot_or_dotdot(name) {
+            return Ok(());
+        }
+        let ino = if self.defer_ino { 0 } else { ino };
+        let hash = self.hasher.hash_one(name);
+        let entries = &mut *self.entries;
+        if let Some(&position) = self.index.find(hash, |&i| entries[i].name() == name) {
+            // A higher layer replaces the winner without changing its cookie.
+            let entry = &mut entries[position];
+            entry.type_ = type_;
+            entry.layer_index = self.layer_index;
+            entry.overlay_ino = ino;
         } else {
             let position = entries.len();
-            // The folding step completes this candidate before any read; `usize::MAX` fails closed.
-            entries.push(ReaddirEntry::new(
-                source.name(),
-                InodeType::Unknown,
-                usize::MAX,
-                0,
-            ));
-            index.insert(String::from(source.name()), position);
-            position
-        };
-        entries[position] = source;
+            entries.push(ReaddirEntry::new(name, type_, self.layer_index, ino));
+            self.index
+                .insert_unique(hash, position, |&i| self.hasher.hash_one(entries[i].name()));
+        }
+        Ok(())
     }
 }

@@ -14,7 +14,7 @@ use device_id::DeviceId;
 use super::{
     data_object::LowerObjects,
     dir_index::DirIndex,
-    image_index::ImageIndex,
+    image_index::{self, ImageIndex},
     inode::{InodeCache, VirtioFsInode},
     wal_stage::{self, WalStage},
     wal_stream::{Journal, WriteReservation},
@@ -87,6 +87,7 @@ pub(super) struct VirtioFs {
     sb: SuperBlock,
     root: Arc<VirtioFsInode>,
     image: Option<ImageIndex>,
+    stable_lower: bool,
     tag: String,
     session: Arc<FuseSession>,
     dir_index: DirIndex,
@@ -130,6 +131,8 @@ impl PendingForgets {
 impl VirtioFs {
     fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
         let image = ImageIndex::mount(&tag)?;
+        // Only the WAL root's private lower is pinned by the stage owner.
+        let stable_lower = tag == image_index::TAG && wal_stage::config().is_some();
         let wal_config = (tag == wal_stage::TAG).then(wal_stage::config).flatten();
         let session = FuseSession::new(device, wal_config.is_some())
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
@@ -179,6 +182,7 @@ impl VirtioFs {
                 sb,
                 root,
                 image,
+                stable_lower,
                 tag,
                 dir_index: DirIndex::new(session.clone()),
                 session,
@@ -316,6 +320,10 @@ impl FileSystem for VirtioFs {
 
     fn source(&self) -> Option<&str> {
         Some(&self.tag)
+    }
+
+    fn has_stable_namespace(&self) -> bool {
+        self.stable_lower
     }
 
     fn sync(&self) -> Result<()> {

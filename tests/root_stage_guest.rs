@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{FileExt, PermissionsExt},
+        unix::fs::{DirEntryExt, FileExt, MetadataExt, PermissionsExt},
     },
     path::Path,
     thread,
@@ -300,6 +300,28 @@ fn main() -> io::Result<()> {
     }
     assert!(wal, "fresh RNGK root stage did not enable WAL");
     check_wal_tail()?;
+    for entry in fs::read_dir("/wide")? {
+        let entry = entry?;
+        assert_eq!(entry.ino(), fs::symlink_metadata(entry.path())?.ino());
+    }
+    let shadow = "/wide/entry-120";
+    fs::remove_file(shadow)?;
+    let mut visible = names.clone();
+    visible.remove(120);
+    assert_children("/wide", &visible)?;
+    fs::create_dir(shadow)?;
+    assert_children("/wide", &names)?;
+    let winner = fs::read_dir("/wide")?
+        .find_map(|entry| match entry {
+            Ok(entry) if entry.file_name() == "entry-120" => Some(entry.file_type()),
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .expect("missing upper entry")?;
+    assert!(winner.is_dir());
+    fs::remove_dir(shadow)?;
+    fs::write(shadow, b"120")?;
+    assert_children("/wide", &names)?;
     for dir in ["/deleted", "/recreated"] {
         assert_children(dir, &["last"])?;
         let last = Path::new(dir).join("last");
