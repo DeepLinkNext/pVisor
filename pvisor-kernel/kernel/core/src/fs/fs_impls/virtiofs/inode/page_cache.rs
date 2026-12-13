@@ -266,7 +266,7 @@ struct PreparedWritePage {
 }
 
 impl PreparedWritePage {
-    fn start_writeback(self) -> (CachePage, FuseRequestBuf) {
+    fn start_writeback(mut self) -> (CachePage, FuseRequestBuf) {
         self.locked_page.set_writing_back();
 
         (self.locked_page.unlock(), self.data_buf)
@@ -429,10 +429,6 @@ fn prepare_write_page(
     file_size: usize,
     session: &FuseSession,
 ) -> Result<PreparedWritePage> {
-    // The completion callback clears the writeback flag without taking the
-    // page lock, so it is safe to wait while retaining this guard.
-    locked_page.wait_until_finish_writing_back();
-
     let writeback_len = PAGE_SIZE.min(file_size - page_start);
     let data_buf = session.alloc_write_buf(writeback_len)?;
     let mut page_reader = locked_page.reader();
@@ -494,14 +490,9 @@ fn submit_write_chunk(
     );
 
     let complete_fn = move |status| {
-        // FIXME: Handle short FUSE writeback by invalidating or retrying unwritten
-        // page contents. For now, continue with the usual writeback completion.
-        if let FuseCompletion::MalformedResponse | FuseCompletion::RemoteError(_) = status {
-            ostd::error!("virtiofs writeback failed; page data may be lost");
-        }
-
+        let success = matches!(status, FuseCompletion::Complete(_));
         for page in completion_pages.iter() {
-            page.clear_writing_back();
+            page.complete_writeback(success);
         }
 
         // Keep the handle alive until the request completes or until the
@@ -515,10 +506,8 @@ fn submit_write_chunk(
             Ok(())
         }
         Err(err) => {
-            for page in pages.iter().cloned() {
-                let locked_page = page.lock();
-                locked_page.set_dirty();
-                locked_page.clear_writing_back();
+            for page in pages.iter() {
+                page.complete_writeback(false);
             }
             Err(err.into())
         }

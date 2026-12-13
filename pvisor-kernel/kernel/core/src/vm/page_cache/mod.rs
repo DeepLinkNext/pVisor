@@ -489,6 +489,10 @@ pub(crate) trait PageCacheBackend: Sync + Send {
 
     /// Writes a page to the backend asynchronously.
     ///
+    /// The locked page is prepared for writeback. If preparation fails,
+    /// dropping the guard restores dirty state. After handing off writeback,
+    /// the backend must complete it without taking the page or reverse-map lock.
+    ///
     /// If the caller tries to pass an index that exceeds the size of the
     /// underlying backend (e.g., the file size), this method should fail with
     /// `EINVAL`. Note that this cannot happen until we support concurrent file

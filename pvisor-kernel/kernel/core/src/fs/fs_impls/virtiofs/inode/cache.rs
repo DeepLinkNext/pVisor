@@ -22,6 +22,16 @@ impl InodeCache {
         Self { inodes }
     }
 
+    /// Pins the live inodes without retaining the cache lock during writeback.
+    pub(in virtiofs) fn live_inodes(&self) -> Result<Vec<Arc<VirtioFsInode>>> {
+        let inodes = self.inodes.read();
+        let mut live = Vec::new();
+        live.try_reserve_exact(inodes.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        live.extend(inodes.values().filter_map(Weak::upgrade));
+        Ok(live)
+    }
+
     pub(in virtiofs) fn try_get_image_inode(
         &self,
         node: FuseNodeId,

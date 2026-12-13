@@ -581,6 +581,10 @@ The second probe warms two pages through a reader, changes neighboring bytes
 on the host, then issues a short write and a failing write on a guest writer.
 The host checks the accepted prefix, untouched neighbors and length **before**
 the guest calls `fsync` and again after exit.
+Pass `--mapped` to the same runner to check shared mappings. It verifies the
+exact short-write prefix, errors from both `fsync` and `syncfs`, retry after
+restoring the host write limit, and the host contents before closing the
+dirty mapping.
 
 On virtio-fs, buffered reads alone use a private clean page cache. A write
 evicts overlapping pages under the inode lock and sends only the caller's
@@ -605,9 +609,10 @@ without extending that deadline. A mode change refreshes or invalidates the
 cached result; an expired result and files with set-ID bits keep the normal
 privilege checks.
 
-On ordinary virtio-fs mounts, `syncfs` sends `FUSE_SYNCFS` and propagates backend
-errors to the caller and the guest supervisor's exit check. A legacy server's
-`ENOSYS` is not a durable-stage acknowledgement.
+On ordinary virtio-fs mounts, `syncfs` flushes exposed page caches before
+sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
+keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
+host acknowledgement.
 
 On an RNGK WAL root, `fsync`, `fdatasync` and `syncfs` wait for publication of
 the ordered prefix and the host backing-filesystem barrier. PID 1 uses the

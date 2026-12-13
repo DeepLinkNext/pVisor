@@ -955,7 +955,7 @@ impl PageSelection {
             PageSelection::Flush if state.is_dirty() => true,
             PageSelection::Flush if state.is_uninit() => false,
             PageSelection::Flush if let Some(locked_page) = page.try_lock_guard() => {
-                locked_page.is_writing_back()
+                locked_page.is_writing_back() || locked_page.state().is_dirty()
             }
             // We need to wait for all the pages that are being written back to finish before
             // returning from `flush()`. But we don't know whether this page is being writing back
@@ -986,18 +986,12 @@ impl<'a> BackedVmo<'a> {
         // lock. Either the mapped item will be freezed below or the page fault handler will see the
         // page as up to date and be blocked on the page lock.
         let mut locked_dirty_pages = Vec::new();
-        let mut maybe_writing_back_pages = Vec::new();
         for (idx, page) in pages_to_flush {
-            if !page.state().is_dirty() {
-                maybe_writing_back_pages.push(page);
-                continue;
-            }
-            let locked_page = page.lock();
+            let mut locked_page = page.lock();
+            locked_page.wait_until_finish_writing_back();
             if locked_page.state().is_dirty() {
-                locked_page.set_up_to_date();
+                locked_page.prepare_writeback();
                 locked_dirty_pages.push((idx, locked_page));
-            } else if locked_page.is_writing_back() {
-                maybe_writing_back_pages.push(locked_page.unlock());
             }
         }
 
@@ -1014,8 +1008,13 @@ impl<'a> BackedVmo<'a> {
             // Single page in one run.
             if locked_page_run.len() == 1 {
                 let (idx, locked_page) = &mut locked_page_run[0];
-                self.backend
-                    .write_page_async(*idx, locked_page.detach(), &mut io_batch)?;
+                if let Err(err) =
+                    self.backend
+                        .write_page_async(*idx, locked_page.detach(), &mut io_batch)
+                {
+                    let _ = io_batch.wait_all();
+                    return Err(err);
+                }
                 continue;
             }
 
@@ -1026,20 +1025,11 @@ impl<'a> BackedVmo<'a> {
                 .map(|(_, locked_page)| locked_page.detach());
             let pages = PageRun::new(start_idx, &mut locked_pages);
             if let Err(err) = self.backend.write_pages_async(pages, &mut io_batch) {
-                for locked_page in locked_pages {
-                    locked_page.set_dirty();
-                }
                 let _ = io_batch.wait_all();
                 return Err(err);
             }
         }
         io_batch.wait_all()?;
-
-        for page in maybe_writing_back_pages {
-            let locked_page = page.lock();
-            locked_page.wait_until_finish_writing_back();
-        }
-
         Ok(())
     }
 
@@ -1069,6 +1059,7 @@ impl<'a> BackedVmo<'a> {
             .into_iter()
             .filter_map(|(idx, page)| {
                 let locked_page = page.lock();
+                locked_page.wait_until_finish_writing_back();
                 if !locked_page.state().is_up_to_date() {
                     return None;
                 }
@@ -1087,7 +1078,6 @@ impl<'a> BackedVmo<'a> {
         drop(locked_rmap);
 
         for (idx, page) in locked_up_to_date_pages {
-            page.wait_until_finish_writing_back();
             let mut locked_pages = self.pages.lock();
             let mut cursor_mut = locked_pages.cursor_mut(idx as u64);
             let removed_page = cursor_mut.remove();

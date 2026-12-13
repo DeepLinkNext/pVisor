@@ -138,15 +138,17 @@ pub(crate) trait CachePageExt: Sized {
     /// be called while holding a spinlock or with interrupts disabled.
     fn ensure_init(&self, init_fn: impl FnOnce(LockedCachePage) -> Result<()>) -> Result<()>;
 
-    /// Clears writeback state for a page whose writeback has completed or was canceled.
+    /// Finishes writeback, retaining dirty data if the backend did not acknowledge the page.
     ///
     /// Callers must invoke this method only to finish a writeback operation
     /// previously started with [`LockedCachePage::set_writing_back`], either
     /// from its completion callback or while handling submission failure.
-    fn clear_writing_back(&self) {
-        self.metadata()
-            .is_writing_back
-            .store(false, Ordering::Release);
+    fn complete_writeback(&self, success: bool) {
+        let metadata = self.metadata();
+        if !success {
+            metadata.state.store(PageState::Dirty, Ordering::Release);
+        }
+        metadata.is_writing_back.store(false, Ordering::Release);
         self.wait_queue().wake_all();
     }
 
@@ -248,6 +250,7 @@ impl CachePageExt for CachePage {
 pub(crate) struct LockedCachePage<PageRef: Borrow<CachePage> = CachePage> {
     page: Option<PageRef>,
     wait_queue: &'static WaitQueue,
+    restore_dirty_on_unlock: bool,
 }
 
 /// A borrowed guard for a locked cache page.
@@ -266,6 +269,7 @@ impl<PageRef: Borrow<CachePage>> LockedCachePage<PageRef> {
         Self {
             page: Some(page),
             wait_queue,
+            restore_dirty_on_unlock: false,
         }
     }
 
@@ -304,12 +308,19 @@ impl<PageRef: Borrow<CachePage>> LockedCachePage<PageRef> {
             .store(PageState::Evicted, Ordering::Release);
     }
 
-    /// Sets the writing back flag of the page, indicating that the page
-    /// is in-flight to storage.
-    pub(crate) fn set_writing_back(&self) {
+    /// Stops new writes before freezing writable mappings. Restore dirty state
+    /// if the guard is released without handing the page off for writeback.
+    pub(super) fn prepare_writeback(&mut self) {
+        self.set_up_to_date();
+        self.restore_dirty_on_unlock = true;
+    }
+
+    /// Hands off responsibility for restoring dirty state to the completion path.
+    pub(crate) fn set_writing_back(&mut self) {
         self.metadata()
             .is_writing_back
             .store(true, Ordering::Release);
+        self.restore_dirty_on_unlock = false;
     }
 
     /// Waits until the page finishes writing back to storage.
@@ -329,6 +340,9 @@ impl<PageRef: Borrow<CachePage>> LockedCachePage<PageRef> {
 impl LockedCachePage<CachePage> {
     /// Unlocks the page and returns the underlying cache page.
     pub(crate) fn unlock(mut self) -> CachePage {
+        if self.restore_dirty_on_unlock {
+            self.set_dirty();
+        }
         let page = self.page.take().expect("page already taken");
         unlock_page(&page, self.wait_queue);
         page
@@ -339,7 +353,11 @@ impl LockedCachePage<CachePage> {
     /// This method leaves this guard inert so it will not unlock the page when dropped.
     pub(super) fn detach(&mut self) -> LockedCachePage {
         let page = self.page.take().expect("page already detached");
-        LockedCachePage::new(page, self.wait_queue)
+        LockedCachePage {
+            page: Some(page),
+            wait_queue: self.wait_queue,
+            restore_dirty_on_unlock: self.restore_dirty_on_unlock,
+        }
     }
 }
 
@@ -347,7 +365,11 @@ impl LockedCachePage<&CachePage> {
     /// Converts a borrowed locked page into an owned locked page.
     pub(super) fn into_owned(mut self) -> LockedCachePage {
         let page = self.page.take().expect("page already taken").clone();
-        LockedCachePage::new(page, self.wait_queue)
+        LockedCachePage {
+            page: Some(page),
+            wait_queue: self.wait_queue,
+            restore_dirty_on_unlock: self.restore_dirty_on_unlock,
+        }
     }
 }
 
@@ -362,6 +384,9 @@ impl<PageRef: Borrow<CachePage>> Deref for LockedCachePage<PageRef> {
 impl<PageRef: Borrow<CachePage>> Drop for LockedCachePage<PageRef> {
     fn drop(&mut self) {
         if let Some(page) = &self.page {
+            if self.restore_dirty_on_unlock {
+                self.set_dirty();
+            }
             unlock_page(page.borrow(), self.wait_queue);
         }
     }

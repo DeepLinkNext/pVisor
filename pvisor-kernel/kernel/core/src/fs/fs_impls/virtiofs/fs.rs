@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     fs::{
+        file::SyncMode,
         pseudofs::AnonDeviceId,
         utils::NAME_MAX,
         vfs::{
@@ -316,12 +317,19 @@ impl FileSystem for VirtioFs {
         if self.image.is_some() {
             return Ok(());
         }
-        match self.session.syncfs().map_err(Error::from) {
+        let mut first_error = None;
+        for inode in self.inode_cache.live_inodes()? {
+            if let Err(error) = inode.sync(SyncMode::Full) {
+                first_error.get_or_insert(error);
+            }
+        }
+        let barrier = match self.session.syncfs().map_err(Error::from) {
             // Older servers may not implement a backing barrier. This is not
             // an acknowledgement of durable host state.
             Err(err) if err.error() == Errno::ENOSYS => Ok(()),
             result => result,
-        }
+        };
+        first_error.map_or(barrier, Err)
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

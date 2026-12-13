@@ -549,6 +549,7 @@ jobs:
             fi
             python3 pvisor-kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack"
           done
+          python3 pvisor-kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack" --mapped
           root="$(mktemp -d "$RUNNER_TEMP/mapped-write.XXXXXX")"
           cp "$RUNNER_TEMP/native-stdio-guest" "$root/probe"
           status=0
