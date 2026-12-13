@@ -291,11 +291,15 @@ impl Replica {
         {
             return self.writable(*object, changes)?.write(*offset, data);
         }
-        // Writes to distinct objects commute. Other operations retain their WAL order.
-        changes.flush_writes()?;
+        // Descriptors follow the inode across links and renames. Keep bytes
+        // private until eviction or batch end; last-name removal drops them.
         match record.operation() {
             Write { .. } | PrivateData { .. } => unreachable!(),
-            Resize { object, size } => return self.writable(*object, changes)?.file.set_len(*size),
+            Resize { object, size } => {
+                let pending = self.writable(*object, changes)?;
+                pending.flush()?;
+                return pending.file.set_len(*size);
+            }
             DirectoryXattr {
                 directory,
                 name,
@@ -310,7 +314,14 @@ impl Replica {
                     remove_xattr(path, &key)?;
                 }
             }
-            SetTimes { object, .. } => self.open_object(*object, changes)?,
+            SetTimes { object, .. } => {
+                // A delayed write must not overwrite an explicit mtime.
+                if let Some((_, pending)) = changes.writable.iter_mut().find(|(id, _)| id == object)
+                {
+                    pending.flush()?;
+                }
+                self.open_object(*object, changes)?;
+            }
             Chmod { object, .. } | SetAttrs { object, .. } => {
                 self.open_object(*object, changes)?;
                 changes.owners.insert(*object);
@@ -551,6 +562,103 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn replay_flushes_before_resize_and_explicit_times() -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        for op in [
+            Operation::Create {
+                directory: 2,
+                name: b"data".to_vec(),
+                mode: 0o600,
+                owner: None,
+            },
+            Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"abcde".to_vec(),
+            },
+            Operation::Resize { object: 3, size: 2 },
+            Operation::Write {
+                object: 3,
+                offset: 2,
+                data: b"!".to_vec(),
+            },
+            Operation::SetTimes {
+                object: 3,
+                atime: Duration::from_secs(100),
+                mtime: Duration::new(123, 456),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let bytes = writer.bytes();
+        replica.advance(bytes.len(), 0, |buf, offset| {
+            buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+            Ok(())
+        })?;
+        let file = replica.upper().join("data");
+        let attrs = file.metadata()?;
+        assert_eq!((attrs.mtime(), attrs.mtime_nsec()), (123, 456));
+        assert_eq!(fs::read(file)?, b"ab!");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::last_name(false)]
+    #[case::surviving_alias(true)]
+    fn replay_keeps_pending_bytes_only_for_live_objects(#[case] alias: bool) -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let mut changes = Changes::default();
+        let upper = replica.upper();
+        let mut apply = |op, changes: &mut Changes| {
+            writer.commit(op).unwrap();
+            replica.apply(writer.view().records().last().unwrap(), changes)
+        };
+        let create = |name: &[u8]| Operation::Create {
+            directory: 2,
+            name: name.to_vec(),
+            mode: 0o644,
+            owner: None,
+        };
+        apply(create(b"temp"), &mut changes)?;
+        let pinned = File::open(upper.join("temp"))?;
+        apply(
+            Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"pending".to_vec(),
+            },
+            &mut changes,
+        )?;
+        apply(create(b"unrelated"), &mut changes)?;
+        if alias {
+            apply(
+                Operation::Link {
+                    object: 3,
+                    directory: 2,
+                    name: b"alias".to_vec(),
+                },
+                &mut changes,
+            )?;
+        }
+        apply(
+            Operation::Unlink {
+                directory: 2,
+                name: b"temp".to_vec(),
+            },
+            &mut changes,
+        )?;
+        assert_eq!(pinned.metadata()?.len(), 0);
+        changes.flush_writes()?;
+        assert_eq!(pinned.metadata()?.len(), if alias { 7 } else { 0 });
+        if alias {
+            assert_eq!(fs::read(replica.upper().join("alias"))?, b"pending");
+        }
+        Ok(())
+    }
 
     #[rstest::rstest]
     #[case::write(Operation::Write { object: 3, offset: 0, data: b"after!".to_vec() }, b"after!")]
