@@ -6,7 +6,7 @@ use super::SyscallReturn;
 use crate::{
     fs::file::{
         FileLike,
-        file_table::{FdFlags, RawFileDesc},
+        file_table::{FdFlags, FdReservation, FileTableEntry, RawFileDesc},
     },
     net::socket::unix::{UnixDatagramSocket, UnixStreamSocket},
     prelude::*,
@@ -53,19 +53,19 @@ pub(super) fn sys_socketpair(
         ),
     };
 
-    let socket_fds = {
-        let file_table = ctx.thread_local.borrow_file_table();
-        let mut file_table_locked = file_table.unwrap().write();
-        let fd_flags = if sock_flags.contains(SockFlags::SOCK_CLOEXEC) {
-            FdFlags::CLOEXEC
-        } else {
-            FdFlags::empty()
-        };
-        let fd_a = file_table_locked.insert(socket_a, fd_flags);
-        let fd_b = file_table_locked.insert(socket_b, fd_flags);
-        SocketFds(fd_a.into(), fd_b.into())
+    let fd_flags = if sock_flags.contains(SockFlags::SOCK_CLOEXEC) {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
     };
-    ctx.user_space().write_val(sv, &socket_fds)?;
+    let reserved = FdReservation::new(ctx.thread_local.borrow_file_table().unwrap());
+    let [fd_a, fd_b] = reserved.fds();
+    ctx.user_space()
+        .write_val(sv, &SocketFds(fd_a.into(), fd_b.into()))?;
+    reserved.install([
+        FileTableEntry::new(socket_a, fd_flags),
+        FileTableEntry::new(socket_b, fd_flags),
+    ]);
 
     Ok(SyscallReturn::Return(0))
 }
