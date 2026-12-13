@@ -138,20 +138,25 @@ impl FsRequestQueue {
         request: FuseRequest,
         opcode: FuseOpcode,
         deferred: bool,
+        wait: Option<&super::WalWait<'_>>,
     ) -> Result<(), FuseError> {
         let num_dma_bufs = request.num_dma_bufs();
         debug_assert!(num_dma_bufs <= MAX_DMA_BUFS_PER_REQUEST);
 
         let mut request = Some(request);
 
-        let completed = self.wait_queue.wait_until(|| {
+        let mut completed = None;
+        let mut submit = || {
             let mut inner = self.inner.lock();
             if num_dma_bufs > inner.queue.available_desc() {
-                return None;
+                return false;
             }
 
             let alone = inner.in_flight_requests.is_empty();
-            let metadata = matches!(opcode, FuseOpcode::Lookup | FuseOpcode::Getattr);
+            let metadata = matches!(
+                opcode,
+                FuseOpcode::Lookup | FuseOpcode::Getattr | FuseOpcode::CheckMountpoint
+            );
             let eligible = alone && (metadata || opcode == FuseOpcode::Write);
             let (inline_metadata, poll) = match self.mode {
                 SubmitMode::Interrupt => (false, false),
@@ -201,7 +206,7 @@ impl FsRequestQueue {
                     inner.queue.notify();
                 }
                 if !poll {
-                    return Some(None);
+                    return true;
                 }
                 // Metadata can fall back to inline dispatch after polling.
                 let budget = if metadata && matches!(self.mode, SubmitMode::Auto { .. }) {
@@ -237,14 +242,22 @@ impl FsRequestQueue {
                     used = inner.queue.pop_used().ok();
                 }
             }
-            Some(used.map(|(used, len)| {
+            completed = used.map(|(used, len)| {
                 debug_assert_eq!(used, token);
                 CompletedFuseRequest {
                     request: inner.in_flight_requests.remove(used as usize).unwrap(),
                     reply_len: len as usize,
                 }
-            }))
-        });
+            });
+            true
+        };
+        if let Some(wait) = wait {
+            if !wait(&self.wait_queue, &mut submit) {
+                return Err(FuseError::TimedOut);
+            }
+        } else {
+            self.wait_queue.wait_until(|| submit().then_some(()));
+        }
 
         if let Some(completed) = completed {
             self.wait_queue.wake_all();

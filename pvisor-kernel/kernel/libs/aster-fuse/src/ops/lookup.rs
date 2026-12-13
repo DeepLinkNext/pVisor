@@ -53,3 +53,48 @@ impl FuseOperation for LookupOperation<'_> {
         util::read_payload(payload_len, reader)
     }
 }
+
+/// Checks whether the root-relative name still identifies the supplied directory node.
+pub struct CheckMountpointOperation<'a> {
+    name: &'a str,
+}
+
+impl<'a> CheckMountpointOperation<'a> {
+    pub fn new(name: &'a str) -> Self {
+        Self { name }
+    }
+}
+
+impl FuseOperation for CheckMountpointOperation<'_> {
+    type Output = ();
+
+    fn opcode(&self) -> FuseOpcode {
+        FuseOpcode::CheckMountpoint
+    }
+
+    fn body_len(&self) -> usize {
+        util::name_body_len(0, self.name)
+    }
+
+    fn write_body(&mut self, writer: &mut VmWriter<'_, Infallible>) -> FuseResult<()> {
+        if writer.avail() < self.body_len() {
+            return Err(FuseError::BufferTooSmall);
+        }
+
+        writer.write(&mut VmReader::from(self.name.as_bytes()));
+        writer.write(&mut VmReader::from(util::NAME_TERMINATOR));
+
+        Ok(())
+    }
+
+    fn reply_expectation(&self) -> ReplyExpectation {
+        ReplyExpectation::HeaderOnly
+    }
+
+    fn parse_reply(
+        _payload_len: usize,
+        _reader: &mut VmReader<'_, Infallible>,
+    ) -> FuseResult<Self::Output> {
+        Ok(())
+    }
+}

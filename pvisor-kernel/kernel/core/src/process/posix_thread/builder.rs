@@ -155,7 +155,7 @@ impl PosixThreadBuilder {
         self
     }
 
-    pub(crate) fn build(self) -> Arc<Task> {
+    pub(crate) fn build(self) -> Result<Arc<Task>> {
         let Self {
             tid,
             user_ctx,
@@ -186,7 +186,7 @@ impl PosixThreadBuilder {
         let fs = fs
             .unwrap_or_else(|| Arc::new(ThreadFsInfo::new(ns_proxy.mnt_ns().new_path_resolver())));
 
-        Arc::new_cyclic(|weak_task| {
+        let task = ostd::task::TaskOptions::build_cyclic(|weak_task| {
             let posix_thread = {
                 let prof_clock = ProfClock::new();
                 let virtual_timer_manager = TimerManager::new(prof_clock.user_clock().clone());
@@ -235,7 +235,8 @@ impl PosixThreadBuilder {
                 ns_proxy,
             );
 
-            task::create_new_user_task(user_ctx, thread, thread_local)
-        })
+            task::user_task_options(user_ctx, thread, thread_local)
+        })?;
+        Ok(task)
     }
 }

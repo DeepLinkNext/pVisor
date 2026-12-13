@@ -211,6 +211,8 @@ pub(super) struct RunnerSpec {
     pub(super) guest: pvisor_guest::api::GuestConfig,
     #[serde(default)]
     warm_root: bool,
+    #[serde(default)]
+    immutable_root_stage: bool,
     pub(super) cpus: u8,
     pub(super) memory_mib: u32,
     #[serde(default)]
@@ -1205,6 +1207,7 @@ impl RunExecutor for VmExecutor {
         } else {
             vec![pvisor_overlay_core::LayerMutability::Mutable]
         };
+        let root_is_image = configured_overlay.is_none() || overlay_target.is_some();
         let (root_overlay, mut workspace) = if overlay_target.is_none() {
             (
                 configured_overlay.unwrap_or_else(|| OverlayDeviceSpec {
@@ -1290,8 +1293,9 @@ impl RunExecutor for VmExecutor {
             }
         };
         let runner_root = root.clone();
-        let root_upper = temporary.path().join("root-upper");
-        let root_work = temporary.path().join("root-work");
+        let stage_directory = temporary.path().join("root-stage");
+        let root_upper = stage_directory.join("upper");
+        let root_work = stage_directory.join("work");
         if let Err(error) =
             std::fs::create_dir_all(&root_upper).and_then(|()| std::fs::create_dir_all(&root_work))
         {
@@ -1645,6 +1649,8 @@ impl RunExecutor for VmExecutor {
             workspace_target: workspace_target.clone(),
             guest,
             warm_root: root_gate.is_some(),
+            immutable_root_stage: (self.settings.image.is_some() || self.rootfs_base.is_some())
+                && root_is_image,
             cpus: self.settings.cpus as u8,
             memory_mib,
             ram_dedup: self.settings.ram_dedup,
@@ -2657,6 +2663,14 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
         if spec.warm_root {
             read_write.extend(spec.root.lowers.last().cloned());
         }
+        if let Some(parent) = spec.setup_attestation.parent() {
+            let owned = parent.join("root-stage");
+            if spec.root.upper == owned.join("upper")
+                && spec.root.work.as_ref() == Some(&owned.join("work"))
+            {
+                read_write.push(owned);
+            }
+        }
         read_write.extend(spec.root.work.iter().cloned());
         read_write.extend(spec.root.preimages.iter().cloned());
         // Published sockets have their own private directory; grant only those
@@ -2809,6 +2823,9 @@ fn run_linked_krun(
     let mut vm = pvisor_vm::api::VmBuilder::new(spec.cpus, spec.memory_mib)?;
 
     configure_runner_firmware(&mut vm, spec.firmware_path.as_deref())?;
+    if std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native") {
+        vm.task_stdio(0, 1, 2)?;
+    }
     if spec.guest_idle {
         vm.guest_idle_handoff_with_policy(
             spec.disable_proactive_compaction,
@@ -2840,7 +2857,9 @@ fn run_linked_krun(
     // disabling it would change the captured device configuration.
 
     // OverlayFs cannot service FUSE_SETUPMAPPING; keep DAX disabled.
-    let root = vm_overlay_config(&spec.root, baseline_indexes.first().cloned().flatten());
+    let root = spec
+        .root
+        .vm_config(baseline_indexes.first().cloned().flatten());
     let late_lower = std::sync::Arc::new(std::sync::OnceLock::new());
     if spec.warm_root {
         let gate = take_root_gate()?;
@@ -2854,7 +2873,11 @@ fn run_linked_krun(
             Ok(launch)
         })?;
     } else {
-        vm.overlay("/dev/root", root, 0)?;
+        if spec.immutable_root_stage {
+            vm.stage_rootfs(root)?;
+        } else {
+            vm.overlay("/dev/root", root, 0)?;
+        }
         vm.virtual_file(
             "/dev/root",
             pvisor_guest::api::CONFIG_PATH,
@@ -3342,32 +3365,8 @@ fn add_vm_overlay(
     overlay: &OverlayDeviceSpec,
     baseline_content_index: Option<pvisor_vm::api::BaselineContentIndex>,
 ) -> anyhow::Result<()> {
-    vm.overlay(tag, vm_overlay_config(overlay, baseline_content_index), 0)?;
+    vm.overlay(tag, overlay.vm_config(baseline_content_index), 0)?;
     Ok(())
-}
-
-fn vm_overlay_config(
-    overlay: &OverlayDeviceSpec,
-    baseline_content_index: Option<pvisor_vm::api::BaselineContentIndex>,
-) -> pvisor_vm::api::OverlayConfig {
-    use pvisor_vm::api::{OverlayConfig, PermissionSemantics};
-    OverlayConfig {
-        lower_dirs: overlay.lowers.clone(),
-        lower_mutability: if overlay.lower_mutability.is_empty() {
-            vec![pvisor_overlay_core::LayerMutability::Mutable; overlay.lowers.len()]
-        } else {
-            overlay.lower_mutability.clone()
-        },
-        upper_dir: overlay.upper.clone(),
-        work_dir: overlay.work.clone(),
-        preimage_dir: overlay.preimages.clone(),
-        apply_target: overlay.apply_target.clone(),
-        baseline_lower: overlay.baseline_lower.clone(),
-        baseline_content_index,
-        excluded_paths: overlay.excluded.clone(),
-        access_policy: overlay.access_policy.clone(),
-        semantics: PermissionSemantics::LinuxComplete,
-    }
 }
 
 fn take_root_gate() -> std::io::Result<std::os::unix::net::UnixStream> {
@@ -3789,10 +3788,7 @@ mod tests {
             }
             assert_eq!(overlay.lower_mutability, expected);
             if enabled {
-                assert_eq!(
-                    super::super::vm_overlay_config(&overlay, None).lower_mutability,
-                    expected
-                );
+                assert_eq!(overlay.vm_config(None).lower_mutability, expected);
             }
             let resolver_lower = temp.path().join("network-lower");
             if enabled {

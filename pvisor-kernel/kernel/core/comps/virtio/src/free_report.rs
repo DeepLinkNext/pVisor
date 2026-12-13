@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use aster_softirq::Taskless;
 use osdk_frame_allocator::free_report::{self, REPORT_BYTES, ReservedBlock};
 use ostd::{
     mm::{Daddr, HasDaddr},
@@ -19,6 +20,8 @@ const REPORT_QUEUE: u16 = 4;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("pvisor_free_page_reporting", ENABLED);
 static DEVICE: Once<Mutex<(DeviceTransport, VirtQueue)>> = Once::new();
+static REPORT_READY: WaitQueue = WaitQueue::new();
+static REPORT_WAKE: Once<Arc<Taskless>> = Once::new();
 static COMPLETED: WaitQueue = WaitQueue::new();
 
 pub(super) fn enabled() -> bool {
@@ -58,9 +61,19 @@ pub fn run_free_page_reporting() {
     let Some(device) = DEVICE.get() else {
         return;
     };
-    free_report::enable();
+    REPORT_WAKE.call_once(|| {
+        Taskless::new(|| {
+            REPORT_READY.wake_one();
+        })
+    });
+    free_report::enable(|_guard| {
+        REPORT_WAKE.get().unwrap().schedule_urgent();
+        // A tickless CPU may have no imminent interrupt to drain the softirq.
+        #[cfg(target_arch = "x86_64")]
+        ostd::smp::kick_local(_guard);
+    });
     loop {
-        let block = free_report::wait_for_block();
+        let block = REPORT_READY.wait_until(free_report::take_block);
         let token = {
             let mut device = device.lock();
             let queue = &mut device.1;

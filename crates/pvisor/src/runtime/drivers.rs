@@ -1466,17 +1466,11 @@ fn workspace_attachment(
         return None;
     }
     let record = record?;
-    Some(crate::GuestOverlay {
-        lowers: hint.lower_dirs.clone(),
-        lower_mutability: hint.lower_mutability.clone(),
-        apply_target: Some(record.target.clone()),
-        baseline_lower: record.baseline_lower.clone(),
-        upper: record.upper.upper_dir.clone(),
-        work: Some(record.upper.work_dir.clone()),
-        preimages: Some(record.stage_dir.join("preimages")),
-        excluded: record.excluded_paths.clone(),
-        access_policy: record.access_policy.clone(),
-    })
+    Some(crate::GuestOverlay::from_stage(
+        record,
+        hint.lower_dirs.clone(),
+        hint.lower_mutability.clone(),
+    ))
 }
 
 #[cfg(feature = "gateway")]

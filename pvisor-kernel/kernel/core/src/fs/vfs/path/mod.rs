@@ -900,12 +900,8 @@ impl Path {
         self.inode().set_mode(&self.dentry, mode)
     }
 
-    pub(crate) fn set_owner(&self, uid: Uid) -> Result<()> {
-        self.inode().set_owner(&self.dentry, uid)
-    }
-
-    pub(crate) fn set_group(&self, gid: Gid) -> Result<()> {
-        self.inode().set_group(&self.dentry, gid)
+    pub(crate) fn set_ownership(&self, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
+        self.inode().set_ownership(&self.dentry, uid, gid)
     }
 
     pub(crate) fn set_atime(&self, time: Duration) {

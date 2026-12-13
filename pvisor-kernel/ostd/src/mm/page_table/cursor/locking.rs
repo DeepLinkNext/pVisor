@@ -11,8 +11,9 @@ use crate::{
     mm::{
         HasPaddr, Vaddr, nr_subpage_per_huge, paddr_to_vaddr,
         page_table::{
-            PageTable, PageTableConfig, PageTableGuard, PageTableNodeRef, PagingConstsTrait,
-            PagingLevel, PteScalar, PteStateRef, PteTrait, load_pte, page_size, pte_index,
+            PageTable, PageTableConfig, PageTableError, PageTableGuard, PageTableNodeRef,
+            PagingConstsTrait, PagingLevel, PteScalar, PteStateRef, PteTrait, load_pte, page_size,
+            pte_index,
         },
     },
     task::atomic_mode::InAtomicMode,
@@ -23,7 +24,7 @@ pub(super) fn lock_range<'rcu, C: PageTableConfig>(
     guard: &'rcu dyn InAtomicMode,
     va: &Range<Vaddr>,
     min_level: PagingLevel,
-) -> Cursor<'rcu, C> {
+) -> Result<Cursor<'rcu, C>, PageTableError> {
     // The re-try loop of finding the sub-tree root.
     //
     // If we locked a stray node, we need to re-try. Otherwise, although
@@ -31,7 +32,7 @@ pub(super) fn lock_range<'rcu, C: PageTableConfig>(
     // sub-tree will not see the current state and will not change the current
     // state, breaking serializability.
     let mut subtree_root = loop {
-        if let Some(subtree_root) = try_traverse_and_lock_subtree_root(pt, guard, va, min_level) {
+        if let Some(subtree_root) = try_traverse_and_lock_subtree_root(pt, guard, va, min_level)? {
             break subtree_root;
         }
     };
@@ -45,7 +46,7 @@ pub(super) fn lock_range<'rcu, C: PageTableConfig>(
     let mut path = core::array::from_fn(|_| None);
     path[guard_level as usize - 1] = Some(subtree_root);
 
-    Cursor::<'rcu, C> {
+    Ok(Cursor::<'rcu, C> {
         path,
         rcu_guard: guard,
         level: guard_level,
@@ -53,7 +54,7 @@ pub(super) fn lock_range<'rcu, C: PageTableConfig>(
         va: va.start,
         barrier_va: va.clone(),
         _phantom: PhantomData,
-    }
+    })
 }
 
 pub(super) fn unlock_range<C: PageTableConfig>(cursor: &mut Cursor<'_, C>) {
@@ -93,7 +94,7 @@ fn try_traverse_and_lock_subtree_root<'rcu, C: PageTableConfig>(
     guard: &'rcu dyn InAtomicMode,
     va: &Range<Vaddr>,
     min_level: PagingLevel,
-) -> Option<PageTableGuard<'rcu, C>> {
+) -> Result<Option<PageTableGuard<'rcu, C>>, PageTableError> {
     let mut cur_node_guard: Option<PageTableGuard<C>> = None;
     let mut cur_pt_addr = pt.root.paddr();
     for cur_level in (1..=C::NR_LEVELS).rev() {
@@ -134,7 +135,7 @@ fn try_traverse_and_lock_subtree_root<'rcu, C: PageTableConfig>(
             node_ref.lock(guard)
         });
         if *pt_guard.stray_mut() {
-            return None;
+            return Ok(None);
         }
 
         let mut cur_entry = pt_guard.entry(start_idx);
@@ -143,7 +144,10 @@ fn try_traverse_and_lock_subtree_root<'rcu, C: PageTableConfig>(
                 break;
             }
             PteStateRef::Absent => {
-                let allocated_guard = cur_entry.alloc_if_none(guard).unwrap();
+                let allocated_guard = cur_entry
+                    .try_alloc_if_none(guard)
+                    .map_err(|_| PageTableError::NoMemory)?
+                    .unwrap();
                 cur_pt_addr = allocated_guard.paddr();
                 cur_node_guard = Some(allocated_guard);
             }
@@ -161,10 +165,10 @@ fn try_traverse_and_lock_subtree_root<'rcu, C: PageTableConfig>(
         node_ref.lock(guard)
     });
     if *pt_guard.stray_mut() {
-        return None;
+        return Ok(None);
     }
 
-    Some(pt_guard)
+    Ok(Some(pt_guard))
 }
 
 /// Acquires the locks for the given range in the sub-tree rooted at the node.

@@ -45,6 +45,29 @@ pub fn inter_processor_call(targets: &CpuSet, call_fn: fn()) -> PendingIpis {
     ipi_sender.inter_processor_call(targets, call_fn)
 }
 
+/// Requests a local interrupt without allocating or enqueuing an IPI callback.
+///
+/// Pending bottom-half work can run once the caller restores interrupts.
+#[cfg(target_arch = "x86_64")]
+pub fn kick_local(guard: &irq::DisabledLocalIrqGuard) {
+    crate::arch::irq::send_ipi(HwCpuId::read_current(guard), guard)
+        .expect("failed to send local interrupt");
+}
+
+/// Sends a wake notification without queueing an interrupt callback or waiting.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn kick_cpus(targets: &CpuSet) {
+    if targets.is_empty() {
+        return;
+    }
+    let sender = IPI_SENDER.get().unwrap();
+    let guard = irq::disable_local();
+    for cpu in targets.iter() {
+        crate::arch::irq::send_ipi(sender.hw_cpu_ids[cpu.as_usize()], &guard)
+            .expect("failed to send wake interrupt");
+    }
+}
+
 /// Pending remote inter-processor calls.
 pub struct PendingIpis {
     cpus: CpuSet,

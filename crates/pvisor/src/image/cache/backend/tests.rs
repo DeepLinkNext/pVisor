@@ -404,7 +404,13 @@ fn reads_only_requested_blocks_and_reuses_verified_cache() {
     assert_eq!(progress.downloaded_files, 1);
     assert_eq!(progress.downloaded_bytes, 2 * MAX_READ as u64);
     let path = filesystem.cache.join(&hash(&file.path)[7..]).join("0");
-    fs::write(path, b"corrupt").unwrap();
+    let mut stored = fs::read(&path).unwrap();
+    assert_eq!(&stored[..32], Sha256::digest(&stored[32..]).as_slice());
+    *filesystem.reader.hot.lock().unwrap() = HotBlocks::default();
+    assert_eq!(filesystem.read_range(file.attr.ino, 0, 1).unwrap(), [42]);
+    assert_eq!(server.reads.load(Ordering::Relaxed), 2);
+    stored[32] ^= 1;
+    fs::write(path, stored).unwrap();
     assert_eq!(filesystem.read_range(file.attr.ino, 0, 1).unwrap(), [42]);
     assert_eq!(server.reads.load(Ordering::Relaxed), 2);
     *filesystem.reader.hot.lock().unwrap() = HotBlocks::default();

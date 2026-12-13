@@ -30,7 +30,7 @@ impl Flights {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FrameRef {
     pub offset: u64,
@@ -49,14 +49,7 @@ pub(super) fn digest_string(bytes: &Digest) -> String {
     format!("sha256:{}", crate::util::encode_hex(bytes))
 }
 
-pub(super) fn parse_digest(value: &str) -> anyhow::Result<Digest> {
-    let hex = crate::image::oci::digest_hex(value)?;
-    let mut bytes = [0; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
-    }
-    Ok(bytes)
-}
+pub(super) use super::super::protocol::parse_digest;
 
 pub(super) fn encode<T: Encode>(value: &T) -> anyhow::Result<Vec<u8>> {
     Ok(bincode::encode_to_vec(value, bincode::config::standard())?)

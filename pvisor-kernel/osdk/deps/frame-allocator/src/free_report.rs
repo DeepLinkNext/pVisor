@@ -4,7 +4,12 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ostd::{cpu::PinCurrentCpu, irq, mm::Paddr, sync::WaitQueue};
+use ostd::{
+    cpu::PinCurrentCpu,
+    irq,
+    mm::Paddr,
+    sync::{LocalIrqDisabled, SpinLock},
+};
 
 use super::{TOTAL_FREE_SIZE, chunk::BuddyOrder, pools};
 
@@ -18,11 +23,18 @@ const BUSY: usize = 2;
 const READY: usize = 3;
 static STATE: AtomicUsize = AtomicUsize::new(DISABLED);
 static ADDRESS: AtomicUsize = AtomicUsize::new(0);
-static PENDING: WaitQueue = WaitQueue::new();
+type Notifier = fn(&irq::DisabledLocalIrqGuard);
+static NOTIFIER: SpinLock<Option<Notifier>, LocalIrqDisabled> = SpinLock::new(None);
 
 /// Enables free-block collection. Call once, from the single reporting worker.
-pub fn enable() {
-    assert_eq!(STATE.swap(IDLE, Ordering::AcqRel), DISABLED);
+///
+/// `notify` runs on the frame-free path with IRQs disabled and possibly with the
+/// heap locked. It must only queue deferred work, not wake tasks or use the heap.
+pub fn enable(notify: Notifier) {
+    let mut notifier = NOTIFIER.lock();
+    assert!(notifier.is_none());
+    *notifier = Some(notify);
+    STATE.store(IDLE, Ordering::Release);
 }
 
 pub(super) fn try_reserve() -> bool {
@@ -37,7 +49,8 @@ pub(super) fn publish(guard: &irq::DisabledLocalIrqGuard, address: Paddr) {
     TOTAL_FREE_SIZE.sub(guard.current_cpu(), REPORT_BYTES);
     ADDRESS.store(address, Ordering::Relaxed);
     STATE.store(READY, Ordering::Release);
-    PENDING.wake_one();
+    let notify = NOTIFIER.lock().unwrap();
+    notify(guard);
 }
 
 /// A removed buddy block that the allocator cannot reuse until this token is dropped.
@@ -61,12 +74,10 @@ impl Drop for ReservedBlock {
     }
 }
 
-/// Sleeps until a freshly freed block has been removed from a buddy pool.
-pub fn wait_for_block() -> ReservedBlock {
-    PENDING.wait_until(|| {
-        STATE
-            .compare_exchange(READY, BUSY, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| ReservedBlock(ADDRESS.load(Ordering::Relaxed)))
-    })
+/// Takes a pending block without sleeping. Only the reporting worker calls this.
+pub fn take_block() -> Option<ReservedBlock> {
+    STATE
+        .compare_exchange(READY, BUSY, Ordering::Acquire, Ordering::Relaxed)
+        .ok()
+        .map(|_| ReservedBlock(ADDRESS.load(Ordering::Relaxed)))
 }

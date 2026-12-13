@@ -61,20 +61,27 @@ impl KernelStack {
     // non-negligible TLB and mapping overhead on task creation. This could
     // be improved by caching/reusing kernel stacks with a pool.
     pub(super) fn new_with_guard_page() -> Result<Self> {
-        let pages = FrameAllocOptions::new()
-            .zeroed(false)
-            .alloc_segment_with(KERNEL_STACK_SIZE / PAGE_SIZE, |_| KernelStackMeta)?;
+        // The guard pages and stack need virtual, not physical, contiguity.
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(STACK_SIZE_IN_PAGES as usize)
+            .map_err(|_| crate::Error::NoMemory)?;
+        let mut options = FrameAllocOptions::new();
+        options.zeroed(false);
+        for _ in 0..STACK_SIZE_IN_PAGES {
+            pages.push(options.alloc_frame_with(KernelStackMeta)?);
+        }
         let prop = PageProperty {
             flags: PageFlags::RW,
             cache: CachePolicy::Writeback,
             priv_flags: PrivilegedPageFlags::empty(),
         };
-        let new_kvirt_area = KVirtArea::map_frames(
+        let new_kvirt_area = KVirtArea::try_map_frames(
             KERNEL_STACK_SIZE + 4 * PAGE_SIZE,
             2 * PAGE_SIZE,
             pages.into_iter(),
             prop,
-        );
+        )?;
         let mapped_start = new_kvirt_area.range().start + 2 * PAGE_SIZE;
         let mapped_end = mapped_start + KERNEL_STACK_SIZE;
         Ok(Self {

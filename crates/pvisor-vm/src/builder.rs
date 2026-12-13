@@ -1,12 +1,12 @@
 use crate::{
-    api::{VmmHandle, GUEST_INIT_PATH},
+    api::{GUEST_INIT_PATH, VmmHandle},
     backend::{Architecture, Backend, NativeBackend},
     firmware::KernelOwner,
     polly::event_manager::EventManager,
     vmm::{
         resources::{TsiFlags, VmResources},
         vmm_config::{
-            kernel_cmdline::{KernelCmdlineConfig, DEFAULT_KERNEL_CMDLINE},
+            kernel_cmdline::{DEFAULT_KERNEL_CMDLINE, KernelCmdlineConfig},
             machine_config::VmConfig,
             vsock::VsockDeviceConfig,
         },
@@ -15,9 +15,9 @@ use crate::{
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use crate::{
     devices::virtio::fs::{
+        OverlayConfig,
         passthrough::PermissionSemantics,
         virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent},
-        OverlayConfig,
     },
     vmm::vmm_config::fs::{FsDeviceConfig, OverlaySource},
 };
@@ -39,6 +39,7 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     firmware_path: Option<PathBuf>,
     implicit_init: bool,
     deferred_root: bool,
+    prefer_root_wal: bool,
     guest_idle: bool,
     disable_proactive_compaction: bool,
     idle_offload_minimum: std::time::Duration,
@@ -68,6 +69,7 @@ impl<B: Backend> Builder<B> {
             firmware_path: None,
             implicit_init: cfg!(feature = "init-blob"),
             deferred_root: false,
+            prefer_root_wal: false,
             guest_idle: false,
             disable_proactive_compaction: false,
             idle_offload_minimum: std::time::Duration::from_secs(1),
@@ -322,6 +324,238 @@ impl<B: Backend> Builder<B> {
         self.resources.dhcp_client |= options.guest_dhcp;
         Ok(())
     }
+    #[cfg(all(
+        not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn prefer_root_stage(&mut self) {
+        self.prefer_root_wal = true;
+    }
+
+    #[cfg(all(
+        not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    fn prepare_root_stage(&mut self) -> io::Result<()> {
+        use crate::vmm::resources::{RootWal, WAL_LOWER_TAG, WAL_STAGE_TAG};
+        use rand::TryRngCore;
+        use std::{
+            fs,
+            os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+            path::Path,
+        };
+        if !cfg!(pvisor_root_stage_wal_compatible)
+            || !self.prefer_root_wal
+            || !self.implicit_init
+            || !self.resources.rust_native_kernel
+            || self.resources.snapshot_profile
+            || self.resources.machine_restore.is_some()
+            || self.resources.ram_backing.is_some()
+            || self.resources.shared_kernel_base.is_some()
+            || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
+            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
+            || self
+                .resources
+                .fs
+                .iter()
+                .any(|f| matches!(f.fs_id.as_str(), WAL_STAGE_TAG | WAL_LOWER_TAG))
+        {
+            return Ok(());
+        }
+        let Some(index) = self
+            .resources
+            .fs
+            .iter()
+            .position(|f| f.fs_id == "/dev/root")
+        else {
+            return Ok(());
+        };
+        let device = &self.resources.fs[index];
+        let Some(OverlaySource::Config(cfg)) = &device.overlay else {
+            return Ok(());
+        };
+        if cfg.preimage_dir.is_some()
+            || cfg.baseline_lower.is_some()
+            || cfg.apply_target.is_some()
+            || !cfg.access_policy.same_rules(&Default::default())
+            || device.virtual_entries.iter().any(|entry| {
+                ![GUEST_INIT_PATH, pvisor_guest::api::CONFIG_PATH]
+                    .iter()
+                    .any(|s| s.trim_start_matches('/').as_bytes() == entry.name.as_bytes())
+            })
+        {
+            return Ok(());
+        }
+        let mask = if cfg.excluded_paths.is_empty() {
+            None
+        } else {
+            if !cfg.excluded_paths.iter().all(|p| {
+                p.split('/').all(|c| {
+                    !c.is_empty() && c != "." && c != ".." && c.len() <= 255 && !c.contains('\0')
+                })
+            }) {
+                return Ok(());
+            }
+            let mode = if cfg!(target_os = "macos") {
+                "fold"
+            } else {
+                "exact"
+            };
+            let spec = format!("{mode}:{}", cfg.excluded_paths.join("\0"));
+            if spec.len() > crate::root_stage::RootStage::MASK_CAPACITY {
+                return Ok(());
+            }
+            Some(spec)
+        };
+        let Some(work) = cfg.work_dir.as_deref() else {
+            return Ok(());
+        };
+        let original_work = Path::new(work);
+        if !original_work.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let original_work = original_work.canonicalize()?;
+        let target = Path::new(&cfg.upper_dir);
+        if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let target = target.canonicalize()?;
+        if fs::read_dir(&target)?.next().transpose()?.is_some() {
+            return Ok(());
+        }
+        let Some(parent) = target.parent() else {
+            return Ok(());
+        };
+        let dev = fs::metadata(&target)?.dev();
+        if dev != fs::metadata(&original_work)?.dev() || dev != fs::metadata(parent)?.dev() {
+            return Ok(());
+        }
+        let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        let backing = |p: &Path| overlaps(p, &target) || overlaps(p, &original_work);
+        let lowers = cfg
+            .lower_dirs
+            .iter()
+            .map(fs::canonicalize)
+            .collect::<io::Result<Vec<_>>>()?;
+        if overlaps(&target, &original_work) || lowers.iter().any(|p| backing(p)) {
+            return Ok(());
+        }
+        for share in self.resources.fs.iter().filter(|f| f.fs_id != "/dev/root") {
+            if let Some(dir) = &share.shared_dir {
+                let dir = fs::canonicalize(dir)?;
+                if backing(&dir) || (!share.read_only && lowers.iter().any(|l| overlaps(l, &dir))) {
+                    return Ok(());
+                }
+            }
+            if let Some(source) = &share.overlay {
+                let OverlaySource::Config(config) = source else {
+                    return Ok(());
+                };
+                for path in config
+                    .lower_dirs
+                    .iter()
+                    .chain([&config.upper_dir])
+                    .chain(config.work_dir.iter())
+                    .chain(config.preimage_dir.iter())
+                    .chain(config.apply_target.iter())
+                {
+                    let Ok(dir) = fs::canonicalize(path) else {
+                        return Ok(());
+                    };
+                    if backing(&dir) || lowers.iter().any(|l| overlaps(l, &dir)) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let image = if cfg!(pvisor_mapped_image_lower)
+            && lowers.len() == 1
+            && cfg.excluded_paths.is_empty()
+        {
+            pvisor_overlay_core::backend::stable_namespace(&lowers[0])?
+                .map(|lease| lease.mapped_image())
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let scratch = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .prefix(".pvisor-root-wal-")
+            .tempdir_in(&original_work)?;
+        if !crate::root_stage::RootStage::supports_replay(scratch.path())? {
+            return Ok(());
+        }
+        let baseline = scratch.path().join("wal");
+        fs::create_dir(&baseline)?;
+        fs::create_dir(baseline.join("work"))?;
+        // Seed the guest-visible root with the ordinary overlay's image metadata.
+        drop(pvisor_overlay_core::OverlayCore::new(
+            lowers,
+            baseline.join("upper"),
+            None,
+        )?);
+        let upper = scratch.path().join("lower-upper");
+        let work = scratch.path().join("lower-work");
+        fs::create_dir(&upper)?;
+        fs::create_dir(&work)?;
+        let mut lower = self.resources.fs[index].clone();
+        lower.fs_id = WAL_LOWER_TAG.into();
+        lower.read_only = true;
+        lower.virtual_entries.clear();
+        let Some(OverlaySource::Config(cfg)) = &mut lower.overlay else {
+            unreachable!()
+        };
+        let utf8 = |path: &Path| {
+            path.to_str().map(str::to_owned).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "root WAL backing path is not UTF-8",
+                )
+            })
+        };
+        cfg.upper_dir = utf8(&upper)?;
+        cfg.work_dir = Some(utf8(&work)?);
+
+        let window = Arc::new(crate::vmm::ram::root_wal_window()?);
+        window.write_all_at(&crate::root_stage::wal_abi_version().to_le_bytes(), 8)?;
+        let mut rng = rand::rngs::OsRng;
+        let baseline_id = rng.try_next_u64().map_err(io::Error::other)?;
+        let generation = rng.try_next_u64().map_err(io::Error::other)?;
+        let stage =
+            crate::root_stage::RootStage::new(scratch, target, baseline_id, generation, mask);
+        stage.write_masks(&window)?;
+
+        self.read_only_filesystem(WAL_STAGE_TAG, &baseline, true)?;
+        self.resources.add_fs_device(lower);
+        let boot = &mut self.resources.fs[index];
+        boot.overlay = None;
+        for name in ["dev", "wal", "lower", "merged"] {
+            boot.virtual_entries.push(VirtualDirEntry {
+                name: std::ffi::CString::new(name).unwrap(),
+                entry: VirtualEntry {
+                    mode: 0o755,
+                    one_shot: false,
+                    content: VirtualEntryContent::Dir {
+                        children: Vec::new(),
+                    },
+                },
+            });
+        }
+        self.resources.root_wal = Some(RootWal {
+            window,
+            stage: Arc::new(stage),
+            image,
+        });
+        Ok(())
+    }
+
     /// Build, invoke the ready callback, then enter the runner's event loop.
     /// Guest shutdown exits this isolated runner process.
     pub fn run(mut self, on_ready: impl FnOnce(VmmHandle) -> io::Result<()>) -> io::Result<()> {
@@ -387,6 +621,44 @@ impl<B: Backend> Builder<B> {
             )
             .expect("writing to String");
         }
+        #[cfg(all(
+            not(any(feature = "tee", feature = "efi", feature = "aws-nitro")),
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        ))]
+        if uses_default_cmdline {
+            self.prepare_root_stage()?;
+        }
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|value| value == "1")
+            && self.resources.root_wal.is_none()
+        {
+            let reason = if cfg!(pvisor_root_stage_wal_compatible) {
+                "the selected VM or root filesystem is not eligible"
+            } else {
+                "the embedded kernel does not advertise the host WAL ABI"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("root WAL required: {reason}"),
+            ));
+        }
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if let Some(wal) = &self.resources.root_wal {
+            use std::fmt::Write as _;
+            let prolog = command.prolog.get_or_insert_with(String::new);
+            let (baseline, generation) = wal.stage.session_ids();
+            write!(
+                prolog,
+                " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint"
+            )
+            .unwrap();
+            if let Some(image) = &wal.image {
+                write!(prolog, " pvisor_image_index={}", image.len).unwrap();
+            }
+        }
         if self.resources.rust_native_kernel {
             let prolog = command.prolog.get_or_insert_with(String::new);
             prolog.push_str(" root=/dev/root earlycon");
@@ -401,7 +673,10 @@ impl<B: Backend> Builder<B> {
             if let Some(value) = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_INET") {
                 use std::{fmt::Write as _, net::SocketAddrV4};
                 let invalid = || {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid native direct IPv4 route")
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid native direct IPv4 route",
+                    )
                 };
                 let value = value.to_str().ok_or_else(invalid)?;
                 let (role, endpoints) = value.split_once(',').ok_or_else(invalid)?;
@@ -414,9 +689,13 @@ impl<B: Backend> Builder<B> {
                     _ => return Err(invalid()),
                 };
                 use crate::devices::virtio::vsock::DIRECT_INET_PORT;
-                if [local, remote].iter().any(|endpoint| {
-                    endpoint.port() == 0 || !endpoint.ip().is_private()
-                }) || !self.vsock_ports.get(&DIRECT_INET_PORT).is_some_and(|(_, is_listener)| *is_listener == listen)
+                if [local, remote]
+                    .iter()
+                    .any(|endpoint| endpoint.port() == 0 || !endpoint.ip().is_private())
+                    || !self
+                        .vsock_ports
+                        .get(&DIRECT_INET_PORT)
+                        .is_some_and(|(_, is_listener)| *is_listener == listen)
                 {
                     return Err(invalid());
                 }
@@ -749,6 +1028,7 @@ impl<B: Backend> Builder<B> {
             shm_size: (shm_size != 0).then_some(shm_size),
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -758,6 +1038,7 @@ impl<B: Backend> Builder<B> {
         &mut self,
         tag: &str,
         path: &std::path::Path,
+        keep_file_pages: bool,
     ) -> io::Result<()> {
         if !path.is_absolute() || !path.is_dir() {
             return Err(io::Error::new(
@@ -778,7 +1059,12 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only: true,
             managed: false,
-            metadata_ttl: Duration::ZERO,
+            keep_file_pages,
+            metadata_ttl: if keep_file_pages {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            },
             overlay: None,
             virtual_entries: Vec::new(),
         })
@@ -819,6 +1105,7 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only,
             managed: true,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -861,6 +1148,7 @@ impl<B: Backend> Builder<B> {
             shm_size: Some(window),
             read_only: true,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: None,
             virtual_entries: Vec::new(),
@@ -891,6 +1179,7 @@ impl<B: Backend> Builder<B> {
             shm_size: (shm_size != 0).then_some(shm_size),
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay: Some(OverlaySource::Config(Box::new(overlay))),
             virtual_entries: Vec::new(),
@@ -936,6 +1225,7 @@ impl<B: Backend> Builder<B> {
             shm_size: None,
             read_only: false,
             managed: false,
+            keep_file_pages: false,
             metadata_ttl: Duration::ZERO,
             overlay,
             virtual_entries,
@@ -1223,7 +1513,12 @@ mod contract_tests {
     #[case::periodic_override(1, Some("0"), None, "")]
     #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
     #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
-    #[case::explicit_tickless(1, Some("1"), Some("1"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::explicit_tickless(
+        1,
+        Some("1"),
+        Some("1"),
+        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
+    )]
     #[case::smp_default(2, None, None, " pvisor_wall_deadline=1")]
     #[case::four_vcpu_default(4, None, None, " pvisor_wall_deadline=1")]
     #[case::smp_periodic_override(4, Some("0"), None, "")]
@@ -1244,7 +1539,11 @@ mod contract_tests {
             ""
         };
         assert_eq!(
-            native_timer_args(vcpus, tickless.map(OsStr::new), wall_deadline.map(OsStr::new)),
+            native_timer_args(
+                vcpus,
+                tickless.map(OsStr::new),
+                wall_deadline.map(OsStr::new)
+            ),
             expected
         );
     }
@@ -1285,11 +1584,13 @@ mod contract_tests {
     #[test]
     fn custom_init_preserves_the_explicit_empty_legacy_command_contract() {
         let result = command_line::<<NativeBackend as Backend>::Arch>(&command()).unwrap();
-        assert!(result
-            .prolog
-            .as_deref()
-            .unwrap()
-            .ends_with(" init=/init.pvisor"));
+        assert!(
+            result
+                .prolog
+                .as_deref()
+                .unwrap()
+                .ends_with(" init=/init.pvisor")
+        );
         assert_eq!(
             result.krun_env.as_deref(),
             Some(" KRUN_INIT=/payload KRUN_WORKDIR=/   ")

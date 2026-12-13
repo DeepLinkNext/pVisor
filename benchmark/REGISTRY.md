@@ -257,7 +257,11 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
+- **`git add -A` 并行预扫描诊断：** 用相同 Git 仓库分别对照并行预加载和串行检查、1 和 4 vCPU，以及 RNGK 单核 tickless 与周期 tick。校验最终 Git 树，不将关闭预加载当作跳过文件检查。预扫描和线程阶段使用独立的 Trace2 样本归因。
+- **`git add -A` 路径诊断：** 复用编译与 Git 本地对照的输入和计时边界。在 RNGK WAL 与 Firecracker 各自比较普通 `.git`、仅索引放 tmpfs、仅新对象放 tmpfs、两者均放 tmpfs。只测 `git add -A`，并核对最终索引树。Git Trace2 和系统调用跟踪使用独立 VM，不纳入延迟对照。
+- **RNGK WAL 编译与 Git 本地对照：** 同机同预算，以相同用户态工具链和 zlib 1.3.1 工作树对比 RNGK Image Pack rootfs stage 的 WAL 开关，以 Firecracker + ext4 作整条路径参照。分别计时从零构建 `libz.a`、单文件增量构建、`git status`、`git grep` 和 `git add`；每种工作流使用新 VM，不把启动或退出发布计入命令时钟。核对归档内容、Git 输出和索引。报告随机平衡区组的中位数和配对区间，保留 `.data/` 下的制品、日志和样本，不将对照差异归因于单一文件系统。
 - **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以[普通根和混合工作区](evidence/native-guest-immutable-lower.md#automatic-reuse-in-a-mixed-workspace)对照自动逐文件复用、关闭缓存和独占 passthrough。
+- **RNGK zlib 扫描与增量编译 CI：** 同一冻结 zlib 1.3.1 工作树、同一 Rust native kernel，配对比较 Linux ext4、普通 rootfs stage 和 WAL rootfs stage。扫描复用仓库首扫实验；编译先在每个新环境中生成 `libz.a`，再改动 `adler32.c`，计时重编该对象并更新 archive。guest 通过只读工具 volumes 使用 runner 的同一编译工具链，生成物留在 rootfs stage；VM 启动和初始完整编译不计入增量编译时钟。每臂 24 个平衡轮转配对，校验只编译目标源文件及对象/archive 非空；CI artifact 保存逐轮时钟、Criterion 记录、工具链版本和完整日志。结果仅作 B-FS-ENG 工程回归，不进入用户性能页。
 - **共享路径复测：** 同一 Rust native 制品和不可变程序根，4 vCPU / 256 MiB、CPU 2–5，比较普通直通、独占直通（1 秒 TTL）和 immutable lower + 私有 stage 上三遍真实 `rg`。每臂独立副本、宿主页缓存不清空；1 预热组、18 次平衡随机区组。核对每轮完整输出及宿主输入文件内容不变；独立 profile VM 分别执行 0–3 轮，用相邻前缀的最终请求数之差估计分轮增量，不混入耗时。[复现](vm/shared-paths.md)。
 - **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/rust-kernel-filesystem.md)。共享 rootfs VM API 结果不填充九运行时用户表。
 - **Rust native 写路径：** [配对实验](evidence/rust-kernel-write-path.md)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。
@@ -1193,7 +1197,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **角色与问题：** engineering A/B。候选版本是否使 Linux 固件或 Rust native guest 的计算、系统调用、进程间通信、跨 vCPU 唤醒、内存、磁盘文件或 virtio-fs 多文件元数据操作变慢？
 - **结论形式：** 按后端、负载列出基线和候选的 Criterion 中位耗时。两个 pVisor 后端各自对比本后端基线；顺序比较单项变慢超过 15% 时，用 16 对平衡试次复核，复核的配对变化下四分位仍超过 15% 才失败。固定 Firecracker 是同机参照，不是产品性能下限。
 - **实验设计：** 同一台 Linux x86_64/KVM 主机，256 MiB，使用相同静态探针；保留原 17 项（1 vCPU，跨 vCPU 唤醒项为 2 vCPU），另以 4 vCPU 跑同一组负载。每项只和同后端、同 vCPU 数的基线比较；各版本用自身默认定时器策略。每次新 VM 在 guest 内计时。分别采样整数循环、系统调用、单/跨 vCPU 双进程管道往返、内存复制和匿名映射首次触页。文件负载区分顺序写、预热后顺序/乱序读和乱序覆写；磁盘写含 fsync；`/work` 上另外创建、`stat` 和删除 32×32 个文件，覆盖 virtio-fs 根的多文件元数据路径。tmpfs 单独测数据读写、单文件元数据和多文件目录遍历。检查数据、挂载类型和成功完成标记；4 vCPU 组另核验 guest 在线 CPU 数，跨 vCPU 唤醒项还要确认两端位于不同 vCPU。缺项或失败不计作通过。pVisor 使用 virtio-fs，Firecracker 使用 ext4/virtio-blk，不宣称裸盘等价。跨 vCPU 唤醒和多文件元数据项直接来自 kata 3.31.0 对照中发现的跨核 IPI 与目录元数据路径，用来防止后续回归。
-- **Stage 口径：** 两种 pVisor guest 的四个磁盘负载和文件树负载在 `/work` 测，使用不可变空 lower 和每 VM 独占的新 upper/work，不含 review/apply；其他负载及 Firecracker 路径不变。保持原操作、计时边界和校验，重建两版，不与直通历史样本混用。
+- **Stage 口径：** 四个磁盘负载和文件树负载都在 `/work` 测。候选 Rust native RNGK 使用不可变 rootfs lower 和独占 rootfs upper/work，经 `stage_rootfs` 进入 WAL；Linux 固件仍使用普通 rootfs overlay，基线保留原独立 `/work` overlay。其余负载及 Firecracker ext4 路径不变。保持原操作、计时边界和校验，重建两版，不与直通历史样本混用；报告应标出 stage 路径不同。
 - **入口：** `mise run benchmark -- vm/guest`；[复现与门禁](vm/guest.md)。这是顺序测量的工程门禁，不发布跨后端加速结论。
 - **机制诊断：** [Rust guest 共享文件 I/O](evidence/native-guest-file-io.md) 分开验证热读的属性校验、同步写的确认、tmpfs 目录遍历和新文件分阶段发布。
 - **#212 后续：** [可变文件的请求与确认](evidence/native-file-handoff.md) 对照标量和散读、精确写入、宿主 RAM 屏障与显式新树发布；不更改原门禁或为 `:rw` 延迟确认。

@@ -9,20 +9,22 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aster_fuse::{
-    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCompleteFn, FuseCompletion,
-    FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation, MIN_MAX_WRITE,
+    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseAttrReply, FuseCompleteFn,
+    FuseCompletion, FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation,
+    MIN_MAX_WRITE,
     ops::{
         forget::{BatchForgetOperation, ForgetOperation, ForgetReq},
         fsync::{FsyncFlags, FsyncOperation, FsyncdirOperation, SyncFsOperation},
         init::{FuseInitFlags, FuseInitFlags2, InitOperation, InitReq},
-        read::{ReadOperation, ReadReq},
+        open::{OpenOperation, OpenReply},
+        read::{ImageRead, ReadImageBatchOperation, ReadOperation, ReadReq},
         readdir::ReaddirOperation,
         readlink::{MAX_READLINK_LEN, ReadlinkOperation},
         release::{ReleaseOperation, ReleaseOptions},
         write::{WriteOperation, WriteReq},
     },
 };
-use ostd::{info, mm::io::util::HasVmReaderWriter};
+use ostd::{info, mm::io::util::HasVmReaderWriter, sync::WaitQueue};
 use smallvec::smallvec;
 
 use super::{
@@ -51,11 +53,25 @@ pub struct FuseSession {
     negotiated_flags2: FuseInitFlags2,
 }
 
+/// Waits for WAL descriptor admission or completion.
+/// Returns false only when the wait expires without satisfying the predicate.
+pub type WalWait<'a> = dyn Fn(&WaitQueue, &mut dyn FnMut() -> bool) -> bool + 'a;
+
 impl FuseSession {
     /// Creates a new FUSE session by performing `FUSE_INIT` negotiation with
     /// the server.
-    pub fn new(device: Arc<FileSystemDevice>) -> Result<Arc<Self>, FuseError> {
-        let requested_flags = Self::init_flags();
+    pub fn new(
+        device: Arc<FileSystemDevice>,
+        bulk_directory_import: bool,
+    ) -> Result<Arc<Self>, FuseError> {
+        let mut requested_flags = Self::init_flags();
+        if bulk_directory_import
+            || device
+                .features
+                .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
+        {
+            requested_flags.insert(FuseInitFlags::DO_READDIRPLUS);
+        }
         let mut requested_flags2 = FuseInitFlags2::empty();
         if device
             .features
@@ -67,7 +83,8 @@ impl FuseSession {
             .features
             .contains(FileSystemFeatures::PVISOR_DATA_OBJECT)
         {
-            requested_flags2 |= FuseInitFlags2::PVISOR_DATA_OBJECT;
+            requested_flags2 |=
+                FuseInitFlags2::PVISOR_DATA_OBJECT | FuseInitFlags2::PVISOR_OPEN_ATTR;
         }
         let mut operation = InitOperation::new(InitReq::new(
             FUSE_KERNEL_VERSION,
@@ -181,6 +198,36 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Whether root mountpoint identity checks are available.
+    pub fn can_check_mountpoint(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_CHECK_MOUNTPOINT)
+    }
+
+    /// Returns the opener's wire credentials on a host-certified immutable
+    /// read-only share. Other mounts must open eagerly.
+    pub fn immutable_open_credentials(&self) -> Option<(u32, u32, u32)> {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMMUTABLE_LAZY_OPEN)
+            .then(request_credentials)
+    }
+
+    /// Materializes a delayed OPEN with the credentials captured at open time.
+    pub fn open_as(
+        &self,
+        nodeid: FuseNodeId,
+        mut operation: OpenOperation,
+        credentials: (u32, u32, u32),
+    ) -> Result<(OpenReply, Option<u64>, Option<FuseAttrReply>), FuseError> {
+        let waiter =
+            self.device
+                .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials, None)?;
+        let payload_len = waiter.wait().payload_len()?;
+        waiter.parse_reply::<OpenOperation>(payload_len)
+    }
+
     /// Returns the directory-image generation and request credentials if the
     /// protocol is negotiated and no invalidating request is in flight.
     pub fn read_index_scope(&self) -> Option<(u64, (u32, u32, u32))> {
@@ -216,6 +263,109 @@ impl FuseSession {
         data_buf: FuseReplyBuf,
     ) -> Result<usize, FuseError> {
         self.read_buffers(nodeid, read_request, smallvec![data_buf])
+    }
+
+    /// This mount can authorize a positional image read without an open handle.
+    pub fn supports_image_read(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMAGE_READ)
+    }
+
+    /// This image mount accepts a READDIRPLUS reply with an exhaustion flag.
+    pub fn supports_image_dir_eof(&self) -> bool {
+        self.device.features.contains(
+            FileSystemFeatures::PVISOR_IMAGE_READ | FileSystemFeatures::PVISOR_IMAGE_DIR_EOF,
+        )
+    }
+
+    /// This mount accepts one request for multiple authorized image siblings.
+    pub fn supports_image_batch_read(&self) -> bool {
+        self.device.features.contains(
+            FileSystemFeatures::PVISOR_IMAGE_READ | FileSystemFeatures::PVISOR_IMAGE_BATCH_READ,
+        )
+    }
+
+    /// Reads complete siblings directly into the supplied first-page prefixes.
+    pub fn read_image_batch(
+        &self,
+        parent: FuseNodeId,
+        files: &[ImageRead],
+        buffers: FuseReplyBufs,
+    ) -> Result<(), FuseError> {
+        let mut operation = ReadImageBatchOperation(files);
+        let waiter = self.device.submit_fuse_op(
+            parent,
+            &mut operation,
+            Some(FuseDataBuf::Read(buffers)),
+            None,
+        )?;
+        waiter.wait().payload_len()?;
+        Ok(())
+    }
+
+    /// Retrieves previously staged bytes using the session-private journal.
+    pub fn wal_read(
+        &self,
+        offset: u64,
+        bytes: &mut [u8],
+        wait: &WalWait<'_>,
+    ) -> Result<(), FuseError> {
+        let buf = self.alloc_read_buf(bytes.len())?;
+        let mut op = ReadOperation::wal(ReadReq::new(
+            FuseFileHandle::new(0),
+            offset,
+            bytes.len() as u32,
+            0,
+        ));
+        let waiter = self.device.submit_fuse_op_as(
+            FUSE_ROOT_ID,
+            &mut op,
+            Some(FuseDataBuf::Read(smallvec![buf.clone()])),
+            None,
+            request_credentials(),
+            Some(wait),
+        )?;
+        if waiter.wait_wal(wait)?.payload_len()? != bytes.len() {
+            return Err(FuseError::MalformedResponse);
+        }
+        buf.reader()
+            .unwrap()
+            .read(&mut ostd::mm::VmWriter::from(bytes));
+        Ok(())
+    }
+
+    /// Stages bytes without advancing the supervisor's published cursor.
+    pub fn wal_append(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        wait: &WalWait<'_>,
+    ) -> Result<(), FuseError> {
+        let buf = self.alloc_write_buf(bytes.len())?;
+        buf.writer()
+            .unwrap()
+            .write(&mut ostd::mm::VmReader::from(bytes));
+        let mut op = WriteOperation::wal(WriteReq::new(
+            FuseFileHandle::new(0),
+            offset,
+            bytes.len() as u32,
+            0,
+            aster_fuse::WriteFlags::empty(),
+        ));
+        let waiter = self.device.submit_fuse_op_as(
+            FUSE_ROOT_ID,
+            &mut op,
+            Some(FuseDataBuf::Write(smallvec![buf])),
+            None,
+            request_credentials(),
+            Some(wait),
+        )?;
+        match waiter.wait_wal(wait)? {
+            FuseCompletion::Complete(_) => Ok(()),
+            FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
+            _ => Err(FuseError::MalformedResponse),
+        }
     }
 
     /// Reads into one or more DMA buffers and returns the validated byte count.
@@ -343,12 +493,16 @@ impl FuseSession {
         }
 
         let mut operation = ForgetOperation::new(ForgetReq::new(nlookup));
-        let request = self
-            .device
-            .prepare_request(nodeid, &mut operation, None, None)?;
+        let request = self.device.prepare_request(
+            nodeid,
+            &mut operation,
+            None,
+            None,
+            request_credentials(),
+        )?;
         self.device
             .hiprio_queue
-            .add_request(request, operation.opcode(), false)?;
+            .add_request(request, operation.opcode(), false, None)?;
 
         Ok(())
     }
@@ -367,12 +521,16 @@ impl FuseSession {
                 continue;
             }
             let mut operation = BatchForgetOperation(batch);
-            let request = self
-                .device
-                .prepare_request(FUSE_ROOT_ID, &mut operation, None, None)?;
+            let request = self.device.prepare_request(
+                FUSE_ROOT_ID,
+                &mut operation,
+                None,
+                None,
+                request_credentials(),
+            )?;
             self.device
                 .hiprio_queue
-                .add_request(request, operation.opcode(), false)?;
+                .add_request(request, operation.opcode(), false, None)?;
         }
         Ok(())
     }
@@ -417,6 +575,20 @@ impl FuseSession {
     /// protocol minor. Unsupported servers reply with `ENOSYS`.
     pub fn syncfs(&self) -> Result<(), FuseError> {
         self.do_fuse_op(FUSE_ROOT_ID, SyncFsOperation)
+    }
+
+    /// Requests publication and backing synchronization of the private WAL.
+    pub fn wal_sync(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
+        let waiter = self.device.submit_fuse_op_as(
+            FUSE_ROOT_ID,
+            &mut SyncFsOperation,
+            None,
+            None,
+            request_credentials(),
+            Some(wait),
+        )?;
+        let payload = waiter.wait_wal(wait)?.payload_len()?;
+        waiter.parse_reply::<SyncFsOperation>(payload)
     }
 }
 

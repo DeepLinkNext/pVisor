@@ -341,7 +341,7 @@ impl PageCacheBackend for MockPageCacheBackend {
     fn write_page_async(
         &self,
         page_idx: usize,
-        page: LockedCachePage,
+        mut page: LockedCachePage,
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         if page_idx >= self.num_pages {
@@ -361,14 +361,12 @@ impl PageCacheBackend for MockPageCacheBackend {
             page_idx,
             segment,
             Box::new(move |_| {
-                completion_page.clear_writing_back();
+                completion_page.complete_writeback(true);
             }),
             io_batch,
         );
         if result.is_err() {
-            let locked = page.lock();
-            locked.set_dirty();
-            locked.clear_writing_back();
+            page.complete_writeback(false);
         }
         result
     }

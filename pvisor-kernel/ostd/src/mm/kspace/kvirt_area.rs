@@ -9,10 +9,10 @@ use super::{KERNEL_PAGE_TABLE, KernelPtConfig, MappedItem};
 use crate::{
     irq,
     mm::{
-        HasSize, PAGE_SIZE, Paddr, Split, Vaddr,
+        HasSize, PAGE_SIZE, Paddr, PagingConstsTrait, Split, Vaddr,
         frame::{Frame, meta::AnyFrameMeta},
         page_prop::PageProperty,
-        page_table::{largest_pages, max_page_level},
+        page_table::{PageTableError, largest_pages, max_page_level},
     },
 };
 
@@ -127,24 +127,38 @@ impl KVirtArea {
         frames: impl Iterator<Item = Frame<T>>,
         prop: PageProperty,
     ) -> Self {
+        Self::try_map_frames(area_size, map_offset, frames, prop)
+            .expect("Failed to map kernel virtual area")
+    }
+
+    /// Maps frames as above, releasing both the range and any partial mappings on error.
+    pub(crate) fn try_map_frames<T: AnyFrameMeta + ?Sized>(
+        area_size: usize,
+        map_offset: usize,
+        frames: impl Iterator<Item = Frame<T>>,
+        prop: PageProperty,
+    ) -> crate::Result<Self> {
         assert!(area_size.is_multiple_of(PAGE_SIZE));
         assert!(map_offset.is_multiple_of(PAGE_SIZE));
 
         let irq_guard = irq::disable_local();
 
-        let range = kvirt_area_allocator(&irq_guard).alloc(area_size).unwrap();
-        let cursor_range = range.start + map_offset..range.end;
+        let range = kvirt_area_allocator(&irq_guard)
+            .alloc(area_size)
+            .map_err(|_| crate::Error::NoMemory)?;
+        let area = Self { range };
+        let cursor_range = area.start() + map_offset..area.end();
 
         let page_table = KERNEL_PAGE_TABLE.get().unwrap();
-        let mut cursor = page_table.cursor_mut(&irq_guard, &cursor_range).unwrap();
+        let mut cursor = page_table.cursor_mut(&irq_guard, &cursor_range)?;
 
         for frame in frames.into_iter() {
             // SAFETY: The constructor of the `KVirtArea` has already ensured
             // that this mapping does not affect kernel's memory safety.
-            unsafe { cursor.map(MappedItem::Tracked(Frame::from_unsized(frame), prop)) };
+            unsafe { cursor.try_map(MappedItem::Tracked(Frame::from_unsized(frame), prop))? };
         }
 
-        Self { range }
+        Ok(area)
     }
 
     /// Creates a kernel virtual area and maps untracked frames into it.
@@ -209,7 +223,18 @@ impl Drop for KVirtArea {
         // 1. Unmap all mapped pages.
         let page_table = KERNEL_PAGE_TABLE.get().unwrap();
         let range = self.start()..self.end();
-        let mut cursor = page_table.cursor_mut(&irq_guard, &range).unwrap();
+        let mut cursor = page_table
+            .cursor_mut(&irq_guard, &range)
+            .or_else(|err| match err {
+                // Lock the existing root without allocating missing page-table nodes.
+                PageTableError::NoMemory => page_table.cursor_mut_with_min_level(
+                    &irq_guard,
+                    &range,
+                    KernelPtConfig::NR_LEVELS,
+                ),
+                err => Err(err),
+            })
+            .unwrap();
         loop {
             // SAFETY:
             // 1. The range is under `KVirtArea`, so it is safe to unmap.

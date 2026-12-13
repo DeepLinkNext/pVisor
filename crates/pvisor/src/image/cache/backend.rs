@@ -1,5 +1,8 @@
 //! Shared lazy image metadata and verified content, independent of transport.
-use super::{CacheClient, MAX_READ, Request as CacheRequest, Response, hash};
+use super::{
+    CacheClient, MAX_READ, Request as CacheRequest, Response, hash,
+    portable::{LocalImage, ObjectContent},
+};
 use anyhow::{Context, ensure};
 use fs2::FileExt;
 use pvisor_overlay_core::backend::{FileAttr, FileType};
@@ -21,6 +24,12 @@ pub(super) struct Node {
     pub(super) target: Option<Vec<u8>>,
     pub(super) override_stat: Vec<u8>,
     pub(super) cache: PathBuf,
+}
+
+pub(super) struct GuestChild {
+    pub(super) name: OsString,
+    pub(super) node: Node,
+    pub(super) content: Option<ObjectContent>,
 }
 
 // File identity is the outer key; 1 MiB block indices only have meaning within it.
@@ -152,6 +161,11 @@ impl RemoteFs {
             digest: digest.clone(),
             downloads: downloads.clone(),
             hot: Mutex::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shared: client
+                .local_directory()
+                .filter(|_| client.is_local_pool())
+                .and_then(super::portable::shared_pages::SharedReader::discover),
         });
         let mut fs = Self {
             downloads,
@@ -679,6 +693,17 @@ impl RemoteFs {
         ino: u64,
         cookie: usize,
     ) -> anyhow::Result<Vec<(u64, FileType, OsString)>> {
+        self.map_directory_page(ino, cookie, |node, name| {
+            (node.attr.ino, node.attr.kind, name)
+        })
+    }
+
+    fn map_directory_page<T>(
+        &mut self,
+        ino: u64,
+        cookie: usize,
+        mut item: impl FnMut(Node, OsString) -> T,
+    ) -> anyhow::Result<Vec<T>> {
         let node = self.node(ino)?.clone();
         ensure!(node.attr.kind == FileType::Directory, "not a directory");
         let mut entries = Vec::new();
@@ -688,9 +713,9 @@ impl RemoteFs {
                 .unwrap_or(Path::new(""));
             let parent = self.lookup_path(parent.as_os_str().as_bytes().to_vec())?;
             if cookie == 0 {
-                entries.push((ino, FileType::Directory, ".".into()));
+                entries.push(item(node.clone(), ".".into()));
             }
-            entries.push((parent.attr.ino, FileType::Directory, "..".into()));
+            entries.push(item(parent, "..".into()));
         }
         let offset = cookie.saturating_sub(2);
         let boundary = self
@@ -731,14 +756,71 @@ impl RemoteFs {
             }
             path.extend_from_slice(name);
             let child = self.make_node(path, attr.clone(), false)?;
-            entries.push((
-                child.attr.ino,
-                child.attr.kind,
-                OsString::from_vec(name.clone()),
-            ));
+            entries.push(item(child, OsString::from_vec(name.clone())));
         }
 
         Ok(entries)
+    }
+
+    pub(super) fn guest_children(
+        &mut self,
+        node: &Node,
+        limit: usize,
+        local: Option<&LocalImage>,
+    ) -> anyhow::Result<Option<Vec<GuestChild>>> {
+        if let Some(local) = local {
+            let Some(children) = local.children(&node.path, limit)? else {
+                return Ok(None);
+            };
+            let mut entries = Vec::with_capacity(children.len());
+            for child in children {
+                let mut path = node.path.clone();
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(&child.name);
+                entries.push(GuestChild {
+                    name: OsString::from_vec(child.name),
+                    node: self.make_node(path, child.metadata, false)?,
+                    content: child.content,
+                });
+            }
+            return Ok(Some(entries));
+        }
+        let directory = node.attr.ino;
+        self.nodes.entry(directory).or_insert_with(|| node.clone());
+        self.collect_directory(directory, limit, |node, name| GuestChild {
+            name,
+            node,
+            content: None,
+        })
+    }
+
+    pub(super) fn directory_attributes(
+        &mut self,
+        ino: u64,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<(OsString, FileAttr)>>> {
+        self.collect_directory(ino, limit, |node, name| (name, node.attr))
+    }
+
+    fn collect_directory<T>(
+        &mut self,
+        ino: u64,
+        limit: usize,
+        mut entry: impl FnMut(Node, OsString) -> T,
+    ) -> anyhow::Result<Option<Vec<T>>> {
+        let mut entries = Vec::new();
+        loop {
+            let page = self.map_directory_page(ino, entries.len() + 2, &mut entry)?;
+            if page.is_empty() {
+                return Ok(Some(entries));
+            }
+            if entries.len() + page.len() > limit {
+                return Ok(None);
+            }
+            entries.extend(page);
+        }
     }
 
     /// Compatibility for direct projection: its trait requires a complete host
@@ -767,37 +849,23 @@ pub(super) struct ContentReader {
     digest: String,
     downloads: Arc<Mutex<super::progress::Downloads>>,
     hot: Mutex<HotBlocks>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shared: Option<super::portable::shared_pages::SharedReader>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct ContentObject<'a> {
+    pub(super) inode: u64,
+    pub(super) size: u64,
+    pub(super) path: &'a [u8],
+    pub(super) cache: Option<&'a Path>,
+}
+
 impl ContentReader {
-    fn block(&self, node: &Node, index: u64) -> anyhow::Result<(Arc<[u8]>, bool)> {
-        if let Some(bytes) = self.hot.lock().unwrap().get(node.attr.ino, index) {
+    fn block(&self, object: ContentObject<'_>, index: u64) -> anyhow::Result<(Arc<[u8]>, bool)> {
+        if let Some(bytes) = self.hot.lock().unwrap().get(object.inode, index) {
             return Ok((bytes, true));
         }
-        // The local pool is already durable. Never accumulate a second raw
-        // representation on disk; decoded blocks remain bounded in memory.
-        if self.client.is_local_pool() {
-            let offset = index
-                .checked_mul(MAX_READ as u64)
-                .context("block offset overflow")?;
-            let length = node.attr.size.saturating_sub(offset).min(MAX_READ as u64) as u32;
-            let (_, body) = self.client.request(CacheRequest::Read {
-                digest: self.digest.clone(),
-                path: node.path.clone(),
-                offset,
-                length,
-            })?;
-            ensure!(
-                body.len() == length as usize,
-                "local pool returned a short block"
-            );
-            let body: Arc<[u8]> = body.into();
-            self.hot
-                .lock()
-                .unwrap()
-                .insert(node.attr.ino, index, body.clone());
-            return Ok((body, false));
-        }
-        let directory = &node.cache;
+        let directory = object.cache.context("missing content cache path")?;
         fs::create_dir_all(directory)?;
         let path = directory.join(index.to_string());
         // Persistent lock inodes prevent unlink/reopen from splitting flock
@@ -814,7 +882,7 @@ impl ContentReader {
         let offset = index
             .checked_mul(MAX_READ as u64)
             .context("cache block offset overflow")?;
-        let length = node.attr.size.saturating_sub(offset).min(MAX_READ as u64) as usize;
+        let length = object.size.saturating_sub(offset).min(MAX_READ as u64) as usize;
         match fs::read(&path) {
             Ok(bytes)
                 if bytes.len() == length + 32
@@ -824,7 +892,7 @@ impl ContentReader {
                 self.hot
                     .lock()
                     .unwrap()
-                    .insert(node.attr.ino, index, body.clone());
+                    .insert(object.inode, index, body.clone());
                 return Ok((body, true));
             }
             Ok(_) => {
@@ -833,9 +901,9 @@ impl ContentReader {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let (_, body) = self.client.request(CacheRequest::Read {
+        let (response, body) = self.client.request(CacheRequest::Read {
             digest: self.digest.clone(),
-            path: node.path.clone(),
+            path: object.path.to_vec(),
             offset,
             length: length as u32,
         })?;
@@ -843,19 +911,23 @@ impl ContentReader {
             body.len() == length,
             "remote file returned a short block before EOF"
         );
+        let Response::Data { sha256, .. } = response else {
+            anyhow::bail!("expected verified cache data response");
+        };
+        let checksum = super::protocol::parse_digest(&sha256)?;
         self.downloads
             .lock()
             .unwrap()
-            .received(&node.path, body.len());
+            .received(object.path, body.len());
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&Sha256::digest(&body))?;
+        temporary.write_all(&checksum)?;
         temporary.write_all(&body)?;
         temporary.persist(&path)?;
         let body: Arc<[u8]> = body.into();
         self.hot
             .lock()
             .unwrap()
-            .insert(node.attr.ino, index, body.clone());
+            .insert(object.inode, index, body.clone());
         Ok((body, false))
     }
 
@@ -881,15 +953,67 @@ impl ContentReader {
             node.attr.kind == FileType::RegularFile,
             "read requires a regular file"
         );
-        let end = offset.saturating_add(u64::from(size)).min(node.attr.size);
+        self.read_object(
+            ContentObject {
+                inode: node.attr.ino,
+                size: node.attr.size,
+                path: &node.path,
+                cache: Some(&node.cache),
+            },
+            offset,
+            size,
+            sink,
+            None,
+        )
+    }
+
+    pub(super) fn read_object(
+        &self,
+        object: ContentObject<'_>,
+        offset: u64,
+        size: u32,
+        sink: &mut dyn std::io::Write,
+        local: Option<(&LocalImage, &ObjectContent)>,
+    ) -> anyhow::Result<usize> {
+        let end = offset.saturating_add(u64::from(size)).min(object.size);
         let mut cursor = offset;
         while cursor < end {
-            let (bytes, cached) = self.block(node, cursor / u64::from(MAX_READ))?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if object.size > u64::from(MAX_READ)
+                && let Some(shared) = &self.shared
+                && let Some(count) =
+                    shared.read(&self.digest, object, cursor, (end - cursor) as usize, sink)?
+            {
+                cursor += count as u64;
+                continue;
+            }
+            if self.client.is_local_pool() {
+                let length = (end - cursor).min(u64::from(MAX_READ)) as u32;
+                if let Some((image, content)) = local {
+                    self.client.read_local_object(
+                        image,
+                        content,
+                        object.size,
+                        cursor,
+                        length,
+                        sink,
+                    )?;
+                } else {
+                    let bytes =
+                        self.client
+                            .read_local_pool(&self.digest, object.path, cursor, length)?;
+                    ensure!(bytes.len() == length as usize, "short verified image range");
+                    sink.write_all(&bytes)?;
+                }
+                cursor += u64::from(length);
+                continue;
+            }
+            let (bytes, cached) = self.block(object, cursor / u64::from(MAX_READ))?;
             let begin = (cursor % u64::from(MAX_READ)) as usize;
             let count = (end - cursor).min((bytes.len() - begin) as u64) as usize;
             sink.write_all(&bytes[begin..begin + count])?;
-            if cached && !self.client.is_local_pool() {
-                self.downloads.lock().unwrap().cached(&node.path, count);
+            if cached {
+                self.downloads.lock().unwrap().cached(object.path, count);
             }
             cursor += count as u64;
         }

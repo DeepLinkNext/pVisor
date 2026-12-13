@@ -182,7 +182,7 @@ impl VmMapping {
     }
 
     pub(crate) fn inode_for_sync(&self) -> Option<&Arc<dyn Inode>> {
-        if self.vmo().is_some_and(|vmo| vmo.fixed_eof) {
+        if self.vmo().is_some_and(|vmo| vmo.file_eof.is_some()) {
             return None;
         }
         self.inode()
@@ -198,17 +198,14 @@ impl VmMapping {
 
     /// Returns a reference to the VMO for reverse mappings.
     ///
-    /// This method will return `Some(_)` if this mapping is shared and
-    /// VMO-backed.
-    //
-    // FIXME: According to Linux behavior, private mappings and COWed pages
-    // are also affected by file operations (e.g., truncation). So reverse
-    // mappings should also include them. We don't do this for now, as the
-    // man pages say that private mappings have unspecified behavior if the
-    // file content changes later on.
+    /// Shared mappings and private mappings tracking truncation register their range.
     pub(super) fn vmo_for_rmap(&self) -> Option<&Arc<Vmo>> {
         match &self.mapped_mem {
-            MappedMemory::Vmo(vmo) if self.map_mode.is_shared() => Some(vmo.vmo()),
+            MappedMemory::Vmo(vmo)
+                if self.map_mode.is_shared() || vmo.file_eof == Some(FileEof::Resizable) =>
+            {
+                Some(vmo.vmo())
+            }
             _ => None,
         }
     }
@@ -387,10 +384,10 @@ impl VmMapping {
 
         let page_aligned_addr = page_fault_info.address.align_down(PAGE_SIZE);
         if let Some(vmo) = self.vmo()
-            && vmo.fixed_eof
+            && vmo.file_eof.is_some()
             && page_aligned_addr - self.map_to_addr >= vmo.valid_size()
         {
-            return_errno_with_message!(Errno::ENXIO, "page beyond immutable file EOF");
+            return_errno_with_message!(Errno::ENXIO, "page beyond file EOF");
         }
         let is_write = page_fault_info.required_perms.contains(VmPerms::WRITE);
 
@@ -398,27 +395,18 @@ impl VmMapping {
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
         {
-            let res = self.handle_page_faults_around(
-                vm_space,
-                page_aligned_addr,
-                page_fault_info.required_perms,
-                rss_delta,
-            );
-
-            // Errors caused by the "around" pages should be ignored, so here we
-            // only return the error if the faulting page is still not mapped.
-            if res.is_err() {
-                let preempt_guard = disable_preempt();
-                let mut cursor = vm_space.cursor(
-                    &preempt_guard,
-                    &(page_aligned_addr..page_aligned_addr + PAGE_SIZE),
-                )?;
-                if let (_, Some(_)) = cursor.query().unwrap() {
-                    return Ok(());
-                }
+            if self
+                .handle_page_faults_around(
+                    vm_space,
+                    page_aligned_addr,
+                    page_fault_info.required_perms,
+                    rss_delta,
+                )
+                .is_ok()
+            {
+                return Ok(());
             }
-
-            return res;
+            // A speculative neighbor may fail while the requested page is readable.
         } else if let MappedMemory::Device(ref mapped_obj) = self.mapped_mem {
             let handle = MapHandle {
                 vm_mapping: self,
@@ -611,6 +599,9 @@ impl VmMapping {
 
         let page_offset = page_aligned_addr - self.map_to_addr;
         if !self.map_mode.is_shared() && page_offset >= vmo.valid_size() {
+            if vmo.file_eof.is_some() {
+                return Err(VmoCommitError::Err(Error::new(Errno::ENXIO)));
+            }
             // The page index is outside the VMO. This is only allowed in private mapping.
             return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
         }
@@ -710,7 +701,7 @@ impl VmMapping {
                 Err(err) => {
                     let index = err.pending_index()?;
                     drop(preempt_guard);
-                    if vmo.fixed_eof && matches!(err, VmoCommitError::NeedIo { .. }) {
+                    if matches!(err, VmoCommitError::NeedIo { .. }) {
                         let end = (vmo.offset() + end_offset) / PAGE_SIZE;
                         if index + 1 < end {
                             // A failed speculative batch must not fail a valid single-page fault.
@@ -946,12 +937,18 @@ impl MappedMemory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileEof {
+    Immutable,
+    Resizable,
+}
+
 /// A wrapper that represents a mapped [`Vmo`] and provide required functionalities
 /// that need to be provided to mappings from the VMO.
 #[derive(Debug)]
 pub(super) struct MappedVmo {
     vmo: Arc<Vmo>,
-    pub(super) fixed_eof: bool,
+    pub(super) file_eof: Option<FileEof>,
     /// Represents the mapped offset in the VMO for the mapping.
     offset: usize,
     /// Whether the VMO's writable mappings need to be tracked, and the
@@ -968,7 +965,7 @@ impl MappedVmo {
 
         Ok(Self {
             vmo,
-            fixed_eof: false,
+            file_eof: None,
             offset,
             is_writable_tracked,
         })
@@ -1052,7 +1049,7 @@ impl MappedVmo {
         Self {
             vmo: self.vmo.clone(),
             offset,
-            fixed_eof: self.fixed_eof,
+            file_eof: self.file_eof,
             is_writable_tracked: self.is_writable_tracked,
         }
     }

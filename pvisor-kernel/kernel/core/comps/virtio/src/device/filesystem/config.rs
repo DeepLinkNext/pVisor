@@ -13,18 +13,44 @@ bitflags::bitflags! {
     /// The virtio-fs feature bits supported by the driver.
     pub(super) struct FileSystemFeatures: u64 {
         const NOTIFICATION = 1 << 0;
+        const PVISOR_IMAGE_DIR_EOF = 1 << 12;
+        const PVISOR_IMAGE_BATCH_READ = 1 << 13;
+        const PVISOR_IMAGE_READ = 1 << 14;
+        const PVISOR_CHECK_MOUNTPOINT = 1 << 17;
+        const PVISOR_NEGATIVE_ENTRY = 1 << 18;
         const PVISOR_DATA_OBJECT = 1 << 19;
         const PVISOR_INLINE_METADATA = 1 << 23;
+        // Existing wire aliases; new device features must use device-specific bits.
         const PVISOR_READ_INDEX = 1 << 24;
+        const PVISOR_IMMUTABLE_LAZY_OPEN = 1 << 27;
     }
 }
 
 impl FileSystemFeatures {
     /// Returns the virtio-fs feature bits supported by this driver.
-    pub(super) fn supported_features() -> Self {
-        Self::PVISOR_DATA_OBJECT | Self::PVISOR_INLINE_METADATA | Self::PVISOR_READ_INDEX
+    pub(super) const fn supported_features() -> Self {
+        Self::from_bits_truncate(
+            Self::PVISOR_IMAGE_DIR_EOF.bits()
+                | Self::PVISOR_IMAGE_BATCH_READ.bits()
+                | Self::PVISOR_IMAGE_READ.bits()
+                | Self::PVISOR_CHECK_MOUNTPOINT.bits()
+                | Self::PVISOR_NEGATIVE_ENTRY.bits()
+                | Self::PVISOR_DATA_OBJECT.bits()
+                | Self::PVISOR_INLINE_METADATA.bits()
+                | Self::PVISOR_READ_INDEX.bits()
+                | Self::PVISOR_IMMUTABLE_LAZY_OPEN.bits(),
+        )
     }
 }
+
+const _: () = {
+    let aliases = FileSystemFeatures::PVISOR_READ_INDEX.bits()
+        | FileSystemFeatures::PVISOR_IMMUTABLE_LAZY_OPEN.bits();
+    assert!(
+        FileSystemFeatures::supported_features().bits() & !(crate::DEVICE_FEATURE_MASK | aliases)
+            == 0
+    );
+};
 
 /// The virtio-fs device configuration layout.
 #[repr(C)]

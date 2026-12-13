@@ -364,7 +364,7 @@ impl Daemon {
         let tmp = self.state.join(&parked).join("run/tmp");
         let mut uppers = groups(&tmp)?
             .into_iter()
-            .map(|path| path.join("root-upper"))
+            .flat_map(|path| [path.join("root-stage/upper"), path.join("root-upper")])
             .filter(|path| path.is_dir());
         let upper = uppers
             .next()

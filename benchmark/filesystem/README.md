@@ -24,6 +24,18 @@ creation, workload/checksum and successful exit are inside it.
 Child groups have a 30-second deadline. Every calibration and warmup invocation
 has the same validation and raw logs as measured operations.
 
+## RNGK WAL zlib CI
+
+`wal-cold-scan.yml` compares first scan and an incremental zlib archive build on
+Linux ext4, an ordinary RNGK rootfs stage and a WAL RNGK rootfs stage. The build
+fixture primes `libz.a`, changes `adler32.c`, then times the single-file rebuild
+and archive update. Guest startup and the priming build are outside that clock.
+The guest reads the runner's compiler through read-only toolchain volumes;
+generated source and build artifacts stay in the rootfs stage.
+The workflow retains paired Criterion samples, artifact-size checks, compiler
+version and input-integrity validation in its Actions artifact. This is an
+engineering regression workload, not a published cross-platform benchmark.
+
 ## Layered user comparison {#user-workloads}
 
 Set `PVISOR_BENCH_LAYERED_CONFIG` to an absolute JSON file:

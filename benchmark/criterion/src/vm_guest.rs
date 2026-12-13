@@ -160,13 +160,19 @@ impl Subjects {
         let elapsed = duration(&stdout, metric)?;
         ensure!(elapsed <= wall, "guest duration exceeds VM lifetime");
         if let Some(stage) = &stage {
-            for path in [stage.join("lower"), root.join("work")] {
+            let lower = stage.join("lower");
+            if lower.exists() {
                 ensure!(
-                    fs::read_dir(&path)?.next().is_none(),
+                    fs::read_dir(&lower)?.next().is_none(),
                     "changed {}",
-                    path.display()
+                    lower.display()
                 );
             }
+            ensure!(
+                fs::read_dir(root.join("work"))?.next().is_none(),
+                "changed {}",
+                root.join("work").display()
+            );
             ensure!(
                 stage.join("upper").is_dir() && stage.join("work").is_dir(),
                 "missing stage"
@@ -206,7 +212,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(batch.join(arm).join("manifest.json"))?)?;
         ensure!(
-            manifest["pvisor_workspace"] == "private-stage-for-disk-and-tree",
+            manifest["pvisor_workspace"] == "base-private-workspace-candidate-rootfs-stage-wal",
             "{arm} uses a different workspace protocol"
         );
         for (key, path) in [
@@ -296,7 +302,11 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
             "vcpus":if startup {json!(4)} else {json!(vm_matrix::GUEST_VCPU_COUNTS)},
             "memory_mib":256,
             "backing_fs":backing_fs,"host":checked(Command::new("uname").arg("-a"))?.trim(),
-            "pvisor_workspace": if startup { "passthrough" } else { "private-stage-for-disk-and-tree" },
+            "pvisor_workspace": if startup {
+                "passthrough"
+            } else {
+                "base-private-workspace-candidate-rootfs-stage-wal"
+            },
             "affinity":status.lines().find(|s| s.starts_with("Cpus_allowed_list:")),
             "harness_sha256":sha(&std::env::current_exe()?)?,
             "vm_sha256":sha(&subjects.vm)?,"firmware_sha256":sha(&subjects.firmware)?,

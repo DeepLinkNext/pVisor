@@ -1725,6 +1725,22 @@ impl Store {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if self.generation_active(&instance)? {
+            // Let PID 1 reap the workload and checkpoint before tearing down its VM.
+            let grace = Duration::from_secs(2);
+            let deadline = Instant::now() + grace;
+            let mut control = self.connect(&instance).ok();
+            if let Some(stream) = &mut control {
+                stream.set_write_timeout(Some(grace))?;
+                let kill = Request::Stop {
+                    signal: libc::SIGKILL,
+                };
+                let _ = GuestFrameWrite::write_frame(stream, &kill);
+            }
+            while self.generation_active(&instance)? && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         {
             // Auto-removal uses the same lock; never publish into a removed instance.
             let _guard = self.lock()?;
@@ -3015,23 +3031,19 @@ fn run_vm<Backing>(
     } else {
         false
     };
-    vm.overlay(
-        "/dev/root",
-        OverlayConfig {
-            lower_mutability,
-            lower_dirs: lowers,
-            upper_dir: directory.join("upper"),
-            work_dir: Some(directory.join("work")),
-            preimage_dir: None,
-            apply_target: None,
-            baseline_lower: None,
-            baseline_content_index: None,
-            excluded_paths: Vec::new(),
-            access_policy: Default::default(),
-            semantics: PermissionSemantics::LinuxComplete,
-        },
-        0,
-    )?;
+    vm.stage_rootfs(OverlayConfig {
+        lower_mutability,
+        lower_dirs: lowers,
+        upper_dir: directory.join("upper"),
+        work_dir: Some(directory.join("work")),
+        preimage_dir: None,
+        apply_target: None,
+        baseline_lower: None,
+        baseline_content_index: None,
+        excluded_paths: Vec::new(),
+        access_policy: Default::default(),
+        semantics: PermissionSemantics::LinuxComplete,
+    })?;
     // A private pipe makes owner death terminate the VMM, without a global daemon.
     std::thread::spawn(|| {
         let mut byte = [0; 1];

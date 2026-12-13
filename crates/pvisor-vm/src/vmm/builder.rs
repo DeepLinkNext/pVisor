@@ -4,9 +4,9 @@
 //! Configure, instantiate and boot the VM's CPUs and devices.
 
 use crate::kernel::cmdline::Cmdline;
+use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::unbounded;
-use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
@@ -36,7 +36,7 @@ use crate::devices::legacy::{IoApic, IrqChipT};
 use crate::devices::legacy::{IrqChip, IrqChipDevice};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::devices::legacy::{KvmGicV2, KvmGicV3};
-use crate::devices::virtio::{port_io, MmioTransport, PortDescription, VirtioDevice, Vsock};
+use crate::devices::virtio::{MmioTransport, PortDescription, VirtioDevice, Vsock, port_io};
 #[cfg(target_arch = "x86_64")]
 use crate::vmm::device_manager::legacy::PortIODeviceManager;
 use crate::vmm::device_manager::mmio::MMIODeviceManager;
@@ -52,7 +52,7 @@ use kbs_types::Tee;
 
 use crate::arch::{ArchMemoryInfo, InitrdConfig};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-use crate::devices::virtio::{fs::ExportTable, VirtioShmRegion};
+use crate::devices::virtio::{VirtioShmRegion, fs::ExportTable};
 use crate::polly::event_manager::{Error as EventManagerError, EventManager};
 use crate::utils::eventfd::EventFd;
 use crate::utils::worker_message::WorkerMessage;
@@ -78,15 +78,15 @@ use libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 #[cfg(target_arch = "x86_64")]
 use linux_loader::loader::{self, KernelLoader};
 use nix::unistd::isatty;
-#[cfg(all(target_arch = "x86_64", not(feature = "efi"), not(feature = "tee")))]
-use vm_memory::mmap::MmapRegion;
-#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-use vm_memory::Address;
 use vm_memory::Bytes;
 #[cfg(not(feature = "aws-nitro"))]
 use vm_memory::GuestMemory;
 #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
 use vm_memory::GuestRegionMmap;
+#[cfg(all(target_arch = "x86_64", not(feature = "efi"), not(feature = "tee")))]
+use vm_memory::mmap::MmapRegion;
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+use vm_memory::{Address, GuestMemoryRegion};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 
 #[cfg(all(target_arch = "aarch64", feature = "efi"))]
@@ -651,6 +651,29 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         }
     }
 
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    if let Some(image) = vm_resources
+        .root_wal
+        .as_ref()
+        .and_then(|wal| wal.image.as_ref())
+    {
+        let address = crate::vmm::ram::IMAGE_INDEX_GPA.raw_value();
+        if guest_memory.iter().any(|region| {
+            region.start_addr().raw_value() < address + image.len as u64
+                && region.last_addr().raw_value() >= address
+        }) {
+            return Err(StartMicrovmError::GuestMemoryMmap(
+                "image index overlaps guest RAM".into(),
+            ));
+        }
+        // Keep the index out of GuestMemoryMmap so virtio DMA cannot write it.
+        let mapping = crate::vmm::ram::image_index_mapping(image.index.clone(), image.len)
+            .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?;
+        vm.map_readonly_index(address, mapping)
+            .map_err(Error::Vm)
+            .map_err(StartMicrovmError::Internal)?;
+    }
+
     #[cfg(feature = "tee")]
     let (_kvm, vm) = {
         let kvm = KvmContext::new()
@@ -777,11 +800,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         } else {
             Box::new(std::io::stderr())
         };
-        serial_devices.push(setup_serial_device(
-            event_manager,
-            None,
-            Some(diagnostics),
-        )?);
+        serial_devices.push(setup_serial_device(event_manager, None, Some(diagnostics))?);
     }
 
     // Raw terminal mode is installed after Vmm construction.
@@ -891,6 +910,13 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
             _sender,
         )
         .map_err(StartMicrovmError::Internal)?;
+
+        if vm_resources.rust_native_kernel {
+            kernel_cmdline.insert("pvisor_pvpanic", "1")?;
+            for vcpu in &mut vcpus {
+                vcpu.pvpanic_enabled = true;
+            }
+        }
     }
 
     #[cfg(feature = "tdx")]
@@ -1120,7 +1146,9 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         &mut vmm,
         event_manager,
         intc.clone(),
-        vm_resources.rust_native_kernel.then(|| _shm_manager.regions()),
+        vm_resources
+            .rust_native_kernel
+            .then(|| _shm_manager.regions()),
     )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
@@ -1878,9 +1906,21 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         }
     };
 
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    let wal_window = vm_resources.root_wal.as_ref().map(|wal| &wal.window);
+    #[cfg(any(feature = "tee", feature = "aws-nitro"))]
+    let wal_window: Option<&Arc<std::fs::File>> = None;
+
     let guest_mem = if let Some(file) = &vm_resources.direct_ring {
         crate::vmm::ram::map_direct_ring(guest_mem, file.clone())
             .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
+    } else if let Some(file) = wal_window {
+        crate::vmm::ram::map_diagnostic_window(
+            guest_mem,
+            file.clone(),
+            crate::vmm::ram::WAL_WINDOW_SIZE,
+        )
+        .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
     } else {
         guest_mem
     };
@@ -2287,6 +2327,27 @@ fn attach_fs_devices(
         ));
 
         fs.lock().unwrap().set_managed(config.managed);
+        if let Some(wal) = &resources.root_wal {
+            match config.fs_id.as_str() {
+                super::resources::WAL_LOWER_TAG => {
+                    let mut fs = fs.lock().unwrap();
+                    if let Some(image) = &wal.image {
+                        fs.set_image_objects(image.objects.clone());
+                    } else {
+                        fs.enable_root_image_lower();
+                    }
+                }
+                super::resources::WAL_STAGE_TAG => {
+                    let stage = wal.stage.clone();
+                    vmm.exit_observers
+                        .push(Arc::new(Mutex::new(move || stage.cleanup())));
+                    fs.lock()
+                        .unwrap()
+                        .attach_wal_spool(wal.window.clone(), wal.stage.clone());
+                }
+                _ => {}
+            }
+        }
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "x86_64")

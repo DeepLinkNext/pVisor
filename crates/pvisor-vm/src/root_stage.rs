@@ -1,0 +1,897 @@
+//! Commit guest WAL batches to independently replaceable root uppers.
+#[allow(dead_code)]
+#[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
+mod model;
+include!("root_stage/replay.rs");
+#[path = "root_stage/batch.rs"]
+mod batch;
+use batch::Replica;
+use std::{
+    os::fd::AsRawFd,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
+
+pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn wal_abi_version() -> u64 {
+    include_str!("../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version")
+        .trim()
+        .parse()
+        .expect("invalid root WAL ABI version")
+}
+
+pub(crate) fn wal_spool_offset(offset: u64) -> u64 {
+    debug_assert!(offset >= WAL_MAPPED_PAYLOAD as u64);
+    WAL_WINDOW_SIZE as u64 + (offset - WAL_MAPPED_PAYLOAD as u64)
+}
+
+pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+    let mapped = (WAL_MAPPED_PAYLOAD as u64)
+        .saturating_sub(offset)
+        .min(bytes.len() as u64) as usize;
+    let (prefix, tail) = bytes.split_at_mut(mapped);
+    if !prefix.is_empty() {
+        file.read_exact_at(prefix, WAL_HEADER_SIZE as u64 + offset)?;
+    }
+    if !tail.is_empty() {
+        file.read_exact_at(tail, wal_spool_offset(offset + mapped as u64))?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Publication {
+    end: usize,
+    synced: usize,
+    mapped: Arc<Vec<u8>>,
+    active: Option<Replica>,
+    refresh: Option<thread::JoinHandle<io::Result<Replica>>>,
+}
+
+impl Publication {
+    fn take_spare(&mut self) -> Option<Replica> {
+        match self.refresh.take()?.join() {
+            Ok(Ok(spare)) => Some(spare),
+            Ok(Err(err)) => {
+                log::warn!("root WAL refresh failed: {err}");
+                None
+            }
+            Err(_) => {
+                log::warn!("root WAL refresh thread panicked");
+                None
+            }
+        }
+    }
+
+    fn wait_for_spare(&mut self, deadline: Instant) -> io::Result<Option<Replica>> {
+        while self
+            .refresh
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        Ok(self.take_spare())
+    }
+}
+
+struct ReplicaTemplate {
+    scratch: tempfile::TempDir,
+    mask: Option<String>,
+    baseline: u64,
+    generation: u64,
+}
+
+pub(crate) struct RootStage {
+    template: Arc<ReplicaTemplate>,
+    target: PathBuf,
+    cursor: std::sync::Mutex<Publication>,
+}
+
+impl RootStage {
+    pub(crate) fn new(
+        scratch: tempfile::TempDir,
+        target: PathBuf,
+        baseline: u64,
+        generation: u64,
+        mask: Option<String>,
+    ) -> Self {
+        Self {
+            template: Arc::new(ReplicaTemplate {
+                scratch,
+                mask,
+                baseline,
+                generation,
+            }),
+            target,
+            cursor: Default::default(),
+        }
+    }
+
+    pub(crate) fn session_ids(&self) -> (u64, u64) {
+        (self.template.baseline, self.template.generation)
+    }
+
+    pub(crate) fn write_masks(&self, window: &File) -> io::Result<()> {
+        if let Some(mask) = &self.template.mask {
+            window.write_all_at(mask.as_bytes(), model::ROOT_MASK_OFFSET as u64 + 8)?;
+            window.write_all_at(
+                &(mask.len() as u64).to_le_bytes(),
+                model::ROOT_MASK_OFFSET as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) const MASK_CAPACITY: usize = model::ROOT_MASK_CAPACITY;
+
+    pub(crate) fn supports_replay(work: &Path) -> io::Result<bool> {
+        let probe = tempfile::tempdir_in(work)?;
+        let directory = probe.path().join("directory");
+        let file = probe.path().join("file");
+        fs::create_dir(&directory)?;
+        File::create_new(&file)?;
+        let result = guest_stat::write_named(&directory, c"user.overlay.opaque", b"y")
+            .and_then(|()| exchange(&file, &directory));
+        match result {
+            Ok(()) => Ok(true),
+            Err(err)
+                if err.kind() == io::ErrorKind::Unsupported
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::EACCES)
+                    ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn cleanup(&self) {
+        let mut publication = self.cursor.lock().unwrap();
+        if publication
+            .wait_for_spare(Instant::now() + REFRESH_TIMEOUT)
+            .is_err()
+        {
+            // The refresh worker still owns a reference to the private scratch.
+            return;
+        }
+        if let Err(err) = fs::remove_dir_all(self.template.scratch.path()) {
+            log::warn!("remove root WAL scratch: {err}");
+        }
+    }
+
+    pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
+        self.commit_batch_with_barrier(window, staged_end, sync_volume)
+    }
+
+    fn commit_batch_with_barrier(
+        &self,
+        window: &Arc<File>,
+        staged_end: u64,
+        barrier: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut last = self.cursor.lock().unwrap();
+        let end = published_end(window, last.end)?;
+        if end as u64 > staged_end {
+            return Err(invalid("root WAL cursor exceeds staged bytes"));
+        }
+        if last.synced == end {
+            return Ok(());
+        }
+        // The parent survives the exchange and any permission changes on the upper.
+        let parent = self
+            .target
+            .parent()
+            .ok_or_else(|| invalid("root WAL target has no parent"))?;
+        let volume = File::open(parent)?;
+        if last.end != end {
+            self.publish(&mut last, window, end)?;
+        }
+        barrier(&volume)?;
+        last.synced = end;
+        Ok(())
+    }
+
+    fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
+        let mut candidate = match last.wait_for_spare(Instant::now() + REFRESH_TIMEOUT)? {
+            Some(spare) => spare,
+            None => Replica::new(&self.template)?,
+        };
+        // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
+        let accepted_end = last.end;
+        let mapped = Arc::make_mut(&mut last.mapped);
+        let old_len = mapped.len();
+        let size = end.min(WAL_MAPPED_PAYLOAD);
+        mapped.resize(size, 0);
+        let result = window
+            .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
+            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
+            .and_then(|()| exchange(&candidate.upper(), &self.target));
+        if let Err(err) = result {
+            mapped.truncate(old_len);
+            return Err(err);
+        }
+        last.end = end;
+        let retired_slot = candidate.upper();
+        let retired = last.active.replace(candidate);
+        let template = Arc::clone(&self.template);
+        let mapped = Arc::clone(&last.mapped);
+        let window = Arc::clone(window);
+        let refresh = thread::Builder::new()
+            .name("root-wal-refresh".into())
+            .spawn(move || {
+                let mut spare = match retired {
+                    Some(spare) => {
+                        exchange(&retired_slot, &spare.upper())?;
+                        spare
+                    }
+                    None => Replica::new(&template)?,
+                };
+                spare.apply_batch(end, end, &mapped, &window)?;
+                Ok(spare)
+            });
+        match refresh {
+            Ok(worker) => last.refresh = Some(worker),
+            Err(err) => {
+                log::warn!("root WAL committed; could not start private replica refresh: {err}")
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sync_volume(volume: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `volume` pins the backing filesystem for the barrier.
+    let rc = unsafe { libc::syncfs(volume.as_raw_fd()) };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        const SYNC_VOLUME_FULLSYNC: libc::c_int = 1;
+        const SYNC_VOLUME_WAIT: libc::c_int = 2;
+        unsafe extern "C" {
+            fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: `volume` pins the backing filesystem for the barrier.
+        unsafe { fsync_volume_np(volume.as_raw_fd(), SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) }
+    };
+    match rc {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(root: &RootStage, window: &Arc<File>) -> io::Result<()> {
+        root.commit_batch(window, window.metadata()?.len().saturating_sub(4096))
+    }
+
+    pub(super) fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
+        let temp = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir_in(temp.path())?;
+        let base = scratch.path().join("wal");
+        for name in ["upper", "work"] {
+            fs::create_dir_all(base.join(name))?;
+        }
+        let target = temp.path().join("upper");
+        fs::create_dir(&target)?;
+        let root = RootStage::new(scratch, target.clone(), 1, 2, None);
+        let view = Namespace::new(
+            1,
+            2,
+            vec![1, 2, 3],
+            vec![(1, b"upper".to_vec(), 1), (1, b"work".to_vec(), 2)],
+            128,
+        )
+        .unwrap();
+        let writer = model::wire::Writer::new(view, 64 * 1024);
+        Ok((temp, root, writer))
+    }
+
+    #[rstest::rstest]
+    fn a_failed_durability_barrier_is_retried_without_exchanging_again() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        writer
+            .commit(Operation::Mkdir {
+                directory: 2,
+                name: b"published".to_vec(),
+                mode: 0o755,
+                owner: None,
+            })
+            .unwrap();
+        let window = Arc::new(tempfile::tempfile()?);
+        let end = writer.bytes().len() as u64;
+        window.write_all_at(writer.bytes(), WAL_HEADER_SIZE as u64)?;
+        window.write_all_at(&end.to_le_bytes(), 0)?;
+        let first = root.commit_batch_with_barrier(&window, end, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        assert_eq!(first.unwrap_err().raw_os_error(), Some(libc::EIO));
+        let inode = root.target.join("published").metadata()?.ino();
+        assert_eq!(root.cursor.lock().unwrap().end as u64, end);
+        assert_eq!(root.cursor.lock().unwrap().synced, 0);
+        let mut retries = 0;
+        root.commit_batch_with_barrier(&window, end, |_| {
+            retries += 1;
+            Ok(())
+        })?;
+        assert_eq!(retries, 1);
+        assert_eq!(root.target.join("published").metadata()?.ino(), inode);
+        root.commit_batch_with_barrier(&window, end, |_| panic!("already synchronized"))?;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn refresh_deadline_keeps_the_worker_available_for_retry() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut publication = Publication {
+            refresh: Some(thread::spawn(move || {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            publication.wait_for_spare(Instant::now()),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(publication.refresh.is_some());
+        release.send(()).unwrap();
+        assert!(publication.take_spare().is_none());
+    }
+
+    #[rstest::rstest]
+    fn checkpoint_keeps_the_last_publication_on_failure_and_retries() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let target = &root.target;
+        writer
+            .commit(Operation::Mkdir {
+                directory: 2,
+                name: b"rebuilt".to_vec(),
+                mode: 0o755,
+                owner: None,
+            })
+            .unwrap();
+        writer
+            .commit(Operation::DirectoryXattr {
+                directory: 4,
+                name: b"user.overlay.opaque".to_vec(),
+                value: Some(b"y".to_vec()),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Whiteout {
+                directory: 3,
+                name: b"tmp".to_vec(),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Exchange {
+                from_directory: 2,
+                from: b"rebuilt".to_vec(),
+                to_directory: 3,
+                to: b"tmp".to_vec(),
+            })
+            .unwrap();
+        let file = Arc::new(tempfile::tempfile()?);
+        file.write_all_at(writer.bytes(), 4096)?;
+        let first = writer.bytes().len();
+        file.write_all_at(&(first as u64).to_le_bytes(), 0)?;
+        commit(&root, &file)?;
+        assert!(target.join(".wh.rebuilt").is_file());
+        assert_eq!(fs::read_dir(target)?.count(), 1);
+        // A subsequent publication cannot revise already acknowledged mapped frames.
+        file.write_all_at(b"abcd", 4096)?;
+        writer
+            .commit(Operation::Rename {
+                from_directory: 3,
+                from: b"tmp".to_vec(),
+                to_directory: 2,
+                to: b"new".to_vec(),
+                replace: false,
+            })
+            .unwrap();
+        let end = writer.bytes().len();
+        let mut damaged = writer.bytes()[first..].to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        file.write_all_at(&damaged, 4096 + first as u64)?;
+        file.write_all_at(&(end as u64).to_le_bytes(), 0)?;
+        assert!(commit(&root, &file).is_err());
+        assert!(target.join(".wh.rebuilt").is_file());
+        assert!(!target.join("new").exists());
+        file.write_all_at(&writer.bytes()[first..], 4096 + first as u64)?;
+        assert!(root.commit_batch(&file, (end - 1) as u64).is_err());
+        assert!(target.join(".wh.rebuilt").is_file());
+        assert!(!target.join("new").exists());
+        commit(&root, &file)?;
+        commit(&root, &file)?;
+        assert!(target.join("new/.wh..wh..opq").is_file());
+        assert!(target.join(".wh.rebuilt").is_file());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn a_batch_crossing_the_shared_window_is_replayed_into_both_replicas() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        let mut end = 0;
+        let mut stage = |op| {
+            let mut bytes = Vec::new();
+            let outcome = writer
+                .commit_stream(op, |frame| {
+                    bytes.extend_from_slice(frame);
+                    Ok::<(), model::wire::WireError>(())
+                })
+                .unwrap();
+            let mapped = WAL_MAPPED_PAYLOAD.saturating_sub(end).min(bytes.len());
+            if mapped != 0 {
+                window.write_all_at(&bytes[..mapped], (WAL_HEADER_SIZE + end) as u64)?;
+            }
+            if mapped < bytes.len() {
+                let spool = WAL_WINDOW_SIZE + (end + mapped - WAL_MAPPED_PAYLOAD);
+                window.write_all_at(&bytes[mapped..], spool as u64)?;
+            }
+            end += bytes.len();
+            Ok::<_, io::Error>((outcome, end))
+        };
+        let (Outcome::Created(object), _) = stage(Operation::Create {
+            directory: 2,
+            name: b"data".to_vec(),
+            mode: 0o644,
+            owner: None,
+        })? else {
+            unreachable!()
+        };
+        let publish = |end: usize| {
+            window.write_all_at(&(end as u64).to_le_bytes(), 0)?;
+            root.commit_batch(&window, end as u64)
+        };
+        let mut expected = Vec::new();
+        let mut previous = 0;
+        for byte in 0..=65 {
+            let (_, end) = stage(Operation::Write {
+                object,
+                offset: expected.len() as u64,
+                data: vec![byte; model::CHUNK_BYTES],
+            })?;
+            expected.resize(expected.len() + model::CHUNK_BYTES, byte);
+            let crossed = previous < WAL_MAPPED_PAYLOAD && end >= WAL_MAPPED_PAYLOAD;
+            if byte == 0 || crossed || byte == 65 {
+                publish(end)?;
+                assert_eq!(fs::read(root.target.join("data"))?, expected);
+            }
+            previous = end;
+        }
+        let mut publication = root.cursor.lock().unwrap();
+        assert_eq!(publication.mapped.len(), WAL_MAPPED_PAYLOAD);
+        let spare = publication.take_spare().expect("refresh must succeed");
+        assert_eq!(fs::read(spare.upper().join("data"))?, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn alternating_batches_reuse_uppers_and_retry_after_partial_application() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        let publish = |bytes: &[u8]| -> io::Result<()> {
+            window.write_all_at(bytes, 4096)?;
+            window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
+            commit(&root, &window)
+        };
+        let id = match writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"data".to_vec(),
+                mode: 0o640,
+                owner: Some((42, 43)),
+            })
+            .unwrap()
+        {
+            Outcome::Created(id) => id,
+            _ => unreachable!(),
+        };
+        writer
+            .commit(Operation::Link {
+                directory: 2,
+                name: b"alias".to_vec(),
+                object: id,
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for byte in 0..5u8 {
+            writer
+                .commit(Operation::Write {
+                    object: id,
+                    offset: u64::from(byte),
+                    data: vec![byte],
+                })
+                .unwrap();
+            publish(writer.bytes())?;
+            let data = root.target.join("data");
+            let ino = fs::metadata(&data)?.ino();
+            ids.push(ino);
+            assert_eq!(fs::metadata(root.target.join("alias"))?.ino(), ino);
+            assert_eq!(fs::read(&data)?, (0..=byte).collect::<Vec<_>>());
+            assert_eq!(
+                guest_stat::read(&data)?.as_deref(),
+                Some(b"42:43:0640".as_slice())
+            );
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0..3], ids[2..5]);
+        let end = writer.bytes().len();
+        writer
+            .commit(Operation::Resize {
+                object: id,
+                size: 1,
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Write {
+                object: id,
+                offset: 4,
+                data: vec![9],
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Write {
+                object: id,
+                offset: 5,
+                data: vec![8],
+            })
+            .unwrap();
+        let bytes = writer.bytes();
+        assert!(bytes.len() > end);
+        assert!(publish(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(fs::read(root.target.join("data"))?, [0, 1, 2, 3, 4]);
+        publish(bytes)?;
+        assert_eq!(fs::read(root.target.join("alias"))?, [0, 0, 0, 0, 9, 8]);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn replay_keeps_pending_bytes_when_it_evicts_and_reopens_a_file() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut objects = Vec::new();
+        for name in b'a'..=b'i' {
+            let Outcome::Created(id) = writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: vec![name],
+                    mode: 0o640,
+                    owner: None,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            objects.push(id);
+        }
+        for offset in [0, 1] {
+            for (index, &object) in objects.iter().enumerate() {
+                writer
+                    .commit(Operation::Write {
+                        object,
+                        offset,
+                        data: vec![b'a' + index as u8],
+                    })
+                    .unwrap();
+            }
+        }
+        for offset in [4, 2] {
+            writer
+                .commit(Operation::Write {
+                    object: objects[0],
+                    offset,
+                    data: vec![b'a'],
+                })
+                .unwrap();
+        }
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(writer.bytes(), 4096)?;
+        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        commit(&root, &window)?;
+        for name in b'a'..=b'i' {
+            let path = root.target.join(char::from(name).to_string());
+            let expected = if name == b'a' {
+                b"aaa\0a".as_slice()
+            } else {
+                &[name, name]
+            };
+            assert_eq!(fs::read(&path)?, expected);
+            assert_eq!(fs::metadata(path)?.mode() & 0o777, 0o640);
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn replay_writes_follow_the_object_across_name_replacement() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut create = |name: &[u8]| {
+            let Outcome::Created(id) = writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: name.to_vec(),
+                    mode: 0o644,
+                    owner: None,
+                })
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            id
+        };
+        let old = create(b"target");
+        let new = create(b"source");
+        for op in [
+            Operation::Link {
+                object: old,
+                directory: 2,
+                name: b"alias".to_vec(),
+            },
+            Operation::Write {
+                object: old,
+                offset: 0,
+                data: b"prior".to_vec(),
+            },
+            Operation::Rename {
+                from_directory: 2,
+                from: b"source".to_vec(),
+                to_directory: 2,
+                to: b"target".to_vec(),
+                replace: true,
+            },
+            Operation::Resize {
+                object: old,
+                size: 1,
+            },
+            Operation::Write {
+                object: new,
+                offset: 0,
+                data: b"new".to_vec(),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let first = writer.bytes().len();
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(writer.bytes(), 4096)?;
+        window.write_all_at(&(first as u64).to_le_bytes(), 0)?;
+        commit(&root, &window)?;
+        assert_eq!(fs::read(root.target.join("target"))?, b"new");
+        assert_eq!(fs::read(root.target.join("alias"))?, b"p");
+        assert!(!root.target.join("source").exists());
+
+        for op in [
+            Operation::Unlink {
+                directory: 2,
+                name: b"alias".to_vec(),
+            },
+            Operation::Write {
+                object: new,
+                offset: 3,
+                data: b"er".to_vec(),
+            },
+            Operation::PrivateData {
+                data: b"old inode, no host name".to_vec(),
+            },
+            Operation::Write {
+                object: new,
+                offset: 5,
+                data: b"!".to_vec(),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        window.write_all_at(&writer.bytes()[first..], 4096 + first as u64)?;
+        window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+        commit(&root, &window)?;
+        assert_eq!(fs::read(root.target.join("target"))?, b"newer!");
+        assert!(!root.target.join("alias").exists());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn advanced_replica_reads_only_new_frames() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let mut start = 0;
+        for byte in b'a'..=b'f' {
+            writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: vec![byte],
+                    mode: 0o644,
+                    owner: None,
+                })
+                .unwrap();
+            let bytes = writer.bytes();
+            let mut read = 0;
+            replica.advance(bytes.len(), 0, |buf, offset| {
+                assert_eq!(offset, start + read);
+                buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+                read += buf.len();
+                Ok(())
+            })?;
+            assert_eq!(read, bytes.len() - start);
+            start = bytes.len();
+        }
+        Ok(())
+    }
+    #[rstest::rstest]
+    fn retired_tree_failure_cannot_uncommit_a_batch() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        for (i, &name) in b"abc".iter().enumerate() {
+            writer
+                .commit(Operation::Mkdir {
+                    directory: 2,
+                    name: vec![name],
+                    mode: 0o750,
+                    owner: None,
+                })
+                .unwrap();
+            window.write_all_at(writer.bytes(), 4096)?;
+            window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+            if i == 1 {
+                let state = root.cursor.lock().unwrap();
+                let retired_slot = state.active.as_ref().unwrap().upper();
+                fs::rename(&retired_slot, retired_slot.with_file_name("unavailable"))?;
+            }
+            commit(&root, &window)?;
+            assert_eq!(fs::read_dir(&root.target)?.count(), i + 1);
+            let mut state = root.cursor.lock().unwrap();
+            assert_eq!(state.end, writer.bytes().len());
+            if i == 1 {
+                assert!(state.take_spare().is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::changed_batch(false)]
+    #[case::cleanup(true)]
+    fn pending_refresh_allows_unchanged_sync_and_serializes_reuse(
+        #[case] cleanup: bool,
+    ) -> io::Result<()> {
+        use std::{sync::mpsc, time::Duration};
+        let timeout = Duration::from_secs(5);
+        let (_temp, root, mut writer) = fixture()?;
+        let target = root.target.clone();
+        let scratch = root.template.scratch.path().to_owned();
+        let window = Arc::new(tempfile::tempfile()?);
+        let mut append = |name: &[u8]| -> io::Result<()> {
+            writer
+                .commit(Operation::Mkdir {
+                    directory: 2,
+                    name: name.to_vec(),
+                    mode: 0o755,
+                    owner: None,
+                })
+                .unwrap();
+            window.write_all_at(writer.bytes(), 4096)?;
+            window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)
+        };
+        append(b"first")?;
+        commit(&root, &window)?;
+        let (release, gate) = mpsc::channel();
+        {
+            let mut state = root.cursor.lock().unwrap();
+            let worker = state.refresh.take().unwrap();
+            state.refresh = Some(thread::spawn(move || {
+                gate.recv_timeout(timeout).expect("refresh gate timed out");
+                worker.join().unwrap()
+            }));
+        }
+        commit(&root, &window)?;
+        assert!(root.cursor.lock().unwrap().refresh.is_some());
+        append(b"next")?;
+        let (started, entered) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                let result = if cleanup {
+                    root.cleanup();
+                    Ok(())
+                } else {
+                    commit(&root, &window)
+                };
+                done.send(result).unwrap();
+            });
+            entered.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                finished.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(target.join("first").is_dir());
+            assert!(!target.join("next").exists());
+            assert!(scratch.is_dir());
+            release.send(()).unwrap();
+            finished.recv_timeout(timeout).unwrap()
+        })?;
+        assert_eq!(target.join("next").is_dir(), !cleanup);
+        assert_eq!(scratch.is_dir(), !cleanup);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn moving_an_opaque_subtree_between_work_and_upper_updates_markers() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        let publish = |bytes: &[u8]| -> io::Result<()> {
+            window.write_all_at(bytes, 4096)?;
+            window.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
+            commit(&root, &window)
+        };
+        writer
+            .commit(Operation::Mkdir {
+                directory: 3,
+                name: b"dir".to_vec(),
+                mode: 0o555,
+                owner: None,
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Whiteout {
+                directory: 4,
+                name: b"old".to_vec(),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::DirectoryXattr {
+                directory: 4,
+                name: b"user.overlay.opaque".to_vec(),
+                value: Some(b"y".to_vec()),
+            })
+            .unwrap();
+        publish(writer.bytes())?;
+        for (from, to) in [(3, 2), (2, 3), (3, 2)] {
+            writer
+                .commit(Operation::Rename {
+                    from_directory: from,
+                    from: b"dir".to_vec(),
+                    to_directory: to,
+                    to: b"dir".to_vec(),
+                    replace: false,
+                })
+                .unwrap();
+            publish(writer.bytes())?;
+            for name in [".wh.old", ".wh..wh..opq"] {
+                assert_eq!(root.target.join("dir").join(name).try_exists()?, to == 2);
+            }
+        }
+        writer
+            .commit(Operation::Unlink {
+                directory: 4,
+                name: b"old".to_vec(),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::DirectoryXattr {
+                directory: 4,
+                name: b"user.overlay.opaque".to_vec(),
+                value: None,
+            })
+            .unwrap();
+        publish(writer.bytes())?;
+        assert_eq!(fs::read_dir(root.target.join("dir"))?.count(), 0);
+        Ok(())
+    }
+}

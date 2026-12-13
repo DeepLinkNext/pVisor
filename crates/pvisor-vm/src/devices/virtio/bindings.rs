@@ -7,10 +7,26 @@ pub const LINUX_ENOTEMPTY: libc::c_int = 39;
 
 pub const LINUX_O_APPEND: libc::c_int = 1024;
 pub const LINUX_O_CLOEXEC: libc::c_int = 0x80000;
-pub const LINUX_O_DIRECT: libc::c_int = 0x4000;
-pub const LINUX_O_DIRECTORY: libc::c_int = 0x10000;
-pub const LINUX_O_LARGEFILE: libc::c_int = 0;
-pub const LINUX_O_NOFOLLOW: libc::c_int = 0x20000;
+pub const LINUX_O_DIRECT: libc::c_int = if cfg!(target_arch = "aarch64") {
+    0x10000
+} else {
+    0x4000
+};
+pub const LINUX_O_DIRECTORY: libc::c_int = if cfg!(target_arch = "aarch64") {
+    0x4000
+} else {
+    0x10000
+};
+pub const LINUX_O_LARGEFILE: libc::c_int = if cfg!(target_arch = "aarch64") {
+    0x20000
+} else {
+    0
+};
+pub const LINUX_O_NOFOLLOW: libc::c_int = if cfg!(target_arch = "aarch64") {
+    0x8000
+} else {
+    0x20000
+};
 pub const LINUX_O_CREAT: libc::c_int = 64;
 pub const LINUX_O_EXCL: libc::c_int = 128;
 pub const LINUX_O_NOCTTY: libc::c_int = 256;

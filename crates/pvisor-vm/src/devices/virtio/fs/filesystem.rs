@@ -483,6 +483,22 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 
+    /// Streams complete public image files from the specified directory.
+    fn read_image_batch(
+        &self,
+        _ctx: Context,
+        _parent: Self::Inode,
+        _files: &[fuse::ImageRead],
+        _sink: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
+    }
+
+    /// Verifies that a root child name identifies this directory without acquiring a reference.
+    fn check_mountpoint(&self, _inode: Self::Inode, _name: &CStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
+    }
+
     /// Forget about an inode.
     ///
     /// Called when the kernel removes an inode from its internal caches. `count` indicates the
@@ -1175,6 +1191,11 @@ pub trait FileSystem {
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
+    }
+
+    /// Whether READDIRPLUS enumerates to exhaustion unless the reply callback stops it.
+    fn supports_readdirplus_eof(&self) -> bool {
+        false
     }
 
     /// Whether directory images may retain names and attributes until guest mutation.

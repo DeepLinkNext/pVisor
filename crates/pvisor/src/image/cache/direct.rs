@@ -20,7 +20,7 @@ use pvisor_overlay_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io,
     os::unix::{
@@ -30,6 +30,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+mod guest_image;
 
 const DESCRIPTOR: &str = "backend.json";
 const PREFIX: &str = ".pvisor-direct-image-";
@@ -227,11 +229,24 @@ impl Projection {
 }
 
 impl ReadOnlyBackend for Projection {
+    fn mapped_image(&self) -> io::Result<Option<pvisor_overlay_core::backend::MappedImage>> {
+        guest_image::open(&mut *self.source()?).map_err(io_error)
+    }
     fn prepare_metadata(&self, relative: &Path) -> io::Result<()> {
         self.project(relative).map(|_| ())
     }
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr> {
         self.node(relative).map(|node| node.attr)
+    }
+    fn directory_entries(
+        &self,
+        relative: &Path,
+        limit: usize,
+    ) -> io::Result<Option<Vec<(OsString, FileAttr)>>> {
+        let directory = self.node(relative)?;
+        self.source()?
+            .directory_attributes(directory.attr.ino, limit)
+            .map_err(io_error)
     }
     fn prepare_directory(&self, relative: &Path) -> io::Result<()> {
         let node = self.project(relative)?;

@@ -33,7 +33,7 @@ mod wait_coordinator;
 pub use drivers::VmNetworkAttachment;
 pub(crate) use drivers::{ExecutionTeardown, SessionDrivers};
 pub(crate) use overlay::{
-    prepare_overlay_record_mountless, save_lower_mutability, stage_overlay_record,
+    new_stage_record, prepare_overlay_record_mountless, save_lower_mutability, stage_overlay_record,
 };
 pub(crate) use registry::RunLease as StagedRunLease;
 pub(crate) use supervisor::RuntimeSupervisor;

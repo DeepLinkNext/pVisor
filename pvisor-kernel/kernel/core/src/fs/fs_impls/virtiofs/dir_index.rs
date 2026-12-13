@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::time::Duration;
+
 use aster_fuse::{
     Attr, EntryReply, FUSE_ROOT_ID, FuseGeneration, FuseNodeId, LookupOperation,
-    ops::read_index::ReadIndexOperation,
+    ops::read::MAX_IMAGE_BATCH_FILES,
+    ops::read_index::{DirPlusRecord, ReadIndexOperation},
 };
 use aster_virtio::device::filesystem::device::{AttrVersion, FuseSession};
 use hashbrown::HashMap;
+use smallvec::SmallVec;
 
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
+    time::clocks::MonotonicCoarseClock,
 };
 
 const DISTINCT_NAMES: usize = 4;
 const FIRST_WINDOW: u32 = 16 * 1024;
 const NEXT_WINDOW: u32 = 512 * 1024;
+const MAX_IMAGE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
@@ -38,6 +44,35 @@ impl Scope {
 pub(super) struct DirIndex {
     session: Arc<FuseSession>,
     state: Mutex<State>,
+    image: Mutex<Option<ImageWindow>>,
+}
+
+struct ImageWindow {
+    parent: FuseNodeId,
+    entries: HashMap<String, ImageEntry>,
+    files: BTreeMap<u64, ImageFile>,
+    positions: HashMap<FuseNodeId, u64>,
+    scan: Option<ImageScan>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ImageFile {
+    pub node: FuseNodeId,
+    pub generation: FuseGeneration,
+    deadline: Duration,
+}
+
+struct ImageScan {
+    task: u32,
+    last: u64,
+    submitted_through: u64,
+}
+
+struct ImageEntry {
+    // Owns the FUSE lookup until consumed by VFS or released with FORGET.
+    reply: EntryReply,
+    version: AttrVersion,
+    deadline: Duration,
 }
 
 #[derive(Default)]
@@ -72,7 +107,156 @@ impl DirIndex {
         Self {
             session,
             state: Mutex::new(State::default()),
+            image: Mutex::new(None),
         }
+    }
+
+    pub(super) fn cache_image_page(
+        &self,
+        parent: FuseNodeId,
+        records: Vec<DirPlusRecord>,
+        version: AttrVersion,
+        started: Duration,
+        valid: bool,
+    ) {
+        let mut forget = Vec::new();
+        let batch_reads = self.session.supports_image_batch_read();
+        let mut image = self.image.lock();
+        if valid
+            && !records.is_empty()
+            && image.as_ref().is_none_or(|window| window.parent != parent)
+        {
+            if let Some(old) = image.replace(ImageWindow {
+                parent,
+                entries: HashMap::new(),
+                files: BTreeMap::new(),
+                positions: HashMap::new(),
+                scan: None,
+            }) {
+                forget.extend(
+                    old.entries
+                        .into_values()
+                        .map(|entry| (entry.reply.nodeid(), 1)),
+                );
+            }
+        }
+        for record in records {
+            let reply = record.entry;
+            let nodeid = reply.nodeid();
+            if nodeid.as_u64() == 0 || nodeid == FUSE_ROOT_ID {
+                continue;
+            }
+            if valid
+                && reply.attr().public_image_file()
+                && let Some(window) = image.as_mut()
+                && window.entries.len() < MAX_IMAGE_ENTRIES
+                && let Some(name) = record.name
+                && let hashbrown::hash_map::Entry::Vacant(slot) = window.entries.entry(name)
+            {
+                let ttl = Duration::from_secs(reply.entry_valid())
+                    .saturating_add(Duration::from_nanos(reply.entry_valid_nsec().into()));
+                let attr_ttl = Duration::from_secs(reply.attr_valid())
+                    .saturating_add(Duration::from_nanos(reply.attr_valid_nsec().into()));
+                let deadline = started.saturating_add(ttl.min(attr_ttl));
+                slot.insert(ImageEntry {
+                    reply,
+                    version,
+                    deadline,
+                });
+                if batch_reads
+                    && let Some(dirent) = record.dirent
+                    && (1..=PAGE_SIZE as u64).contains(&reply.attr().size())
+                    && window.files.len() < MAX_IMAGE_ENTRIES
+                    && !window.positions.contains_key(&nodeid)
+                    && let alloc::collections::btree_map::Entry::Vacant(slot) =
+                        window.files.entry(dirent.off())
+                {
+                    slot.insert(ImageFile {
+                        node: nodeid,
+                        generation: reply.generation(),
+                        deadline,
+                    });
+                    window.positions.insert(nodeid, dirent.off());
+                }
+                continue;
+            }
+            forget.push((nodeid, 1));
+        }
+        drop(image);
+        self.forget(forget);
+    }
+
+    pub(super) fn image_read_neighbours(
+        &self,
+        node: FuseNodeId,
+        generation: FuseGeneration,
+        task: u32,
+    ) -> Option<(FuseNodeId, SmallVec<[ImageFile; MAX_IMAGE_BATCH_FILES - 1]>)> {
+        let mut image = self.image.try_lock()?;
+        let window = image.as_mut()?;
+        let position = *window.positions.get(&node)?;
+        let now = MonotonicCoarseClock::get().read_time();
+        let file = window.files.get(&position)?;
+        if file.generation != generation || file.deadline <= now {
+            return None;
+        }
+        let old = window
+            .scan
+            .take()
+            .filter(|scan| scan.task == task && scan.last.checked_add(1) == Some(position));
+        let mut scan = ImageScan {
+            task,
+            last: position,
+            submitted_through: old.as_ref().map_or(position, |scan| scan.submitted_through),
+        };
+        let mut neighbours = SmallVec::new();
+        if old.is_some() && position > scan.submitted_through {
+            for next in
+                (1..MAX_IMAGE_BATCH_FILES as u64).filter_map(|step| position.checked_add(step))
+            {
+                let Some(file) = window.files.get(&next).filter(|file| file.deadline > now) else {
+                    break;
+                };
+                neighbours.push(*file);
+                scan.submitted_through = next;
+            }
+        }
+        window.scan = Some(scan);
+        (!neighbours.is_empty()).then_some((window.parent, neighbours))
+    }
+
+    fn take_image_entry(
+        &self,
+        parent: FuseNodeId,
+        name: &str,
+    ) -> Option<(EntryReply, AttrVersion)> {
+        let entry = self
+            .image
+            .try_lock()?
+            .as_mut()
+            .filter(|window| window.parent == parent)?
+            .entries
+            .remove(name)?;
+        let now = MonotonicCoarseClock::get().read_time();
+        let remaining = entry.deadline.saturating_sub(now);
+        if remaining.is_zero() {
+            self.forget(vec![(entry.reply.nodeid(), 1)]);
+            return None;
+        }
+        let secs = remaining.as_secs();
+        let nanos = remaining.subsec_nanos();
+        Some((
+            EntryReply::new(
+                entry.reply.nodeid(),
+                entry.reply.generation(),
+                secs,
+                secs,
+                nanos,
+                nanos,
+                entry.reply.attr(),
+            ),
+            entry.version,
+        ))
     }
 
     pub(super) fn observe(
@@ -98,6 +282,11 @@ impl DirIndex {
         parent: FuseNodeId,
         name: &str,
     ) -> Result<(EntryReply, AttrVersion)> {
+        if self.session.supports_image_read()
+            && let Some(hit) = self.take_image_entry(parent, name)
+        {
+            return Ok(hit);
+        }
         let scope = Scope::current(&self.session, parent);
         if let Some(scope) = scope
             && let Some(hit) = self.try_index(scope, name)
@@ -292,5 +481,14 @@ impl Drop for DirIndex {
     fn drop(&mut self) {
         let window = self.state.get_mut().window.take();
         self.discard(window);
+        if let Some(image) = self.image.get_mut().take() {
+            self.forget(
+                image
+                    .entries
+                    .into_values()
+                    .map(|entry| (entry.reply.nodeid(), 1))
+                    .collect(),
+            );
+        }
     }
 }

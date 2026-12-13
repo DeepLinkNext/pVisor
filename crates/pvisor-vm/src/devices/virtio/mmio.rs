@@ -1606,6 +1606,7 @@ pub(crate) mod tests {
                 shm_size: None,
                 read_only: false,
                 managed: false,
+                keep_file_pages: false,
                 metadata_ttl: std::time::Duration::ZERO,
                 virtual_entries: vec![],
                 overlay: None,

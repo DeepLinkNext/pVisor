@@ -4,12 +4,11 @@ mod balancing;
 
 use core::{
     alloc::Layout,
-    cell::RefCell,
-    ops::DerefMut,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use ostd::{
+    cpu::{PinCurrentCpu, all_cpus},
     cpu_local,
     irq::DisabledLocalIrqGuard,
     mm::Paddr,
@@ -28,7 +27,8 @@ static GLOBAL_POOL_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 // CPU-local free buddies.
 cpu_local! {
-    static LOCAL_POOL: RefCell<BuddySet<MAX_LOCAL_BUDDY_ORDER>> = RefCell::new(BuddySet::new_empty());
+    static LOCAL_POOL: SpinLock<BuddySet<MAX_LOCAL_BUDDY_ORDER>, LocalIrqDisabled> =
+        SpinLock::new(BuddySet::new_empty());
 }
 
 /// Maximum supported order of the buddy system.
@@ -52,45 +52,52 @@ const MAX_BUDDY_ORDER: BuddyOrder = 32;
 const MAX_LOCAL_BUDDY_ORDER: BuddyOrder = 18;
 
 pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
-    let local_pool_cell = LOCAL_POOL.get_with(guard);
-    let mut local_pool = local_pool_cell.borrow_mut();
-    let mut global_pool = OnDemandGlobalLock::new();
-
-    let size_order = greater_order_of(layout.size());
-    let align_order = greater_order_of(layout.align());
-    let order = size_order.max(align_order);
-
-    let mut chunk_addr = None;
-
-    if order < MAX_LOCAL_BUDDY_ORDER {
-        chunk_addr = local_pool.alloc_chunk(order);
+    if let Some(addr) = try_alloc(guard, layout) {
+        return Some(addr);
     }
 
-    // Fall back to the global free lists if the local free lists are empty.
-    if chunk_addr.is_none() {
-        chunk_addr = global_pool.get().alloc_chunk(order);
-    }
-    // TODO: On memory pressure the global pool may be not enough. We may need
-    // to merge all buddy chunks from the local pools to the global pool and
-    // try again.
-
-    // If the alignment order is larger than the size order, we need to split
-    // the chunk and return the rest part back to the free lists.
+    let order = greater_order_of(layout.size()).max(greater_order_of(layout.align()));
     let allocated_size = size_of_order(order);
-    if allocated_size > layout.size()
-        && let Some(chunk_addr) = chunk_addr
-    {
+    // Buddies freed on different CPUs cannot coalesce until they share a pool.
+    // Take one local lock at a time, always before taking the global lock.
+    for cpu in all_cpus() {
+        let mut local = LOCAL_POOL.get_on_cpu(cpu).lock();
+        let mut global = OnDemandGlobalLock::new();
+        let global = global.get();
+        local.drain_into(global);
+        if let Some(addr) = global.alloc_chunk(order) {
+            if allocated_size > layout.size() {
+                for (addr, order) in
+                    split_to_chunks(addr + layout.size(), allocated_size - layout.size())
+                {
+                    global.insert_chunk(addr, order);
+                }
+            }
+            return Some(addr);
+        }
+    }
+    None
+}
+
+pub(super) fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
+    let order = greater_order_of(layout.size()).max(greater_order_of(layout.align()));
+    let mut local = LOCAL_POOL.get_on_cpu(guard.current_cpu()).lock();
+    let mut global = OnDemandGlobalLock::new();
+    let addr = (order < MAX_LOCAL_BUDDY_ORDER)
+        .then(|| local.alloc_chunk(order))
+        .flatten()
+        .or_else(|| global.get().alloc_chunk(order))?;
+    let remainder = size_of_order(order) - layout.size();
+    if remainder != 0 {
         do_dealloc(
-            &mut local_pool,
-            &mut global_pool,
-            [(chunk_addr + layout.size(), allocated_size - layout.size())].into_iter(),
+            &mut local,
+            &mut global,
+            core::iter::once((addr + layout.size(), remainder)),
             false,
         );
     }
-
-    balancing::balance(local_pool.deref_mut(), &mut global_pool);
-
-    chunk_addr
+    balancing::balance(&mut local, &mut global);
+    Some(addr)
 }
 
 pub(super) fn dealloc(
@@ -109,13 +116,12 @@ fn dealloc_impl(
     segments: impl Iterator<Item = (Paddr, usize)>,
     reporting: bool,
 ) {
-    let local_pool_cell = LOCAL_POOL.get_with(guard);
-    let mut local_pool = local_pool_cell.borrow_mut();
+    let mut local_pool = LOCAL_POOL.get_on_cpu(guard.current_cpu()).lock();
     let mut global_pool = OnDemandGlobalLock::new();
 
     let report = do_dealloc(&mut local_pool, &mut global_pool, segments, reporting);
 
-    balancing::balance(local_pool.deref_mut(), &mut global_pool);
+    balancing::balance(&mut local_pool, &mut global_pool);
     drop(global_pool);
     drop(local_pool);
     if let Some(addr) = report {

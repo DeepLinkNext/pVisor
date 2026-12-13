@@ -652,7 +652,7 @@ impl PathResolver {
                 None,
             )
         } else {
-            let (target_dentry, observed) = dir_dentry.lookup_child_observed(name)?;
+            let (target_dentry, observed) = dir_dentry.lookup_child_observed(name, Some(&path.mount))?;
             (Path::new(path.mount.clone(), target_dentry), observed)
         };
 

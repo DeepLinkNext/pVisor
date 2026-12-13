@@ -9,13 +9,48 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMem
 
 pub use crate::api::RamReclaim;
 
+pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 20));
+
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
+pub(crate) const WAL_HEADER_SIZE: usize = 4096;
+pub(crate) const WAL_MAPPED_PAYLOAD: usize = 1024 * 1024;
+// HVF maps whole 16 KiB host pages, including padding after the WAL payload.
+pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+{
+    16 * 1024 + WAL_MAPPED_PAYLOAD
+} else {
+    WAL_HEADER_SIZE + WAL_MAPPED_PAYLOAD
+};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn root_wal_window() -> std::io::Result<File> {
+    use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+    use nix::sys::memfd::{MFdFlags, memfd_create};
+
+    let writer = File::from(memfd_create(
+        c"pvisor-wal",
+        MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+    )?);
+    writer.set_len(WAL_WINDOW_SIZE as u64)?;
+    fcntl(
+        &writer,
+        FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL),
+    )?;
+    Ok(writer)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn root_wal_window() -> std::io::Result<File> {
+    let file = tempfile::tempfile()?;
+    file.set_len(WAL_WINDOW_SIZE as u64)?;
+    Ok(file)
+}
 
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+        use nix::fcntl::{FcntlArg, SealFlag, fcntl};
 
         let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
@@ -40,9 +75,17 @@ pub(crate) fn map_direct_ring(
     memory: GuestMemoryMmap,
     file: Arc<File>,
 ) -> std::io::Result<GuestMemoryMmap> {
-    use vm_memory::{mmap::MmapRegionBuilder, GuestRegionMmap};
+    map_diagnostic_window(memory, file, DIRECT_RING_SIZE)
+}
 
-    let region = MmapRegionBuilder::new(DIRECT_RING_SIZE)
+pub(crate) fn map_diagnostic_window(
+    memory: GuestMemoryMmap,
+    file: Arc<File>,
+    size: usize,
+) -> std::io::Result<GuestMemoryMmap> {
+    use vm_memory::{GuestRegionMmap, mmap::MmapRegionBuilder};
+
+    let region = MmapRegionBuilder::new(size)
         .with_file_offset(FileOffset::from_arc(file, 0))
         .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
         .with_mmap_flags(libc::MAP_SHARED)
@@ -52,6 +95,19 @@ pub(crate) fn map_direct_ring(
         .ok_or_else(|| std::io::Error::other("invalid direct ring address"))?;
     memory
         .insert_region(Arc::new(region))
+        .map_err(std::io::Error::other)
+}
+
+pub(crate) fn image_index_mapping(
+    file: Arc<File>,
+    size: usize,
+) -> std::io::Result<vm_memory::mmap::MmapRegion> {
+    vm_memory::mmap::MmapRegionBuilder::new(size)
+        .with_file_offset(FileOffset::from_arc(file, 0))
+        // HVF requires a write-capable host VM region. Guest access is read-only.
+        .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+        .with_mmap_flags(libc::MAP_PRIVATE)
+        .build()
         .map_err(std::io::Error::other)
 }
 
@@ -142,7 +198,7 @@ pub(crate) use native_thp::map as map_native_thp;
 ))]
 mod native_thp {
     use super::{GuestAddress, GuestMemoryMmap};
-    use vm_memory::{mmap::MmapRegion, GuestMemoryRegion, GuestRegionMmap};
+    use vm_memory::{GuestMemoryRegion, GuestRegionMmap, mmap::MmapRegion};
 
     const PMD_SIZE: usize = 2 << 20;
 
@@ -292,10 +348,7 @@ pub(crate) fn page_inventory(memory: &GuestMemoryMmap) -> Result<(u64, Vec<[u64;
     }
     let page = page as usize;
     let mut rows = Vec::new();
-    for region in memory
-        .iter()
-        .filter(|region| region.owned())
-    {
+    for region in memory.iter().filter(|region| region.owned()) {
         if !(region.len() as usize).is_multiple_of(page)
             || !(region.as_ptr() as usize).is_multiple_of(page)
         {

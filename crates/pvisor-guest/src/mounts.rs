@@ -1,7 +1,7 @@
 //! Decode the kernel mount table for the final guest-to-host writeback barrier.
 use std::{ffi::OsString, io, os::unix::ffi::OsStringExt, path::PathBuf};
 
-pub(crate) fn virtiofs_mounts(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn writeback_mounts(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
     if bytes.len() > 1 << 20 {
         return Err(io::Error::other("guest mount table exceeds 1 MiB"));
     }
@@ -17,7 +17,9 @@ pub(crate) fn virtiofs_mounts(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
         if fields.len() != 6 {
             return Err(io::Error::other("invalid guest mount record"));
         }
-        if fields[2] != b"virtiofs" {
+        let root_overlay = fields[1] == b"/" && fields[2] == b"overlay";
+        let virtiofs = fields[2] == b"virtiofs";
+        if !root_overlay && !virtiofs {
             continue;
         }
         let mut path = Vec::new();
@@ -58,7 +60,7 @@ mod tests {
 
     #[test]
     fn finds_all_virtiofs_mounts_and_decodes_paths() {
-        let paths = virtiofs_mounts(b"root / virtiofs rw 0 0\nproc /proc proc rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nraw /x\xff virtiofs rw 0 0\n").unwrap();
+        let paths = writeback_mounts(b"root / virtiofs rw 0 0\nproc /proc proc rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nwork /a\\040b\\134c virtiofs rw 0 0\nraw /x\xff virtiofs rw 0 0\n").unwrap();
         assert_eq!(
             paths,
             [
@@ -70,6 +72,16 @@ mod tests {
     }
 
     #[test]
+    fn syncs_an_overlay_root_and_its_independently_mounted_volume() {
+        let mounts =
+            b"overlay / overlay rw 0 0\nvol /work virtiofs rw 0 0\ntmp /tmp overlay rw 0 0\n";
+        assert_eq!(
+            writeback_mounts(mounts).unwrap(),
+            [PathBuf::from("/"), PathBuf::from("/work")]
+        );
+    }
+
+    #[test]
     fn rejects_malformed_or_unbounded_tables() {
         for line in [
             b"root / virtiofs\n".as_slice(),
@@ -77,8 +89,21 @@ mod tests {
             b"root /a\\777 virtiofs rw 0 0\n",
             b"root /a\0 virtiofs rw 0 0\n",
         ] {
-            assert!(virtiofs_mounts(line).is_err());
+            assert!(writeback_mounts(line).is_err());
         }
-        assert!(virtiofs_mounts(&vec![b' '; (1 << 20) + 1]).is_err());
+        assert!(writeback_mounts(&vec![b' '; (1 << 20) + 1]).is_err());
+    }
+
+    #[test]
+    fn syncs_wal_workspace_and_other_virtiofs_mounts() {
+        let table = b"root / virtiofs rw 0 0\npvisor-wal-stage /stage virtiofs rw 0 0\nother /work virtiofs rw 0 0\n";
+        assert_eq!(
+            writeback_mounts(table).unwrap(),
+            [
+                PathBuf::from("/"),
+                PathBuf::from("/stage"),
+                PathBuf::from("/work")
+            ]
+        );
     }
 }

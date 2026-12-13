@@ -131,6 +131,19 @@ impl FuseWaiter {
         })
     }
 
+    pub(super) fn wait_wal(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
+        let mut completed = None;
+        let ready = &mut || {
+            completed = self.status.lock().has_completed();
+            completed.is_some()
+        };
+        if !wait(&self.wait_queue, ready) {
+            // The queue owns the submitted request (and all DMA buffers) until used.
+            return Err(FuseError::TimedOut);
+        }
+        Ok(completed.unwrap())
+    }
+
     /// Records completion and wakes waiters.
     pub(super) fn wake_completed(&self, completion: FuseCompletion) {
         let should_wake = {
@@ -156,13 +169,28 @@ impl FuseWaiter {
 
 impl IoCompletion for FuseWaiter {
     fn wait(&self) -> Result<(), IoError> {
-        // TODO: Preserve the number of bytes accepted by a short write for
-        // callers that need partial-write semantics.
         match self.wait() {
-            FuseCompletion::Complete(_) | FuseCompletion::ShortWrite { .. } => Ok(()),
-            FuseCompletion::MalformedResponse | FuseCompletion::RemoteError(_) => {
-                Err(IoError::Failed)
-            }
+            FuseCompletion::Complete(_) => Ok(()),
+            FuseCompletion::ShortWrite { .. }
+            | FuseCompletion::MalformedResponse
+            | FuseCompletion::RemoteError(_) => Err(IoError::Failed),
         }
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn short_write_is_not_completed_io() {
+        let waiter = FuseWaiter::new(ReplyBufs::new(None));
+        waiter.wake_completed(FuseCompletion::ShortWrite {
+            payload_len: 8,
+            written: 2048,
+        });
+        assert!(matches!(IoCompletion::wait(&waiter), Err(IoError::Failed)));
     }
 }

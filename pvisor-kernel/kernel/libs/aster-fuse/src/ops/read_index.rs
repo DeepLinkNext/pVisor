@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! pVisor directory images: a page header followed by aligned `direntplus` records.
+//! Aligned `direntplus` records for FUSE and pVisor directory images.
 
 use alloc::{string::String, vec::Vec};
 
@@ -28,14 +28,85 @@ pub struct ReadIndexPage {
     pub complete: bool,
     /// False if the page is malformed. Even then, release lookups from decoded records.
     pub valid: bool,
-    pub records: Vec<ReadIndexRecord>,
+    pub records: Vec<DirPlusRecord>,
 }
 
-pub struct ReadIndexRecord {
+pub struct DirPlusRecord {
     /// Missing for a name which cannot be looked up through this VFS.
     pub name: Option<String>,
-    /// Nonzero node IDs with nonzero entry validity carry a backing lookup.
+    /// READINDEX uses nonzero entry validity to signal a backing lookup;
+    /// standard READDIRPLUS does not require a nonzero TTL.
     pub entry: EntryReply,
+    /// Wire directory entry when its header was present.
+    pub dirent: Option<Dirent>,
+}
+
+/// FUSE readdirplus records and the server's exhaustion indication.
+pub struct ReaddirplusPage {
+    pub next_offset: Option<u64>,
+    pub valid: bool,
+    pub records: Vec<DirPlusRecord>,
+    pub complete: bool,
+}
+
+pub struct ReaddirplusOperation<const WITH_EOF: bool = false>(ReadReq);
+
+impl ReaddirplusOperation<false> {
+    pub fn new(request: ReadReq) -> Self {
+        Self(request)
+    }
+}
+
+impl ReaddirplusOperation<true> {
+    pub fn with_eof(request: ReadReq) -> Self {
+        Self(request.with_readdirplus_eof())
+    }
+}
+
+impl<const WITH_EOF: bool> FuseOperation for ReaddirplusOperation<WITH_EOF> {
+    type Output = ReaddirplusPage;
+
+    fn opcode(&self) -> FuseOpcode {
+        FuseOpcode::Readdirplus
+    }
+
+    fn body_len(&self) -> usize {
+        size_of::<ReadReq>()
+    }
+
+    fn write_body(&mut self, writer: &mut VmWriter<'_, Infallible>) -> FuseResult<()> {
+        writer
+            .write_val(&self.0)
+            .map_err(|_| FuseError::BufferTooSmall)
+    }
+
+    fn reply_expectation(&self) -> ReplyExpectation {
+        ReplyExpectation::variable_payload(self.0.size() as usize)
+    }
+
+    fn parse_reply(
+        payload_len: usize,
+        reader: &mut VmReader<'_, Infallible>,
+    ) -> FuseResult<Self::Output> {
+        reader.limit(payload_len);
+        let eof = if WITH_EOF {
+            Some(
+                reader
+                    .read_val::<u64>()
+                    .map_err(|_| FuseError::MalformedResponse)?,
+            )
+        } else {
+            None
+        };
+        let mut page = parse_records(reader, false)?;
+        if let Some(eof) = eof {
+            page.complete = eof == 1;
+            page.valid &= eof <= 1 && (page.complete || page.next_offset.is_some());
+        } else {
+            page.complete = payload_len == 0;
+        }
+        Ok(page)
+    }
 }
 
 pub struct ReadIndexOperation(ReadReq);
@@ -75,50 +146,95 @@ impl FuseOperation for ReadIndexOperation {
         let header = reader
             .read_val::<Header>()
             .map_err(|_| FuseError::MalformedResponse)?;
-        let mut page = ReadIndexPage {
+        let records = parse_records(reader, true)?;
+        Ok(ReadIndexPage {
             next_offset: header.next_offset,
             complete: header.flags & COMPLETE != 0,
-            valid: header.flags & !COMPLETE == 0 && header.padding == 0,
-            records: Vec::new(),
-        };
-        let mut name_buf = [0; MAX_NAME_LEN];
-        let mut last_offset = None;
-        while reader.remain() != 0 {
-            let Ok(entry) = reader.read_val::<EntryReply>() else {
-                page.valid = false;
-                break;
-            };
-            let Ok(dirent) = reader.read_val::<Dirent>() else {
-                page.valid = false;
-                page.records.push(ReadIndexRecord { name: None, entry });
-                break;
-            };
-            let len = dirent.namelen() as usize;
-            let padded_len = len.saturating_add(7) & !7;
-            if len == 0 || len > name_buf.len() || padded_len > reader.remain() {
-                page.valid = false;
-                page.records.push(ReadIndexRecord { name: None, entry });
-                break;
-            }
-
-            read_bytes(reader, &mut name_buf[..len])?;
-            reader.skip(padded_len - len);
-            let bytes = &name_buf[..len];
-            let name = if bytes.contains(&0) || bytes.contains(&b'/') {
-                page.valid = false;
-                None
-            } else if bytes == b"." || bytes == b".." {
-                None
-            } else {
-                core::str::from_utf8(bytes).ok().map(String::from)
-            };
-            if dirent.off() == 0 || last_offset.is_some_and(|offset| dirent.off() <= offset) {
-                page.valid = false;
-            }
-            last_offset = Some(dirent.off());
-            page.records.push(ReadIndexRecord { name, entry });
-        }
-        page.valid &= last_offset.is_none_or(|offset| offset == header.next_offset);
-        Ok(page)
+            valid: records.valid
+                && header.flags & !COMPLETE == 0
+                && header.padding == 0
+                && records
+                    .next_offset
+                    .is_none_or(|offset| offset == header.next_offset),
+            records: records.records,
+        })
     }
+}
+
+fn parse_records(
+    reader: &mut VmReader<'_, Infallible>,
+    read_index: bool,
+) -> FuseResult<ReaddirplusPage> {
+    let mut page = ReaddirplusPage {
+        next_offset: None,
+        valid: true,
+        records: Vec::new(),
+        complete: false,
+    };
+    let mut name_buf = [0; MAX_NAME_LEN];
+    while reader.remain() != 0 {
+        let Ok(entry) = reader.read_val::<EntryReply>() else {
+            page.valid = false;
+            break;
+        };
+        let Ok(dirent) = reader.read_val::<Dirent>() else {
+            page.valid = false;
+            page.records.push(DirPlusRecord {
+                name: None,
+                entry,
+                dirent: None,
+            });
+            break;
+        };
+        let len = dirent.namelen() as usize;
+        let padded_len = len.saturating_add(7) & !7;
+        if len == 0 || len > name_buf.len() || padded_len > reader.remain() {
+            page.valid = false;
+            page.records.push(DirPlusRecord {
+                name: None,
+                entry,
+                dirent: Some(dirent),
+            });
+            break;
+        }
+
+        read_bytes(reader, &mut name_buf[..len])?;
+        reader.skip(padded_len - len);
+        let bytes = &name_buf[..len];
+        let dot = bytes == b"." || bytes == b"..";
+        let name = if bytes.contains(&0) || bytes.contains(&b'/') {
+            page.valid = false;
+            None
+        } else if dot {
+            None
+        } else {
+            match core::str::from_utf8(bytes) {
+                Ok(name) => Some(String::from(name)),
+                Err(_) => {
+                    if !read_index {
+                        page.valid = false;
+                    }
+                    None
+                }
+            }
+        };
+        // Standard FUSE uses opaque cookies, unlike the READINDEX ordinal.
+        if dirent.off() == 0
+            || page.next_offset.is_some_and(|offset| {
+                dirent.off() == offset || (read_index && dirent.off() < offset)
+            })
+        {
+            page.valid = false;
+        }
+        page.next_offset = Some(dirent.off());
+        // Standard FUSE does not transfer lookup references for dot entries.
+        if read_index || !dot {
+            page.records.push(DirPlusRecord {
+                name,
+                entry,
+                dirent: Some(dirent),
+            });
+        }
+    }
+    Ok(page)
 }

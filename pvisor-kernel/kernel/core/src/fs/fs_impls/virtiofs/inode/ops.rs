@@ -7,12 +7,14 @@
 use core::time::Duration;
 
 use aster_fuse::{
-    EntryReply, FuseAttrReply, FuseDirEntry, FuseFileHandle, FuseOpenFlags, GetattrFlags, ReadReq,
-    ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid, WriteFlags, WriteReq,
+    DirOffset, DirentType, EntryReply, FuseAttrReply, FuseDirEntry, FuseFileHandle, FuseOpenFlags,
+    GetattrFlags, ReadReq, ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid, WriteFlags,
+    WriteReq,
     ops::{
         getattr::{GetattrOperation, GetattrReq},
-        init::FuseInitFlags2,
+        init::{FuseInitFlags, FuseInitFlags2},
         open::{OpenOperation, OpenReq, OpendirOperation},
+        read_index::ReaddirplusOperation,
         release::ReleaseOptions,
         setattr::SetattrOperation,
     },
@@ -23,7 +25,7 @@ use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 use super::{
     super::{
         dir::VirtioFsDir,
-        file::{CachePolicy, VirtioFsFile},
+        file::{CachePolicy, LazyReadOnlyFile, VirtioFsFile},
         open_handle::VirtioFsOpenHandle,
     },
     InodeInner, TimeField, VirtioFsInode, WriteOffset,
@@ -33,7 +35,7 @@ use crate::{
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags},
         utils::DirentVisitor,
-        vfs::inode::Metadata,
+        vfs::inode::{Inode, Metadata, read_dir_to_end},
     },
     prelude::*,
     time::clocks::MonotonicCoarseClock,
@@ -41,6 +43,11 @@ use crate::{
 };
 
 const MAX_READDIR_BYTES: usize = 32 * 1024;
+type OpenedHandle = (
+    Arc<VirtioFsOpenHandle>,
+    Option<(u32, usize)>,
+    Option<FuseAttrReply>,
+);
 
 pub(in virtiofs) fn read_cached(
     pages: &crate::vm::page_cache::PageCache,
@@ -75,7 +82,14 @@ impl VirtioFsInode {
         fh: FuseFileHandle,
     ) -> Result<usize> {
         self.revalidate_attr(Some(fh))?;
+        self.read_inode_pages(offset, writers)
+    }
 
+    pub(super) fn read_inode_pages(
+        &self,
+        offset: usize,
+        writers: &mut [VmWriter],
+    ) -> Result<usize> {
         let mut inner = self.inner.read();
         if inner.page_cache().is_none() {
             drop(inner);
@@ -242,17 +256,34 @@ impl VirtioFsInode {
         access_mode: AccessMode,
         status_flags: StatusFlags,
         release_flags: ReleaseFlags,
-    ) -> Result<(Arc<VirtioFsOpenHandle>, Option<(u32, usize)>)> {
+        opener: Option<(u32, u32, u32)>,
+        request_attributes: bool,
+    ) -> Result<OpenedHandle> {
         let fs = self.fs_ref();
         let flags = access_mode as u32 | status_flags.bits();
         let extended = fs
             .session()
             .negotiated_flags2()
             .contains(FuseInitFlags2::PVISOR_DATA_OBJECT);
-        let (open_out, size) = fs.session().do_fuse_op(
-            self.nodeid(),
-            OpenOperation::new(OpenReq::new(flags), extended),
-        )?;
+        let operation = OpenOperation::new(OpenReq::new(flags), extended);
+        let request_attributes = request_attributes
+            && access_mode == AccessMode::O_RDONLY
+            && extended
+            && fs
+                .session()
+                .negotiated_flags2()
+                .contains(FuseInitFlags2::PVISOR_OPEN_ATTR);
+        let operation = if request_attributes {
+            operation.with_attributes()
+        } else {
+            operation
+        };
+        let (open_out, size, attributes) = if let Some(credentials) = opener {
+            fs.session()
+                .open_as(self.nodeid(), operation, credentials)?
+        } else {
+            fs.session().do_fuse_op(self.nodeid(), operation)?
+        };
         let handle = VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
@@ -263,21 +294,30 @@ impl VirtioFsInode {
             ReleaseOptions::new(ReleaseKind::File, release_flags),
         );
         let object = open_out.data_object(size)?;
+        if attributes.is_some() && (!request_attributes || object.is_some()) {
+            return_errno_with_message!(Errno::EIO, "unexpected attributes on open");
+        }
         if object.is_some()
             && (access_mode != AccessMode::O_RDONLY
                 || status_flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_PATH))
         {
             return_errno_with_message!(Errno::EIO, "unexpected immutable object on open");
         }
-        Ok((handle, object))
+        Ok((handle, object, attributes))
     }
 
     pub(super) fn open_transient_handle(
         &self,
         access_mode: AccessMode,
     ) -> Result<Arc<VirtioFsOpenHandle>> {
-        self.open_handle(access_mode, StatusFlags::empty(), ReleaseFlags::empty())
-            .map(|(handle, _)| handle)
+        self.open_handle(
+            access_mode,
+            StatusFlags::empty(),
+            ReleaseFlags::empty(),
+            None,
+            false,
+        )
+        .map(|(handle, _, _)| handle)
     }
 
     fn do_direct_write(
@@ -377,19 +417,74 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
-        let (open_handle, receipt) =
-            self.open_handle(access_mode, status_flags, ReleaseFlags::RELEASE_FLUSH)?;
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let file = self.open_bound(inode, AccessMode::O_RDONLY, StatusFlags::empty(), None)?;
+            let stage = stage.lock();
+            if stage.can_write_baseline(self.ino()) {
+                self.wal_pages(stage.metadata(self.ino())?.size, &stage.idle_pages)?
+                    .lock()
+                    .bind(&file.open_handle);
+            }
+            return Ok(Box::new(file));
+        }
+        let opener = if access_mode == AccessMode::O_RDONLY && status_flags.is_empty() {
+            self.fs_ref().session().immutable_open_credentials()
+        } else {
+            None
+        };
+        if let Some(credentials) = opener
+            && *self.readonly_open_proof.lock() == Some(credentials)
+        {
+            return Ok(Box::new(LazyReadOnlyFile::new(inode, credentials)));
+        }
+        let file = self.open_bound(inode, access_mode, status_flags, None)?;
+        if let Some(credentials) = opener
+            && file.supports_lazy_open()
+        {
+            *self.readonly_open_proof.lock() = Some(credentials);
+        }
+        Ok(Box::new(file))
+    }
+
+    pub(in virtiofs) fn bind_readonly(
+        self: &Arc<Self>,
+        opener: (u32, u32, u32),
+    ) -> Result<VirtioFsFile> {
+        self.open_bound(
+            self.clone(),
+            AccessMode::O_RDONLY,
+            StatusFlags::empty(),
+            Some(opener),
+        )
+    }
+
+    fn open_bound(
+        &self,
+        inode: Arc<Self>,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        opener: Option<(u32, u32, u32)>,
+    ) -> Result<VirtioFsFile> {
+        let attr_version = self.fs_ref().session().snapshot_attr_version();
+        let (open_handle, receipt, attributes) = self.open_handle(
+            access_mode,
+            status_flags,
+            ReleaseFlags::RELEASE_FLUSH,
+            opener,
+            true,
+        )?;
         if let Some(receipt) = receipt {
             let fs = self.fs_ref();
             let object = fs
                 .lower_objects()
                 .lock()
                 .bind(receipt, fs.session(), &open_handle)?;
-            return Ok(Box::new(VirtioFsFile::new(
+            return Ok(VirtioFsFile::new(
                 inode,
                 open_handle,
                 CachePolicy::Lower(object),
-            )));
+            ));
         }
         let cache_policy = if !status_flags.contains(StatusFlags::O_DIRECT)
             && !open_handle
@@ -405,14 +500,23 @@ impl VirtioFsInode {
             .contains(FuseOpenFlags::FOPEN_KEEP_CACHE)
         {
             self.invalidate_whole_page_cache()?;
-            if self
-                .fs_ref()
-                .session()
-                .negotiated_flags2()
-                .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
+            let fs = self.fs_ref();
+            if fs.wal_stage().is_none()
+                && fs
+                    .session()
+                    .negotiated_flags2()
+                    .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
             {
-                // A fallback OPEN can bind a different layer while the lookup size is still valid.
-                self.refresh_attr(Some(open_handle.fh()))?;
+                let accepted = match attributes {
+                    Some(attrs) => self
+                        .commit_attr_reply(attrs, attr_version, StaleAttrAction::Open)?
+                        .is_some(),
+                    None => false,
+                };
+                if !accepted {
+                    // Fallback OPEN can bind a different layer before the lookup TTL expires.
+                    self.refresh_attr(Some(open_handle.fh()))?;
+                }
             }
         }
 
@@ -421,11 +525,7 @@ impl VirtioFsInode {
             self.open_handles.insert(&open_handle);
         }
 
-        Ok(Box::new(VirtioFsFile::new(
-            inode,
-            open_handle,
-            cache_policy,
-        )))
+        Ok(VirtioFsFile::new(inode, open_handle, cache_policy))
     }
 
     pub(super) fn open_directory(
@@ -437,12 +537,21 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
+        let open_handle = self.open_directory_handle(access_mode, status_flags)?;
+        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+    }
+
+    pub(in crate::fs::fs_impls::virtiofs) fn open_directory_handle(
+        &self,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Arc<VirtioFsOpenHandle>> {
         let fs = self.fs_ref();
 
         let open_out = fs
             .session()
             .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
-        let open_handle = VirtioFsOpenHandle::new(
+        Ok(VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -450,9 +559,7 @@ impl VirtioFsInode {
             open_out.open_flags(),
             self.fs.clone(),
             ReleaseOptions::new(ReleaseKind::Directory, ReleaseFlags::empty()),
-        );
-
-        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+        ))
     }
 
     /// Commits an `EntryReply` reply for this cached inode.
@@ -483,54 +590,163 @@ impl VirtioFsInode {
     /// attributes forces later metadata-sensitive operations to revalidate.
     pub(in virtiofs) fn readdir(
         &self,
-        fh: FuseFileHandle,
+        handle: &VirtioFsOpenHandle,
         offset: usize,
-        flags: u32,
         visitor: &mut dyn DirentVisitor,
-    ) -> Result<usize> {
+        request_eof: bool,
+    ) -> Result<(usize, bool)> {
         let fs = self.fs_ref();
         let session = fs.session();
         let size = visitor
             .remaining_bytes()
             .unwrap_or(PAGE_SIZE)
             .clamp(PAGE_SIZE, MAX_READDIR_BYTES);
-        let (data_buf, size) = match session.alloc_read_buf(size) {
-            Ok(buf) => (buf, size),
-            Err(_) if size > PAGE_SIZE => (session.alloc_read_buf(PAGE_SIZE)?, PAGE_SIZE),
-            Err(err) => return Err(err.into()),
+        let plus_entries = if session.supports_image_read()
+            && session
+                .negotiated_flags()
+                .contains(FuseInitFlags::DO_READDIRPLUS)
+            && handle.open_flags().contains(FuseOpenFlags::FOPEN_CACHE_DIR)
+        {
+            match self.read_image_entries(handle.fh(), handle.file_flags(), offset, request_eof) {
+                Ok(entries) => Some(entries),
+                Err(err) if matches!(err.error(), Errno::ENOMEM | Errno::ENOSYS) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
         };
-        let entries: Vec<FuseDirEntry> = session.readdir(
-            self.nodeid(),
-            ReadReq::new(fh, offset as u64, size as u32, flags),
-            data_buf,
-        )?;
-
-        let offset_read = {
-            let try_readdir_fn = |offset: &mut usize,
-                                  visitor: &mut dyn DirentVisitor|
-             -> Result<()> {
-                for entry in &entries {
-                    let next_offset = entry.offset().get() as usize;
-                    visitor.visit(entry.name(), entry.ino(), entry.type_().into(), next_offset)?;
-                    *offset = next_offset;
-                }
-
-                Ok(())
+        let (entries, complete) = if let Some(page) = plus_entries {
+            page
+        } else {
+            let (data_buf, size) = match session.alloc_read_buf(size) {
+                Ok(buf) => (buf, size),
+                Err(_) if size > PAGE_SIZE => (session.alloc_read_buf(PAGE_SIZE)?, PAGE_SIZE),
+                Err(err) => return Err(err.into()),
             };
-
-            let mut iterate_offset = offset;
-            match try_readdir_fn(&mut iterate_offset, visitor) {
-                Err(e) if iterate_offset == offset => Err(e),
-                // FIXME: FUSE directory offsets are opaque cookies, but this
-                // path currently treats them as linear values that can be
-                // subtracted to produce a cursor delta.
-                _ => Ok(iterate_offset - offset),
-            }?
+            let entries = session.readdir(
+                self.nodeid(),
+                ReadReq::new(handle.fh(), offset as u64, size as u32, handle.file_flags()),
+                data_buf,
+            )?;
+            let complete = entries.is_empty();
+            (entries, complete)
         };
 
+        let page = Self::visit_dir_page(entries, offset, visitor, complete)?;
         self.expire_attr_cache();
+        Ok(page)
+    }
 
-        Ok(offset_read)
+    pub(super) fn read_image_dir_to_end(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
+        let fs = self.fs_ref();
+        let can_read_image = fs
+            .session()
+            .negotiated_flags()
+            .contains(FuseInitFlags::DO_READDIRPLUS);
+        let fh = FuseFileHandle::new(0);
+        let mut handle = None;
+        read_dir_to_end(|offset| {
+            if can_read_image && handle.is_none() {
+                match self.read_image_entries(fh, 0, offset, true) {
+                    Ok((entries, complete)) => {
+                        return Self::visit_dir_page(entries, offset, visitor, complete);
+                    }
+                    // A handle may use a different cookie sequence for the same directory.
+                    Err(err)
+                        if offset == 0
+                            && matches!(
+                                err.error(),
+                                Errno::ENOMEM | Errno::ENOSYS | Errno::EBADF
+                            ) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let open = match handle {
+                Some(ref open) => open,
+                None => handle.insert(self.open_directory_for_read()?),
+            };
+            self.readdir(open, offset, visitor, true)
+        })
+    }
+
+    fn visit_dir_page(
+        entries: Vec<FuseDirEntry>,
+        offset: usize,
+        visitor: &mut dyn DirentVisitor,
+        complete: bool,
+    ) -> Result<(usize, bool)> {
+        let mut next = offset;
+        let mut consumed = true;
+        for entry in &entries {
+            let cookie = entry.offset().get() as usize;
+            if let Err(error) =
+                visitor.visit(entry.name(), entry.ino(), entry.type_().into(), cookie)
+            {
+                if next == offset {
+                    return Err(error);
+                }
+                consumed = false;
+                break;
+            }
+            next = cookie;
+        }
+        // The existing VFS directory cursor expects an offset delta.
+        let advance = next
+            .checked_sub(offset)
+            .ok_or_else(|| Error::new(Errno::EIO))?;
+        Ok((advance, complete && consumed))
+    }
+
+    fn read_image_entries(
+        &self,
+        fh: FuseFileHandle,
+        flags: u32,
+        offset: usize,
+        request_eof: bool,
+    ) -> Result<(Vec<FuseDirEntry>, bool)> {
+        let fs = self.fs_ref();
+        let session = fs.session();
+        let started = MonotonicCoarseClock::get().read_time();
+        let version = session.snapshot_attr_version();
+        let request = ReadReq::new(fh, offset as u64, MAX_READDIR_BYTES as u32, flags);
+        let page = if request_eof {
+            session.do_fuse_op(self.nodeid(), ReaddirplusOperation::with_eof(request))?
+        } else {
+            session.do_fuse_op(self.nodeid(), ReaddirplusOperation::new(request))?
+        };
+        let mut previous = offset as u64;
+        let entries = page
+            .valid
+            .then(|| {
+                page.records
+                    .iter()
+                    .map(|record| {
+                        let dirent = record.dirent?;
+                        let name = record.name.as_ref()?;
+                        if dirent.off() <= previous {
+                            return None;
+                        }
+                        previous = dirent.off();
+                        Some(FuseDirEntry::new(
+                            dirent.ino(),
+                            DirOffset::new(dirent.off()),
+                            DirentType::try_from(dirent.typ()).unwrap_or(DirentType::Unknown),
+                            name.clone(),
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        fs.dir_index().cache_image_page(
+            self.nodeid(),
+            page.records,
+            version,
+            started,
+            entries.is_some(),
+        );
+        entries
+            .map(|entries| (entries, page.complete))
+            .ok_or_else(|| Error::new(Errno::EIO))
     }
 
     /// Sets one inode timestamp through `SETATTR`.
@@ -539,6 +755,9 @@ impl VirtioFsInode {
     /// return an error. Failures are logged and the cached metadata is left to be
     /// repaired by a later revalidation.
     pub(super) fn set_time(&self, field: TimeField, time: Duration) {
+        if self.fs_ref().wal_stage().is_some() {
+            return;
+        }
         let setattr_req = match field {
             TimeField::Access => SetattrReq::new(SetattrValid::empty())
                 .set_atime(time.as_secs(), time.subsec_nanos()),
@@ -561,6 +780,9 @@ impl VirtioFsInode {
     /// If the reply loses the attr-version race, only fields selected by the
     /// request's `SetattrValid` mask remain safe to merge into cached metadata.
     pub(super) fn setattr(&self, setattr_req: SetattrReq) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return_errno!(Errno::EROFS);
+        }
         let fs = self.fs_ref();
         let request_attr_version = fs.session().snapshot_attr_version();
         let valid = setattr_req.valid();
@@ -602,6 +824,9 @@ impl VirtioFsInode {
         }
         let (lookup_reply, request_attr_version) = fs.dir_index().lookup(parent_nodeid, name)?;
 
+        if lookup_reply.nodeid().as_u64() == 0 {
+            return_errno!(Errno::ENOENT);
+        }
         if lookup_reply.nodeid() != old_nodeid || lookup_reply.generation() != self.generation() {
             if let Err(err) = fs.session().forget(lookup_reply.nodeid(), 1) {
                 warn!(
@@ -634,6 +859,9 @@ impl VirtioFsInode {
     /// refresh is needed, the supplied FUSE file handle is passed to `GETATTR`
     /// so the server may return handle-specific attributes.
     pub(in virtiofs) fn revalidate_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
+        if self.fs_ref().wal_stage().is_some() {
+            return Ok(());
+        }
         let now = MonotonicCoarseClock::get().read_time();
         if self.inner.read().is_attr_valid(now) {
             return Ok(());
@@ -665,7 +893,9 @@ impl Drop for VirtioFsInode {
     fn drop(&mut self) {
         if let Some(fs) = self.fs.upgrade() {
             fs.remove_inode_from_cache(self);
-            fs.defer_forget(self.nodeid(), self.lookup_count.drain());
+            if fs.image().is_none() {
+                fs.defer_forget(self.nodeid(), self.lookup_count.drain());
+            }
         }
     }
 }

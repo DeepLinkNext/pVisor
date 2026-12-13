@@ -121,6 +121,10 @@ paths: direct virtio-console descriptors remain exclusive-open devices.
 Docker-style launches select the existing attached pipe/PTY adapter, keeping
 path opens on the same captured I/O channels as inherited-descriptor writes.
 
+On an RNGK WAL root, workload `syncfs` queues the current prefix for background
+transfer and replay. PID 1 retains the private WAL mount root across chroot and
+drains its final prefix before reporting exit. Replay failure yields status 125.
+
 Before reporting workload exit, PID 1 synchronizes every visible virtio-fs
 mount and checks its result. This drains guest writes that outlive ordinary
 file closes. A writeback failure is reported and changes the final status to

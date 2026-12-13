@@ -73,6 +73,15 @@ export PVISOR_GUEST_KERNEL=rust-native
 Selection applies to the existing Docker-compatible and Agent VM workflows,
 not a separate public execution command.
 
+Thread creation accepts `CLONE_SYSVSEM` for libc compatibility. No semaphore
+undo state is shared: operations that request `SEM_UNDO` fail with `EINVAL`.
+`set_tid_address` replaces the current thread's clear-on-exit address, or
+cancels the clear when passed null. `clone3` rejects explicit TID selection
+and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
+`pipe2`, `socketpair` and `CLONE_PIDFD` reserve descriptor numbers during
+user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
+cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
+
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers
@@ -81,6 +90,8 @@ At most one block is reserved until the host returns the descriptor. A
 simultaneous free while that slot is occupied is not retried, and small
 free blocks are not reported. Returned blocks are not offered again by
 the return operation. There is no periodic scan or balloon inflation.
+The allocator defers the reporter wake to a softirq: waking a task can use
+the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.
 
 For a KVM check, build `vm_api_case` with the native bundle as described under
@@ -275,6 +286,13 @@ permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
+Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
+OPEN (27) wire bits in its device allowlist, not as generic legacy features.
+
+An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
+reclaimable clean file pages, independent of the WAL transfer window. Evicted
+pages can be reconstructed from the lower and the journal. This budget does
+not change file synchronization or host publication.
 
 ### Immutable lower data in the Rust guest
 
@@ -568,6 +586,10 @@ The second probe warms two pages through a reader, changes neighboring bytes
 on the host, then issues a short write and a failing write on a guest writer.
 The host checks the accepted prefix, untouched neighbors and length **before**
 the guest calls `fsync` and again after exit.
+Pass `--mapped` to the same runner to check shared mappings. It verifies the
+exact short-write prefix, errors from both `fsync` and `syncfs`, retry after
+restoring the host write limit, and the host contents before closing the
+dirty mapping.
 
 On virtio-fs, buffered reads alone use a private clean page cache. A write
 evicts overlapping pages under the inode lock and sends only the caller's
@@ -592,9 +614,43 @@ without extending that deadline. A mode change refreshes or invalidates the
 cached result; an expired result and files with set-ID bits keep the normal
 privilege checks.
 
-`syncfs` sends `FUSE_SYNCFS` and propagates backend errors to the caller and
-the guest supervisor's exit check. A legacy server's `ENOSYS` retains the
-write-through behavior and is not a durable-stage acknowledgement.
+On ordinary virtio-fs mounts, `syncfs` flushes exposed page caches before
+sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
+keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
+host acknowledgement.
+
+On an RNGK WAL root, `fsync`, `fdatasync` and `syncfs` wait for publication of
+the ordered prefix and the host backing-filesystem barrier. PID 1 uses the
+same barrier before reporting completion. If the host cannot publish the upper,
+the error reaches the caller; staging can still proceed and another sync can
+retry. A failed final barrier fails container completion. This only covers
+published data, not recovery of unpublished guest WAL.
+
+The guest and host must agree on the WAL ABI before enabling the path.
+An incompatible embedded bundle uses the ordinary root rather than attempting
+WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
+back when the WAL root is unavailable.
+The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
+payload. The full session log is capped at 256 MiB, including metadata;
+operations that cannot fit return `ENOSPC` without discarding accepted data.
+Data writes up to 256 KiB wait for transient WAL space before taking the
+stage lock. Reserving space does not add bytes to a checkpoint. Larger
+writes still wait for space under the stage lock to keep syscall ordering.
+`PVISOR_FS_PROFILE=1` reports the total log limit and newly allocated host
+spool bytes (excluding the mapped prefix and retransmissions). The log is
+not compacted while the VM is running.
+A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
+retrying requests with outstanding DMA.
+
+Task stacks are contiguous in virtual memory, with unmapped guard pages. Their
+backing frames can be discontiguous. If a child stack cannot be allocated,
+`clone` returns the allocation error without publishing a new TID.
+
+After the last name is removed, a live file or private mapping still owns the
+guest inode. The guest keeps subsequent write payloads in the ordered WAL for
+cache refaults, without a host object ID; detached size and attribute changes
+stay guest-local. Guest and host namespace models forget the object at its last
+link, so neither retains a history of removed inodes.
 
 The [write-path probe](tests/write_path.rs) runs as UID/GID 1000 without
 effective capabilities. It tests set-ID clearing after `chmod`, then writes
@@ -789,6 +845,11 @@ CPU mask, run on that CPU, and keep the inherited mask after the creator
 changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
+
+The Linux/KVM probes `tests/fork_cow.c` and `tests/rcu_idle.c` check
+parent/child private writes with active sibling threads and anonymous memory
+reclamation while another vCPU stays idle. A new RCU grace period wakes
+halted x86 vCPUs to report from task context, not from the interrupt handler.
 
 On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
 and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the

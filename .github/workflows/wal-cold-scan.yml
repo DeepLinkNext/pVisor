@@ -1,0 +1,251 @@
+name: WAL repository first scan
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/wal-cold-scan.yml"
+      - "benchmark/REGISTRY.md"
+      - "benchmark/criterion/Cargo.toml"
+      - "benchmark/filesystem/README.md"
+      - "benchmark/filesystem/wal_scan_*"
+      - "benchmark/filesystem/wal_scan_launch.py"
+      - "benchmark/filesystem/wal_zlib_build_*"
+      - "benchmark/filesystem/wal_scan_driver.rs"
+      - "crates/pvisor/src/docker*/**"
+      - "crates/pvisor/src/docker.rs"
+      - "crates/pvisor/src/image/**"
+      - "crates/pvisor-vm/**"
+      - "crates/pvisor-overlayfs/**"
+      - "crates/pvisor-overlay-core/**"
+      - "pvisor-kernel/kernel/core/src/fs/**"
+      - "pvisor-kernel/kernel/core/src/vm/page_cache/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    defaults:
+      run:
+        shell: bash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: ./.github/actions/setup-build-env
+        with:
+          static-musl: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmark/criterion -> ../../target
+          shared-key: wal-scan
+      - name: Build the candidate and static guest
+        run: |
+          native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
+          rustup target add x86_64-unknown-linux-musl
+          export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
+          cargo build --locked --release \
+            --manifest-path benchmark/criterion/Cargo.toml --target-dir target --no-default-features \
+            --features vm-probes --bin wal-scan-bench --bin wal-zlib-build-bench --bin wal-scan-driver
+          mkdir -p "$RUNNER_TEMP/scan-root/stage" "$RUNNER_TEMP/scan-output"
+          rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
+            benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/scan-root/probe"
+          bash scripts/ci/ubuntu-apt-get.sh -o Acquire::Retries=3 install -y --no-install-recommends musl-tools
+          musl-gcc -O2 -fPIC -Wall -Werror -c benchmark/filesystem/wal_scan_libc.c -o "$RUNNER_TEMP/scan-libc.o"
+          wrap=()
+          for symbol in opendir readdir closedir open fstat read close; do
+            wrap+=("-Clink-arg=--wrap=$symbol")
+          done
+          rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O --cfg scan_libc_profile \
+            "${wrap[@]}" -C link-arg="$RUNNER_TEMP/scan-libc.o" benchmark/filesystem/wal_scan_guest.rs \
+            -o "$RUNNER_TEMP/scan-root/probe-phases"
+          cp "$native/kernel.json" "$RUNNER_TEMP/scan-output/"
+          cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-wal"
+          # Same kernel bytes. Only the host admission capability differs.
+          control="$RUNNER_TEMP/control-bundle"
+          mkdir "$control"
+          ln -s "$native/kernel.bin" "$control/kernel.bin"
+          wal_abi="$(cat pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
+          jq -e --argjson abi "$wal_abi" \
+            'if .root_stage_wal == $abi then .root_stage_wal = 0
+             else error("root_stage_wal: expected \($abi), found \(.root_stage_wal)") end' \
+            "$native/kernel.json" > "$control/kernel.json"
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$control" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-control"
+          # Keep the earlier batching and directory checks on the real FUSE lower.
+          legacy="$RUNNER_TEMP/legacy-lower-bundle"
+          mkdir "$legacy"
+          ln -s "$native/kernel.bin" "$legacy/kernel.bin"
+          jq -e 'select(.mapped_image_lower == true) | .mapped_image_lower = false' "$native/kernel.json" > "$legacy/kernel.json"
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$legacy" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-legacy"
+          sha256sum target/release/wal-scan-{driver,bench} target/release/wal-zlib-build-bench "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
+            "$RUNNER_TEMP"/pvisor-rootfs-{control,legacy,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
+          sha256sum benchmark/filesystem/wal_scan_guest.rs benchmark/filesystem/wal_scan_launch.py \
+            benchmark/filesystem/wal_zlib_build_bench.rs benchmark/filesystem/wal_zlib_build_report.py \
+            > "$RUNNER_TEMP/scan-output/harness.sha256"
+          {
+            echo "SCAN_DOCKER=$RUNNER_TEMP/pvisor-rootfs-wal"
+            echo "SCAN_DOCKER_CONTROL=$RUNNER_TEMP/pvisor-rootfs-control"
+            echo "SCAN_DOCKER_LEGACY=$RUNNER_TEMP/pvisor-rootfs-legacy"
+            echo "PVISOR_DOCKER_HOME=$RUNNER_TEMP/scan-containers"
+            echo "PVISOR_IMAGE_STORE=$RUNNER_TEMP/scan-images"
+          } >> "$GITHUB_ENV"
+      - name: Prepare frozen zlib worktree on ext4
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          truncate -s 384M scan.ext4
+          mkfs.ext4 -q -F scan.ext4
+          mkdir scan-mount
+          sudo mount -o loop scan.ext4 scan-mount
+          sudo chown "$(id -u):$(id -g)" scan-mount
+          curl -fsSL --retry 3 https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz -o zlib.tar.gz
+          echo '9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  zlib.tar.gz' | sha256sum -c -
+          tar -xzf zlib.tar.gz -C scan-mount
+          cd scan-mount/zlib-1.3.1
+          make -f Makefile.in CC=gcc 'CFLAGS=-O2 -DHAVE_UNISTD_H' ARFLAGS=rcD libz.a
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("README").read_bytes()[:1024]
+          for i in range(2048):
+              path = Path(f"doc/corpus/part-{i//64:02}/example-{i:04}.txt")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(data)
+          PY
+          git init -q --template= -b main
+          git add -f . ':!*.o' ':!libz.a'
+          git -c user.name=Benchmark -c user.email=bench@localhost commit -qm baseline
+          git gc --prune=now
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/scan-output/input.sha256"
+          find . -mindepth 1 -printf ".\n" | wc -l > "$RUNNER_TEMP/scan-output/entries.txt"
+          test "$(cat "$RUNNER_TEMP/scan-output/entries.txt")" = 2410
+          findmnt -T . > "$RUNNER_TEMP/scan-output/mount.txt"
+          {
+            echo "SCAN_TREE=$PWD"
+            echo "SCAN_OUTPUT=$RUNNER_TEMP/scan-output"
+            echo "SCAN_ROOT=$RUNNER_TEMP/scan-root"
+            echo "SCAN_DRIVER=$GITHUB_WORKSPACE/target/release/wal-scan-driver"
+          } >> "$GITHUB_ENV"
+      - name: Build the common Docker image and verify every scan path
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          context="$RUNNER_TEMP/scan-context"
+          mkdir -p "$context/tree"/{dev,proc,sys,etc,run,tmp}
+          install -d -m 700 "$PVISOR_DOCKER_HOME" "$PVISOR_IMAGE_STORE"
+          cp -a "$SCAN_TREE" "$context/tree/repo"
+          cp "$SCAN_ROOT"/{probe,probe-phases} "$context/tree/"
+          printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
+          "$SCAN_DOCKER" build --network none -t scan-repo:local "$context"
+          for arm in native vfs-control rootfs-control rootfs-wal-legacy rootfs-wal-unbatched rootfs-wal-dir-legacy rootfs-wal rootfs-wal-zstd; do
+            timeout 90 python3 benchmark/filesystem/wal_scan_launch.py "$arm" verify > "$SCAN_OUTPUT/verify-$arm.txt"
+            grep -Ex 'VERIFIED 2317 [0-9a-f]{16}' "$SCAN_OUTPUT/verify-$arm.txt"
+            cmp "$SCAN_OUTPUT/verify-native.txt" "$SCAN_OUTPUT/verify-$arm.txt"
+          done
+      - name: Measure first scans and profile separate invocations
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          expected="$(find "$SCAN_TREE" -name .git -prune -o -type f -printf '%s\n' | awk '{sum+=$1} END {print NR, sum}')"
+          target/release/wal-scan-bench "$SCAN_OUTPUT" "$expected"
+          for arm in native vfs-control; do
+            timeout 90 strace -ff -ttt -T -y -s 0 -e trace=open,openat,read,readv,pread64,preadv,preadv2 -o "$SCAN_OUTPUT/trace-$arm" \
+              /usr/bin/python3 benchmark/filesystem/wal_scan_launch.py "$arm"
+          done
+          (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
+          python3 benchmark/filesystem/wal_scan_report.py | tee "$SCAN_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the zlib workload image with a read-only compiler volume
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
+        run: |
+          install -d -m 700 "$PVISOR_DOCKER_HOME" "$PVISOR_IMAGE_STORE"
+          context="$RUNNER_TEMP/scan-build-context"
+          mkdir -p "$context/tree"/{bin,dev,etc,lib,lib64,proc,run,sbin,sys,tmp,usr}
+          touch "$context/tree/usr/.readonly-toolchain-mount"
+          python3 - "$SCAN_TREE" "$context/tree/repo" <<'PY'
+          import shutil
+          import sys
+          from pathlib import Path
+
+          shutil.copytree(
+              Path(sys.argv[1]),
+              Path(sys.argv[2]),
+              ignore=shutil.ignore_patterns(".git", "*.o", "libz.a"),
+          )
+          PY
+          cp "$SCAN_ROOT/probe" "$context/tree/probe"
+          printf '%s\n' 'FROM scratch' 'COPY tree/ /' 'ENV PATH=/usr/bin:/bin:/usr/sbin:/sbin' \
+            'WORKDIR /repo' 'ENTRYPOINT ["/probe"]' > "$context/Dockerfile"
+          "$SCAN_DOCKER" build --network none -t scan-zlib-build:local "$context"
+          {
+            echo "SCAN_BUILD_IMAGE_TAG=scan-zlib-build:local"
+            gcc --version > "$SCAN_OUTPUT/compiler-version.txt"
+            make --version | head -n 1 >> "$SCAN_OUTPUT/compiler-version.txt"
+            findmnt -T /usr > "$SCAN_OUTPUT/compiler-mount.txt"
+          } >> "$GITHUB_ENV"
+      - name: Compare zlib incremental build on ext4, ordinary rootfs stage and WAL rootfs stage
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
+          SCAN_CPUS: "1"
+        run: |
+          target/release/wal-zlib-build-bench "$SCAN_OUTPUT"
+          python3 benchmark/filesystem/wal_zlib_build_report.py | tee "$SCAN_OUTPUT/zlib-build.md" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$SCAN_TREE" && sha256sum -c --quiet "$SCAN_OUTPUT/input.sha256")
+      - name: Profile the Docker WAL rootfs against native ext4
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          python3 benchmark/filesystem/wal_scan_profile.py | tee "$SCAN_OUTPUT/profile.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare 256 MiB guest pressure and repeated scans with ext4
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_CACHE_SERVER: "off"
+        run: |
+          python3 benchmark/filesystem/wal_scan_reclaim.py | tee "$SCAN_OUTPUT/reclaim.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure first generation of the mapped image artifacts
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+        run: |
+          python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure first Zstd artifact generation for the 128 MiB fixture
+        if: always()
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_VM_FS_INLINE_METADATA: "1"
+          PVISOR_CACHE_SERVER: "off"
+          PVISOR_DOCKER_HOME: ${{ runner.temp }}/scan-pressure-containers
+          PVISOR_IMAGE_STORE: ${{ runner.temp }}/scan-pressure-images
+          SCAN_IMAGE_TAG: scan-pressure:local
+          SCAN_CPUS: "1"
+          SCAN_OUTPUT: ${{ runner.temp }}/scan-output/pressure
+        run: |
+          mkdir -p "$SCAN_OUTPUT"
+          artifact="$(find "$PVISOR_DOCKER_HOME/images/projections" -name 'guest-index-v5-zstd-*' -type f -print -quit || true)"
+          if [ -n "$artifact" ]; then
+            result="$(python3 benchmark/filesystem/wal_scan_launch.py rootfs-wal idle)"
+            [ "$result" = IDLE ]
+            python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Skipped: the 128 MiB pressure image did not produce a Zstd mapping artifact.' | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wal-cold-scan-${{ github.run_id }}
+          path: ${{ runner.temp }}/scan-output
+          retention-days: 14

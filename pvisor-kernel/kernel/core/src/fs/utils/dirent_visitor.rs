@@ -4,6 +4,14 @@
 
 use crate::{fs::file::InodeType, prelude::*};
 
+/// A directory entry borrowed for the duration of a visit.
+pub struct DirentRef<'a> {
+    pub name: &'a str,
+    pub ino: u64,
+    pub type_: InodeType,
+    pub offset: usize,
+}
+
 /// A visitor for dir entries.
 pub trait DirentVisitor {
     /// Returns the remaining byte capacity, if bounded.
@@ -12,6 +20,20 @@ pub trait DirentVisitor {
     /// whether it can accept each entry.
     fn remaining_bytes(&self) -> Option<usize> {
         None
+    }
+
+    /// Visit slot-indexed entries in order. On success or failure, advance
+    /// `next_slot` only past entries that were accepted in full.
+    fn visit_slots(
+        &mut self,
+        entries: &mut dyn Iterator<Item = DirentRef<'_>>,
+        next_slot: &mut usize,
+    ) -> Result<()> {
+        for entry in entries {
+            self.visit(entry.name, entry.ino, entry.type_, entry.offset)?;
+            *next_slot = entry.offset + 1;
+        }
+        Ok(())
     }
 
     /// Visit a dir entry.

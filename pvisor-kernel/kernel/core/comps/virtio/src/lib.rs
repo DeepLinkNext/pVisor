@@ -133,15 +133,23 @@ fn pop_device_transport() -> Option<Box<dyn VirtioTransport>> {
 
 fn negotiate_features(transport: &mut Box<dyn VirtioTransport>) -> u64 {
     let features = transport.read_device_features();
-    let mask = ((1u64 << 24) - 1) | (((1u64 << 24) - 1) << 50);
-    let device_specified_features = features & mask;
-    let device_support_features = match transport.device_type() {
+    let selected = features
+        & (select_driver_features(transport.device_type(), features)
+            | transport.select_transport_features(features));
+    transport.write_driver_features(selected).unwrap();
+    selected
+}
+
+const DEVICE_FEATURE_MASK: u64 = ((1u64 << 24) - 1) | (u64::MAX << 50);
+
+fn select_driver_features(device_type: VirtioDeviceType, features: u64) -> u64 {
+    let device_specified_features = features & DEVICE_FEATURE_MASK;
+    let device_support_features = match device_type {
         VirtioDeviceType::Network => NetworkDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Console => ConsoleDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Socket => SocketDevice::negotiate_features(device_specified_features),
-        VirtioDeviceType::FileSystem => {
-            FileSystemDevice::negotiate_features(device_specified_features)
-        }
+        // The virtio-fs allowlist also supports existing pVisor wire aliases.
+        VirtioDeviceType::FileSystem => FileSystemDevice::negotiate_features(features),
         #[cfg(target_arch = "x86_64")]
         VirtioDeviceType::TraditionalMemoryBalloon if free_report::enabled() => {
             device_specified_features & free_report::REPORTING
@@ -150,13 +158,10 @@ fn negotiate_features(transport: &mut Box<dyn VirtioTransport>) -> u64 {
     };
     let mut support_feature = Feature::from_bits_truncate(features);
     support_feature.remove(Feature::RING_EVENT_IDX);
-    let selected = support_feature.bits
-        | device_support_features
-        | transport.select_transport_features(features);
-    transport
-        .write_driver_features(features & selected)
-        .unwrap();
-    features & selected
+    if device_type == VirtioDeviceType::FileSystem {
+        support_feature.remove(Feature::NOTIFY_ON_EMPTY | Feature::ANY_LAYOUT);
+    }
+    support_feature.bits() | device_support_features
 }
 
 bitflags! {
@@ -182,5 +187,25 @@ bitflags! {
         const NOTIFICATION_DATA     = 1 << 38;
         const NOTIF_CONFIG_DATA     = 1 << 39;
         const RING_RESET            = 1 << 40;
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn virtio_fs_selects_its_wire_aliases_without_acknowledging_unknown_bits() {
+        let aliases = [1 << 24, 1 << 27];
+        let other = (1 << 25) | (1 << 26) | Feature::RING_EVENT_IDX.bits();
+        let version = Feature::VERSION_1.bits();
+        for private in [0, aliases[0], aliases[1], aliases[0] | aliases[1]] {
+            assert_eq!(
+                select_driver_features(VirtioDeviceType::FileSystem, version | other | private),
+                version | private,
+            );
+        }
     }
 }

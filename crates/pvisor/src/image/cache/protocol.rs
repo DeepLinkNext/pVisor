@@ -155,6 +155,15 @@ pub(super) fn hash(bytes: &[u8]) -> String {
     format!("sha256:{}", crate::util::encode_hex(&Sha256::digest(bytes)))
 }
 
+pub(super) fn parse_digest(value: &str) -> anyhow::Result<[u8; 32]> {
+    let hex = crate::image::oci::digest_hex(value)?;
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

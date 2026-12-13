@@ -4,7 +4,7 @@
 
 #![short_vis_path::add(virtiofs)]
 
-use aster_fuse::{EntryReply, FuseNodeId};
+use aster_fuse::{EntryReply, FuseGeneration, FuseNodeId};
 use aster_virtio::device::filesystem::device::AttrVersion;
 use hashbrown::HashMap;
 
@@ -20,6 +20,39 @@ impl InodeCache {
     pub(in virtiofs) fn new(root: &Arc<VirtioFsInode>) -> Self {
         let inodes = RwMutex::new(HashMap::from_iter([(root.nodeid(), Arc::downgrade(root))]));
         Self { inodes }
+    }
+
+    /// Pins the live inodes without retaining the cache lock during writeback.
+    pub(in virtiofs) fn live_inodes(&self) -> Result<Vec<Arc<VirtioFsInode>>> {
+        let inodes = self.inodes.read();
+        let mut live = Vec::new();
+        live.try_reserve_exact(inodes.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        live.extend(inodes.values().filter_map(Weak::upgrade));
+        Ok(live)
+    }
+
+    pub(in virtiofs) fn try_get_image_inode(
+        &self,
+        node: FuseNodeId,
+        generation: FuseGeneration,
+    ) -> Option<Arc<VirtioFsInode>> {
+        let inode = self.inodes.try_read()?.get(&node)?.upgrade()?;
+        (inode.generation() == generation && inode.public_image_file).then_some(inode)
+    }
+
+    pub(super) fn image_inode(
+        &self,
+        node: FuseNodeId,
+        create: impl FnOnce() -> Result<Arc<VirtioFsInode>>,
+    ) -> Result<Arc<VirtioFsInode>> {
+        let mut inodes = self.inodes.write();
+        if let Some(inode) = inodes.get(&node).and_then(Weak::upgrade) {
+            return Ok(inode);
+        }
+        let inode = create()?;
+        inodes.insert(node, Arc::downgrade(&inode));
+        Ok(inode)
     }
 
     /// Looks up an inode by FUSE node ID and validates its generation.

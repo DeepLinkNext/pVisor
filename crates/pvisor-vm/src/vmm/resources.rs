@@ -120,6 +120,19 @@ pub enum VsockConfig {
     Disabled,
 }
 
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub(crate) const WAL_STAGE_TAG: &str = "pvisor-wal-stage";
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub(crate) const WAL_LOWER_TAG: &str = "pvisor-root-lower";
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub(crate) struct RootWal {
+    pub(crate) window: Arc<File>,
+    pub(crate) stage: Arc<crate::root_stage::RootStage>,
+    pub(crate) image: Option<pvisor_overlay_core::backend::MappedImage>,
+}
+
 /// A data structure that encapsulates the device configurations
 /// held in the Vmm.
 #[derive(Default)]
@@ -133,6 +146,8 @@ pub struct VmResources {
     /// Live MAP_SHARED RAM backing, supplied by the owning supervisor.
     pub ram_backing: Option<Arc<File>>,
     pub(crate) direct_ring: Option<Arc<File>>,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub(crate) root_wal: Option<RootWal>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) direct_ring_bells: Option<super::direct_ring_bells::DirectRingBells>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -378,7 +393,7 @@ mod tests {
     use crate::vmm::resources::VmResources;
     use crate::vmm::vmm_config::kernel_cmdline::KernelCmdlineConfig;
     use crate::vmm::vmm_config::machine_config::{CpuFeaturesTemplate, VmConfig, VmConfigError};
-    use crate::vmm::vmm_config::vsock::tests::{default_config, TempSockFile};
+    use crate::vmm::vmm_config::vsock::tests::{TempSockFile, default_config};
     use crate::vmm::vstate::VcpuConfig;
 
     fn default_kernel_cmdline() -> KernelCmdlineConfig {
@@ -395,6 +410,8 @@ mod tests {
             shared_kernel_base: None,
             ram_backing: None,
             direct_ring: None,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            root_wal: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_ring_bells: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

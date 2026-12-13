@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use crate::arch::aarch64::sysreg::{sys_reg_name, SYSREG_MASK};
+use crate::arch::aarch64::sysreg::{SYSREG_MASK, sys_reg_name};
 use log::debug;
 
 #[cfg(target_os = "macos")]
@@ -293,14 +293,32 @@ impl HvfVm {
         guest_start_addr: u64,
         size: u64,
     ) -> Result<(), Error> {
-        let ret = unsafe {
-            hv_vm_map(
-                host_start_addr as *mut core::ffi::c_void,
-                guest_start_addr,
-                size.try_into().unwrap(),
-                (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC).into(),
-            )
-        };
+        self.map_memory_with_flags(
+            host_start_addr,
+            guest_start_addr,
+            size,
+            (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC).into(),
+        )
+    }
+
+    pub(crate) fn map_readonly_memory(
+        &self,
+        host: u64,
+        guest: u64,
+        size: u64,
+    ) -> Result<(), Error> {
+        self.map_memory_with_flags(host, guest, size, HV_MEMORY_READ.into())
+    }
+
+    fn map_memory_with_flags(
+        &self,
+        host: u64,
+        guest: u64,
+        size: u64,
+        flags: u64,
+    ) -> Result<(), Error> {
+        let size = usize::try_from(size).map_err(|_| Error::MemoryMap)?;
+        let ret = unsafe { hv_vm_map(host as *mut core::ffi::c_void, guest, size, flags) };
         if ret != HV_SUCCESS {
             Err(Error::MemoryMap)
         } else {

@@ -427,14 +427,7 @@ impl FileLike for InodeHandle {
             return open_file.mappable(request);
         }
 
-        let inode = self.path().inode();
-        if let Some(page_cache) = inode.page_cache() {
-            // Otherwise, if the inode has a page cache, it is a file-backed
-            // mapping and we return the VMO as the mappable object.
-            Ok(MappableObject::Vmo(page_cache))
-        } else {
-            return_errno_with_message!(Errno::ENODEV, "the file is not mappable");
-        }
+        self.path().inode().mappable(request)
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {

@@ -452,6 +452,8 @@ pub enum CachePolicy {
     /// opened. This policy should only be selected when the file system has exclusive access to the
     /// directory.
     Always,
+    /// Retain file pages across OPEN on a physically immutable read-only share.
+    ImmutableFiles,
 }
 
 impl FromStr for CachePolicy {

@@ -122,6 +122,27 @@ impl Drop for OverlayMount {
     }
 }
 
+pub(crate) fn new_stage_record(id: &str, target: PathBuf, stage_dir: PathBuf) -> OverlayRecord {
+    OverlayRecord {
+        id: id.to_owned(),
+        generation: 0,
+        target,
+        baseline_lower: None,
+        upper: OverlayUpper {
+            upper_dir: stage_dir.join("upper"),
+            work_dir: stage_dir.join("work"),
+        },
+        merged_dir: stage_dir.join("merged"),
+        stage_dir,
+        excluded_paths: Vec::new(),
+        access_policy: Default::default(),
+        auto_apply: false,
+        auto_discard: false,
+        protect_target: false,
+        state: OverlayState::Active,
+    }
+}
+
 /// Resolve config into concrete paths (target + staging layout).
 pub fn resolve_overlay_workspace(
     cfg: &OverlayConfig,
@@ -155,46 +176,44 @@ pub fn resolve_overlay_workspace(
         .map(resolve)
         .unwrap_or_else(|| storage.join(".overlay").join(session_id));
 
-    let upper = OverlayUpper {
-        upper_dir: cfg
-            .upper_dir
-            .as_deref()
-            .map(resolve)
-            .unwrap_or_else(|| stage_dir.join("upper")),
-        work_dir: cfg
-            .work_dir
-            .as_deref()
-            .map(resolve)
-            .unwrap_or_else(|| stage_dir.join("work")),
-    };
+    let mut record = new_stage_record(session_id, target, stage_dir);
+    if let Some(path) = &cfg.upper_dir {
+        record.upper.upper_dir = resolve(path);
+    }
+    if let Some(path) = &cfg.work_dir {
+        record.upper.work_dir = resolve(path);
+    }
+    let target = &record.target;
+    let stage_dir = &record.stage_dir;
     let resolved_lowers = cfg
         .lower_dirs
         .iter()
         .map(|path| resolve(path))
         .collect::<Vec<_>>();
     let stage_is_nested = target != Path::new("/")
-        && std::iter::once(&target)
+        && std::iter::once(target)
             .chain(resolved_lowers.iter())
             .any(|lower| stage_dir.as_path() != lower.as_path() && stage_dir.starts_with(lower));
-    let merged = cfg.merged_dir.as_deref().map(resolve).unwrap_or_else(|| {
-        if stage_is_nested {
-            storage
-                .join(".overlay-mounts")
-                .join(session_id)
-                .join("merged")
-        } else {
-            stage_dir.join("merged")
-        }
-    });
+    if let Some(path) = &cfg.merged_dir {
+        record.merged_dir = resolve(path);
+    } else if stage_is_nested {
+        record.merged_dir = storage
+            .join(".overlay-mounts")
+            .join(session_id)
+            .join("merged");
+    }
 
-    let mut backing_paths = vec![stage_dir.clone(), merged.clone()];
-    backing_paths.push(upper.upper_dir.clone());
-    backing_paths.push(upper.work_dir.clone());
+    let mut backing_paths = vec![
+        stage_dir.clone(),
+        record.merged_dir.clone(),
+        record.upper.upper_dir.clone(),
+        record.upper.work_dir.clone(),
+    ];
     backing_paths.extend(resolved_lowers);
     let mut excluded_paths = backing_paths
         .into_iter()
         .filter_map(|path| {
-            path.strip_prefix(&target)
+            path.strip_prefix(target)
                 .ok()
                 .filter(|relative| !relative.as_os_str().is_empty())
                 .map(Path::to_path_buf)
@@ -210,23 +229,12 @@ pub fn resolve_overlay_workspace(
             minimal_exclusions.push(path);
         }
     }
-    let excluded_paths = minimal_exclusions;
-
-    Ok(Some(OverlayRecord {
-        id: session_id.to_string(),
-        generation: 0,
-        target,
-        baseline_lower: None,
-        upper,
-        merged_dir: merged,
-        stage_dir,
-        excluded_paths,
-        access_policy: cfg.access_policy.clone(),
-        auto_apply: cfg.auto_apply,
-        auto_discard: cfg.auto_discard,
-        protect_target: cfg.protect_target,
-        state: OverlayState::Active,
-    }))
+    record.excluded_paths = minimal_exclusions;
+    record.access_policy = cfg.access_policy.clone();
+    record.auto_apply = cfg.auto_apply;
+    record.auto_discard = cfg.auto_discard;
+    record.protect_target = cfg.protect_target;
+    Ok(Some(record))
 }
 
 /// Build an [`OverlayHint`] from a resolved record + full lower stack.

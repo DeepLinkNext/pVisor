@@ -55,7 +55,10 @@ class SourceTests(unittest.TestCase):
             source.mkdir()
             (source / "provenance.json").write_text('{"toolchain":"nightly-fixture"}')
             (source / "build.py").write_text("fixture builder")
-            files = [source / "provenance.json", source / "build.py"]
+            wal_abi = source / build.WAL_ABI_VERSION_PATH
+            wal_abi.parent.mkdir(parents=True)
+            wal_abi.write_text("42\n")
+            files = [source / "provenance.json", source / "build.py", wal_abi]
             nightly_bin = root / "nightly/bin"
             stable_bin = root / "stable/bin"
             resources.enter_context(
@@ -138,6 +141,9 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(len(output.getvalue().splitlines()), 1)
             self.assertTrue(directory.is_absolute())
             self.assertTrue((directory / "kernel.bin").is_file())
+            self.assertEqual(
+                json.loads((directory / "kernel.json").read_text())["root_stage_wal"], 42
+            )
             self.assertEqual(commands.call_count, 3)
 
     def test_sources_are_local_and_driver_profile_is_trimmed(self):
@@ -263,8 +269,14 @@ class ElfTests(unittest.TestCase):
             self.assertEqual((text["p_offset"], text["p_vaddr"], text["p_flags"]), (0, 0, 5))
             self.assertLessEqual(text["p_memsz"], 4096)
             symbols = elf.get_section_by_name(".dynsym")
-            for name in ("__vdso_clock_gettime", "__vdso_clock_getres", "__vdso_time",
-                         "__vdso_gettimeofday", "__vdso_getcpu", "__vdso_sgx_enter_enclave"):
+            for name in (
+                "__vdso_clock_gettime",
+                "__vdso_clock_getres",
+                "__vdso_time",
+                "__vdso_gettimeofday",
+                "__vdso_getcpu",
+                "__vdso_sgx_enter_enclave",
+            ):
                 (symbol,) = symbols.get_symbol_by_name(name)
                 self.assertGreater(symbol["st_size"], 0)
                 self.assertLessEqual(symbol["st_value"] + symbol["st_size"], text["p_filesz"])

@@ -6,6 +6,7 @@
 
 #![no_std]
 #![deny(unsafe_code)]
+#![feature(allocator_api)]
 #![feature(associated_type_defaults)]
 #![feature(btree_cursors)]
 #![feature(debug_closure_helpers)]

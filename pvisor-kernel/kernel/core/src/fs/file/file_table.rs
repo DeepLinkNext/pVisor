@@ -103,7 +103,21 @@ impl TryFrom<RawFileDesc> for FileDesc {
 /// [`Self::fork_from`]). The file table's address is used as a [`RangeLockOwner`], so users should
 /// not try to move the file table to a different address.
 pub(crate) struct FileTable {
-    table: SlotVec<FileTableEntry>,
+    table: SlotVec<FileSlot>,
+}
+
+enum FileSlot {
+    Reserved,
+    Installed(FileTableEntry),
+}
+
+impl FileSlot {
+    fn entry(&self) -> Option<&FileTableEntry> {
+        match self {
+            Self::Reserved => None,
+            Self::Installed(entry) => Some(entry),
+        }
+    }
 }
 
 impl FileTable {
@@ -114,11 +128,15 @@ impl FileTable {
         })
     }
 
-    /// Creates a new file table containing clones of all entries in `parent`.
+    /// Creates a new file table containing the installed descriptors in `parent`.
     pub(crate) fn fork_from(parent: &Self) -> RwArc<Self> {
-        RwArc::new(Self {
-            table: parent.table.clone(),
-        })
+        let mut table = SlotVec::with_capacity(parent.len());
+        for (index, slot) in parent.table.idxes_and_items() {
+            if let Some(entry) = slot.entry() {
+                table.put_at(index, FileSlot::Installed(entry.clone()));
+            }
+        }
+        RwArc::new(Self { table })
     }
 
     /// Returns the range-lock owner of `file_table`.
@@ -160,7 +178,7 @@ impl FileTable {
         };
 
         let min_free_fd = get_min_free_fd();
-        self.table.put_at(min_free_fd, entry);
+        self.table.put_at(min_free_fd, FileSlot::Installed(entry));
         // Resource limits guarantee the table never exceeds `i32::MAX` entries.
         Ok((min_free_fd as RawFileDesc).try_into().unwrap())
     }
@@ -173,28 +191,33 @@ impl FileTable {
         flags: FdFlags,
     ) -> Result<Option<ClosedFile>> {
         let entry = self.duplicate_entry(fd, flags)?;
+        if matches!(self.table.get(new_fd.into()), Some(FileSlot::Reserved)) {
+            return_errno_with_message!(Errno::EBUSY, "destination FD is reserved");
+        }
         let closed_file = self.close_file(new_fd);
-        self.table.put_at(new_fd.into(), entry);
+        self.table.put_at(new_fd.into(), FileSlot::Installed(entry));
         Ok(closed_file)
     }
 
     fn duplicate_entry(&self, fd: FileDesc, flags: FdFlags) -> Result<FileTableEntry> {
-        let file = self
-            .table
-            .get(fd.into())
-            .map(|entry| entry.file.clone())
-            .ok_or_else(|| Error::with_message(Errno::EBADF, "the FD does not exist"))?;
-        Ok(FileTableEntry::new(file, flags))
+        Ok(FileTableEntry::new(self.get_file(fd)?.clone(), flags))
     }
 
     pub(crate) fn insert(&mut self, item: Arc<dyn FileLike>, flags: FdFlags) -> FileDesc {
         let entry = FileTableEntry::new(item, flags);
+        self.allocate(FileSlot::Installed(entry))
+    }
+
+    fn allocate(&mut self, slot: FileSlot) -> FileDesc {
         // Resource limits guarantee the table never exceeds `i32::MAX` entries.
-        (self.table.put(entry) as RawFileDesc).try_into().unwrap()
+        (self.table.put(slot) as RawFileDesc).try_into().unwrap()
     }
 
     pub(crate) fn close_file(&mut self, fd: FileDesc) -> Option<ClosedFile> {
-        let removed_entry = self.table.remove(fd.into())?;
+        self.table.get(fd.into())?.entry()?;
+        let Some(FileSlot::Installed(removed_entry)) = self.table.remove(fd.into()) else {
+            unreachable!();
+        };
         // POSIX record locks are process-associated and Linux drops them when any fd for the inode is
         // closed by that process, even if duplicated descriptors still exist.
         //
@@ -217,7 +240,8 @@ impl FileTable {
         let closed_fds: Vec<FileDesc> = self
             .table
             .idxes_and_items()
-            .filter_map(|(idx, entry)| {
+            .filter_map(|(idx, slot)| {
+                let entry = slot.entry()?;
                 if should_close(entry) {
                     // Resource limits guarantee the table never exceeds `i32::MAX` entries.
                     Some((idx as RawFileDesc).try_into().unwrap())
@@ -235,29 +259,29 @@ impl FileTable {
     }
 
     pub(crate) fn get_file(&self, fd: FileDesc) -> Result<&Arc<dyn FileLike>> {
-        self.table
-            .get(fd.into())
-            .map(|entry| entry.file())
-            .ok_or_else(|| Error::with_message(Errno::EBADF, "the FD does not exist"))
+        Ok(self.get_entry(fd)?.file())
     }
 
     pub(crate) fn get_entry(&self, fd: FileDesc) -> Result<&FileTableEntry> {
         self.table
             .get(fd.into())
+            .and_then(FileSlot::entry)
             .ok_or_else(|| Error::with_message(Errno::EBADF, "the FD does not exist"))
     }
 
     pub(crate) fn get_entry_mut(&mut self, fd: FileDesc) -> Result<&mut FileTableEntry> {
-        self.table
-            .get_mut(fd.into())
-            .ok_or_else(|| Error::with_message(Errno::EBADF, "the FD does not exist"))
+        match self.table.get_mut(fd.into()) {
+            Some(FileSlot::Installed(entry)) => Ok(entry),
+            _ => return_errno_with_message!(Errno::EBADF, "the FD does not exist"),
+        }
     }
 
     pub(crate) fn fds_and_files(&self) -> impl Iterator<Item = (FileDesc, &'_ Arc<dyn FileLike>)> {
         // Resource limits guarantee the table never exceeds `i32::MAX` entries.
-        self.table
-            .idxes_and_items()
-            .map(|(idx, entry)| ((idx as RawFileDesc).try_into().unwrap(), entry.file()))
+        self.table.idxes_and_items().filter_map(|(idx, slot)| {
+            let entry = slot.entry()?;
+            Some(((idx as RawFileDesc).try_into().unwrap(), entry.file()))
+        })
     }
 }
 
@@ -266,6 +290,59 @@ impl Drop for FileTable {
         for (_, file) in self.fds_and_files() {
             if let Ok(inode_handle) = file.as_inode_handle_or_err() {
                 inode_handle.release_range_locks(self.as_range_lock_owner());
+            }
+        }
+    }
+}
+
+/// Owns descriptor numbers without installing any files in the shared table.
+///
+/// Only this receipt can install the files. Dropping it returns the numbers
+/// without closing any file, so it can span a faultable user-memory copy.
+#[must_use]
+pub(crate) struct FdReservation<const N: usize> {
+    table: RwArc<FileTable>,
+    fds: Option<[FileDesc; N]>,
+}
+
+impl<const N: usize> FdReservation<N> {
+    pub(crate) fn new(table: &RwArc<FileTable>) -> Self {
+        let fds = {
+            let mut locked = table.write();
+            core::array::from_fn(|_| locked.allocate(FileSlot::Reserved))
+        };
+        Self {
+            table: table.clone(),
+            fds: Some(fds),
+        }
+    }
+
+    pub(crate) fn fds(&self) -> [FileDesc; N] {
+        self.fds.unwrap()
+    }
+
+    /// Installs the whole batch under one file-table write lock.
+    pub(crate) fn install(mut self, entries: [FileTableEntry; N]) {
+        let fds = self.fds.take().unwrap();
+        let mut table = self.table.write();
+        for (fd, entry) in fds.into_iter().zip(entries) {
+            let slot = table.table.get_mut(fd.into()).unwrap();
+            assert!(matches!(slot, FileSlot::Reserved));
+            *slot = FileSlot::Installed(entry);
+        }
+    }
+}
+
+impl<const N: usize> Drop for FdReservation<N> {
+    fn drop(&mut self) {
+        if let Some(fds) = self.fds.take() {
+            let mut table = self.table.write();
+            for fd in fds {
+                assert!(matches!(
+                    table.table.get(fd.into()),
+                    Some(FileSlot::Reserved)
+                ));
+                table.table.remove(fd.into());
             }
         }
     }
@@ -403,5 +480,49 @@ bitflags! {
     pub(crate) struct FdFlags: u8 {
         /// Close on exec
         const CLOEXEC = 1;
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::events::{EventFile, EventFileFlags};
+
+    #[ktest]
+    fn reserved_descriptors_are_not_files_until_installed() {
+        let table = FileTable::new();
+        let file: Arc<dyn FileLike> = Arc::new(EventFile::new(0, EventFileFlags::empty()));
+        let flags = FdFlags::CLOEXEC;
+        let source = table.write().insert(file.clone(), FdFlags::empty());
+        let reservation = FdReservation::new(&table);
+        let [first, second] = reservation.fds();
+
+        let fork = FileTable::fork_from(&table.read());
+        assert!(fork.read().get_file(first).is_err());
+        assert_eq!(fork.write().insert(file.clone(), flags), first);
+        {
+            let mut locked = table.write();
+            assert_eq!(locked.fds_and_files().count(), 1);
+            assert!(matches!(locked.get_file(first), Err(e) if e.error() == Errno::EBADF));
+            assert!(locked.close_file(first).is_none());
+            assert!(matches!(
+                locked.dup_exact(source, second, flags),
+                Err(e) if e.error() == Errno::EBUSY
+            ));
+            assert!(locked.dup_ceil(source, first, flags).unwrap() > second);
+        }
+
+        drop(reservation);
+        let reservation = FdReservation::new(&table);
+        assert_eq!(reservation.fds(), [first, second]);
+        reservation.install(core::array::from_fn(|_| {
+            FileTableEntry::new(file.clone(), flags)
+        }));
+        for fd in [first, second] {
+            assert!(Arc::ptr_eq(table.read().get_file(fd).unwrap(), &file));
+            assert_eq!(table.read().get_entry(fd).unwrap().flags(), flags);
+        }
     }
 }

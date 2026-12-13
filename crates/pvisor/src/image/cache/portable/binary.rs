@@ -676,6 +676,49 @@ impl LoadedImage {
         }
         Ok(())
     }
+    pub(super) fn local_children(
+        &self,
+        path: &[u8],
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<ImageChild>>> {
+        let parent = self.entry(path)?.record;
+        ensure!(parent.attrs.kind == 0, "list requires a directory");
+        let Some(root) = &parent.directory else {
+            return Ok(Some(Vec::new()));
+        };
+        if root.count > limit as u64 {
+            return Ok(None);
+        }
+        let mut children = Vec::with_capacity(root.count as usize);
+        while children.len() < root.count as usize {
+            let mut records = Vec::new();
+            let mut skip = children.len() as u64;
+            self.collect(
+                root,
+                (parent.attrs.inode, 0, 0),
+                &mut skip,
+                &mut records,
+                &mut 0,
+            )?;
+            ensure!(!records.is_empty(), "incomplete directory index");
+            children.extend(records.into_iter().map(|record| {
+                ImageChild {
+                    metadata: record.attrs.response(),
+                    name: record.name,
+                    content: record
+                        .content
+                        .zip(record.digest)
+                        .map(|(content, digest)| ObjectContent { content, digest }),
+                }
+            }));
+        }
+        ensure!(
+            children.len() as u64 == root.count,
+            "directory index count mismatch"
+        );
+        Ok(Some(children))
+    }
+
     pub(super) fn list(&self, path: &[u8], cookie: usize) -> anyhow::Result<Response> {
         let parent = self.entry(path)?.record;
         ensure!(parent.attrs.kind == 0, "list requires a directory");

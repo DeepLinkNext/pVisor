@@ -1,7 +1,7 @@
 //! Generation-scoped bind stages. Catalog admission never waits for a Session lock.
 use super::*;
 use crate::runtime::{self, RunRecord, SessionDirectoryLock, StagedRunLease};
-use pvisor_core::overlay::{OverlayRecord, OverlayState};
+use pvisor_core::overlay::OverlayState;
 
 const BINDING: &str = "pvisor.docker_staged_bind";
 
@@ -291,11 +291,7 @@ pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<
         let lease = StagedRunLease::acquire_new(&stage)?;
         let id = uuid();
         let scope = crate::session_service::ProjectApplyScope::capture(&mount.source)?;
-        let overlay: OverlayRecord = serde_json::from_value(serde_json::json!({
-            "id":id,"generation":0,"target":mount.source,
-            "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-            "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"active"
-        }))?;
+        let overlay = runtime::new_stage_record(&id, mount.source.clone(), stage.clone());
         let overlay = runtime::prepare_overlay_record_mountless(
             &overlay,
             std::slice::from_ref(&mount.source),
@@ -484,7 +480,7 @@ pub(super) fn attach(
     mount: &Mount,
     tag: &str,
 ) -> anyhow::Result<()> {
-    use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmConfiguration};
+    use pvisor_vm::api::VmConfiguration;
     let record = RunRecord::read(&path(store, id, generation, index))?;
     validate_record(
         &record,
@@ -503,24 +499,12 @@ pub(super) fn attach(
         .as_ref()
         .context("missing staged project scope")?
         .validate()?;
-    let overlay = record.overlay.context("missing bind overlay")?;
-    vm.overlay(
-        tag,
-        OverlayConfig {
-            lower_dirs: vec![mount.source.clone()],
-            lower_mutability: vec![pvisor_overlay_core::LayerMutability::Mutable],
-            upper_dir: overlay.upper.upper_dir,
-            work_dir: Some(overlay.upper.work_dir),
-            preimage_dir: Some(overlay.stage_dir.join("preimages")),
-            apply_target: Some(mount.source.clone()),
-            baseline_lower: None,
-            baseline_content_index: None,
-            excluded_paths: vec![],
-            access_policy: Default::default(),
-            semantics: PermissionSemantics::LinuxComplete,
-        },
-        0,
-    )?;
+    let stage = crate::GuestOverlay::from_stage(
+        record.overlay.as_ref().context("missing bind overlay")?,
+        record.overlay_lowers,
+        vec![pvisor_overlay_core::LayerMutability::Mutable],
+    );
+    vm.overlay(tag, stage.vm_config(None), 0)?;
     Ok(())
 }
 

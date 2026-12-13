@@ -261,6 +261,24 @@ Keep resource budgets, fault oracles and cleanup instructions beside each driver
 - [Daemon/SDK chaos](DAEMON_CHAOS.md)
 - [Compose chaos](COMPOSE_CHAOS.md)
 
+The RNGK root WAL chaos runner uses the same native CLI and static guest probe
+as the [root-stage KVM job](../.github/workflows/root-stage.yml):
+
+```bash
+rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld \
+  -O tests/root_stage_guest.rs -o target/root-stage-probe
+python3 tests/hardware/root_stage.py chaos target/debug/pvisor target/root-stage-probe \
+  --seed 266 --rounds 12 --waves 8
+```
+
+Each wave runs four writers and queues concurrent checkpoints. The runner
+temporarily moves the published upper out of reach, writes past the guest WAL
+buffer limit and checks the previous upper before restoring it. It compares
+published bytes, sparse-write contents and link identity, then restarts after
+either a normal exit or a forced stop and verifies the retained upper. This
+checks that `fsync` and `syncfs` fail during a publication-path outage, not
+host storage loss or power-loss durability.
+
 `network_cli_chaos.py` exercises catalog operations without VMs or packet-delivery
 claims. Use its `--help` for bounded duration, workload, seed and output options.
 Long-running campaigns are explicit correctness experiments, separate from the

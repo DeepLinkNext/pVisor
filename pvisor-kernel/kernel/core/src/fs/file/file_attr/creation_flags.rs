@@ -13,9 +13,9 @@ bitflags! {
         /// truncate file upon open
         const O_TRUNC = 1 << 9;
         /// file is a directory
-        const O_DIRECTORY = 1 << 16;
+        const O_DIRECTORY = if cfg!(target_arch = "aarch64") { 1 << 14 } else { 1 << 16 };
         /// pathname is not a symbolic link
-        const O_NOFOLLOW = 1 << 17;
+        const O_NOFOLLOW = if cfg!(target_arch = "aarch64") { 1 << 15 } else { 1 << 17 };
         /// close on exec
         const O_CLOEXEC = 1 << 19;
         /// create an unnamed temporary file

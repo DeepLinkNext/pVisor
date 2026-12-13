@@ -29,6 +29,19 @@ impl RcuMonitor {
         }
     }
 
+    pub(super) fn try_register_halt(&self, cpu: CpuId) -> bool {
+        let mut state = self.state.disable_irq().lock();
+        if state.current_gp.needs_report(cpu) {
+            return false;
+        }
+        state.halted.add(cpu);
+        true
+    }
+
+    pub(super) fn unregister_halt(&self, cpu: CpuId) {
+        self.state.disable_irq().lock().halted.remove(cpu);
+    }
+
     pub(super) unsafe fn finish_grace_period(&self) {
         // Fast path
         if !self.is_monitoring.load(Relaxed) {
@@ -56,7 +69,7 @@ impl RcuMonitor {
             // Check if we need to watch for a next GP
             if !state.next_callbacks.is_empty() {
                 let callbacks = core::mem::take(&mut state.next_callbacks);
-                state.current_gp.restart(callbacks);
+                state.start_grace_period(callbacks);
             } else {
                 self.is_monitoring.store(false, Relaxed);
             }
@@ -83,14 +96,15 @@ impl RcuMonitor {
         }
 
         let callbacks = core::mem::take(&mut state.next_callbacks);
-        state.current_gp.restart(callbacks);
         self.is_monitoring.store(true, Relaxed);
+        state.start_grace_period(callbacks);
     }
 }
 
 struct State {
     current_gp: GracePeriod,
     next_callbacks: Callbacks,
+    halted: CpuSet,
 }
 
 impl State {
@@ -98,7 +112,15 @@ impl State {
         Self {
             current_gp: GracePeriod::new(),
             next_callbacks: VecDeque::new(),
+            halted: CpuSet::new_empty(),
         }
+    }
+
+    fn start_grace_period(&mut self, callbacks: Callbacks) {
+        self.current_gp.restart(callbacks);
+        // An IRQ can run RCU readers. Wake halted CPUs to report from task context.
+        #[cfg(target_arch = "x86_64")]
+        crate::smp::kick_cpus(&self.halted);
     }
 }
 
@@ -121,6 +143,10 @@ impl GracePeriod {
 
     fn is_complete(&self) -> bool {
         self.is_complete
+    }
+
+    fn needs_report(&self, cpu: CpuId) -> bool {
+        !self.is_complete && !self.cpu_mask.contains(cpu, Relaxed)
     }
 
     fn finish_grace_period(&mut self, this_cpu: CpuId) {
