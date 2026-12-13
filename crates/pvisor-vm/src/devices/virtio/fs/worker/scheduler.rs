@@ -56,7 +56,26 @@ struct Lane {
     wake: Wake,
 }
 
+#[derive(Default)]
+struct Rescue {
+    wake: Wake,
+    armed: AtomicBool,
+}
+
+impl Rescue {
+    fn for_queues(queues: &[Queue]) -> Option<Self> {
+        (queues[REQ_INDEX..].iter().filter(|q| q.ready).count() > 1).then(Self::default)
+    }
+
+    fn arm(&self) {
+        if !self.armed.swap(true, Ordering::AcqRel) {
+            self.wake.signal();
+        }
+    }
+}
+
 struct Runtime {
+    rescue: Option<Rescue>,
     lanes: Vec<Lane>,
     epoch: Instant,
     stopped: AtomicBool,
@@ -92,6 +111,25 @@ impl InlineDispatch {
 }
 
 impl Runtime {
+    fn rescue_timeout(&self) -> i32 {
+        let Some(rescue) = &self.rescue else {
+            return -1;
+        };
+        let active = || {
+            self.lanes[REQ_INDEX..]
+                .iter()
+                .any(|lane| lane.started.load(Ordering::Acquire) != 0)
+        };
+        if !active() {
+            // Acquire starts coalesced before disarming; later starts signal the fd.
+            rescue.armed.swap(false, Ordering::AcqRel);
+            if !active() {
+                return -1;
+            }
+        }
+        STEAL_DELAY.as_millis() as i32
+    }
+
     fn wake_thieves(&self, victim: usize) {
         for (index, lane) in self.lanes.iter().enumerate().skip(REQ_INDEX) {
             if index != victim
@@ -205,15 +243,19 @@ impl Runtime {
             // of guest kicks, including when the owner remains in a syscall.
             self.lanes[owner].busy.store(true, Ordering::Release);
             self.lanes[owner].stealable.store(false, Ordering::Release);
-            self.lanes[owner].started.store(
-                if owner != HPQ_INDEX && heavy(header.opcode) {
-                    self.epoch.elapsed().as_micros() as u64 + 1
-                } else {
-                    0
-                },
-                Ordering::Release,
-            );
+            let candidate = owner != HPQ_INDEX && heavy(header.opcode);
+            let started = if candidate {
+                self.epoch.elapsed().as_micros() as u64 + 1
+            } else {
+                0
+            };
+            self.lanes[owner].started.store(started, Ordering::Release);
             drop(ring);
+            if candidate {
+                if let Some(rescue) = &self.rescue {
+                    rescue.arm();
+                }
+            }
             return Some(Request {
                 queue: victim,
                 index,
@@ -436,6 +478,7 @@ pub(super) fn serve(
         }
     }
     let runtime = Arc::new(Runtime {
+        rescue: Rescue::for_queues(&queues),
         epoch: Instant::now(),
         lanes: queues
             .into_iter()
@@ -492,13 +535,21 @@ pub(super) fn serve(
                 .unwrap_or_else(|_| std::process::abort()),
         );
     }
-    // Control path only: stop and delayed rescue. Elapsed time is a bounded
-    // heuristic for a long-running operation, not proof of kernel sleep. No
-    // ordinary kick is consumed or forwarded here, and short requests never
-    // trigger a thief wake. The 2 ms control timer is independent of I/O.
+    if let Some(rescue) = &runtime.rescue {
+        let fd = rescue.wake.0.as_raw_fd();
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::IN, fd as u64),
+            )
+            .unwrap();
+    }
+    // Ordinary kicks go directly to owners, including while rescue is asleep.
     let mut ready = [EpollEvent::new(EventSet::empty(), 0); 1];
+    let mut timeout = -1;
     loop {
-        let count = match epoll.wait(ready.len(), 2, &mut ready) {
+        let count = match epoll.wait(ready.len(), timeout, &mut ready) {
             Ok(count) => count,
             Err(error) => {
                 debug!("filesystem control epoll wait: {error}");
@@ -506,12 +557,22 @@ pub(super) fn serve(
             }
         };
         if count != 0 {
+            if ready[0].fd() != stop.as_raw_fd() {
+                drain_event(&runtime.rescue.as_ref().unwrap().wake.0);
+                // Coalesce short bursts rather than waking once per read/write.
+                timeout = STEAL_DELAY.as_millis() as i32;
+                continue;
+            }
             drain_event(stop);
             runtime.stopped.store(true, Ordering::Release);
             for lane in &runtime.lanes {
                 lane.wake.signal();
             }
             break;
+        }
+        timeout = runtime.rescue_timeout();
+        if timeout < 0 {
+            continue;
         }
         // Rescue is optional polling, not new guest work. Inspecting an empty
         // virtqueue every 2 ms would revoke every idle offer and fault RAM back
@@ -597,6 +658,7 @@ mod tests {
     fn runtime(mem: GuestMemoryMmap, queues: Vec<Queue>) -> Runtime {
         let worker = super::super::tests::queue_worker(mem, queues);
         Runtime {
+            rescue: Rescue::for_queues(&worker.queues),
             epoch: Instant::now(),
             lanes: worker
                 .queues
@@ -895,6 +957,45 @@ mod tests {
             producer.join().unwrap();
         });
         assert_eq!(first.used.idx.get(), 5000);
+    }
+
+    #[rstest::rstest]
+    #[case::no_thief(false, Opcode::Read, false)]
+    #[case::metadata(true, Opcode::Getattr, false)]
+    #[case::heavy(true, Opcode::Read, true)]
+    fn rescue_only_runs_with_a_candidate_and_a_thief(
+        #[case] second_ready: bool,
+        #[case] op: Opcode,
+        #[case] expected: bool,
+    ) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let high = VirtQueue::new(GuestAddress(0), &mem, 8);
+        let first = VirtQueue::new(GuestAddress(0x400), &mem, 8);
+        let second = VirtQueue::new(GuestAddress(0x800), &mem, 8);
+        fill(&first, &mem, 0x4000, &[op]);
+        let mut other = second.create_queue();
+        other.ready = second_ready;
+        let rt = runtime(
+            mem.clone(),
+            vec![high.create_queue(), first.create_queue(), other],
+        );
+        assert_eq!(rt.rescue_timeout(), -1);
+        let request = rt.next(1, &mut 0).unwrap();
+        assert_eq!(rt.rescue_timeout(), if expected { 2 } else { -1 });
+        if let Some(rescue) = &rt.rescue {
+            assert_eq!(rescue.wake.0.read().is_ok(), expected);
+            if expected {
+                rescue.arm();
+                assert!(rescue.wake.0.read().is_err());
+            }
+        }
+        rt.lanes[1].started.store(0, Ordering::Release);
+        rt.publish(request, 16);
+        assert_eq!(rt.rescue_timeout(), -1);
+        if let Some(rescue) = &rt.rescue {
+            rescue.arm();
+            assert!(rescue.wake.0.read().is_ok());
+        }
     }
 
     #[test]

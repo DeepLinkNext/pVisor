@@ -5,20 +5,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::proxy::Proxy;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 pub type ProxyMap = Arc<RwLock<HashMap<u64, Mutex<Box<dyn Proxy>>>>>;
 pub(super) const TIMEOUT: Duration = Duration::new(5, 0);
 
+pub(super) enum ReaperMessage {
+    Release(u64),
+    Stop,
+}
+
 pub struct ReaperThread {
     stop: Arc<AtomicBool>,
-    receiver: Receiver<u64>,
+    receiver: Receiver<ReaperMessage>,
     proxy_map: ProxyMap,
     released_map: HashMap<u64, Instant>,
 }
 
 impl ReaperThread {
-    pub fn new(receiver: Receiver<u64>, proxy_map: ProxyMap, stop: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(
+        receiver: Receiver<ReaperMessage>,
+        proxy_map: ProxyMap,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             stop,
             receiver,
@@ -27,17 +36,17 @@ impl ReaperThread {
         }
     }
 
-    fn check_expiration(&mut self) -> Duration {
-        let mut highest_elapsed = Duration::ZERO;
+    fn check_expiration(&mut self) -> Option<Instant> {
+        let mut next = None;
         let mut expired: Vec<u64> = Vec::new();
         let now = Instant::now();
 
-        for (id, exptime) in self.released_map.iter() {
-            let elapsed = now.duration_since(*exptime);
-            if elapsed >= TIMEOUT {
+        for (id, released) in &self.released_map {
+            let deadline = *released + TIMEOUT;
+            if deadline <= now {
                 expired.push(*id);
-            } else if elapsed > highest_elapsed {
-                highest_elapsed = elapsed;
+            } else {
+                next = Some(deadline.min(next.unwrap_or(deadline)));
             }
         }
 
@@ -48,15 +57,10 @@ impl ReaperThread {
                 pmap.remove(&id);
                 self.released_map.remove(&id);
             }
-            debug!("remainig proxies: {}", pmap.len());
+            debug!("remaining proxies: {}", pmap.len());
         }
 
-        let mut timeout = Duration::MAX;
-        if highest_elapsed > Duration::ZERO {
-            timeout = TIMEOUT - highest_elapsed;
-            assert!(timeout > Duration::ZERO);
-        }
-        timeout
+        next
     }
 
     fn work(mut self) -> Self {
@@ -64,16 +68,28 @@ impl ReaperThread {
             if self.stop.load(Ordering::Acquire) {
                 return self;
             }
-            let timeout = self.check_expiration().min(Duration::from_millis(100));
-            if let Ok(id) = self.receiver.recv_timeout(timeout) {
-                self.released_map.insert(id, Instant::now());
+            let message = match self.check_expiration() {
+                Some(deadline) => self.receiver.recv_deadline(deadline),
+                None => self
+                    .receiver
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match message {
+                Ok(ReaperMessage::Release(id)) => {
+                    self.released_map.insert(id, Instant::now());
+                }
+                Ok(ReaperMessage::Stop) | Err(RecvTimeoutError::Disconnected) => return self,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
 
     pub(super) fn drain_releases(&mut self) {
-        for id in self.receiver.try_iter() {
-            self.released_map.insert(id, Instant::now());
+        for message in self.receiver.try_iter() {
+            if let ReaperMessage::Release(id) = message {
+                self.released_map.insert(id, Instant::now());
+            }
         }
     }
 
@@ -97,5 +113,46 @@ impl ReaperThread {
             .name("vsock reaper".into())
             .spawn(move || self.work())
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn expiration_tracks_the_earliest_live_reservation() {
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let mut reaper = ReaperThread::new(rx, ProxyMap::default(), Arc::default());
+        assert_eq!(reaper.check_expiration(), None);
+        let now = Instant::now();
+        reaper.released_map.insert(1, now);
+        reaper.released_map.insert(2, now - Duration::from_secs(1));
+        reaper.released_map.insert(3, now - TIMEOUT);
+        assert_eq!(
+            reaper.check_expiration(),
+            Some(now + TIMEOUT - Duration::from_secs(1))
+        );
+        assert_eq!(reaper.pending(), (2, 0));
+    }
+
+    #[rstest::rstest]
+    #[case::idle(false)]
+    #[case::pending(true)]
+    fn stop_interrupts_wait_and_preserves_releases_across_thaw(#[case] pending: bool) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut reaper = ReaperThread::new(rx, ProxyMap::default(), Arc::default());
+        if pending {
+            reaper.reserve(1, TIMEOUT);
+        }
+        let (done, result) = crossbeam_channel::bounded(1);
+        let worker = thread::spawn(move || done.send(reaper.work()).unwrap());
+        tx.send(ReaperMessage::Stop).unwrap();
+        tx.send(ReaperMessage::Release(2)).unwrap();
+        let mut parked = result.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        parked.drain_releases();
+        assert_eq!(parked.pending(), (1 + usize::from(pending), 0));
+        assert!(parked.released_map.contains_key(&2));
     }
 }

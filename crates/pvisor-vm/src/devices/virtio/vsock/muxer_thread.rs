@@ -10,6 +10,7 @@ use super::super::Queue as VirtQueue;
 use super::muxer::{push_packet, MuxerRx, ProxyMap};
 use super::muxer_rxq::MuxerRxQ;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
+use super::reaper::ReaperMessage;
 use super::tsi_stream::TsiStreamProxy;
 
 use crate::devices::virtio::vsock::defs;
@@ -31,7 +32,7 @@ pub struct MuxerThread {
     mem: GuestMemoryMmap,
     queue: Arc<Mutex<VirtQueue>>,
     interrupt: InterruptTransport,
-    reaper_sender: Sender<u64>,
+    reaper_sender: Sender<ReaperMessage>,
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
 }
 
@@ -45,7 +46,7 @@ pub(super) struct MuxerThreadConfig {
     pub mem: GuestMemoryMmap,
     pub queue: Arc<Mutex<VirtQueue>>,
     pub interrupt: InterruptTransport,
-    pub reaper_sender: Sender<u64>,
+    pub reaper_sender: Sender<ReaperMessage>,
     pub unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
 }
 
@@ -123,7 +124,7 @@ impl MuxerThread {
             }
             ProxyRemoval::Deferred => {
                 warn!("deferring proxy removal: {id}");
-                if self.reaper_sender.send(id).is_err() {
+                if self.reaper_sender.send(ReaperMessage::Release(id)).is_err() {
                     self.proxy_map.write().unwrap().remove(&id);
                 }
             }

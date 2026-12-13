@@ -289,3 +289,58 @@ the extra schedules nor the tail differences isolate the accounting tick.
 markers before host memory PSI crossed the stop threshold (0.69%, 19,646
 MiB available, no sampled swap-out). No RNGK window started. Retain both
 logs separately; do not impute 64 or extrapolate 128.
+
+## Host idle worker follow-up
+
+Local batch `idle-p0.gJNsQW` under `benchmark/vm/.data/`. Same Linux host, release
+build command, guest images, static probe and CPU limits as the pVisor
+comparison. Only the VMM changed: baseline `e0c0ab07` above versus
+`5020957a5a21b2b5157fa2b680fe70919e255d8ca42e10bada879134cff089cc`.
+The original tables describe the baseline, not the updated VMM.
+
+One second after `READY`, leave stdin open and sample every runner thread's
+`/proc/PID/task/TID/schedstat` fields 1 and 3 over five seconds. Send `Q`
+and check `DONE` and normal exit. One VM per build and kernel:
+
+| Thread | RNGK schedules/s before → after | Linux FW schedules/s before → after |
+| --- | ---: | ---: |
+| `fs worker` | 485.2 → 0 | 485.6 → 0 |
+| `vsock reaper` | 10 → 0 | 10 → 0 |
+| `fc_vcpu 0` | 0.2 → 0.2 | 5.2 → 6.2 |
+
+The filesystem control thread polled for rescue every 2 ms even with no
+second request queue. The vsock reaper checked for stop every 100 ms even
+without reservations. Neither poll was a guest tick.
+
+A separate single-VM diagnostic used 100 absolute monotonic sleeps at each
+of 2, 6, 10 and 20 ms, first with default slack (50,000 ns), then with
+`PR_SET_TIMERSLACK` set to 1 ns. At 10 ms, Linux FW recorded 207 and 208
+local timer interrupts (`LOC`), out of 212 and 211 total IRQs respectively.
+RNGK recorded 101 total IRQs and 101 timer softirqs in both runs. Counts
+include a final wait and 20 ms margins around the window. The extra Linux
+interrupts persist under tight slack and are predominantly local timers;
+these counters cannot identify the kernel callback that armed them.
+
+For the density check run the unchanged controller with `rust-native` once
+per binary in separate directories. Each row compares fresh cohorts, not
+the historical results above. Rates use medians of three two-second windows;
+P95 pools 600 waits per VM per phase. Pairs are **before → after**.
+
+| VMs | Idle CPU ms/s | Idle vCPU schedules/s | Aligned P95 µs | Staggered P95 µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 6.184 → 0.143 | 3 → 3 | 136 → 505 | 25 → 47 |
+| 8 (reverse order) | 5.878 → 0.125 | 2.5 → 3 | 316 → 230 | 90 → 50 |
+| 32 | 22.924 → 0.329 | 6.5 → 6 | 686 → 894 | 42 → 58 |
+
+The first 8-VM pair ran baseline first. Host I/O PSI `some avg10` peaked
+at 4.94% and 2.22% respectively. Retain the higher candidate wake latencies
+alongside the reduction in idle CPU. Reversing the order reproduced the
+idle improvement but reversed the direction of both latency differences.
+At 32 VMs the three idle windows were 25.016, 22.924, 21.533 ms/s
+before and 0.253, 0.418, 0.329 after. Under aligned waits host CPU rose
+from 108.708 to 123.513 ms/s and 466 → 544 waits were ≥1 ms late.
+Staggered CPU rose from 101.932 to 108.682 ms/s and 40 → 3 waits were
+≥1 ms late. No wait missed a full period. The idle reduction is consistent;
+this is not evidence of an active-workload speedup or latency equivalence.
+The host swapped out five pages during the 32-VM candidate run; group swap
+and CPU throttling were zero. No larger steps were attempted.

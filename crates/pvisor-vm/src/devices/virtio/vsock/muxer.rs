@@ -14,7 +14,7 @@ use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiConnectReq, TsiGetnameRsp, VsockPacket};
 use super::proxy::{Proxy, ProxyRemoval, ProxyUpdate};
-use super::reaper::ReaperThread;
+use super::reaper::{ReaperMessage, ReaperThread};
 #[cfg(target_os = "macos")]
 use super::timesync::TimesyncThread;
 use super::tsi_dgram::TsiDgramProxy;
@@ -164,7 +164,7 @@ pub struct VsockMuxer {
     epoll: Epoll,
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
-    reaper_sender: Option<Sender<u64>>,
+    reaper_sender: Option<Sender<ReaperMessage>>,
     restored_ports: Vec<(u64, std::time::Duration)>,
     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
     tsi_flags: TsiFlags,
@@ -283,6 +283,9 @@ impl VsockMuxer {
 
     fn request_stop(&self) -> Result<(), String> {
         self.stop.store(true, Ordering::Release);
+        if let Some(sender) = &self.reaper_sender {
+            let _ = sender.send(ReaperMessage::Stop);
+        }
         self.stopfd.write(1).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         if let Some(thread) = &self.timesync {
@@ -606,7 +609,7 @@ impl VsockMuxer {
             ProxyRemoval::Deferred => {
                 info!("deferring proxy removal: {id}");
                 if let Some(reaper_sender) = &self.reaper_sender {
-                    if reaper_sender.send(id).is_err() {
+                    if reaper_sender.send(ReaperMessage::Release(id)).is_err() {
                         self.proxy_map.write().unwrap().remove(&id);
                     }
                 }
@@ -1261,7 +1264,7 @@ mod snapshot_channel_tests {
         assert_eq!(mux.rxq.lock().unwrap().len(), 1);
         mux.rxq.lock().unwrap().pop();
         let (tx, rx) = unbounded();
-        tx.send(77).unwrap();
+        tx.send(ReaperMessage::Release(77)).unwrap();
         mux.parked_reaper = Some(ReaperThread::new(
             rx,
             mux.proxy_map.clone(),
