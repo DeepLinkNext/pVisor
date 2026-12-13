@@ -180,14 +180,14 @@ def docker(root, binary):
         "wal:local",
         "wal-quota",
     )
-    for mib in (4, 16):
+    for ram, mib in ((256, 4), (256, 16), (128, 24), (256, 40)):
         output = cli(
             "run",
             "--rm",
             "--cpus",
             "1",
             "--memory",
-            "256m",
+            f"{ram}m",
             "--network",
             "none",
             "wal:local",
@@ -207,8 +207,16 @@ def docker(root, binary):
         ]
         assert wal_profiles and any("SYNCFS" in m for m in wal_profiles)
         reads = max(m.get("WAL_READ", {}).get("calls", 0) for m in wal_profiles)
-        print(f"{mib} MiB WAL cache probe: {reads} log reads")
-        assert (reads == 0) == (mib == 4), f"unexpected WAL reads for {mib} MiB: {reads}"
+        size = max(m.get("wal_read_bytes", {}).get("units", 0) for m in wal_profiles)
+        print(f"{ram} MiB VM, {mib} MiB WAL cache probe: {reads} log reads, {size} bytes")
+        if ram == 256 and mib <= 16:
+            assert reads == 0
+        elif mib == 40:
+            # Two sequential scans must refault, but not once per 4 KiB frame.
+            assert 0 < reads < mib * 256
+            assert 0 < size <= (2 * mib * 1024 * 1024 + 65536) * 9 // 8
+        else:
+            assert reads > 0
 
 
 def verify_wave(upper, seed, wave):

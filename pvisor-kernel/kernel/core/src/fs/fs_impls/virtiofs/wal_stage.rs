@@ -19,7 +19,7 @@ use super::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
         wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
-    wal_stream::{Extents, Journal, WriteReservation},
+    wal_stream::{Extents, Journal, TRANSFER, WriteReservation},
 };
 use crate::{
     fs::{
@@ -75,8 +75,23 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
-    page_budget: usize,
+    base_pages: usize,
+    max_pages: usize,
+    reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
+}
+
+impl WalCache {
+    fn page_target(&self, tracked: usize) -> usize {
+        if tracked <= self.base_pages {
+            return self.base_pages;
+        }
+        // Return only the deficit below the reserve, not the entire working set.
+        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
+        tracked
+            .saturating_sub(self.reserve_pages.saturating_sub(free))
+            .clamp(self.base_pages, self.max_pages)
+    }
 }
 
 struct PageWriteGuard<'a>(&'a BaselineReader);
@@ -110,18 +125,11 @@ impl BaselineReader {
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
         if edits.overlaps(start..end) {
-            let journal = &self.idle.journal;
             let mut buf = Vec::new();
             buf.try_reserve_exact(end - start)
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
             buf.resize(end - start, 0);
-            let mut pos = start;
-            for (range, source) in edits.parts(start..end) {
-                self.read_original(pos, &mut buf[pos - start..range.start - start])?;
-                journal.read(source, &mut buf[range.start - start..range.end - start])?;
-                pos = range.end;
-            }
-            self.read_original(pos, &mut buf[pos - start..])?;
+            self.fill_edits(&edits, start, &mut buf)?;
             let mut src = VmReader::from(buf.as_slice());
             for page in pages {
                 page.writer().write(&mut src);
@@ -133,6 +141,51 @@ impl BaselineReader {
         }
         drop(edits);
         self.fill_original(first, pages)
+    }
+
+    fn fill_edits(&self, edits: &Extents, start: usize, buf: &mut Vec<u8>) -> Result<()> {
+        let journal = &self.idle.journal;
+        let end = start + buf.len();
+        let mut pos = start;
+        let mut parts = edits.parts(start..end);
+        while let Some((range, source)) = parts.next() {
+            self.read_original(pos, &mut buf[pos - start..range.start - start])?;
+            pos = range.end;
+            let mut span = range.len();
+            let mut file_end = pos;
+            // Read adjacent writes across frame headers, never across a file hole.
+            // Limit extra bytes to 1/8 of the requested payload.
+            for (next, offset) in parts.clone() {
+                if next.start != file_end || offset < source + span {
+                    break;
+                }
+                let len = offset - source + next.len();
+                let payload = next.end - range.start;
+                if len > TRANSFER || len - payload > payload / 8 {
+                    break;
+                }
+                span = len;
+                file_end = next.end;
+            }
+            let base = range.start - start;
+            let extra = (base + span).saturating_sub(buf.len());
+            if extra != 0 && buf.try_reserve_exact(extra).is_err() {
+                span = range.len();
+                file_end = pos;
+            }
+            buf.resize(buf.len().max(base + span), 0);
+            journal.read(source, &mut buf[base..base + span])?;
+            while pos < file_end {
+                let (next, offset) = parts.next().unwrap();
+                let at = base + (offset - source);
+                buf.copy_within(at..at + next.len(), pos - start);
+                pos = next.end;
+            }
+            // A sparse suffix must not expose any framing bytes.
+            buf[pos - start..base + span].fill(0);
+        }
+        buf.truncate(end - start);
+        self.read_original(pos, &mut buf[pos - start..])
     }
 
     fn read_original(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
@@ -220,9 +273,14 @@ impl BaselineReader {
                 self.weak_self.clone(),
             );
         }
-        let attempts = idle.len().min(16);
+        Self::trim(&self.idle, &mut idle, count);
+    }
+
+    fn trim(cache: &WalCache, idle: &mut lru::LruCache<(usize, usize), Weak<Self>>, count: usize) {
+        let target = cache.page_target(idle.len());
+        let attempts = idle.len().min(16 + count);
         for _ in 0..attempts {
-            if idle.len() <= self.idle.page_budget {
+            if idle.len() <= target {
                 break;
             }
             let (key, owner) = idle.pop_lru().unwrap();
@@ -249,8 +307,8 @@ impl PageCacheBackend for BaselineReader {
     fn read_pages_async(&self, mut pages: PageRun<'_>, _: &mut IoBatch) -> Result<()> {
         while pages.len() != 0 {
             let first = pages.start_idx();
-            let batch: smallvec::SmallVec<[_; CHUNK_BYTES / PAGE_SIZE]> =
-                (&mut pages).take(CHUNK_BYTES / PAGE_SIZE).collect();
+            let batch: smallvec::SmallVec<[_; TRANSFER / PAGE_SIZE]> =
+                (&mut pages).take(TRANSFER / PAGE_SIZE).collect();
             self.fill(first, &batch)?;
         }
         Ok(())
@@ -309,6 +367,14 @@ impl WalPages {
         writer.skip(copied);
         if copied == 0 {
             result?;
+        }
+        // A hit can follow a burst of anonymous allocations without any new admission.
+        if copied != 0
+            && osdk_frame_allocator::load_total_free_size() / PAGE_SIZE
+                < self.baseline.idle.reserve_pages
+        {
+            let cache = &self.baseline.idle;
+            BaselineReader::trim(cache, &mut cache.queue.lock(), 0);
         }
         Ok(copied)
     }
@@ -392,12 +458,15 @@ impl WalStage {
             }
         }
         namespace.admit_baseline_writes(baseline_objects.values().copied());
+        let ram = crate::vm::mem_total();
         Ok(Self {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
-                page_budget: (crate::vm::mem_total() / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,
@@ -816,8 +885,8 @@ impl WalStage {
     ) -> Result<usize> {
         let offset = range.start;
         let length = range.len();
-        let mut data = Vec::new();
-        data.try_reserve_exact(length)
+        let mut data = self.writer.recycle_stream_payload();
+        data.try_reserve_exact(length.saturating_sub(data.len()))
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(length, 0);
         // A failed page-cache preparation or journal append leaves this range unwritten.

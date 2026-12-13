@@ -290,9 +290,16 @@ Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
 An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
-reclaimable clean file pages, independent of the WAL transfer window. Evicted
-pages can be reconstructed from the lower and the journal. This budget does
-not change file synchronization or host publication.
+clean pages and can borrow up to a total of `min(RAM / 8, 16 MiB)`. Admissions
+and buffered reads trim borrowed pages when free memory falls below
+`max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
+an allocator guarantee or a periodic scan. The transfer window is separate.
+
+Refaults read released bytes in the shared prefix locally and outstanding
+bytes from the guest queue. Within one read batch, adjacent file extents in
+forward log order can share a request of at most 64 KiB including up to 12.5%
+extra framing or intervening bytes relative to the payload. Only payload bytes
+reach the file pages. No speculative reads extend past the requested page run.
 
 For the WAL root's pinned lower, OverlayFS reuses lookup attributes while
 checking whiteouts. A nonempty, single-link regular file from a single lower

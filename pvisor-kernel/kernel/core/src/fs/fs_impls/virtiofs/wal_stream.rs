@@ -23,7 +23,7 @@ use crate::{
 
 const MAPPED_BYTES: usize = 1 << 20;
 const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
-const TRANSFER: usize = 64 << 10;
+pub(super) const TRANSFER: usize = 64 << 10;
 const MAX_SEGMENTS: usize = 128;
 // Leave room for metadata producers, which still append under the stage lock.
 const MAX_RESERVED_WRITE: usize = 256 << 10;
@@ -398,12 +398,20 @@ impl Journal {
             }
         }
         drop(s);
-        if stored == 0 {
+        // Only released bytes are immutable in the shared window.
+        let mapped = MAPPED_BYTES.saturating_sub(offset).min(stored);
+        if mapped != 0 {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            crate::device::read_wal_bytes(offset, &mut dst[..mapped])?;
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        if stored == mapped {
             return Ok(());
         }
-        let mut pos = offset;
+        let mut pos = offset + mapped;
         self.wal_io(|wait| {
-            for chunk in dst[..stored].chunks_mut(TRANSFER) {
+            for chunk in dst[mapped..stored].chunks_mut(TRANSFER) {
                 self.session.wal_read(pos as u64, chunk, wait)?;
                 pos += chunk.len();
             }
@@ -504,6 +512,14 @@ impl Extents {
     }
 
     pub(super) fn replace(&mut self, range: Range<usize>, source: usize) {
+        // An append can share only its first page with the preceding extent.
+        let last_end = self.ranges.last_key_value().map_or(0, |(_, &(end, _))| end);
+        if range.start >= last_end {
+            let first_new = (range.start / PAGE_SIZE).max(last_end.div_ceil(PAGE_SIZE));
+            self.pages += range.end.div_ceil(PAGE_SIZE) - first_new;
+            self.ranges.insert(range.start, (range.end, source));
+            return;
+        }
         self.pages += (range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE))
             .filter(|idx| !self.overlaps(idx * PAGE_SIZE..(idx + 1) * PAGE_SIZE))
             .count();
@@ -539,7 +555,7 @@ impl Extents {
     pub(super) fn parts(
         &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
+    ) -> impl Iterator<Item = (Range<usize>, usize)> + Clone + '_ {
         let first = self
             .ranges
             .range(..range.start)

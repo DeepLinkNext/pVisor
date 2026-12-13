@@ -120,7 +120,7 @@ fn detached_file(root: &fs::File) -> io::Result<()> {
     commit(root)?;
     let mut pressure = fs::File::create_new("/detached-pressure")?;
     let block = [0xa6; 64 * 1024];
-    for _ in 0..256 {
+    for _ in 0..640 {
         pressure.write_all(&block)?;
     }
     drop(pressure);
@@ -201,9 +201,13 @@ fn check_wal_tail() -> io::Result<()> {
     for _ in 0..65 {
         file.write_all(&[0x53; 64])?;
     }
+    let mut append = fs::OpenOptions::new().append(true).open(path)?;
+    append.write_all(b"appended")?;
+    assert_eq!(file.metadata()?.len(), 65 * 64 + 8);
     file.set_len((2 * PAGE) as u64)?;
     let mut expected = vec![0; 2 * PAGE];
     expected[..65 * 64].fill(0x53);
+    expected[65 * 64..65 * 64 + 8].copy_from_slice(b"appended");
     assert!(fs::read(path)? == expected, "nonzero append tail");
     file.set_len(73)?;
     file.write_all_at(&[0x37; 16 * 1024], 97)?;
@@ -223,6 +227,26 @@ fn check_wal_tail() -> io::Result<()> {
 fn read_wal_cache(mib: usize) -> io::Result<()> {
     const BLOCK: usize = 4096;
     let blocks = mib * 1024 * 1024 / BLOCK;
+    // Force a mixed run out of cache before its first read. The suffix must
+    // stay zero even when the preceding payloads are read across frame gaps.
+    let mut mixed = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/mixed")?;
+    let mut expected = vec![0; 65536];
+    for (i, chunk) in expected.chunks_exact_mut(1024).enumerate() {
+        chunk.fill(i as u8);
+        mixed.write_all(chunk)?;
+    }
+    expected[2045..6222].fill(0xa5);
+    mixed.write_all_at(&expected[2045..6222], 2045)?;
+    mixed.set_len(49153)?;
+    mixed.set_len(65536)?;
+    expected[49153..].fill(0);
+    fs::remove_file("/mixed")?;
+    mixed.write_all_at(b"private", 60000)?;
+    expected[60000..60007].copy_from_slice(b"private");
     let mut file = fs::File::options()
         .read(true)
         .write(true)
@@ -235,14 +259,31 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
         file.write_all(&buf)?;
     }
     file.sync_all()?;
-    for stride in [1, 641] {
-        for i in 0..blocks {
-            let block = i * stride % blocks;
-            file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
-            assert_eq!(buf[..4], (block as u32).to_le_bytes());
-            assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+    if mib == 40 {
+        let mut run = [0; 65536];
+        for _ in 0..2 {
+            for first in (0..blocks).step_by(run.len() / BLOCK) {
+                file.read_exact_at(&mut run, (first * BLOCK) as u64)?;
+                for (i, page) in run.chunks_exact(BLOCK).enumerate() {
+                    let block = first + i;
+                    assert_eq!(page[..4], (block as u32).to_le_bytes());
+                    assert!(page[4..].iter().all(|&byte| byte == (block % 251) as u8));
+                }
+            }
+        }
+    } else {
+        for stride in [1, 641] {
+            for i in 0..blocks {
+                let block = i * stride % blocks;
+                file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
+                assert_eq!(buf[..4], (block as u32).to_le_bytes());
+                assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+            }
         }
     }
+    let mut observed = vec![0; expected.len()];
+    mixed.read_exact_at(&mut observed, 0)?;
+    assert!(observed == expected, "mixed WAL refault mismatch");
     // The next host request emits a cumulative filesystem profile.
     thread::sleep(Duration::from_millis(300));
     commit(&fs::File::open("/")?)?;
@@ -373,6 +414,14 @@ fn main() -> io::Result<()> {
         Some("wal-cache-16m") => {
             assert!(wal);
             return read_wal_cache(16);
+        }
+        Some("wal-cache-24m") => {
+            assert!(wal);
+            return read_wal_cache(24);
+        }
+        Some("wal-cache-40m") => {
+            assert!(wal);
+            return read_wal_cache(40);
         }
         _ => {}
     }

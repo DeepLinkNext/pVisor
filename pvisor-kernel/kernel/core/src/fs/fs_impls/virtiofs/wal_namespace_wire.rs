@@ -48,6 +48,15 @@ impl Writer {
         &self.view
     }
 
+    /// Streamed frames are already owned by the journal. Reuse the last
+    /// payload only after its page-cache update has consumed it.
+    pub fn recycle_stream_payload(&mut self) -> Vec<u8> {
+        match self.view.drain_records().next_back().map(|r| r.operation) {
+            Some(Operation::Write { data, .. } | Operation::PrivateData { data }) => data,
+            _ => Vec::new(),
+        }
+    }
+
     #[cfg(test)]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -709,6 +718,30 @@ mod tests {
         assert_eq!(host.lookup(1, b"source"), Ok(Some(21)));
         assert_eq!(host.lookup(2, b"target"), Ok(Some(10)));
         assert_eq!(host.next_object(), 22);
+    }
+
+    #[test]
+    fn recycling_does_not_change_stream_bytes_or_sequence() {
+        let mut stream = Writer::new(baseline(), MAX_FRAME);
+        let mut reference = Writer::new(baseline(), 4 * MAX_FRAME);
+        let mut log = Vec::new();
+        for len in [CHUNK_BYTES, 64, 4096, 1] {
+            let mut data = stream.recycle_stream_payload();
+            if !log.is_empty() {
+                assert!(data.capacity() >= CHUNK_BYTES);
+            }
+            data.resize(len, 0);
+            data.fill(len as u8);
+            let op = Operation::PrivateData { data };
+            reference.commit(op.clone()).unwrap();
+            stream
+                .commit_stream(op, |bytes| {
+                    log.extend_from_slice(bytes);
+                    Ok::<_, WireError>(())
+                })
+                .unwrap();
+            assert_eq!(log, reference.bytes());
+        }
     }
 
     #[test]
