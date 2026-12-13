@@ -369,7 +369,8 @@ Multi-vCPU Rust native guests on Linux x86_64/KVM default to per-vCPU idle
 tick suppression and one-shot preemption. The boot CPU owns the shared wall
 timer deadlines; remote changes request a rearm without waiting.
 Busy vCPUs retain the 1 kHz CPU accounting tick so process timers continue to
-include work done by threads running on different vCPUs. To restore periodic
+include work done by threads running on different vCPUs. Empty timer queues
+skip the heap lock, not the accounting update. To restore periodic
 mode, set `PVISOR_DIAG_NATIVE_TICKLESS=0` and leave
 `PVISOR_DIAG_NATIVE_WALL_DEADLINE` unset. Host idle handoff remains single-vCPU.
 
@@ -409,6 +410,12 @@ APIC reports zero. Run the static `tests/wall_deadline.c` probe with
 guest to check the rows around a sleep. With timer stats enabled on a
 single tickless vCPU, `cpu-timer-switch` checks that 1,024 pipe round
 trips with a profiling timer do not reprogram the APIC on every switch.
+`wall-rearm` checks 1,024 deadline changes interleaved with disarms, then
+replaces a short timeout with a later one and verifies delivery. Run
+`wall-same` with timer stats on one and four vCPUs to check that repeatedly
+setting a live absolute timerfd deadline does not trigger a rearm per call.
+It also changes the interval without moving the first deadline and verifies
+that disarming and reusing the same deadline still works.
 Host KVM exit counts require
 separate host measurements.
 
@@ -421,8 +428,9 @@ accumulates user cycles without converting them to nanoseconds. Otherwise
 it deducts the reported scheduling delay from that run. A switch or clock
 read publishes user time and charges the remainder of total execution
 time to the kernel. If all CPU timer queues are empty, switch-in skips
-the deadline scan. CPU timers and preemption can reuse an earlier APIC
-interrupt while busy. Idle entry recomputes the next required wakeup.
+the deadline scan. Wall timers, CPU timers and preemption can reuse an
+earlier APIC interrupt while busy. An earlier request still advances the
+hardware deadline immediately. Idle entry recomputes the next required wakeup.
 Kernel time can postpone virtual expiry, so the first estimate survives
 syscalls. An early IRQ rechecks charged runtime and defers the next virtual
 estimate until user return. Profiling clocks advance in both modes. KVM

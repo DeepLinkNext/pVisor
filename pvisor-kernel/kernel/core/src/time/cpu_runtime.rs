@@ -127,8 +127,7 @@ pub(crate) fn begin_user(
             if let Some(cycles) = sample.elapsed_cycles(_end, irq) {
                 USER_CYCLES.add_assign(cycles);
             } else {
-                let now = timer::read_cpu_runtime_ns(irq).unwrap();
-                USER_NS.add_assign(now.saturating_sub(sample.nanos()));
+                account_interrupted_run(sample, irq);
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -140,6 +139,14 @@ pub(crate) fn begin_user(
             );
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn account_interrupted_run(sample: timer::RuntimeSample, irq: &DisabledLocalIrqGuard) {
+    let now = timer::read_cpu_runtime_ns(irq).unwrap();
+    USER_NS.add_assign(now.saturating_sub(sample.nanos()));
 }
 
 pub(crate) fn switch_in(task: &Task) {

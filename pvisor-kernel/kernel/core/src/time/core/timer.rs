@@ -313,6 +313,11 @@ impl TimerManager {
     ///
     /// If any of the timers have timed out, call the corresponding callback functions.
     pub(crate) fn process_expired_timers(&self) {
+        // Busy SMP ticks visit several CPU clocks even with no timers armed.
+        // A concurrent first insertion is covered by the next tick or rearm.
+        if !self.has_callbacks.load(Ordering::Acquire) {
+            return;
+        }
         let callbacks = {
             let mut timeout_list = self.timer_callbacks.disable_irq().lock();
             if timeout_list.is_empty() {

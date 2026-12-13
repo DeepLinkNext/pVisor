@@ -50,7 +50,7 @@ struct Deadlines {
 }
 
 impl Deadlines {
-    fn update_task_deadline(
+    fn update_deadline(
         irq: &DisabledLocalIrqGuard,
         slot: impl FnOnce(&mut Self) -> &mut Option<u64>,
         deadline: Option<u64>,
@@ -63,7 +63,7 @@ impl Deadlines {
             return;
         }
         *current = deadline;
-        // The IRQ rechecks the current task's deadlines. Idle entry still
+        // The IRQ rechecks all live deadlines. Idle entry still
         // recomputes the exact minimum so a stale wake cannot shorten a halt.
         let keep_earlier = cpu_runtime_enabled()
             && !state.waiting
@@ -125,7 +125,7 @@ pub(crate) fn event_timer_enabled() -> bool {
 
 pub(crate) fn set_event_timer(delay: Option<Duration>) {
     let irq = disable_local();
-    Deadlines::change(&irq, |state| state.event = delay.map(deadline_after));
+    Deadlines::update_deadline(&irq, |state| &mut state.event, delay.map(deadline_after));
 }
 
 pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
@@ -150,11 +150,11 @@ pub(crate) fn sample_cpu_runtime(_irq: &DisabledLocalIrqGuard) -> Option<super::
 }
 
 pub(crate) fn set_cpu_runtime_timer(delay: Option<Duration>, irq: &DisabledLocalIrqGuard) {
-    Deadlines::update_task_deadline(irq, |state| &mut state.cpu_timer, delay.map(deadline_after));
+    Deadlines::update_deadline(irq, |state| &mut state.cpu_timer, delay.map(deadline_after));
 }
 
 pub(crate) fn set_preemption_deadline(deadline: Option<u64>, irq: &DisabledLocalIrqGuard) {
-    Deadlines::update_task_deadline(irq, |state| &mut state.preemption, deadline);
+    Deadlines::update_deadline(irq, |state| &mut state.preemption, deadline);
 }
 
 pub(super) fn enter_idle(retry: Option<u64>, irq: &DisabledLocalIrqGuard) {
