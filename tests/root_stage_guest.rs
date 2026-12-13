@@ -343,7 +343,12 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
             }
         }
     } else {
-        for stride in [1, 641] {
+        let strides: &[usize] = match mib {
+            32 => &[1],
+            36 => &[641],
+            _ => &[1, 641],
+        };
+        for &stride in strides {
             for i in 0..blocks {
                 let block = i * stride % blocks;
                 file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
@@ -355,6 +360,41 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
     let mut observed = vec![0; expected.len()];
     mixed.read_exact_at(&mut observed, 0)?;
     assert!(observed == expected, "mixed WAL refault mismatch");
+    if mib == 32 {
+        // Start a second cold run and change a predicted page before consuming it.
+        let first = 512;
+        for i in first..first + 11 {
+            file.read_exact_at(&mut buf, (i * BLOCK) as u64)?;
+            assert_eq!(buf[..4], (i as u32).to_le_bytes());
+        }
+        let changed = first + 11;
+        let offset = (changed * BLOCK) as u64;
+        file.write_all_at(b"X", offset + 123)?;
+        file.set_len(offset + 2 * BLOCK as u64 + 99)?;
+        file.set_len(offset + 6 * BLOCK as u64)?;
+        fs::remove_file("/wal-cache-probe")?;
+        file.write_all_at(b"private", offset + 4 * BLOCK as u64)?;
+        let mut pressure = fs::File::create_new("/evict")?;
+        for _ in 0..288 {
+            pressure.write_all(&[0; 65536])?;
+        }
+        for i in 0..6 {
+            let mut page = [0; BLOCK];
+            if i <= 2 {
+                page.fill(((changed + i) % 251) as u8);
+                page[..4].copy_from_slice(&((changed + i) as u32).to_le_bytes());
+            }
+            match i {
+                0 => page[123] = b'X',
+                2 => page[99..].fill(0),
+                4 => page[..7].copy_from_slice(b"private"),
+                _ => {}
+            }
+            file.read_exact_at(&mut buf, offset + (i * BLOCK) as u64)?;
+            assert!(buf == page, "stale read-ahead page {i}");
+        }
+        assert_eq!(file.read_at(&mut buf, offset + 6 * BLOCK as u64)?, 0);
+    }
     // The next host request emits a cumulative filesystem profile.
     thread::sleep(Duration::from_millis(300));
     commit(&fs::File::open("/")?)?;
@@ -493,6 +533,14 @@ fn main() -> io::Result<()> {
         Some("wal-cache-24m") => {
             assert!(wal);
             return read_wal_cache(24);
+        }
+        Some("wal-cache-32m") => {
+            assert!(wal);
+            return read_wal_cache(32);
+        }
+        Some("wal-cache-36m") => {
+            assert!(wal);
+            return read_wal_cache(36);
         }
         Some("wal-cache-40m") => {
             assert!(wal);

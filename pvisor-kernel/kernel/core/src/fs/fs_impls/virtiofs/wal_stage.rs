@@ -75,10 +75,75 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
+    read_ahead: Mutex<ReadAhead>,
     base_pages: usize,
     max_pages: usize,
     reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
+}
+
+// One window per mount, not per open file. Only immutable journal offsets
+// identify cached bytes; the file cursor is a prediction, never a cache key.
+#[derive(Default)]
+struct ReadAhead {
+    owner: Weak<BaselineReader>,
+    next: usize,
+    streak: usize,
+    source: usize,
+    bytes: Vec<u8>,
+}
+
+impl ReadAhead {
+    fn page(
+        &mut self,
+        reader: &BaselineReader,
+        edits: &Extents,
+        start: usize,
+        source: usize,
+    ) -> Option<&[u8]> {
+        let end = start + PAGE_SIZE;
+        if self.next != start || !self.owner.ptr_eq(&reader.weak_self) {
+            self.owner = reader.weak_self.clone();
+            self.streak = 0;
+        }
+        self.next = end;
+        self.streak += 1;
+        if let Some(at) = source.checked_sub(self.source)
+            && at + PAGE_SIZE <= self.bytes.len()
+        {
+            return Some(&self.bytes[at..at + PAGE_SIZE]);
+        }
+
+        let count = match self.streak {
+            1 | 2 => return None,
+            3 | 4 => 2,
+            5..=8 => 4,
+            _ => 8,
+        };
+        let cache = &reader.idle;
+        if osdk_frame_allocator::load_total_free_size() / PAGE_SIZE <= cache.reserve_pages + count {
+            return None;
+        }
+        let rest = edits
+            .parts(end..start + count * PAGE_SIZE)
+            .take_while(|(next, _)| next.end.is_multiple_of(PAGE_SIZE));
+        let (_, span) = Extents::read_span(start..end, source, rest);
+        if span == PAGE_SIZE || !cache.journal.in_spool(source, span) {
+            return None;
+        }
+        self.bytes
+            .try_reserve_exact(span.saturating_sub(self.bytes.len()))
+            .ok()?;
+        self.bytes.resize(span, 0);
+        if cache.journal.read(source, &mut self.bytes).is_err() {
+            // A partial reply must not be reused under the previous log offset.
+            self.bytes.clear();
+            self.streak = 0;
+            return None;
+        }
+        self.source = source;
+        Some(&self.bytes[..PAGE_SIZE])
+    }
 }
 
 impl WalCache {
@@ -124,12 +189,30 @@ impl BaselineReader {
         let start = first * PAGE_SIZE;
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
-        if edits.overlaps(start..end) {
+        if let Some((range, source)) = edits.last_overlap(start..end) {
+            // Resolve the current extent even on a window hit. Never queue
+            // demand reads behind another file's speculative I/O.
+            let single_page = pages.len() == 1 && range == (start..end);
+            if single_page
+                && let Some(mut window) = self.idle.read_ahead.try_lock()
+                && let Some(bytes) = window.page(self, &edits, start, source)
+            {
+                pages[0].writer().write(&mut VmReader::from(bytes));
+                pages[0].set_up_to_date();
+                drop(window);
+                drop(edits);
+                self.remember_clean(first, 1);
+                return Ok(());
+            }
             let mut buf = Vec::new();
             buf.try_reserve_exact(end - start)
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
             buf.resize(end - start, 0);
-            self.fill_edits(&edits, start, &mut buf)?;
+            if single_page {
+                self.idle.journal.read(source, &mut buf)?;
+            } else {
+                self.fill_edits(&edits, start, &mut buf)?;
+            }
             let mut src = VmReader::from(buf.as_slice());
             for page in pages {
                 page.writer().write(&mut src);
@@ -151,22 +234,7 @@ impl BaselineReader {
         while let Some((range, source)) = parts.next() {
             self.read_original(pos, &mut buf[pos - start..range.start - start])?;
             pos = range.end;
-            let mut span = range.len();
-            let mut file_end = pos;
-            // Read adjacent writes across frame headers, never across a file hole.
-            // Limit extra bytes to 1/8 of the requested payload.
-            for (next, offset) in parts.clone() {
-                if next.start != file_end || offset < source + span {
-                    break;
-                }
-                let len = offset - source + next.len();
-                let payload = next.end - range.start;
-                if len > TRANSFER || len - payload > payload / 8 {
-                    break;
-                }
-                span = len;
-                file_end = next.end;
-            }
+            let (mut file_end, mut span) = Extents::read_span(range.clone(), source, parts.clone());
             let base = range.start - start;
             let extra = (base + span).saturating_sub(buf.len());
             if extra != 0 && buf.try_reserve_exact(extra).is_err() {
@@ -464,6 +532,7 @@ impl WalStage {
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
+                read_ahead: Mutex::new(ReadAhead::default()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,

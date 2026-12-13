@@ -302,7 +302,16 @@ Refaults read released bytes in the shared prefix locally and outstanding
 bytes from the guest queue. Within one read batch, adjacent file extents in
 forward log order can share a request of at most 64 KiB including up to 12.5%
 extra framing or intervening bytes relative to the payload. Only payload bytes
-reach the file pages. No speculative reads extend past the requested page run.
+reach the file pages.
+
+After two consecutive single-page refaults on the same file, a mount-local
+window can fetch 2, 4, then up to 8 pages of staged spool data in one request.
+This is synchronous read-ahead, not a background worker. The window holds raw
+immutable journal bytes, not file pages. Each miss resolves the current extent
+before using it, including after truncate, overwrite or unlink. The window
+does not grow on fragmented pages, holes, low free memory or lock contention.
+An unsuccessful speculative read falls back to demand I/O; an unconfirmed
+DMA timeout still stalls the generation.
 
 For the WAL root's pinned lower, OverlayFS reuses lookup attributes while
 checking whiteouts. A nonempty, single-link regular file from a single lower

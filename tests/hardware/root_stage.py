@@ -281,7 +281,7 @@ def docker(root, binary):
         "wal:local",
         "wal-quota",
     )
-    for ram, mib in ((256, 4), (256, 16), (128, 24), (256, 40)):
+    for ram, mib in ((256, 4), (256, 16), (128, 24), (256, 32), (256, 36), (256, 40)):
         output = cli(
             "run",
             "--rm",
@@ -312,6 +312,14 @@ def docker(root, binary):
         print(f"{ram} MiB VM, {mib} MiB WAL cache probe: {reads} log reads, {size} bytes")
         if ram == 256 and mib <= 16:
             assert reads == 0
+        elif mib == 32:
+            # One full sequential scan in separate 4 KiB calls, beyond the clean budget.
+            assert 0 < reads < mib * 256 // 2
+            assert 0 < size <= (mib * 1024 * 1024 + 65536) * 9 // 8
+        elif mib == 36:
+            # The strided scan must not fetch neighboring pages on each miss.
+            assert reads > 0
+            assert size <= reads * 4096 + 65536 * 2
         elif mib == 40:
             # Two sequential scans must refault, but not once per 4 KiB frame.
             assert 0 < reads < mib * 256

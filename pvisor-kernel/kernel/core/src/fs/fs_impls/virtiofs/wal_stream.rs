@@ -353,6 +353,10 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn in_spool(&self, offset: usize, len: usize) -> bool {
+        offset >= MAPPED_BYTES && offset + len <= self.stream.lock().released
+    }
+
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         let s = self.stream.lock();
         let end = offset
@@ -503,7 +507,10 @@ impl Extents {
             return;
         }
         self.pages += (range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE))
-            .filter(|idx| !self.overlaps(idx * PAGE_SIZE..(idx + 1) * PAGE_SIZE))
+            .filter(|idx| {
+                self.last_overlap(idx * PAGE_SIZE..(idx + 1) * PAGE_SIZE)
+                    .is_none()
+            })
             .count();
         self.split(range.start);
         self.split(range.end);
@@ -527,11 +534,38 @@ impl Extents {
         }
     }
 
-    pub(super) fn overlaps(&self, range: Range<usize>) -> bool {
-        self.ranges
-            .range(..range.end)
-            .next_back()
-            .is_some_and(|(_, (end, _))| *end > range.start)
+    /// The last intersecting extent, clipped like `parts`. A full match
+    /// supplies the journal offset without a second tree lookup.
+    pub(super) fn last_overlap(&self, range: Range<usize>) -> Option<(Range<usize>, usize)> {
+        let (&start, &(end, source)) = self.ranges.range(..range.end).next_back()?;
+        if end <= range.start {
+            return None;
+        }
+        let from = start.max(range.start);
+        Some((from..end.min(range.end), source + (from - start)))
+    }
+
+    // Stop at holes, reversed log offsets or more than 1/8 extra bytes.
+    pub(super) fn read_span(
+        first: Range<usize>,
+        source: usize,
+        rest: impl Iterator<Item = (Range<usize>, usize)>,
+    ) -> (usize, usize) {
+        let mut span = first.len();
+        let mut end = first.end;
+        for (next, offset) in rest {
+            if next.start != end || offset < source + span {
+                break;
+            }
+            let len = offset - source + next.len();
+            let payload = next.end - first.start;
+            if len > TRANSFER || len - payload > payload / 8 {
+                break;
+            }
+            span = len;
+            end = next.end;
+        }
+        (end, span)
     }
 
     pub(super) fn parts(
