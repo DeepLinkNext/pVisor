@@ -283,6 +283,8 @@ permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
 ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
 default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
+Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
+OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
 An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
 reclaimable clean file pages, independent of the WAL transfer window. Evicted
