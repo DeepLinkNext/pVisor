@@ -216,16 +216,18 @@ impl Replica {
         &self,
         object: u64,
         changes: &'a mut Changes,
-    ) -> io::Result<Option<&'a mut ReplayFile>> {
+    ) -> io::Result<&'a mut ReplayFile> {
         if let Some(index) = changes.writable.iter().position(|(id, _)| *id == object) {
             let entry = changes.writable.remove(index).unwrap();
             changes.writable.push_back(entry);
-            return Ok(Some(&mut changes.writable.back_mut().unwrap().1));
+            return Ok(&mut changes.writable.back_mut().unwrap().1);
         }
         self.open_object(object, changes)?;
-        let Some(path) = self.stage.tree.file_path(object) else {
-            return Ok(None);
-        };
+        let path = self
+            .stage
+            .tree
+            .file_path(object)
+            .ok_or_else(|| invalid(format!("missing replay path for WAL object {object}")))?;
         let perms = path.symlink_metadata()?.permissions();
         let readonly = perms.mode() & 0o200 == 0;
         if readonly {
@@ -238,7 +240,7 @@ impl Replica {
         if readonly {
             file.set_permissions(perms)?;
         }
-        changes.cache_file(object, file).map(Some)
+        changes.cache_file(object, file)
     }
 
     fn unmark_opaque(&mut self, dir: u64, changes: &mut Changes) -> io::Result<()> {
@@ -287,21 +289,13 @@ impl Replica {
             data,
         } = record.operation()
         {
-            if let Some(file) = self.writable(*object, changes)? {
-                file.write(*offset, data)?;
-            }
-            return Ok(());
+            return self.writable(*object, changes)?.write(*offset, data);
         }
         // Writes to distinct objects commute. Other operations retain their WAL order.
         changes.flush_writes()?;
         match record.operation() {
             Write { .. } | PrivateData { .. } => unreachable!(),
-            Resize { object, size } => {
-                if let Some(file) = self.writable(*object, changes)? {
-                    file.file.set_len(*size)?;
-                }
-                return Ok(());
-            }
+            Resize { object, size } => return self.writable(*object, changes)?.file.set_len(*size),
             DirectoryXattr {
                 directory,
                 name,
@@ -552,6 +546,66 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::write(Operation::Write { object: 3, offset: 0, data: b"after!".to_vec() }, b"after!")]
+    #[case::resize(Operation::Resize { object: 3, size: 3 }, b"bef")]
+    fn missing_materialization_path_rejects_publication(
+        #[case] operation: Operation,
+        #[case] expected_retry: &[u8],
+    ) -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"file".to_vec(),
+                mode: 0o644,
+                owner: None,
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"before".to_vec(),
+            })
+            .unwrap();
+        let window = Arc::new(tempfile::tempfile()?);
+        let stage = |bytes: &[u8]| -> io::Result<u64> {
+            let end = bytes.len() as u64;
+            window.write_all_at(bytes, WAL_HEADER_SIZE as u64)?;
+            window.write_all_at(&end.to_le_bytes(), 0)?;
+            Ok(end)
+        };
+        let first_end = stage(writer.bytes())?;
+        root.commit_batch_with_barrier(&window, first_end, |_| Ok(()))?;
+        let target = root.target.join("file");
+        let inode = target.metadata()?.ino();
+
+        let mut publication = root.cursor.lock().unwrap();
+        let mut spare = publication.take_spare().unwrap();
+        assert!(spare.stage.tree.names.remove(&3).is_some());
+        publication.refresh = Some(thread::spawn(move || Ok(spare)));
+        drop(publication);
+
+        writer.commit(operation).unwrap();
+        let next_end = stage(writer.bytes())?;
+        let error = root
+            .commit_batch_with_barrier(&window, next_end, |_| panic!("failed replay was published"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&target)?, b"before");
+        {
+            let publication = root.cursor.lock().unwrap();
+            assert_eq!(publication.end as u64, first_end);
+            assert_eq!(publication.synced as u64, first_end);
+        }
+
+        root.commit_batch_with_barrier(&window, next_end, |_| Ok(()))?;
+        assert_eq!(fs::read(&target)?, expected_retry);
+        Ok(())
+    }
 
     #[rstest::rstest]
     fn replay_releases_object_indexes_only_after_the_last_name() -> io::Result<()> {

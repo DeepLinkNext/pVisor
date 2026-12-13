@@ -62,7 +62,9 @@ Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日�
 The root WAL is a boot-local protocol between the embedded kernel and host.
 Replay validates and advances past private data frames in order; their bytes
 are retained in the log for guest refaults, not written into the host upper.
-The replay namespace drops objects at their last link.
+The replay namespace drops objects at their last link. A regular write or
+resize without a materialized path rejects the batch and retains the previous
+publication.
 
 ## 设备支持范围
 
