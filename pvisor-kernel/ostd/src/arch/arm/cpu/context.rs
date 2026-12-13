@@ -241,9 +241,9 @@ impl UserContextApiInternal for UserContext {
             crate::task::scheduler::might_preempt();
 
             let guard = crate::irq::disable_local();
-            hooks.pre_user_run(&guard);
+            let finish = hooks.pre_user_run(&guard);
             self.user_context.run(&guard);
-            hooks.post_user_run(&guard);
+            finish(crate::user::UserRunEnd {});
             core::mem::forget(guard);
 
             let trap = CpuTrap::new(self.user_context.trap_num);

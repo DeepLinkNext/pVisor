@@ -1,36 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::RefCell, time::Duration};
 
 use ostd::{
     boot::boot_info,
     cpu::PinCurrentCpu,
-    cpu_local,
+    cpu_local, cpu_local_cell,
     irq::{DisabledLocalIrqGuard, disable_local},
     task::Task,
     timer,
 };
 
-use super::{TimerManager, cpu_time_stats::CpuTimeStatsManager};
+use super::{TimerManager, clocks::ProfClock, cpu_time_stats::CpuTimeStatsManager};
 use crate::{
     fs::cgroupfs::{CpuStatKind, charge_cpu_time},
     process::{Process, posix_thread::AsPosixThread},
-    sched::SchedPolicy,
     thread::AsThread,
 };
 
-#[derive(Clone, Copy)]
 struct Segment {
     start: u64,
-    pending_user: u64,
-    pending_kernel: u64,
-    user: bool,
     has_timers: bool,
     dispatching: bool,
 }
 
+cpu_local_cell! {
+    static USER_NS: u64 = 0;
+    #[cfg(target_arch = "x86_64")]
+    static USER_CYCLES: u64 = 0;
+    static ARM_ON_USER_RETURN: bool = false;
+}
+
 cpu_local! {
-    static CURRENT: Cell<Option<Segment>> = Cell::new(None);
+    static CURRENT: RefCell<Option<Segment>> = RefCell::new(None);
 }
 
 pub(super) fn init() {
@@ -45,31 +47,27 @@ pub(super) fn init() {
     }
 }
 
-#[inline]
-fn account(irq: &DisabledLocalIrqGuard, next_user: Option<bool>) -> Option<Segment> {
-    let now = timer::read_cpu_runtime_ns(irq)?;
-    let state = CURRENT.get_with(irq);
-    let state = state.deref_target();
-    let mut segment = state.get()?;
-    let now = now.max(segment.start);
-    let elapsed = now - segment.start;
-    segment.start = now;
-    if segment.user {
-        segment.pending_user = segment.pending_user.saturating_add(elapsed);
-    } else {
-        segment.pending_kernel = segment.pending_kernel.saturating_add(elapsed);
-    }
-    if let Some(user) = next_user {
-        segment.user = user;
-    }
-    state.set(Some(segment));
-    Some(segment)
-}
-
-fn publish(task: &Task, irq: &DisabledLocalIrqGuard, mut segment: Segment) -> Segment {
-    let user = core::mem::take(&mut segment.pending_user);
-    let kernel = core::mem::take(&mut segment.pending_kernel);
-    CURRENT.get_with(irq).set(Some(segment));
+fn publish(task: &Task, irq: &DisabledLocalIrqGuard) -> Option<bool> {
+    let (user, kernel, has_timers) = {
+        let state = CURRENT.get_with(irq);
+        let mut state = state.borrow_mut();
+        let segment = state.as_mut()?;
+        let user = USER_NS.load();
+        USER_NS.store(0);
+        #[cfg(target_arch = "x86_64")]
+        let (now, user) = {
+            let sample = timer::sample_cpu_runtime(irq).unwrap();
+            let cycles = USER_CYCLES.load();
+            USER_CYCLES.store(0);
+            (sample.nanos(), user + sample.cycles_to_nanos(cycles))
+        };
+        #[cfg(target_arch = "aarch64")]
+        let now = timer::read_cpu_runtime_ns(irq).unwrap();
+        let elapsed = now.saturating_sub(segment.start);
+        segment.start = segment.start.max(now);
+        let user = user.min(elapsed);
+        (user, elapsed - user, segment.has_timers)
+    };
     let stats = CpuTimeStatsManager::singleton();
     for (nanos, is_user) in [(user, true), (kernel, false)] {
         if nanos != 0 {
@@ -77,7 +75,7 @@ fn publish(task: &Task, irq: &DisabledLocalIrqGuard, mut segment: Segment) -> Se
         }
     }
     if let Some(thread) = task.as_posix_thread() {
-        let counter = |clock: &crate::time::clocks::ProfClock| {
+        let counter = |clock: &ProfClock| {
             if user != 0 {
                 clock.user_clock().add_nanos(user);
             }
@@ -96,25 +94,51 @@ fn publish(task: &Task, irq: &DisabledLocalIrqGuard, mut segment: Segment) -> Se
             }
         }
     }
-    segment
+    Some(has_timers)
 }
 
 pub(crate) fn flush() {
     if timer::cpu_runtime_enabled() {
         let irq = disable_local();
-        if let Some(task) = Task::current()
-            && let Some(segment) = account(&irq, None)
-        {
-            publish(&task, &irq, segment);
+        if let Some(task) = Task::current() {
+            publish(&task, &irq);
         }
     }
 }
 
-pub(crate) fn user_boundary(task: &Task, user: bool, irq: &DisabledLocalIrqGuard) {
-    // Preserve the deadline on kernel entry: its APIC IRQ may already be
-    // pending. Check runtime again in the handler before dispatch.
-    if account(irq, Some(user)).is_some_and(|segment| user && segment.has_timers) {
-        rearm(task, irq);
+// A trap completes the interval before any handler can publish or switch tasks.
+#[inline]
+pub(crate) fn begin_user(
+    task: &Task,
+    irq: &DisabledLocalIrqGuard,
+) -> impl FnOnce(ostd::user::UserRunEnd) {
+    // Resume a virtual timer that woke early in kernel mode.
+    if ARM_ON_USER_RETURN.load() {
+        publish(task, irq);
+        rearm(task, irq, false);
+    }
+    #[cfg(target_arch = "x86_64")]
+    let start = timer::sample_cpu_runtime(irq);
+    #[cfg(target_arch = "aarch64")]
+    let start = timer::read_cpu_runtime_ns(irq);
+    move |_end| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(sample) = start {
+            if let Some(cycles) = sample.elapsed_cycles(_end, irq) {
+                USER_CYCLES.add_assign(cycles);
+            } else {
+                let now = timer::read_cpu_runtime_ns(irq).unwrap();
+                USER_NS.add_assign(now.saturating_sub(sample.nanos()));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(start) = start {
+            USER_NS.add_assign(
+                timer::read_cpu_runtime_ns(irq)
+                    .unwrap()
+                    .saturating_sub(start),
+            );
+        }
     }
 }
 
@@ -122,30 +146,29 @@ pub(crate) fn switch_in(task: &Task) {
     if !timer::cpu_runtime_enabled()
         || task
             .as_thread()
-            .is_some_and(|thread| thread.sched_attr().policy() == SchedPolicy::Idle)
+            .is_some_and(|thread| thread.sched_attr().is_idle())
     {
         return;
     }
     let irq = disable_local();
-    CURRENT.get_with(&irq).set(Some(Segment {
+    *CURRENT.get_with(&irq).borrow_mut() = Some(Segment {
         start: timer::read_cpu_runtime_ns(&irq).unwrap(),
-        pending_user: 0,
-        pending_kernel: 0,
-        user: false,
         has_timers: false,
         dispatching: false,
-    }));
-    rearm(task, &irq);
+    });
+    if TimerManager::any_cpu_timers() {
+        rearm(task, &irq, false);
+    }
 }
 
 pub(crate) fn switch_out(task: &Task, irq: &DisabledLocalIrqGuard) {
     if !timer::cpu_runtime_enabled() {
         return;
     }
-    if let Some(segment) = account(irq, None) {
-        publish(task, irq, segment);
-        CURRENT.get_with(irq).set(None);
-        if segment.has_timers {
+    if let Some(has_timers) = publish(task, irq) {
+        CURRENT.get_with(irq).take();
+        if has_timers {
+            ARM_ON_USER_RETURN.store(false);
             timer::set_cpu_runtime_timer(None, irq);
             // The task may not run again. Dispatch timers that became due
             // just before the switch, even if the APIC IRQ is still pending.
@@ -157,17 +180,18 @@ pub(crate) fn switch_out(task: &Task, irq: &DisabledLocalIrqGuard) {
 pub(super) fn rearm_current() {
     let irq = disable_local();
     if let Some(task) = Task::current() {
-        rearm(&task, &irq);
+        publish(&task, &irq);
+        rearm(&task, &irq, false);
     }
 }
 
-fn with_managers(task: &Task, mut f: impl FnMut([&TimerManager; 2])) {
+fn with_managers(task: &Task, mut f: impl FnMut(&ProfClock, [&TimerManager; 2])) {
     let Some(thread) = task.as_posix_thread() else {
         return;
     };
-    f(thread.cpu_timer_managers());
+    f(thread.prof_clock(), thread.cpu_timer_managers());
     if let Some(process) = thread.weak_process().upgrade() {
-        f(process_managers(&process));
+        f(process.prof_clock(), process_managers(&process));
     }
 }
 
@@ -179,37 +203,59 @@ fn process_managers(process: &Process) -> [&TimerManager; 2] {
     ]
 }
 
-fn rearm(task: &Task, irq: &DisabledLocalIrqGuard) {
+fn rearm(task: &Task, irq: &DisabledLocalIrqGuard, after_irq: bool) {
     let state = CURRENT.get_with(irq);
-    let Some(segment) = state.get() else {
-        return;
+    let was_armed = {
+        let state = state.borrow();
+        let Some(segment) = state.as_ref() else {
+            return;
+        };
+        if segment.dispatching {
+            return;
+        }
+        segment.has_timers
     };
-    if segment.dispatching {
-        return;
-    }
-    let mut delay = None;
-    let mut has_timers = false;
-    with_managers(task, |[prof, user]| {
-        let prof = prof.next_delay();
-        let user = user.next_delay();
-        has_timers |= prof.is_some() || user.is_some();
-        delay = delay
-            .into_iter()
-            .chain(prof)
-            .chain(user.filter(|delay| segment.user || *delay == Duration::ZERO))
-            .min();
+    // Use the same published interval for all four queues. Reading their
+    // live clocks separately would republish the task under each heap lock.
+    let mut prof_delay: Option<Duration> = None;
+    let mut user_delay: Option<Duration> = None;
+    with_managers(task, |clock, [prof, user]| {
+        let prof = prof.next_expiration();
+        let user = user.next_expiration();
+        if prof.is_none() && user.is_none() {
+            return;
+        }
+        let user_time = clock.user_clock().accounted_time();
+        if let Some(expiry) = prof {
+            let total = user_time + clock.kernel_clock().accounted_time();
+            let delay = expiry.saturating_sub(total);
+            prof_delay = Some(prof_delay.map_or(delay, |old| old.min(delay)));
+        }
+        if let Some(expiry) = user {
+            let delay = expiry.saturating_sub(user_time);
+            user_delay = Some(user_delay.map_or(delay, |old| old.min(delay)));
+        }
     });
-    // next_delay may account the live segment; preserve the new timestamp.
-    let mut segment = state.get().unwrap();
-    if segment.has_timers || has_timers {
+    let has_timers = prof_delay.is_some() || user_delay.is_some();
+    if was_armed || has_timers {
+        // Kernel time can only postpone virtual expiry. Keep an early
+        // estimate, but don't repeatedly interrupt a long kernel run.
+        let defer_user = after_irq
+            && user_delay
+                .is_some_and(|user| !user.is_zero() && prof_delay.is_none_or(|prof| user < prof));
+        ARM_ON_USER_RETURN.store(defer_user);
+        let delay = if defer_user {
+            prof_delay
+        } else {
+            prof_delay.into_iter().chain(user_delay).min()
+        };
         timer::set_cpu_runtime_timer(delay, irq);
-        segment.has_timers = has_timers;
-        state.set(Some(segment));
+        state.borrow_mut().as_mut().unwrap().has_timers = has_timers;
     }
 }
 
 fn process_due(task: &Task) {
-    with_managers(task, |managers| {
+    with_managers(task, |_, managers| {
         for manager in managers {
             manager.process_expired_timers();
         }
@@ -221,15 +267,11 @@ fn expire() {
     let Some(task) = Task::current() else {
         return;
     };
-    if let Some(segment) = account(&irq, None) {
+    if publish(&task, &irq).is_some() {
         let state = CURRENT.get_with(&irq);
-        let mut segment = publish(&task, &irq, segment);
-        segment.dispatching = true;
-        state.set(Some(segment));
+        state.borrow_mut().as_mut().unwrap().dispatching = true;
         process_due(&task);
-        let mut segment = state.get().unwrap();
-        segment.dispatching = false;
-        state.set(Some(segment));
-        rearm(&task, &irq);
+        state.borrow_mut().as_mut().unwrap().dispatching = false;
+        rearm(&task, &irq, true);
     }
 }

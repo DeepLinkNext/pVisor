@@ -21,7 +21,7 @@
 .code64
 
 .global syscall_return
-syscall_return: # (regs: &mut RawUserContext)
+syscall_return: # (regs: &mut RawUserContext) -> u64
     # save callee-saved registers
     push r15
     push r14
@@ -137,6 +137,14 @@ trap_syscall_entry:
     push rbx
     push rax
 
+    # User RAX/RDX are saved. Sample before restoring the kernel registers.
+    xor eax, eax
+    cmp byte ptr [rip + {SAMPLE_USER_END}], 0
+    je 2f
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+2:
     # restore callee-saved registers
     mov rsp, gs:4           # load kernel rsp <- TSS.sp0
     pop rbx

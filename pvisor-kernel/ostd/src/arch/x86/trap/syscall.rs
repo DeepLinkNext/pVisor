@@ -31,6 +31,7 @@ use crate::{irq::DisabledLocalIrqGuard, mm::PagingConstsTrait};
 
 global_asm!(
     include_str!("syscall.S"),
+    SAMPLE_USER_END = sym crate::arch::timer::CPU_RUNTIME_ENABLED,
     USER_CS = const gdt::USER_CS.0,
     USER_SS = const gdt::USER_SS.0,
     ADDRESS_WIDTH = const crate::arch::mm::PagingConsts::ADDRESS_WIDTH,
@@ -82,11 +83,11 @@ fn configure_msrs_racy() {
 
 unsafe extern "C" {
     unsafe fn syscall_entry();
-    unsafe fn syscall_return(regs: &mut RawUserContext);
+    unsafe fn syscall_return(regs: &mut RawUserContext) -> u64;
 }
 
 impl RawUserContext {
-    /// Goes to user space with the context, and comes back when a trap occurs.
+    /// Runs user space until a trap, returning the entry TSC or zero if not sampled.
     ///
     /// On return, the context will be reset to the status before the trap.
     /// Trap reason and error code will be placed at `trap_num` and `error_code`.
@@ -95,9 +96,9 @@ impl RawUserContext {
     ///
     /// If `trap_num` is `0x100`, it will go user by `sysret` (`rcx` and `r11` are dropped),
     /// otherwise it will use `iret`.
-    pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) {
+    pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) -> u64 {
         // The guard keeps kernel IRQs disabled around the assembly's SWAPGS.
         // The user return restores user flags and the next entry masks IRQs.
-        unsafe { syscall_return(self) };
+        unsafe { syscall_return(self) }
     }
 }

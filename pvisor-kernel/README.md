@@ -406,11 +406,26 @@ Set `PVISOR_DIAG_NATIVE_TIMER_STATS=1` to append one
 periodic rearms, one-shot arms, and writes of zero to disarm. A count-mode
 APIC reports zero. Run the static `tests/wall_deadline.c` probe with
 `timer-stats` in the instrumented guest or `timer-stats-off` in a default
-guest to check the rows around a sleep. Host KVM exit counts require
+guest to check the rows around a sleep. With timer stats enabled on a
+single tickless vCPU, `cpu-timer-switch` checks that 1,024 pipe round
+trips with a profiling timer do not reprogram the APIC on every switch.
+Host KVM exit counts require
 separate host measurements.
 
-The CPU clock samples time at user/kernel transitions and task switches. A CPU-time timer rechecks
-the charged runtime when the APIC fires and rearms if not yet due. KVM
+On single-vCPU x86, each user run starts with a KVM execution-clock
+snapshot. Syscalls, exceptions and interrupts from user space sample the
+ending TSC after saving the user registers and before restoring the kernel
+registers. Periodic and SMP guests skip this read. If the steal version
+is still the same on return, the guest
+accumulates user cycles without converting them to nanoseconds. Otherwise
+it deducts the reported scheduling delay from that run. A switch or clock
+read publishes user time and charges the remainder of total execution
+time to the kernel. If all CPU timer queues are empty, switch-in skips
+the deadline scan. CPU timers and preemption can reuse an earlier APIC
+interrupt while busy. Idle entry recomputes the next required wakeup.
+Kernel time can postpone virtual expiry, so the first estimate survives
+syscalls. An early IRQ rechecks charged runtime and defers the next virtual
+estimate until user return. Profiling clocks advance in both modes. KVM
 steal time does not distinguish time spent in host exit handling or a
 deliberate pause of a busy vCPU; this mode does not provide exact accounting
 for those intervals. HVF includes time spent handling an exit and host descheduling
@@ -422,6 +437,10 @@ to check that a lone busy task no longer sees the periodic tick. Build
 with `contended` while a CPU-bound host process competes on the same logical
 CPU. It verifies that sleeping does not advance thread CPU time, and that
 process and thread CPU timers wait for execution time, not just wall time.
+On x86 it checks RAX and RDX across a syscall and timer interrupt.
+The probe checks unarmed syscall loops before and after timer use and
+cancels a virtual timer while a profiling timer remains armed. It also checks
+virtual expiry across sleep and a syscall loop with both timers active.
 The profiling timer checks total CPU time and compares it with the enclosing
 `getrusage` deltas; the workload does not require a fixed system-time share.
 The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.

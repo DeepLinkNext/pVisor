@@ -379,9 +379,9 @@ impl UserContextApiInternal for UserContext {
                 }
                 continue;
             }
-            hooks.pre_user_run(&guard);
-            self.user_context.run(&guard);
-            hooks.post_user_run(&guard);
+            let finish = hooks.pre_user_run(&guard);
+            let tsc = self.user_context.run(&guard);
+            finish(crate::user::UserRunEnd { tsc });
             core::mem::forget(guard);
 
             if self.user_context.trap_num == SYSCALL_TRAPNUM {

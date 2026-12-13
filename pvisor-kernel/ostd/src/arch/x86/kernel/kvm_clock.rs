@@ -32,8 +32,51 @@ struct StealTime {
 }
 
 pub(in crate::arch) struct RuntimeClock {
-    page: Option<Frame<StealTimePageMeta>>,
+    _page: Option<Frame<StealTimePageMeta>>,
+    address: usize,
     multiplier: u64,
+}
+
+/// Start of an uninterrupted user run on the current vCPU.
+pub struct RuntimeSample {
+    clock: &'static RuntimeClock,
+    version: u32,
+    steal: u64,
+    tsc: u64,
+}
+
+impl RuntimeSample {
+    /// Returns cycles to the matching user trap on this CPU if steal was
+    /// unchanged. On `None`, use a fresh execution-clock reading instead.
+    #[inline]
+    pub fn elapsed_cycles(
+        &self,
+        end: crate::user::UserRunEnd,
+        _irq: &crate::irq::DisabledLocalIrqGuard,
+    ) -> Option<u64> {
+        let ptr = self.clock.address as *const StealTime;
+        if !ptr.is_null() {
+            // SAFETY: The retained frame is live and aligned. The initial
+            // even version and this load bracket both TSC reads.
+            let version = unsafe { read_once(core::ptr::addr_of!((*ptr).version)) };
+            if version != self.version {
+                return None;
+            }
+        }
+        Some(end.tsc.saturating_sub(self.tsc))
+    }
+
+    /// Returns execution nanoseconds at this sample, excluding reported steal.
+    #[inline]
+    pub fn nanos(&self) -> u64 {
+        self.clock.tsc_to_nanos(self.tsc).saturating_sub(self.steal)
+    }
+
+    /// Converts a cycle interval to nanoseconds without steal correction.
+    #[inline]
+    pub fn cycles_to_nanos(&self, cycles: u64) -> u64 {
+        self.clock.tsc_to_nanos(cycles)
+    }
 }
 
 impl RuntimeClock {
@@ -43,7 +86,14 @@ impl RuntimeClock {
             crate::info!("CPU-runtime sampling uses TSC without host scheduling delay correction");
         }
         let multiplier = ((1_000_000_000u128 << 32) / u128::from(crate::arch::tsc_freq())) as u64;
-        Self { page, multiplier }
+        let address = page
+            .as_ref()
+            .map_or(0, |frame| mm::paddr_to_vaddr(frame.paddr()));
+        Self {
+            _page: page,
+            address,
+            multiplier,
+        }
     }
 
     fn setup_steal_page() -> Option<Frame<StealTimePageMeta>> {
@@ -61,11 +111,16 @@ impl RuntimeClock {
     }
 
     #[inline]
-    pub(in crate::arch) fn read_ns(&self) -> u64 {
-        let Some(page) = &self.page else {
-            return self.tsc_to_nanos(crate::arch::read_tsc());
-        };
-        let ptr = mm::paddr_to_vaddr(page.paddr()) as *const StealTime;
+    pub(in crate::arch) fn sample(&'static self) -> RuntimeSample {
+        let ptr = self.address as *const StealTime;
+        if ptr.is_null() {
+            return RuntimeSample {
+                clock: self,
+                version: 0,
+                steal: 0,
+                tsc: crate::arch::read_tsc(),
+            };
+        }
         loop {
             let before: u32;
             let after: u32;
@@ -94,12 +149,18 @@ impl RuntimeClock {
             }
             if before == after && before & 1 == 0 {
                 let tsc = (u64::from(high) << 32) | u64::from(low);
-                return self.tsc_to_nanos(tsc).saturating_sub(steal);
+                return RuntimeSample {
+                    clock: self,
+                    version: before,
+                    steal,
+                    tsc,
+                };
             }
             core::hint::spin_loop();
         }
     }
 
+    #[inline]
     fn tsc_to_nanos(&self, tsc: u64) -> u64 {
         ((u128::from(tsc) * u128::from(self.multiplier)) >> 32) as u64
     }

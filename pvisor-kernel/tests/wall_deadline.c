@@ -120,6 +120,38 @@ static void check_timer_stats(int enabled) {
     printf("TIMER_STATS_OK enabled=%d writes=%" PRIu64 "\n", enabled, after - before);
 }
 
+static void check_cpu_timer_switches(void) {
+    enum { ROUNDS = 1024 };
+    assert(sysconf(_SC_NPROCESSORS_ONLN) == 1);
+    int request[2], reply[2], status;
+    assert(pipe(request) == 0 && pipe(reply) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    unsigned char token = 0;
+    if (child == 0) {
+        assert(close(request[1]) == 0 && close(reply[0]) == 0);
+        for (int i = 0; i < ROUNDS; ++i) {
+            assert(read(request[0], &token, 1) == 1);
+            assert(write(reply[1], &token, 1) == 1);
+        }
+        _exit(0);
+    }
+    assert(close(request[0]) == 0 && close(reply[1]) == 0);
+    const struct itimerval timer = {.it_value = {.tv_sec = 1}};
+    assert(setitimer(ITIMER_PROF, &timer, NULL) == 0);
+    uint64_t before = read_deadline_writes(1);
+    for (int i = 0; i < ROUNDS; ++i) {
+        assert(write(request[1], &token, 1) == 1);
+        assert(read(reply[0], &token, 1) == 1);
+    }
+    uint64_t writes = read_deadline_writes(1) - before;
+    assert(setitimer(ITIMER_PROF, &(struct itimerval){0}, NULL) == 0);
+    assert(close(request[1]) == 0 && close(reply[0]) == 0);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(writes < ROUNDS / 4);
+    printf("CPU_TIMER_SWITCH_OK rounds=%d writes=%" PRIu64 "\n", ROUNDS, writes);
+}
+
 static void check_replacement(clockid_t clock) {
     int blocker = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     int fd = timerfd_create(clock, 0);
@@ -262,6 +294,10 @@ static void check_smp(int deadline_mode) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "cpu-timer-switch") == 0) {
+        check_cpu_timer_switches();
+        return 0;
+    }
     if (strcmp(argv[1], "timer-stats") == 0 || strcmp(argv[1], "timer-stats-off") == 0) {
         check_timer_stats(strcmp(argv[1], "timer-stats") == 0);
         return 0;
