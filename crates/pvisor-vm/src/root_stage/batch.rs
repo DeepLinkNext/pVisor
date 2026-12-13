@@ -310,6 +310,7 @@ impl Replica {
                     remove_xattr(path, &key)?;
                 }
             }
+            SetTimes { object, .. } => self.open_object(*object, changes)?,
             Chmod { object, .. } | SetAttrs { object, .. } => {
                 self.open_object(*object, changes)?;
                 changes.owners.insert(*object);
@@ -400,10 +401,14 @@ impl Replica {
                 Rename {
                     from_directory,
                     to_directory,
+                    whiteout,
                     ..
                 },
                 Outcome::Renamed { object, .. },
             ) => {
+                if let Some(id) = whiteout {
+                    changes.whiteouts.insert(*id);
+                }
                 self.moved(object, *from_directory, *to_directory, changes)?;
             }
             (
@@ -661,6 +666,7 @@ mod tests {
                     to_directory: 2,
                     to: b"alias".to_vec(),
                     replace: true,
+                    whiteout: None,
                 },
                 Operation::PrivateData {
                     data: b"orphan".to_vec(),

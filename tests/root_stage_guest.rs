@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirEntryExt, FileExt, MetadataExt, PermissionsExt},
+        unix::fs::{DirEntryExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     thread,
@@ -12,6 +12,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn futimens(fd: i32, times: *const [i64; 2]) -> i32;
     fn syncfs(fd: i32) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
     -> *mut c_void;
@@ -21,6 +22,7 @@ unsafe extern "C" {
 }
 
 const FAULT_PREFIX: usize = 20 * 1024;
+const SYNC_FLAGS: [i32; 2] = [0o4010000, 0o10000]; // Linux O_SYNC, O_DSYNC
 
 mod root_wal_chaos_guest;
 
@@ -170,6 +172,14 @@ fn async_writeback() -> io::Result<()> {
     fs::write("/prior", b"published")?;
     commit(&root)?;
     wait_for("/work/unavailable")?;
+    for flag in SYNC_FLAGS {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(flag)
+            .open(format!("/sync-{flag}"))?;
+        assert_eq!(file.write(b"sync").unwrap_err().raw_os_error(), Some(2));
+    }
     let mut queued = fs::File::create_new("/queued")?;
     queued.write_all(b"queued")?;
     assert_eq!(queued.sync_all().unwrap_err().raw_os_error(), Some(2));
@@ -240,11 +250,106 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
     Ok(())
 }
 
+fn wal_metadata() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+
+    fs::create_dir("/dest")?;
+    fs::write("/dest/moved", b"target")?;
+    let max = if Path::new("/work/observe").try_exists()? {
+        255
+    } else {
+        251
+    };
+    for size in 251..=max {
+        let name = format!("/{}{}", "界".repeat(83), "x".repeat(size - 249));
+        if size == 251 {
+            fs::remove_file(&name)?;
+        } else {
+            for result in [fs::remove_file(&name), fs::rename(&name, "/dest/moved")] {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(36));
+            }
+            assert_eq!(fs::read(&name)?, b"lower");
+            assert_eq!(fs::read("/dest/moved")?, b"target");
+        }
+    }
+    fs::rename("/rename-source", "/dest/moved")?;
+    assert!(!Path::new("/rename-source").try_exists()?);
+    let file = fs::File::open("/dest/moved")?;
+    let time = UNIX_EPOCH + Duration::new(1700000001, 123456789);
+    file.set_modified(time)?;
+    file.set_times(fs::FileTimes::new().set_accessed(UNIX_EPOCH + Duration::from_secs(123)))?;
+    const NOW: i64 = (1 << 30) - 1;
+    const OMIT: i64 = NOW - 1;
+    let times = [[0, NOW], [0, OMIT]];
+    // SAFETY: two Linux x86_64 timespecs are live through the syscall.
+    assert_eq!(unsafe { futimens(file.as_raw_fd(), times.as_ptr()) }, 0);
+    assert!(file.metadata()?.atime() > 1700000001);
+    assert_eq!(file.metadata()?.modified()?, time);
+    file.sync_data()?;
+    for flag in SYNC_FLAGS {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flag)
+            .open("/sync-source")?;
+        file.write_all_at(b"Upp", 0)?;
+        assert!(file.metadata()?.mtime() > 1700000001);
+    }
+    fs::File::open("/dest")?.sync_all()
+}
+
+fn wal_identity(wal: bool) -> io::Result<()> {
+    use std::os::unix::{fs::chown, process::CommandExt};
+    if wal {
+        fs::create_dir("/identity")?;
+        fs::set_permissions("/identity", fs::Permissions::from_mode(0o777))?;
+        fs::write("/identity/file", b"owned")?;
+        fs::hard_link("/identity/file", "/identity/alias")?;
+        let file = fs::File::open("/identity/file")?;
+        for mode in [0o4755, 0o1755] {
+            assert!(
+                file.set_permissions(fs::Permissions::from_mode(mode))
+                    .is_err()
+            );
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        chown("/identity/file", Some(4567), Some(5678))?;
+        let status = std::process::Command::new("/probe")
+            .arg("identity-child")
+            .uid(1234)
+            .gid(2345)
+            .status()?;
+        assert!(status.success());
+        fs::rename("/identity/link", "/identity/renamed")?;
+        file.sync_all()?;
+    }
+    let link = fs::symlink_metadata("/identity/renamed")?;
+    assert_eq!((link.uid(), link.gid()), (1234, 2345));
+    let alias = fs::metadata("/identity/alias")?;
+    assert_eq!(alias.ino(), fs::metadata("/identity/file")?.ino());
+    assert_eq!(
+        (alias.uid(), alias.gid(), alias.mode() & 0o7777),
+        (4567, 5678, 0o640)
+    );
+    println!("IDENTITY_OK");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-identity") => return wal_identity(wal),
+        Some("identity-child") => {
+            let file = fs::File::open("/identity")?;
+            assert_eq!(
+                file.set_modified(std::time::UNIX_EPOCH)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(1)
+            );
+            return std::os::unix::fs::symlink("file", "/identity/link");
+        }
         Some("wal-quota") => {
             assert!(wal);
             return root_wal_chaos_guest::exhaust_budget();
@@ -280,6 +385,10 @@ fn main() -> io::Result<()> {
     assert_eq!(fs::read("/work/source")?, b"original");
     if Path::new("/work/restart").try_exists()? {
         assert!(!wal);
+        assert!(!Path::new("/rename-source").try_exists()?);
+        assert_eq!(fs::metadata("/dest/moved")?.mtime_nsec(), 123456789);
+        assert_eq!(fs::read("/dest/moved")?, b"source");
+        assert_eq!(fs::read("/sync-source")?, b"Upper");
         let mut expected = fs::read("/copy-original")?;
         expected[65534..65538].copy_from_slice(b"edit");
         assert!(
@@ -299,6 +408,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     assert!(wal, "fresh RNGK root stage did not enable WAL");
+    wal_metadata()?;
     check_wal_tail()?;
     for entry in fs::read_dir("/wide")? {
         let entry = entry?;

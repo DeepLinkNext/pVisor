@@ -45,6 +45,27 @@ pub(super) struct OverlayFs {
 }
 
 impl OverlayFs {
+    pub(super) fn has_wal_upper(&self) -> bool {
+        self.layer_stack
+            .upper_layer()
+            .is_ok_and(|layer| layer.fs().is_wal_stage())
+    }
+
+    pub(super) fn check_whiteout_name(&self, name: &str) -> Result<()> {
+        if self.has_wal_upper() {
+            if name.len() + b".wh.".len() > crate::fs::utils::NAME_MAX {
+                return_errno!(Errno::ENAMETOOLONG);
+            }
+            if matches!(
+                name,
+                ".pvisor-root-metadata" | ".pvisor-socket-metadata" | ".wh..opq"
+            ) {
+                return_errno!(Errno::EINVAL);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the upper and workdir this mount holds in use; only a mount given both has one.
     pub(super) fn upper_workdir_inuse(&self) -> &UpperWorkdirInuse {
         self.upper_workdir_inuse

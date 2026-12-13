@@ -631,13 +631,24 @@ sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
 keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
 host acknowledgement.
 
-On an RNGK WAL root, `fsync`, `fdatasync` and `syncfs` wait for publication of
-the ordered prefix and the host backing-filesystem barrier. PID 1 uses the
-same barrier before reporting completion. If the host cannot publish the upper,
-the error reaches the caller; staging can still proceed and another sync can
-retry. A failed final barrier fails container completion. This only covers
-published data, not recovery of unpublished guest WAL.
+On an RNGK WAL root, `fsync` and `fdatasync` on WAL-backed files and directories
+wait for the ordered prefix and the host backing-filesystem barrier. A lower-only
+handle does not flush unrelated upper writes. `syncfs` on the merged mount and
+PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
+writes wait for the same barrier after releasing the stage and reservation locks.
 
+Publication failure leaves the prior upper in place. Barrier failure after
+exchange leaves the new upper visible but unacknowledged; retrying the same
+prefix retries the barrier without another exchange. A failed write sync does
+not roll back staged bytes. A failed final sync fails container completion.
+Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
+worker. An unconfirmed transport request instead stalls the generation; its
+DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
+
+WAL ABI 5 carries file/directory timestamps, symlink ownership and compound
+rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
+Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
+fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
 An incompatible embedded bundle uses the ordinary root rather than attempting
 WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling

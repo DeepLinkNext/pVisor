@@ -305,6 +305,55 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn whiteout_rename_preserves_times_and_publishes_both_names_together() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"old".to_vec(),
+                mode: 0o644,
+                owner: None,
+            })
+            .unwrap();
+        writer
+            .commit(Operation::SetTimes {
+                object: 3,
+                atime: Duration::new(123, 456),
+                mtime: Duration::new(789, 123),
+            })
+            .unwrap();
+        let first = writer.bytes().len();
+        writer
+            .commit(Operation::Rename {
+                from_directory: 2,
+                from: b"old".to_vec(),
+                to_directory: 2,
+                to: b"new".to_vec(),
+                replace: true,
+                whiteout: Some(4),
+            })
+            .unwrap();
+        let end = writer.bytes().len();
+        window.write_all_at(writer.bytes(), WAL_HEADER_SIZE as u64)?;
+        let publish = |n: usize| {
+            window.write_all_at(&(n as u64).to_le_bytes(), 0)?;
+            root.commit_batch_with_barrier(&window, end as u64, |_| Ok(()))
+        };
+        publish(first)?;
+        assert!(publish(end - 1).is_err());
+        assert!(root.target.join("old").is_file());
+        assert!(!root.target.join("new").exists());
+        publish(end)?;
+        assert!(root.target.join(".wh.old").is_file());
+        assert!(!root.target.join("old").exists());
+        let attrs = root.target.join("new").metadata()?;
+        assert_eq!((attrs.atime(), attrs.atime_nsec()), (123, 456));
+        assert_eq!((attrs.mtime(), attrs.mtime_nsec()), (789, 123));
+        Ok(())
+    }
+
+    #[rstest::rstest]
     fn a_failed_durability_barrier_is_retried_without_exchanging_again() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
         writer
@@ -428,6 +477,7 @@ mod tests {
                 to_directory: 2,
                 to: b"new".to_vec(),
                 replace: false,
+                whiteout: None,
             })
             .unwrap();
         let end = writer.bytes().len();
@@ -683,6 +733,7 @@ mod tests {
                 to_directory: 2,
                 to: b"target".to_vec(),
                 replace: true,
+                whiteout: None,
             },
             Operation::Resize {
                 object: old,
@@ -971,6 +1022,7 @@ mod tests {
                     to_directory: to,
                     to: b"dir".to_vec(),
                     replace: false,
+                    whiteout: None,
                 })
                 .unwrap();
             publish(writer.bytes())?;

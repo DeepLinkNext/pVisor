@@ -23,6 +23,11 @@ pub(crate) trait FileSystem: Any + Sync + Send {
         false
     }
 
+    /// Whether this is the private WAL backing mount, not the merged view.
+    fn is_wal_stage(&self) -> bool {
+        false
+    }
+
     /// Syncs the file system.
     fn sync(&self) -> Result<()>;
 

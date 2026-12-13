@@ -6,6 +6,7 @@ use aster_fuse::{
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use io_util::batch::IoBatch;
 use ostd::mm::io::util::HasVmReaderWriter;
 
@@ -634,6 +635,7 @@ impl WalStage {
         node: WalNode,
     ) -> Result<Arc<dyn Inode>> {
         let directory = self.directory(parent)?.id;
+        self.check_entry_name(name)?;
         let thread = current_thread!();
         let credentials = thread
             .as_posix_thread()
@@ -650,6 +652,9 @@ impl WalStage {
         let (mode, operation) = match &node {
             WalNode::Whiteout => (InodeMode::empty(), Operation::Whiteout { directory, name }),
             WalNode::Directory => {
+                if mode.bits() & !0o3777 != 0 {
+                    return_errno!(Errno::EOPNOTSUPP);
+                }
                 let mode = InodeMode::from_bits_truncate(mode.bits() & 0o3777)
                     | (parent_attrs.mode & InodeMode::S_ISGID);
                 (
@@ -663,7 +668,9 @@ impl WalStage {
                 )
             }
             WalNode::File(_) => {
-                let mode = InodeMode::from_bits_truncate(mode.bits() & 0o777);
+                if mode.bits() & !0o777 != 0 {
+                    return_errno!(Errno::EOPNOTSUPP);
+                }
                 (
                     mode,
                     Operation::Create {
@@ -687,6 +694,7 @@ impl WalStage {
                         directory,
                         name,
                         target: target.clone(),
+                        owner: (owner.into(), group.into()),
                     },
                 )
             }
@@ -694,6 +702,20 @@ impl WalStage {
         let Outcome::Created(object) = self.commit(operation)? else {
             unreachable!()
         };
+        Ok(self.install_node(fs, parent, mode, node, object, owner, group))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_node(
+        &mut self,
+        fs: &Arc<VirtioFs>,
+        parent: u64,
+        mode: InodeMode,
+        node: WalNode,
+        object: u64,
+        owner: Uid,
+        group: Gid,
+    ) -> Arc<dyn Inode> {
         let ino = LOCAL_INO | object;
         let mut attrs = match &node {
             WalNode::Whiteout => {
@@ -732,7 +754,7 @@ impl WalStage {
         self.metadata.insert(inode.ino(), attrs);
         self.objects.insert(object, inode.clone());
         self.touch_directory(parent);
-        Ok(inode)
+        inode
     }
 
     pub(super) fn write(
@@ -921,7 +943,15 @@ impl WalStage {
         Ok(emitted)
     }
 
+    fn check_entry_name(&self, name: &str) -> Result<()> {
+        if self.writer.view().reserved_name(name.as_bytes()) {
+            return_errno!(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
     pub(super) fn link(&mut self, parent: u64, name: &str, source: &Arc<dyn Inode>) -> Result<()> {
+        self.check_entry_name(name)?;
         if source.type_() == InodeType::Dir {
             return_errno!(Errno::EPERM);
         }
@@ -977,6 +1007,34 @@ impl WalStage {
                 .map(|(id, _)| *id)
                 .ok_or_else(|| Error::new(Errno::ENOENT))?
         })
+    }
+
+    pub(super) fn set_times(
+        &mut self,
+        ino: u64,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        let attrs = self.metadata(ino)?;
+        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let atime = atime.unwrap_or(attrs.last_access_at);
+        let mtime = mtime.unwrap_or(attrs.last_modify_at);
+        if attrs.nr_hard_links != 0 {
+            self.commit(Operation::SetTimes {
+                object: self.object_id(ino)?,
+                atime,
+                mtime,
+            })?;
+        }
+        self.edit_metadata(ino, |attrs| {
+            attrs.last_access_at = atime;
+            attrs.last_modify_at = mtime;
+            attrs.last_meta_change_at = ctime;
+        });
+        Ok(())
     }
 
     pub(super) fn chown(&mut self, ino: u64, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
@@ -1100,8 +1158,10 @@ impl WalStage {
         let from_directory = self.directory(from_parent)?.id;
         let to_directory = self.directory(to_parent)?.id;
         let from = from.as_bytes().to_vec();
+        self.check_entry_name(to)?;
         let to = to.as_bytes().to_vec();
         let exchanged = mode == RenameMode::Exchange;
+        let whiteout = (mode == RenameMode::Whiteout).then(|| self.writer.view().next_object());
         let op = if exchanged {
             Operation::Exchange {
                 from_directory,
@@ -1115,12 +1175,25 @@ impl WalStage {
                 from,
                 to_directory,
                 to,
-                replace: mode == RenameMode::Replace,
+                replace: mode != RenameMode::NoReplace,
+                whiteout,
             }
         };
         let outcome = self.commit(op)?;
         if let Outcome::Renamed { object, replaced } = outcome {
-            self.touch_directory(from_parent);
+            if let Some(id) = whiteout {
+                self.install_node(
+                    fs,
+                    from_parent,
+                    InodeMode::empty(),
+                    WalNode::Whiteout,
+                    id,
+                    Uid::new(0),
+                    Gid::new(0),
+                );
+            } else {
+                self.touch_directory(from_parent);
+            }
             if to_parent != from_parent {
                 self.touch_directory(to_parent);
             }

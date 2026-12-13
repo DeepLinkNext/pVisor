@@ -18,6 +18,9 @@ def setup(root, guest):
         (tree / sub / "last").write_bytes(b"image")
     for number in range(300):
         (tree / "wide" / f"entry-{number:03}").write_text(str(number))
+    (tree / ("界" * 83 + "xx")).write_bytes(b"lower")
+    (tree / "rename-source").write_bytes(b"source")
+    (tree / "sync-source").write_bytes(b"lower")
     data = bytes(range(251)) * 523
     (tree / "copy-original").write_bytes(data)
     (tree / "copy-target").write_bytes(data)
@@ -28,6 +31,10 @@ def setup(root, guest):
 
 
 def verify(root, upper, volume):
+    assert (upper / ".wh.rename-source").is_file()
+    assert (upper / (".wh." + "界" * 83 + "xx")).is_file()
+    assert (upper / "dest/moved").stat().st_mtime_ns == 1700000001123456789
+    assert (upper / "sync-source").read_bytes() == b"Upper"
     original = (root / "context/tree/copy-original").read_bytes()
     expected = bytearray(original)
     expected[65534:65538] = b"edit"
@@ -155,6 +162,10 @@ def docker(root, binary):
     assert "RESTART_OK" in cli("start", "-a", "verify")
     assert (root / "repo/source").read_bytes() == b"original"
     assert not (root / "repo/volume-only").exists()
+    assert "IDENTITY_OK" in cli(
+        "run", "--name", "identity", "--network", "none", "wal:local", "wal-identity"
+    )
+    assert "IDENTITY_OK" in cli("start", "-a", "identity")
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
     assert "WAL_QUOTA_OK" in cli(
@@ -202,6 +213,8 @@ def docker(root, binary):
 
 def verify_wave(upper, seed, wave):
     folder = upper / "chaos"
+    assert (upper / ".wh.rename-source").is_file()
+    assert (folder / "moved").read_bytes() == b"source"
     for worker in range(4):
         size, block = 1024 * 1024, 4096
 
@@ -341,6 +354,8 @@ def chaos(root, binary, seed, rounds, waves):
 
 
 def executor(root, binary):
+    for size in range(252, 256):
+        (root / "context/tree" / ("界" * 83 + "x" * (size - 249))).write_bytes(b"lower")
     tmp = root / "tmp"
     tmp.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(tmp))

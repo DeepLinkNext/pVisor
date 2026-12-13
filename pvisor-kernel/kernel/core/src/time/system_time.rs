@@ -16,7 +16,15 @@ pub(crate) static START_TIME: Once<SystemTime> = Once::new();
 pub(super) static START_TIME_AS_DURATION: Once<Duration> = Once::new();
 
 pub(super) fn init() {
-    let start_time = convert_system_time(read_start_time()).unwrap();
+    // The VMM supplies the launch epoch on WAL boots without a physical RTC.
+    let start_time = ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .find_map(|arg| arg.strip_prefix("pvisor_epoch_ns="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|ns| SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ns)))
+        .unwrap_or_else(|| convert_system_time(read_start_time()).unwrap());
     START_TIME_AS_DURATION
         .call_once(|| start_time.duration_since(&SystemTime::UNIX_EPOCH).unwrap());
     START_TIME.call_once(|| start_time);

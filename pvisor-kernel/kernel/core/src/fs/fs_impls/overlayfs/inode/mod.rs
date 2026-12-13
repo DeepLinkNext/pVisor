@@ -407,6 +407,19 @@ impl Inode for OverlayInode {
         self.set_ctime_impl(self_dentry, time)
     }
 
+    fn set_times(
+        &self,
+        dentry: &Dentry,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        let upper = self.writable_real_object(dentry)?;
+        upper
+            .real_inode()
+            .set_times(upper.dentry(), atime, mtime, ctime)
+    }
+
     fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
         self.get_xattr_impl(name, value_writer)
     }

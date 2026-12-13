@@ -904,16 +904,30 @@ impl Path {
         self.inode().set_ownership(&self.dentry, uid, gid)
     }
 
-    pub(crate) fn set_atime(&self, time: Duration) {
-        self.inode().set_atime(&self.dentry, time)
-    }
-
-    pub(crate) fn set_mtime(&self, time: Duration) {
-        self.inode().set_mtime(&self.dentry, time)
-    }
-
-    pub(crate) fn set_ctime(&self, time: Duration) {
-        self.inode().set_ctime(&self.dentry, time)
+    pub(crate) fn set_times(
+        &self,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        now: Duration,
+        both_now: bool,
+    ) -> Result<()> {
+        self.check_mount_writable()?;
+        let thread = current_thread!();
+        let posix = thread.as_posix_thread().ok_or(Errno::EPERM)?;
+        if posix.credentials().fsuid() != self.owner()?
+            && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                UserNamespace::get_init_singleton().as_ref(),
+                posix,
+                CapSet::FOWNER,
+            ))
+            .is_err()
+        {
+            if !both_now {
+                return_errno!(Errno::EPERM);
+            }
+            self.inode().check_permission(Permission::MAY_WRITE)?;
+        }
+        self.inode().set_times(&self.dentry, atime, mtime, now)
     }
 
     /// Resizes the file.

@@ -500,6 +500,24 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Sets the inode's metadata-change time.
     fn set_ctime(&self, self_dentry: &Dentry, time: Duration);
 
+    /// Set requested timestamps together. `None` preserves that field.
+    fn set_times(
+        &self,
+        dentry: &Dentry,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        if let Some(time) = atime {
+            self.set_atime(dentry, time);
+        }
+        if let Some(time) = mtime {
+            self.set_mtime(dentry, time);
+        }
+        self.set_ctime(dentry, ctime);
+        Ok(())
+    }
+
     /// Returns the inode's page cache, if it has one.
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         None
@@ -953,6 +971,8 @@ pub(crate) enum FallocMode {
 /// The behavior of rename operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RenameMode {
+    /// Internal WAL rename that leaves a whiteout at the old name in the same frame.
+    Whiteout,
     /// Replaces the destination if it already exists.
     Replace,
     /// Fails with `EEXIST` if the destination already exists.

@@ -210,6 +210,18 @@ impl VirtioFs {
         wal.journal.wait(wal.journal.submit())
     }
 
+    pub(super) fn finish_wal_write(
+        &self,
+        count: usize,
+        flags: crate::fs::file::StatusFlags,
+    ) -> Result<usize> {
+        use crate::fs::file::StatusFlags;
+        if count != 0 && flags.intersects(StatusFlags::O_SYNC | StatusFlags::O_DSYNC) {
+            self.sync_wal()?;
+        }
+        Ok(count)
+    }
+
     pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
         self.wal.get().map(|wal| &wal.stage)
     }
@@ -324,6 +336,10 @@ impl FileSystem for VirtioFs {
 
     fn has_stable_namespace(&self) -> bool {
         self.stable_lower
+    }
+
+    fn is_wal_stage(&self) -> bool {
+        self.wal.get().is_some()
     }
 
     fn sync(&self) -> Result<()> {

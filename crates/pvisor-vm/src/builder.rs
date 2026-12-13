@@ -650,9 +650,13 @@ impl<B: Backend> Builder<B> {
             use std::fmt::Write as _;
             let prolog = command.prolog.get_or_insert_with(String::new);
             let (baseline, generation) = wal.stage.session_ids();
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?;
             write!(
                 prolog,
-                " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint"
+                " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint pvisor_epoch_ns={}",
+                epoch.as_nanos()
             )
             .unwrap();
             if let Some(image) = &wal.image {

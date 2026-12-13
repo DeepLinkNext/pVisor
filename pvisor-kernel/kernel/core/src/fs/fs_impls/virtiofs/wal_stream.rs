@@ -253,10 +253,8 @@ impl Journal {
         }
         match self.progress.wait_until_or_timeout(ready, &STALL_TIMEOUT) {
             Ok(result) => result,
-            Err(_) => {
-                self.mark_stalled();
-                Err(Errno::ETIMEDOUT.into())
-            }
+            // A queued caller owns no DMA. Only wal_io can declare the transport stalled.
+            Err(_) => Err(Errno::ETIMEDOUT.into()),
         }
     }
 

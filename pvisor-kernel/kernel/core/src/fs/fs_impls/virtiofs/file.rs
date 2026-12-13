@@ -167,19 +167,19 @@ impl FileOps for VirtioFsFile {
         let fh = self.open_handle.fh();
         let fs = self.inode.fs_ref();
         if let Some(stage) = fs.wal_stage() {
-            if status_flags
-                .intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC)
-            {
+            if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
             let mut reservation = fs.reserve_wal_write(reader.remain())?;
-            return stage.lock().write_baseline(
+            let count = stage.lock().write_baseline(
                 &self.inode,
                 offset,
                 status_flags.contains(StatusFlags::O_APPEND),
                 reader,
                 reservation.as_mut(),
-            );
+            )?;
+            drop(reservation);
+            return fs.finish_wal_write(count, status_flags);
         }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
