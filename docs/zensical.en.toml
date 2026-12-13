@@ -129,6 +129,7 @@ nav = [
     ] },
     { "VM and virtual devices" = [
       { "Execution, devices and consistency" = "design/vm-runtime.md" },
+      { "From tickless to an event-driven agent runtime" = "design/tickless.md" },
       { "Isolation mechanisms and limits" = "design/isolation.md" },
     ] },
     { "Memory subsystem" = [

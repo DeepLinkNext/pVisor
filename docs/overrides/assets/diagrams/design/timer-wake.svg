@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="432" viewBox="0 0 960 432" role="img" aria-labelledby="title desc">
+  <title id="title">128 VMs · 10 ms period · 600 cycles per condition</title>
+  <desc id="desc">Mean application returns per fixed 1 ms bin. Aligned deadlines at 5 ms peak at 53.22 returns in the 6–7 ms bin. Staggered deadlines give about 12 to 13 returns in each bin.</desc>
+  <style>
+    text {font: 17px system-ui,sans-serif;fill:#e9eef8}
+    .tick {fill:#a8cefa;font-size:15px}
+    .value {fill:#ffd096;font-weight:600}
+    .grid {stroke:#36506d;stroke-width:1}
+  </style>
+  <rect width="960" height="432" rx="14" fill="#0d1b30"/>
+  <text x="32" y="36" style="font-size:20px;font-weight:600">128 VMs · 10 ms · 600 轮 / cycles</text>
+  <rect x="492" y="21" width="18" height="16" fill="#ffbf70"/>
+  <text x="520" y="36">同相 / Aligned</text>
+  <rect x="706" y="21" width="18" height="16" fill="#5ad5c4"/>
+  <text x="734" y="36">错相 / Staggered</text>
+  <text x="32" y="72" class="tick">平均返回次数 / Mean returns per 1 ms</text>
+  <rect x="70" y="98" width="850" height="240" fill="#142840"/>
+  <path class="grid" d="M70 98H920 M70 138H920 M70 178H920 M70 218H920 M70 258H920 M70 298H920 M70 338H920"/>
+  <g text-anchor="end">
+    <text class="tick" x="56" y="104">60</text><text class="tick" x="56" y="144">50</text>
+    <text class="tick" x="56" y="184">40</text><text class="tick" x="56" y="224">30</text>
+    <text class="tick" x="56" y="264">20</text><text class="tick" x="56" y="304">10</text>
+    <text class="tick" x="56" y="344">0</text>
+  </g>
+  <path stroke="#ffbf70" stroke-dasharray="5 4" d="M495 88V338"/>
+  <text x="482" y="121" text-anchor="end" class="value">同相截止 / Aligned deadline</text>
+  <g transform="translate(0 338) scale(1 -4)" fill="#ffbf70" id="aligned">
+    <rect x="84" width="26" height="0.087"/><rect x="169" width="26" height="0"/>
+    <rect x="254" width="26" height="0"/><rect x="339" width="26" height="0"/>
+    <rect x="424" width="26" height="0"/><rect x="509" width="26" height="38.322"/>
+    <rect x="594" width="26" height="53.223"/><rect x="679" width="26" height="28.203"/>
+    <rect x="764" width="26" height="6.36"/><rect x="849" width="26" height="1.805"/>
+  </g>
+  <g transform="translate(0 338) scale(1 -4)" fill="#5ad5c4" id="staggered">
+    <rect x="115" width="26" height="12.985"/><rect x="200" width="26" height="13.003"/>
+    <rect x="285" width="26" height="12.015"/><rect x="370" width="26" height="12.997"/>
+    <rect x="455" width="26" height="13"/><rect x="540" width="26" height="12.995"/>
+    <rect x="625" width="26" height="12.995"/><rect x="710" width="26" height="12.025"/>
+    <rect x="795" width="26" height="12.987"/><rect x="880" width="26" height="12.998"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="522" y="175" class="value">38.32</text><text x="607" y="116" class="value">53.22</text>
+    <text x="692" y="216" class="value">28.20</text>
+    <text x="70" y="365">0</text><text x="155" y="365">1</text><text x="240" y="365">2</text>
+    <text x="325" y="365">3</text><text x="410" y="365">4</text><text x="495" y="365" class="value">5</text>
+    <text x="580" y="365">6</text><text x="665" y="365">7</text><text x="750" y="365">8</text>
+    <text x="835" y="365">9</text><text x="920" y="365">10</text>
+    <text x="495" y="406">周期内时间 / Time within period (ms)</text>
+  </g>
+</svg>

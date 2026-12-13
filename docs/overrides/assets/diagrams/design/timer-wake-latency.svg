@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="456" viewBox="0 0 960 456" role="img" aria-labelledby="title desc">
+  <title id="title">定时等待晚到时间 / P95 timer lateness</title>
+  <desc id="desc">Each guest requests one wake every 10 ms. At 32, 64 and 128 VMs, aligned P95 lateness is 1,265, 2,108 and 3,241 microseconds, compared to 90, 79 and 82 microseconds staggered. Lines break between batches.</desc>
+  <style>
+    text {font:18px system-ui,sans-serif;fill:#e9eef8}
+    .axis {font-size:16px;fill:#a8cefa}
+    .grid {stroke:#36506d;stroke-width:1}
+    .sync,.spread {fill:none;stroke-width:3.5;stroke-linejoin:round}
+    .sync {stroke:#ffbf70;marker-start:url(#square);marker-mid:url(#square);marker-end:url(#square)}
+    .spread {stroke:#5ad5c4;marker-start:url(#dot);marker-mid:url(#dot);marker-end:url(#dot)}
+    .warm {fill:#ffce8d;font-weight:600}
+    .cool {fill:#77e2d5;font-weight:600}
+  </style>
+  <defs>
+    <marker id="square" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="6" refY="6">
+      <rect x="1" y="1" width="10" height="10" fill="#ffbf70"/>
+    </marker>
+    <marker id="dot" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="6" refY="6">
+      <circle cx="6" cy="6" r="5.5" fill="#5ad5c4"/>
+    </marker>
+  </defs>
+  <rect width="960" height="456" rx="14" fill="#0d1b30"/>
+  <text x="30" y="36" style="font-size:21px;font-weight:600">唤醒晚到 / P95 timer lateness</text>
+  <rect x="499" y="22" width="12" height="12" fill="#ffbf70"/>
+  <text x="522" y="35">同相 / Aligned</text>
+  <circle cx="714" cy="28" r="6" fill="#5ad5c4"/>
+  <text x="729" y="35">错相 / Staggered</text>
+  <text x="30" y="70" class="axis">P95 (µs) · 等待周期 / Period: 10 ms</text>
+  <rect x="92" y="84" width="828" height="280" fill="#142840"/>
+  <path class="grid" d="M92 124H920 M92 204H920 M92 284H920 M92 364H920"/>
+  <path stroke="#839db9" stroke-dasharray="5 5" d="M607 84V364"/>
+  <g text-anchor="end">
+    <text x="78" y="130" class="axis">3,000</text><text x="78" y="210" class="axis">2,000</text>
+    <text x="78" y="290" class="axis">1,000</text><text x="78" y="370" class="axis">0</text>
+  </g>
+  <polyline class="sync" points="112,326.96 222,346.88 332,326.40 442,321.92 552,306.24"/>
+  <polyline class="sync" points="662,262.80 772,195.36 882,104.72"/>
+  <polyline class="spread" points="112,327.92 222,328.24 332,354.88 442,355.44 552,355.52"/>
+  <polyline class="spread" points="662,356.80 772,357.68 882,357.44"/>
+  <g text-anchor="middle">
+    <text x="552" y="275" class="warm">722</text><text x="662" y="244" class="warm">1,265</text>
+    <text x="752" y="176" class="warm">2,108</text><text x="831" y="111" class="warm">3,241</text>
+    <text x="552" y="339" class="cool">106</text><text x="662" y="339" class="cool">90</text>
+    <text x="772" y="339" class="cool">79</text><text x="882" y="339" class="cool">82</text>
+    <text x="112" y="393">1</text><text x="222" y="393">2</text><text x="332" y="393">4</text>
+    <text x="442" y="393">8</text><text x="552" y="393">16</text><text x="662" y="393">32</text>
+    <text x="772" y="393">64</text><text x="882" y="393">128</text>
+    <text x="500" y="433">虚拟机数量 / VMs</text>
+  </g>
+</svg>
