@@ -6,6 +6,9 @@ directory. No kernel repository is cloned or downloaded during a build.
 The pVisor VMM, virtio-MMIO devices, virtio-fs root filesystem and guest
 supervisor remain the execution architecture. Linux remains the default.
 
+The [rootfs WAL roadmap](WAL-ROADMAP.md) covers correctness, data ownership,
+publication and recovery in four phases.
+
 ## Source layout
 
 - `kernel/`: kernel assembler, syscall/VFS/process implementation and selected drivers.
