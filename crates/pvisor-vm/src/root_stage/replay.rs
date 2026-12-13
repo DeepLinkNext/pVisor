@@ -557,29 +557,40 @@ impl StageTree {
     }
 }
 
+const REPLAY_BUFFER: usize = 64 * 1024;
+const _: () = assert!(model::wire::MAX_FRAME <= REPLAY_BUFFER);
+
 fn read_frames(
     cursor: &mut usize,
     end: usize,
     mut read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     mut apply: impl FnMut(&[u8], usize) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut frame = Vec::new();
+    let mut buffer = vec![0; REPLAY_BUFFER.min(end.saturating_sub(*cursor))];
+    let mut carried = 0;
     while *cursor < end {
         if end - *cursor < 8 {
             return Err(invalid("incomplete WAL header"));
         }
-        let offset = *cursor;
-        let mut head = [0; 8];
-        read(&mut head, offset)?;
-        let length = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-        if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
-            return Err(invalid("invalid published frame length"));
+        let size = buffer.len().min(end - *cursor);
+        read(&mut buffer[carried..size], *cursor + carried)?;
+        let mut consumed = 0;
+        while size - consumed >= 8 {
+            let bytes = &buffer[consumed..size];
+            let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
+                return Err(invalid("invalid published frame length"));
+            }
+            if length > bytes.len() {
+                break;
+            }
+            apply(&bytes[..length], *cursor + length)?;
+            *cursor += length;
+            consumed += length;
         }
-        frame.resize(length, 0);
-        frame[..8].copy_from_slice(&head);
-        read(&mut frame[8..], offset + 8)?;
-        apply(&frame, offset + length)?;
-        *cursor += length;
+        // Only a split header or payload survives the next refill.
+        carried = size - consumed;
+        buffer.copy_within(consumed..size, 0);
     }
     Ok(())
 }

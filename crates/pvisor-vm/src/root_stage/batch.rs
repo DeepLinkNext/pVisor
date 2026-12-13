@@ -583,9 +583,9 @@ mod tests {
         let inode = target.metadata()?.ino();
 
         let mut publication = root.cursor.lock().unwrap();
-        let mut spare = publication.take_spare().unwrap();
+        let mut spare = publication.wait_for_spare(REFRESH_TIMEOUT)?.unwrap();
         assert!(spare.stage.tree.names.remove(&3).is_some());
-        publication.refresh = Some(thread::spawn(move || Ok(spare)));
+        publication.refresh = Some(spawn_refresh(move || Ok(spare))?);
         drop(publication);
 
         writer.commit(operation).unwrap();

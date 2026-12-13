@@ -8,9 +8,9 @@ mod batch;
 use batch::Replica;
 use std::{
     os::fd::AsRawFd,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
@@ -50,37 +50,44 @@ struct Publication {
     synced: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
-    refresh: Option<thread::JoinHandle<io::Result<Replica>>>,
+    refresh: Option<mpsc::Receiver<io::Result<Replica>>>,
+}
+
+fn spawn_refresh(
+    refresh: impl FnOnce() -> io::Result<Replica> + Send + 'static,
+) -> io::Result<mpsc::Receiver<io::Result<Replica>>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("root-wal-refresh".into())
+        .spawn(move || {
+            // Release the mapped prefix before the next publisher calls Arc::make_mut.
+            let result = refresh();
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
 }
 
 impl Publication {
-    fn take_spare(&mut self) -> Option<Replica> {
-        match self.refresh.take()?.join() {
+    fn wait_for_spare(&mut self, timeout: Duration) -> io::Result<Option<Replica>> {
+        let Some(receiver) = &self.refresh else {
+            return Ok(None);
+        };
+        let spare = match receiver.recv_timeout(timeout) {
             Ok(Ok(spare)) => Some(spare),
             Ok(Err(err)) => {
                 log::warn!("root WAL refresh failed: {err}");
                 None
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 log::warn!("root WAL refresh thread panicked");
                 None
             }
-        }
-    }
-
-    fn wait_for_spare(&mut self, deadline: Instant) -> io::Result<Option<Replica>> {
-        while self
-            .refresh
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-        {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
-            thread::sleep(remaining.min(Duration::from_millis(1)));
-        }
-        Ok(self.take_spare())
+        };
+        self.refresh = None;
+        Ok(spare)
     }
 }
 
@@ -159,10 +166,7 @@ impl RootStage {
 
     pub(crate) fn cleanup(&self) {
         let mut publication = self.cursor.lock().unwrap();
-        if publication
-            .wait_for_spare(Instant::now() + REFRESH_TIMEOUT)
-            .is_err()
-        {
+        if publication.wait_for_spare(REFRESH_TIMEOUT).is_err() {
             // The refresh worker still owns a reference to the private scratch.
             return;
         }
@@ -204,7 +208,7 @@ impl RootStage {
     }
 
     fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
-        let mut candidate = match last.wait_for_spare(Instant::now() + REFRESH_TIMEOUT)? {
+        let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
             None => Replica::new(&self.template)?,
         };
@@ -228,19 +232,17 @@ impl RootStage {
         let template = Arc::clone(&self.template);
         let mapped = Arc::clone(&last.mapped);
         let window = Arc::clone(window);
-        let refresh = thread::Builder::new()
-            .name("root-wal-refresh".into())
-            .spawn(move || {
-                let mut spare = match retired {
-                    Some(spare) => {
-                        exchange(&retired_slot, &spare.upper())?;
-                        spare
-                    }
-                    None => Replica::new(&template)?,
-                };
-                spare.apply_batch(end, end, &mapped, &window)?;
-                Ok(spare)
-            });
+        let refresh = spawn_refresh(move || {
+            let mut spare = match retired {
+                Some(spare) => {
+                    exchange(&retired_slot, &spare.upper())?;
+                    spare
+                }
+                None => Replica::new(&template)?,
+            };
+            spare.apply_batch(end, end, &mapped, &window)?;
+            Ok(spare)
+        });
         match refresh {
             Ok(worker) => last.refresh = Some(worker),
             Err(err) => {
@@ -336,22 +338,45 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn refresh_deadline_keeps_the_worker_available_for_retry() {
-        let (release, gate) = std::sync::mpsc::channel();
+    fn refresh_deadline_keeps_the_worker_available_for_retry() -> io::Result<()> {
+        let (release, gate) = mpsc::channel();
         let mut publication = Publication {
-            refresh: Some(thread::spawn(move || {
+            refresh: Some(spawn_refresh(move || {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 Err(io::Error::from_raw_os_error(libc::EIO))
-            })),
+            })?),
             ..Default::default()
         };
         assert!(matches!(
-            publication.wait_for_spare(Instant::now()),
+            publication.wait_for_spare(Duration::ZERO),
             Err(err) if err.kind() == io::ErrorKind::TimedOut
         ));
         assert!(publication.refresh.is_some());
         release.send(()).unwrap();
-        assert!(publication.take_spare().is_none());
+        assert!(publication.wait_for_spare(REFRESH_TIMEOUT)?.is_none());
+        assert!(publication.refresh.is_none());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn refresh_retry_consumes_the_completed_replica_once() -> io::Result<()> {
+        let (_temp, root, _) = fixture()?;
+        let replica = Replica::new(&root.template)?;
+        let path = replica.upper();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut publication = Publication {
+            refresh: Some(receiver),
+            ..Default::default()
+        };
+        assert!(matches!(
+            publication.wait_for_spare(Duration::ZERO),
+            Err(err) if err.raw_os_error() == Some(libc::ETIMEDOUT)
+        ));
+        sender.send(Ok(replica)).unwrap();
+        let spare = publication.wait_for_spare(Duration::ZERO)?.unwrap();
+        assert_eq!(spare.upper(), path);
+        assert!(publication.wait_for_spare(Duration::ZERO)?.is_none());
+        Ok(())
     }
 
     #[rstest::rstest]
@@ -454,7 +479,8 @@ mod tests {
             name: b"data".to_vec(),
             mode: 0o644,
             owner: None,
-        })? else {
+        })?
+        else {
             unreachable!()
         };
         let publish = |end: usize| {
@@ -479,7 +505,9 @@ mod tests {
         }
         let mut publication = root.cursor.lock().unwrap();
         assert_eq!(publication.mapped.len(), WAL_MAPPED_PAYLOAD);
-        let spare = publication.take_spare().expect("refresh must succeed");
+        let spare = publication
+            .wait_for_spare(REFRESH_TIMEOUT)?
+            .expect("refresh must succeed");
         assert_eq!(fs::read(spare.upper().join("data"))?, expected);
         Ok(())
     }
@@ -707,6 +735,79 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::aligned(0)]
+    #[case::split_header(3)]
+    #[case::split_payload(91)]
+    fn replay_reads_contiguous_blocks_up_to_the_checkpoint(#[case] split: usize) -> io::Result<()> {
+        let start = 123;
+        let mut bytes = vec![0; start];
+        let mut ends = Vec::new();
+        for i in 0..513 {
+            let length = if i == 0 { 128 - split } else { 128 };
+            let offset = bytes.len();
+            bytes.resize(offset + length, i as u8);
+            bytes[offset + 4..offset + 8].copy_from_slice(&(length as u32).to_le_bytes());
+            ends.push(bytes.len());
+        }
+        let end = bytes.len();
+        bytes.extend_from_slice(b"not published");
+        let mut cursor = start;
+        let mut next_read = start;
+        let mut reads = 0;
+        let mut previous = start;
+        let mut expected = ends.into_iter();
+        read_frames(
+            &mut cursor,
+            end,
+            |buf, offset| {
+                assert_eq!(offset, next_read);
+                next_read += buf.len();
+                assert!(next_read <= end);
+                buf.copy_from_slice(&bytes[offset..next_read]);
+                reads += 1;
+                Ok(())
+            },
+            |frame, next| {
+                assert_eq!(expected.next(), Some(next));
+                assert_eq!(frame, &bytes[previous..next]);
+                previous = next;
+                Ok(())
+            },
+        )?;
+        assert_eq!(reads, 2);
+        assert_eq!((cursor, next_read, previous), (end, end, end));
+        assert_eq!(expected.next(), None);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::short_header(7, 8)]
+    #[case::short_payload(8, 9)]
+    #[case::undersized(8, 7)]
+    #[case::oversized(model::wire::MAX_FRAME + 1, model::wire::MAX_FRAME + 1)]
+    fn replay_rejects_bad_tail_without_advancing(#[case] available: usize, #[case] length: usize) {
+        let mut bytes = vec![0; 8 + available.max(8)];
+        bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(length as u32).to_le_bytes());
+        let mut cursor = 0;
+        let error = read_frames(
+            &mut cursor,
+            8 + available,
+            |buf, offset| {
+                buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+                Ok(())
+            },
+            |_, next| {
+                assert_eq!(next, 8);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(cursor, 8);
+    }
+
+    #[rstest::rstest]
     fn advanced_replica_reads_only_new_frames() -> io::Result<()> {
         let (_temp, root, mut writer) = fixture()?;
         let mut replica = Replica::new(&root.template)?;
@@ -758,7 +859,7 @@ mod tests {
             let mut state = root.cursor.lock().unwrap();
             assert_eq!(state.end, writer.bytes().len());
             if i == 1 {
-                assert!(state.take_spare().is_none());
+                assert!(state.wait_for_spare(REFRESH_TIMEOUT)?.is_none());
             }
         }
         Ok(())
@@ -794,10 +895,10 @@ mod tests {
         {
             let mut state = root.cursor.lock().unwrap();
             let worker = state.refresh.take().unwrap();
-            state.refresh = Some(thread::spawn(move || {
+            state.refresh = Some(spawn_refresh(move || {
                 gate.recv_timeout(timeout).expect("refresh gate timed out");
-                worker.join().unwrap()
-            }));
+                worker.recv_timeout(timeout).unwrap()
+            })?);
         }
         commit(&root, &window)?;
         assert!(root.cursor.lock().unwrap().refresh.is_some());
