@@ -1390,7 +1390,11 @@ mod tests {
         path: Option<&Path>,
         sink: Option<Arc<dyn crate::EventSink>>,
     ) -> RunHandle {
-        let mut spec = RunSpec::process("control-test", "test", "/bin/sleep");
+        let mut spec = RunSpec::process(
+            format!("control-test-{}", uuid::Uuid::new_v4()),
+            "test",
+            "/bin/sleep",
+        );
         let RunInvocation::Process(process) = &mut spec.invocation;
         process.args = vec!["60".into()];
         spec.runtime.timeout_ms = Some(10_000);
