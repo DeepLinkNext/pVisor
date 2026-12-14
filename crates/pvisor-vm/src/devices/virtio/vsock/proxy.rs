@@ -3,7 +3,6 @@ use std::fmt;
 use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, RawFd};
 
-use super::muxer::MuxerRx;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
 use crate::utils::epoll::EventSet;
 use nix::sys::socket::AddressFamily;
@@ -59,7 +58,6 @@ pub struct ProxyUpdate {
     pub polling: Option<(u64, RawFd, EventSet)>,
     pub new_proxy: Option<(u32, OwnedFd, AddressFamily, NewProxyType)>,
     pub push_accept: Option<(u64, u64)>,
-    pub push_credit_req: Option<MuxerRx>,
     // Keep a terminal socket alive until its old polling registration is removed.
     // The proxy id may outlive this fd as a protocol tombstone.
     pub retired_fd: Option<OwnedFd>,

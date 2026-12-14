@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::super::Queue as VirtQueue;
-use super::muxer::{push_packet, MuxerRx, ProxyMap};
+use super::muxer::ProxyMap;
 use super::muxer_rxq::MuxerRxQ;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
 use super::reaper::ReaperMessage;
@@ -88,11 +88,6 @@ impl MuxerThread {
             .unwrap()
     }
 
-    fn send_credit_request(&self, credit_rx: MuxerRx) {
-        debug!("send_credit_request");
-        push_packet(self.cid, credit_rx, &self.rxq, &self.queue, &self.mem);
-    }
-
     pub fn update_polling(&self, id: u64, fd: RawFd, evset: EventSet) {
         debug!("update_polling id={id} fd={fd:?} evset={evset:?}");
         let _ = self
@@ -110,11 +105,6 @@ impl MuxerThread {
             self.update_polling(polling.0, polling.1, polling.2);
         }
         drop(update.retired_fd);
-
-        if let Some(credit_rx) = update.push_credit_req {
-            debug!("send_credit_request");
-            self.send_credit_request(credit_rx);
-        }
 
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
