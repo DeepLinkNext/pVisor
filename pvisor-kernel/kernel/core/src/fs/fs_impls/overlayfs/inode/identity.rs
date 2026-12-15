@@ -128,7 +128,7 @@ enum IdentityMode {
 ///
 /// It stays the same as long as that layer numbers its inodes stably, and it is the key the
 /// identity-reuse cache files an object under.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct ObjectRealId {
     fsid: u64,
     real_ino: u64,

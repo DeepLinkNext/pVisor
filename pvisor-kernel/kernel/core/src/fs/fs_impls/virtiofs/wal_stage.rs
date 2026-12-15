@@ -74,12 +74,39 @@ pub(super) struct Directory {
 
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
-    queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
+    queue: Mutex<CleanPages>,
     read_ahead: Mutex<ReadAhead>,
     base_pages: usize,
     max_pages: usize,
     reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
+}
+
+// Busy pages must stay tracked even when they exceed the clean-page budget.
+// Tree nodes avoid a contiguous hash-table allocation during a page fault.
+#[derive(Default)]
+struct CleanPages {
+    sequence: u64,
+    ages: BTreeMap<(usize, usize), u64>,
+    pages: BTreeMap<u64, (usize, Weak<BaselineReader>)>,
+}
+
+impl CleanPages {
+    fn remember(&mut self, idx: usize, owner: Weak<BaselineReader>) {
+        let key = (owner.as_ptr() as usize, idx);
+        let age = self.sequence;
+        self.sequence = age.wrapping_add(1);
+        if let Some(old) = self.ages.insert(key, age) {
+            self.pages.remove(&old);
+        }
+        self.pages.insert(age, (idx, owner));
+    }
+
+    fn pop_oldest(&mut self) -> Option<(usize, Weak<BaselineReader>)> {
+        let (_, (idx, owner)) = self.pages.pop_first()?;
+        self.ages.remove(&(owner.as_ptr() as usize, idx));
+        Some((idx, owner))
+    }
 }
 
 // One window per mount, not per open file. Only immutable journal offsets
@@ -336,23 +363,19 @@ impl BaselineReader {
     fn remember_clean(&self, first: usize, count: usize) {
         let mut idle = self.idle.queue.lock();
         for idx in first..first + count {
-            idle.put(
-                (self.weak_self.as_ptr() as usize, idx),
-                self.weak_self.clone(),
-            );
+            idle.remember(idx, self.weak_self.clone());
         }
         Self::trim(&self.idle, &mut idle, count);
     }
 
-    fn trim(cache: &WalCache, idle: &mut lru::LruCache<(usize, usize), Weak<Self>>, count: usize) {
-        let target = cache.page_target(idle.len());
-        let attempts = idle.len().min(16 + count);
+    fn trim(cache: &WalCache, idle: &mut CleanPages, count: usize) {
+        let target = cache.page_target(idle.pages.len());
+        let attempts = idle.pages.len().min(16 + count);
         for _ in 0..attempts {
-            if idle.len() <= target {
+            if idle.pages.len() <= target {
                 break;
             }
-            let (key, owner) = idle.pop_lru().unwrap();
-            let idx = key.1;
+            let (idx, owner) = idle.pop_oldest().unwrap();
             if let Some(owner) = owner.upgrade()
                 && (owner.writing.load(Ordering::Acquire)
                     || owner
@@ -361,7 +384,7 @@ impl BaselineReader {
                         .and_then(Weak::upgrade)
                         .is_some_and(|v| !v.reclaim_clean_page(idx)))
             {
-                idle.put(key, Arc::downgrade(&owner));
+                idle.remember(idx, Arc::downgrade(&owner));
             }
         }
     }
@@ -531,7 +554,7 @@ impl WalStage {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             objects,
             idle_pages: Arc::new(WalCache {
-                queue: Mutex::new(lru::LruCache::unbounded()),
+                queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,

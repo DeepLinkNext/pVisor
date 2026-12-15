@@ -6,8 +6,6 @@ use core::{
     time::Duration,
 };
 
-use hashbrown::hash_map::DefaultHashBuilder;
-use indexmap::IndexMap;
 use ostd::sync::{RwMutexUpgradeableGuard, RwMutexWriteGuard};
 
 use super::{RenameMode, is_dot, is_dot_or_dotdot, is_dotdot};
@@ -1087,7 +1085,10 @@ enum DentryOptions {
 /// repeated and costly lookups in the future.
 #[derive(Debug)]
 struct DentryChildren {
-    entries: IndexMap<String, CachedDentry, DefaultHashBuilder>,
+    // Pinned children can exceed the pruning target. Keep both indices
+    // node-based so growth never needs a directory-sized allocation.
+    entries: BTreeMap<Arc<str>, (usize, CachedDentry)>,
+    slots: BTreeMap<usize, Arc<str>>,
     prune_cursor: usize,
 }
 
@@ -1141,21 +1142,31 @@ impl DentryChildren {
     /// Creates an empty dentry cache.
     fn new() -> Self {
         Self {
-            entries: IndexMap::with_hasher(DefaultHashBuilder::default()),
+            entries: BTreeMap::new(),
+            slots: BTreeMap::new(),
             prune_cursor: 0,
         }
     }
 
     /// Finds a cached dentry by name.
     fn find(&self, name: &str) -> Option<CachedDentry> {
-        self.entries.get(name).cloned()
+        self.entries.get(name).map(|(_, entry)| entry.clone())
+    }
+
+    fn insert(&mut self, name: String, entry: CachedDentry) -> Option<CachedDentry> {
+        if let Some((_, old)) = self.entries.get_mut(name.as_str()) {
+            return Some(core::mem::replace(old, entry));
+        }
+        let name: Arc<str> = name.into();
+        let index = self.entries.len();
+        self.slots.insert(index, name.clone());
+        self.entries.insert(name, (index, entry));
+        None
     }
 
     /// Inserts a positive dentry.
     fn insert_positive(&mut self, name: String, dentry: Arc<Dentry>) {
-        let _prev = self
-            .entries
-            .insert(name, CachedDentry::new_positive(dentry));
+        let _prev = self.insert(name, CachedDentry::new_positive(dentry));
 
         #[cfg(debug_assertions)]
         if matches!(_prev, Some(CachedDentry::Negative { .. })) {
@@ -1167,9 +1178,7 @@ impl DentryChildren {
     ///
     /// This operation should not overwrite an existing entry.
     fn insert_negative(&mut self, name: String, valid_until: Option<Duration>) {
-        let prev = self
-            .entries
-            .insert(name, CachedDentry::new_negative(valid_until));
+        let prev = self.insert(name, CachedDentry::new_negative(valid_until));
         debug_assert!(
             prev.is_none(),
             "insert_negative overwrote an existing entry",
@@ -1195,7 +1204,7 @@ impl DentryChildren {
 
     /// Deletes a positive dentry by name, turning it into a negative entry if exists.
     fn delete(&mut self, name: &str) {
-        let Some(exist_entry) = self.entries.get_mut(name) else {
+        let Some((_, exist_entry)) = self.entries.get_mut(name) else {
             return;
         };
         if exist_entry.is_positive() {
@@ -1212,13 +1221,19 @@ impl DentryChildren {
 
     /// Removes a dentry by name without installing a negative cache entry.
     fn remove(&mut self, name: &str) -> Option<Arc<Dentry>> {
-        let removed_entry = self.entries.swap_remove(name);
+        let (slot, removed_entry) = self.entries.remove(name)?;
+        let (last, moved) = self.slots.pop_last().unwrap();
+        if slot != last {
+            // Retain the swap-remove order used by the probationary cursor.
+            self.entries.get_mut(&moved).unwrap().0 = slot;
+            self.slots.insert(slot, moved);
+        }
         #[cfg(debug_assertions)]
-        if matches!(removed_entry, Some(CachedDentry::Negative { .. })) {
+        if matches!(removed_entry, CachedDentry::Negative { .. }) {
             NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
         }
 
-        removed_entry.and_then(CachedDentry::into_dentry)
+        removed_entry.into_dentry()
     }
 
     /// Two probes per insertion allow the cache to shrink after pins are released.
@@ -1231,7 +1246,8 @@ impl DentryChildren {
                 self.prune_cursor = 0;
             }
             let index = self.prune_cursor / Self::COLD_INSERTIONS_PER_SLOT;
-            let (name, entry) = self.entries.get_index(index).unwrap();
+            let name = &self.slots[&index];
+            let entry = &self.entries[name].1;
             let discard = match entry {
                 CachedDentry::Negative { .. } => true,
                 CachedDentry::Positive { dentry } => {
@@ -1242,13 +1258,9 @@ impl DentryChildren {
                 }
             };
             if discard {
-                // swap_remove moves the newest entry into this probationary slot.
+                let name = name.clone();
                 self.prune_cursor += 1;
-                let _removed = self.entries.swap_remove_index(index).unwrap();
-                #[cfg(debug_assertions)]
-                if matches!(_removed.1, CachedDentry::Negative { .. }) {
-                    NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
-                }
+                self.remove(&name);
             } else {
                 self.prune_cursor = (index + 1) * Self::COLD_INSERTIONS_PER_SLOT;
             }
@@ -1262,7 +1274,7 @@ impl Drop for DentryChildren {
         let negative_count = self
             .entries
             .values()
-            .filter(|entry| matches!(entry, CachedDentry::Negative { .. }))
+            .filter(|(_, entry)| matches!(entry, CachedDentry::Negative { .. }))
             .count();
 
         NEGATIVE_ENTRY_COUNTER.fetch_sub(negative_count as u64, Ordering::Relaxed);
@@ -1275,6 +1287,23 @@ mod tests {
 
     use super::*;
     use crate::fs::{ramfs::RamFs, vfs::file_system::FileSystem};
+
+    #[ktest]
+    fn removing_a_child_reuses_its_slot_and_preserves_lookup() {
+        let mut cache = DentryChildren::new();
+        for i in 0..4096 {
+            cache.insert_negative(i.to_string(), None);
+        }
+        for i in (0..4096).step_by(3) {
+            cache.remove(&i.to_string());
+        }
+        assert_eq!(cache.entries.len(), cache.slots.len());
+        for index in 0..cache.entries.len() {
+            let name = &cache.slots[&index];
+            assert_eq!(cache.entries[name].0, index);
+            assert_ne!(name.parse::<usize>().unwrap() % 3, 0);
+        }
+    }
 
     #[ktest]
     fn prune_budget_and_negative_retention() {

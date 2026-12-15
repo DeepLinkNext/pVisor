@@ -6,19 +6,19 @@
 
 use aster_fuse::{EntryReply, FuseGeneration, FuseNodeId};
 use aster_virtio::device::filesystem::device::AttrVersion;
-use hashbrown::HashMap;
 
 use super::{VirtioFs, VirtioFsInode};
 use crate::{fs::vfs::inode::Metadata, prelude::*};
 
 /// In-memory inode cache keyed by FUSE node ID.
 pub(in virtiofs) struct InodeCache {
-    inodes: RwMutex<HashMap<FuseNodeId, Weak<VirtioFsInode>>>,
+    // A large image walk must not require a contiguous table during growth.
+    inodes: RwMutex<BTreeMap<FuseNodeId, Weak<VirtioFsInode>>>,
 }
 
 impl InodeCache {
     pub(in virtiofs) fn new(root: &Arc<VirtioFsInode>) -> Self {
-        let inodes = RwMutex::new(HashMap::from_iter([(root.nodeid(), Arc::downgrade(root))]));
+        let inodes = RwMutex::new(BTreeMap::from_iter([(root.nodeid(), Arc::downgrade(root))]));
         Self { inodes }
     }
 
