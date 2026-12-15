@@ -20,26 +20,20 @@ pub(super) fn exhaust_budget() -> io::Result<()> {
         .open("/quota-file")?;
     let mut expected = vec![0; 4 * SIZE];
     let mut written = 0;
-    'overwrite: for byte in 0..80u8 {
-        let block = [byte; 16 * 1024];
-        for offset in (0..expected.len()).step_by(block.len()) {
-            match file.write_at(&block, offset as u64) {
-                Ok(count) => {
-                    assert_eq!(count, block.len());
-                    written += count;
-                    expected[offset..offset + count].copy_from_slice(&block);
-                }
-                Err(error) => {
-                    assert_eq!(error.raw_os_error(), Some(28));
-                    break 'overwrite;
-                }
-            }
+    // Alternate reserved frames and multi-frame writes, without metadata or sync.
+    for pass in 0..256 {
+        let len = if pass % 2 == 0 { 16 * 1024 } else { SIZE / 2 };
+        let block = vec![pass as u8; len];
+        for offset in (0..expected.len()).step_by(len) {
+            assert_eq!(file.write_at(&block, offset as u64)?, len);
+            written += len;
+            expected[offset..offset + len].copy_from_slice(&block);
         }
     }
-    assert!((253 * SIZE..256 * SIZE).contains(&written));
+    assert_eq!(written, 1024 * SIZE);
     file.sync_all()?;
     assert!(fs::read("/quota-file")? == expected);
-    // The same open file remains usable after exhausting the unsynced budget.
+    // The same open file remains usable across automatic checkpoints.
     let root = fs::File::open("/")?;
     super::detached_file(&root, 1280)?;
     for byte in [0x91, 0x92] {

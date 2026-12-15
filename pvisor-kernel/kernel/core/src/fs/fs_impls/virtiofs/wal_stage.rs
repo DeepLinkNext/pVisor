@@ -1472,7 +1472,6 @@ impl WalStage {
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
-        self.idle_pages.journal.before_metadata()?;
         self.commit_with_reservation(op, None)
     }
 

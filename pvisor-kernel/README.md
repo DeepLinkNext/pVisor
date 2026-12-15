@@ -711,12 +711,13 @@ WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
 back when the WAL root is unavailable.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
 payload. Up to 256 MiB of frames, including metadata, may be outstanding
-after the last successful host barrier. Metadata operations start background
-writeback at 128 MiB of outstanding data and wait if the next frame might
-not fit. At the limit, writers wait for any pending checkpoint before
-reporting insufficient space. Writes without metadata operations or sync can still
-hit `ENOSPC`. A successful sync restores that prefix's budget without changing
-logical offsets or discarding accepted writes.
+after the last successful host barrier. A complete data or metadata frame starts background
+writeback once 128 MiB is outstanding and no earlier checkpoint is pending.
+When the next frame would exceed the limit, writers wait for any pending
+checkpoint. If that prefix was insufficient, they synchronously checkpoint
+the current end once before retrying admission. A successful host barrier
+restores only its acknowledged budget without changing logical offsets.
+Transfer and barrier failures do not grant credit.
 Data writes up to 256 KiB wait for transient WAL space before taking the
 stage lock. Reserving space does not add bytes to a checkpoint. Larger
 writes still wait for space under the stage lock to keep syscall ordering.

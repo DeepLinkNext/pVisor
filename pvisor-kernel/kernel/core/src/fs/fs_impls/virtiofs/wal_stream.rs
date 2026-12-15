@@ -116,6 +116,22 @@ impl Stream {
         }
     }
 
+    // A sealed tail ends at a complete frame. The transfer worker will
+    // submit the checkpoint only after it has staged the whole prefix.
+    fn request_checkpoint(&mut self) -> bool {
+        if self.end - self.acknowledged < ROOT_WAL_MAX_BYTES / 2
+            || self.publishing
+            || self.pressure.is_some()
+            || self.transfer_error.is_some()
+            || self.tail.is_empty()
+        {
+            return false;
+        }
+        self.seal();
+        self.pressure = Some(self.end);
+        true
+    }
+
     fn pin(&mut self, offset: usize, len: usize) -> Payload {
         debug_assert!(len != 0 && len <= WAL_BLOCK);
         let first = offset / WAL_BLOCK;
@@ -205,9 +221,6 @@ impl Journal {
         let exclusive = self.write_reservation.lock();
         let mut s = self.wait_for(|| {
             let s = self.stream.lock();
-            if let Err(error) = s.admission(1)? {
-                return Some(Err(error));
-            }
             if s.has_space(space) {
                 Some(Ok(s))
             } else {
@@ -222,23 +235,45 @@ impl Journal {
     }
 
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
-        // Bound both payload and metadata for a producer issuing many tiny syncs.
-        let ready = || {
-            let s = self.stream.lock();
-            if let Err(error) = s.admission(frame.len())? {
-                return Some(Err(error));
-            }
-            if s.has_space(QueueSpace {
+        let mut s = self.acquire_frame(
+            frame.len(),
+            QueueSpace {
                 bytes: frame.len(),
                 segments: 1,
-            }) {
-                Some(Ok(s))
+            },
+        )?;
+        self.append_locked(&mut s, frame)
+    }
+
+    // All appends hold the stage lock. A reservation covers transient queue
+    // space only, so both paths must check the actual frame against the WAL.
+    fn acquire_frame(
+        self: &Arc<Self>,
+        bytes: usize,
+        space: QueueSpace,
+    ) -> Result<MutexGuard<'_, Stream>> {
+        let ready = || {
+            let s = self.stream.lock();
+            if let Err(err) = s.admission(bytes)? {
+                if s.transfer_error.is_some() || err.error() != Errno::ENOSPC {
+                    return Some(Err(s.transfer_error.unwrap_or(err)));
+                }
+                return Some(Ok(None));
+            }
+            if s.has_space(space) {
+                Some(Ok(Some(s)))
             } else {
                 s.transfer_error.map(Err)
             }
         };
-        let mut s = self.wait_for(ready)?;
-        self.append_locked(&mut s, frame)
+        if let Some(s) = self.wait_for(ready)? {
+            return Ok(s);
+        }
+        // A concurrent barrier may have covered only a short prefix.
+        // Retry once, without the stream lock, and charge only on success.
+        self.sync()?;
+        self.wait_for(ready)?
+            .ok_or_else(|| Error::new(Errno::ENOSPC))
     }
 
     fn append_locked(self: &Arc<Self>, s: &mut Stream, frame: &[u8]) -> Result<()> {
@@ -264,26 +299,8 @@ impl Journal {
             self.start(s);
         }
         s.end = end;
-        Ok(())
-    }
-
-    // Seal a frame boundary between build outputs. Never enqueue a publisher
-    // that would wait for the transfer worker on the same work queue.
-    pub(super) fn before_metadata(self: &Arc<Self>) -> Result<()> {
-        let mut s = self.stream.lock();
-        if !s.fits(MAX_FRAME) {
-            drop(s);
-            return self.sync();
-        }
-        if s.end - s.acknowledged >= ROOT_WAL_MAX_BYTES / 2
-            && !s.publishing
-            && s.pressure.is_none()
-            && s.transfer_error.is_none()
-            && !s.tail.is_empty()
-        {
-            s.seal();
-            s.pressure = Some(s.end);
-            self.start(&mut s);
+        if s.request_checkpoint() {
+            self.start(s);
         }
         Ok(())
     }
@@ -557,10 +574,9 @@ pub(super) struct WriteReservation<'a> {
 
 impl WriteReservation<'_> {
     pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
-        let mut s = self.journal.wait_for(|| {
-            let s = self.journal.stream.lock();
-            s.admission(frame.len()).map(|ready| ready.map(|()| s))
-        })?;
+        let mut s = self
+            .journal
+            .acquire_frame(frame.len(), QueueSpace::default())?;
         debug_assert!(s.reserved.segments > 0 && frame.len() <= s.reserved.bytes);
         self.journal.append_locked(&mut s, frame)?;
         s.reserved.bytes -= frame.len();
@@ -612,6 +628,29 @@ mod reservation_tests {
             s.dead_blocks(first + 2).collect::<Vec<_>>(),
             vec![first + 3]
         );
+    }
+
+    #[ktest]
+    fn pressure_seals_data_once_without_granting_credit() {
+        let mut s = Stream {
+            end: ROOT_WAL_MAX_BYTES / 2 - 1,
+            tail: vec![1],
+            ..Default::default()
+        };
+        assert!(!s.request_checkpoint());
+        s.tail.push(2);
+        s.end += 1;
+        assert!(s.request_checkpoint());
+        assert_eq!(s.pressure, Some(s.end));
+        assert!(s.tail.is_empty());
+        assert_eq!(s.pending.front().unwrap().as_slice(), &[1, 2]);
+        s.tail.push(3);
+        s.end += 1;
+        assert!(!s.request_checkpoint());
+        s.pressure = None;
+        s.publishing = true;
+        assert!(!s.request_checkpoint());
+        assert_eq!(s.acknowledged, 0);
     }
 
     #[ktest]
