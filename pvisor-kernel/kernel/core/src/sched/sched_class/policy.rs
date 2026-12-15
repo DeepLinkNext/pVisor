@@ -77,6 +77,13 @@ pub(super) enum SchedPolicyKind {
 }
 
 impl SchedPolicy {
+    pub(super) fn preempts(self, current: Self) -> bool {
+        match (self, current) {
+            (Self::RealTime { rt_prio: new, .. }, Self::RealTime { rt_prio: old, .. }) => new < old,
+            _ => self < current,
+        }
+    }
+
     pub(super) fn kind(&self) -> SchedPolicyKind {
         match self {
             SchedPolicy::Stop => SchedPolicyKind::Stop,
@@ -144,9 +151,5 @@ impl SchedPolicyState {
         update(policy);
         self.kind.store(policy.kind(), Relaxed);
         *this = policy;
-    }
-
-    pub(crate) fn update<T>(&self, update: impl FnOnce(&mut SchedPolicy) -> T) -> T {
-        update(&mut self.policy.disable_irq().lock())
     }
 }

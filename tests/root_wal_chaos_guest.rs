@@ -18,6 +18,15 @@ pub(super) fn exhaust_budget() -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open("/quota-file")?;
+    // More than a full log of exact rewrites must fit in the private tail.
+    // The subsequent rotating workload crosses the outstanding-write budget.
+    let mut hot = [0u8; 16 * 1024];
+    for sequence in 0..=16384u32 {
+        hot[..4].copy_from_slice(&sequence.to_le_bytes());
+        assert_eq!(file.write_at(&hot, 0)?, hot.len());
+    }
+    file.sync_all()?;
+    assert_eq!(fs::read("/quota-file")?, hot);
     let mut expected = vec![0; 4 * SIZE];
     let mut written = 0;
     // Alternate reserved frames and multi-frame writes, without metadata or sync.

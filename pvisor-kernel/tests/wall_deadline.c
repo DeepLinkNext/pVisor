@@ -323,8 +323,7 @@ static void check_smp(int deadline_mode) {
     else
         assert(idle_irqs > (uint64_t)cpus * 100);
 
-    // Affinity changes do not currently migrate a runnable task. Test an
-    // actual AP selected by the scheduler, not just a requested affinity.
+    // Exercise placement on an AP without forcing it via affinity.
     for (long attempt = 0; attempt < 2 * cpus; attempt++) {
         pid_t child = fork();
         assert(child >= 0);

@@ -613,8 +613,8 @@ impl Vmo {
 
 // Implement the read/write methods for `Vmo`.
 impl Vmo {
-    /// Maximum number of pages collected per batch from the `XArray`.
-    const PAGE_BATCH_CAPACITY: usize = 32;
+    /// Default number of pages collected per batch from the `XArray`.
+    pub(super) const PAGE_BATCH_CAPACITY: usize = 32;
 
     /// Reads data from the VMO at `offset` into `writer`.
     pub(crate) fn read(&self, offset: usize, writer: &mut VmWriter) -> Result<()> {
@@ -643,8 +643,16 @@ impl Vmo {
         let mut current_idx = page_idx_range.start;
         let mut page_offset = offset % PAGE_SIZE;
         let mut page_batch = Vec::new();
+        let window = if page_idx_range.len() > Self::PAGE_BATCH_CAPACITY {
+            self.as_backed_vmo()
+                .map_or(Self::PAGE_BATCH_CAPACITY, |vmo| {
+                    vmo.backend.read_batch_pages().clamp(1, 128)
+                })
+        } else {
+            Self::PAGE_BATCH_CAPACITY
+        };
         page_batch
-            .try_reserve_exact(min(page_idx_range.len(), Self::PAGE_BATCH_CAPACITY))
+            .try_reserve_exact(min(page_idx_range.len(), window))
             .map_err(|_| Errno::ENOMEM)?;
 
         while current_idx < page_idx_range.end {
@@ -1187,7 +1195,8 @@ impl<'a> BackedVmo<'a> {
         if pending.is_empty() {
             return Ok(());
         }
-        let mut batch = IoBatch::with_capacity(pending.len());
+        // A backend can pack many consecutive pages into one completion.
+        let mut batch = IoBatch::new();
         let mut iter = pending.into_iter();
         let submitted = self
             .backend

@@ -19,7 +19,7 @@ use super::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
         wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
-    wal_stream::{Extents, Journal, TRANSFER, WriteReservation},
+    wal_stream::{Extents, Journal, Payload, TRANSFER, WriteReservation},
 };
 use crate::{
     fs::{
@@ -56,13 +56,20 @@ pub(super) fn config() -> Option<(u64, u64)> {
 
 pub(super) struct WalStage {
     writer: Writer,
-    payload: Vec<u8>,
+    readdir_hint: Option<ReaddirHint>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
     metadata: BTreeMap<u64, Metadata>,
     detached: Arc<DetachedInodes>,
+}
+
+struct ReaddirHint {
+    directory: u64,
+    revision: usize,
+    offset: usize,
+    name: Vec<u8>,
 }
 
 pub(super) type DetachedInodes = SpinLock<BTreeMap<u64, (Metadata, Option<Directory>)>>;
@@ -77,6 +84,7 @@ pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<CleanPages>,
     read_ahead: Mutex<ReadAhead>,
+    scratch: Mutex<Vec<u8>>,
     base_pages: usize,
     max_pages: usize,
     reserve_pages: usize,
@@ -262,20 +270,23 @@ impl BaselineReader {
                 self.remember_clean(first, 1);
                 return Ok(());
             }
-            let mut buf = Vec::new();
-            let batch = read_batch(pages.len(), |bytes| buf.try_reserve_exact(bytes).is_ok())?;
-            for (i, chunk) in pages.chunks(batch).enumerate() {
-                // Holes are implicit zeros, including when reusing a previous batch.
+            if single_page {
+                self.idle.journal.read_into(source, pages[0].writer())?;
+            } else {
+                // Never wait for another file's I/O to reuse the mount scratch space.
+                let mut shared = self.idle.scratch.try_lock();
+                let mut local = Vec::new();
+                let buf = shared.as_deref_mut().unwrap_or(&mut local);
                 buf.clear();
-                buf.resize(chunk.len() * PAGE_SIZE, 0);
-                if single_page {
-                    self.idle.journal.read(source, &mut buf)?;
-                } else {
-                    self.fill_edits(&edits, start + i * batch * PAGE_SIZE, &mut buf)?;
-                }
-                let mut src = VmReader::from(buf.as_slice());
-                for page in chunk {
-                    page.writer().write(&mut src);
+                let batch = read_batch(pages.len(), |bytes| buf.try_reserve_exact(bytes).is_ok())?;
+                for (i, chunk) in pages.chunks(batch).enumerate() {
+                    buf.clear();
+                    buf.resize(chunk.len() * PAGE_SIZE, 0);
+                    self.fill_edits(&edits, start + i * batch * PAGE_SIZE, buf)?;
+                    let mut src = VmReader::from(buf.as_slice());
+                    for page in chunk {
+                        page.writer().write(&mut src);
+                    }
                 }
             }
             // Publish only after all reads succeed.
@@ -593,11 +604,12 @@ impl WalStage {
         let ram = crate::vm::mem_total();
         Ok(Self {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
-            payload: Vec::new(),
+            readdir_hint: None,
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
+                scratch: Mutex::new(Vec::new()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
@@ -765,48 +777,13 @@ impl WalStage {
             .ok_or_else(|| Error::new(Errno::EROFS))
     }
 
-    pub(super) fn write_baseline(
-        &mut self,
-        inode: &VirtioFsInode,
-        offset: usize,
-        append: bool,
-        reader: &mut VmReader,
-        reservation: Option<&mut WriteReservation<'_>>,
-    ) -> Result<usize> {
-        if !reader.has_remain() {
-            return Ok(0);
-        }
-        let object = self.baseline_object(inode.ino())?;
-        let old_size = self.metadata(inode.ino())?.size;
-        let mut pages = inode.wal_pages(old_size, &self.idle_pages)?.lock();
-        self.write(
-            (inode.ino(), object),
-            &mut pages,
-            offset,
-            append,
-            reader,
-            reservation,
-        )
-    }
-
-    pub(super) fn resize_baseline(&mut self, inode: &VirtioFsInode, size: usize) -> Result<()> {
-        let object = self.baseline_object(inode.ino())?;
-        let old_size = self.metadata(inode.ino())?.size;
-        self.resize(
-            inode.ino(),
-            object,
-            &mut inode.wal_pages(old_size, &self.idle_pages)?.lock(),
-            size,
-        )
-    }
-
-    pub(super) fn lock_baseline_pages<'a>(
+    pub(super) fn baseline_pages<'a>(
         &self,
         inode: &'a VirtioFsInode,
-    ) -> Result<(usize, MutexGuard<'a, WalPages>)> {
+    ) -> Result<(u64, &'a Mutex<WalPages>)> {
+        let object = self.baseline_object(inode.ino())?;
         let size = self.metadata(inode.ino())?.size;
-        let pages = inode.wal_pages(size, &self.idle_pages)?.lock();
-        Ok((size, pages))
+        Ok((object, inode.wal_pages(size, &self.idle_pages)?))
     }
 
     pub(super) fn create(
@@ -961,20 +938,19 @@ impl WalStage {
     }
 
     pub(super) fn write(
-        &mut self,
+        stage: &Mutex<Self>,
         (ino, object): (u64, u64),
         pages: &mut WalPages,
         offset: usize,
         append: bool,
         reader: &mut VmReader,
-        mut reservation: Option<&mut WriteReservation<'_>>,
+        reservation: &mut WriteReservation<'_>,
     ) -> Result<usize> {
         if !reader.has_remain() {
             return Ok(0);
         }
-        let attrs = self.metadata(ino)?;
-        let named_object = (attrs.nr_hard_links != 0).then_some(object);
-        let mut old_len = attrs.size;
+        // The caller holds the file's page lock across all batches and truncation.
+        let mut old_len = stage.lock().metadata(ino)?.size;
         let offset = if append { old_len } else { offset };
         let length = reader
             .remain()
@@ -986,13 +962,14 @@ impl WalStage {
         while written < length {
             let chunk = (length - written).min(CHUNK_BYTES);
             let start = offset + written;
-            let copied = match self.write_chunk(
-                named_object,
+            let copied = match Self::write_chunk(
+                stage,
+                (ino, object),
                 pages,
                 start..start + chunk,
                 old_len,
                 reader,
-                reservation.as_deref_mut(),
+                reservation,
             ) {
                 Ok(copied) => copied,
                 Err(error) if written == 0 => return Err(error),
@@ -1004,22 +981,21 @@ impl WalStage {
                 break;
             }
         }
-        self.update_size(ino, old_len, pages);
         Ok(written)
     }
 
     fn write_chunk(
-        &mut self,
-        named_object: Option<u64>,
+        stage: &Mutex<Self>,
+        (ino, object): (u64, u64),
         pages: &mut WalPages,
         range: core::ops::Range<usize>,
         old_len: usize,
         reader: &mut VmReader,
-        reservation: Option<&mut WriteReservation<'_>>,
+        reservation: &mut WriteReservation<'_>,
     ) -> Result<usize> {
         let offset = range.start;
         let length = range.len();
-        let mut data = core::mem::take(&mut self.payload);
+        let data = &mut reservation.payload;
         data.try_reserve_exact(length.saturating_sub(data.len()))
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(length, 0);
@@ -1035,8 +1011,39 @@ impl WalStage {
         data.truncate(copied);
         let end = offset + copied;
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        // Detached bytes still back cache refaults but can never reach a host name.
-        let (op, payload_offset) = match named_object {
+        let lease = pages.baseline.write_guard();
+        let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
+        {
+            // Preparation can fault or fetch old bytes. Recheck the link count
+            // at commit because unlink can run during that I/O.
+            let mut edits = pages.baseline.edits.lock();
+            let mut stage = stage.lock();
+            let named = stage.metadata(ino)?.nr_hard_links != 0;
+            let payload = stage.commit_write(named.then_some(object), offset, reservation)?;
+            edits.replace(offset..end, payload);
+            stage.update_size(ino, old_len.max(end), edits.allocated_pages());
+        }
+        apply(&reservation.payload);
+        drop(lease);
+        pages.baseline.remember_clean(touched.start, touched.len());
+        reader.skip(copied);
+        Ok(copied)
+    }
+
+    fn commit_write(
+        &mut self,
+        object: Option<u64>,
+        offset: usize,
+        reservation: &mut WriteReservation<'_>,
+    ) -> Result<Payload> {
+        if let Some(id) = object
+            && let Some(payload) = reservation.replace_last(id, offset as u64)?
+        {
+            return Ok(payload);
+        }
+        let data = core::mem::take(&mut reservation.payload);
+        let copied = data.len();
+        let (op, payload_offset) = match object {
             Some(object) => (
                 Operation::Write {
                     object,
@@ -1048,23 +1055,9 @@ impl WalStage {
             None => (Operation::PrivateData { data }, PRIVATE_DATA_PAYLOAD_OFFSET),
         };
         let payload = self.idle_pages.journal.pin(payload_offset, copied);
-        let lease = pages.baseline.write_guard();
-        let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
-        self.commit_with_reservation(op, reservation)?;
-
-        let Some(Operation::Write { data, .. } | Operation::PrivateData { data }) =
-            self.writer.view().records().last().map(|r| r.operation())
-        else {
-            unreachable!();
-        };
-        pages.baseline.edits.lock().replace(offset..end, payload);
-        apply(data);
-        // Keep the payload through intervening metadata commits.
-        self.payload = self.writer.recycle_stream_payload();
-        drop(lease);
-        pages.baseline.remember_clean(touched.start, touched.len());
-        reader.skip(copied);
-        Ok(copied)
+        self.commit_with_reservation(op, Some(reservation))?;
+        reservation.payload = self.writer.recycle_stream_payload();
+        Ok(payload)
     }
 
     pub(super) fn resize(
@@ -1095,14 +1088,14 @@ impl WalStage {
             pages.cache.clear_resident_tail(size);
         }
         pages.cache.resize_from_backing(size, old_len).unwrap();
-        self.update_size(ino, size, pages);
+        self.update_size(ino, size, pages.baseline.edits.lock().allocated_pages());
         Ok(())
     }
 
-    fn update_size(&mut self, ino: u64, size: usize, pages: &WalPages) {
+    fn update_size(&mut self, ino: u64, size: usize, allocated_pages: usize) {
         let now = RealTimeCoarseClock::get().read_time();
         let sectors = if ino & LOCAL_INO != 0 {
-            pages.baseline.edits.lock().allocated_pages() * (PAGE_SIZE / 512)
+            allocated_pages * (PAGE_SIZE / 512)
         } else {
             size.div_ceil(512)
         };
@@ -1115,7 +1108,7 @@ impl WalStage {
     }
 
     pub(super) fn readdir(
-        &self,
+        &mut self,
         ino: u64,
         offset: usize,
         visitor: &mut dyn DirentVisitor,
@@ -1125,10 +1118,19 @@ impl WalStage {
             (".", ino, InodeType::Dir),
             ("..", directory.parent_ino, InodeType::Dir),
         ];
-        let files = self
-            .writer
-            .view()
-            .entries(directory.id)
+        let view = self.writer.view();
+        let revision = view.record_count();
+        let resume = self.readdir_hint.as_ref().filter(|hint| {
+            hint.directory == directory.id && hint.revision == revision && hint.offset == offset
+        });
+        let skip = if resume.is_some() {
+            0
+        } else {
+            offset.saturating_sub(dots.len())
+        };
+        let files = view
+            .entries_from(directory.id, resume.map(|hint| hint.name.as_slice()))
+            .skip(skip)
             .map(|(name, object)| {
                 let inode = &self.objects[&object];
                 (
@@ -1138,11 +1140,30 @@ impl WalStage {
                 )
             });
         let mut emitted = 0;
-        for (i, (name, ino, kind)) in dots.into_iter().chain(files).enumerate().skip(offset) {
+        for (name, ino, kind) in dots.into_iter().skip(offset).chain(files) {
+            let i = offset + emitted;
             match visitor.visit(name, ino, kind, i + 1) {
                 Ok(()) => emitted += 1,
-                Err(error) if emitted == 0 => return Err(error),
-                Err(_) => break,
+                Err(error) => {
+                    // The first rejected name is the next call's inclusive lower bound.
+                    if i >= dots.len() {
+                        let mut key = self.readdir_hint.take().map_or_else(Vec::new, |h| h.name);
+                        key.clear();
+                        if key.try_reserve(name.len()).is_ok() {
+                            key.extend_from_slice(name.as_bytes());
+                            self.readdir_hint = Some(ReaddirHint {
+                                directory: directory.id,
+                                revision,
+                                offset: i,
+                                name: key,
+                            });
+                        }
+                    }
+                    if emitted == 0 {
+                        return Err(error);
+                    }
+                    break;
+                }
             }
         }
         Ok(emitted)

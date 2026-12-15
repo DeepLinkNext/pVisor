@@ -84,11 +84,8 @@ impl FileOps for WalInode {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let fs = self.fs_ref();
-        let stage = fs.wal_stage().unwrap().lock();
-        let size = stage.metadata(self.ino())?.size;
         let pages = self.pages()?.lock();
-        // Writes and truncates take these locks in the same order.
-        drop(stage);
+        let size = fs.wal_stage().unwrap().lock().metadata(self.ino())?.size;
         pages.read(size, offset, writer)
     }
 
@@ -97,17 +94,13 @@ impl FileOps for WalInode {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let fs = self.fs_ref();
-        let mut reservation = fs.reserve_wal_write(reader.remain())?;
-        let count = fs.wal_stage().unwrap().lock().write(
+        fs.write_wal(
             (self.ino(), self.object),
-            &mut self.pages()?.lock(),
+            self.pages()?,
             offset,
-            flags.contains(StatusFlags::O_APPEND),
             reader,
-            reservation.as_mut(),
-        )?;
-        drop(reservation);
-        fs.finish_wal_write(count, flags)
+            flags,
+        )
     }
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         self.fs_ref()
@@ -124,12 +117,12 @@ impl Inode for WalInode {
     }
 
     fn resize(&self, _dentry: &Dentry, size: usize) -> Result<()> {
-        self.fs_ref().wal_stage().unwrap().lock().resize(
-            self.ino(),
-            self.object,
-            &mut self.pages()?.lock(),
-            size,
-        )
+        let mut pages = self.pages()?.lock();
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .resize(self.ino(), self.object, &mut pages, size)
     }
 
     fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {

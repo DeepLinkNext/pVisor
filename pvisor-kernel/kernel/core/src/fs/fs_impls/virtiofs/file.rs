@@ -135,10 +135,12 @@ impl FileOps for VirtioFsFile {
             if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
-            let stage = stage.lock();
-            if stage.can_write_baseline(self.inode.ino()) {
-                let (size, pages) = stage.lock_baseline_pages(&self.inode)?;
-                drop(stage);
+            let state = stage.lock();
+            if state.can_write_baseline(self.inode.ino()) {
+                let (_, pages) = state.baseline_pages(&self.inode)?;
+                drop(state);
+                let pages = pages.lock();
+                let size = stage.lock().metadata(self.inode.ino())?.size;
                 return read_segments(writers, |done, writer| {
                     pages.read(size, offset + done, writer)
                 });
@@ -170,16 +172,14 @@ impl FileOps for VirtioFsFile {
             if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
-            let mut reservation = fs.reserve_wal_write(reader.remain())?;
-            let count = stage.lock().write_baseline(
-                &self.inode,
+            let (object, pages) = stage.lock().baseline_pages(&self.inode)?;
+            return fs.write_wal(
+                (self.inode.ino(), object),
+                pages,
                 offset,
-                status_flags.contains(StatusFlags::O_APPEND),
                 reader,
-                reservation.as_mut(),
-            )?;
-            drop(reservation);
-            return fs.finish_wal_write(count, status_flags);
+                status_flags,
+            );
         }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
@@ -216,12 +216,9 @@ impl PerOpenFileOps for VirtioFsFile {
             }
             let stage = stage.lock();
             if stage.can_write_baseline(self.inode.ino()) {
-                return Ok(MappableObject::PrivateFile(
-                    self.inode
-                        .wal_pages(stage.metadata(self.inode.ino())?.size, &stage.idle_pages)?
-                        .lock()
-                        .vmo(),
-                ));
+                let (_, pages) = stage.baseline_pages(&self.inode)?;
+                drop(stage);
+                return Ok(MappableObject::PrivateFile(pages.lock().vmo()));
             }
             drop(stage);
             let vmo = match &self.cache_policy {

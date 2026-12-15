@@ -422,9 +422,9 @@ impl VirtioFsInode {
             let file = self.open_bound(inode, AccessMode::O_RDONLY, StatusFlags::empty(), None)?;
             let stage = stage.lock();
             if stage.can_write_baseline(self.ino()) {
-                self.wal_pages(stage.metadata(self.ino())?.size, &stage.idle_pages)?
-                    .lock()
-                    .bind(&file.open_handle);
+                let (_, pages) = stage.baseline_pages(self)?;
+                drop(stage);
+                pages.lock().bind(&file.open_handle);
             }
             return Ok(Box::new(file));
         }
@@ -892,6 +892,12 @@ impl Drop for VirtioFsInode {
     // may need VFS locks; defer to the work queue.
     fn drop(&mut self) {
         if let Some(fs) = self.fs.upgrade() {
+            if self.inner.get_mut().writeback_cache().is_some()
+                && fs.image().is_none()
+                && fs.wal_stage().is_none()
+            {
+                fs.inode_cache().untrack_writeback(&self.weak_self);
+            }
             fs.remove_inode_from_cache(self);
             if fs.image().is_none() {
                 fs.defer_forget(self.nodeid(), self.lookup_count.drain());

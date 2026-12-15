@@ -115,6 +115,7 @@ fn bsp_idle_loop() {
 
     // Wait till the init process becomes zombie.
     while !init_process.status().is_zombie() {
+        crate::sched::pull_idle();
         #[cfg(target_arch = "x86_64")]
         crate::time::idle::wait();
         #[cfg(not(target_arch = "x86_64"))]
@@ -135,6 +136,7 @@ fn ap_idle_loop() {
     );
 
     loop {
+        crate::sched::pull_idle();
         #[cfg(target_arch = "x86_64")]
         crate::time::idle::wait();
         #[cfg(not(target_arch = "x86_64"))]

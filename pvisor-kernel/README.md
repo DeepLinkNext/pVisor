@@ -188,8 +188,15 @@ or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 These are launch limits, not a guarantee that an arbitrary workload fits.
 The MADT lists each configured vCPU; the kernel reports the scheduling CPU
 through both `getcpu(2)` and the Linux vDSO.
-New processes and threads inherit the creator's CPU affinity mask for initial
-placement. Changing an existing task's mask does not migrate it.
+New processes and threads inherit the creator's CPU affinity mask. A mask
+change moves an excluded queued task, redirects a sleeper's next wake,
+or forces a running task through a context switch before migration.
+Normal user threads can wake on an allowed idle CPU when the previous CPU
+is busy. On entry to idle a CPU can pull one eligible fair task from an
+overloaded peer. Neither path automatically moves RT or kernel threads.
+Policy changes update queue membership and weight under the owning queue
+lock; only the previous CPU's switch completion releases a running task
+for migration.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
@@ -295,6 +302,19 @@ still complete inline if no worker has claimed it. `0` disables handoff; `1`
 forces the bounded polling policy, not hardware eligibility. Neither mode
 buffers writes across syscalls. See the
 [transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
+
+When descriptors run out, submitters queue in FIFO order. A completion
+wakes only the head if its full descriptor chain fits. Submission or a
+WAL admission timeout hands remaining space to the next waiter. A small
+request can therefore wait behind a larger one that needs more descriptors.
+
+Ordinary FUSE descriptor admission and completion waits each have a
+120-second deadline. An admission timeout removes the unsubmitted waiter
+and reports `ETIMEDOUT`. A completion timeout invokes guest failure
+poweroff: the device may still own DMA into locked pages, and the driver
+has no reset acknowledgement. This is not a retry or a final filesystem
+sync. These deadlines cover guest waits, not time spent inside a synchronous
+Host MMIO handler. WAL transport uses its own deadline and generation rules.
 
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM
 offers private virtio-fs feature bit 22 under the MMIO vendor ID `pVis`
@@ -405,6 +425,11 @@ use copy-on-write. Adjacent misses in the existing read-fault window can share
 one FUSE request. A fallback open uses the ordinary inode path, not previously
 retained immutable pages. The option does not change shared-directory TTLs,
 write acknowledgement, stage recording, or who may apply changes.
+
+Buffered reads of an immutable object can submit two 62-page requests
+before waiting for the batch, subject to descriptor availability. The
+object's fixed EOF bounds the last request. A short success is an I/O
+error, not a zero-filled hole. Ordinary files retain variable-length reads.
 
 After the last open or mapping closes, each mount may retain up to 1024
 objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
@@ -741,12 +766,15 @@ On ordinary virtio-fs mounts, `syncfs` flushes exposed page caches before
 sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
 keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
 host acknowledgement.
+The mount indexes an inode when its cache VMO first escapes and keeps it
+eligible until inode destruction. A clean pass cannot retire the entry:
+an existing shared mapping may dirty it again without calling `write`.
 
 On an RNGK WAL root, `fsync` and `fdatasync` on WAL-backed files and directories
 wait for the ordered prefix and the host backing-filesystem barrier. A lower-only
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
-writes wait for the same barrier after releasing the stage and reservation locks.
+writes wait for the same barrier after releasing the file lock and queue credit.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
@@ -799,14 +827,19 @@ checkpoint. If that prefix was insufficient, they synchronously checkpoint
 the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
-Data writes up to 256 KiB check the framed write budget and wait for transient
-queue space before taking the stage lock. Waiting for the exclusive writer
-slot uses the same SIGKILL-interruptible wait as queue admission. Dropping
-the reservation wakes contenders even if all bytes were used. Only queue
-space is reserved.
-Each frame rechecks the outstanding budget under the lock because other
-producers can consume credit in between. Larger writes still wait for space
-under the stage lock to keep syscall ordering.
+
+Data writes reserve transient WAL space in batches of at most 256 KiB.
+Concurrent reservations leave room for an unsealed tail and a metadata
+frame. Credits do not move the checkpoint cursor. The file's page lock
+serializes reads, writes and truncation across batches. User copy, page
+preparation and cache installation run outside the stage lock; link state
+is rechecked under that lock before each frame. Metadata queries and
+checkpoints can observe completed prefixes. Synchronous writes issue one
+barrier after the last accepted batch.
+Consecutive exact overwrites of the same named object, offset and length reuse the last
+WRITE frame only while it is entirely inside the private, unsealed tail.
+Sealing, transfer splits and intervening records prevent reuse. Published
+and staged segments remain immutable, including data for private refaults.
 
 After a further 64 MiB of successful checkpoints the guest scans complete
 64 KiB spool blocks. It pins both ends of each file edit before append and
@@ -1070,7 +1103,9 @@ on hosts with fewer physical CPUs.
 
 `tests/affinity.c` checks that `fork` and `pthread_create` inherit a singleton
 CPU mask, run on that CPU, and keep the inherited mask after the creator
-changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
+changes its own. It also checks self-migration, repeated remote mask
+changes, empty-mask rejection, and waking a fair peer on an idle CPU.
+Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
 

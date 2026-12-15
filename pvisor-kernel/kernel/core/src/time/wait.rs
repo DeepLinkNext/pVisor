@@ -235,9 +235,9 @@ impl WaitTimeout for WaitQueue {
             return Ok(res);
         }
 
-        let (waiter, _) = Waiter::new_pair();
+        let (waiter, mut registration) = Waiter::new_registered();
         let cond = || {
-            self.enqueue(waiter.waker());
+            registration.enqueue(self);
             cond()
         };
         waiter.wait_until_or_timeout_cancelled(cond, cancel_cond, timeout)

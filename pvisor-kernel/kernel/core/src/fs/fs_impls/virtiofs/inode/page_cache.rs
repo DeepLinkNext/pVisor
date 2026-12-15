@@ -488,6 +488,33 @@ fn submit_read_chunk(
         .map(|waiter| io_batch.push(waiter))
 }
 
+pub(in crate::fs::fs_impls::virtiofs) fn submit_lower_read(
+    session: &FuseSession,
+    handle: Arc<VirtioFsOpenHandle>,
+    offset: usize,
+    len: usize,
+    pages: impl ExactSizeIterator<Item = LockedCachePage>,
+    io_batch: &mut IoBatch,
+) -> Result<()> {
+    let mut chunk = ReadChunk::with_capacity(pages.len());
+    for page in pages {
+        chunk.push(page)?;
+    }
+    let ReadChunk { pages, data_bufs } = chunk;
+    let req = ReadReq::new(handle.fh(), offset as u64, len as u32, handle.file_flags());
+    let waiter = session.read_exact_async(
+        handle.nodeid(),
+        req,
+        data_bufs,
+        Box::new(move |status| {
+            complete_read_pages(status, len, pages);
+            drop(handle);
+        }),
+    )?;
+    io_batch.push(waiter);
+    Ok(())
+}
+
 fn submit_write_chunk(
     session: &FuseSession,
     nodeid: FuseNodeId,

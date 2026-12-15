@@ -31,6 +31,13 @@ use crate::{
 };
 
 pub(super) fn init() {
+    aster_virtio::device::filesystem::device::set_request_wait(|queue, ready| {
+        use crate::time::wait::WaitTimeout;
+
+        queue
+            .wait_until_or_timeout(|| ready().then_some(()), &Duration::from_secs(120))
+            .is_ok()
+    });
     aster_virtio::device::filesystem::device::set_request_credentials(|| {
         use crate::process::posix_thread::AsPosixThread;
         let Some(task) = ostd::task::Task::current() else {

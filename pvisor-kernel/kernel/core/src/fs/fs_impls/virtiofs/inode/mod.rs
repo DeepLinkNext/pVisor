@@ -8,6 +8,7 @@ mod ops;
 mod page_cache;
 
 pub(super) use ops::read_cached;
+pub(super) use page_cache::submit_lower_read;
 
 use core::{
     ops::Range,
@@ -256,7 +257,14 @@ impl VirtioFsInode {
 
     pub(super) fn expose_page_cache(&self) -> Result<Arc<Vmo>> {
         let mut inner = self.inner.write();
-        Ok(self.ensure_page_cache(&mut inner)?.expose())
+        let cache = self.ensure_page_cache(&mut inner)?;
+        if !cache.exposed {
+            let fs = self.fs_ref();
+            if fs.image().is_none() && fs.wal_stage().is_none() {
+                fs.inode_cache().track_writeback(&self.weak_self);
+            }
+        }
+        Ok(cache.expose())
     }
 
     /// Updates a cached inode with a fresh FUSE entry reply.
@@ -407,7 +415,11 @@ impl Inode for VirtioFsInode {
     fn resize(&self, _self_dentry: &Dentry, new_size: usize) -> Result<()> {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage() {
-            return stage.lock().resize_baseline(self, new_size);
+            let (object, pages) = stage.lock().baseline_pages(self)?;
+            let mut pages = pages.lock();
+            return stage
+                .lock()
+                .resize(self.ino(), object, &mut pages, new_size);
         }
         if self.type_() != InodeType::File {
             return_errno_with_message!(Errno::EISDIR, "resize on non-regular file");

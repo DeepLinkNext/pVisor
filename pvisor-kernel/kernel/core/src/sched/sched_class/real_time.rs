@@ -51,19 +51,7 @@ impl RealTimePolicy {
     }
 }
 
-/// The scheduling attribute for the REAL-TIME scheduling class.
-///
-/// This structure provides not-only the priority of the thread,
-/// but also the time slice for the thread, measured in [`sched_clock`]s.
-///
-/// - If the time slice is not set, the thread is considered to be a FIFO
-///   thread, and will be executed to its end if there no thread with a
-///   lower priority.
-/// - If the time slice is set, the thread is considered to be an RR
-///   (round-robin) thread, and will be executed for the time slice, and
-///   then it will be put back to the inactive array.
-///
-/// [`sched_clock`]: super::sched_clock
+/// Internal priority (lower wins) and RR quantum in scheduler clocks.
 #[derive(Debug)]
 pub(crate) struct RealTimeAttr {
     prio: AtomicU8,
@@ -110,10 +98,14 @@ impl core::fmt::Debug for PrioArray {
 }
 
 impl PrioArray {
-    fn enqueue(&mut self, thread: Arc<Task>, prio: u8) {
+    fn enqueue(&mut self, thread: Arc<Task>, prio: u8, interrupted: bool) {
         let queue = &mut self.queue[usize::from(prio)];
         let is_empty = queue.is_empty();
-        queue.push_back(thread);
+        if interrupted {
+            queue.push_front(thread);
+        } else {
+            queue.push_back(thread);
+        }
         if is_empty {
             self.map.set(usize::from(prio), true);
         }
@@ -138,74 +130,68 @@ impl PrioArray {
     }
 }
 
-/// The per-cpu run queue for the REAL-TIME scheduling class.
-///
-/// The REAL-TIME scheduling class is implemented as a classic O(1)
-/// priority algorithm.
-///
-/// It uses a bit array to track which priority levels have runnable
-/// threads, and a vector of queues to store the threads.
-///
-/// Threads are popped & dequeued from the active array (`array[index]`), and
-/// are enqueued into the inactive array (`array[!index]`). When the active array
-/// is empty, the 2 arrays are swapped by `index`.
+/// FIFO and RR share one ordered set of runnable priorities per CPU.
 #[derive(Debug)]
 pub(super) struct RealTimeClassRq {
     #[expect(unused)]
     cpu: CpuId,
-    index: bool,
-    array: [PrioArray; 2],
+    ready: PrioArray,
     nr_running: usize,
 }
 
 impl RealTimeClassRq {
+    pub(super) fn remove(&mut self, attr: &SchedAttr) -> Option<Arc<Task>> {
+        let prio = usize::from(attr.real_time.prio.load(Relaxed));
+        let queue = &mut self.ready.queue[prio];
+        let index = queue
+            .iter()
+            .position(|task| core::ptr::eq(task.as_thread().unwrap().sched_attr(), attr))?;
+        let task = queue.remove(index)?;
+        if queue.is_empty() {
+            self.ready.map.set(prio, false);
+        }
+        self.nr_running -= 1;
+        Some(task)
+    }
+
     pub(crate) fn new(cpu: CpuId) -> RealTimeClassRq {
         RealTimeClassRq {
             cpu,
-            index: false,
-            array: array::from_fn(|_| PrioArray {
+            ready: PrioArray {
                 map: bitarr![0; 100],
                 queue: array::from_fn(|_| VecDeque::new()),
-            }),
+            },
             nr_running: 0,
         }
     }
 
-    fn active_array(&mut self) -> &mut PrioArray {
-        &mut self.array[usize::from(self.index)]
+    pub(super) fn enqueue_rt(&mut self, task: Arc<Task>, interrupted: bool) {
+        let attr = task.as_thread().unwrap().sched_attr();
+        let prio = attr.real_time.prio.load(Relaxed);
+        self.ready.enqueue(task, prio, interrupted);
+        self.nr_running += 1;
     }
 
-    fn inactive_array(&mut self) -> &mut PrioArray {
-        &mut self.array[usize::from(!self.index)]
+    pub(super) fn can_yield(&self, attr: &SchedAttr) -> bool {
+        self.ready
+            .peek_prio()
+            .is_some_and(|prio| prio <= attr.real_time.prio.load(Relaxed))
     }
 
-    fn swap_arrays(&mut self) {
-        self.index = !self.index;
-    }
-
-    fn fifo_can_yield(&self, attr: &RealTimeAttr) -> bool {
-        self.array[usize::from(self.index)].peek_prio().is_some()
-            || self.array[usize::from(!self.index)]
-                .peek_prio()
-                .is_some_and(|prio| prio < attr.prio.load(Relaxed))
-    }
-
-    #[cfg(target_arch = "x86_64")]
     pub(super) fn preemption_delay(&self, rt: &CurrentRuntime, attr: &SchedAttr) -> Option<u64> {
         let attr = &attr.real_time;
-        match attr.time_slice.load(Relaxed) {
-            0 => self.fifo_can_yield(attr).then_some(0),
-            slice => (!self.is_empty()).then_some(slice.saturating_sub(rt.period_delta)),
+        match self.ready.peek_prio()?.cmp(&attr.prio.load(Relaxed)) {
+            core::cmp::Ordering::Less => Some(0),
+            core::cmp::Ordering::Equal => NonZero::new(attr.time_slice.load(Relaxed))
+                .map(|slice| slice.get().saturating_sub(rt.period_delta)),
+            core::cmp::Ordering::Greater => None,
         }
     }
 }
 
 impl SchedClassRq for RealTimeClassRq {
     fn enqueue(&mut self, entity: Arc<Task>, _: Option<EnqueueFlags>) {
-        let sched_attr = entity.as_thread().unwrap().sched_attr();
-        let prio = sched_attr.real_time.prio.load(Relaxed);
-        self.inactive_array().enqueue(entity, prio);
-        self.nr_running += 1;
+        self.enqueue_rt(entity, false);
     }
 
     fn len(&self) -> usize {
@@ -221,12 +207,7 @@ impl SchedClassRq for RealTimeClassRq {
             return None;
         }
 
-        (self.active_array().pop())
-            .or_else(|| {
-                self.swap_arrays();
-                self.active_array().pop()
-            })
-            .inspect(|_| self.nr_running -= 1)
+        self.ready.pop().inspect(|_| self.nr_running -= 1)
     }
 
     fn update_current(
@@ -235,13 +216,9 @@ impl SchedClassRq for RealTimeClassRq {
         attr: &SchedAttr,
         flags: UpdateFlags,
     ) -> bool {
-        let attr = &attr.real_time;
-
         match flags {
-            UpdateFlags::Tick | UpdateFlags::Yield => match attr.time_slice.load(Relaxed) {
-                0 => self.fifo_can_yield(attr),
-                ts => ts <= rt.period_delta && !self.is_empty(),
-            },
+            UpdateFlags::Tick => self.preemption_delay(rt, attr) == Some(0),
+            UpdateFlags::Yield => self.can_yield(attr),
             UpdateFlags::Wait | UpdateFlags::Exit => !self.is_empty(),
         }
     }
