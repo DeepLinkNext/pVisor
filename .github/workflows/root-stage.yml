@@ -9,6 +9,7 @@ on:
       - "crates/pvisor-guest/**"
       - "pvisor-kernel/**"
       - "tests/hardware/root_stage.py"
+      - "tests/hardware/root_wal_barrier.c"
       - "tests/root_stage_guest.rs"
       - "tests/root_wal_chaos_guest.rs"
   workflow_dispatch:
@@ -44,7 +45,9 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_stage_guest.rs -o "$RUNNER_TEMP/probe"
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
-          cargo build --locked -p pvisor-cli --bin pvisor -p pvisor --example vm_root_stage --target-dir target
+          cargo build --locked -p pvisor-cli --bin pvisor -p pvisor --example vm_root_stage -p pvisor-vm --example vm_api_case --target-dir target
+      - name: WAL transfer during blocked and failed barriers
+        run: python3 tests/hardware/root_stage.py pipeline target/debug/examples/vm_api_case "$RUNNER_TEMP/probe"
       - name: Docker checkpoint, container restart and staged bind isolation
         id: docker
         run: python3 tests/hardware/root_stage.py docker target/debug/pvisor "$RUNNER_TEMP/probe"

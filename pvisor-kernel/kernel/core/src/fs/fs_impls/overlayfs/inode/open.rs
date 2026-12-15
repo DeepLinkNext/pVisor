@@ -88,14 +88,21 @@ impl OverlayDirOpenHandle {
     fn emit_entries(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         // The slot guard spans the whole emission: this handle's slot is the outer lock here.
         let mut slot = self.readdir_cache_snapshot.lock();
-        let payload = if offset != 0
+        let (payload, recheck_identity) = if offset != 0
             && let Some(frozen) = slot.as_ref()
         {
-            Arc::clone(frozen)
+            // Keep frozen cookies, but a name may now be hidden or replaced.
+            let stale = !self.inode.fs_arc().identity().is_same_fs_passthrough()
+                && !self
+                    .inode
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, frozen));
+            (Arc::clone(frozen), stale)
         } else {
             let current = self.inode.current_readdir_cache()?; // takes/releases the inode lock inside
             *slot = Some(Arc::clone(&current));
-            current
+            (current, false)
         };
         let mut last_cookie: Option<usize> = None;
         let mut emitted_any = false;
@@ -134,7 +141,7 @@ impl OverlayDirOpenHandle {
             let cookie = 3 + position;
             let ino = if entry.is_whiteout() {
                 None
-            } else if entry.overlay_ino() == 0 {
+            } else if entry.overlay_ino() == 0 || recheck_identity {
                 match self.inode.lookup(entry.name()) {
                     Ok(child) => Some(child.ino()),
                     // A name that is gone or now hidden stops being visible here as well.

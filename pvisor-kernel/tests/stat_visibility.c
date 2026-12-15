@@ -2,6 +2,7 @@
 /* Hardware probe for host mutations through a virtio-fs root. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -281,8 +282,51 @@ static int wide_directory(unsigned count)
     return 7;
 }
 
+static int wal_scan(unsigned count)
+{
+    ino_t inos[512] = {0};
+    assert(count > 0 && count <= 512);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        DIR *dir = opendir("/files");
+        assert(dir);
+        unsigned char seen[512] = {0};
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+                continue;
+            unsigned i;
+            char extra;
+            assert(sscanf(entry->d_name, "f%u%c", &i, &extra) == 1);
+            assert(i < count && !seen[i] && entry->d_type == DT_REG && entry->d_ino);
+            seen[i] = 1;
+            if (pass == 0)
+                inos[i] = entry->d_ino;
+            else
+                assert(inos[i] == entry->d_ino);
+        }
+        for (unsigned i = 0; i < count; ++i)
+            assert(seen[i]);
+        if (pass == 1 && count == 32) {
+            /* Resume the frozen snapshot after the lower name is hidden. */
+            assert(unlink("/files/f0") == 0);
+            seekdir(dir, 2);
+            unsigned remaining = 0;
+            while ((entry = readdir(dir))) {
+                assert(strcmp(entry->d_name, "f0") != 0);
+                ++remaining;
+            }
+            assert(remaining == count - 1);
+        }
+        assert(closedir(dir) == 0);
+    }
+    puts("WAL_SCAN_OK");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--wal-scan") == 0)
+        return wal_scan(strtoul(argv[2], NULL, 10));
     if (argc == 3 && strcmp(argv[1], "--open-metadata") == 0)
         return open_metadata(argv[2]);
     if (argc == 2 && strcmp(argv[1], "--open-visibility") == 0)

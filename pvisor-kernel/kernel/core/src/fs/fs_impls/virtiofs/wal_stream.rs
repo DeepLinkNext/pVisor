@@ -23,7 +23,7 @@ use crate::{
 
 const MAPPED_BYTES: usize = 1 << 20;
 const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
-const TRANSFER: usize = 64 << 10;
+pub(super) const TRANSFER: usize = 64 << 10;
 const MAX_SEGMENTS: usize = 128;
 // Leave room for metadata producers, which still append under the stage lock.
 const MAX_RESERVED_WRITE: usize = 256 << 10;
@@ -44,27 +44,21 @@ fn reserve_transfer(bytes: &mut Vec<u8>, additional: usize) -> Result<()> {
     Ok(())
 }
 
-// Each sealed prefix stays readable in the guest until the worker accepts it.
-struct Segment {
-    bytes: Arc<Vec<u8>>,
-    commit: bool,
-}
-
 #[derive(Default)]
 struct Stream {
     end: usize,
     released: usize,
     published: usize,
-    checkpoint: usize,
     acknowledged: usize,
-    pending: VecDeque<Segment>,
+    // Keep the in-flight segment charged and readable until transfer completes.
+    pending: VecDeque<Arc<Vec<u8>>>,
     tail: Vec<u8>,
     reserved: QueueSpace,
-    running: bool,
+    transferring: bool,
+    publishing: bool,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
-    publish_error: Option<Error>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -86,11 +80,6 @@ impl QueueSpace {
     }
 }
 
-enum Action {
-    Transfer { offset: usize, bytes: Arc<Vec<u8>> },
-    Publish { previous: usize, end: usize },
-}
-
 impl Stream {
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
@@ -98,28 +87,21 @@ impl Stream {
             && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
     }
 
-    fn seal(&mut self, commit: bool) {
+    fn seal(&mut self) {
         if !self.tail.is_empty() {
-            self.pending.push_back(Segment {
-                bytes: Arc::new(core::mem::take(&mut self.tail)),
-                commit,
-            });
+            self.pending
+                .push_back(Arc::new(core::mem::take(&mut self.tail)));
         }
     }
 
-    fn next(&self) -> Option<Action> {
-        if self.checkpoint > self.acknowledged && self.publish_error.is_none() {
-            Some(Action::Publish {
-                previous: self.published,
-                end: self.checkpoint,
-            })
-        } else if self.transfer_error.is_none() {
-            self.pending.front().map(|segment| Action::Transfer {
-                offset: self.released,
-                bytes: segment.bytes.clone(),
-            })
+    fn publication_ready(&self, end: usize) -> Option<Result<()>> {
+        if end <= self.acknowledged {
+            Some(Ok(()))
+        } else if end > self.released {
+            // A later transfer failure cannot invalidate a staged prefix.
+            self.transfer_error.map(Err)
         } else {
-            None
+            (!self.publishing).then_some(Ok(()))
         }
     }
 }
@@ -211,7 +193,7 @@ impl Journal {
         s.tail.extend_from_slice(prefix);
         if !suffix.is_empty() {
             next.extend_from_slice(suffix);
-            s.seal(false);
+            s.seal();
             s.tail = next;
             self.start(s);
         }
@@ -219,25 +201,38 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn submit(self: &Arc<Self>) -> usize {
+    pub(super) fn sync(self: &Arc<Self>) -> Result<()> {
         let mut s = self.stream.lock();
-        s.seal(true);
+        let end = s.end;
+        s.seal();
         s.submissions = s.submissions.wrapping_add(1);
         s.transfer_error = None;
-        s.publish_error = None;
         self.start(&mut s);
-        s.end
-    }
+        drop(s);
 
-    pub(super) fn wait(&self, end: usize) -> Result<()> {
-        self.wait_for(|| {
+        // The caller owns the barrier, leaving the work queue free to stage
+        // later segments even on a single vCPU. Only one cursor may be in flight.
+        let mut s = self.wait_for(|| {
             let s = self.stream.lock();
-            if s.acknowledged >= end {
-                Some(Ok(()))
-            } else {
-                s.publish_error.or(s.transfer_error).map(Err)
-            }
-        })
+            s.publication_ready(end).map(|result| result.map(|()| s))
+        })?;
+        if end <= s.acknowledged {
+            return Ok(());
+        }
+        s.publishing = true;
+        let previous = s.published;
+        // A failed barrier may have left a newer cursor visible. Never rewind it.
+        let target = end.max(previous);
+        drop(s);
+        let result = self.publish(previous, target);
+        let mut s = self.stream.lock();
+        if result.is_ok() {
+            s.acknowledged = target;
+        }
+        s.publishing = false;
+        drop(s);
+        self.progress.wake_all();
+        result
     }
 
     fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<Result<T>>) -> Result<T> {
@@ -253,10 +248,8 @@ impl Journal {
         }
         match self.progress.wait_until_or_timeout(ready, &STALL_TIMEOUT) {
             Ok(result) => result,
-            Err(_) => {
-                self.mark_stalled();
-                Err(Errno::ETIMEDOUT.into())
-            }
+            // A queued caller owns no DMA. Only wal_io can declare the transport stalled.
+            Err(_) => Err(Errno::ETIMEDOUT.into()),
         }
     }
 
@@ -290,57 +283,44 @@ impl Journal {
     }
 
     fn start(self: &Arc<Self>, s: &mut Stream) {
-        if s.running || self.stalled.load(Ordering::Acquire) || s.next().is_none() {
+        if s.transferring
+            || self.stalled.load(Ordering::Acquire)
+            || s.pending.is_empty()
+            || s.transfer_error.is_some()
+        {
             return;
         }
-        s.running = true;
+        s.transferring = true;
         let journal = self.clone();
         work_queue::submit_work_func(move || journal.run(), WorkPriority::Normal);
     }
 
     fn run(&self) {
         loop {
-            let (action, submission) = {
+            let (offset, bytes, submission) = {
                 let mut s = self.stream.lock();
-                if self.stalled.load(Ordering::Acquire) {
-                    s.running = false;
+                if self.stalled.load(Ordering::Acquire) || s.transfer_error.is_some() {
+                    s.transferring = false;
                     return;
                 }
-                let Some(action) = s.next() else {
-                    s.running = false;
+                let Some(bytes) = s.pending.front() else {
+                    s.transferring = false;
                     return;
                 };
-                (action, s.submissions)
+                (s.released, bytes.clone(), s.submissions)
             };
-            match action {
-                Action::Transfer { offset, bytes } => {
-                    let result = self.transfer(offset, &bytes);
-                    let mut s = self.stream.lock();
-                    match result {
-                        Ok(()) => {
-                            let segment = s.pending.pop_front().unwrap();
-                            s.released = offset + bytes.len();
-                            if segment.commit {
-                                s.checkpoint = s.released;
-                            }
-                        }
-                        Err(err) if s.submissions == submission => s.transfer_error = Some(err),
-                        Err(_) => {}
-                    }
-                    self.progress.wake_all();
+            let result = self.transfer(offset, &bytes);
+            let mut s = self.stream.lock();
+            match result {
+                Ok(()) => {
+                    s.pending.pop_front();
+                    s.released = offset + bytes.len();
                 }
-                Action::Publish { previous, end } => {
-                    let result = self.publish(previous, end);
-                    let mut s = self.stream.lock();
-                    match result {
-                        Ok(()) => s.acknowledged = end,
-                        Err(err) if s.submissions == submission => s.publish_error = Some(err),
-                        Err(_) => {}
-                    }
-                    // A failed exchange must not stop staging later segments.
-                    self.progress.wake_all();
-                }
+                Err(err) if s.submissions == submission => s.transfer_error = Some(err),
+                Err(_) => {}
             }
+            drop(s);
+            self.progress.wake_all();
         }
     }
 
@@ -373,6 +353,10 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn in_spool(&self, offset: usize, len: usize) -> bool {
+        offset >= MAPPED_BYTES && offset + len <= self.stream.lock().released
+    }
+
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         let s = self.stream.lock();
         let end = offset
@@ -385,7 +369,7 @@ impl Journal {
             for bytes in s
                 .pending
                 .iter()
-                .map(|seg| seg.bytes.as_slice())
+                .map(|seg| seg.as_slice())
                 .chain(core::iter::once(s.tail.as_slice()))
             {
                 let from = offset.max(base);
@@ -400,12 +384,20 @@ impl Journal {
             }
         }
         drop(s);
-        if stored == 0 {
+        // Only released bytes are immutable in the shared window.
+        let mapped = MAPPED_BYTES.saturating_sub(offset).min(stored);
+        if mapped != 0 {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            crate::device::read_wal_bytes(offset, &mut dst[..mapped])?;
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        if stored == mapped {
             return Ok(());
         }
-        let mut pos = offset;
+        let mut pos = offset + mapped;
         self.wal_io(|wait| {
-            for chunk in dst[..stored].chunks_mut(TRANSFER) {
+            for chunk in dst[mapped..stored].chunks_mut(TRANSFER) {
                 self.session.wal_read(pos as u64, chunk, wait)?;
                 pos += chunk.len();
             }
@@ -475,7 +467,7 @@ mod reservation_tests {
         };
         for seal in [false, true] {
             if seal {
-                s.seal(true);
+                s.seal();
             }
             assert!(s.has_space(fits));
             assert!(!s.has_space(too_many));
@@ -506,8 +498,19 @@ impl Extents {
     }
 
     pub(super) fn replace(&mut self, range: Range<usize>, source: usize) {
+        // An append can share only its first page with the preceding extent.
+        let last_end = self.ranges.last_key_value().map_or(0, |(_, &(end, _))| end);
+        if range.start >= last_end {
+            let first_new = (range.start / PAGE_SIZE).max(last_end.div_ceil(PAGE_SIZE));
+            self.pages += range.end.div_ceil(PAGE_SIZE) - first_new;
+            self.ranges.insert(range.start, (range.end, source));
+            return;
+        }
         self.pages += (range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE))
-            .filter(|idx| !self.overlaps(idx * PAGE_SIZE..(idx + 1) * PAGE_SIZE))
+            .filter(|idx| {
+                self.last_overlap(idx * PAGE_SIZE..(idx + 1) * PAGE_SIZE)
+                    .is_none()
+            })
             .count();
         self.split(range.start);
         self.split(range.end);
@@ -531,17 +534,44 @@ impl Extents {
         }
     }
 
-    pub(super) fn overlaps(&self, range: Range<usize>) -> bool {
-        self.ranges
-            .range(..range.end)
-            .next_back()
-            .is_some_and(|(_, (end, _))| *end > range.start)
+    /// The last intersecting extent, clipped like `parts`. A full match
+    /// supplies the journal offset without a second tree lookup.
+    pub(super) fn last_overlap(&self, range: Range<usize>) -> Option<(Range<usize>, usize)> {
+        let (&start, &(end, source)) = self.ranges.range(..range.end).next_back()?;
+        if end <= range.start {
+            return None;
+        }
+        let from = start.max(range.start);
+        Some((from..end.min(range.end), source + (from - start)))
+    }
+
+    // Stop at holes, reversed log offsets or more than 1/8 extra bytes.
+    pub(super) fn read_span(
+        first: Range<usize>,
+        source: usize,
+        rest: impl Iterator<Item = (Range<usize>, usize)>,
+    ) -> (usize, usize) {
+        let mut span = first.len();
+        let mut end = first.end;
+        for (next, offset) in rest {
+            if next.start != end || offset < source + span {
+                break;
+            }
+            let len = offset - source + next.len();
+            let payload = next.end - first.start;
+            if len > TRANSFER || len - payload > payload / 8 {
+                break;
+            }
+            span = len;
+            end = next.end;
+        }
+        (end, span)
     }
 
     pub(super) fn parts(
         &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
+    ) -> impl Iterator<Item = (Range<usize>, usize)> + Clone + '_ {
         let first = self
             .ranges
             .range(..range.start)

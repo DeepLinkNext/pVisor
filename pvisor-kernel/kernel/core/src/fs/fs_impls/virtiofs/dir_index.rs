@@ -78,6 +78,7 @@ struct ImageEntry {
 #[derive(Default)]
 struct State {
     unsupported: bool,
+    single_page: Option<Scope>,
     demand: Option<Demand>,
     window: Option<Window>,
 }
@@ -277,6 +278,16 @@ impl DirIndex {
         .then(|| entry.reply.attr())
     }
 
+    /// A short scan is cheaper to follow with ordinary TTL-bearing lookups.
+    /// This hint never supplies an entry or changes ownership of an existing window.
+    pub(super) fn note_single_page(&self, parent: FuseNodeId) {
+        if let Some(scope) = Scope::current(&self.session, parent)
+            && let Some(mut state) = self.state.try_lock()
+        {
+            state.single_page = Some(scope);
+        }
+    }
+
     pub(super) fn lookup(
         &self,
         parent: FuseNodeId,
@@ -302,6 +313,7 @@ impl DirIndex {
             && let Some(scope) = scope
             && let Some(mut state) = self.state.try_lock()
             && !state.unsupported
+            && state.single_page != Some(scope)
             && Scope::current(&self.session, parent) == Some(scope)
             && state
                 .window
@@ -357,7 +369,8 @@ impl DirIndex {
                 (offset, NEXT_WINDOW)
             } else {
                 let demand = state.demand.as_ref()?;
-                if demand.scope != scope
+                if state.single_page == Some(scope)
+                    || demand.scope != scope
                     || demand.names.len() < DISTINCT_NAMES
                     || demand.names.iter().any(|n| n == name)
                 {

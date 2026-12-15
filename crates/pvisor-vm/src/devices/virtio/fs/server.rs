@@ -565,7 +565,10 @@ impl<F: FileSystem + Sync> Server<F> {
             }
         } else {
             match spool.read(offset, &mut buf) {
-                Ok(()) => reply_ok(None::<u8>, Some(&buf), header.unique, w),
+                Ok(()) => {
+                    self.profile.add("wal_read_bytes", u64::from(size));
+                    reply_ok(None::<u8>, Some(&buf), header.unique, w)
+                }
                 Err(e) => reply_error(linux_error(e), header.unique, w),
             }
         }

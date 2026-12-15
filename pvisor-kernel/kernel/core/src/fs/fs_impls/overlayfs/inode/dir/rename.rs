@@ -178,6 +178,9 @@ impl<'x> RenameFacts<'x> {
             lower_layer_holds_new_name_as_directory,
             fs.policy(),
         )?;
+        if matches!(whiteout, WhiteoutAction::Create | WhiteoutAction::Exchange) {
+            fs.check_whiteout_name(&old_child_dentry.name())?;
+        }
 
         Ok(Self {
             lower_layer_holds_new_name_as_directory,
@@ -402,16 +405,22 @@ impl<'x> RenameFacts<'x> {
         let old_name = self.source_dentry.name();
         let upper_parent = self.old_parent.writable_upper().dentry();
         let new_upper_parent = self.new_parent.writable_upper().dentry();
+        let fs = self.old_parent.fs_arc();
+        let atomic_whiteout = self.whiteout == WhiteoutAction::Create && fs.has_wal_upper();
         upper_parent.as_dir_dentry_or_err()?.rename(
             &old_name,
             &new_upper_parent.as_dir_dentry_or_err()?,
             self.new_name,
-            self.mode,
+            if atomic_whiteout {
+                RenameMode::Whiteout
+            } else {
+                self.mode
+            },
         )?;
 
-        let fs = self.old_parent.fs_arc();
         let outcome = match self.whiteout {
             WhiteoutAction::None | WhiteoutAction::Exchange => Ok(()),
+            WhiteoutAction::Create if atomic_whiteout => Ok(()),
             WhiteoutAction::Create => fs.publish_whiteout(upper_parent, &old_name, None),
             WhiteoutAction::ExchangeThenDelete => fs.remove_whiteout(upper_parent, &old_name),
         };

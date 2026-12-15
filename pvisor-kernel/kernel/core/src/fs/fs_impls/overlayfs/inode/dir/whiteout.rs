@@ -32,7 +32,7 @@ use crate::{
             real::read_child_names,
         },
         vfs::{
-            inode::{MknodType, RenameMode},
+            inode::{Metadata, MknodType, RenameMode},
             path::Dentry,
             xattr::XattrNamespace,
         },
@@ -171,7 +171,14 @@ impl OverlayFs {
     /// record counts by its presence alone: the stored bytes are never compared. The answer reuses
     /// the metadata already read for the char-device arm, so no extra real-layer call is made.
     pub(in super::super) fn is_whiteout(&self, real_dentry: &Dentry) -> Result<bool> {
-        let metadata = real_dentry.inode().metadata()?;
+        self.is_whiteout_with_metadata(real_dentry, &real_dentry.inode().metadata()?)
+    }
+
+    pub(in super::super) fn is_whiteout_with_metadata(
+        &self,
+        real_dentry: &Dentry,
+        metadata: &Metadata,
+    ) -> Result<bool> {
         if metadata.type_ == InodeType::CharDevice
             && metadata.self_dev_id.is_none_or(|dev_id| dev_id.is_null())
         {

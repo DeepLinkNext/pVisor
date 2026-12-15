@@ -422,10 +422,7 @@ impl DirDentry<'_> {
             return Ok(None);
         };
         let (inode, extra) = result?;
-        Ok(Some((
-            self.publish_child(name, inode, children),
-            extra,
-        )))
+        Ok(Some((self.publish_child(name, inode, children), extra)))
     }
 
     fn publish_child(
@@ -571,10 +568,12 @@ impl DirDentry<'_> {
     /// full path-component semantics should use
     /// [`super::PathResolver::lookup_at_path`].
     pub(in crate::fs) fn lookup_child(&self, name: &str) -> Result<Arc<Dentry>> {
-        self.lookup_child_observed(name, None).map(|(dentry, _)| dentry)
+        self.lookup_child_observed(name, None)
+            .map(|(dentry, _)| dentry)
     }
 
-    pub(super) fn lookup_child_observed(
+    /// The optional metadata belongs to this lookup only, not a new cache lifetime.
+    pub(in crate::fs) fn lookup_child_observed(
         &self,
         name: &str,
         mount: Option<&super::Mount>,
@@ -588,7 +587,9 @@ impl DirDentry<'_> {
             if let CachedDentry::Positive { dentry } = &cached_entry
                 && dentry.is_mountpoint()
                 && mount.is_some_and(|mount| mount.get(dentry).is_some())
-                && self.inode.confirms_mountpoint(name, dentry.inode().as_ref())
+                && self
+                    .inode
+                    .confirms_mountpoint(name, dentry.inode().as_ref())
             {
                 return Ok((dentry.clone(), None));
             }
@@ -796,6 +797,9 @@ impl DirDentry<'_> {
 
         let old_dir_inode = self.inode();
 
+        if mode == RenameMode::Whiteout && !old_dir_inode.fs().is_wal_stage() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         let max_namelen = old_dir_inode.fs().sb().namelen;
         if old_name.len() > max_namelen || new_name.len() > max_namelen {
             return_errno_with_message!(Errno::ENAMETOOLONG, "old_name or new_name is too long");
@@ -805,7 +809,9 @@ impl DirDentry<'_> {
             // The two are the same dentry, we just modify the name
             if old_name == new_name {
                 match mode {
-                    RenameMode::Replace | RenameMode::Exchange => return Ok(()),
+                    RenameMode::Replace | RenameMode::Exchange | RenameMode::Whiteout => {
+                        return Ok(());
+                    }
                     RenameMode::NoReplace => {
                         return_errno_with_message!(Errno::EEXIST, "the new path already exists");
                     }
@@ -841,8 +847,8 @@ impl DirDentry<'_> {
             old_dir_inode.rename(&old_dentry, self, new_name, replaced_inode, mode)?;
 
             match mode {
-                RenameMode::Replace | RenameMode::NoReplace => {
-                    children.delete(old_name);
+                RenameMode::Replace | RenameMode::NoReplace | RenameMode::Whiteout => {
+                    children.retire_rename_source(old_name, mode);
                     old_dentry
                         .name_and_parent
                         .set(new_name, self.this())
@@ -898,8 +904,8 @@ impl DirDentry<'_> {
             old_dir_inode.rename(&old_dentry, new_dir, new_name, replaced_inode, mode)?;
 
             match mode {
-                RenameMode::Replace | RenameMode::NoReplace => {
-                    old_children.delete(old_name);
+                RenameMode::Replace | RenameMode::NoReplace | RenameMode::Whiteout => {
+                    old_children.retire_rename_source(old_name, mode);
                     old_dentry
                         .name_and_parent
                         .set(new_name, new_dir.this())
@@ -1161,7 +1167,9 @@ impl DentryChildren {
     ///
     /// This operation should not overwrite an existing entry.
     fn insert_negative(&mut self, name: String, valid_until: Option<Duration>) {
-        let prev = self.entries.insert(name, CachedDentry::new_negative(valid_until));
+        let prev = self
+            .entries
+            .insert(name, CachedDentry::new_negative(valid_until));
         debug_assert!(
             prev.is_none(),
             "insert_negative overwrote an existing entry",
@@ -1173,6 +1181,15 @@ impl DentryChildren {
             if new_count > NEGATIVE_ENTRY_LIMIT as u64 {
                 warn!("number of negative dentries has reached {}", new_count);
             }
+        }
+    }
+
+    fn retire_rename_source(&mut self, name: &str, mode: RenameMode) {
+        if mode == RenameMode::Whiteout {
+            // The source is now a different inode, not a negative dentry.
+            self.remove(name);
+        } else {
+            self.delete(name);
         }
     }
 

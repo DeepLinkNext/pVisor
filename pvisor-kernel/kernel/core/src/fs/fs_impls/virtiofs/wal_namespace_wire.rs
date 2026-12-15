@@ -48,6 +48,15 @@ impl Writer {
         &self.view
     }
 
+    /// Streamed frames are already owned by the journal. Reuse the last
+    /// payload only after its page-cache update has consumed it.
+    pub fn recycle_stream_payload(&mut self) -> Vec<u8> {
+        match self.view.drain_records().next_back().map(|r| r.operation) {
+            Some(Operation::Write { data, .. } | Operation::PrivateData { data }) => data,
+            _ => Vec::new(),
+        }
+    }
+
     #[cfg(test)]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -158,15 +167,25 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
         }
         Operation::Whiteout { name, .. } => 9 + name.len() + 8,
         Operation::SetAttrs { .. } => 18,
-        Operation::Symlink { name, target, .. } => 9 + name.len() + 8 + target.len(),
+        Operation::SetTimes { .. } => 32,
+        Operation::Symlink { name, target, .. } => 9 + name.len() + 16 + target.len(),
         Operation::Link { name, .. } => 9 + name.len() + 8,
         Operation::Chmod { .. } => 10,
         Operation::Unlink { name, .. } | Operation::Rmdir { name, .. } => 9 + name.len() + 8,
-        Operation::Rename { from, to, .. } => {
+        Operation::Rename {
+            from, to, whiteout, ..
+        } => {
             let Outcome::Renamed { replaced, .. } = record.outcome else {
                 return Err(WireError::Invalid);
             };
-            9 + from.len() + 9 + to.len() + 1 + 8 + 1 + 8 * usize::from(replaced.is_some())
+            9 + from.len()
+                + 9
+                + to.len()
+                + 1
+                + 8
+                + 1
+                + 8 * usize::from(replaced.is_some())
+                + 8 * usize::from(whiteout.is_some())
         }
         Operation::Write { data, .. } => 16 + data.len(),
         Operation::Resize { .. } => 16,
@@ -273,10 +292,11 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
                 to_directory,
                 to,
                 replace,
+                whiteout,
             },
             Outcome::Renamed { object, replaced },
         ) => {
-            bytes.push(3);
+            bytes.push(if whiteout.is_some() { 19 } else { 3 });
             put_key(bytes, *from_directory, from)?;
             put_key(bytes, *to_directory, to)?;
             bytes.push(u8::from(*replace));
@@ -284,6 +304,9 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             bytes.push(u8::from(replaced.is_some()));
             if let Some(object) = replaced {
                 bytes.extend(object.to_le_bytes());
+            }
+            if let Some(id) = whiteout {
+                bytes.extend(id.to_le_bytes());
             }
         }
         (
@@ -304,12 +327,15 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
                 directory,
                 name,
                 target,
+                owner,
             },
             Outcome::Created(object),
         ) => {
             bytes.push(9);
             put_key(bytes, *directory, name)?;
             bytes.extend(object.to_le_bytes());
+            bytes.extend(owner.0.to_le_bytes());
+            bytes.extend(owner.1.to_le_bytes());
             bytes.extend_from_slice(target.as_bytes());
         }
         (
@@ -338,6 +364,21 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             bytes.extend(uid.to_le_bytes());
             bytes.extend(gid.to_le_bytes());
             bytes.extend(mode.to_le_bytes());
+        }
+        (
+            Operation::SetTimes {
+                object,
+                atime,
+                mtime,
+            },
+            Outcome::Data,
+        ) => {
+            bytes.push(18);
+            bytes.extend(object.to_le_bytes());
+            for time in [atime, mtime] {
+                bytes.extend(time.as_secs().to_le_bytes());
+                bytes.extend(time.subsec_nanos().to_le_bytes());
+            }
         }
         (Operation::Chmod { object, mode }, Outcome::Data) => {
             bytes.push(8);
@@ -388,6 +429,15 @@ fn key(bytes: &mut &[u8]) -> Result<(u64, Vec<u8>), WireError> {
     let directory = word(bytes)?;
     let length = take(bytes, 1)?[0] as usize;
     Ok((directory, take(bytes, length)?.to_vec()))
+}
+
+fn timestamp(data: &mut &[u8]) -> Result<core::time::Duration, WireError> {
+    let secs = word(data)?;
+    let nanos = id(data)?;
+    if nanos >= 1_000_000_000 {
+        return Err(WireError::Invalid);
+    }
+    Ok(core::time::Duration::new(secs, nanos))
 }
 
 fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireError> {
@@ -495,7 +545,15 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
                 Outcome::Unlinked(word(&mut data)?),
             )
         }
-        3 => {
+        18 => (
+            Operation::SetTimes {
+                object: word(&mut data)?,
+                atime: timestamp(&mut data)?,
+                mtime: timestamp(&mut data)?,
+            },
+            Outcome::Data,
+        ),
+        3 | 19 => {
             let (directory, name) = key(&mut data)?;
             let (to_directory, to) = key(&mut data)?;
             let replace = flag(&mut data)?;
@@ -512,6 +570,7 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
                     to_directory,
                     to,
                     replace,
+                    whiteout: (opcode == 19).then(|| word(&mut data)).transpose()?,
                 },
                 Outcome::Renamed { object, replaced },
             )
@@ -532,6 +591,7 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
         9 => {
             let (directory, name) = key(&mut data)?;
             let object = word(&mut data)?;
+            let owner = (id(&mut data)?, id(&mut data)?);
             let target = core::str::from_utf8(core::mem::take(&mut data))
                 .map_err(|_| WireError::Invalid)?
                 .into();
@@ -540,6 +600,7 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
                     directory,
                     name,
                     target,
+                    owner,
                 },
                 Outcome::Created(object),
             )
@@ -615,6 +676,71 @@ mod tests {
             to_directory: 2,
             to: b"target".to_vec(),
             replace: true,
+            whiteout: None,
+        }
+    }
+
+    #[test]
+    fn rename_and_whiteout_share_one_admission_and_replay_boundary() {
+        let mut op = rename();
+        let Operation::Rename { whiteout, .. } = &mut op else {
+            unreachable!()
+        };
+        *whiteout = Some(21);
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        let mut frame = Vec::new();
+        let rejected = writer.commit_stream(op.clone(), |bytes| {
+            frame.extend_from_slice(bytes);
+            Err(WireError::Capacity)
+        });
+        assert_eq!(rejected, Err(WireError::Capacity));
+        assert_eq!(writer.view().lookup(1, b"source"), Ok(Some(10)));
+        assert_eq!(writer.view().lookup(2, b"target"), Ok(Some(20)));
+        assert_eq!(writer.view().next_object(), 21);
+        let mut short = Writer::new(baseline(), frame.len() - 1);
+        assert_eq!(short.commit(op.clone()), Err(WireError::Capacity));
+        assert!(short.bytes().is_empty());
+        assert_eq!(short.view().lookup(1, b"source"), Ok(Some(10)));
+        assert_eq!(short.view().lookup(2, b"target"), Ok(Some(20)));
+        for cut in 1..frame.len() {
+            let mut host = baseline();
+            let mut cursor = 0;
+            assert!(replay_prefix(&mut host, &frame[..cut], &mut cursor).is_err());
+            assert_eq!(cursor, 0);
+            assert_eq!(host.lookup(1, b"source"), Ok(Some(10)));
+            assert_eq!(host.lookup(2, b"target"), Ok(Some(20)));
+        }
+        writer.commit(op).unwrap();
+        assert_eq!(writer.bytes(), frame);
+        let mut host = baseline();
+        replay_prefix(&mut host, &frame, &mut 0).unwrap();
+        assert_eq!(host.record_count(), 1);
+        assert_eq!(host.lookup(1, b"source"), Ok(Some(21)));
+        assert_eq!(host.lookup(2, b"target"), Ok(Some(10)));
+        assert_eq!(host.next_object(), 22);
+    }
+
+    #[test]
+    fn recycling_does_not_change_stream_bytes_or_sequence() {
+        let mut stream = Writer::new(baseline(), MAX_FRAME);
+        let mut reference = Writer::new(baseline(), 4 * MAX_FRAME);
+        let mut log = Vec::new();
+        for len in [CHUNK_BYTES, 64, 4096, 1] {
+            let mut data = stream.recycle_stream_payload();
+            if !log.is_empty() {
+                assert!(data.capacity() >= CHUNK_BYTES);
+            }
+            data.resize(len, 0);
+            data.fill(len as u8);
+            let op = Operation::PrivateData { data };
+            reference.commit(op.clone()).unwrap();
+            stream
+                .commit_stream(op, |bytes| {
+                    log.extend_from_slice(bytes);
+                    Ok::<_, WireError>(())
+                })
+                .unwrap();
+            assert_eq!(log, reference.bytes());
         }
     }
 
@@ -676,6 +802,7 @@ mod tests {
             from: from.into(),
             to: to.into(),
             replace: true,
+            whiteout: None,
         };
         let rmdir = |dir, name: &[u8]| Operation::Rmdir {
             directory: dir,
@@ -735,6 +862,7 @@ mod tests {
             directory: 1,
             name: b"sym".into(),
             target: target.into(),
+            owner: (123, 456),
         };
         let mut writer = Writer::new(baseline(), MAX_FRAME);
         for target in ["", "embedded\0nul", &"x".repeat(4096)] {

@@ -44,6 +44,7 @@ pub enum Operation {
         directory: Directory,
         name: Name,
         target: alloc::string::String,
+        owner: (u32, u32),
     },
     Link {
         directory: Directory,
@@ -72,6 +73,11 @@ pub enum Operation {
         gid: u32,
         mode: u16,
     },
+    SetTimes {
+        object: Object,
+        atime: core::time::Duration,
+        mtime: core::time::Duration,
+    },
     Chmod {
         object: Object,
         mode: u16,
@@ -86,6 +92,7 @@ pub enum Operation {
         to_directory: Directory,
         to: Name,
         replace: bool,
+        whiteout: Option<Object>,
     },
     Write {
         object: Object,
@@ -175,6 +182,10 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    pub fn next_object(&self) -> Object {
+        self.next_object
+    }
+
     pub fn new(
         baseline: u64,
         generation: u64,
@@ -358,6 +369,11 @@ impl Namespace {
         left == right || self.fold_masks && left.eq_ignore_ascii_case(right)
     }
 
+    pub fn reserved_name(&self, name: &[u8]) -> bool {
+        name.get(..4)
+            .is_some_and(|prefix| self.same_component(prefix, b".wh."))
+    }
+
     fn masks_child(&self, dir: Directory, name: &[u8], moving: Option<Object>) -> bool {
         if self.root_masks.is_empty() {
             return false;
@@ -496,7 +512,11 @@ impl Namespace {
                 directory,
                 name,
                 target,
+                owner,
             } => {
+                if owner.0 == u32::MAX || owner.1 == u32::MAX {
+                    return Err(Error::InvalidData);
+                }
                 if self.lookup(*directory, name)?.is_some() {
                     return Err(Error::Exists);
                 }
@@ -565,6 +585,20 @@ impl Namespace {
                 }
                 Ok(Outcome::Unlinked(object))
             }
+            Operation::SetTimes {
+                object,
+                atime,
+                mtime,
+            } => {
+                self.is_directory_for_attrs(*object)?;
+                if *object == 0
+                    || atime.as_secs() > i64::MAX as u64
+                    || mtime.as_secs() > i64::MAX as u64
+                {
+                    return Err(Error::InvalidData);
+                }
+                Ok(Outcome::Data)
+            }
             Operation::SetAttrs {
                 object,
                 uid,
@@ -594,7 +628,17 @@ impl Namespace {
                 to_directory,
                 to,
                 replace,
+                whiteout,
             } => {
+                if let Some(id) = whiteout {
+                    if *id != self.next_object
+                        || from.len() > 251
+                        || self.masks_child(*from_directory, from, None)
+                    {
+                        return Err(Error::InvalidData);
+                    }
+                    self.next_object.checked_add(1).ok_or(Error::Full)?;
+                }
                 let object = self.lookup(*from_directory, from)?.ok_or(Error::Missing)?;
                 let replaced = self.lookup(*to_directory, to)?;
                 if !replace && replaced.is_some() {
@@ -804,6 +848,7 @@ impl Namespace {
                     from,
                     to_directory,
                     to,
+                    whiteout,
                     ..
                 },
                 Outcome::Renamed { object, replaced },
@@ -814,7 +859,10 @@ impl Namespace {
                 if let Some(other) = replaced {
                     self.remove_link(other);
                 }
-                self.set_delta(*from_directory, from, None);
+                self.set_delta(*from_directory, from, *whiteout);
+                if whiteout.is_some() {
+                    self.next_object += 1;
+                }
                 self.set_delta(*to_directory, to, Some(object));
             }
             (
@@ -822,6 +870,7 @@ impl Namespace {
                 | Operation::Resize { .. }
                 | Operation::Chmod { .. }
                 | Operation::SetAttrs { .. }
+                | Operation::SetTimes { .. }
                 | Operation::PrivateData { .. },
                 Outcome::Data,
             ) => {}
@@ -945,6 +994,7 @@ mod tests {
             to_directory: 2,
             to: b"target".to_vec(),
             replace,
+            whiteout: None,
         }
     }
 
@@ -988,6 +1038,7 @@ mod tests {
                 directory: 1,
                 name: name.clone(),
                 target: "alias".into(),
+                owner: (1, 2),
             })
             .unwrap();
             ns.commit(Operation::Unlink {
@@ -1055,6 +1106,7 @@ mod tests {
             to_directory: 1,
             to: source.clone(),
             replace: false,
+            whiteout: None,
         })
         .unwrap();
         assert_eq!(ns.lookup(1, &source), Ok(Some(10)));
@@ -1172,6 +1224,7 @@ mod tests {
             to_directory: 1,
             to: b"source".to_vec(),
             replace,
+            whiteout: None,
         };
         assert_eq!(ns.commit(same(true)), Ok(Outcome::NoChange));
         assert_eq!(ns.commit(same(false)), Err(Error::Exists));

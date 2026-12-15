@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{FileExt, PermissionsExt},
+        unix::fs::{DirEntryExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     thread,
@@ -12,6 +12,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn futimens(fd: i32, times: *const [i64; 2]) -> i32;
     fn syncfs(fd: i32) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
     -> *mut c_void;
@@ -21,6 +22,7 @@ unsafe extern "C" {
 }
 
 const FAULT_PREFIX: usize = 20 * 1024;
+const SYNC_FLAGS: [i32; 2] = [0o4010000, 0o10000]; // Linux O_SYNC, O_DSYNC
 
 mod root_wal_chaos_guest;
 
@@ -118,7 +120,7 @@ fn detached_file(root: &fs::File) -> io::Result<()> {
     commit(root)?;
     let mut pressure = fs::File::create_new("/detached-pressure")?;
     let block = [0xa6; 64 * 1024];
-    for _ in 0..256 {
+    for _ in 0..640 {
         pressure.write_all(&block)?;
     }
     drop(pressure);
@@ -165,11 +167,90 @@ fn wait_for(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn wal_pipeline(action: &str) -> io::Result<()> {
+    fs::rename("/rename-source", "/wal-barrier")?;
+    let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
+    wait_for("/readonly/go")?;
+    if action == "transfer" {
+        let mut file = fs::File::create_new("/backpressure")?;
+        let mut accepted = 0;
+        loop {
+            match file.write(&[0x5a; 65536]) {
+                Ok(n) => {
+                    assert_eq!(n, 65536);
+                    accepted += n;
+                    // The mapped prefix plus the bounded transient queue.
+                    assert!(accepted <= 3 << 20);
+                }
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(5));
+                    break;
+                }
+            }
+        }
+        assert!(accepted >= 2 << 20);
+        assert!(
+            !first.is_finished(),
+            "suffix failure completed the earlier sync"
+        );
+        println!("WAL_BACKPRESSURE {accepted}");
+        io::stdout().flush()?;
+        first.join().unwrap()?;
+        file.sync_all()?;
+        println!("WAL_PIPELINE_OK");
+        return Ok(());
+    }
+    let start = Instant::now();
+    // Each writer alone exceeds the transient queue. Each append has one
+    // distinctive record, so the host can check for holes and interleaving.
+    fs::File::create_new("/append")?;
+    let mut workers = Vec::new();
+    for id in 0..2u8 {
+        workers.push(thread::spawn(move || -> io::Result<()> {
+            let mut private = fs::File::create_new(format!("/private-{id}"))?;
+            let mut shared = fs::OpenOptions::new().append(true).open("/append")?;
+            for seq in 0..48u8 {
+                private.write_all(&[id + 1; 65536])?;
+                let record = [id * 48 + seq; 4096];
+                assert_eq!(shared.write(&record)?, record.len());
+            }
+            Ok(())
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    assert!(
+        !first.is_finished(),
+        "sync returned before the host barrier"
+    );
+    println!("WAL_STAGED {}", start.elapsed().as_micros());
+    io::stdout().flush()?;
+    let second = fs::File::open("/append")?.sync_all();
+    let result = first.join().unwrap();
+    if action == "fail" {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+    } else {
+        result?;
+    }
+    second?;
+    println!("WAL_PIPELINE_OK");
+    Ok(())
+}
+
 fn async_writeback() -> io::Result<()> {
     let root = fs::File::open("/")?;
     fs::write("/prior", b"published")?;
     commit(&root)?;
     wait_for("/work/unavailable")?;
+    for flag in SYNC_FLAGS {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(flag)
+            .open(format!("/sync-{flag}"))?;
+        assert_eq!(file.write(b"sync").unwrap_err().raw_os_error(), Some(2));
+    }
     let mut queued = fs::File::create_new("/queued")?;
     queued.write_all(b"queued")?;
     assert_eq!(queued.sync_all().unwrap_err().raw_os_error(), Some(2));
@@ -180,9 +261,63 @@ fn async_writeback() -> io::Result<()> {
     fs::write("/final", b"without explicit syncfs")
 }
 
+fn check_wal_tail() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    let path = "/wal-tail";
+    let mut file = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    for _ in 0..65 {
+        file.write_all(&[0x53; 64])?;
+    }
+    let mut append = fs::OpenOptions::new().append(true).open(path)?;
+    append.write_all(b"appended")?;
+    assert_eq!(file.metadata()?.len(), 65 * 64 + 8);
+    file.set_len((2 * PAGE) as u64)?;
+    let mut expected = vec![0; 2 * PAGE];
+    expected[..65 * 64].fill(0x53);
+    expected[65 * 64..65 * 64 + 8].copy_from_slice(b"appended");
+    assert!(fs::read(path)? == expected, "nonzero append tail");
+    file.set_len(73)?;
+    file.write_all_at(&[0x37; 16 * 1024], 97)?;
+    file.write_all_at(b"!", (6 * PAGE + 7) as u64)?;
+    file.set_len((7 * PAGE) as u64)?;
+    expected.truncate(73);
+    expected.resize(7 * PAGE, 0);
+    expected[97..97 + 16 * 1024].fill(0x37);
+    expected[6 * PAGE + 7] = b'!';
+    assert!(
+        fs::read(path)? == expected,
+        "WAL tail or sparse hole mismatch"
+    );
+    fs::remove_file(path)
+}
+
 fn read_wal_cache(mib: usize) -> io::Result<()> {
     const BLOCK: usize = 4096;
     let blocks = mib * 1024 * 1024 / BLOCK;
+    // Force a mixed run out of cache before its first read. The suffix must
+    // stay zero even when the preceding payloads are read across frame gaps.
+    let mut mixed = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("/mixed")?;
+    let mut expected = vec![0; 65536];
+    for (i, chunk) in expected.chunks_exact_mut(1024).enumerate() {
+        chunk.fill(i as u8);
+        mixed.write_all(chunk)?;
+    }
+    expected[2045..6222].fill(0xa5);
+    mixed.write_all_at(&expected[2045..6222], 2045)?;
+    mixed.set_len(49153)?;
+    mixed.set_len(65536)?;
+    expected[49153..].fill(0);
+    fs::remove_file("/mixed")?;
+    mixed.write_all_at(b"private", 60000)?;
+    expected[60000..60007].copy_from_slice(b"private");
     let mut file = fs::File::options()
         .read(true)
         .write(true)
@@ -195,13 +330,70 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
         file.write_all(&buf)?;
     }
     file.sync_all()?;
-    for stride in [1, 641] {
-        for i in 0..blocks {
-            let block = i * stride % blocks;
-            file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
-            assert_eq!(buf[..4], (block as u32).to_le_bytes());
-            assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+    if mib == 40 {
+        let mut run = [0; 65536];
+        for _ in 0..2 {
+            for first in (0..blocks).step_by(run.len() / BLOCK) {
+                file.read_exact_at(&mut run, (first * BLOCK) as u64)?;
+                for (i, page) in run.chunks_exact(BLOCK).enumerate() {
+                    let block = first + i;
+                    assert_eq!(page[..4], (block as u32).to_le_bytes());
+                    assert!(page[4..].iter().all(|&byte| byte == (block % 251) as u8));
+                }
+            }
         }
+    } else {
+        let strides: &[usize] = match mib {
+            32 => &[1],
+            36 => &[641],
+            _ => &[1, 641],
+        };
+        for &stride in strides {
+            for i in 0..blocks {
+                let block = i * stride % blocks;
+                file.read_exact_at(&mut buf, (block * BLOCK) as u64)?;
+                assert_eq!(buf[..4], (block as u32).to_le_bytes());
+                assert!(buf[4..].iter().all(|&byte| byte == (block % 251) as u8));
+            }
+        }
+    }
+    let mut observed = vec![0; expected.len()];
+    mixed.read_exact_at(&mut observed, 0)?;
+    assert!(observed == expected, "mixed WAL refault mismatch");
+    if mib == 32 {
+        // Start a second cold run and change a predicted page before consuming it.
+        let first = 512;
+        for i in first..first + 11 {
+            file.read_exact_at(&mut buf, (i * BLOCK) as u64)?;
+            assert_eq!(buf[..4], (i as u32).to_le_bytes());
+        }
+        let changed = first + 11;
+        let offset = (changed * BLOCK) as u64;
+        file.write_all_at(b"X", offset + 123)?;
+        file.set_len(offset + 2 * BLOCK as u64 + 99)?;
+        file.set_len(offset + 6 * BLOCK as u64)?;
+        fs::remove_file("/wal-cache-probe")?;
+        file.write_all_at(b"private", offset + 4 * BLOCK as u64)?;
+        let mut pressure = fs::File::create_new("/evict")?;
+        for _ in 0..288 {
+            pressure.write_all(&[0; 65536])?;
+        }
+        for i in 0..6 {
+            let mut page = [0; BLOCK];
+            if i <= 2 {
+                page.fill(((changed + i) % 251) as u8);
+                page[..4].copy_from_slice(&((changed + i) as u32).to_le_bytes());
+            }
+            match i {
+                0 => page[123] = b'X',
+                2 => page[99..].fill(0),
+                4 => page[..7].copy_from_slice(b"private"),
+                _ => {}
+            }
+            file.read_exact_at(&mut buf, offset + (i * BLOCK) as u64)?;
+            assert!(buf == page, "stale read-ahead page {i}");
+        }
+        assert_eq!(file.read_at(&mut buf, offset + 6 * BLOCK as u64)?, 0);
     }
     // The next host request emits a cumulative filesystem profile.
     thread::sleep(Duration::from_millis(300));
@@ -210,11 +402,110 @@ fn read_wal_cache(mib: usize) -> io::Result<()> {
     Ok(())
 }
 
+fn wal_metadata() -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+
+    fs::create_dir("/dest")?;
+    fs::write("/dest/moved", b"target")?;
+    let max = if Path::new("/work/observe").try_exists()? {
+        255
+    } else {
+        251
+    };
+    for size in 251..=max {
+        let name = format!("/{}{}", "界".repeat(83), "x".repeat(size - 249));
+        if size == 251 {
+            fs::remove_file(&name)?;
+        } else {
+            for result in [fs::remove_file(&name), fs::rename(&name, "/dest/moved")] {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(36));
+            }
+            assert_eq!(fs::read(&name)?, b"lower");
+            assert_eq!(fs::read("/dest/moved")?, b"target");
+        }
+    }
+    fs::rename("/rename-source", "/dest/moved")?;
+    assert!(!Path::new("/rename-source").try_exists()?);
+    let file = fs::File::open("/dest/moved")?;
+    let time = UNIX_EPOCH + Duration::new(1700000001, 123456789);
+    file.set_modified(time)?;
+    file.set_times(fs::FileTimes::new().set_accessed(UNIX_EPOCH + Duration::from_secs(123)))?;
+    const NOW: i64 = (1 << 30) - 1;
+    const OMIT: i64 = NOW - 1;
+    let times = [[0, NOW], [0, OMIT]];
+    // SAFETY: two Linux x86_64 timespecs are live through the syscall.
+    assert_eq!(unsafe { futimens(file.as_raw_fd(), times.as_ptr()) }, 0);
+    assert!(file.metadata()?.atime() > 1700000001);
+    assert_eq!(file.metadata()?.modified()?, time);
+    file.sync_data()?;
+    for flag in SYNC_FLAGS {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flag)
+            .open("/sync-source")?;
+        file.write_all_at(b"Upp", 0)?;
+        assert!(file.metadata()?.mtime() > 1700000001);
+    }
+    fs::File::open("/dest")?.sync_all()
+}
+
+fn wal_identity(wal: bool) -> io::Result<()> {
+    use std::os::unix::{fs::chown, process::CommandExt};
+    if wal {
+        fs::create_dir("/identity")?;
+        fs::set_permissions("/identity", fs::Permissions::from_mode(0o777))?;
+        fs::write("/identity/file", b"owned")?;
+        fs::hard_link("/identity/file", "/identity/alias")?;
+        let file = fs::File::open("/identity/file")?;
+        for mode in [0o4755, 0o1755] {
+            assert!(
+                file.set_permissions(fs::Permissions::from_mode(mode))
+                    .is_err()
+            );
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        chown("/identity/file", Some(4567), Some(5678))?;
+        let status = std::process::Command::new("/probe")
+            .arg("identity-child")
+            .uid(1234)
+            .gid(2345)
+            .status()?;
+        assert!(status.success());
+        fs::rename("/identity/link", "/identity/renamed")?;
+        file.sync_all()?;
+    }
+    let link = fs::symlink_metadata("/identity/renamed")?;
+    assert_eq!((link.uid(), link.gid()), (1234, 2345));
+    let alias = fs::metadata("/identity/alias")?;
+    assert_eq!(alias.ino(), fs::metadata("/identity/file")?.ino());
+    assert_eq!(
+        (alias.uid(), alias.gid(), alias.mode() & 0o7777),
+        (4567, 5678, 0o640)
+    );
+    println!("IDENTITY_OK");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let wal = fs::read_to_string("/proc/cmdline")?
         .split_ascii_whitespace()
         .any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-pipeline") => {
+            assert!(wal);
+            return wal_pipeline(&std::env::args().nth(2).unwrap());
+        }
+        Some("wal-identity") => return wal_identity(wal),
+        Some("identity-child") => {
+            let file = fs::File::open("/identity")?;
+            assert_eq!(
+                file.set_modified(std::time::UNIX_EPOCH)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(1)
+            );
+            return std::os::unix::fs::symlink("file", "/identity/link");
+        }
         Some("wal-quota") => {
             assert!(wal);
             return root_wal_chaos_guest::exhaust_budget();
@@ -239,6 +530,22 @@ fn main() -> io::Result<()> {
             assert!(wal);
             return read_wal_cache(16);
         }
+        Some("wal-cache-24m") => {
+            assert!(wal);
+            return read_wal_cache(24);
+        }
+        Some("wal-cache-32m") => {
+            assert!(wal);
+            return read_wal_cache(32);
+        }
+        Some("wal-cache-36m") => {
+            assert!(wal);
+            return read_wal_cache(36);
+        }
+        Some("wal-cache-40m") => {
+            assert!(wal);
+            return read_wal_cache(40);
+        }
         _ => {}
     }
     let wide: Vec<_> = (0..300)
@@ -250,6 +557,10 @@ fn main() -> io::Result<()> {
     assert_eq!(fs::read("/work/source")?, b"original");
     if Path::new("/work/restart").try_exists()? {
         assert!(!wal);
+        assert!(!Path::new("/rename-source").try_exists()?);
+        assert_eq!(fs::metadata("/dest/moved")?.mtime_nsec(), 123456789);
+        assert_eq!(fs::read("/dest/moved")?, b"source");
+        assert_eq!(fs::read("/sync-source")?, b"Upper");
         let mut expected = fs::read("/copy-original")?;
         expected[65534..65538].copy_from_slice(b"edit");
         assert!(
@@ -269,6 +580,30 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     assert!(wal, "fresh RNGK root stage did not enable WAL");
+    wal_metadata()?;
+    check_wal_tail()?;
+    for entry in fs::read_dir("/wide")? {
+        let entry = entry?;
+        assert_eq!(entry.ino(), fs::symlink_metadata(entry.path())?.ino());
+    }
+    let shadow = "/wide/entry-120";
+    fs::remove_file(shadow)?;
+    let mut visible = names.clone();
+    visible.remove(120);
+    assert_children("/wide", &visible)?;
+    fs::create_dir(shadow)?;
+    assert_children("/wide", &names)?;
+    let winner = fs::read_dir("/wide")?
+        .find_map(|entry| match entry {
+            Ok(entry) if entry.file_name() == "entry-120" => Some(entry.file_type()),
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .expect("missing upper entry")?;
+    assert!(winner.is_dir());
+    fs::remove_dir(shadow)?;
+    fs::write(shadow, b"120")?;
+    assert_children("/wide", &names)?;
     for dir in ["/deleted", "/recreated"] {
         assert_children(dir, &["last"])?;
         let last = Path::new(dir).join("last");

@@ -114,8 +114,9 @@ mod tests {
     #[rstest::rstest]
     #[case(0, false)]
     #[case(1, false)]
-    #[case(4, true)]
-    #[case(5, false)]
+    #[case(4, false)]
+    #[case(5, true)]
+    #[case(6, false)]
     fn wal_admission_requires_the_exact_abi(#[case] version: u32, #[case] expected: bool) {
         assert_eq!(supports_root_stage_wal(version), expected);
     }

@@ -140,10 +140,12 @@ impl RealObject {
     pub(super) fn copy_timestamps_to(&self, temp_dentry: &Dentry) -> Result<()> {
         let source_inode = self.real_inode();
         let temp_inode = temp_dentry.inode();
-        temp_inode.set_atime(temp_dentry, source_inode.atime());
-        temp_inode.set_mtime(temp_dentry, source_inode.mtime());
-        temp_inode.set_ctime(temp_dentry, source_inode.ctime());
-        Ok(())
+        temp_inode.set_times(
+            temp_dentry,
+            Some(source_inode.atime()),
+            Some(source_inode.mtime()),
+            source_inode.ctime(),
+        )
     }
 }
 

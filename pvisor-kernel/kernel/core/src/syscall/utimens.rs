@@ -124,38 +124,28 @@ struct Utimbuf {
 }
 
 fn vfs_utimes(path: &Path, times: Option<TimeSpecPair>) -> Result<SyscallReturn> {
-    let (atime, mtime, ctime) = match times {
+    let now = RealTimeCoarseClock::get().read_time();
+    let (atime, mtime, both_now) = match times {
         Some(times) => {
             if !times.atime.is_valid() || !times.mtime.is_valid() {
                 return_errno_with_message!(Errno::EINVAL, "invalid time")
             }
-            let now = RealTimeCoarseClock::get().read_time();
-            let atime = if times.atime.is_utime_omit() {
-                path.atime()
-            } else if times.atime.is_utime_now() {
-                now
-            } else {
-                Duration::try_from(times.atime)?
+            let resolve = |time: timespec_t| -> Result<Option<Duration>> {
+                if time.is_utime_omit() {
+                    Ok(None)
+                } else if time.is_utime_now() {
+                    Ok(Some(now))
+                } else {
+                    Ok(Some(Duration::try_from(time)?))
+                }
             };
-            let mtime = if times.mtime.is_utime_omit() {
-                path.mtime()
-            } else if times.mtime.is_utime_now() {
-                now
-            } else {
-                Duration::try_from(times.mtime)?
-            };
-            (atime, mtime, now)
+            let both_now = times.atime.is_utime_now() && times.mtime.is_utime_now();
+            (resolve(times.atime)?, resolve(times.mtime)?, both_now)
         }
-        None => {
-            let now = RealTimeCoarseClock::get().read_time();
-            (now, now, now)
-        }
+        None => (Some(now), Some(now), true),
     };
 
-    // Update times
-    path.set_atime(atime);
-    path.set_mtime(mtime);
-    path.set_ctime(ctime);
+    path.set_times(atime, mtime, now, both_now)?;
     fs::vfs::notify::on_attr_change(path);
     Ok(SyscallReturn::Return(0))
 }

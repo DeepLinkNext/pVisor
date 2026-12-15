@@ -93,19 +93,21 @@ impl FileOps for WalInode {
     }
 
     fn write_at(&self, offset: usize, reader: &mut VmReader, flags: StatusFlags) -> Result<usize> {
-        if flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC) {
+        if flags.contains(StatusFlags::O_DIRECT) {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let fs = self.fs_ref();
         let mut reservation = fs.reserve_wal_write(reader.remain())?;
-        fs.wal_stage().unwrap().lock().write(
+        let count = fs.wal_stage().unwrap().lock().write(
             (self.ino(), self.object),
             &mut self.pages()?.lock(),
             offset,
             flags.contains(StatusFlags::O_APPEND),
             reader,
             reservation.as_mut(),
-        )
+        )?;
+        drop(reservation);
+        fs.finish_wal_write(count, flags)
     }
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         self.fs_ref()
@@ -255,6 +257,20 @@ impl Inode for WalInode {
     }
 
     fn set_ctime(&self, _dentry: &Dentry, _time: Duration) {}
+
+    fn set_times(
+        &self,
+        _: &Dentry,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        self.fs_ref()
+            .wal_stage()
+            .unwrap()
+            .lock()
+            .set_times(self.ino(), atime, mtime, ctime)
+    }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
         self.fs_ref()

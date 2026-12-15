@@ -6,6 +6,9 @@ directory. No kernel repository is cloned or downloaded during a build.
 The pVisor VMM, virtio-MMIO devices, virtio-fs root filesystem and guest
 supervisor remain the execution architecture. Linux remains the default.
 
+The [rootfs WAL roadmap](WAL-ROADMAP.md) covers correctness, data ownership,
+publication and recovery in four phases.
+
 ## Source layout
 
 - `kernel/`: kernel assembler, syscall/VFS/process implementation and selected drivers.
@@ -290,9 +293,37 @@ Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
 An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
-reclaimable clean file pages, independent of the WAL transfer window. Evicted
-pages can be reconstructed from the lower and the journal. This budget does
-not change file synchronization or host publication.
+clean pages and can borrow up to a total of `min(RAM / 8, 16 MiB)`. Admissions
+and buffered reads trim borrowed pages when free memory falls below
+`max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
+an allocator guarantee or a periodic scan. The transfer window is separate.
+
+Refaults read released bytes in the shared prefix locally and outstanding
+bytes from the guest queue. Within one read batch, adjacent file extents in
+forward log order can share a request of at most 64 KiB including up to 12.5%
+extra framing or intervening bytes relative to the payload. Only payload bytes
+reach the file pages.
+
+After two consecutive single-page refaults on the same file, a mount-local
+window can fetch 2, 4, then up to 8 pages of staged spool data in one request.
+This is synchronous read-ahead, not a background worker. The window holds raw
+immutable journal bytes, not file pages. Each miss resolves the current extent
+before using it, including after truncate, overwrite or unlink. The window
+does not grow on fragmented pages, holes, low free memory or lock contention.
+An unsuccessful speculative read falls back to demand I/O; an unconfirmed
+DMA timeout still stalls the generation.
+
+For the WAL root's pinned lower, OverlayFS reuses lookup attributes while
+checking whiteouts. A nonempty, single-link regular file from a single lower
+can store its projected inode number in the merged directory snapshot.
+Resuming an invalidated snapshot retains its cookies and resolves projected
+identities again. Upper entries, hard links and mutable layers keep their
+ordinary identity rules.
+
+When an internal scan of that lower fits in one nonempty `READDIR` page,
+the mount remembers the last such directory in its request scope and avoids
+opening a new `READINDEX` window there. Wider scans and unscanned directories
+retain demand-based admission. This hint neither caches names nor changes TTLs.
 
 ### Immutable lower data in the Rust guest
 
@@ -619,13 +650,34 @@ sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
 keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
 host acknowledgement.
 
-On an RNGK WAL root, `fsync`, `fdatasync` and `syncfs` wait for publication of
-the ordered prefix and the host backing-filesystem barrier. PID 1 uses the
-same barrier before reporting completion. If the host cannot publish the upper,
-the error reaches the caller; staging can still proceed and another sync can
-retry. A failed final barrier fails container completion. This only covers
-published data, not recovery of unpublished guest WAL.
+On an RNGK WAL root, `fsync` and `fdatasync` on WAL-backed files and directories
+wait for the ordered prefix and the host backing-filesystem barrier. A lower-only
+handle does not flush unrelated upper writes. `syncfs` on the merged mount and
+PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
+writes wait for the same barrier after releasing the stage and reservation locks.
 
+Each sync seals a complete frame prefix. A single background worker stages
+segments in order; a sync caller publishes only after its prefix has arrived.
+Only one caller can advance the shared cursor and wait for the host barrier at
+a time. Later transfers neither move that cursor nor acknowledge a sync.
+WAL `SYNCFS` uses request lane 0, separate from root `WAL_APPEND` and `WAL_READ`
+on lane 1 when at least two request queues are available. With one queue,
+correctness is unchanged but a host barrier still blocks transport.
+
+Publication failure leaves the prior upper in place. Barrier failure after
+exchange leaves the new upper visible but unacknowledged; retrying the same
+prefix retries the barrier without another exchange. Only the publishing
+caller receives its barrier error; another waiter can retry. A failed
+transfer affects only prefixes beyond the staged end. A failed write sync does
+not roll back staged bytes. A failed final sync fails container completion.
+Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
+worker. An unconfirmed transport request instead stalls the generation; its
+DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
+
+WAL ABI 5 carries file/directory timestamps, symlink ownership and compound
+rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
+Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
+fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
 An incompatible embedded bundle uses the ordinary root rather than attempting
 WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling

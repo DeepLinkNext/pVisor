@@ -82,6 +82,10 @@ fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize, outage: bool) 
         .open(&temp)?;
     let fill = pattern(seed, wave, worker, 0);
     phase("initial write", file.write_all(&vec![fill; SIZE]))?;
+    if wave == 0 && worker == 0 {
+        fs::rename("/rename-source", "/chaos/moved")?;
+        assert!(!Path::new("/rename-source").try_exists()?);
+    }
     fs::hard_link(&temp, &link)?;
     fs::rename(&temp, &name)?;
     symlink(Path::new(&name).file_name().unwrap(), &sym)?;
@@ -126,6 +130,8 @@ fn worker(root: &fs::File, seed: u64, wave: usize, worker: usize, outage: bool) 
 pub(super) fn run(wal: bool, seed: u64, waves: usize) -> io::Result<()> {
     let root = fs::File::open("/")?;
     if !wal {
+        assert!(!Path::new("/rename-source").try_exists()?);
+        assert_eq!(fs::read("/chaos/moved")?, b"source");
         let committed = fs::read_to_string("/work/restart")?
             .parse::<usize>()
             .unwrap();

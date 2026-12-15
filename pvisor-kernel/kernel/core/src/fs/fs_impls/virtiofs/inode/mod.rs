@@ -586,6 +586,27 @@ impl Inode for VirtioFsInode {
         self.set_time(TimeField::Change, time);
     }
 
+    fn set_times(
+        &self,
+        _: &Dentry,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        if let Some(stage) = self.fs_ref().wal_stage() {
+            return stage.lock().set_times(self.ino(), atime, mtime, ctime);
+        }
+        let mut req =
+            SetattrReq::new(SetattrValid::empty()).set_ctime(ctime.as_secs(), ctime.subsec_nanos());
+        if let Some(t) = atime {
+            req = req.set_atime(t.as_secs(), t.subsec_nanos());
+        }
+        if let Some(t) = mtime {
+            req = req.set_mtime(t.as_secs(), t.subsec_nanos());
+        }
+        self.setattr(req)
+    }
+
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         if !self.type_.is_regular_file() {
             return None;
@@ -611,9 +632,7 @@ impl Inode for VirtioFsInode {
                 // Use inode readdir and the per-fd VFS cursor.
                 return None;
             }
-            if status_flags
-                .intersects(StatusFlags::O_DIRECT | StatusFlags::O_SYNC | StatusFlags::O_DSYNC)
-            {
+            if status_flags.contains(StatusFlags::O_DIRECT) {
                 return Some(Err(Error::new(Errno::EOPNOTSUPP)));
             }
             if access_mode.is_writable() && !stage.lock().can_write_baseline(self.ino()) {
@@ -1133,10 +1152,18 @@ impl FileOps for VirtioFsInode {
     fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
         let fs = self.fs_ref();
         if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
-            return read_dir_to_end(|offset| {
-                self.readdir_at(offset, visitor)
-                    .map(|advance| (advance, false))
-            });
+            let mut pages = 0;
+            read_dir_to_end(|offset| {
+                let advance = self.readdir_at(offset, visitor)?;
+                if advance != 0 {
+                    pages += 1;
+                }
+                Ok((advance, false))
+            })?;
+            if pages == 1 && fs.has_stable_namespace() && fs.image().is_none() {
+                fs.dir_index().note_single_page(self.nodeid());
+            }
+            return Ok(());
         }
         self.read_image_dir_to_end(visitor)
     }

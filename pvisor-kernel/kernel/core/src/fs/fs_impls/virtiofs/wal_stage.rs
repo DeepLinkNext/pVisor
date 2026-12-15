@@ -6,6 +6,7 @@ use aster_fuse::{
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use io_util::batch::IoBatch;
 use ostd::mm::io::util::HasVmReaderWriter;
 
@@ -18,7 +19,7 @@ use super::{
         CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
         wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
-    wal_stream::{Extents, Journal, WriteReservation},
+    wal_stream::{Extents, Journal, TRANSFER, WriteReservation},
 };
 use crate::{
     fs::{
@@ -74,8 +75,88 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<lru::LruCache<(usize, usize), Weak<BaselineReader>>>,
-    page_budget: usize,
+    read_ahead: Mutex<ReadAhead>,
+    base_pages: usize,
+    max_pages: usize,
+    reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
+}
+
+// One window per mount, not per open file. Only immutable journal offsets
+// identify cached bytes; the file cursor is a prediction, never a cache key.
+#[derive(Default)]
+struct ReadAhead {
+    owner: Weak<BaselineReader>,
+    next: usize,
+    streak: usize,
+    source: usize,
+    bytes: Vec<u8>,
+}
+
+impl ReadAhead {
+    fn page(
+        &mut self,
+        reader: &BaselineReader,
+        edits: &Extents,
+        start: usize,
+        source: usize,
+    ) -> Option<&[u8]> {
+        let end = start + PAGE_SIZE;
+        if self.next != start || !self.owner.ptr_eq(&reader.weak_self) {
+            self.owner = reader.weak_self.clone();
+            self.streak = 0;
+        }
+        self.next = end;
+        self.streak += 1;
+        if let Some(at) = source.checked_sub(self.source)
+            && at + PAGE_SIZE <= self.bytes.len()
+        {
+            return Some(&self.bytes[at..at + PAGE_SIZE]);
+        }
+
+        let count = match self.streak {
+            1 | 2 => return None,
+            3 | 4 => 2,
+            5..=8 => 4,
+            _ => 8,
+        };
+        let cache = &reader.idle;
+        if osdk_frame_allocator::load_total_free_size() / PAGE_SIZE <= cache.reserve_pages + count {
+            return None;
+        }
+        let rest = edits
+            .parts(end..start + count * PAGE_SIZE)
+            .take_while(|(next, _)| next.end.is_multiple_of(PAGE_SIZE));
+        let (_, span) = Extents::read_span(start..end, source, rest);
+        if span == PAGE_SIZE || !cache.journal.in_spool(source, span) {
+            return None;
+        }
+        self.bytes
+            .try_reserve_exact(span.saturating_sub(self.bytes.len()))
+            .ok()?;
+        self.bytes.resize(span, 0);
+        if cache.journal.read(source, &mut self.bytes).is_err() {
+            // A partial reply must not be reused under the previous log offset.
+            self.bytes.clear();
+            self.streak = 0;
+            return None;
+        }
+        self.source = source;
+        Some(&self.bytes[..PAGE_SIZE])
+    }
+}
+
+impl WalCache {
+    fn page_target(&self, tracked: usize) -> usize {
+        if tracked <= self.base_pages {
+            return self.base_pages;
+        }
+        // Return only the deficit below the reserve, not the entire working set.
+        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
+        tracked
+            .saturating_sub(self.reserve_pages.saturating_sub(free))
+            .clamp(self.base_pages, self.max_pages)
+    }
 }
 
 struct PageWriteGuard<'a>(&'a BaselineReader);
@@ -108,19 +189,30 @@ impl BaselineReader {
         let start = first * PAGE_SIZE;
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
-        if edits.overlaps(start..end) {
-            let journal = &self.idle.journal;
+        if let Some((range, source)) = edits.last_overlap(start..end) {
+            // Resolve the current extent even on a window hit. Never queue
+            // demand reads behind another file's speculative I/O.
+            let single_page = pages.len() == 1 && range == (start..end);
+            if single_page
+                && let Some(mut window) = self.idle.read_ahead.try_lock()
+                && let Some(bytes) = window.page(self, &edits, start, source)
+            {
+                pages[0].writer().write(&mut VmReader::from(bytes));
+                pages[0].set_up_to_date();
+                drop(window);
+                drop(edits);
+                self.remember_clean(first, 1);
+                return Ok(());
+            }
             let mut buf = Vec::new();
             buf.try_reserve_exact(end - start)
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
             buf.resize(end - start, 0);
-            let mut pos = start;
-            for (range, source) in edits.parts(start..end) {
-                self.read_original(pos, &mut buf[pos - start..range.start - start])?;
-                journal.read(source, &mut buf[range.start - start..range.end - start])?;
-                pos = range.end;
+            if single_page {
+                self.idle.journal.read(source, &mut buf)?;
+            } else {
+                self.fill_edits(&edits, start, &mut buf)?;
             }
-            self.read_original(pos, &mut buf[pos - start..])?;
             let mut src = VmReader::from(buf.as_slice());
             for page in pages {
                 page.writer().write(&mut src);
@@ -132,6 +224,36 @@ impl BaselineReader {
         }
         drop(edits);
         self.fill_original(first, pages)
+    }
+
+    fn fill_edits(&self, edits: &Extents, start: usize, buf: &mut Vec<u8>) -> Result<()> {
+        let journal = &self.idle.journal;
+        let end = start + buf.len();
+        let mut pos = start;
+        let mut parts = edits.parts(start..end);
+        while let Some((range, source)) = parts.next() {
+            self.read_original(pos, &mut buf[pos - start..range.start - start])?;
+            pos = range.end;
+            let (mut file_end, mut span) = Extents::read_span(range.clone(), source, parts.clone());
+            let base = range.start - start;
+            let extra = (base + span).saturating_sub(buf.len());
+            if extra != 0 && buf.try_reserve_exact(extra).is_err() {
+                span = range.len();
+                file_end = pos;
+            }
+            buf.resize(buf.len().max(base + span), 0);
+            journal.read(source, &mut buf[base..base + span])?;
+            while pos < file_end {
+                let (next, offset) = parts.next().unwrap();
+                let at = base + (offset - source);
+                buf.copy_within(at..at + next.len(), pos - start);
+                pos = next.end;
+            }
+            // A sparse suffix must not expose any framing bytes.
+            buf[pos - start..base + span].fill(0);
+        }
+        buf.truncate(end - start);
+        self.read_original(pos, &mut buf[pos - start..])
     }
 
     fn read_original(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
@@ -219,9 +341,14 @@ impl BaselineReader {
                 self.weak_self.clone(),
             );
         }
-        let attempts = idle.len().min(16);
+        Self::trim(&self.idle, &mut idle, count);
+    }
+
+    fn trim(cache: &WalCache, idle: &mut lru::LruCache<(usize, usize), Weak<Self>>, count: usize) {
+        let target = cache.page_target(idle.len());
+        let attempts = idle.len().min(16 + count);
         for _ in 0..attempts {
-            if idle.len() <= self.idle.page_budget {
+            if idle.len() <= target {
                 break;
             }
             let (key, owner) = idle.pop_lru().unwrap();
@@ -248,8 +375,8 @@ impl PageCacheBackend for BaselineReader {
     fn read_pages_async(&self, mut pages: PageRun<'_>, _: &mut IoBatch) -> Result<()> {
         while pages.len() != 0 {
             let first = pages.start_idx();
-            let batch: smallvec::SmallVec<[_; CHUNK_BYTES / PAGE_SIZE]> =
-                (&mut pages).take(CHUNK_BYTES / PAGE_SIZE).collect();
+            let batch: smallvec::SmallVec<[_; TRANSFER / PAGE_SIZE]> =
+                (&mut pages).take(TRANSFER / PAGE_SIZE).collect();
             self.fill(first, &batch)?;
         }
         Ok(())
@@ -308,6 +435,14 @@ impl WalPages {
         writer.skip(copied);
         if copied == 0 {
             result?;
+        }
+        // A hit can follow a burst of anonymous allocations without any new admission.
+        if copied != 0
+            && osdk_frame_allocator::load_total_free_size() / PAGE_SIZE
+                < self.baseline.idle.reserve_pages
+        {
+            let cache = &self.baseline.idle;
+            BaselineReader::trim(cache, &mut cache.queue.lock(), 0);
         }
         Ok(copied)
     }
@@ -391,12 +526,16 @@ impl WalStage {
             }
         }
         namespace.admit_baseline_writes(baseline_objects.values().copied());
+        let ram = crate::vm::mem_total();
         Ok(Self {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(lru::LruCache::unbounded()),
-                page_budget: (crate::vm::mem_total() / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                read_ahead: Mutex::new(ReadAhead::default()),
+                base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,
@@ -634,6 +773,7 @@ impl WalStage {
         node: WalNode,
     ) -> Result<Arc<dyn Inode>> {
         let directory = self.directory(parent)?.id;
+        self.check_entry_name(name)?;
         let thread = current_thread!();
         let credentials = thread
             .as_posix_thread()
@@ -650,6 +790,9 @@ impl WalStage {
         let (mode, operation) = match &node {
             WalNode::Whiteout => (InodeMode::empty(), Operation::Whiteout { directory, name }),
             WalNode::Directory => {
+                if mode.bits() & !0o3777 != 0 {
+                    return_errno!(Errno::EOPNOTSUPP);
+                }
                 let mode = InodeMode::from_bits_truncate(mode.bits() & 0o3777)
                     | (parent_attrs.mode & InodeMode::S_ISGID);
                 (
@@ -663,7 +806,9 @@ impl WalStage {
                 )
             }
             WalNode::File(_) => {
-                let mode = InodeMode::from_bits_truncate(mode.bits() & 0o777);
+                if mode.bits() & !0o777 != 0 {
+                    return_errno!(Errno::EOPNOTSUPP);
+                }
                 (
                     mode,
                     Operation::Create {
@@ -687,6 +832,7 @@ impl WalStage {
                         directory,
                         name,
                         target: target.clone(),
+                        owner: (owner.into(), group.into()),
                     },
                 )
             }
@@ -694,6 +840,20 @@ impl WalStage {
         let Outcome::Created(object) = self.commit(operation)? else {
             unreachable!()
         };
+        Ok(self.install_node(fs, parent, mode, node, object, owner, group))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_node(
+        &mut self,
+        fs: &Arc<VirtioFs>,
+        parent: u64,
+        mode: InodeMode,
+        node: WalNode,
+        object: u64,
+        owner: Uid,
+        group: Gid,
+    ) -> Arc<dyn Inode> {
         let ino = LOCAL_INO | object;
         let mut attrs = match &node {
             WalNode::Whiteout => {
@@ -732,7 +892,7 @@ impl WalStage {
         self.metadata.insert(inode.ino(), attrs);
         self.objects.insert(object, inode.clone());
         self.touch_directory(parent);
-        Ok(inode)
+        inode
     }
 
     pub(super) fn write(
@@ -794,8 +954,8 @@ impl WalStage {
     ) -> Result<usize> {
         let offset = range.start;
         let length = range.len();
-        let mut data = Vec::new();
-        data.try_reserve_exact(length)
+        let mut data = self.writer.recycle_stream_payload();
+        data.try_reserve_exact(length.saturating_sub(data.len()))
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(length, 0);
         // A failed page-cache preparation or journal append leaves this range unwritten.
@@ -921,7 +1081,15 @@ impl WalStage {
         Ok(emitted)
     }
 
+    fn check_entry_name(&self, name: &str) -> Result<()> {
+        if self.writer.view().reserved_name(name.as_bytes()) {
+            return_errno!(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
     pub(super) fn link(&mut self, parent: u64, name: &str, source: &Arc<dyn Inode>) -> Result<()> {
+        self.check_entry_name(name)?;
         if source.type_() == InodeType::Dir {
             return_errno!(Errno::EPERM);
         }
@@ -977,6 +1145,34 @@ impl WalStage {
                 .map(|(id, _)| *id)
                 .ok_or_else(|| Error::new(Errno::ENOENT))?
         })
+    }
+
+    pub(super) fn set_times(
+        &mut self,
+        ino: u64,
+        atime: Option<Duration>,
+        mtime: Option<Duration>,
+        ctime: Duration,
+    ) -> Result<()> {
+        let attrs = self.metadata(ino)?;
+        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let atime = atime.unwrap_or(attrs.last_access_at);
+        let mtime = mtime.unwrap_or(attrs.last_modify_at);
+        if attrs.nr_hard_links != 0 {
+            self.commit(Operation::SetTimes {
+                object: self.object_id(ino)?,
+                atime,
+                mtime,
+            })?;
+        }
+        self.edit_metadata(ino, |attrs| {
+            attrs.last_access_at = atime;
+            attrs.last_modify_at = mtime;
+            attrs.last_meta_change_at = ctime;
+        });
+        Ok(())
     }
 
     pub(super) fn chown(&mut self, ino: u64, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
@@ -1100,8 +1296,10 @@ impl WalStage {
         let from_directory = self.directory(from_parent)?.id;
         let to_directory = self.directory(to_parent)?.id;
         let from = from.as_bytes().to_vec();
+        self.check_entry_name(to)?;
         let to = to.as_bytes().to_vec();
         let exchanged = mode == RenameMode::Exchange;
+        let whiteout = (mode == RenameMode::Whiteout).then(|| self.writer.view().next_object());
         let op = if exchanged {
             Operation::Exchange {
                 from_directory,
@@ -1115,12 +1313,25 @@ impl WalStage {
                 from,
                 to_directory,
                 to,
-                replace: mode == RenameMode::Replace,
+                replace: mode != RenameMode::NoReplace,
+                whiteout,
             }
         };
         let outcome = self.commit(op)?;
         if let Outcome::Renamed { object, replaced } = outcome {
-            self.touch_directory(from_parent);
+            if let Some(id) = whiteout {
+                self.install_node(
+                    fs,
+                    from_parent,
+                    InodeMode::empty(),
+                    WalNode::Whiteout,
+                    id,
+                    Uid::new(0),
+                    Gid::new(0),
+                );
+            } else {
+                self.touch_directory(from_parent);
+            }
             if to_parent != from_parent {
                 self.touch_directory(to_parent);
             }

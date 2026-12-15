@@ -36,7 +36,10 @@ fn materialize_whiteout(path: &Path) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| invalid("missing whiteout name"))?;
     let marker = whiteout_marker(name);
-    if marker == ".wh..pvisor-root-metadata" {
+    if marker == ".wh..pvisor-root-metadata"
+        || marker == ".wh..pvisor-socket-metadata"
+        || marker == OPAQUE_MARKER
+    {
         return Err(invalid("whiteout conflicts with root metadata marker"));
     }
     File::create_new(path.with_file_name(marker))?;
@@ -358,6 +361,20 @@ impl StageTree {
         Ok(())
     }
 
+    fn create_whiteout(&mut self, directory: u64, name: &[u8], object: u64) -> io::Result<()> {
+        let target = self.path(directory, name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)?;
+        guest_stat::write_named(&target, c"user.pvisor.virtual_node", b"c:0:0")?;
+        file.set_permissions(Permissions::from_mode(0o000))?;
+        self.whiteouts.insert(object);
+        self.add_name(object, directory, name);
+        Ok(())
+    }
+
     fn apply(&mut self, record: &Record) -> io::Result<Option<File>> {
         match record.operation() {
             Operation::DirectoryXattr { .. } => Ok(()),
@@ -396,26 +413,29 @@ impl StageTree {
                 Ok(())
             }
             Operation::Whiteout { directory, name } => {
-                let target = self.path(*directory, name);
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&target)?;
-                guest_stat::write_named(&target, c"user.pvisor.virtual_node", b"c:0:0")?;
-                file.set_permissions(Permissions::from_mode(0o000))?;
                 let Outcome::Created(object) = record.result() else {
                     return Err(invalid("missing whiteout object"));
                 };
-                self.whiteouts.insert(object);
-                self.add_name(object, *directory, name);
-                Ok(())
+                self.create_whiteout(*directory, name, object)
             }
             Operation::Symlink {
                 directory,
                 name,
                 target,
-            } => std::os::unix::fs::symlink(target, self.path(*directory, name)),
+                owner,
+            } => {
+                let path = self.path(*directory, name);
+                std::os::unix::fs::symlink(target, &path)?;
+                #[cfg(target_os = "linux")]
+                crate::devices::virtio::fs::record_wal_symlink(
+                    &self.directories[&1].join("upper"),
+                    &path,
+                    *owner,
+                )?;
+                #[cfg(target_os = "macos")]
+                guest_stat::write(&path, format!("{}:{}:0777", owner.0, owner.1).as_bytes())?;
+                Ok(())
+            }
             Operation::Link {
                 directory,
                 name,
@@ -459,6 +479,36 @@ impl StageTree {
                 self.directory_modes.remove(&(object + 1));
                 Ok(())
             }
+            Operation::SetTimes {
+                object,
+                atime,
+                mtime,
+            } => {
+                let path = self
+                    .directories
+                    .get(&(object + 1))
+                    .cloned()
+                    .or_else(|| self.file_path(*object))
+                    .ok_or_else(|| invalid("missing timestamp target"))?;
+                let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+                let times = [atime, mtime].map(|t| libc::timespec {
+                    tv_sec: t.as_secs() as _,
+                    tv_nsec: t.subsec_nanos() as _,
+                });
+                // SAFETY: the candidate path and both times remain live for this call.
+                if unsafe {
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
             Operation::SetAttrs {
                 object,
                 uid,
@@ -498,6 +548,7 @@ impl StageTree {
                 to_directory,
                 to,
                 replace,
+                whiteout,
             } => {
                 let source = self.path(*from_directory, from);
                 let destination = self.path(*to_directory, to);
@@ -525,6 +576,9 @@ impl StageTree {
                 } else if self.names.contains_key(&object) {
                     self.remove_name(object, *from_directory, from);
                     self.add_name(object, *to_directory, to);
+                }
+                if let Some(id) = whiteout {
+                    self.create_whiteout(*from_directory, from, *id)?;
                 }
                 Ok(())
             }
@@ -557,29 +611,40 @@ impl StageTree {
     }
 }
 
+const REPLAY_BUFFER: usize = 64 * 1024;
+const _: () = assert!(model::wire::MAX_FRAME <= REPLAY_BUFFER);
+
 fn read_frames(
     cursor: &mut usize,
     end: usize,
     mut read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     mut apply: impl FnMut(&[u8], usize) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut frame = Vec::new();
+    let mut buffer = vec![0; REPLAY_BUFFER.min(end.saturating_sub(*cursor))];
+    let mut carried = 0;
     while *cursor < end {
         if end - *cursor < 8 {
             return Err(invalid("incomplete WAL header"));
         }
-        let offset = *cursor;
-        let mut head = [0; 8];
-        read(&mut head, offset)?;
-        let length = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
-        if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
-            return Err(invalid("invalid published frame length"));
+        let size = buffer.len().min(end - *cursor);
+        read(&mut buffer[carried..size], *cursor + carried)?;
+        let mut consumed = 0;
+        while size - consumed >= 8 {
+            let bytes = &buffer[consumed..size];
+            let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            if !(8..=model::wire::MAX_FRAME).contains(&length) || length > end - *cursor {
+                return Err(invalid("invalid published frame length"));
+            }
+            if length > bytes.len() {
+                break;
+            }
+            apply(&bytes[..length], *cursor + length)?;
+            *cursor += length;
+            consumed += length;
         }
-        frame.resize(length, 0);
-        frame[..8].copy_from_slice(&head);
-        read(&mut frame[8..], offset + 8)?;
-        apply(&frame, offset + length)?;
-        *cursor += length;
+        // Only a split header or payload survives the next refill.
+        carried = size - consumed;
+        buffer.copy_within(consumed..size, 0);
     }
     Ok(())
 }

@@ -11,9 +11,11 @@ import stat_visibility
 from stat_visibility import expect_counter
 
 
-def profiled_probe(binary, root, log, *args):
+def profiled_probe(binary, root, log, *args, stage=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PVISOR_VM_", "PVISOR_FS_"))}
     env.update(PVISOR_GUEST_KERNEL="rust-native", PVISOR_FS_PROFILE="1")
+    if stage is not None:
+        env["PVISOR_REQUIRE_ROOT_WAL"] = "1"
     command = [
         binary,
         "--rootfs",
@@ -23,6 +25,7 @@ def profiled_probe(binary, root, log, *args):
         "--memory",
         "128",
         "--task-stdio",
+        *(["--stage-workspace", stage] if stage is not None else []),
         "--",
         "/probe",
         *args,
@@ -31,6 +34,29 @@ def profiled_probe(binary, root, log, *args):
         return subprocess.run(
             command, input=b"", stdout=subprocess.PIPE, stderr=err, timeout=30, env=env
         )
+
+
+def check_wal_scans(binary, guest, output):
+    for count in (32, 512):
+        with tempfile.TemporaryDirectory(dir=output) as directory:
+            root = Path(directory) / "root"
+            stage = Path(directory) / "stage"
+            stage.mkdir()
+            files = root / "files"
+            files.mkdir(parents=True)
+            for i in range(count):
+                (files / f"f{i}").write_bytes(b"x")
+            shutil.copy2(guest, root / "probe")
+            log = output / f"wal-scan-{count}.stderr.log"
+            result = profiled_probe(binary, root, log, "--wal-scan", str(count), stage=stage)
+            if result.returncode != 0 or result.stdout != b"WAL_SCAN_OK\n":
+                raise RuntimeError(f"WAL scan {count}: exit {result.returncode}; see {log}")
+            profile = log.read_text()
+            expect_counter(profile, "virtio-fs-protocol", "READINDEX", count == 512)
+            attrs = stat_visibility.final_counter(profile, "virtio-fs-protocol", "GETATTR")
+            # Allow mount and supervisor traffic, not a second request per file.
+            if attrs > 24:
+                raise RuntimeError(f"WAL scan {count}: {attrs} GETATTR calls; see {log}")
 
 
 def check_statx_requests(binary, guest, output):
@@ -234,6 +260,7 @@ def main():
     # One positive and one negative lookup per extra name; allow for bootstrap traffic.
     vm = args.vm_api.resolve(strict=True)
     stat = args.stat_guest.resolve(strict=True)
+    check_wal_scans(vm, stat, output)
     check_statx_requests(vm, stat, output)
     check_exclusive_create(vm, stat, output)
     check_open_metadata(vm, stat, output)

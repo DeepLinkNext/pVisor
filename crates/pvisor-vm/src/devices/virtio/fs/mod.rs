@@ -40,6 +40,28 @@ pub use self::device::Fs;
 pub use self::filesystem::ExportTable;
 pub use self::overlay::Config as OverlayConfig;
 
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+pub(crate) fn record_wal_symlink(
+    upper: &std::path::Path,
+    path: &std::path::Path,
+    owner: (u32, u32),
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = snapshot::pin_inode(path)?;
+    let mut attr = std::mem::MaybeUninit::<libc::stat64>::uninit();
+    // SAFETY: file pins the link itself and fstat initializes attr on success.
+    if unsafe { libc::fstat64(file.as_raw_fd(), attr.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let catalog = linux::inode_metadata::Catalog::new(upper, c".wh..pvisor-socket-metadata")?;
+    catalog.update(&file, unsafe { attr.assume_init() }, |stored| {
+        stored.st_uid = owner.0;
+        stored.st_gid = owner.1;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 mod defs {
     pub const FS_DEV_ID: &str = "virtio_fs";
     pub const QUEUE_SIZE: u16 = 1024;

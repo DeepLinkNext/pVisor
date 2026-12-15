@@ -18,6 +18,16 @@ pub(crate) trait FileSystem: Any + Sync + Send {
         None
     }
 
+    /// Whether directory bindings and their file identities are fixed for this mount's lifetime.
+    fn has_stable_namespace(&self) -> bool {
+        false
+    }
+
+    /// Whether this is the private WAL backing mount, not the merged view.
+    fn is_wal_stage(&self) -> bool {
+        false
+    }
+
     /// Syncs the file system.
     fn sync(&self) -> Result<()>;
 

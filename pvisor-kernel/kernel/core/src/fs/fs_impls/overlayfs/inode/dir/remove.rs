@@ -181,6 +181,9 @@ impl OverlayInode {
             ));
         }
 
+        if !is_pure_upper {
+            fs.check_whiteout_name(&target.name)?;
+        }
         if !is_pure_upper && !fs.policy().can_express_whiteout() {
             return Err(Error::with_message(
                 Errno::EOPNOTSUPP,
