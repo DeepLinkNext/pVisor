@@ -39,6 +39,30 @@ pub(super) fn exhaust_budget() -> io::Result<()> {
     assert!((253 * SIZE..256 * SIZE).contains(&written));
     file.sync_all()?;
     assert!(fs::read("/quota-file")? == expected);
+    // The same open file remains usable after exhausting the unsynced budget.
+    let root = fs::File::open("/")?;
+    super::detached_file(&root, 1280)?;
+    for byte in [0x91, 0x92] {
+        let block = [byte; 64 * 1024];
+        for i in 0..1152 {
+            file.write_all_at(&block, ((i * block.len()) % expected.len()) as u64)?;
+        }
+        file.sync_all()?;
+        expected.fill(byte);
+        assert!(fs::read("/quota-file")? == expected);
+    }
+    // A sequence of build outputs can exceed the budget without a user sync.
+    for byte in 0xa1..=0xa5 {
+        let output = fs::File::create_new(format!("/object-{byte}"))?;
+        let block = [byte; 64 * 1024];
+        for i in 0..960 {
+            output.write_all_at(&block, ((i % 16) * block.len()) as u64)?;
+        }
+    }
+    file.sync_all()?;
+    for byte in 0xa1..=0xa5 {
+        assert_eq!(fs::read(format!("/object-{byte}"))?, vec![byte; SIZE]);
+    }
     println!("WAL_QUOTA_OK");
     Ok(())
 }

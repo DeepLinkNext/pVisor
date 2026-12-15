@@ -14,7 +14,9 @@ use ostd::sync::WaitQueue;
 use aster_fuse::FuseError;
 use aster_virtio::device::filesystem::device::{FuseSession, WalWait};
 
-use super::wal_namespace::{CHUNK_BYTES, ROOT_WAL_MAX_BYTES, wire::MAX_FRAME};
+use super::wal_namespace::{
+    CHUNK_BYTES, ROOT_WAL_MAX_BYTES, WAL_BLOCK, WAL_RELEASE, wire::MAX_FRAME,
+};
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
@@ -25,6 +27,8 @@ const MAPPED_BYTES: usize = 1 << 20;
 const BUFFER_BYTES: usize = 2 * MAPPED_BYTES;
 pub(super) const TRANSFER: usize = 64 << 10;
 const MAX_SEGMENTS: usize = 128;
+const RECLAIM_INTERVAL: usize = ROOT_WAL_MAX_BYTES / 4;
+const RELEASE_BATCH: usize = 256;
 // Leave room for metadata producers, which still append under the stage lock.
 const MAX_RESERVED_WRITE: usize = 256 << 10;
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +54,9 @@ struct Stream {
     released: usize,
     published: usize,
     acknowledged: usize,
+    scanned: usize,
+    blocks: BTreeMap<usize, Arc<()>>,
+    pressure: Option<usize>,
     // Keep the in-flight segment charged and readable until transfer completes.
     pending: VecDeque<Arc<Vec<u8>>>,
     tail: Vec<u8>,
@@ -80,7 +87,60 @@ impl QueueSpace {
     }
 }
 
+// Splitting an extent retains both pins until both fragments disappear.
+#[derive(Clone)]
+pub(super) struct Payload {
+    offset: usize,
+    _first: Arc<()>,
+    _last: Option<Arc<()>>,
+}
+
 impl Stream {
+    fn fits(&self, bytes: usize) -> bool {
+        self.end.checked_add(bytes).is_some_and(|next| {
+            next <= i64::MAX as usize - TRANSFER && next - self.acknowledged <= ROOT_WAL_MAX_BYTES
+        })
+    }
+
+    // A producer may catch up with an already submitted checkpoint. Waiting
+    // here never creates a new barrier or grants space before it succeeds.
+    fn admission(&self, bytes: usize) -> Option<Result<()>> {
+        if self.fits(bytes) {
+            Some(Ok(()))
+        } else if self.publishing {
+            None
+        } else if self.pressure.is_some() {
+            self.transfer_error.map(Err)
+        } else {
+            Some(Err(Errno::ENOSPC.into()))
+        }
+    }
+
+    fn pin(&mut self, offset: usize, len: usize) -> Payload {
+        debug_assert!(len != 0 && len <= WAL_BLOCK);
+        let first = offset / WAL_BLOCK;
+        let last = (offset + len - 1) / WAL_BLOCK;
+        Payload {
+            offset,
+            _first: self.blocks.entry(first).or_default().clone(),
+            _last: (first != last).then(|| self.blocks.entry(last).or_default().clone()),
+        }
+    }
+
+    fn track_complete_blocks(&mut self, end: usize) {
+        // Metadata-only blocks have no file extent to register them.
+        for id in self.scanned.max(MAPPED_BYTES) / WAL_BLOCK..end / WAL_BLOCK {
+            self.blocks.entry(id).or_default();
+        }
+        self.scanned = end;
+    }
+
+    fn dead_blocks(&self, first: usize) -> impl Iterator<Item = usize> + '_ {
+        self.blocks
+            .range(first..self.scanned / WAL_BLOCK)
+            .filter_map(|(&id, pin)| (Arc::strong_count(pin) == 1).then_some(id))
+    }
+
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
         self.end - self.released + self.reserved.bytes + space.bytes <= BUFFER_BYTES
@@ -125,8 +185,12 @@ impl Journal {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.stream.lock().end
+    // The stage serializes producers. Pin before append so a checkpoint
+    // racing cache installation cannot discard this payload.
+    pub(super) fn pin(&self, relative: usize, len: usize) -> Payload {
+        let mut s = self.stream.lock();
+        let offset = s.end + relative;
+        s.pin(offset, len)
     }
 
     /// Reserves transient queue space for one bounded write before locking the stage.
@@ -141,9 +205,10 @@ impl Journal {
         let exclusive = self.write_reservation.lock();
         let mut s = self.wait_for(|| {
             let s = self.stream.lock();
-            if s.end == ROOT_WAL_MAX_BYTES {
-                Some(Err(Errno::ENOSPC.into()))
-            } else if s.has_space(space) {
+            if let Err(error) = s.admission(1)? {
+                return Some(Err(error));
+            }
+            if s.has_space(space) {
                 Some(Ok(s))
             } else {
                 s.transfer_error.map(Err)
@@ -160,9 +225,10 @@ impl Journal {
         // Bound both payload and metadata for a producer issuing many tiny syncs.
         let ready = || {
             let s = self.stream.lock();
-            if frame.len() > ROOT_WAL_MAX_BYTES - s.end {
-                Some(Err(Errno::ENOSPC.into()))
-            } else if s.has_space(QueueSpace {
+            if let Err(error) = s.admission(frame.len())? {
+                return Some(Err(error));
+            }
+            if s.has_space(QueueSpace {
                 bytes: frame.len(),
                 segments: 1,
             }) {
@@ -179,7 +245,7 @@ impl Journal {
         if self.stalled.load(Ordering::Acquire) {
             return_errno!(Errno::ETIMEDOUT);
         }
-        if frame.len() > ROOT_WAL_MAX_BYTES - s.end {
+        if !s.fits(frame.len()) {
             return_errno!(Errno::ENOSPC);
         }
         let end = s.end + frame.len();
@@ -198,6 +264,27 @@ impl Journal {
             self.start(s);
         }
         s.end = end;
+        Ok(())
+    }
+
+    // Seal a frame boundary between build outputs. Never enqueue a publisher
+    // that would wait for the transfer worker on the same work queue.
+    pub(super) fn before_metadata(self: &Arc<Self>) -> Result<()> {
+        let mut s = self.stream.lock();
+        if !s.fits(MAX_FRAME) {
+            drop(s);
+            return self.sync();
+        }
+        if s.end - s.acknowledged >= ROOT_WAL_MAX_BYTES / 2
+            && !s.publishing
+            && s.pressure.is_none()
+            && s.transfer_error.is_none()
+            && !s.tail.is_empty()
+        {
+            s.seal();
+            s.pressure = Some(s.end);
+            self.start(&mut s);
+        }
         Ok(())
     }
 
@@ -224,7 +311,14 @@ impl Journal {
         // A failed barrier may have left a newer cursor visible. Never rewind it.
         let target = end.max(previous);
         drop(s);
+        self.finish_publication(previous, target)
+    }
+
+    fn finish_publication(&self, previous: usize, target: usize) -> Result<()> {
         let result = self.publish(previous, target);
+        if result.is_ok() {
+            self.release_dead(target);
+        }
         let mut s = self.stream.lock();
         if result.is_ok() {
             s.acknowledged = target;
@@ -295,7 +389,7 @@ impl Journal {
         work_queue::submit_work_func(move || journal.run(), WorkPriority::Normal);
     }
 
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
             let (offset, bytes, submission) = {
                 let mut s = self.stream.lock();
@@ -315,12 +409,62 @@ impl Journal {
                 Ok(()) => {
                     s.pending.pop_front();
                     s.released = offset + bytes.len();
+                    if s.pressure == Some(s.released) {
+                        s.pressure = None;
+                        if !s.publishing && s.released > s.acknowledged {
+                            s.publishing = true;
+                            let previous = s.published;
+                            let target = s.released;
+                            let journal = self.clone();
+                            work_queue::submit_work_func(
+                                move || {
+                                    // A later sync retries an unacknowledged prefix.
+                                    let _ = journal.finish_publication(previous, target);
+                                },
+                                WorkPriority::Normal,
+                            );
+                        }
+                    }
                 }
                 Err(err) if s.submissions == submission => s.transfer_error = Some(err),
                 Err(_) => {}
             }
             drop(s);
             self.progress.wake_all();
+        }
+    }
+
+    fn release_dead(&self, end: usize) {
+        let mut s = self.stream.lock();
+        if end - s.scanned < RECLAIM_INTERVAL {
+            return;
+        }
+        s.track_complete_blocks(end);
+        let mut first = MAPPED_BYTES / WAL_BLOCK;
+        let mut batch = [0u8; RELEASE_BATCH * 8];
+        loop {
+            let mut len = 0;
+            for id in s.dead_blocks(first).take(RELEASE_BATCH) {
+                batch[len..len + 8].copy_from_slice(&(id as u64).to_le_bytes());
+                len += 8;
+                first = id + 1;
+            }
+            if len == 0 {
+                return;
+            }
+            drop(s);
+            // Keep unacknowledged hints in the tree for the next scan.
+            if self
+                .wal_io(|wait| self.session.wal_append(WAL_RELEASE, &batch[..len], wait))
+                .is_err()
+            {
+                return;
+            }
+            s = self.stream.lock();
+            for id in batch[..len].chunks_exact(8) {
+                s.blocks
+                    .remove(&(u64::from_le_bytes(id.try_into().unwrap()) as usize));
+            }
         }
     }
 
@@ -413,7 +557,10 @@ pub(super) struct WriteReservation<'a> {
 
 impl WriteReservation<'_> {
     pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
-        let mut s = self.journal.stream.lock();
+        let mut s = self.journal.wait_for(|| {
+            let s = self.journal.stream.lock();
+            s.admission(frame.len()).map(|ready| ready.map(|()| s))
+        })?;
         debug_assert!(s.reserved.segments > 0 && frame.len() <= s.reserved.bytes);
         self.journal.append_locked(&mut s, frame)?;
         s.reserved.bytes -= frame.len();
@@ -436,6 +583,60 @@ mod reservation_tests {
     use ostd::prelude::ktest;
 
     use super::*;
+
+    #[ktest]
+    fn only_complete_unpinned_blocks_before_the_barrier_can_be_released() {
+        let mut s = Stream::default();
+        let first = MAPPED_BYTES / WAL_BLOCK;
+        let mut edits = Extents::default();
+        let end = MAPPED_BYTES + 3 * WAL_BLOCK + 1;
+        let payload = s.pin(MAPPED_BYTES + WAL_BLOCK - 2, 4);
+        s.track_complete_blocks(end);
+        assert_eq!(s.dead_blocks(first).collect::<Vec<_>>(), vec![first + 2]);
+        s.blocks.remove(&(first + 2));
+        edits.replace(0..4, payload);
+        edits.replace(1..3, s.pin(end, 2));
+        edits.truncate(3);
+        assert!(s.dead_blocks(first).next().is_none());
+        assert_eq!(
+            edits.parts(0..1).next().unwrap().1,
+            MAPPED_BYTES + WAL_BLOCK - 2
+        );
+        drop(edits);
+        assert_eq!(
+            s.dead_blocks(first).collect::<Vec<_>>(),
+            vec![first, first + 1]
+        );
+        s.track_complete_blocks(end + WAL_BLOCK);
+        assert_eq!(
+            s.dead_blocks(first + 2).collect::<Vec<_>>(),
+            vec![first + 3]
+        );
+    }
+
+    #[ktest]
+    fn only_a_barrier_acknowledgement_restores_budget() {
+        let mut s = Stream {
+            end: ROOT_WAL_MAX_BYTES,
+            published: ROOT_WAL_MAX_BYTES,
+            ..Default::default()
+        };
+        assert!(!s.fits(1));
+        assert!(s.admission(1).unwrap().is_err());
+        s.pressure = Some(s.end);
+        assert!(s.admission(1).is_none());
+        s.pressure = None;
+        s.publishing = true;
+        assert!(s.admission(1).is_none());
+        s.publishing = false;
+        assert!(s.admission(1).unwrap().is_err());
+        s.acknowledged = 123;
+        assert!(s.admission(123).unwrap().is_ok());
+        assert!(s.fits(123));
+        assert!(!s.fits(124));
+        s.end = usize::MAX;
+        assert!(!s.fits(1));
+    }
 
     #[ktest]
     fn credit_covers_the_largest_frame_for_each_write_chunk() {
@@ -478,7 +679,7 @@ mod reservation_tests {
 
 #[derive(Default)]
 pub(super) struct Extents {
-    ranges: BTreeMap<usize, (usize, usize)>,
+    ranges: BTreeMap<usize, (usize, Payload)>,
     pages: usize,
 }
 
@@ -491,13 +692,14 @@ impl Extents {
         if let Some((&start, (end, source))) = self.ranges.range_mut(..at).next_back()
             && *end > at
         {
-            let right = (*end, *source + (at - start));
+            let mut right = (*end, source.clone());
+            right.1.offset += at - start;
             *end = at;
             self.ranges.insert(at, right);
         }
     }
 
-    pub(super) fn replace(&mut self, range: Range<usize>, source: usize) {
+    pub(super) fn replace(&mut self, range: Range<usize>, source: Payload) {
         // An append can share only its first page with the preceding extent.
         let last_end = self.ranges.last_key_value().map_or(0, |(_, &(end, _))| end);
         if range.start >= last_end {
@@ -537,12 +739,12 @@ impl Extents {
     /// The last intersecting extent, clipped like `parts`. A full match
     /// supplies the journal offset without a second tree lookup.
     pub(super) fn last_overlap(&self, range: Range<usize>) -> Option<(Range<usize>, usize)> {
-        let (&start, &(end, source)) = self.ranges.range(..range.end).next_back()?;
-        if end <= range.start {
+        let (&start, (end, source)) = self.ranges.range(..range.end).next_back()?;
+        if *end <= range.start {
             return None;
         }
         let from = start.max(range.start);
-        Some((from..end.min(range.end), source + (from - start)))
+        Some((from..(*end).min(range.end), source.offset + (from - start)))
     }
 
     // Stop at holes, reversed log offsets or more than 1/8 extra bytes.
@@ -580,9 +782,9 @@ impl Extents {
             .map_or(range.start, |(&start, _)| start);
         self.ranges
             .range(first..range.end)
-            .map(move |(&start, &(end, source))| {
+            .map(move |(&start, (end, source))| {
                 let from = start.max(range.start);
-                (from..end.min(range.end), source + (from - start))
+                (from..(*end).min(range.end), source.offset + (from - start))
             })
     }
 }

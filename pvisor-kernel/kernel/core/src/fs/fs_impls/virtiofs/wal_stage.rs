@@ -1005,7 +1005,7 @@ impl WalStage {
             ),
             None => (Operation::PrivateData { data }, PRIVATE_DATA_PAYLOAD_OFFSET),
         };
-        let payload = self.idle_pages.journal.len() + payload_offset;
+        let payload = self.idle_pages.journal.pin(payload_offset, copied);
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
         self.commit_with_reservation(op, reservation)?;
@@ -1472,6 +1472,7 @@ impl WalStage {
     }
 
     fn commit(&mut self, op: Operation) -> Result<Outcome> {
+        self.idle_pages.journal.before_metadata()?;
         self.commit_with_reservation(op, None)
     }
 

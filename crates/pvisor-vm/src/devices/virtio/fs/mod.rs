@@ -46,6 +46,18 @@ pub(crate) fn record_wal_symlink(
     path: &std::path::Path,
     owner: (u32, u32),
 ) -> std::io::Result<()> {
+    let (file, attr) = wal_symlink_stat(path)?;
+    let catalog = linux::inode_metadata::Catalog::new(upper, c".wh..pvisor-socket-metadata")?;
+    catalog.update(&file, attr, |stored| {
+        stored.st_uid = owner.0;
+        stored.st_gid = owner.1;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+fn wal_symlink_stat(path: &std::path::Path) -> std::io::Result<(std::fs::File, libc::stat64)> {
     use std::os::fd::AsRawFd;
     let file = snapshot::pin_inode(path)?;
     let mut attr = std::mem::MaybeUninit::<libc::stat64>::uninit();
@@ -53,13 +65,21 @@ pub(crate) fn record_wal_symlink(
     if unsafe { libc::fstat64(file.as_raw_fd(), attr.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: fstat64 succeeded above.
+    Ok((file, unsafe { attr.assume_init() }))
+}
+
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+pub(crate) fn wal_symlink_owner(
+    upper: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<(u32, u32)> {
+    let (file, attr) = wal_symlink_stat(path)?;
     let catalog = linux::inode_metadata::Catalog::new(upper, c".wh..pvisor-socket-metadata")?;
-    catalog.update(&file, unsafe { attr.assume_init() }, |stored| {
-        stored.st_uid = owner.0;
-        stored.st_gid = owner.1;
-        Ok(())
+    let stored = catalog.attributes(&file, attr)?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing WAL symlink owner")
     })?;
-    Ok(())
+    Ok((stored.st_uid, stored.st_gid))
 }
 
 mod defs {

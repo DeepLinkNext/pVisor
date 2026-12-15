@@ -89,7 +89,7 @@ fn commit(root: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
-fn detached_file(root: &fs::File) -> io::Result<()> {
+fn detached_file(root: &fs::File, blocks: usize) -> io::Result<()> {
     let file = fs::File::options()
         .read(true)
         .write(true)
@@ -120,11 +120,12 @@ fn detached_file(root: &fs::File) -> io::Result<()> {
     commit(root)?;
     let mut pressure = fs::File::create_new("/detached-pressure")?;
     let block = [0xa6; 64 * 1024];
-    for _ in 0..640 {
+    for _ in 0..blocks {
         pressure.write_all(&block)?;
     }
     drop(pressure);
     fs::remove_file("/detached-pressure")?;
+    commit(root)?;
     // SAFETY: The mapping remains live through both reads and is then unmapped once.
     unsafe {
         let data = std::slice::from_raw_parts(page.cast::<u8>(), 4096);
@@ -622,7 +623,7 @@ fn main() -> io::Result<()> {
     assert_eq!(fs::File::create("/large-write")?.write(&data)?, data.len());
     assert_eq!(fs::read("/large-write")?, data);
     write_across_fault()?;
-    detached_file(&root)?;
+    detached_file(&root, 640)?;
     detached_directory(&root)?;
     commit(&root)?;
     fs::hard_link("/batch-data", "/batch-alias")?;

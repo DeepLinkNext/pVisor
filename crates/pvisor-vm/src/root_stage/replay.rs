@@ -46,11 +46,13 @@ fn materialize_whiteout(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+#[derive(Clone)]
 struct Stage {
     tree: StageTree,
     view: Namespace,
 }
 
+#[derive(Clone)]
 struct StageTree {
     directories: BTreeMap<u64, PathBuf>,
     directory_modes: BTreeMap<u64, Permissions>,
@@ -192,13 +194,17 @@ mod guest_stat {
     }
 
     pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        read_named(path, KEY)
+    }
+
+    pub(super) fn read_named(path: &Path, key: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let mut buf = [0u8; 128];
         // SAFETY: both C strings and the bounded output buffer live across get.
         let n = unsafe {
             get(
                 path.as_ptr(),
-                KEY.as_ptr(),
+                key.as_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 #[cfg(target_os = "macos")]
@@ -490,24 +496,11 @@ impl StageTree {
                     .cloned()
                     .or_else(|| self.file_path(*object))
                     .ok_or_else(|| invalid("missing timestamp target"))?;
-                let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
                 let times = [atime, mtime].map(|t| libc::timespec {
                     tv_sec: t.as_secs() as _,
                     tv_nsec: t.subsec_nanos() as _,
                 });
-                // SAFETY: the candidate path and both times remain live for this call.
-                if unsafe {
-                    libc::utimensat(
-                        libc::AT_FDCWD,
-                        path.as_ptr(),
-                        times.as_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
+                set_times(&path, times)
             }
             Operation::SetAttrs {
                 object,
@@ -645,6 +638,23 @@ fn read_frames(
         // Only a split header or payload survives the next refill.
         carried = size - consumed;
         buffer.copy_within(consumed..size, 0);
+    }
+    Ok(())
+}
+
+fn set_times(path: &Path, times: [libc::timespec; 2]) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the candidate path and both times remain live for this call.
+    if unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

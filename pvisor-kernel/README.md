@@ -701,7 +701,7 @@ Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
 worker. An unconfirmed transport request instead stalls the generation; its
 DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 5 carries file/directory timestamps, symlink ownership and compound
+WAL ABI 6 adds block release hints to ABI 5, retaining timestamps, symlink ownership and compound
 rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
@@ -710,14 +710,28 @@ An incompatible embedded bundle uses the ordinary root rather than attempting
 WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
 back when the WAL root is unavailable.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
-payload. The full session log is capped at 256 MiB, including metadata;
-operations that cannot fit return `ENOSPC` without discarding accepted data.
+payload. Up to 256 MiB of frames, including metadata, may be outstanding
+after the last successful host barrier. Metadata operations start background
+writeback at 128 MiB of outstanding data and wait if the next frame might
+not fit. At the limit, writers wait for any pending checkpoint before
+reporting insufficient space. Writes without metadata operations or sync can still
+hit `ENOSPC`. A successful sync restores that prefix's budget without changing
+logical offsets or discarding accepted writes.
 Data writes up to 256 KiB wait for transient WAL space before taking the
 stage lock. Reserving space does not add bytes to a checkpoint. Larger
 writes still wait for space under the stage lock to keep syscall ordering.
-`PVISOR_FS_PROFILE=1` reports the total log limit and newly allocated host
-spool bytes (excluding the mapped prefix and retransmissions). The log is
-not compacted while the VM is running.
+
+After a further 64 MiB of successful checkpoints the guest scans complete
+64 KiB spool blocks. It pins both ends of each file edit before append and
+keeps the pins through splits and page refaults. Only unreferenced blocks
+outside the first mapped MiB can be released. The host waits for replica
+refresh and retains a private recovery tree before punching holes in the spool.
+Live data may exceed the outstanding-write budget. The spool's logical
+length continues to grow. Use allocated blocks for its physical footprint.
+
+`PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
+bytes, successful release hints in bytes and release errors. Retransmissions
+do not count as appends. A failed release can be retried at a later scan.
 A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
 retrying requests with outstanding DMA.
 
