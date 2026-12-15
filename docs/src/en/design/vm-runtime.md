@@ -34,6 +34,8 @@ Ordinary guest instructions and most system calls execute inside the guest. A gu
 
 ## Why vCPUs, events and devices are separate {#execution}
 
+When a tool blocks and its vCPU has no other work, the host can reuse the physical core. [From tickless to an event-driven agent runtime](tickless.md) explains which events wake it and how separate guest kernels avoid synchronized periodic checks.
+
 vCPU threads repeatedly enter their backend and handle registers, device access or stopping according to the exit reason. Device I/O may instead wait for host files, sockets or workers. Treating parked vCPUs as proof that all access has stopped would allow devices to write RAM while it is copied or remapped.
 
 The event loop receives device events and control notifications. CPU control requires kicks and acknowledgements; device freeze requires stopping intake, completing accepted work and returning queues. Device types and platform capabilities determine available capture operations. There is no general virtual-hardware hotplug guarantee; vCPU observation provides explicitly enabled experimental data without automatically triggering offload.

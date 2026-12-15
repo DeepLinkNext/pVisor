@@ -120,6 +120,94 @@ static void check_timer_stats(int enabled) {
     printf("TIMER_STATS_OK enabled=%d writes=%" PRIu64 "\n", enabled, after - before);
 }
 
+static void check_same_deadline(void) {
+    enum { ROUNDS = 1024 };
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    assert(fd >= 0);
+    uint64_t deadline = now(CLOCK_MONOTONIC) + 100 * MS;
+    arm(fd, deadline, 0);
+    uint64_t start_irqs = read_counters().irqs;
+    uint64_t before = read_deadline_writes(1);
+    for (int i = 0; i < ROUNDS; ++i)
+        arm(fd, deadline, MS);
+    uint64_t writes = read_deadline_writes(1) - before;
+    uint64_t irqs = read_counters().irqs - start_irqs;
+    printf("WALL_SAME rounds=%d writes=%" PRIu64 " irqs=%" PRIu64 "\n", ROUNDS, writes, irqs);
+    fflush(stdout);
+    assert(now(CLOCK_MONOTONIC) < deadline && writes < ROUNDS / 4 && irqs < ROUNDS / 4);
+    expect_expired(fd);
+    assert(now(CLOCK_MONOTONIC) >= deadline);
+    expect_expired(fd);
+    arm(fd, 0, 0);
+    deadline = now(CLOCK_MONOTONIC) + 2 * MS;
+    arm(fd, deadline, 0);
+    arm(fd, 0, 0);
+    arm(fd, deadline, 0);
+    expect_expired(fd);
+    assert(now(CLOCK_MONOTONIC) >= deadline);
+    assert(close(fd) == 0);
+    puts("WALL_SAME_OK");
+}
+
+static void check_wall_rearms(void) {
+    enum { ROUNDS = 1024 };
+    assert(sysconf(_SC_NPROCESSORS_ONLN) == 1);
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    assert(fd >= 0);
+    uint64_t base = now(CLOCK_MONOTONIC) + 100 * MS;
+    uint64_t before = read_deadline_writes(1);
+    for (int i = 0; i < ROUNDS; ++i) {
+        arm(fd, base + i * MS, 0);
+        if (i % 2 == 0)
+            arm(fd, 0, 0);
+    }
+    uint64_t writes = read_deadline_writes(1) - before;
+    printf("WALL_REARM rounds=%d writes=%" PRIu64 "\n", ROUNDS, writes);
+    fflush(stdout);
+    assert(now(CLOCK_MONOTONIC) < base && writes < ROUNDS / 4);
+    // A stale earlier check must neither deliver the replacement nor lose it.
+    uint64_t early = now(CLOCK_MONOTONIC) + MS;
+    arm(fd, early, 0);
+    arm(fd, early + 10 * MS, 0);
+    while (now(CLOCK_MONOTONIC) < early + 2 * MS) {}
+    expect_expired(fd);
+    assert(now(CLOCK_MONOTONIC) >= early + 10 * MS);
+    assert(close(fd) == 0);
+    puts("WALL_REARM_OK");
+}
+
+static void check_cpu_timer_switches(void) {
+    enum { ROUNDS = 1024 };
+    assert(sysconf(_SC_NPROCESSORS_ONLN) == 1);
+    int request[2], reply[2], status;
+    assert(pipe(request) == 0 && pipe(reply) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    unsigned char token = 0;
+    if (child == 0) {
+        assert(close(request[1]) == 0 && close(reply[0]) == 0);
+        for (int i = 0; i < ROUNDS; ++i) {
+            assert(read(request[0], &token, 1) == 1);
+            assert(write(reply[1], &token, 1) == 1);
+        }
+        _exit(0);
+    }
+    assert(close(request[0]) == 0 && close(reply[1]) == 0);
+    const struct itimerval timer = {.it_value = {.tv_sec = 1}};
+    assert(setitimer(ITIMER_PROF, &timer, NULL) == 0);
+    uint64_t before = read_deadline_writes(1);
+    for (int i = 0; i < ROUNDS; ++i) {
+        assert(write(request[1], &token, 1) == 1);
+        assert(read(reply[0], &token, 1) == 1);
+    }
+    uint64_t writes = read_deadline_writes(1) - before;
+    assert(setitimer(ITIMER_PROF, &(struct itimerval){0}, NULL) == 0);
+    assert(close(request[1]) == 0 && close(reply[0]) == 0);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(writes < ROUNDS / 4);
+    printf("CPU_TIMER_SWITCH_OK rounds=%d writes=%" PRIu64 "\n", ROUNDS, writes);
+}
+
 static void check_replacement(clockid_t clock) {
     int blocker = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     int fd = timerfd_create(clock, 0);
@@ -262,6 +350,18 @@ static void check_smp(int deadline_mode) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "wall-same") == 0) {
+        check_same_deadline();
+        return 0;
+    }
+    if (strcmp(argv[1], "wall-rearm") == 0) {
+        check_wall_rearms();
+        return 0;
+    }
+    if (strcmp(argv[1], "cpu-timer-switch") == 0) {
+        check_cpu_timer_switches();
+        return 0;
+    }
     if (strcmp(argv[1], "timer-stats") == 0 || strcmp(argv[1], "timer-stats-off") == 0) {
         check_timer_stats(strcmp(argv[1], "timer-stats") == 0);
         return 0;

@@ -183,6 +183,10 @@ impl SchedAttr {
         self.policy.kind()
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        self.policy_kind() == SchedPolicyKind::Idle
+    }
+
     /// Updates the scheduling policy of the thread.
     ///
     /// Specifically for real-time policies, if the new policy doesn't
@@ -277,7 +281,13 @@ impl Scheduler for ClassScheduler {
         thread.sched_attr().set_last_cpu(cpu);
 
         #[cfg(target_arch = "x86_64")]
-        if ostd::timer::event_timer_enabled() && rq.fair.is_empty() {
+        if ostd::timer::event_timer_enabled()
+            && rq.fair.is_empty()
+            && thread.sched_attr().policy_kind() == SchedPolicyKind::Fair
+            && rq.current.as_ref().is_some_and(|((_, current), _)| {
+                current.sched_attr().policy_kind() == SchedPolicyKind::Fair
+            })
+        {
             // Update min_vruntime before admitting the first contender.
             let _ = rq.update_current(UpdateFlags::Tick);
         }
@@ -387,7 +397,11 @@ impl ClassScheduler {
 impl PerCpuClassRqSet {
     #[cfg(target_arch = "x86_64")]
     fn arm_preemption(&self, irq: &ostd::irq::DisabledLocalIrqGuard) {
-        let deadline = if Task::need_yield() {
+        let deadline = if (self.fair.is_empty()
+            && self.real_time.is_empty()
+            && self.stop.is_empty())
+            || Task::need_yield()
+        {
             None
         } else {
             self.current.as_ref().and_then(|((_, thread), rt)| {
@@ -399,13 +413,6 @@ impl PerCpuClassRqSet {
                     }
                     SchedPolicyKind::Fair if self.stop.is_empty() && self.real_time.is_empty() => {
                         self.fair.preemption_delay(rt, attr)
-                    }
-                    SchedPolicyKind::Idle
-                        if self.stop.is_empty()
-                            && self.real_time.is_empty()
-                            && self.fair.is_empty() =>
-                    {
-                        None
                     }
                     _ => Some(0),
                 };

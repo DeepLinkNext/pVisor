@@ -1537,9 +1537,10 @@ INTERRUPT 当前不执行实际取消，独立队列不表示阻塞 syscall 可�
 操作属于候选；LOOKUP/GETATTR 等短操作不会仅因 busy 被偷取。
 2 ms 是耗时启发式，不证明宿主线程处于内核阻塞状态。
 
-控制线程只等待 stop，并每 2 ms 检查长操作与真实 ring backlog；有积压
-才唤醒一个已初始化的空闲 thief，不消费或转发普通 kick。队列线程空闲
-时无限期等待，不周期轮询；控制线程有上述周期检查成本。认领时在
+只有一个已初始化的普通队列时，控制线程只等待 stop。存在多个普通队列时，
+首个重操作通知控制线程，后续通知合并；每 2 ms 检查仍在执行的重操作和
+真实 ring backlog，重操作清空后恢复无限期等待。有积压才唤醒一个已初始化
+的空闲 thief，不消费或转发普通 kick。队列线程空闲时无限期等待。认领时在
 ring 锁内重新检查当前执行时长，拒绝过期救援提示。认领和 used-ring
 发布使用队列短锁，I/O 在锁外执行；已执行请求不迁移，完成回写原队列。
 没有中间工作列表或完成 channel，每个执行线程至多持有一个在途请求。
@@ -2195,6 +2196,10 @@ entry. Late credits/responses cannot reactivate a retired socket. Half-close
 still retains the socket until terminal release, so pending responses can drain.
 High request churn therefore does not retain one open fd per completed request
 for the tombstone interval; process descriptor limits are unchanged.
+
+The reaper waits for a release, the nearest reservation expiry or an explicit
+stop message. Freeze drains releases after both workers stop, preserving
+reservations across thaw without periodic polling.
 
 Connected Unix proxies keep the host socket nonblocking. Unwritten bytes stay
 in one ordered queue per connection, bounded by its existing advertised 8 MiB

@@ -157,13 +157,15 @@ impl TimerfdFile {
                 warn!("TFD_TIMER_CANCEL_ON_SET is not implemented yet and has no effect");
             }
 
-            let timeout = if flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME) {
-                Timeout::When(expire_time)
+            if flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME) {
+                // A live callback reads the new interval under this same guard.
+                // Do not requeue it or notify the BSP for an unchanged deadline.
+                if remain.is_zero() || timer_guard.expired_time() != expire_time {
+                    timer_guard.set_timeout(Timeout::When(expire_time));
+                }
             } else {
-                Timeout::After(expire_time)
-            };
-
-            timer_guard.set_timeout(timeout);
+                timer_guard.set_timeout(Timeout::After(expire_time));
+            }
             self.settime_flags.store(flags, Ordering::Relaxed);
         } else {
             timer_guard.cancel();

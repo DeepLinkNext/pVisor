@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -175,7 +175,36 @@ pub(crate) struct TimerManager {
     wall_clock: bool,
 }
 
+static ACTIVE_CPU_QUEUES: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for TimerManager {
+    fn drop(&mut self) {
+        if !self.wall_clock && *self.has_callbacks.get_mut() {
+            ACTIVE_CPU_QUEUES.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 impl TimerManager {
+    pub(crate) fn any_cpu_timers() -> bool {
+        ACTIVE_CPU_QUEUES.load(Ordering::Acquire) != 0
+    }
+
+    // Called under the heap lock. Cancelled entries count until removed.
+    fn set_active(&self, active: bool) {
+        if self.has_callbacks.load(Ordering::Relaxed) == active {
+            return;
+        }
+        self.has_callbacks.store(active, Ordering::Release);
+        if !self.wall_clock {
+            if active {
+                ACTIVE_CPU_QUEUES.fetch_add(1, Ordering::Release);
+            } else {
+                ACTIVE_CPU_QUEUES.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
     /// Creates a `TimerManager` instance from a clock.
     pub(crate) fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
         Self::new_with_clock(clock, false)
@@ -218,7 +247,7 @@ impl TimerManager {
                 head.is_cancelled() || timer_callback.expired_time < head.expired_time
             });
         if callbacks.is_empty() {
-            self.has_callbacks.store(true, Ordering::Release);
+            self.set_active(true);
         }
         callbacks.push(timer_callback);
         if head_changed {
@@ -259,6 +288,12 @@ impl TimerManager {
     }
 
     pub(crate) fn next_delay(&self) -> Option<Duration> {
+        self.next_expiration()
+            .map(|expiry| expiry.saturating_sub(self.clock.read_time()))
+    }
+
+    /// Returns the first live deadline without reading or flushing the clock.
+    pub(crate) fn next_expiration(&self) -> Option<Duration> {
         // An empty heap is common on task switches. The first insertion
         // publishes the change before notifying the deadline owner.
         if !self.has_callbacks.load(Ordering::Acquire) {
@@ -269,17 +304,20 @@ impl TimerManager {
             callbacks.pop();
         }
         if callbacks.is_empty() {
-            self.has_callbacks.store(false, Ordering::Release);
+            self.set_active(false);
         }
-        callbacks
-            .peek()
-            .map(|timer| timer.expired_time.saturating_sub(self.clock.read_time()))
+        callbacks.peek().map(|timer| timer.expired_time)
     }
 
     /// Checks and processes the managed timers.
     ///
     /// If any of the timers have timed out, call the corresponding callback functions.
     pub(crate) fn process_expired_timers(&self) {
+        // Busy SMP ticks visit several CPU clocks even with no timers armed.
+        // A concurrent first insertion is covered by the next tick or rearm.
+        if !self.has_callbacks.load(Ordering::Acquire) {
+            return;
+        }
         let callbacks = {
             let mut timeout_list = self.timer_callbacks.disable_irq().lock();
             if timeout_list.is_empty() {
@@ -299,7 +337,7 @@ impl TimerManager {
                 }
             }
             if timeout_list.is_empty() {
-                self.has_callbacks.store(false, Ordering::Release);
+                self.set_active(false);
             }
             callbacks
         };

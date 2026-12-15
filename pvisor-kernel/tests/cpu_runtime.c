@@ -81,6 +81,78 @@ static void check_process_timer(int which, int signo, int contended) {
         assert(wall > cpu + 30 * MS);
 }
 
+static void check_unarmed_accounting(void) {
+    struct rusage before, after;
+    long pid = getpid();
+    uint64_t outer = now(CLOCK_PROCESS_CPUTIME_ID);
+    assert(getrusage(RUSAGE_SELF, &before) == 0);
+    uint64_t start = now(CLOCK_PROCESS_CPUTIME_ID);
+    for (int i = 0; i < 131072; ++i)
+        assert(syscall(SYS_getpid) == pid);
+    uint64_t cpu = now(CLOCK_PROCESS_CPUTIME_ID) - start;
+    assert(getrusage(RUSAGE_SELF, &after) == 0);
+    outer = now(CLOCK_PROCESS_CPUTIME_ID) - outer;
+    uint64_t user = timeval_ns(after.ru_utime) - timeval_ns(before.ru_utime);
+    uint64_t system = timeval_ns(after.ru_stime) - timeval_ns(before.ru_stime);
+    assert(cpu > 0 && user > 0 && system > 0);
+    assert(cpu <= user + system + 2000 && user + system <= outer + 2000);
+}
+
+#ifdef __x86_64__
+static void check_entry_registers(void) {
+    // RDTSC overwrites both halves of RDX:RAX on the common entry path.
+    const uint64_t sentinel = UINT64_C(0xfedcba9876543210);
+    uint64_t ax = SYS_getpid, dx = sentinel;
+    __asm__ volatile("syscall" : "+a"(ax), "+d"(dx) : : "rcx", "r11", "cc", "memory");
+    assert(ax == (uint64_t)getpid() && dx == sentinel);
+
+    received = 0;
+    const struct itimerval timer = {.it_value = {.tv_usec = 5000}};
+    assert(setitimer(ITIMER_VIRTUAL, &timer, NULL) == 0);
+    ax = ~sentinel;
+    uint64_t spins = 1000000000;
+    __asm__ volatile("1: cmpl $0, %3; jne 2f; dec %2; jnz 1b; 2:"
+                     : "+a"(ax), "+d"(dx), "+&r"(spins)
+                     : "m"(received)
+                     : "cc", "memory");
+    assert(received == SIGVTALRM && ax == ~sentinel && dx == sentinel);
+}
+#endif
+
+static void check_timer_overlap(void) {
+    const struct itimerval prof = {.it_value = {.tv_usec = 30000}};
+    const struct itimerval virt = {.it_value = {.tv_usec = 200000}};
+    const struct itimerval off = {0};
+    received = 0;
+    assert(setitimer(ITIMER_VIRTUAL, &virt, NULL) == 0);
+    uint64_t start = now(CLOCK_PROCESS_CPUTIME_ID);
+    assert(setitimer(ITIMER_PROF, &prof, NULL) == 0);
+    assert(setitimer(ITIMER_VIRTUAL, &off, NULL) == 0);
+    burn_until_signal(SIGPROF, 1);
+    uint64_t elapsed = now(CLOCK_PROCESS_CPUTIME_ID) - start;
+    assert(elapsed >= 30 * MS && elapsed < 65 * MS);
+}
+
+static void check_virtual_recheck(void) {
+    const struct itimerval prof = {.it_value = {.tv_usec = 500000}};
+    const struct itimerval virt = {.it_value = {.tv_usec = 20000}};
+    const struct itimerval off = {0};
+    struct rusage before, after;
+    received = 0;
+    assert(setitimer(ITIMER_PROF, &prof, NULL) == 0);
+    assert(getrusage(RUSAGE_SELF, &before) == 0);
+    assert(setitimer(ITIMER_VIRTUAL, &virt, NULL) == 0);
+    // The first wall estimate must not count kernel time or a blocked interval.
+    assert(nanosleep(&(struct timespec){.tv_nsec = 40 * MS}, NULL) == 0);
+    assert(!received);
+    burn_until_signal(SIGVTALRM, 1);
+    assert(getrusage(RUSAGE_SELF, &after) == 0);
+    assert(setitimer(ITIMER_PROF, &off, NULL) == 0);
+    uint64_t user = timeval_ns(after.ru_utime) - timeval_ns(before.ru_utime);
+    uint64_t system = timeval_ns(after.ru_stime) - timeval_ns(before.ru_stime);
+    assert(user >= 20 * MS && user < 60 * MS && system > 0);
+}
+
 static void check_thread_timer(void) {
     const int signo = SIGUSR1;
     assert(signal(signo, handle_signal) != SIG_ERR);
@@ -167,8 +239,15 @@ int main(int argc, char **argv) {
     uint64_t start = now(CLOCK_THREAD_CPUTIME_ID);
     assert(nanosleep(&(struct timespec){.tv_nsec = 100 * MS}, NULL) == 0);
     assert(now(CLOCK_THREAD_CPUTIME_ID) - start < 10 * MS);
+    check_unarmed_accounting();
     check_process_timer(ITIMER_VIRTUAL, SIGVTALRM, contended);
     check_process_timer(ITIMER_PROF, SIGPROF, contended);
+#ifdef __x86_64__
+    check_entry_registers();
+#endif
+    check_timer_overlap();
+    check_virtual_recheck();
     check_thread_timer();
+    check_unarmed_accounting();
     puts("CPU_RUNTIME_OK");
 }

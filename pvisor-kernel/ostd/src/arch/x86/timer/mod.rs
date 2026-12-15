@@ -14,10 +14,12 @@ mod deadline;
 mod hpet;
 pub(in crate::arch) mod pit;
 
+pub use super::kernel::kvm_clock::RuntimeSample;
 pub(crate) use apic::{start_idle_timer, stop_idle_timer, tsc_deadline_writes};
+pub(in crate::arch) use deadline::CPU_RUNTIME_ENABLED;
 pub(crate) use deadline::{
     cpu_runtime_enabled, enable_cpu_runtime_timer, enable_event_timer, event_timer_enabled,
-    init_event_timer_on_cpu, read_cpu_runtime_ns, set_cpu_runtime_timer, set_event_timer,
+    init_event_timer_on_cpu, sample_cpu_runtime, set_cpu_runtime_timer, set_event_timer,
     set_preemption_deadline,
 };
 use spin::Once;

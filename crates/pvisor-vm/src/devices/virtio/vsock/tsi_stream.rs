@@ -836,7 +836,8 @@ impl Proxy for TsiStreamProxy {
                         peer_port: self.peer_port,
                         fwd_cnt: self.tx_cnt.0,
                     };
-                    update.push_credit_req = Some(rx);
+                    push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+                    update.signal_queue = true;
                 }
 
                 if self.status == ProxyStatus::Closed {

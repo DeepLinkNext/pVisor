@@ -138,14 +138,11 @@ impl UserModeHooks for Context<'_> {
         self.has_pending()
     }
 
-    fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) {
+    #[inline]
+    fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) -> impl FnOnce(ostd::user::UserRunEnd) {
         self.thread_local
             .supp_user_context()
             .before_user_exec(guard);
-        crate::time::cpu_runtime::user_boundary(self.task, true, guard);
-    }
-
-    fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
-        crate::time::cpu_runtime::user_boundary(self.task, false, guard);
+        crate::time::cpu_runtime::begin_user(self.task, guard)
     }
 }

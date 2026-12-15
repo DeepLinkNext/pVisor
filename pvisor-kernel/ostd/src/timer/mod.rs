@@ -93,10 +93,23 @@ pub fn cpu_runtime_enabled() -> bool {
     crate::arch::timer::cpu_runtime_enabled()
 }
 
+#[cfg(target_arch = "x86_64")]
+pub use crate::arch::timer::RuntimeSample;
+
+/// Starts a local execution interval. Returns `None` when accounting is disabled.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn sample_cpu_runtime(irq: &irq::DisabledLocalIrqGuard) -> Option<RuntimeSample> {
+    crate::arch::timer::sample_cpu_runtime(irq)
+}
+
 /// Samples the current vCPU's execution clock in nanoseconds, deducting host
 /// scheduling delay where reported. Returns `None` when accounting is disabled.
 #[inline]
 pub fn read_cpu_runtime_ns(irq: &irq::DisabledLocalIrqGuard) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    return sample_cpu_runtime(irq).map(|sample| sample.nanos());
+    #[cfg(target_arch = "aarch64")]
     crate::arch::timer::read_cpu_runtime_ns(irq)
 }
 

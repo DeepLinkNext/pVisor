@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::{cell::Cell, time::Duration};
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use spin::Once;
 
@@ -15,6 +19,8 @@ use crate::{
 
 static ON_EVENT: Once<fn()> = Once::new();
 static CPU_RUNTIME: Once<(RuntimeClock, fn())> = Once::new();
+// Also read as a byte by the common user trap entry. Set once at boot.
+pub(in crate::arch) static CPU_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
 
 cpu_local_cell! {
     static EVENT_READY: bool = false;
@@ -44,36 +50,54 @@ struct Deadlines {
 }
 
 impl Deadlines {
-    fn change(irq: &DisabledLocalIrqGuard, f: impl FnOnce(&mut Self)) {
-        Self::update(irq, false, f);
-    }
-
-    fn update(
+    fn update_deadline(
         irq: &DisabledLocalIrqGuard,
-        keep_earlier_interrupt: bool,
-        f: impl FnOnce(&mut Self),
+        slot: impl FnOnce(&mut Self) -> &mut Option<u64>,
+        deadline: Option<u64>,
     ) {
         let cell = TIMER.get_with(irq);
         let cell = cell.deref_target();
         let mut state = cell.get();
-        f(&mut state);
-        let next = state
-            .tick
-            .into_iter()
-            .chain(state.event)
-            .chain(state.cpu_timer)
-            .chain(state.preemption)
-            .chain(state.idle)
-            .min();
-        let keep = keep_earlier_interrupt
+        let current = slot(&mut state);
+        if *current == deadline {
+            return;
+        }
+        *current = deadline;
+        // The IRQ rechecks all live deadlines. Idle entry still
+        // recomputes the exact minimum so a stale wake cannot shorten a halt.
+        let keep_earlier = cpu_runtime_enabled()
+            && !state.waiting
             && state
                 .programmed
-                .is_some_and(|armed| next.is_none_or(|next| armed <= next));
-        if next != state.programmed && !keep {
-            program_oneshot(next, irq);
-            state.programmed = next;
+                .is_some_and(|armed| deadline.is_none_or(|d| armed <= d));
+        if !keep_earlier {
+            state.program(irq);
         }
         cell.set(state);
+    }
+
+    fn change(irq: &DisabledLocalIrqGuard, f: impl FnOnce(&mut Self)) {
+        let cell = TIMER.get_with(irq);
+        let cell = cell.deref_target();
+        let mut state = cell.get();
+        f(&mut state);
+        state.program(irq);
+        cell.set(state);
+    }
+
+    fn program(&mut self, irq: &DisabledLocalIrqGuard) {
+        let next = self
+            .tick
+            .into_iter()
+            .chain(self.event)
+            .chain(self.cpu_timer)
+            .chain(self.preemption)
+            .chain(self.idle)
+            .min();
+        if next != self.programmed {
+            program_oneshot(next, irq);
+            self.programmed = next;
+        }
     }
 }
 
@@ -101,7 +125,7 @@ pub(crate) fn event_timer_enabled() -> bool {
 
 pub(crate) fn set_event_timer(delay: Option<Duration>) {
     let irq = disable_local();
-    Deadlines::change(&irq, |state| state.event = delay.map(deadline_after));
+    Deadlines::update_deadline(&irq, |state| &mut state.event, delay.map(deadline_after));
 }
 
 pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
@@ -111,29 +135,26 @@ pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
     }
     assert!(CPU_RUNTIME.get().is_none());
     CPU_RUNTIME.call_once(|| (RuntimeClock::setup(), on_event));
+    CPU_RUNTIME_ENABLED.store(true, Ordering::Release);
     Deadlines::change(&irq, |state| state.tick = None);
     true
 }
 
 pub(crate) fn cpu_runtime_enabled() -> bool {
-    CPU_RUNTIME.get().is_some()
+    CPU_RUNTIME_ENABLED.load(Ordering::Acquire)
 }
 
 #[inline]
-pub(crate) fn read_cpu_runtime_ns(_irq: &DisabledLocalIrqGuard) -> Option<u64> {
-    CPU_RUNTIME.get().map(|(clock, _)| clock.read_ns())
+pub(crate) fn sample_cpu_runtime(_irq: &DisabledLocalIrqGuard) -> Option<super::RuntimeSample> {
+    CPU_RUNTIME.get().map(|(clock, _)| clock.sample())
 }
 
 pub(crate) fn set_cpu_runtime_timer(delay: Option<Duration>, irq: &DisabledLocalIrqGuard) {
-    Deadlines::change(irq, |state| state.cpu_timer = delay.map(deadline_after));
+    Deadlines::update_deadline(irq, |state| &mut state.cpu_timer, delay.map(deadline_after));
 }
 
 pub(crate) fn set_preemption_deadline(deadline: Option<u64>, irq: &DisabledLocalIrqGuard) {
-    // IPC may block before the slice expires. Keep an earlier interrupt
-    // armed and revalidate the runqueue deadline when it arrives.
-    Deadlines::update(irq, cpu_runtime_enabled(), |state| {
-        state.preemption = deadline
-    });
+    Deadlines::update_deadline(irq, |state| &mut state.preemption, deadline);
 }
 
 pub(super) fn enter_idle(retry: Option<u64>, irq: &DisabledLocalIrqGuard) {

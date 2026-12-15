@@ -720,7 +720,10 @@ impl Proxy for UnixProxy {
                         peer_port: self.peer_port,
                         fwd_cnt: self.tx_cnt.0,
                     };
-                    update.push_credit_req = Some(rx);
+                    // Publish while holding the proxy lock, before OUT or a
+                    // concurrent guest write can advertise a newer fwd_cnt.
+                    push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+                    update.signal_queue = true;
                 }
             } else {
                 debug!("EventSet::IN while not connected: {:?}", self.status);
@@ -901,6 +904,47 @@ mod tests {
         let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
         proxy.status = ProxyStatus::Connected;
         proxy
+    }
+
+    #[rstest::rstest]
+    #[case::request_only(false)]
+    #[case::simultaneous_write(true)]
+    fn exhausted_window_publishes_credit_in_order(#[case] writable: bool) {
+        use crate::devices::virtio::queue::{tests::VirtQueue as GuestRing, VIRTQ_DESC_F_WRITE};
+        use crate::devices::virtio::DescriptorChain;
+
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let mut proxy = connected_proxy(host);
+        let mem = proxy.mem.clone();
+        let ring = GuestRing::new(GuestAddress(0), &mem, 8);
+        for i in 0..2 {
+            ring.dtable[i].addr.set(8192 + 4096 * i as u64);
+            ring.dtable[i].len.set(4096);
+            ring.dtable[i].flags.set(VIRTQ_DESC_F_WRITE);
+            ring.avail.ring[i].set(i as u16);
+        }
+        ring.avail.idx.set(2);
+        *proxy.queue.lock().unwrap() = ring.create_queue();
+        proxy.peer_buf_alloc = 16;
+        proxy.rx_cnt = Wrapping(16);
+        let mut events = EventSet::IN;
+        if writable {
+            proxy.pending_tx.extend([0; 8]);
+            events |= EventSet::OUT;
+        }
+        let update = proxy.process_event(events);
+        assert!(update.signal_queue);
+        assert_eq!(proxy.status, ProxyStatus::WaitingCreditUpdate);
+        assert_eq!(ring.used.idx.get(), 1 + u16::from(writable));
+        let packet = |index| {
+            let chain = DescriptorChain::checked_new(&mem, GuestAddress(0), 8, index).unwrap();
+            let pkt = VsockPacket::from_rx_virtq_head(&chain).unwrap();
+            (pkt.op(), pkt.fwd_cnt())
+        };
+        assert_eq!(packet(0), (uapi::VSOCK_OP_CREDIT_REQUEST, 0));
+        if writable {
+            assert_eq!(packet(1), (uapi::VSOCK_OP_CREDIT_UPDATE, 8));
+        }
     }
 
     #[test]

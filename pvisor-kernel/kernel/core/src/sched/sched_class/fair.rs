@@ -272,8 +272,12 @@ impl FairClassRq {
     }
 
     /// The time slice for each thread in the run queue, measured in sched clocks.
-    fn time_slice(&self, cur_weight: u64) -> u64 {
-        self.period() * cur_weight / (self.total_weight + cur_weight)
+    fn time_slice(&self, period: u64, cur_weight: u64) -> u64 {
+        if self.total_weight == cur_weight {
+            period / 2
+        } else {
+            period * cur_weight / (self.total_weight + cur_weight)
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -281,11 +285,14 @@ impl FairClassRq {
         let Reverse(leftmost) = self.entities.peek()?;
         let (_, weight) = attr.fair.fetch_weight();
         let vruntime = attr.fair.vruntime.load(Ordering::Relaxed);
-        let remaining_vruntime = (leftmost.key() + self.vtime_slice() + 1).saturating_sub(vruntime);
+        let period = self.period();
+        let vtime_slice = period / (self.entities.len() + 1) as u64;
+        let time_slice = self.time_slice(period, weight);
+        let remaining_vruntime = (leftmost.key() + vtime_slice + 1).saturating_sub(vruntime);
         let virtual_budget = (u128::from(remaining_vruntime) * u128::from(weight))
             .div_ceil(u128::from(WEIGHT_0))
             .min(u128::from(u64::MAX)) as u64;
-        let slice_budget = (self.time_slice(weight) + 1).saturating_sub(rt.period_delta);
+        let slice_budget = (time_slice + 1).saturating_sub(rt.period_delta);
         Some(slice_budget.min(virtual_budget))
     }
 }
@@ -350,7 +357,7 @@ impl SchedClassRq for FairClassRq {
                 }
 
                 matches!(flags, UpdateFlags::Wait)
-                    || rt.period_delta > self.time_slice(weight)
+                    || rt.period_delta > self.time_slice(self.period(), weight)
                     || vruntime > self.min_vruntime + self.vtime_slice()
             }
             UpdateFlags::Exit => !self.is_empty(),

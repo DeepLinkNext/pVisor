@@ -116,6 +116,13 @@ pub enum ReturnReason {
     KernelEvent,
 }
 
+/// Architecture-specific timing information for one return from user space.
+/// Consumed by the matching completion hook while local IRQs are disabled.
+pub struct UserRunEnd {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) tsc: u64,
+}
+
 /// Hooks that will be called during [`UserMode::execute`].
 pub trait UserModeHooks {
     /// Checks whether a kernel event is pending.
@@ -127,14 +134,14 @@ pub trait UserModeHooks {
         false
     }
 
-    /// Prepares user space execution.
+    /// Prepares user space execution and returns the completion hook.
     ///
     /// This method will be called just before entering user space.
     /// Local IRQs are disabled and will only be enabled after entering user space.
-    fn pre_user_run(&self, _guard: &DisabledLocalIrqGuard) {}
-
-    /// Observes a return from user space before handling the trap or enabling IRQs.
-    fn post_user_run(&self, _guard: &DisabledLocalIrqGuard) {}
+    /// The hook runs once on the same CPU before handling the trap or enabling IRQs.
+    fn pre_user_run(&self, _guard: &DisabledLocalIrqGuard) -> impl FnOnce(UserRunEnd) {
+        |_| {}
+    }
 }
 
 /// A struct that provides dummy (no-op) user mode hooks.

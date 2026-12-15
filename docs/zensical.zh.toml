@@ -129,6 +129,7 @@ nav = [
     ] },
     { "VM 与虚拟设备" = [
       { "执行、设备与一致性" = "design/vm-runtime.md" },
+      { "从 Tickless 到事件驱动的 Agent 运行时" = "design/tickless.md" },
       { "隔离机制与限制" = "design/isolation.md" },
     ] },
     { "内存子系统" = [

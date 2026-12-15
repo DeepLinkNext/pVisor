@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="456" viewBox="0 0 960 456" role="img" aria-labelledby="title desc">
+  <title id="title">空闲 vCPU 调度次数 / Idle vCPU schedules per second</title>
+  <desc id="desc">Firecracker, one vCPU per VM. At 64 VMs the host scheduled vCPUs 16,070 times per second with forced periodic ticks and 143 times with default Linux. The forced periodic group at 128 VMs stopped early. Lines break between batches.</desc>
+  <style>
+    text {font: 18px system-ui,sans-serif;fill:#e9eef8}
+    .axis {font-size:16px;fill:#a8cefa}
+    .grid {stroke:#36506d;stroke-width:1}
+    .periodic,.idle {fill:none;stroke-width:3.5;stroke-linejoin:round}
+    .periodic {stroke:#ffbf70;marker-start:url(#square);marker-mid:url(#square);marker-end:url(#square)}
+    .idle {stroke:#5ad5c4;marker-start:url(#dot);marker-mid:url(#dot);marker-end:url(#dot)}
+    .warm {fill:#ffce8d;font-weight:600}
+    .cool {fill:#77e2d5;font-weight:600}
+  </style>
+  <defs>
+    <marker id="square" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="6" refY="6">
+      <rect x="1" y="1" width="10" height="10" fill="#ffbf70"/>
+    </marker>
+    <marker id="dot" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="6" refY="6">
+      <circle cx="6" cy="6" r="5.5" fill="#5ad5c4"/>
+    </marker>
+  </defs>
+  <rect width="960" height="456" rx="14" fill="#0d1b30"/>
+  <text x="30" y="36" style="font-size:21px;font-weight:600">空闲调度 / Idle vCPU schedules</text>
+  <rect x="448" y="22" width="12" height="12" fill="#ffbf70"/>
+  <text x="471" y="35">强制周期 / nohz=off</text>
+  <circle cx="707" cy="28" r="6" fill="#5ad5c4"/>
+  <text x="722" y="35">默认 / Linux default</text>
+  <text x="30" y="70" class="axis">次/秒（对数轴） / Schedules per second (log scale)</text>
+  <rect x="92" y="84" width="828" height="280" fill="#142840"/>
+  <path class="grid" d="M92 124H920 M92 184H920 M92 244H920 M92 304H920 M92 364H920"/>
+  <path stroke="#839db9" stroke-dasharray="5 5" d="M607 84V364"/>
+  <g text-anchor="end">
+    <text x="78" y="130" class="axis">10,000</text><text x="78" y="190" class="axis">1,000</text>
+    <text x="78" y="250" class="axis">100</text><text x="78" y="310" class="axis">10</text>
+    <text x="78" y="370" class="axis">1</text>
+  </g>
+  <polyline class="periodic" points="112,220.07 222,202.01 332,183.91 442,165.91 552,147.85"/>
+  <polyline class="periodic" points="662,129.78 772,111.64"/>
+  <polyline class="idle" points="112,340.12 222,322.06 332,306.75 442,288.69 552,270.62"/>
+  <polyline class="idle" points="662,252.74 772,234.68 882,216.36"/>
+  <g text-anchor="middle">
+    <text x="126" y="201" class="warm">250.5</text><text x="552" y="117" class="warm">4,004</text>
+    <text x="772" y="98" class="warm">16,070</text>
+    <text x="882" y="114" class="axis">中止</text><text x="882" y="141" class="axis">Stopped</text>
+    <text x="112" y="324" class="cool">2.5</text><text x="552" y="234" class="cool">36</text>
+    <text x="772" y="264" class="cool">143</text><text x="882" y="201" class="cool">289</text>
+    <text x="112" y="393">1</text><text x="222" y="393">2</text><text x="332" y="393">4</text>
+    <text x="442" y="393">8</text><text x="552" y="393">16</text><text x="662" y="393">32</text>
+    <text x="772" y="393">64</text><text x="882" y="393">128</text>
+    <text x="500" y="433">虚拟机数量 / VMs</text>
+  </g>
+</svg>
