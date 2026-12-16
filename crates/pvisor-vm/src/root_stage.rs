@@ -319,8 +319,8 @@ fn release_ranges(hints: &[u8], through: usize) -> io::Result<Vec<std::ops::Rang
         return Err(invalid("invalid WAL release length"));
     }
     let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
-    for bytes in hints.chunks_exact(8) {
-        let id = u64::from_le_bytes(bytes.try_into().unwrap());
+    for &bytes in hints.as_chunks::<8>().0 {
+        let id = u64::from_le_bytes(bytes);
         if id < WAL_MAPPED_PAYLOAD as u64 / BLOCK || id >= through as u64 / BLOCK {
             return Err(invalid("WAL release outside checkpoint"));
         }
