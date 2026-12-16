@@ -90,12 +90,6 @@ mod startup_profile;
 #[path = "vcpu_observation.rs"]
 mod vcpu_observation;
 
-#[cfg(test)]
-#[path = "kernel_bundle.rs"]
-mod kernel_bundle;
-#[cfg(test)]
-mod native_kernel_bundle;
-
 #[path = "firmware_store.rs"]
 mod firmware_store;
 

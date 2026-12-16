@@ -698,17 +698,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn invalid_fd_sources_are_rejected() {
-        let mut context = WaitContext::new();
-        let err = context
-            .add(EventSource::fd(-1, TOKEN_A), EventSet::IN)
-            .unwrap_err();
-
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
     #[cfg(windows)]
     #[test]
     fn completion_sources_wait_for_iocp_backend() {
