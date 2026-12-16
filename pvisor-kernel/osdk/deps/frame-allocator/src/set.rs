@@ -8,6 +8,8 @@ use crate::chunk::{BuddyOrder, FreeChunk, FreeHeadMeta, size_of_order};
 pub(crate) struct BuddySet<const MAX_ORDER: BuddyOrder> {
     /// The sum of the sizes of all free chunks.
     total_size: usize,
+    // Bit i is set exactly when lists[i] contains a free chunk.
+    non_empty: u32,
     /// The lists of free buddy chunks for each orders.
     lists: [LinkedList<FreeHeadMeta>; MAX_ORDER],
 }
@@ -15,8 +17,10 @@ pub(crate) struct BuddySet<const MAX_ORDER: BuddyOrder> {
 impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
     /// Creates a new empty set of free lists.
     pub(crate) const fn new_empty() -> Self {
+        assert!(MAX_ORDER > 0 && MAX_ORDER <= u32::BITS as usize);
         Self {
             total_size: 0,
+            non_empty: 0,
             lists: [const { LinkedList::new() }; MAX_ORDER],
         }
     }
@@ -39,6 +43,17 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
             }
         }
         self.total_size = 0;
+        self.non_empty = 0;
+    }
+
+    pub(crate) fn largest_order(&self) -> Option<BuddyOrder> {
+        self.non_empty.checked_ilog2().map(|order| order as usize)
+    }
+
+    fn push(&mut self, chunk: FreeChunk) {
+        let order = chunk.order();
+        self.lists[order].push_front(chunk.into_unique_head());
+        self.non_empty |= 1 << order;
     }
 
     /// Inserts a free chunk into the set.
@@ -62,12 +77,15 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
             };
             let taken = cursor.take_current().unwrap();
             debug_assert_eq!(buddy_addr, taken.paddr());
+            if list.is_empty() {
+                self.non_empty &= !(1 << i);
+            }
             chunk = chunk.merge_free(FreeChunk::from_free_head(taken));
         }
         // Insert the coalesced chunk into the free lists.
         let order = chunk.order();
         let base = chunk.addr();
-        self.lists[order].push_front(chunk.into_unique_head());
+        self.push(chunk);
 
         self.total_size += inserted_size;
         (base, order)
@@ -145,6 +163,9 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
             .unwrap()
             .take_current()
             .unwrap();
+        if self.lists[order].is_empty() {
+            self.non_empty &= !(1 << order);
+        }
         let mut chunk = FreeChunk::from_free_head(head);
         while order > target {
             order -= 1;
@@ -154,7 +175,7 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
             } else {
                 (right, left)
             };
-            self.lists[order].push_front(free.into_unique_head());
+            self.push(free);
             chunk = keep;
         }
         debug_assert_eq!(chunk.addr(), address);
@@ -177,30 +198,26 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         max: BuddyOrder,
     ) -> Option<(Paddr, BuddyOrder)> {
         debug_assert!(min <= max);
-        let non_empty = self
-            .lists
-            .iter()
-            .enumerate()
-            .skip(min)
-            .find(|(_, list)| !list.is_empty())?
-            .0;
-        let order = non_empty.min(max);
-        let mut chunk = {
-            let head = self.lists[non_empty].pop_front().unwrap();
-            debug_assert_eq!(head.meta().order(), non_empty as BuddyOrder);
-
-            Some(FreeChunk::from_free_head(head))
-        };
+        if min >= MAX_ORDER {
+            return None;
+        }
+        let available = self.non_empty & (u32::MAX << min);
+        if available == 0 {
+            return None;
+        }
+        let found = available.trailing_zeros() as usize;
+        let order = found.min(max);
+        let head = self.lists[found].pop_front().unwrap();
+        if self.lists[found].is_empty() {
+            self.non_empty &= !(1 << found);
+        }
+        let mut chunk = FreeChunk::from_free_head(head);
 
         // Split the chunk.
-        for i in (order + 1..=non_empty).rev() {
-            let (left_sub, right_sub) = chunk.take().unwrap().split_free();
-            // Push the right sub-chunk back to the free lists.
-            let right_sub = right_sub.into_unique_head();
-            debug_assert_eq!(right_sub.meta().order(), (i - 1) as BuddyOrder);
-            self.lists[i - 1].push_front(right_sub);
-            // Pass the left sub-chunk to the next iteration.
-            chunk = Some(left_sub);
+        while chunk.order() > order {
+            let (left, right) = chunk.split_free();
+            self.push(right);
+            chunk = left;
         }
 
         let allocated_size = size_of_order(order);
@@ -208,7 +225,7 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         self.total_size -= allocated_size;
 
         // The remaining chunk is the one we want.
-        let head_frame = chunk.take().unwrap().into_unique_head();
+        let head_frame = chunk.into_unique_head();
         let paddr = head_frame.paddr();
         head_frame.reset_as_unused(); // It will "drop" the frame without up-calling us.
         Some((paddr, order))
