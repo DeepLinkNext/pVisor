@@ -3920,26 +3920,6 @@ fn attach_rng_device(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    #[cfg(not(target_os = "windows"))]
-    use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
-
-    #[cfg(not(target_os = "windows"))]
-    fn default_guest_memory(
-        mem_size_mib: usize,
-    ) -> std::result::Result<
-        (GuestMemoryMmap, ArchMemoryInfo, ShmManager, PayloadConfig),
-        StartMicrovmError,
-    > {
-        let mut vm_resources = VmResources::default();
-        vm_resources.kernel_bundle = Some(KernelBundle {
-            host_addr: 0x1000,
-            guest_addr: 0x1000,
-            entry_addr: 0x1000,
-            size: 0x1000,
-        });
-
-        create_guest_memory(mem_size_mib, &vm_resources, &Payload::Empty)
-    }
 
     #[test]
     #[cfg(target_os = "windows")]
@@ -3963,69 +3943,6 @@ pub mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
-    fn test_create_vcpus_x86_64() {
-        let vcpu_count = 2;
-
-        let vcpu_config = VcpuConfig {
-            vcpu_count,
-            max_vcpu_count: vcpu_count,
-            ht_enabled: false,
-            cpu_template: None,
-        };
-
-        let (guest_memory, _arch_memory_info, _shm_manager, _payload_config) =
-            default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, false, vcpu_config.vcpu_count).unwrap();
-        let _kvmioapic = KvmIoapic::new(&vm.fd()).unwrap();
-
-        // Dummy entry_addr, vcpus will not boot.
-        let entry_addr = GuestAddress(0);
-        let bus = crate::devices::Bus::new();
-        let vcpu_vec = create_vcpus_x86_64(
-            &vm,
-            &vcpu_config,
-            &guest_memory,
-            entry_addr,
-            &bus,
-            &EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap(),
-            true,
-            crate::utils::metrics::MetricsWriter::default(),
-        )
-        .unwrap();
-        assert_eq!(vcpu_vec.len(), vcpu_count as usize);
-    }
-
-    #[test]
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    fn test_create_vcpus_aarch64() {
-        let (guest_memory, arch_memory_info, _shm_manager, _payload_config) =
-            default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, false, vcpu_config.vcpu_count).unwrap();
-        let vcpu_count = 2;
-
-        let vcpu_config = VcpuConfig {
-            vcpu_count,
-            max_vcpu_count: vcpu_count,
-            ht_enabled: false,
-            cpu_template: None,
-        };
-
-        // Dummy entry_addr, vcpus will not boot.
-        let entry_addr = GuestAddress(0);
-        let vcpu_vec = create_vcpus_aarch64(
-            &vm,
-            &vcpu_config,
-            &arch_memory_info,
-            entry_addr,
-            &EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap(),
-            crate::utils::metrics::MetricsWriter::default(),
-        )
-        .unwrap();
-        assert_eq!(vcpu_vec.len(), vcpu_count as usize);
-    }
-
-    #[test]
     fn test_error_messages() {
         use crate::vmm::builder::StartMicrovmError::*;
         let err = AttachBlockDevice(io::Error::from_raw_os_error(0));
@@ -4036,12 +3953,6 @@ pub mod tests {
 
         let err = Internal(Error::Serial(io::Error::from_raw_os_error(0)));
         let _ = format!("{err}{err:?}");
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let err = InvalidKernelBundle(vm_memory::mmap::MmapRegionError::InvalidPointer);
-            let _ = format!("{err}{err:?}");
-        }
 
         let err = KernelCmdline(String::from("dummy --cmdline"));
         let _ = format!("{err}{err:?}");
