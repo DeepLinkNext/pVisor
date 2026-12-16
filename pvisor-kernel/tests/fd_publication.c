@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -18,6 +19,24 @@ static int lowest_free_fd(int source) {
     int fd = dup(source);
     assert(fd >= 0 && close(fd) == 0);
     return fd;
+}
+
+static void check_sparse_dup(int stable) {
+    struct rlimit limit;
+    assert(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 512);
+    struct rlimit small = {.rlim_cur = 512, .rlim_max = limit.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
+    int low = lowest_free_fd(stable);
+    int high = 511;
+    assert(fcntl(stable, F_DUPFD, high + 1) == -1 && errno == EINVAL);
+    assert(fcntl(stable, F_DUPFD_CLOEXEC, high) == high);
+    assert(fcntl(stable, F_DUPFD, high) == -1 && errno == EMFILE);
+    assert(dup2(stable, high) == high);
+    assert(fcntl(high, F_GETFD) == 0);
+    assert(dup(stable) == low);
+    assert(close(low) == 0 && close(high) == 0);
+    assert(lowest_free_fd(stable) == low);
+    assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
 }
 
 static void check_pipe(int stable, int *read_only) {
@@ -81,6 +100,7 @@ int main(void) {
     assert(mprotect(read_only, page_size, PROT_READ) == 0);
     int stable = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(stable >= 0);
+    check_sparse_dup(stable);
     check_pipe(stable, read_only);
     check_socketpair(stable, read_only);
     check_pidfd(stable, read_only);

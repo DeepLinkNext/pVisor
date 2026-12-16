@@ -159,26 +159,13 @@ impl FileTable {
         fd: FileDesc,
         ceil_fd: FileDesc,
         flags: FdFlags,
+        limit: usize,
     ) -> Result<FileDesc> {
         let entry = self.duplicate_entry(fd, flags)?;
-
-        // Get the lowest-numbered available fd equal to or greater than `ceil_fd`.
-        let get_min_free_fd = || -> usize {
-            let ceil_fd = ceil_fd.into();
-            if self.table.get(ceil_fd).is_none() {
-                return ceil_fd;
-            }
-
-            for idx in ceil_fd + 1..self.len() {
-                if self.table.get(idx).is_none() {
-                    return idx;
-                }
-            }
-            self.len()
-        };
-
-        let min_free_fd = get_min_free_fd();
-        self.table.put_at(min_free_fd, FileSlot::Installed(entry));
+        let min_free_fd = self
+            .table
+            .put_in(usize::from(ceil_fd)..limit, FileSlot::Installed(entry))
+            .ok_or(Errno::EMFILE)?;
         // Resource limits guarantee the table never exceeds `i32::MAX` entries.
         Ok((min_free_fd as RawFileDesc).try_into().unwrap())
     }
@@ -194,9 +181,14 @@ impl FileTable {
         if matches!(self.table.get(new_fd.into()), Some(FileSlot::Reserved)) {
             return_errno_with_message!(Errno::EBUSY, "destination FD is reserved");
         }
-        let closed_file = self.close_file(new_fd);
-        self.table.put_at(new_fd.into(), FileSlot::Installed(entry));
-        Ok(closed_file)
+        // Replacing the highest descriptor must not shrink and regrow the table.
+        let previous = self.table.put_at(new_fd.into(), FileSlot::Installed(entry));
+        Ok(previous.map(|slot| {
+            let FileSlot::Installed(entry) = slot else {
+                unreachable!()
+            };
+            ClosedFile::new(entry.file, self.as_range_lock_owner())
+        }))
     }
 
     fn duplicate_entry(&self, fd: FileDesc, flags: FdFlags) -> Result<FileTableEntry> {
@@ -213,9 +205,17 @@ impl FileTable {
         (self.table.put(slot) as RawFileDesc).try_into().unwrap()
     }
 
+    fn remove_slot(&mut self, fd: FileDesc) -> Option<FileSlot> {
+        let slot = self.table.remove(fd.into())?;
+        if usize::from(fd) + 1 == self.table.slots_len() {
+            self.table.trim_tail();
+        }
+        Some(slot)
+    }
+
     pub(crate) fn close_file(&mut self, fd: FileDesc) -> Option<ClosedFile> {
         self.table.get(fd.into())?.entry()?;
-        let Some(FileSlot::Installed(removed_entry)) = self.table.remove(fd.into()) else {
+        let Some(FileSlot::Installed(removed_entry)) = self.remove_slot(fd) else {
             unreachable!();
         };
         // POSIX record locks are process-associated and Linux drops them when any fd for the inode is
@@ -342,7 +342,7 @@ impl<const N: usize> Drop for FdReservation<N> {
                     table.table.get(fd.into()),
                     Some(FileSlot::Reserved)
                 ));
-                table.table.remove(fd.into());
+                table.remove_slot(fd);
             }
         }
     }
@@ -511,7 +511,7 @@ mod tests {
                 locked.dup_exact(source, second, flags),
                 Err(e) if e.error() == Errno::EBUSY
             ));
-            assert!(locked.dup_ceil(source, first, flags).unwrap() > second);
+            assert!(locked.dup_ceil(source, first, flags, 256).unwrap() > second);
         }
 
         drop(reservation);

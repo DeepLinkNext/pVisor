@@ -427,3 +427,50 @@ impl TimerCallback {
         (timer.registered_callback)(timer_guard);
     }
 }
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use ostd::prelude::ktest;
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn read_time(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
+
+    #[ktest]
+    fn cancel_behind_live_deadline() {
+        let manager = TimerManager::new_wall(Arc::new(FixedClock));
+        let head = manager.create_timer(|_| panic!("early expiration"));
+        head.lock()
+            .set_timeout(Timeout::When(Duration::from_secs(2)));
+        let other = manager.create_timer(|_| panic!("cancelled timer fired"));
+        for i in 0..1024 {
+            other
+                .lock()
+                .set_timeout(Timeout::After(Duration::from_secs(120 + i)));
+        }
+        assert_eq!(manager.timer_callbacks.disable_irq().lock().len(), 2);
+        other.lock().cancel();
+        assert_eq!(manager.timer_callbacks.disable_irq().lock().len(), 1);
+        drop(head);
+        assert_eq!(manager.next_expiration(), None);
+        other.lock().set_timeout(Timeout::After(Duration::ZERO));
+        let (_, detached) = manager
+            .timer_callbacks
+            .disable_irq()
+            .lock()
+            .pop_first()
+            .unwrap();
+        other
+            .lock()
+            .set_timeout(Timeout::After(Duration::from_secs(5)));
+        detached.call();
+        assert_eq!(manager.next_expiration(), Some(Duration::from_secs(6)));
+        drop(other);
+        assert!(!manager.has_callbacks.load(Ordering::Acquire));
+    }
+}

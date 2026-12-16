@@ -27,6 +27,27 @@ fn frame_allocator_alloc_layout_match() {
     assert_allocation_well_formed(Layout::from_size_align(PAGE_SIZE * 16, PAGE_SIZE * 16).unwrap());
 }
 
+#[ktest]
+fn over_aligned_request_skips_misaligned_cached_segment() {
+    let allocator = FrameAllocator;
+    let _irq = ostd::irq::disable_local();
+    let pair = Layout::from_size_align(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+    // Make room in the local pair cache, then return the middle of a four-page block.
+    let held = allocator.alloc(pair).unwrap();
+    let block = allocator
+        .alloc(Layout::from_size_align(4 * PAGE_SIZE, 4 * PAGE_SIZE).unwrap())
+        .unwrap();
+    allocator.dealloc(block + PAGE_SIZE, pair.size());
+    let aligned = allocator
+        .alloc(Layout::from_size_align(pair.size(), pair.size()).unwrap())
+        .unwrap();
+    assert_eq!(aligned % pair.size(), 0);
+    assert_eq!(allocator.alloc(pair), Some(block + PAGE_SIZE));
+    allocator.dealloc(block, 4 * PAGE_SIZE);
+    allocator.dealloc(held, pair.size());
+    allocator.dealloc(aligned, pair.size());
+}
+
 #[track_caller]
 fn assert_allocation_well_formed(layout: Layout) {
     let instance = FrameAllocator;
