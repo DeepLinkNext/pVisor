@@ -4,10 +4,7 @@ use alloc::sync::Weak;
 
 use super::worker_pool::{WorkerPool, WorkerScheduler};
 
-/// SimpleScheduler is the simplest scheduling implementation.
-/// Only when there is a liveness problem in the workerpool, increase the workers,
-/// set the upper limit of the workers, and do not actively reduce the workers.
-/// And it only adds one worker at a time for each scheduling.
+/// Add at most one replacement per stalled CPU, bounded by queued demand.
 pub(crate) struct SimpleScheduler {
     worker_pool: Weak<WorkerPool>,
 }
@@ -23,13 +20,21 @@ const WORKER_LIMIT: u16 = 16;
 impl WorkerScheduler for SimpleScheduler {
     fn schedule(&self) {
         let worker_pool = self.worker_pool.upgrade().unwrap();
+        let mut budget = worker_pool.pending_count();
         for cpu_id in worker_pool.cpu_set().iter() {
-            if !worker_pool.heartbeat(cpu_id)
-                && worker_pool.has_pending_work_items(cpu_id)
-                && !worker_pool.wake_worker(cpu_id)
+            if budget == 0 {
+                break;
+            }
+            if !worker_pool.has_pending_work_items(cpu_id) {
+                continue;
+            }
+            if worker_pool.wake_worker(cpu_id) {
+                budget -= 1;
+            } else if !worker_pool.heartbeat(cpu_id)
                 && worker_pool.num_workers(cpu_id) < WORKER_LIMIT
             {
                 worker_pool.add_worker(cpu_id);
+                budget -= 1;
             }
         }
     }

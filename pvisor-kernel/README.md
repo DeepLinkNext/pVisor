@@ -84,6 +84,11 @@ and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 `pipe2`, `socketpair` and `CLONE_PIDFD` reserve descriptor numbers during
 user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
 cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
+`dup` and `F_DUPFD` reuse the lowest available slot in their allowed range.
+Closing the highest descriptor or rolling back a reservation trims trailing
+holes; large tables shrink opportunistically below one-quarter occupancy
+of the allocated span. `tests/fd_publication.c` checks sparse duplication,
+descriptor limits and failed publication.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
 warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
@@ -196,7 +201,9 @@ is busy. On entry to idle a CPU can pull one eligible fair task from an
 overloaded peer. Neither path automatically moves RT or kernel threads.
 Policy changes update queue membership and weight under the owning queue
 lock; only the previous CPU's switch completion releases a running task
-for migration.
+for migration. Equal virtual runtimes are ordered by enqueue ticket.
+Remote affinity callers join the target thread's current handoff and are
+woken after the destination is committed or the task has gone to sleep.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
@@ -444,14 +451,12 @@ data policy. Plain mutable passthrough and unqualified bind mounts are unchanged
 Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
-competition. Only the first item queued behind an empty work queue notifies;
-it wakes an idle worker on the submitting CPU, which needs no IPI and does
-not preempt the submitter. A busy local worker drains the item when its
-current item returns, and the pool monitor is woken to watch for a stall.
-A CPU without a worker wakes an idle remote worker, or else the monitor.
-The monitor creates a missing worker
-immediately, then adds one only after 100 ms without a completed item while
-work remains queued.
+competition. Work queues wake local workers first, then eligible idle peers.
+Unrestricted bursts request parallel execution up to the pool CPU count.
+The monitor starts missing workers according to queued demand and checks
+for stalls every 100 ms while work remains. Each activated CPU retains one
+worker per pool without an idle timer. Extra workers retire after one second
+of inactivity if no eligible work remains.
 The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
@@ -478,11 +483,24 @@ and futex timeouts. It checks that idle hardware interrupts and busy timer
 softirqs decrease without removing the busy-time tick. The final 256 samples
 measure wake lateness relative to a 200 µs timerfd deadline, not throughput.
 
+Timer queues remove cancelled callbacks by heap index, including timers
+behind an earlier live deadline. Run `wall_deadline.c` with `cancel-churn`
+and a 15 s timeout to check repeated replacement, close and cancellation of
+one of two equal deadlines. Expect `TIMER_CANCEL_OK` and exit zero.
+
 To check preemption without voluntary yields and alarm delivery through
 the worker pool, also build `tests/deadline_scheduler.c` with
 `cc -static -pthread -O2 -Wall -Wextra -Werror`. Run the resulting probe with
 no arguments and the same VM settings as the `deadline` arm.
 Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
+This probe also checks FIFO/RR inheritance and `SCHED_RESET_ON_FORK`
+for both pthreads and forked children.
+
+Build `tests/sync_priority.c` with the same flags. Run it with one and four
+vCPUs under a 15 s host timeout; expect `SYNC_PRIORITY_OK` and exit zero.
+It checks wake-free futex requeue, bitset filtering, cancellation by timeout
+and signal, signed wake operations, and per-thread nice inheritance. It also
+distinguishes `SCHED_OTHER` at nice 19 from the fixed-weight `SCHED_IDLE`.
 
 ### Multi-vCPU idle tickless
 
@@ -1109,8 +1127,10 @@ Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
 
-The Linux/KVM probes `tests/fork_cow.c` and `tests/rcu_idle.c` check
-parent/child private writes with active sibling threads and anonymous memory
+The Linux/KVM probe `tests/fork_cow.c` needs at least three vCPUs. It checks
+parent/child private writes with active sibling threads, remote visibility
+after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
+discard across a hole. `tests/rcu_idle.c` checks anonymous memory
 reclamation while another vCPU stays idle. A new RCU grace period wakes
 halted x86 vCPUs to report from task context, not from the interrupt handler.
 

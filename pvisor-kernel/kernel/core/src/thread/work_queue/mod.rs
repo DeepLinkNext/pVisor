@@ -108,6 +108,7 @@ pub(crate) struct WorkQueue {
 
 struct WorkQueueInner {
     pending_work_items: LinkedList<WorkItemAdapter>,
+    pending: usize,
 }
 
 impl WorkQueue {
@@ -118,6 +119,7 @@ impl WorkQueue {
             worker_pool: worker_pool.clone(),
             inner: SpinLock::new(WorkQueueInner {
                 pending_work_items: LinkedList::new(WorkItemAdapter::NEW),
+                pending: 0,
             }),
         });
         worker_pool
@@ -132,17 +134,22 @@ impl WorkQueue {
         if !work_item.try_pending() {
             return false;
         }
-        let notify = {
+        let depth = {
             let mut inner = self.inner.disable_irq().lock();
-            // An earlier pending item already notified a party that drains
-            // every item runnable on all CPUs.
-            let notify =
-                inner.pending_work_items.is_empty() || !work_item.cpu_affinity().is_full();
             inner.pending_work_items.push_back(work_item.clone());
-            notify
+            inner.pending += 1;
+            inner.pending
         };
-        if notify && let Some(pool) = self.worker_pool.upgrade() {
-            pool.notify_work(&work_item);
+        // Notify once per potential CPU, not once per item in an unbounded burst.
+        // Restricted items may need a different CPU even at high queue depth.
+        if let Some(pool) = self.worker_pool.upgrade() {
+            let cpus = pool.cpu_set().count();
+            if depth <= cpus || !work_item.cpu_affinity().is_full() {
+                pool.notify_work(&work_item);
+            } else if depth == cpus + 1 {
+                // All earlier wakes may have succeeded just before those workers blocked.
+                pool.request_growth();
+            }
         }
 
         true
@@ -155,13 +162,19 @@ impl WorkQueue {
         let mut cursor = inner.pending_work_items.front_mut();
         while let Some(item) = cursor.get() {
             if item.is_valid_cpu(request_cpu) {
-                return cursor.remove();
+                let item = cursor.remove().unwrap();
+                inner.pending -= 1;
+                return Some(item);
             }
 
             cursor.move_next();
         }
 
         None
+    }
+
+    fn pending_count(&self) -> usize {
+        self.inner.disable_irq().lock().pending
     }
 
     fn has_pending_work_items(&self, request_cpu: CpuId) -> bool {
@@ -202,4 +215,34 @@ impl Drop for WorkQueue {
 pub(crate) enum WorkPriority {
     High,
     Normal,
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn backlog_counts_unique_pending_items_and_respects_affinity() {
+        // Leave the monitor stopped so the test controls each dequeue.
+        let pool = WorkerPool::new(WorkPriority::Normal, CpuSet::new_full());
+        let queue = WorkQueue::new(Arc::downgrade(&pool));
+        let mut pinned = WorkItem::new(Box::new(|| {}));
+        *Arc::get_mut(&mut pinned).unwrap().cpu_affinity_mut() = CpuId::bsp().into();
+        let shared = WorkItem::new(Box::new(|| {}));
+        assert!(queue.enqueue(pinned.clone()));
+        assert!(!queue.enqueue(pinned.clone()));
+        assert!(queue.enqueue(shared.clone()));
+        assert_eq!(pool.pending_count(), 2);
+        if let Some(peer) = ostd::cpu::all_cpus().find(|cpu| *cpu != CpuId::bsp()) {
+            assert!(Arc::ptr_eq(&queue.dequeue(peer).unwrap(), &shared));
+            assert!(queue.dequeue(peer).is_none());
+        } else {
+            assert!(Arc::ptr_eq(&queue.dequeue(CpuId::bsp()).unwrap(), &pinned));
+        }
+        assert_eq!(pool.pending_count(), 1);
+        assert!(queue.dequeue(CpuId::bsp()).is_some());
+        assert_eq!(pool.pending_count(), 0);
+    }
 }

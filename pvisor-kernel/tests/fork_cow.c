@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -35,6 +36,61 @@ static void pin_to(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     assert(sched_setaffinity(0, sizeof(set), &set) == 0);
+}
+
+enum { DISCARD_PAGES = 96 };
+
+struct discard_reader {
+    volatile unsigned char *base;
+    size_t stride;
+    int cpu;
+    atomic_bool ready, discarded;
+};
+
+static void *read_discarded(void *arg) {
+    struct discard_reader *r = arg;
+    pin_to(r->cpu);
+    for (size_t i = 0; i < DISCARD_PAGES; i++)
+        assert(r->base[i * r->stride] == i + 1);
+    atomic_store(&r->ready, true);
+    while (!atomic_load(&r->discarded))
+        sched_yield();
+    for (size_t i = 0; i < DISCARD_PAGES; i++)
+        assert(r->base[i * r->stride] == 0);
+    return NULL;
+}
+
+static void check_discard(int cpu, int *peers, size_t stride) {
+    size_t len = DISCARD_PAGES * stride;
+    unsigned char *base = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(base != MAP_FAILED);
+    for (size_t i = 0; i < DISCARD_PAGES; i++) {
+        base[i * stride] = i + 1;
+        if (i % 2)
+            assert(mprotect(base + i * stride, stride, PROT_READ) == 0);
+    }
+    struct discard_reader readers[2] = {0};
+    pthread_t threads[2];
+    for (int i = 0; i < 2; i++) {
+        readers[i].base = base;
+        readers[i].stride = stride;
+        readers[i].cpu = peers[i];
+        assert(pthread_create(&threads[i], NULL, read_discarded, &readers[i]) == 0);
+    }
+    pin_to(cpu);
+    while (!atomic_load(&readers[0].ready) || !atomic_load(&readers[1].ready))
+        sched_yield();
+    assert(madvise(base, len, MADV_DONTNEED) == 0);
+    for (int i = 0; i < 2; i++) {
+        atomic_store(&readers[i].discarded, true);
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+    base[0] = base[len - 2 * stride] = 17;
+    assert(munmap(base + 3 * stride, stride) == 0);
+    assert(madvise(base, len, MADV_DONTNEED) == -1 && errno == ENOMEM);
+    assert(base[0] == 0 && base[len - 2 * stride] == 0);
+    assert(munmap(base, len) == 0);
 }
 
 static void check_fork(int own_cpu, int first_peer, int second_peer, volatile uint64_t *page) {
@@ -81,6 +137,7 @@ static void check_fork(int own_cpu, int first_peer, int second_peer, volatile ui
 }
 
 int main(void) {
+    alarm(30);
     cpu_set_t available;
     assert(sched_getaffinity(0, sizeof(available), &available) == 0);
     int cpu = sched_getcpu(), peers[2], count = 0;
@@ -90,6 +147,7 @@ int main(void) {
             peers[count++] = i;
     assert(count == 2);
     size_t size = (size_t)sysconf(_SC_PAGESIZE);
+    check_discard(cpu, peers, size);
     volatile uint64_t *page =
         mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(page != MAP_FAILED);

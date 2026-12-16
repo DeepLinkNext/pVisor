@@ -9,7 +9,7 @@ use core::{
 
 use ostd::{
     cpu::{CpuId, CpuSet},
-    sync::{WaitQueue, Waiter},
+    sync::WaitQueue,
     task::Task,
 };
 
@@ -18,6 +18,7 @@ use crate::{
     prelude::*,
     sched::{Nice, SchedPolicy},
     thread::{AsThread, kernel_thread::ThreadOptions},
+    time::clocks::MonotonicClock,
 };
 
 /// A pool of workers.
@@ -61,12 +62,12 @@ pub(crate) trait WorkerScheduler: Sync + Send {
 
 /// The `Monitor` is responsible for monitoring the `WorkerPool` for scheduling needs.
 ///
-/// Currently, it only performs a liveness check, and attempts to schedule when no workers
-/// are found processing in the pool.
+/// A missed wake requests immediate capacity. Stalled workers are checked separately.
 pub(crate) struct Monitor {
     worker_pool: Weak<WorkerPool>,
     bound_task: Arc<Task>,
     work_available: WaitQueue,
+    growth_requested: AtomicBool,
 }
 
 impl LocalWorkerPool {
@@ -84,17 +85,6 @@ impl LocalWorkerPool {
         let worker = Worker::new(self.parent.clone(), self.cpu_id);
         self.workers.disable_irq().lock().push_back(worker.clone());
         worker.bound_task().as_thread().unwrap().run();
-    }
-
-    fn remove_worker(&self) {
-        let mut workers = self.workers.disable_irq().lock();
-        for (index, worker) in workers.iter().enumerate() {
-            if worker.is_idle() {
-                worker.destroy();
-                workers.remove(index);
-                break;
-            }
-        }
     }
 
     fn wake_worker(&self) -> bool {
@@ -120,9 +110,32 @@ impl LocalWorkerPool {
         self.heartbeat.store(heartbeat, Ordering::Release);
     }
 
-    fn idle_current_worker(&self, worker: Arc<Worker>) {
-        self.idle_wait_queue
-            .wait_until(|| (worker.is_destroying() || self.has_pending_work_items()).then_some(0));
+    fn idle_current_worker(&self, worker: &Arc<Worker>) -> bool {
+        use crate::time::wait::WaitTimeout;
+
+        let ready = || (worker.is_destroying() || self.has_pending_work_items()).then_some(());
+        // One permanent worker per activated CPU sleeps without a periodic timer.
+        let primary = self
+            .workers
+            .disable_irq()
+            .lock()
+            .front()
+            .is_some_and(|first| Arc::ptr_eq(first, worker));
+        if primary {
+            self.idle_wait_queue.wait_until(ready);
+        } else if self
+            .idle_wait_queue
+            .wait_until_or_timeout(ready, &Duration::from_secs(1))
+            .is_err()
+        {
+            // Only the idle worker itself retires, after withdrawing its wait registration.
+            let mut workers = self.workers.disable_irq().lock();
+            if workers.len() > 1 && !self.has_pending_work_items() {
+                workers.retain(|w| !Arc::ptr_eq(w, worker));
+                return false;
+            }
+        }
+        !worker.is_destroying()
     }
 
     fn destroy_all_workers(&self) {
@@ -157,28 +170,27 @@ impl WorkerPool {
 
     /// Makes a newly pending `item` reach a worker.
     ///
-    /// A local wake needs no IPI and does not preempt the submitter. A busy
-    /// local worker drains the item when its current one returns; the monitor
-    /// only covers a worker that blocks for longer than its stall period.
+    /// Prefer a local wake, then an eligible idle peer, before requesting growth.
     pub(super) fn notify_work(&self, item: &WorkItem) {
         let current = CpuId::current_racy();
         if item.is_valid_cpu(current)
             && let Some(local) = self.local_pools.iter().find(|l| l.cpu_id == current)
+            && local.wake_worker()
         {
-            if local.wake_worker() {
-                return;
-            }
-            if local.has_workers() {
-                self.monitor.work_available.wake_one();
-                return;
-            }
+            return;
         }
         for local in &self.local_pools {
-            if item.is_valid_cpu(local.cpu_id) && local.wake_worker() {
+            if local.cpu_id != current && item.is_valid_cpu(local.cpu_id) && local.wake_worker() {
                 return;
             }
         }
-        self.monitor.work_available.wake_one();
+        self.request_growth();
+    }
+
+    pub(super) fn request_growth(&self) {
+        if !self.monitor.growth_requested.swap(true, Ordering::AcqRel) {
+            self.monitor.work_available.wake_one();
+        }
     }
 
     fn has_backlog(&self) -> bool {
@@ -187,10 +199,24 @@ impl WorkerPool {
             .any(|local| self.has_pending_work_items(local.cpu_id))
     }
 
+    pub(super) fn pending_count(&self) -> usize {
+        self.work_queues
+            .disable_irq()
+            .lock()
+            .iter()
+            .map(|q| q.pending_count())
+            .sum()
+    }
+
     fn add_missing_workers(&self) {
+        let mut budget = self.pending_count();
         for local in &self.local_pools {
+            if budget == 0 {
+                break;
+            }
             if !local.has_workers() && self.has_pending_work_items(local.cpu_id) {
                 local.add_worker();
+                budget -= 1;
             }
         }
     }
@@ -244,10 +270,6 @@ impl WorkerPool {
         self.local_pool(cpu_id).add_worker();
     }
 
-    pub(super) fn remove_worker(&self, cpu_id: CpuId) {
-        self.local_pool(cpu_id).remove_worker();
-    }
-
     pub(super) fn is_high_priority(&self) -> bool {
         self.priority == WorkPriority::High
     }
@@ -260,8 +282,8 @@ impl WorkerPool {
         self.local_pool(cpu_id).set_heartbeat(heartbeat)
     }
 
-    pub(super) fn idle_current_worker(&self, cpu_id: CpuId, worker: Arc<Worker>) {
-        self.local_pool(cpu_id).idle_current_worker(worker);
+    pub(super) fn idle_current_worker(&self, cpu_id: CpuId, worker: &Arc<Worker>) -> bool {
+        self.local_pool(cpu_id).idle_current_worker(worker)
     }
 }
 
@@ -295,6 +317,7 @@ impl Monitor {
                 worker_pool,
                 bound_task,
                 work_available: WaitQueue::new(),
+                growth_requested: AtomicBool::new(false),
             }
         })
     }
@@ -304,38 +327,43 @@ impl Monitor {
     }
 
     fn run_monitor_loop(self: &Arc<Self>) {
-        let (sleep_waiter, _) = Waiter::new_pair();
-        let sleep_duration = Duration::from_millis(100);
+        use crate::time::wait::WaitTimeout;
+
+        let clock = MonotonicClock::get();
+        let mut check_at = None;
         loop {
-            self.work_available.wait_until(|| {
-                self.worker_pool
-                    .upgrade()
-                    .is_none_or(|pool| pool.has_backlog())
+            let requested = || {
+                (self.growth_requested.load(Ordering::Acquire)
+                    || self.worker_pool.strong_count() == 0)
                     .then_some(())
-            });
-            let Some(worker_pool) = self.worker_pool.upgrade() else {
+            };
+            if let Some(deadline) = check_at {
+                let delay = Duration::saturating_sub(deadline, clock.read_time());
+                let _ = self.work_available.wait_until_or_timeout(requested, &delay);
+            } else {
+                self.work_available.wait_until(requested);
+            }
+            let Some(pool) = self.worker_pool.upgrade() else {
                 return;
             };
-            worker_pool.add_missing_workers();
-            drop(worker_pool);
-            // Add workers only after a full period without a completed item.
-            loop {
-                let Some(worker_pool) = self.worker_pool.upgrade() else {
-                    return;
-                };
-                for local_pool in worker_pool.local_pools.iter() {
-                    local_pool.set_heartbeat(false);
+            let growth = self.growth_requested.swap(false, Ordering::AcqRel);
+            if !pool.has_backlog() {
+                check_at = None;
+                continue;
+            }
+            let now = clock.read_time();
+            // New submissions must not keep postponing the stall check.
+            if check_at.is_some_and(|deadline| now >= deadline) {
+                pool.schedule();
+                check_at = None;
+            } else if growth {
+                pool.add_missing_workers();
+            }
+            if check_at.is_none() {
+                for local in &pool.local_pools {
+                    local.set_heartbeat(false);
                 }
-                drop(worker_pool);
-                let _ =
-                    sleep_waiter.wait_until_or_timeout(|| -> Option<()> { None }, &sleep_duration);
-                let Some(worker_pool) = self.worker_pool.upgrade() else {
-                    return;
-                };
-                if !worker_pool.has_backlog() {
-                    break;
-                }
-                worker_pool.schedule();
+                check_at = Some(now + Duration::from_millis(100));
             }
         }
     }
