@@ -66,8 +66,28 @@ struct remote {
     atomic_int tid;
     atomic_int request;
     atomic_int observed;
+    atomic_int round, completed;
+    int own, peer;
     int gate;
 };
+
+static void bind_round(struct remote *r, int round) {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(round % 2 ? r->peer : r->own, &mask);
+    assert(sched_setaffinity(atomic_load(&r->tid), sizeof(mask), &mask) == 0);
+}
+
+static void *concurrent_setter(void *arg) {
+    struct remote *r = arg;
+    for (int round = 1; round <= 32; round++) {
+        while (atomic_load(&r->round) < round)
+            sched_yield();
+        bind_round(r, round);
+        atomic_store(&r->completed, round);
+    }
+    return NULL;
+}
 
 static void *worker(void *arg) {
     struct remote *r = arg;
@@ -133,23 +153,26 @@ static void check_remote(int own, int peer) {
     assert(sched_setaffinity(0, sizeof(mask), &mask) == 0);
     int gate[2];
     assert(pipe(gate) == 0);
-    struct remote r = {.gate = gate[0]};
-    pthread_t thread;
+    struct remote r = {.gate = gate[0], .own = own, .peer = peer};
+    pthread_t thread, setter;
     assert(pthread_create(&thread, NULL, worker, &r) == 0);
     while (!atomic_load(&r.tid))
         assert(sched_yield() == 0);
-    for (int i = 0; i < 32; ++i) {
-        int cpu = i % 2 ? own : peer;
-        CPU_ZERO(&mask);
-        CPU_SET(cpu, &mask);
-        assert(sched_setaffinity(atomic_load(&r.tid), sizeof(mask), &mask) == 0);
+    assert(pthread_create(&setter, NULL, concurrent_setter, &r) == 0);
+    for (int round = 1; round <= 32; ++round) {
+        int cpu = round % 2 ? peer : own;
+        atomic_store(&r.round, round);
+        bind_round(&r, round);
+        while (atomic_load(&r.completed) != round)
+            sched_yield();
         atomic_store(&r.request, cpu + 1);
-        if (i == 0)
+        if (round == 1)
             assert(write(gate[1], "!", 1) == 1);
         while (atomic_load(&r.observed) != cpu + 1)
             assert(sched_yield() == 0);
     }
     atomic_store(&r.request, -1);
+    assert(pthread_join(setter, NULL) == 0);
     assert(pthread_join(thread, NULL) == 0);
     assert(close(gate[0]) == 0 && close(gate[1]) == 0);
     CPU_ZERO(&mask);

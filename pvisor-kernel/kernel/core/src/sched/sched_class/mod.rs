@@ -4,7 +4,7 @@
 
 #![warn(unused)]
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     fmt,
     ops::Bound,
@@ -15,7 +15,7 @@ use ostd::{
     arch::read_tsc as sched_clock,
     cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus},
     irq::disable_local,
-    sync::{LocalIrqDisabled, SpinLock, SpinLockGuard, WaitQueue},
+    sync::{LocalIrqDisabled, SpinLock, SpinLockGuard, Waiter, Waker},
     task::{
         AtomicCpuId, Task,
         scheduler::{
@@ -52,7 +52,6 @@ pub(crate) use self::{
 type SchedEntity = (Arc<Task>, Arc<Thread>);
 
 static SCHEDULER: spin::Once<ClassScheduler> = spin::Once::new();
-static MIGRATED: WaitQueue = WaitQueue::new();
 
 pub(crate) fn init() {
     let scheduler = SCHEDULER.call_once(ClassScheduler::new);
@@ -165,12 +164,27 @@ trait SchedClassRq: Send + fmt::Debug {
 #[derive(Debug)]
 pub(crate) struct SchedAttr {
     // Lock order: placement, then one run queue. Never wait for placement under a run queue.
-    placement: SpinLock<(), LocalIrqDisabled>,
+    placement: SpinLock<Placement, LocalIrqDisabled>,
     dispatch: AtomicU8,
     policy: SchedPolicyState,
     last_cpu: AtomicCpuId,
     real_time: real_time::RealTimeAttr,
     fair: fair::FairAttr,
+}
+
+#[derive(Default)]
+struct Placement {
+    reset_on_fork: bool,
+    migration_waiters: Vec<Arc<Waker>>,
+}
+
+impl fmt::Debug for Placement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Placement")
+            .field("reset_on_fork", &self.reset_on_fork)
+            .field("migration_waiters", &self.migration_waiters.len())
+            .finish()
+    }
 }
 
 // A task can already be queued while its old CPU still owns the kernel stack.
@@ -182,21 +196,20 @@ impl SchedAttr {
     /// Constructs a new `SchedAttr` with the given scheduling policy.
     pub(crate) fn new(policy: SchedPolicy) -> Self {
         Self {
-            placement: SpinLock::new(()),
+            placement: SpinLock::new(Placement::default()),
             dispatch: AtomicU8::new(OFF_CPU),
             policy: SchedPolicyState::new(policy),
             last_cpu: AtomicCpuId::default(),
             real_time: {
                 let (prio, policy) = match policy {
-                    SchedPolicy::RealTime { rt_prio, rt_policy } => (rt_prio.get(), rt_policy),
+                    SchedPolicy::RealTime {
+                        rt_prio, rt_policy, ..
+                    } => (rt_prio.get(), rt_policy),
                     _ => (RealTimePriority::MAX.get(), Default::default()),
                 };
                 real_time::RealTimeAttr::new(prio, policy)
             },
-            fair: fair::FairAttr::new(match policy {
-                SchedPolicy::Fair(nice) => nice,
-                _ => Nice::default(),
-            }),
+            fair: fair::FairAttr::new(policy),
         }
     }
 
@@ -213,28 +226,56 @@ impl SchedAttr {
         self.policy_kind() == SchedPolicyKind::Idle
     }
 
-    /// Updates the scheduling policy of the thread.
-    ///
-    /// Specifically for real-time policies, if the new policy doesn't
-    /// specify a base slice factor for RR, the old one will be kept.
-    pub(crate) fn set_policy(&self, policy: SchedPolicy) {
-        self.update_policy(|current| *current = policy);
+    pub(crate) fn user_policy(&self) -> (SchedPolicy, bool) {
+        let placement = self.placement.lock();
+        (self.policy(), placement.reset_on_fork)
+    }
+
+    pub(crate) fn child_policy(&self) -> SchedPolicy {
+        let (mut policy, reset) = self.user_policy();
+        if reset {
+            if matches!(policy, SchedPolicy::RealTime { .. }) {
+                return SchedPolicy::default();
+            }
+            if policy.nice() < Nice::default() {
+                policy.set_nice(Nice::default());
+            }
+        }
+        policy
     }
 
     pub(crate) fn update_policy<T>(&self, f: impl FnOnce(&mut SchedPolicy) -> T) -> T {
-        let placement = self.placement.lock();
+        self.update_user_policy(|policy, _| f(policy))
+    }
+
+    pub(crate) fn update_user_policy<T>(
+        &self,
+        f: impl FnOnce(&mut SchedPolicy, &mut bool) -> T,
+    ) -> T {
+        let mut placement = self.placement.lock();
         let old = self.policy();
         let mut new = old;
-        let result = f(&mut new);
+        let result = f(&mut new, &mut placement.reset_on_fork);
         if new == old {
             return result;
         }
+        // Inactive nice changes must not move a FIFO/RR task to the back of its queue.
+        if matches!(old, SchedPolicy::RealTime { .. } | SchedPolicy::UserIdle(_)) {
+            let mut renamed = old;
+            renamed.set_nice(new.nice());
+            if renamed == new {
+                self.policy.set(new, |_| {});
+                return result;
+            }
+        }
         let apply = || {
             self.policy.set(new, |policy| match policy {
-                SchedPolicy::RealTime { rt_prio, rt_policy } => {
+                SchedPolicy::RealTime {
+                    rt_prio, rt_policy, ..
+                } => {
                     self.real_time.update(rt_prio.get(), rt_policy);
                 }
-                SchedPolicy::Fair(nice) => self.fair.update(nice),
+                SchedPolicy::Fair(_) | SchedPolicy::UserIdle(_) => self.fair.update(policy),
                 _ => {}
             })
         };
@@ -248,7 +289,7 @@ impl SchedAttr {
             .current
             .as_ref()
             .is_some_and(|((_, thread), _)| core::ptr::eq(thread.sched_attr(), self));
-        if current || (rq.fair.is_empty() && matches!(new, SchedPolicy::Fair(_))) {
+        if current || (rq.fair.is_empty() && new.kind() == SchedPolicyKind::Fair) {
             // Charge the elapsed interval at the old weight before changing class.
             let _ = rq.update_current(UpdateFlags::Tick);
         }
@@ -487,7 +528,7 @@ impl ClassScheduler {
 pub(crate) fn set_affinity(thread: &Thread, affinity: &CpuSet) {
     let scheduler = SCHEDULER.get().unwrap();
     let attr = thread.sched_attr();
-    let placement = attr.placement.lock();
+    let mut placement = attr.placement.lock();
     thread
         .atomic_cpu_affinity()
         .store(affinity, Ordering::Relaxed);
@@ -512,14 +553,16 @@ pub(crate) fn set_affinity(thread: &Thread, affinity: &CpuSet) {
         }
         _ => {
             drop(source);
-            drop(placement);
             if Thread::current().is_some_and(|current| core::ptr::eq(&*current, thread)) {
+                drop(placement);
                 Thread::yield_now();
             } else {
+                // Join this handoff before finish_switch can commit the placement.
+                let (waiter, waker) = Waiter::new_pair();
+                placement.migration_waiters.push(waker);
+                drop(placement);
                 refresh_preemption_on(from);
-                MIGRATED.wait_until(|| {
-                    (attr.dispatch.load(Ordering::Acquire) != MOVE_AFTER_SWITCH).then_some(())
-                });
+                waiter.wait();
             }
         }
     }
@@ -528,24 +571,36 @@ pub(crate) fn set_affinity(thread: &Thread, affinity: &CpuSet) {
 /// OSTD has released the old context. A sleeping task is placed on its next wake.
 pub(crate) fn finish_switch(thread: &Thread) {
     let attr = thread.sched_attr();
-    if attr.dispatch.swap(OFF_CPU, Ordering::AcqRel) != MOVE_AFTER_SWITCH {
+    if attr
+        .dispatch
+        .compare_exchange(DISPATCHED, OFF_CPU, Ordering::AcqRel, Ordering::Acquire)
+        != Err(MOVE_AFTER_SWITCH)
+    {
         return;
     }
     let scheduler = SCHEDULER.get().unwrap();
-    let placement = attr.placement.lock();
+    let mut placement = attr.placement.lock();
+    attr.dispatch.store(OFF_CPU, Ordering::Release);
     let from = CpuId::current_racy();
+    let mut target = None;
     if attr.last_cpu() == Some(from) {
         let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         if !affinity.contains(from) {
             let to = scheduler.choose_allowed(&affinity);
             let source = scheduler.rqs[from.as_usize()].lock();
             if scheduler.move_queued(attr, from, to, source) {
-                refresh_preemption_on(to);
+                target = Some(to);
             }
         }
     }
+    let waiters = core::mem::take(&mut placement.migration_waiters);
     drop(placement);
-    MIGRATED.wake_all();
+    if let Some(to) = target {
+        refresh_preemption_on(to);
+    }
+    for waker in waiters {
+        waker.wake_up();
+    }
 }
 
 fn can_pull(thread: &Thread, cpu: CpuId) -> bool {

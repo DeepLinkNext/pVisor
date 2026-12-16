@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -82,7 +84,42 @@ static void check_priority(int expected) {
     assert(param.sched_priority == expected && attr.priority == (uint32_t)expected);
 }
 
+static void *check_inherited(void *arg) {
+    int policy = *(int *)arg;
+    assert(syscall(SYS_sched_getscheduler, 0) == policy);
+    check_priority(policy == SCHED_OTHER ? 0 : 42);
+    return NULL;
+}
+
+static void check_inheritance(int policy, int reset) {
+    // Keep the caller's policy unchanged, including sticky RESET_ON_FORK.
+    pid_t parent = fork();
+    assert(parent >= 0);
+    if (!parent) {
+        struct sched_param p = {.sched_priority = 42};
+        assert(syscall(SYS_sched_setscheduler, 0, policy | reset, &p) == 0);
+        int expected = reset ? SCHED_OTHER : policy;
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, check_inherited, &expected) == 0);
+        assert(pthread_join(thread, NULL) == 0);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            check_inherited(&expected);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && status == 0);
+        assert(syscall(SYS_sched_getscheduler, 0) == (policy | reset));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(parent, &status, 0) == parent && status == 0);
+}
+
 static void check_priority_abi(int policy) {
+    check_inheritance(policy, 0);
+    check_inheritance(policy, SCHED_RESET_ON_FORK);
     struct sched_param p = {.sched_priority = 90};
     assert(syscall(SYS_sched_setscheduler, 0, policy, &p) == 0);
     check_priority(90);

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use int_to_c_enum::TryFromInt;
 use ostd::{
     cpu::num_cpus,
     sync::{PreemptDisabled, Waiter, Waker},
 };
+use smallvec::SmallVec;
 use spin::Once;
 
 use crate::{
@@ -76,8 +79,12 @@ pub(crate) fn futex_wait_bitset(
 
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, bitset, &user_space, visibility)?;
-    let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let (futex_item, waiter) = FutexItem::create(futex_key);
+    let (index, futex_bucket_ref) = get_futex_bucket(&futex_key);
+    let (waiter, waker) = Waiter::new_pair();
+    let registration = Arc::new(Registration {
+        bucket: AtomicUsize::new(index),
+        waker,
+    });
 
     let (mut futex_bucket, val) = loop {
         // Lock the futex bucket first to avoid race conditions.
@@ -111,22 +118,18 @@ pub(crate) fn futex_wait_bitset(
         );
     }
 
-    futex_bucket.add_item(futex_item);
+    futex_bucket.items.push_back(FutexItem {
+        key: futex_key,
+        registration: registration.clone(),
+    });
 
     // Release the lock.
     drop(futex_bucket);
 
     let result = waiter.pause_timeout(&timeout.into());
 
-    // If the futex wait operation was interrupted by a signal or timed out, the
-    // `FutexItem` must be dequeued and dropped. Otherwise, malicious user programs
-    // could repeatedly issue futex wait operations to exhaust kernel memory.
-    let item = futex_bucket_ref.lock().remove_by_waker(&waiter.waker());
-    if item.is_none() {
-        // The futex item will be removed asynchronously if and only if it has been woken up. In
-        // that case, we should report success to the user.
-        // FIXME: `pause_timeout` should return `Ok(())` in this case, but it currently may return
-        // errors due to race conditions.
+    // Removal under the current bucket lock decides the wake vs cancellation race.
+    if !registration.cancel() {
         Ok(())
     } else if let Err(err) = result {
         Err(err)
@@ -164,10 +167,11 @@ pub(crate) fn futex_wake_bitset(
 
     let futex_key = FutexKey::new(futex_addr, bitset, &current_userspace!(), visibility)?;
     let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let mut futex_bucket = futex_bucket_ref.lock();
-    let res = futex_bucket.remove_and_wake_items(&futex_key, max_count);
-
-    Ok(res)
+    let mut wakes = WakeList::default();
+    futex_bucket_ref
+        .lock()
+        .claim(&futex_key, max_count, &mut wakes);
+    Ok(wakes.deliver())
 }
 
 /// This struct encodes the operation and comparison that are to be performed during
@@ -191,7 +195,7 @@ struct FutexWakeOpEncode {
     is_oparg_shift: bool,
     cmp: FutexWakeCmp,
     oparg: u32,
-    cmparg: u32,
+    cmparg: i32,
 }
 
 #[expect(non_camel_case_types)]
@@ -233,8 +237,9 @@ impl FutexWakeOpEncode {
         let is_oparg_shift = (bits >> 31) & 1 == 1;
         let op = FutexWakeOp::try_from((bits >> 28) & 0x7)?;
         let cmp = FutexWakeCmp::try_from((bits >> 24) & 0xf)?;
-        let oparg = (bits >> 12) & 0xfff;
-        let cmparg = bits & 0xfff;
+        // Both 12-bit fields are signed, including operands for wrapping ADD.
+        let oparg = ((bits << 8).cast_signed() >> 20).cast_unsigned();
+        let cmparg = (bits << 20).cast_signed() >> 20;
 
         Ok(FutexWakeOpEncode {
             op,
@@ -268,6 +273,7 @@ impl FutexWakeOpEncode {
     }
 
     fn should_wake(&self, old_val: u32) -> bool {
+        let old_val = old_val.cast_signed();
         match self.cmp {
             FutexWakeCmp::FUTEX_OP_CMP_EQ => old_val == self.cmparg,
             FutexWakeCmp::FUTEX_OP_CMP_NE => old_val != self.cmparg,
@@ -333,13 +339,15 @@ pub(crate) fn futex_wake_op(
             })?;
     };
 
-    let mut res = futex_bucket_1.remove_and_wake_items(&futex_key_1, max_count_1);
+    let mut wakes = WakeList::default();
+    futex_bucket_1.claim(&futex_key_1, max_count_1, &mut wakes);
     if wake_op.should_wake(old_val) {
         let bucket = futex_bucket_2.as_mut().unwrap_or(&mut futex_bucket_1);
-        res += bucket.remove_and_wake_items(&futex_key_2, max_count_2);
+        bucket.claim(&futex_key_2, max_count_2, &mut wakes);
     }
 
-    Ok(res)
+    drop((futex_bucket_1, futex_bucket_2));
+    Ok(wakes.deliver())
 }
 
 pub(crate) fn futex_requeue(
@@ -350,10 +358,6 @@ pub(crate) fn futex_requeue(
     ctx: &Context,
     visibility: FutexVisibility,
 ) -> Result<usize> {
-    if futex_new_addr == futex_addr {
-        return futex_wake(futex_addr, max_nwakes, visibility);
-    }
-
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
     let futex_new_key = FutexKey::new(
@@ -363,22 +367,31 @@ pub(crate) fn futex_requeue(
         visibility,
     )?;
 
-    let (mut futex_bucket, futex_new_bucket) = lock_bucket_pairs(&futex_key, &futex_new_key);
-
-    let nwakes = futex_bucket.remove_and_wake_items(&futex_key, max_nwakes);
-
-    if let Some(mut futex_new_bucket) = futex_new_bucket {
-        futex_bucket.requeue_items_to_another_bucket(
-            &futex_key,
-            &mut futex_new_bucket,
-            &futex_new_key,
-            max_nrequeues,
-        );
-    } else {
-        futex_bucket.update_item_keys(&futex_key, &futex_new_key, max_nrequeues);
+    let mut wakes = WakeList::default();
+    let (mut source, mut destination) = lock_bucket_pairs(&futex_key, &futex_new_key);
+    source.claim(&futex_key, max_nwakes, &mut wakes);
+    let mut moved = 0;
+    let target = get_futex_bucket(&futex_new_key).0;
+    if max_nrequeues != 0 {
+        source.items.retain_mut(|item| {
+            if moved == max_nrequeues || !item.key.match_up(&futex_key) {
+                return true;
+            }
+            moved += 1;
+            // The bitset belongs to the waiter, not the destination address.
+            item.key.identity = futex_new_key.identity.clone();
+            item.key.hash = futex_new_key.hash;
+            if let Some(dest) = &mut destination {
+                item.registration.bucket.store(target, Ordering::Release);
+                dest.items.push_back(item.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
-
-    Ok(nwakes)
+    drop((source, destination));
+    Ok(wakes.deliver() + moved)
 }
 
 static FUTEX_BUCKETS: Once<FutexBucketVec> = Once::new();
@@ -441,7 +454,7 @@ impl FutexBucketVec {
             vec: Vec::with_capacity(size),
         };
         for _ in 0..size {
-            let bucket = SpinLock::new(FutexBucket::new());
+            let bucket = SpinLock::new(FutexBucket::default());
             buckets.vec.push(bucket);
         }
         buckets
@@ -459,97 +472,87 @@ impl FutexBucketVec {
     }
 }
 
+#[derive(Default)]
 struct FutexBucket {
-    items: Vec<FutexItem>,
+    items: VecDeque<FutexItem>,
 }
 
 impl FutexBucket {
-    pub(self) fn new() -> FutexBucket {
-        FutexBucket {
-            items: Vec::with_capacity(1),
+    fn claim(&mut self, key: &FutexKey, mut count: usize, wakes: &mut WakeList) {
+        if count == 0 {
+            return;
         }
-    }
-
-    pub(self) fn add_item(&mut self, item: FutexItem) {
-        self.items.push(item);
-    }
-
-    pub(self) fn remove_by_waker(&mut self, waker: &Arc<Waker>) -> Option<FutexItem> {
-        let idx = self
-            .items
-            .iter()
-            .position(|item| Arc::ptr_eq(&item.waker, waker))?;
-        Some(self.items.swap_remove(idx))
-    }
-
-    pub(self) fn remove_and_wake_items(&mut self, key: &FutexKey, max_count: usize) -> usize {
-        let mut count = 0;
-
+        if count == 1 {
+            if let Some(i) = self.items.iter().position(|item| item.key.match_up(key)) {
+                wakes.push(self.items.remove(i).unwrap().registration);
+            }
+            return;
+        }
         self.items.retain(|item| {
-            if item.key.match_up(key) && count < max_count && item.wake() {
-                count += 1;
-                false
-            } else {
-                true
+            if count == 0 || !item.key.match_up(key) {
+                return true;
             }
+            count -= 1;
+            wakes.push(item.registration.clone());
+            false
         });
-
-        count
-    }
-
-    pub(self) fn update_item_keys(&mut self, key: &FutexKey, new_key: &FutexKey, max_count: usize) {
-        let mut count = 0;
-        for item in self.items.iter_mut() {
-            if item.key.match_up(key) {
-                item.key = new_key.clone();
-                count += 1;
-            }
-            if count >= max_count {
-                break;
-            }
-        }
-    }
-
-    pub(self) fn requeue_items_to_another_bucket(
-        &mut self,
-        key: &FutexKey,
-        another: &mut Self,
-        new_key: &FutexKey,
-        max_nrequeues: usize,
-    ) {
-        let mut count = 0;
-        self.items
-            .extract_if(.., |item| {
-                if item.key.match_up(key) && count < max_nrequeues {
-                    count += 1;
-                    true
-                } else {
-                    false
-                }
-            })
-            .for_each(|mut extracted| {
-                extracted.key = new_key.clone();
-                another.add_item(extracted);
-            });
     }
 }
 
+#[derive(Clone)]
 struct FutexItem {
     key: FutexKey,
+    registration: Arc<Registration>,
+}
+
+struct Registration {
+    bucket: AtomicUsize,
     waker: Arc<Waker>,
 }
 
-impl FutexItem {
-    pub(self) fn create(key: FutexKey) -> (Self, Waiter) {
-        let (waiter, waker) = Waiter::new_pair();
-        let futex_item = FutexItem { key, waker };
+impl Registration {
+    const CLAIMED: usize = usize::MAX;
 
-        (futex_item, waiter)
+    fn cancel(self: &Arc<Self>) -> bool {
+        loop {
+            let index = self.bucket.load(Ordering::Acquire);
+            if index == Self::CLAIMED {
+                return false;
+            }
+            let mut bucket = FUTEX_BUCKETS.get().unwrap().vec[index].lock();
+            // Requeue publishes the new index under both locks.
+            if self.bucket.load(Ordering::Relaxed) != index {
+                continue;
+            }
+            let i = bucket
+                .items
+                .iter()
+                .position(|item| Arc::ptr_eq(&item.registration, self))
+                .expect("a pending futex registration must be in its current bucket");
+            bucket.items.remove(i);
+            return true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct WakeList(SmallVec<[Arc<Registration>; 2]>);
+
+impl WakeList {
+    fn push(&mut self, registration: Arc<Registration>) {
+        registration
+            .bucket
+            .store(Registration::CLAIMED, Ordering::Release);
+        self.0.push(registration);
     }
 
-    #[must_use]
-    pub(self) fn wake(&self) -> bool {
-        self.waker.wake_up()
+    fn deliver(self) -> usize {
+        let count = self.0.len();
+        for registration in self.0 {
+            // A concurrent signal or timer may have already made the task runnable.
+            registration.waker.wake_up();
+        }
+        count
     }
 }
 

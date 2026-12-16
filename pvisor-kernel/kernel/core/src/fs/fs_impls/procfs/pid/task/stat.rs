@@ -2,7 +2,7 @@
 
 #![short_vis_path::add(pid)]
 
-use core::{sync::atomic::Ordering, time::Duration};
+use core::time::Duration;
 
 use aster_util::printer::VmPrinter;
 use ostd::timer::TIMER_FREQ;
@@ -112,7 +112,7 @@ impl StatFileOps {
         parent: Weak<dyn Inode>,
     ) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3341>
-        ProcFile::new(Self { dir, mode }, parent, mkmod!(a+r))
+        ProcFile::new(Self { dir, mode }, parent, mkmod!(a + r))
     }
 }
 
@@ -196,8 +196,9 @@ impl ProcFileOps for StatFileOps {
             )
         };
 
-        let (priority, rt_priority, policy) = sched_values(&thread);
-        let nice = process.nice().load(Ordering::Relaxed).value().get();
+        let scheduling = thread.sched_attr().policy();
+        let (priority, rt_priority, policy) = sched_values(scheduling);
+        let nice = scheduling.nice().value().get();
         let num_threads = process.tasks().lock().as_slice().len();
         let itrealvalue =
             duration_to_jiffies(process.timer_manager().alarm_timer().lock().remain());
@@ -358,12 +359,10 @@ fn duration_to_jiffies(duration: Duration) -> u64 {
 }
 
 /// Returns the `priority`, `rt_priority`, and `policy` values for `/proc/<pid>/stat`.
-fn sched_values(thread: &Thread) -> (i32, u8, i32) {
+fn sched_values(policy: SchedPolicy) -> (i32, u8, i32) {
     const MAX_RT_PRIORITY: u8 = RealTimePriority::MAX.get();
     const RT_PRIORITY_LIMIT: u8 = MAX_RT_PRIORITY + 1;
     const NICE_TO_PRIORITY_OFFSET: i32 = 20;
-
-    let policy = thread.sched_attr().policy();
 
     let (priority, rt_priority) = match policy {
         SchedPolicy::Stop => (-i32::from(MAX_RT_PRIORITY) - 1, MAX_RT_PRIORITY),
@@ -379,7 +378,9 @@ fn sched_values(thread: &Thread) -> (i32, u8, i32) {
             let rt_priority = RT_PRIORITY_LIMIT - rt_prio.get();
             (-i32::from(rt_priority) - 1, rt_priority)
         }
-        SchedPolicy::Fair(nice) => (NICE_TO_PRIORITY_OFFSET + nice.value().get() as i32, 0),
+        SchedPolicy::Fair(nice) | SchedPolicy::UserIdle(nice) => {
+            (NICE_TO_PRIORITY_OFFSET + nice.value().get() as i32, 0)
+        }
         SchedPolicy::Idle => (NICE_TO_PRIORITY_OFFSET, 0),
     };
     let linux_policy = LinuxSchedPolicy::from(policy);

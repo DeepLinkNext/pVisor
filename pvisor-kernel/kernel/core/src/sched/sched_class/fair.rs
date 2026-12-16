@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{collections::BinaryHeap, sync::Arc};
-use core::{
-    cmp::{self, Reverse},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use ostd::{
     cpu::{CpuId, num_cpus},
@@ -15,7 +12,7 @@ use ostd::{
 };
 
 use super::{
-    CurrentRuntime, SchedAttr, SchedClassRq,
+    CurrentRuntime, SchedAttr, SchedClassRq, SchedPolicy,
     time::{base_slice_clocks, min_period_clocks},
 };
 use crate::{
@@ -100,19 +97,31 @@ pub(crate) const fn nice_to_weight(nice: Nice) -> u64 {
 pub(crate) struct FairAttr {
     weight: AtomicU64,
     vruntime: AtomicU64,
+    // Stable while queued. The owning run queue serializes key changes.
+    ticket: AtomicU64,
 }
 
 impl FairAttr {
-    pub(crate) fn new(nice: Nice) -> Self {
-        let weight = nice_to_weight(nice);
-        FairAttr {
-            weight: weight.into(),
-            vruntime: Default::default(),
+    fn policy_weight(policy: SchedPolicy) -> u64 {
+        match policy {
+            // Linux WEIGHT_IDLEPRIO: changing nice must not boost SCHED_IDLE.
+            SchedPolicy::UserIdle(_) => 3,
+            _ => nice_to_weight(policy.nice()),
         }
     }
 
-    pub(crate) fn update(&self, nice: Nice) {
-        self.weight.store(nice_to_weight(nice), Ordering::Relaxed);
+    pub(crate) fn new(policy: SchedPolicy) -> Self {
+        let weight = Self::policy_weight(policy);
+        FairAttr {
+            weight: weight.into(),
+            vruntime: Default::default(),
+            ticket: Default::default(),
+        }
+    }
+
+    pub(crate) fn update(&self, policy: SchedPolicy) {
+        self.weight
+            .store(Self::policy_weight(policy), Ordering::Relaxed);
     }
 
     fn update_vruntime(&self, delta: u64, weight: u64) -> u64 {
@@ -125,52 +134,18 @@ impl FairAttr {
     }
 }
 
-/// A stable heap key for a queued fair task.
-struct FairQueueItem(Arc<Task>, u64);
-
-impl core::fmt::Debug for FairQueueItem {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self.key())
-    }
-}
-
-impl FairQueueItem {
-    fn key(&self) -> u64 {
-        self.1
-    }
-}
-
-impl PartialEq for FairQueueItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.key().eq(&other.key())
-    }
-}
-
-impl Eq for FairQueueItem {}
-
-impl PartialOrd for FairQueueItem {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FairQueueItem {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.key().cmp(&other.key())
-    }
-}
-
 /// The per-cpu run queue for the FAIR scheduling class.
 ///
 /// See [`FairAttr`] for the explanation of vruntimes and scheduling periods.
 ///
-/// The heap orders runnable threads by virtual runtime.
+/// Tickets preserve FIFO order among equal virtual runtimes.
 #[derive(Debug)]
 pub(super) struct FairClassRq {
     #[expect(unused)]
     cpu: CpuId,
     /// The ready-to-run threads.
-    entities: BinaryHeap<Reverse<FairQueueItem>>,
+    entities: BTreeMap<(u64, u64), Arc<Task>>,
+    next_ticket: u64,
     /// The minimum of vruntime in the run queue. Serves as the initial
     /// value of newly-enqueued threads.
     min_vruntime: u64,
@@ -179,25 +154,25 @@ pub(super) struct FairClassRq {
 
 impl FairClassRq {
     pub(super) fn remove(&mut self, attr: &SchedAttr) -> Option<Arc<Task>> {
-        let mut removed = None;
-        self.entities.retain(|Reverse(item)| {
-            if core::ptr::eq(item.0.as_thread().unwrap().sched_attr(), attr) {
-                removed = Some(item.0.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if removed.is_some() {
-            self.total_weight -= attr.fair.weight();
+        let key = (
+            attr.fair.vruntime.load(Ordering::Relaxed),
+            attr.fair.ticket.load(Ordering::Relaxed),
+        );
+        // A sleeping task can still have a ticket from an earlier placement.
+        let alloc::collections::btree_map::Entry::Occupied(entry) = self.entities.entry(key) else {
+            return None;
+        };
+        if !core::ptr::eq(entry.get().as_thread().unwrap().sched_attr(), attr) {
+            return None;
         }
-        removed
+        self.total_weight -= attr.fair.weight();
+        Some(entry.remove())
     }
 
     pub(super) fn candidate(&self, cpu: CpuId) -> Option<Arc<Task>> {
-        self.entities.iter().find_map(|Reverse(item)| {
-            let thread = item.0.as_thread().unwrap();
-            super::can_pull(thread, cpu).then(|| item.0.clone())
+        self.entities.values().find_map(|task| {
+            let thread = task.as_thread().unwrap();
+            super::can_pull(thread, cpu).then(|| task.clone())
         })
     }
 
@@ -217,7 +192,8 @@ impl FairClassRq {
     pub(crate) fn new(cpu: CpuId) -> Self {
         Self {
             cpu,
-            entities: BinaryHeap::new(),
+            entities: BTreeMap::new(),
+            next_ticket: 0,
             min_vruntime: 0,
             total_weight: 0,
         }
@@ -262,13 +238,13 @@ impl FairClassRq {
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn preemption_delay(&self, rt: &CurrentRuntime, attr: &SchedAttr) -> Option<u64> {
-        let Reverse(leftmost) = self.entities.peek()?;
+        let (&(leftmost, _), _) = self.entities.first_key_value()?;
         let weight = attr.fair.weight();
         let vruntime = attr.fair.vruntime.load(Ordering::Relaxed);
         let period = self.period();
         let vtime_slice = period / (self.entities.len() + 1) as u64;
         let time_slice = self.time_slice(period, weight);
-        let remaining_vruntime = (leftmost.key() + vtime_slice + 1).saturating_sub(vruntime);
+        let remaining_vruntime = (leftmost + vtime_slice + 1).saturating_sub(vruntime);
         let virtual_budget = (u128::from(remaining_vruntime) * u128::from(weight))
             .div_ceil(u128::from(WEIGHT_0))
             .min(u128::from(u64::MAX)) as u64;
@@ -291,8 +267,11 @@ impl SchedClassRq for FairClassRq {
             .fetch_max(vruntime, Ordering::Relaxed)
             .max(vruntime);
 
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket.wrapping_add(1);
+        fair_attr.ticket.store(ticket, Ordering::Relaxed);
+        assert!(self.entities.insert((vruntime, ticket), entity).is_none());
         self.total_weight += weight;
-        self.entities.push(Reverse(FairQueueItem(entity, vruntime)));
     }
 
     fn len(&self) -> usize {
@@ -304,7 +283,7 @@ impl SchedClassRq for FairClassRq {
     }
 
     fn pick_next(&mut self) -> Option<Arc<Task>> {
-        let Reverse(FairQueueItem(entity, _)) = self.entities.pop()?;
+        let (_, entity) = self.entities.pop_first()?;
 
         let sched_attr = entity.as_thread().unwrap().sched_attr();
         self.total_weight -= sched_attr.fair.weight();
@@ -322,9 +301,9 @@ impl SchedClassRq for FairClassRq {
             UpdateFlags::Tick | UpdateFlags::Yield | UpdateFlags::Wait => {
                 let weight = attr.fair.weight();
                 let vruntime = attr.fair.update_vruntime(rt.delta, weight);
-                let leftmost = self.entities.peek();
+                let leftmost = self.entities.first_key_value();
                 self.min_vruntime = match leftmost {
-                    Some(Reverse(leftmost)) => vruntime.min(leftmost.key()),
+                    Some((&(leftmost, _), _)) => vruntime.min(leftmost),
                     None => vruntime,
                 };
                 if leftmost.is_none() {
@@ -337,5 +316,33 @@ impl SchedClassRq for FairClassRq {
             }
             UpdateFlags::Exit => !self.is_empty(),
         }
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::thread::kernel_thread::ThreadOptions;
+
+    #[ktest]
+    fn remove_equal_vruntime_without_disturbing_peers() {
+        let mut rq = FairClassRq::new(CpuId::bsp());
+        let tasks: alloc::vec::Vec<_> =
+            (0..32).map(|_| ThreadOptions::new(|| {}).build()).collect();
+        for task in &tasks {
+            rq.enqueue(task.clone(), None);
+        }
+        let attr = tasks[7].as_thread().unwrap().sched_attr();
+        let removed = rq.remove(attr).unwrap();
+        assert!(Arc::ptr_eq(&removed, &tasks[7]));
+        assert!(rq.remove(attr).is_none());
+        rq.enqueue(removed, None);
+        for i in (0..32).filter(|&i| i != 7).chain([7]) {
+            assert!(Arc::ptr_eq(&rq.pick_next().unwrap(), &tasks[i]));
+        }
+        assert_eq!(rq.total_weight, 0);
+        assert!(rq.is_empty());
     }
 }

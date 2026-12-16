@@ -2,11 +2,10 @@
 
 use ostd::mm::VmIo;
 
-use super::{
-    SyscallReturn,
-    sched_getattr::{LinuxSchedAttr, access_sched_attr_with},
-};
+use super::{SyscallReturn, sched_getattr::LinuxSchedAttr, sched_setattr::apply_policy};
 use crate::{prelude::*, thread::Tid};
+
+pub(super) const SCHED_RESET_ON_FORK: i32 = 0x40000000;
 
 pub(super) fn sys_sched_setscheduler(
     tid: Tid,
@@ -21,16 +20,18 @@ pub(super) fn sys_sched_setscheduler(
     let prio = ctx.user_space().read_val(addr)?;
 
     let attr = LinuxSchedAttr {
-        sched_policy: policy as u32,
+        sched_policy: (policy & !SCHED_RESET_ON_FORK) as u32,
         sched_priority: prio,
         ..Default::default()
     };
 
-    let policy = attr.try_into()?;
-    access_sched_attr_with(tid, ctx, |attr| {
-        attr.set_policy(policy);
-        Ok(())
-    })?;
+    apply_policy(
+        tid,
+        ctx,
+        attr.try_into()?,
+        policy & SCHED_RESET_ON_FORK != 0,
+        false,
+    )?;
 
     Ok(SyscallReturn::Return(0))
 }

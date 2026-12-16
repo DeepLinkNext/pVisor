@@ -19,8 +19,10 @@ pub(crate) enum SchedPolicy {
     RealTime {
         rt_prio: RealTimePriority,
         rt_policy: RealTimePolicy,
+        nice: Nice,
     },
     Fair(Nice),
+    UserIdle(Nice),
     Idle,
 }
 
@@ -63,6 +65,7 @@ impl From<SchedPolicy> for LinuxSchedPolicy {
                 ..
             } => LinuxSchedPolicy::RoundRobin,
             SchedPolicy::Fair(_) | SchedPolicy::Idle => LinuxSchedPolicy::Normal,
+            SchedPolicy::UserIdle(_) => LinuxSchedPolicy::Idle,
         }
     }
 }
@@ -77,9 +80,24 @@ pub(super) enum SchedPolicyKind {
 }
 
 impl SchedPolicy {
+    pub(crate) fn nice(self) -> Nice {
+        match self {
+            Self::Fair(nice) | Self::UserIdle(nice) | Self::RealTime { nice, .. } => nice,
+            Self::Stop | Self::Idle => Nice::default(),
+        }
+    }
+
+    pub(crate) fn set_nice(&mut self, value: Nice) {
+        match self {
+            Self::Fair(nice) | Self::UserIdle(nice) | Self::RealTime { nice, .. } => *nice = value,
+            Self::Stop | Self::Idle => unreachable!(),
+        }
+    }
+
     pub(super) fn preempts(self, current: Self) -> bool {
         match (self, current) {
             (Self::RealTime { rt_prio: new, .. }, Self::RealTime { rt_prio: old, .. }) => new < old,
+            (Self::UserIdle(_), Self::UserIdle(_)) => false,
             _ => self < current,
         }
     }
@@ -88,7 +106,7 @@ impl SchedPolicy {
         match self {
             SchedPolicy::Stop => SchedPolicyKind::Stop,
             SchedPolicy::RealTime { .. } => SchedPolicyKind::RealTime,
-            SchedPolicy::Fair(_) => SchedPolicyKind::Fair,
+            SchedPolicy::Fair(_) | SchedPolicy::UserIdle(_) => SchedPolicyKind::Fair,
             SchedPolicy::Idle => SchedPolicyKind::Idle,
         }
     }
