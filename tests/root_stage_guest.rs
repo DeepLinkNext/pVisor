@@ -487,13 +487,34 @@ fn wal_identity(wal: bool) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let wal = fs::read_to_string("/proc/cmdline")?
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let args = cmdline
         .split_ascii_whitespace()
-        .any(|word| word == "PVISOR_ROOT_WAL=1");
+        .take_while(|word| *word != "--");
+    let wal = args.clone().any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
         Some("wal-pipeline") => {
             assert!(wal);
             return wal_pipeline(&std::env::args().nth(2).unwrap());
+        }
+        Some("wal-layout") => {
+            assert_eq!(fs::read("/rename-source")?, b"source");
+            // Cross the mapped prefix so the host also receives WAL_APPEND.
+            let data = vec![0x5a; (1 << 20) + 4096];
+            if wal {
+                assert!(
+                    args.clone()
+                        .any(|word| word.starts_with("pvisor_image_index="))
+                );
+                let mut file = fs::File::create("/persist")?;
+                file.write_all(&data)?;
+                file.sync_all()?;
+                println!("LAYOUT_COMMIT_OK");
+            } else {
+                assert!(fs::read("/persist")? == data);
+                println!("LAYOUT_RESTART_OK");
+            }
+            return Ok(());
         }
         Some("wal-identity") => return wal_identity(wal),
         Some("identity-child") => {

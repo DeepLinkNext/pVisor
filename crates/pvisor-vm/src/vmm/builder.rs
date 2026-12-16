@@ -609,6 +609,13 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         kernel_cmdline.insert_str(DEFAULT_KERNEL_CMDLINE)?;
     }
 
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    let wal_gpa = crate::vmm::ram::wal_gpa(&arch_memory_info);
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    if vm_resources.root_wal.is_some() && wal_gpa != crate::vmm::ram::DEFAULT_WAL_GPA {
+        kernel_cmdline.insert("pvisor_wal_base", &wal_gpa.to_string())?;
+    }
+
     if let Some(cmdline) = &vm_resources.kernel_cmdline.krun_env {
         kernel_cmdline.insert_str(cmdline.as_str())?;
     }
@@ -657,10 +664,16 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         .as_ref()
         .and_then(|wal| wal.image.as_ref())
     {
-        let address = crate::vmm::ram::IMAGE_INDEX_GPA.raw_value();
+        let address = wal_gpa
+            .checked_add(crate::vmm::ram::IMAGE_INDEX_OFFSET)
+            .ok_or_else(|| {
+                StartMicrovmError::GuestMemoryMmap("invalid image index address".into())
+            })?;
+        let end = address.checked_add(image.len as u64).ok_or_else(|| {
+            StartMicrovmError::GuestMemoryMmap("invalid image index length".into())
+        })?;
         if guest_memory.iter().any(|region| {
-            region.start_addr().raw_value() < address + image.len as u64
-                && region.last_addr().raw_value() >= address
+            region.start_addr().raw_value() < end && region.last_addr().raw_value() >= address
         }) {
             return Err(StartMicrovmError::GuestMemoryMmap(
                 "image index overlaps guest RAM".into(),
@@ -1915,9 +1928,10 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         crate::vmm::ram::map_direct_ring(guest_mem, file.clone())
             .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
     } else if let Some(file) = wal_window {
-        crate::vmm::ram::map_diagnostic_window(
+        crate::vmm::ram::map_shared_window(
             guest_mem,
             file.clone(),
+            GuestAddress(crate::vmm::ram::wal_gpa(&arch_mem_info)),
             crate::vmm::ram::WAL_WINDOW_SIZE,
         )
         .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?

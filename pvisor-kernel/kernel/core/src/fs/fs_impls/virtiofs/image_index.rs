@@ -23,7 +23,7 @@ use ostd::{
 pub(super) const TAG: &str = "pvisor-root-lower";
 pub(super) const OBJECT_READ_HANDLE: u64 = u64::MAX;
 
-const GPA: usize = (1 << 32) + (2 << 20);
+const IMAGE_INDEX_OFFSET: usize = 2 << 20;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
@@ -275,7 +275,8 @@ impl ImageIndex {
         if !(PAGE_SIZE..=MAX_BYTES).contains(&len) || !len.is_multiple_of(PAGE_SIZE) {
             return_errno!(Errno::EINVAL);
         }
-        let memory = IoMem::acquire_with_cache_policy(GPA..GPA + len, CachePolicy::Writeback)?;
+        let range = crate::device::wal_window_range(IMAGE_INDEX_OFFSET, len)?;
+        let memory = IoMem::acquire_with_cache_policy(range, CachePolicy::Writeback)?;
         let mut header = [0u8; 16];
         memory.read_bytes(0, &mut header)?;
         if &header[..8] != b"PVIMETA1" {

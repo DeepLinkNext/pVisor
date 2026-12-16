@@ -9,7 +9,7 @@ pub(crate) mod tty;
 mod virtio_ports;
 
 use device_id::DeviceId;
-pub(crate) use mem::{getrandom, geturandom};
+pub(crate) use mem::{getrandom, geturandom, wal_window_range};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use mem::{
     publish_wal_cursor, read_wal_bytes, stage_wal_bytes, wal_header_bytes, wal_stage_config,
