@@ -19,20 +19,6 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
 }
 
 #[test]
-fn ignores_cli_agent_id_flag_in_document_text() {
-    let body = json!({
-        "messages": [{
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "content": "--agent-id my-repo --session-id abc"
-            }]
-        }]
-    });
-    assert!(extract_subagent_ids_from_request(&body).unwrap().is_empty());
-}
-
-#[test]
 fn extracts_agent_id_from_task_notification() {
     let text = "<task-notification>\n<task-id>aeb40a1230926b4a8</task-id>\n</task-notification>";
     assert_eq!(

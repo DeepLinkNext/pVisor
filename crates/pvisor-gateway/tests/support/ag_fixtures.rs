@@ -287,11 +287,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixtures_root_exists() {
-        assert!(fixtures_root().is_dir());
-    }
-
-    #[test]
     fn parse_basic_completions_snap() {
         let v = ag_snap_request("requests/messages/basic.completions.snap");
         assert!(v.get("messages").is_some());

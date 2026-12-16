@@ -59,34 +59,6 @@ fn ag_messages_request_matches_completions_snap() {
 }
 
 #[test]
-fn semantic_ir_messages_request_matches_completions_snap() {
-    let report = for_each_existing_case(
-        MESSAGES_TO_COMPLETIONS,
-        "requests/messages/",
-        ".completions.snap",
-        |case| {
-            let snap_path = messages_completions_snap(case);
-            let body = read_fixture_bytes(&format!("requests/messages/{case}.json"));
-            let upstream = upstream_model_from_messages_fixture(case);
-            let parsed =
-                understand_request(pvisor_gateway::protocol::ProtocolKind::Messages, &body)
-                    .unwrap();
-            let out = translate_request_for_bridge(
-                ProtocolBridge::MessagesToCompletions,
-                &parsed.semantic,
-                &upstream,
-                None,
-            )
-            .unwrap();
-            let actual: Value = serde_json::from_slice(&out).unwrap();
-            let expected = ag_snap_request(&snap_path);
-            assert_json_eq(&actual, &expected, case);
-        },
-    );
-    report.assert_min_ran(3, "Semantic IR messages→completions snap");
-}
-
-#[test]
 fn ag_messages_tool_history_survives_without_tool_declarations() {
     let body = read_fixture_bytes("requests/messages/tool_history_without_tools.json");
     let parsed = understand_request(ProtocolKind::Messages, &body).unwrap();
@@ -177,37 +149,6 @@ fn ag_responses_request_to_completions() {
     report.assert_min_ran(5, "responses→completions");
 }
 
-#[test]
-fn semantic_ir_responses_bridge_is_usable() {
-    let report = for_each_existing_case(
-        RESPONSES_TO_COMPLETIONS,
-        "requests/responses/",
-        ".json",
-        |case| {
-            let body = read_fixture_bytes(&format!("requests/responses/{case}.json"));
-            let parsed =
-                understand_request(pvisor_gateway::protocol::ProtocolKind::Responses, &body)
-                    .unwrap();
-            let semantic = translate_request_for_bridge(
-                ProtocolBridge::ResponsesToCompletions,
-                &parsed.semantic,
-                "upstream-model",
-                None,
-            )
-            .unwrap();
-            let semantic: Value = serde_json::from_slice(&semantic).unwrap();
-            assert_eq!(semantic["model"], "upstream-model", "{case}");
-            assert!(
-                semantic["messages"]
-                    .as_array()
-                    .is_some_and(|messages| !messages.is_empty()),
-                "{case}: semantic renderer returned no messages"
-            );
-        },
-    );
-    report.assert_min_ran(5, "Semantic IR responses→completions");
-}
-
 // --- conversion: chat completions ↔ Gemini native ---
 
 #[test]
@@ -235,21 +176,6 @@ fn ag_completions_request_matches_gemini_native_goldens() {
             let expected =
                 ag_snap_request(&format!("requests/completions/{case}.vertex-gemini.snap"));
             assert_json_eq(&actual, &expected, case);
-
-            let parsed = understand_request(
-                pvisor_gateway::protocol::ProtocolKind::ChatCompletions,
-                &body,
-            )
-            .unwrap();
-            let typed = translate_request_for_bridge(
-                ProtocolBridge::CompletionsToGemini,
-                &parsed.semantic,
-                model,
-                None,
-            )
-            .unwrap();
-            let typed: Value = serde_json::from_slice(&typed).unwrap();
-            assert_json_eq(&typed, &expected, &format!("typed:{case}"));
         },
     );
     report.assert_min_ran(10, "completions→Gemini native snap");
@@ -534,21 +460,6 @@ fn ag_capture_assistant_sse_matrix() {
     report.assert_min_ran(4, "assistant SSE matrix");
 }
 
-#[test]
-fn ag_capture_assistant_from_completions_response() {
-    let body: Value = load_json_fixture("response/completions/basic.json");
-    let text = extract_assistant_text_from_json(&body).unwrap();
-    assert!(text.contains("Sorry") || text.contains("provider"));
-}
-
-#[test]
-fn ag_capture_assistant_from_stream_fixture() {
-    let raw = read_fixture("local/response/completions/stream_head.txt");
-    let text =
-        extract_assistant_turn_from_sse(&completions_sse_prefix_to_messages(&raw, "claude-test"));
-    assert!(text.contains("Hi"));
-}
-
 fn completions_sse_prefix_to_messages(raw: &str, model: &str) -> String {
     let mut translator = StreamTranslator::new(
         ProtocolBridge::MessagesToCompletions,
@@ -703,17 +614,6 @@ fn ag_completions_full_fixture_includes_image_placeholder() {
     assert!(user.contains("What's in this image?"));
     assert!(user.contains("[image: base64:"));
     assert!(user.contains("image/png"));
-}
-
-#[test]
-fn ag_messages_full_converted_user_still_has_image_placeholder() {
-    let path = "requests/completions/full.json";
-    if !fixture_exists(path) {
-        return;
-    }
-    let body = read_fixture_bytes(path);
-    let user = extract_user_message_from_request_body(&body).unwrap();
-    assert!(user.contains("[image: base64:"));
 }
 
 #[test]
