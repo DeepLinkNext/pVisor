@@ -176,6 +176,8 @@ impl RootStage {
             hash.update(&buf[..n]);
             at += n as u64;
         }
+        // Release verification buffers before restore allocates the long-lived WAL prefix.
+        drop((header, stored, buf));
         let checkpoint = batch::Checkpoint::open(self.fork_root()?, end as usize, hash, expected)?;
         let mut restore = crate::startup_profile::Span::new("root_wal.restore_replay", "runner");
         let replay = &self.template.replay_bytes;
