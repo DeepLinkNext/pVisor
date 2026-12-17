@@ -15,6 +15,7 @@ use std::{
 
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
 
+pub(crate) use model::WAL_RELEASE;
 pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,9 +48,10 @@ pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io:
 #[derive(Default)]
 struct Publication {
     end: usize,
-    synced: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
+    ready: Option<Replica>,
+    recovery: Option<Replica>,
     refresh: Option<mpsc::Receiver<io::Result<Replica>>>,
 }
 
@@ -69,6 +71,9 @@ fn spawn_refresh(
 
 impl Publication {
     fn wait_for_spare(&mut self, timeout: Duration) -> io::Result<Option<Replica>> {
+        if let Some(spare) = self.ready.take() {
+            return Ok(Some(spare));
+        }
         let Some(receiver) = &self.refresh else {
             return Ok(None);
         };
@@ -101,6 +106,8 @@ struct ReplicaTemplate {
 pub(crate) struct RootStage {
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
+    // WAL_APPEND must be able to check its budget while SYNCFS holds cursor.
+    synced: std::sync::atomic::AtomicU64,
     cursor: std::sync::Mutex<Publication>,
 }
 
@@ -120,8 +127,13 @@ impl RootStage {
                 generation,
             }),
             target,
+            synced: Default::default(),
             cursor: Default::default(),
         }
+    }
+
+    pub(crate) fn synced(&self) -> u64 {
+        self.synced.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn session_ids(&self) -> (u64, u64) {
@@ -190,7 +202,7 @@ impl RootStage {
         if end as u64 > staged_end {
             return Err(invalid("root WAL cursor exceeds staged bytes"));
         }
-        if last.synced == end {
+        if self.synced() == end as u64 {
             return Ok(());
         }
         // The parent survives the exchange and any permission changes on the upper.
@@ -203,14 +215,62 @@ impl RootStage {
             self.publish(&mut last, window, end)?;
         }
         barrier(&volume)?;
-        last.synced = end;
+        self.synced
+            .store(end as u64, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    pub(crate) fn reclaim(&self, window: &File, hints: &[u8]) -> io::Result<u64> {
+        let mut last = self.cursor.lock().unwrap();
+        let through = self.synced() as usize;
+        if through != last.end {
+            return Err(invalid("unsynced WAL publication"));
+        }
+        let ranges = release_ranges(hints, through)?;
+        if last.recovery.as_ref().is_none_or(|base| base.end < through) {
+            // The refresh worker may still be reading the prefix. Its completed
+            // spare also protects the previous checkpoint while advancing it.
+            let spare = last
+                .wait_for_spare(REFRESH_TIMEOUT)?
+                .ok_or_else(|| invalid("missing WAL spare"))?;
+            if spare.end != through {
+                return Err(invalid("stale WAL spare"));
+            }
+            let updated = match last.recovery.take() {
+                Some(base) => Ok(base),
+                None => Replica::new(&self.template),
+            }
+            .and_then(|mut base| {
+                base.apply_batch(through, through, &last.mapped, window)?;
+                Ok(base)
+            });
+            match updated {
+                Ok(base) => {
+                    last.recovery = Some(base);
+                    last.ready = Some(spare);
+                }
+                Err(error) => {
+                    last.recovery = Some(spare);
+                    log::warn!("using refreshed spare as WAL checkpoint: {error}");
+                }
+            }
+        }
+        let mut released = 0;
+        for range in ranges {
+            let len = range.end - range.start;
+            punch(window, wal_spool_offset(range.start), len)?;
+            released += len;
+        }
+        Ok(released)
     }
 
     fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
-            None => Replica::new(&self.template)?,
+            None => match &last.recovery {
+                Some(base) => base.fork(&self.template)?,
+                None => Replica::new(&self.template)?,
+            },
         };
         // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
         let accepted_end = last.end;
@@ -250,6 +310,61 @@ impl RootStage {
             }
         }
         Ok(())
+    }
+}
+
+fn release_ranges(hints: &[u8], through: usize) -> io::Result<Vec<std::ops::Range<u64>>> {
+    const BLOCK: u64 = model::WAL_BLOCK as u64;
+    if hints.is_empty() || !hints.len().is_multiple_of(8) {
+        return Err(invalid("invalid WAL release length"));
+    }
+    let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
+    for &bytes in hints.as_chunks::<8>().0 {
+        let id = u64::from_le_bytes(bytes);
+        if id < WAL_MAPPED_PAYLOAD as u64 / BLOCK || id >= through as u64 / BLOCK {
+            return Err(invalid("WAL release outside checkpoint"));
+        }
+        let start = id * BLOCK;
+        if let Some(prev) = ranges.last_mut() {
+            if start < prev.end {
+                return Err(invalid("unordered WAL release"));
+            }
+            if start == prev.end {
+                prev.end += BLOCK;
+                continue;
+            }
+        }
+        ranges.push(start..start + BLOCK);
+    }
+    Ok(ranges)
+}
+
+fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    // SAFETY: the file stays open and the checked range excludes the guest mapping.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as i64,
+            len as i64,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        let region = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: offset as i64,
+            fp_length: len as i64,
+        };
+        // SAFETY: the descriptor and region live across the synchronous call.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &region) }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -374,7 +489,7 @@ mod tests {
         assert_eq!(first.unwrap_err().raw_os_error(), Some(libc::EIO));
         let inode = root.target.join("published").metadata()?.ino();
         assert_eq!(root.cursor.lock().unwrap().end as u64, end);
-        assert_eq!(root.cursor.lock().unwrap().synced, 0);
+        assert_eq!(root.synced(), 0);
         let mut retries = 0;
         root.commit_batch_with_barrier(&window, end, |_| {
             retries += 1;
@@ -496,6 +611,162 @@ mod tests {
         commit(&root, &file)?;
         assert!(target.join("new/.wh..wh..opq").is_file());
         assert!(target.join(".wh.rebuilt").is_file());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn release_validates_the_whole_batch_and_excludes_the_tail() {
+        let first = WAL_MAPPED_PAYLOAD / model::WAL_BLOCK;
+        let through = (first + 3) * model::WAL_BLOCK - 1;
+        let encode = |ids: &[usize]| {
+            ids.iter()
+                .flat_map(|n| (*n as u64).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        for bad in [
+            vec![],
+            vec![first - 1],
+            vec![first, first + 2],
+            vec![first, first],
+            vec![first + 1, first],
+            vec![usize::MAX],
+        ] {
+            assert!(release_ranges(&encode(&bad), through).is_err());
+        }
+        assert!(release_ranges(&[0; 7], through).is_err());
+        assert_eq!(
+            release_ranges(&encode(&[first, first + 1]), through).unwrap(),
+            vec![WAL_MAPPED_PAYLOAD as u64..((first + 2) * model::WAL_BLOCK) as u64]
+        );
+    }
+
+    #[rstest::rstest]
+    fn checkpoint_survives_holes_a_lost_spare_and_a_failed_exchange() -> io::Result<()> {
+        let (temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        let mut end = 0;
+        let mut append = |op| {
+            let outcome = writer
+                .commit_stream(op, |frame| {
+                    let mapped = WAL_MAPPED_PAYLOAD.saturating_sub(end).min(frame.len());
+                    if mapped != 0 {
+                        window
+                            .write_all_at(&frame[..mapped], (WAL_HEADER_SIZE + end) as u64)
+                            .unwrap();
+                    }
+                    if mapped < frame.len() {
+                        window
+                            .write_all_at(&frame[mapped..], wal_spool_offset((end + mapped) as u64))
+                            .unwrap();
+                    }
+                    end += frame.len();
+                    Ok::<(), model::wire::WireError>(())
+                })
+                .unwrap();
+            window.write_all_at(&(end as u64).to_le_bytes(), 0).unwrap();
+            (outcome, end as u64)
+        };
+        let (Outcome::Created(object), _) = append(Operation::Create {
+            directory: 2,
+            name: b"data".to_vec(),
+            mode: 0o640,
+            owner: Some((42, 43)),
+        }) else {
+            unreachable!()
+        };
+        append(Operation::Link {
+            directory: 2,
+            name: b"alias".to_vec(),
+            object,
+        });
+        append(Operation::Symlink {
+            directory: 2,
+            name: b"sym".to_vec(),
+            target: "alias".into(),
+            owner: (45, 46),
+        });
+        for i in 0..75 {
+            append(Operation::Write {
+                object,
+                offset: 0,
+                data: vec![i; model::CHUNK_BYTES],
+            });
+        }
+        append(Operation::SetTimes {
+            object,
+            atime: Duration::new(100, 123),
+            mtime: Duration::new(101, 456),
+        });
+        let (_, first) = append(Operation::PrivateData {
+            data: vec![0x56; 512],
+        });
+        let id = (WAL_MAPPED_PAYLOAD / model::WAL_BLOCK) as u64;
+        let hint = id.to_le_bytes();
+        assert!(
+            root.commit_batch_with_barrier(&window, first, |_| Err(io::Error::other("barrier")))
+                .is_err()
+        );
+        assert_eq!(root.synced(), 0);
+        assert!(root.reclaim(&window, &hint).is_err());
+        let mut data = vec![0; model::WAL_BLOCK];
+        window.read_exact_at(&mut data, WAL_WINDOW_SIZE as u64)?;
+        assert!(data.iter().any(|&byte| byte != 0));
+        root.commit_batch(&window, first)?;
+        assert_eq!(root.reclaim(&window, &hint)?, model::WAL_BLOCK as u64);
+        window.read_exact_at(&mut data, WAL_WINDOW_SIZE as u64)?;
+        assert!(data.iter().all(|&byte| byte == 0));
+        assert_eq!(root.reclaim(&window, &hint)?, model::WAL_BLOCK as u64);
+        drop(
+            root.cursor
+                .lock()
+                .unwrap()
+                .wait_for_spare(REFRESH_TIMEOUT)?
+                .unwrap(),
+        );
+        let (_, second) = append(Operation::Create {
+            directory: 2,
+            name: b"new".to_vec(),
+            mode: 0o600,
+            owner: None,
+        });
+        let old = temp.path().join("saved");
+        fs::rename(&root.target, &old)?;
+        assert!(root.commit_batch(&window, second).is_err());
+        assert_eq!(root.synced(), first);
+        assert_eq!(fs::read(old.join("data"))?, vec![74; model::CHUNK_BYTES]);
+        fs::rename(&old, &root.target)?;
+        root.commit_batch(&window, second)?;
+        assert!(root.target.join("new").is_file());
+        let data = root.target.join("data");
+        let info = data.metadata()?;
+        assert_eq!((info.atime(), info.atime_nsec()), (100, 123));
+        assert_eq!((info.mtime(), info.mtime_nsec()), (101, 456));
+        let sym = root.target.join("sym");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::devices::virtio::fs::wal_symlink_owner(&root.target, &sym)?,
+            (45, 46)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            guest_stat::read(&sym)?.as_deref(),
+            Some(b"45:46:0777".as_slice())
+        );
+        assert_eq!(fs::read(sym)?, vec![74; model::CHUNK_BYTES]);
+        assert_eq!(
+            data.metadata()?.ino(),
+            root.target.join("alias").metadata()?.ino()
+        );
+        assert_eq!(
+            guest_stat::read(&data)?.as_deref(),
+            Some(b"42:43:0640".as_slice())
+        );
+        root.reclaim(&window, &(id + 1).to_le_bytes())?;
+        assert_eq!(
+            root.cursor.lock().unwrap().recovery.as_ref().unwrap().end,
+            second as usize
+        );
         Ok(())
     }
 

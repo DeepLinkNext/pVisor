@@ -20,25 +20,43 @@ pub(super) fn exhaust_budget() -> io::Result<()> {
         .open("/quota-file")?;
     let mut expected = vec![0; 4 * SIZE];
     let mut written = 0;
-    'overwrite: for byte in 0..80u8 {
-        let block = [byte; 16 * 1024];
-        for offset in (0..expected.len()).step_by(block.len()) {
-            match file.write_at(&block, offset as u64) {
-                Ok(count) => {
-                    assert_eq!(count, block.len());
-                    written += count;
-                    expected[offset..offset + count].copy_from_slice(&block);
-                }
-                Err(error) => {
-                    assert_eq!(error.raw_os_error(), Some(28));
-                    break 'overwrite;
-                }
-            }
+    // Alternate reserved frames and multi-frame writes, without metadata or sync.
+    for pass in 0..256 {
+        let len = if pass % 2 == 0 { 16 * 1024 } else { SIZE / 2 };
+        let block = vec![pass as u8; len];
+        for offset in (0..expected.len()).step_by(len) {
+            assert_eq!(file.write_at(&block, offset as u64)?, len);
+            written += len;
+            expected[offset..offset + len].copy_from_slice(&block);
         }
     }
-    assert!((253 * SIZE..256 * SIZE).contains(&written));
+    assert_eq!(written, 1024 * SIZE);
     file.sync_all()?;
     assert!(fs::read("/quota-file")? == expected);
+    // The same open file remains usable across automatic checkpoints.
+    let root = fs::File::open("/")?;
+    super::detached_file(&root, 1280)?;
+    for byte in [0x91, 0x92] {
+        let block = [byte; 64 * 1024];
+        for i in 0..1152 {
+            file.write_all_at(&block, ((i * block.len()) % expected.len()) as u64)?;
+        }
+        file.sync_all()?;
+        expected.fill(byte);
+        assert!(fs::read("/quota-file")? == expected);
+    }
+    // A sequence of build outputs can exceed the budget without a user sync.
+    for byte in 0xa1..=0xa5 {
+        let output = fs::File::create_new(format!("/object-{byte}"))?;
+        let block = [byte; 64 * 1024];
+        for i in 0..960 {
+            output.write_all_at(&block, ((i % 16) * block.len()) as u64)?;
+        }
+    }
+    file.sync_all()?;
+    for byte in 0xa1..=0xa5 {
+        assert_eq!(fs::read(format!("/object-{byte}"))?, vec![byte; SIZE]);
+    }
     println!("WAL_QUOTA_OK");
     Ok(())
 }

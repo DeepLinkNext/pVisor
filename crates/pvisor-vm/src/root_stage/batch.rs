@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[path = "checkpoint.rs"]
+mod checkpoint;
+
 const MAX_REPLAY_FILES: usize = 8;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
 
@@ -37,7 +40,7 @@ impl ReplayFile {
 pub(super) struct Replica {
     scratch: tempfile::TempDir,
     stage: Stage,
-    end: usize,
+    pub(super) end: usize,
     parents: BTreeMap<u64, u64>,
     markers: BTreeMap<u64, BTreeMap<OsString, u64>>,
     opaque_markers: BTreeSet<u64>,
@@ -712,7 +715,7 @@ mod tests {
         {
             let publication = root.cursor.lock().unwrap();
             assert_eq!(publication.end as u64, first_end);
-            assert_eq!(publication.synced as u64, first_end);
+            assert_eq!(root.synced(), first_end);
         }
 
         root.commit_batch_with_barrier(&window, next_end, |_| Ok(()))?;

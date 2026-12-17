@@ -18,6 +18,10 @@ type Entries<T> = BTreeMap<Directory, BTreeMap<Name, T>>;
 
 pub const ROOT_MASK_OFFSET: usize = 16;
 pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
+pub const WAL_BLOCK: usize = 64 * 1024;
+// WAL_APPEND at this otherwise invalid offset carries little-endian dead block IDs.
+pub const WAL_RELEASE: u64 = u64::MAX;
+// The budget counts the suffix after the last successful host barrier.
 pub const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub const CHUNK_BYTES: usize = 16 * 1024;
@@ -158,11 +162,13 @@ impl Record {
     }
 }
 
+#[derive(Clone)]
 struct ObjectLinks {
     count: usize,
     writable: bool,
 }
 
+#[derive(Clone)]
 pub struct Namespace {
     baseline: u64,
     generation: u64,

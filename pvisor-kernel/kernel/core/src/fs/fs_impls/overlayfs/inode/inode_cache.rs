@@ -21,8 +21,6 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use hashbrown::HashMap;
-
 use crate::{
     fs::fs_impls::overlayfs::inode::{OverlayInode, identity::ObjectRealId},
     prelude::*,
@@ -36,14 +34,15 @@ use crate::{
 /// instance's identity now resolves to; both hold the write guard.
 #[derive(Debug)]
 pub(in overlayfs) struct InodeCache {
-    entries: RwMutex<HashMap<ObjectRealId, Weak<OverlayInode>>>,
+    // Large directory walks cannot rely on contiguous table growth.
+    entries: RwMutex<BTreeMap<ObjectRealId, Weak<OverlayInode>>>,
     misses_since_sweep: AtomicU64,
 }
 
 impl InodeCache {
     pub(in overlayfs) fn new() -> Self {
         Self {
-            entries: RwMutex::new(HashMap::new()),
+            entries: RwMutex::new(BTreeMap::new()),
             misses_since_sweep: AtomicU64::new(0),
         }
     }

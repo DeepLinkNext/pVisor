@@ -59,9 +59,21 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
-The root WAL is a boot-local protocol between the embedded kernel and host.
-Replay validates and advances past private data frames in order; their bytes
-are retained in the log for guest refaults, not written into the host upper.
+Root WAL ABI 6 uses boot-local, monotonically increasing logical offsets.
+The 256 MiB budget covers all frames after the last successful sync. A failed
+barrier preserves the old budget and is retried without another exchange.
+Private data frames are validated in sequence and remain available for guest
+refaults without becoming host names.
+
+After each additional 64 MiB of acknowledged data the guest may send sorted
+little-endian 64 KiB block IDs via `WAL_APPEND` at offset `u64::MAX`.
+Only complete blocks outside the mapped prefix and below the synced cursor
+are eligible. The host waits for the spare, advances an independent recovery
+replica, then releases the indicated blocks without renumbering offsets.
+If an exchange fails, a new spare can be built from the private checkpoint
+and the remaining suffix. This adds up to one full private tree during normal
+operation. This is session-local recovery. A crashed VM cannot resume from it.
+
 Replay buffers contiguous writes by object within a private batch. A link or
 rename preserves the pending bytes. Removing the last name discards them;
 resize and explicit timestamps flush that object first. Eviction and batch

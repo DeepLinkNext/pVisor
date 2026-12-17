@@ -154,11 +154,10 @@ impl WalSpool {
         let start = crate::vmm::ram::WAL_MAPPED_PAYLOAD as u64;
         let next = offset
             .checked_add(bytes.len() as u64)
-            .filter(|n| {
-                *n <= i64::MAX as u64 - (crate::vmm::ram::WAL_WINDOW_SIZE as u64 - start)
-            })
+            .filter(|n| *n <= i64::MAX as u64 - (crate::vmm::ram::WAL_WINDOW_SIZE as u64 - start))
             .ok_or_else(einval)?;
-        if next > crate::root_stage::WAL_MAX_BYTES {
+        let synced = self.stage.synced();
+        if next.saturating_sub(synced) > crate::root_stage::WAL_MAX_BYTES {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         if offset == *end {
@@ -166,7 +165,7 @@ impl WalSpool {
                 .write_all_at(bytes, crate::root_stage::wal_spool_offset(offset))?;
             *end = next;
             return Ok(true);
-        } else if offset >= start && next <= *end {
+        } else if offset >= start && next <= *end && offset >= synced {
             let mut prior = vec![0; bytes.len()];
             self.file
                 .read_exact_at(&mut prior, crate::root_stage::wal_spool_offset(offset))?;
@@ -549,6 +548,18 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0; size as usize];
         if append {
             r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+            if offset == crate::root_stage::WAL_RELEASE {
+                return match spool.stage.reclaim(&spool.file, &buf) {
+                    Ok(bytes) => {
+                        self.profile.add("wal_released_bytes", bytes);
+                        reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w)
+                    }
+                    Err(e) => {
+                        self.profile.add("wal_release_errors", 1);
+                        reply_error(linux_error(e), header.unique, w)
+                    }
+                };
+            }
             match spool.append(offset, &buf) {
                 Ok(advanced) => {
                     if advanced {

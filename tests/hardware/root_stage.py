@@ -1,6 +1,7 @@
 """Linux x86_64 KVM acceptance for the product root stage and independent workspace."""
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -223,6 +224,36 @@ def docker_env(root):
     )
 
 
+def wait_for_teardown(instance):
+    # The exit receipt can precede release of the owner and VM leases.
+    deadline = time.monotonic() + 5
+    for lock in ("owner.lock", "vm.lock"):
+        with (instance / lock).open("rb") as lease:
+            while True:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"container still holds {lock}") from None
+                    time.sleep(0.01)
+
+
+def wal_measurements(output):
+    profiles = [
+        json.loads(line.removeprefix("pvisor-fs-profile "))
+        for line in output.splitlines()
+        if line.startswith("pvisor-fs-profile ")
+    ]
+    wal_profiles = [
+        p["measurements"]
+        for p in profiles
+        if p["component"] == "virtio-fs-protocol" and "WAL_APPEND" in p["measurements"]
+    ]
+    assert wal_profiles and any("SYNCFS" in m for m in wal_profiles)
+    return wal_profiles
+
+
 def docker(root, binary):
     def cli(*args, **overrides):
         result = subprocess.run(
@@ -258,6 +289,7 @@ def docker(root, binary):
     (instance,) = (root / "store/instances").iterdir()
     (volume,) = instance.glob("stages/*/*/upper")
     verify(root, instance / "upper", volume)
+    wait_for_teardown(instance)
     cli("drop", "verify", "--mount", "/work")
     (root / "repo/restart").touch()
     assert "RESTART_OK" in cli("start", "-a", "verify")
@@ -269,7 +301,7 @@ def docker(root, binary):
     assert "IDENTITY_OK" in cli("start", "-a", "identity")
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
-    assert "WAL_QUOTA_OK" in cli(
+    quota = cli(
         "run",
         "--rm",
         "--cpus",
@@ -280,7 +312,13 @@ def docker(root, binary):
         "none",
         "wal:local",
         "wal-quota",
+        PVISOR_FS_PROFILE="1",
     )
+    assert "WAL_QUOTA_OK" in quota
+    stats = wal_measurements(quota)
+    released = max(m.get("wal_released_bytes", {}).get("units", 0) for m in stats)
+    assert released > 256 * 1024 * 1024, f"only released {released} WAL bytes"
+    assert all("wal_release_errors" not in m for m in stats)
     for ram, mib in ((256, 4), (256, 16), (128, 24), (256, 32), (256, 36), (256, 40)):
         output = cli(
             "run",
@@ -296,17 +334,7 @@ def docker(root, binary):
             PVISOR_FS_PROFILE="1",
         )
         assert f"WAL_CACHE_OK {mib}" in output
-        profiles = [
-            json.loads(line.removeprefix("pvisor-fs-profile "))
-            for line in output.splitlines()
-            if line.startswith("pvisor-fs-profile ")
-        ]
-        wal_profiles = [
-            p["measurements"]
-            for p in profiles
-            if p["component"] == "virtio-fs-protocol" and "WAL_APPEND" in p["measurements"]
-        ]
-        assert wal_profiles and any("SYNCFS" in m for m in wal_profiles)
+        wal_profiles = wal_measurements(output)
         reads = max(m.get("WAL_READ", {}).get("calls", 0) for m in wal_profiles)
         size = max(m.get("wal_read_bytes", {}).get("units", 0) for m in wal_profiles)
         print(f"{ram} MiB VM, {mib} MiB WAL cache probe: {reads} log reads, {size} bytes")
