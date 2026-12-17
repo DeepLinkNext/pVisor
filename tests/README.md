@@ -270,6 +270,23 @@ It checks that two writers exceed the transient queue while that barrier is
 blocked, then checks the old prefix, ordered appends, transfer and barrier
 errors, retry, and VMM termination. This does not simulate storage power loss.
 
+The root WAL live fork regression uses Linux x86_64 KVM, a native-enabled
+CLI and a static musl guest. From the repository root run
+
+```bash
+rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld \
+  -O tests/root_wal_fork_guest.rs -o target/root-wal-fork-probe
+for cpus in 1 2; do
+  python3 tests/hardware/root_wal_fork.py target/debug/pvisor target/root-wal-fork-probe --cpus "$cpus"
+done
+```
+
+Each run builds a local scratch image in an isolated store, branches four
+children, removes the parent and checks RAM and WAL file identities via
+`/proc`. The guest verifies inherited heap bytes, an open descriptor
+past the mapped WAL prefix, and independent writes. Rejected offload and
+oversized history exercise parent recovery. Use `--children 2` on smaller hosts.
+
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):
 

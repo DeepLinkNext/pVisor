@@ -85,7 +85,11 @@ impl Replica {
     pub(super) fn new(root: &ReplicaTemplate) -> io::Result<Self> {
         let scratch = tempfile::tempdir_in(root.scratch.path())?;
         let mut stage = Stage::create(
-            &root.scratch.path().join("wal"),
+            &root
+                .fork_root
+                .as_deref()
+                .unwrap_or(root.scratch.path())
+                .join("wal"),
             &scratch.path().join("tree"),
             root.baseline,
             root.generation,

@@ -59,6 +59,22 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
+On Linux x86-64 KVM, the Rust native snapshot profile requires
+`PVISOR_REQUIRE_ROOT_WAL=1`, one or two vCPUs and live-fork RAM backing
+or a matching child restore. Ineligible roots fail startup. The profile
+disables the mapped image index, lower and logical data caches, logical
+directory and negative entry caches, and read-only flush elision.
+
+During live fork, the frozen server checks the published, accepted and
+synced offsets and rejects staged tails or reclaimed history. The 8 MiB
+limit bounds the logical WAL copied and replayed for each child. The
+server snapshot stores a SHA-256 digest of the session IDs, mapped window
+and append area. The runner copies the baseline and window under
+`work/branch-wal`. Restore maps a private WAL outside ordinary COW RAM,
+checks the digest and replays the publication before guest execution.
+The digest detects mismatched copies within a trusted local store.
+This path does not provide durable recovery or application quiescence.
+
 Root WAL ABI 6 uses boot-local, monotonically increasing logical offsets.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.

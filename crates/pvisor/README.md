@@ -1487,6 +1487,28 @@ ready after the caller times out. With `PVISOR_STARTUP_TIMING=1`, a wait that
 continues past 30 seconds emits `oci.start.wait.30s`. The wait, guest Ping
 response, ready publication and caller observation carry the same generation ID.
 
+### Experimental Rust root WAL live fork
+
+Use a CLI built with a compatible native kernel on Linux x86-64 KVM.
+Keep both settings for the parent and the branch command. Use an isolated
+image with no external mounts and wait for the application to sync its files
+and report readiness before branching.
+
+```sh
+export PVISOR_GUEST_KERNEL=rust-native PVISOR_REQUIRE_ROOT_WAL=1
+pvisor run -d --branchable --network none --cpus 1 --memory 384m --name source IMAGE COMMAND
+# Wait for the application's readiness signal.
+pvisor container branch source --names child1 child2
+```
+
+The parent and children use one or two vCPUs each. Ordinary child RAM uses
+the same sealed backing as Linux live fork. Each child replays an independent
+copy of the root WAL. Fork requires a fully synced, unreclaimed WAL of at
+most 8 MiB including record overhead. This limit applies at capture only.
+A rejected capture leaves the source running. Start a fresh parent if the
+history exceeds the limit. Further syncs do not shorten it.
+Nested branches, managed children, offload and durable snapshots are unsupported.
+
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
 skips background Image Pack publication. Each instance and its forks pin the

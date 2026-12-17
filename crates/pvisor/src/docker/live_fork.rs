@@ -95,6 +95,8 @@ pub(super) fn inherited_ram(directory: &Path) -> anyhow::Result<Option<File>> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ForkState {
+    #[serde(default)]
+    root_wal: bool,
     machine: MachineSnapshot,
     frozen_root: PathBuf,
     extents: Vec<RamRestoreExtent>,
@@ -153,7 +155,17 @@ impl ForkState {
             self.ram_identity == (stat.dev(), stat.ino()),
             "foreign RAM handle"
         );
-        rebind(&mut self.machine, &self.frozen_root, dir, &self.image)?;
+        ensure!(
+            self.root_wal == rust_native(),
+            "fork guest kernel selection changed"
+        );
+        rebind(
+            &mut self.machine,
+            &self.frozen_root,
+            dir,
+            &self.image,
+            self.root_wal,
+        )?;
         self.machine
             .rebind_vsock_listener(control::CONTROL_PORT, &self.source_control, control)?;
         Ok(MachineRestore {
@@ -195,7 +207,12 @@ impl RunningRecord {
     }
 }
 
+fn rust_native() -> bool {
+    std::env::var_os("PVISOR_GUEST_KERNEL").is_some_and(|v| v == "rust-native")
+}
+
 pub(super) struct Source {
+    root_wal: bool,
     listener: UnixListener,
     store_root: PathBuf,
     dir: PathBuf,
@@ -221,6 +238,7 @@ impl Source {
         let dir = store.directory(&instance.id);
         register_image(&dir, &retained)?;
         Ok(Self {
+            root_wal: rust_native(),
             listener,
             store_root: store.root.clone(),
             dir,
@@ -265,15 +283,15 @@ impl Source {
                                         .capture_branch_state(&ram)
                                         .map_err(anyhow::Error::msg)?;
                                     crate::util::startup_mark("oci-fork.source.ram.captured");
-                                    let upper = copy_live_tree(
-                                        &self.dir.join("upper"),
-                                        &stage.join("upper"),
+                                    let (upper, work) =
+                                        copy_fork_trees(&self.dir, &stage, self.root_wal)?;
+                                    rebind(
+                                        &mut state,
+                                        &self.dir,
+                                        &stage,
+                                        &self.retained,
+                                        self.root_wal,
                                     )?;
-                                    let work = copy_live_tree(
-                                        &self.dir.join("work"),
-                                        &stage.join("work"),
-                                    )?;
-                                    rebind(&mut state, &self.dir, &stage, &self.retained)?;
                                     Ok((state, extents.unwrap_or_default(), upper, work))
                                 })();
                                 op.map_err(|e| format!("{e:#}"))
@@ -287,6 +305,7 @@ impl Source {
                         );
                         let m = ram.metadata()?;
                         let saved = ForkState {
+                            root_wal: self.root_wal,
                             machine,
                             frozen_root: stage.clone(),
                             extents,
@@ -322,12 +341,59 @@ impl Source {
     }
 }
 
+fn copy_fork_trees(
+    dir: &Path,
+    stage: &Path,
+    root_wal: bool,
+) -> anyhow::Result<(TreeInventory, TreeInventory)> {
+    let upper = stage.join("upper");
+    let work = stage.join("work");
+    if !root_wal {
+        return Ok((
+            copy_live_tree(&dir.join("upper"), &upper)?,
+            copy_live_tree(&dir.join("work"), &work)?,
+        ));
+    }
+    // Replay reconstructs the published upper. Scratch replicas stay with the source.
+    fs::create_dir(&upper)?;
+    fs::create_dir(&work)?;
+    copy_live_tree(&dir.join("work/branch-wal"), &work.join("branch-wal"))?;
+    Ok((
+        crate::environment_snapshot::inventory(&upper)?,
+        crate::environment_snapshot::inventory(&work)?,
+    ))
+}
+
 fn rebind(
     state: &mut MachineSnapshot,
     old: &Path,
     new: &Path,
     image: &ForkLower,
+    root_wal: bool,
 ) -> anyhow::Result<()> {
+    if root_wal {
+        let source = old.join("work/branch-wal");
+        let destination = new.join("work/branch-wal");
+        ensure!(
+            state.rebind_filesystem_copy(
+                "pvisor-wal-stage",
+                &source.join("wal"),
+                &destination.join("wal")
+            )? == 1,
+            "missing WAL stage"
+        );
+        let copies =
+            ["lower-upper", "lower-work"].map(|part| (source.join(part), destination.join(part)));
+        ensure!(
+            state.rebind_filesystem_stage(
+                "pvisor-root-lower",
+                &copies,
+                &[image.root().to_owned()]
+            )? == 1,
+            "missing WAL lower"
+        );
+        return Ok(());
+    }
     let copies = ["upper", "work"].map(|part| (old.join(part), new.join(part)));
     ensure!(
         state.rebind_filesystem_stage("/dev/root", &copies, &[image.root().to_owned()])? == 1,
@@ -661,6 +727,14 @@ impl Store {
         crate::util::startup_mark("oci-fork.client.capture.received");
         let ram = File::from(crate::ram_backing::ipc::receive_fork_fd(&mut stream)?);
         let saved = load(stage.path())?.context("missing captured machine")?;
+        ensure!(
+            saved.root_wal == rust_native(),
+            "fork guest kernel selection changed"
+        );
+        ensure!(
+            !saved.root_wal || (!offload && placements.is_empty() && pool.is_none()),
+            "root WAL live fork does not support offload or managed children"
+        );
         let mut children = Vec::new();
         let mut staged = Vec::new();
         for name in names {

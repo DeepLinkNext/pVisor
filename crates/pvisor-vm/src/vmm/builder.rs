@@ -1090,6 +1090,8 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
             all(target_os = "linux", target_arch = "x86_64")
         ))]
         snapshot_devices_frozen: false,
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        has_root_wal: vm_resources.root_wal.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         raw_kernel_mapping: match &payload {
             #[cfg(not(feature = "tee"))]
@@ -1820,6 +1822,17 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         let memory = restore
             .map_ram(&arch_mem_regions)
             .map_err(StartMicrovmError::GuestMemoryMmap)?;
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        let memory = if let Some(wal) = &vm_resources.root_wal {
+            crate::vmm::ram::map_diagnostic_window(
+                memory,
+                wal.window.clone(),
+                crate::vmm::ram::WAL_WINDOW_SIZE,
+            )
+            .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?
+        } else {
+            memory
+        };
         return Ok((
             memory,
             arch_mem_info,
@@ -2314,6 +2327,14 @@ fn attach_fs_devices(
     // Do not change the transport offer of Linux guests or their snapshots.
     if !resources.rust_native_kernel || resources.vm_config().vcpu_count != Some(1) {
         profile.queue_handoff = crate::env::fs::QueueHandoff::Off;
+    }
+    // Branch restore cannot carry host-local cache entries across runners.
+    if resources.rust_native_kernel && resources.snapshot_profile {
+        profile.lower_data_cache = false;
+        profile.logical_data_cache = false;
+        profile.logical_directory_cache = false;
+        profile.negative_entry_cache = false;
+        profile.readonly_flush_elision = false;
     }
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {

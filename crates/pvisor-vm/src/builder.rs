@@ -350,13 +350,16 @@ impl<B: Backend> Builder<B> {
             os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
             path::Path,
         };
+        let branch = self.resources.snapshot_profile && self.resources.rust_native_kernel;
+        let restoring = branch && self.resources.machine_restore.is_some();
         if !cfg!(pvisor_root_stage_wal_compatible)
             || !self.prefer_root_wal
             || !self.implicit_init
             || !self.resources.rust_native_kernel
-            || self.resources.snapshot_profile
-            || self.resources.machine_restore.is_some()
-            || self.resources.ram_backing.is_some()
+            || (!branch
+                && (self.resources.snapshot_profile
+                    || self.resources.machine_restore.is_some()
+                    || self.resources.ram_backing.is_some()))
             || self.resources.shared_kernel_base.is_some()
             || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
             || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
@@ -474,7 +477,8 @@ impl<B: Backend> Builder<B> {
                 }
             }
         }
-        let image = if cfg!(pvisor_mapped_image_lower)
+        let image = if !branch
+            && cfg!(pvisor_mapped_image_lower)
             && lowers.len() == 1
             && cfg.excluded_paths.is_empty()
         {
@@ -492,19 +496,31 @@ impl<B: Backend> Builder<B> {
         if !crate::root_stage::RootStage::supports_replay(scratch.path())? {
             return Ok(());
         }
-        let baseline = scratch.path().join("wal");
-        fs::create_dir(&baseline)?;
-        fs::create_dir(baseline.join("work"))?;
-        // Seed the guest-visible root with the ordinary overlay's image metadata.
-        drop(pvisor_overlay_core::OverlayCore::new(
-            lowers,
-            baseline.join("upper"),
-            None,
-        )?);
-        let upper = scratch.path().join("lower-upper");
-        let work = scratch.path().join("lower-work");
-        fs::create_dir(&upper)?;
-        fs::create_dir(&work)?;
+        let fork_root = branch.then(|| original_work.join("branch-wal"));
+        let mount = fork_root.as_deref().unwrap_or(scratch.path());
+        let baseline = mount.join("wal");
+        let upper = mount.join("lower-upper");
+        let work = mount.join("lower-work");
+        if !restoring {
+            if branch {
+                fs::create_dir(mount)?;
+            }
+            fs::create_dir(&baseline)?;
+            fs::create_dir(baseline.join("work"))?;
+            drop(pvisor_overlay_core::OverlayCore::new(
+                lowers,
+                baseline.join("upper"),
+                None,
+            )?);
+            fs::create_dir(&upper)?;
+            fs::create_dir(&work)?;
+        } else {
+            for path in [mount, &baseline, &upper, &work] {
+                if !path.symlink_metadata()?.is_dir() {
+                    return Err(io::Error::other("invalid WAL fork mount"));
+                }
+            }
+        }
         let mut lower = self.resources.fs[index].clone();
         lower.fs_id = WAL_LOWER_TAG.into();
         lower.read_only = true;
@@ -526,11 +542,25 @@ impl<B: Backend> Builder<B> {
         let window = Arc::new(crate::vmm::ram::root_wal_window()?);
         window.write_all_at(&crate::root_stage::wal_abi_version().to_le_bytes(), 8)?;
         let mut rng = rand::rngs::OsRng;
-        let baseline_id = rng.try_next_u64().map_err(io::Error::other)?;
-        let generation = rng.try_next_u64().map_err(io::Error::other)?;
-        let stage =
-            crate::root_stage::RootStage::new(scratch, target, baseline_id, generation, mask);
-        stage.write_masks(&window)?;
+        let (baseline_id, generation) = if restoring {
+            crate::root_stage::load_fork_window(mount, &window)?
+        } else {
+            (
+                rng.try_next_u64().map_err(io::Error::other)?,
+                rng.try_next_u64().map_err(io::Error::other)?,
+            )
+        };
+        let stage = crate::root_stage::RootStage::new(
+            scratch,
+            target,
+            baseline_id,
+            generation,
+            mask,
+            fork_root,
+        );
+        if !restoring {
+            stage.write_masks(&window)?;
+        }
 
         self.read_only_filesystem(WAL_STAGE_TAG, &baseline, true)?;
         self.resources.add_fs_device(lower);
@@ -584,8 +614,19 @@ impl<B: Backend> Builder<B> {
             all(target_os = "linux", target_arch = "x86_64")
         )))]
         let snapshot_kernel = false;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.resources.rust_native_kernel
-            && (snapshot_kernel
+            && self.resources.snapshot_profile
+            && ((!restoring && self.resources.ram_backing.is_none())
+                || self.resources.branch_delta.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Rust native live fork requires RAM backing or restore without offload",
+            ));
+        }
+        if self.resources.rust_native_kernel
+            && ((snapshot_kernel && !self.resources.snapshot_profile)
                 || self.resources.kernel_bundle.is_some()
                 || self.resources.external_kernel.is_some()
                 || self.resources.firmware_config.is_some())
@@ -632,7 +673,8 @@ impl<B: Backend> Builder<B> {
             self.prepare_root_stage()?;
         }
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-        if std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|value| value == "1")
+        if ((self.resources.snapshot_profile && self.resources.rust_native_kernel)
+            || std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|value| value == "1"))
             && self.resources.root_wal.is_none()
         {
             let reason = if cfg!(pvisor_root_stage_wal_compatible) {
@@ -1338,10 +1380,14 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
                 "deferred root cannot use snapshot profiles",
             ));
         }
-        if self.resources.rust_native_kernel {
+        if self.resources.rust_native_kernel
+            && !(cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && self.resources.vcpu_config().vcpu_count <= 2
+                && std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "experimental Rust native kernel does not support snapshot/restore",
+                "Rust native snapshot requires Linux x86_64 live fork, 1–2 vCPUs and PVISOR_REQUIRE_ROOT_WAL=1",
             ));
         }
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]

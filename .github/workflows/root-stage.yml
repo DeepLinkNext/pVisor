@@ -10,6 +10,8 @@ on:
       - "pvisor-kernel/**"
       - "tests/hardware/root_stage.py"
       - "tests/hardware/root_wal_barrier.c"
+      - "tests/hardware/root_wal_fork.py"
+      - "tests/root_wal_fork_guest.rs"
       - "tests/root_stage_guest.rs"
       - "tests/root_wal_chaos_guest.rs"
   workflow_dispatch:
@@ -51,6 +53,12 @@ jobs:
       - name: Docker checkpoint, container restart and staged bind isolation
         id: docker
         run: python3 tests/hardware/root_stage.py docker target/debug/pvisor "$RUNNER_TEMP/probe"
+      - name: Rust root WAL live fork and parent recovery
+        run: |
+          rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_wal_fork_guest.rs -o "$RUNNER_TEMP/fork-probe"
+          for cpus in 1 2; do
+            python3 tests/hardware/root_wal_fork.py target/debug/pvisor "$RUNNER_TEMP/fork-probe" --cpus "$cpus"
+          done
       - name: Prepare rootless executor namespaces
         id: namespaces
         if: success() || steps.docker.outcome == 'failure'
