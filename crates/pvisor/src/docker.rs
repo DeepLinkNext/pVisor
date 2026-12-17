@@ -2924,10 +2924,9 @@ fn run_vm<Backing>(
     };
     // Pins must outlive the VMM and its filesystem workers.
     let mut file_shares = Vec::new();
+    // Let the builder select the default kernel after it sees the restore
+    // layout. Even probing embedded_kernel() unpacks and retains the image.
     let mut vm = VmBuilder::new(instance.config.cpus, instance.config.memory_mib)?;
-    if VmPlatform::embedded_kernel().is_none() {
-        vm.set_firmware_path(VmPlatform::resolve_firmware_path(None)?)?;
-    }
     if let Some(directory) = &instance.config.shared_kernel_base {
         vm.shared_kernel_base(directory.clone())?;
     }

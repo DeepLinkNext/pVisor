@@ -287,8 +287,10 @@ to one history inode, forks the source again and removes it. The guest
 verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared
 RAM identity, one shared checkpoint inode, and unchanged history and
-checkpoint digests. Every child must report zero WAL replay bytes on
-restore. The 24 MiB file starts on one shared read-only inode and splits
+checkpoint digests. Startup profiles must show one kernel unpack in the
+cold source. Restored children must report zero WAL replay bytes and skip
+both kernel unpacking and kernel owner copies, including on the second
+fork. The 24 MiB file starts on one shared read-only inode and splits
 one child at a time on first write. An untouched 256 KiB file stays shared
 through writes and sibling removal. Stopped cp must refuse overwriting
 a pinned file and still allow reading it. Use `--children 2` on smaller hosts.

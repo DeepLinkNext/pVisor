@@ -62,6 +62,31 @@ def mappings(binary, root, count, phase):
     return sum(size for _, _, size in rows)
 
 
+def verify_restore_profile(root, count):
+    restored = set()
+    unpacked = []
+    copied = set()
+    for log in (root / "store/instances").glob("*/*.log"):
+        for line in log.read_text(errors="replace").splitlines():
+            if "pvisor-startup-profile " not in line:
+                continue
+            record = json.loads(line.split("pvisor-startup-profile ", 1)[1])
+            if record["stage"] == "root_wal.restore_replay":
+                assert record["bytes"] == 0 and record["outcome"] == "ok", record
+                restored.add(record["pid"])
+            elif record["stage"] == "kernel_unpack":
+                assert record["outcome"] == "ok" and record["bytes"] > 0, record
+                unpacked.append(record["pid"])
+            elif record["stage"] == "kernel_owner_copy":
+                copied.add(record["pid"])
+    assert len(restored) == count, restored
+    # Only the cold source should unpack a kernel, even across repeated forks.
+    assert restored.isdisjoint(unpacked), (restored, unpacked)
+    assert restored.isdisjoint(copied), (restored, copied)
+    assert len(unpacked) == 1, unpacked
+    print(f"restores={count} replay_bytes=0 source_unpacks=1 restore_unpacks=0 restore_copies=0")
+
+
 def shared_file(root, count, name):
     files = list((root / "store/instances").glob(f"*/work/branch-wal/{name}"))
     assert len(files) == count, files
@@ -216,21 +241,15 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         assert frozen < (count + 1) * (2 << 20), frozen
         shared, digest = shared_file(root, count, "window")
         checkpoint = shared_file(root, count, "checkpoint")
-        restored = set()
-        for log in (root / "store/instances").glob("*/*.log"):
-            for line in log.read_text(errors="replace").splitlines():
-                if "root_wal.restore_replay" in line:
-                    record = json.loads(line.split("pvisor-startup-profile ", 1)[1])
-                    assert record["bytes"] == 0 and record["outcome"] == "ok", record
-                    restored.add(record["pid"])
-        assert len(restored) == count, restored
-        print(f"checkpoint_bytes={checkpoint[0]} restores={len(restored)} replay_bytes=0")
+        print(f"checkpoint_bytes={checkpoint[0]}")
+        verify_restore_profile(root, count)
         guest("parent", "set", "99")
         wait("parent", "99:99:71")
         assert guest("parent", "check") == "99"
         published([42] * count + [99])
         run("container", "branch", "parent", "--names", "later")
         assert guest("later", "check") == "99"
+        verify_restore_profile(root, count + 1)
         run("stop", "later")
         (root / "replacement").write_bytes(b"must stay private")
         run("cp", "replacement", "later:/seed", reject="use running cp")
