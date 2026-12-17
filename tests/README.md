@@ -270,7 +270,7 @@ It checks that two writers exceed the transient queue while that barrier is
 blocked, then checks the old prefix, ordered appends, transfer and barrier
 errors, retry, and VMM termination. With the outstanding budget exhausted,
 an unrelated metadata read must complete and a second writer blocked on
-reservation ownership must exit on SIGKILL before the host releases the barrier.
+WAL admission must exit on SIGKILL before the host releases the barrier.
 A failed transfer of a short final segment must preserve the published file
 until a successful retry appends the exact suffix once.
 This does not simulate storage power loss.

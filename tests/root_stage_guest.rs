@@ -1007,7 +1007,8 @@ fn main() -> io::Result<()> {
             let mut file = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
             io::stdout().write_all(&[1])?;
             io::stdout().flush()?;
-            return file.write_all(&[1]);
+            // Match the blocked writer so residual credit cannot admit a shorter write.
+            return file.write_all(&[1; 65536]);
         }
         Some("wal-sync-child") => return fs::File::open("/wal-barrier")?.sync_all(),
         Some("wal-pipeline") => {
