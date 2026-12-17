@@ -228,6 +228,12 @@ Exec handlers never call waitpid themselves. Main exit stops new admissions,
 terminates remaining guest processes and reaps them before the existing final
 virtio-fs synchronization and exit report. Process groups created by the launcher
 are cleaned up when their leader exits, including exec groups.
+After the main status and ECHILD have both been observed, the supervisor
+answers a late SIGKILL stop request with `Value("workload_reaped")`.
+For the WAL root only, PID 1 retries a timed-out final syncfs once on the same
+descriptor so the journal can consume a late barrier reply. A second timeout,
+other writeback errors and a failed pinned WAL sync still fail completion.
+Only the existing exit report carries the result.
 
 ## Optional control adapter
 

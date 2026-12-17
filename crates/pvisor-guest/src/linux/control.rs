@@ -180,6 +180,14 @@ fn serve(
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
         Request::Stop { signal } => {
+            if signal == libc::SIGKILL && processes.reaped() {
+                return GuestFrameWrite::write_frame(
+                    &mut stream,
+                    &Reply::Value {
+                        value: "workload_reaped".into(),
+                    },
+                );
+            }
             processes.signal(pid, signal)?;
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
@@ -743,6 +751,33 @@ fn serial_loop(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[rstest::rstest]
+    #[case::late_kill(libc::SIGKILL, true)]
+    #[case::late_term(libc::SIGTERM, false)]
+    fn stop_after_reap(#[case] signal: i32, #[case] acknowledge: bool) {
+        let processes = Processes::default();
+        let config = GuestConfig {
+            argv: vec!["/bin/true".into()],
+            cwd: "/".into(),
+            ..Default::default()
+        };
+        let process = processes.spawn(&config, false).unwrap().process;
+        let pid = process.id();
+        assert_eq!(processes.supervise(process).unwrap(), 0);
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        GuestFrameWrite::write_frame(&mut host, &Request::Stop { signal }).unwrap();
+        let result = serve(guest, &config, &processes, pid, &Arc::new(Mutex::new(None)));
+        if acknowledge {
+            result.unwrap();
+            assert!(matches!(
+                GuestFrameRead::read_frame::<Reply>(&mut host).unwrap(),
+                Reply::Value { value } if value == "workload_reaped"
+            ));
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+    }
 
     #[test]
     fn serial_request_id_replay_closes_the_connection_before_readmission() {

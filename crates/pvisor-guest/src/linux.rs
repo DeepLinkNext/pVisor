@@ -976,7 +976,7 @@ pub fn main() {
             125
         }
     };
-    if let Err(error) = sync_writeback_mounts() {
+    if let Err(error) = sync_writeback_mounts(wal_root.is_some()) {
         eprintln!("guest writeback failed: {error}");
         code = 125;
     }
@@ -1013,15 +1013,26 @@ pub fn main() {
     }
 }
 
-fn sync_writeback_mounts() -> io::Result<()> {
+fn sync_mount(wal: bool, mut sync: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    match sync() {
+        // The WAL keeps a timed-out barrier pinned until its reply is consumed.
+        Err(error) if wal && error.raw_os_error() == Some(libc::ETIMEDOUT) => sync(),
+        result => result,
+    }
+}
+
+fn sync_writeback_mounts(wal: bool) -> io::Result<()> {
     let mut mounts = Vec::new();
     File::open("/proc/self/mounts")?
         .take((1 << 20) + 1)
         .read_to_end(&mut mounts)?;
     let mut failed = None;
     for path in crate::mounts::writeback_mounts(&mounts)? {
-        let result =
-            File::open(&path).and_then(|file| check(unsafe { libc::syncfs(file.as_raw_fd()) }));
+        let result = File::open(&path).and_then(|file| {
+            sync_mount(wal && path == Path::new("/"), || {
+                check(unsafe { libc::syncfs(file.as_raw_fd()) })
+            })
+        });
         if let Err(error) = result {
             failed.get_or_insert_with(|| io::Error::other(format!("{}: {error}", path.display())));
         }
@@ -1032,6 +1043,35 @@ fn sync_writeback_mounts() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::late_ack(true, libc::ETIMEDOUT, 0, 2, 0)]
+    #[case::stalled(true, libc::ETIMEDOUT, libc::ETIMEDOUT, 2, libc::ETIMEDOUT)]
+    #[case::late_error(true, libc::ETIMEDOUT, libc::EIO, 2, libc::EIO)]
+    #[case::write_error(true, libc::EIO, 0, 1, libc::EIO)]
+    #[case::other_mount(false, libc::ETIMEDOUT, 0, 1, libc::ETIMEDOUT)]
+    fn wal_final_barrier(
+        #[case] wal: bool,
+        #[case] first: i32,
+        #[case] second: i32,
+        #[case] expected_calls: usize,
+        #[case] expected_errno: i32,
+    ) {
+        let mut calls = 0;
+        let result = sync_mount(wal, || {
+            let errno = [first, second][calls];
+            calls += 1;
+            match errno {
+                0 => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(errno)),
+            }
+        });
+        assert_eq!(calls, expected_calls);
+        assert_eq!(
+            result.err().and_then(|e| e.raw_os_error()).unwrap_or(0),
+            expected_errno
+        );
+    }
 
     #[test]
     fn standard_stream_aliases_are_process_relative_and_idempotent() {

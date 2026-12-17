@@ -705,8 +705,11 @@ Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
 worker. If a SYNCFS caller times out or receives SIGKILL, the journal retains
 the submitted barrier and its fixed cursor. A later sync waits for the same
 reply before advancing the cursor. No credit is granted on timeout or failure.
-An unconfirmed data transfer still stalls the generation and retains its DMA
-buffers. Unpublished WAL is not crash-recoverable.
+An unconfirmed append keeps the immutable front segment charged and its
+request pinned. A later sync resumes the same wait before any suffix transfer.
+A read DMA timeout still stalls the generation. SIGKILL interrupts the
+wait without freeing queue-owned buffers. An outstanding release hint blocks
+further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
 WAL ABI 6 adds block release hints to ABI 5, retaining timestamps, symlink ownership and compound
 rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
@@ -744,7 +747,7 @@ length continues to grow. Use allocated blocks for its physical footprint.
 `PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
 bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
-A stalled WAL data transfer fails the generation with `ETIMEDOUT`. A slow
+A stalled append returns `ETIMEDOUT` without advancing the staged end. A slow
 barrier retains its request until the completion is known.
 
 Pipes and Unix stream and sequenced-packet sockets use individual pages for
@@ -873,6 +876,13 @@ When both the thread and process pending queues are empty, the return path
 skips locking the process signal dispositions. It still converts internal
 restart errors and restores temporary signal masks. A nonempty queue uses
 the normal locked selection path, even if its signals are masked or ignored.
+Process-group and all-process SIGKILL broadcasts exclude concurrent forks
+from escaping the signal. A caller already targeted by the broadcast fails
+child publication with EAGAIN, returning any reserved pidfd slot. Build
+[the race probe](tests/kill_fork.c) with `cc -O2 -static` and run it in a
+two-vCPU guest with a PID 1 reaper. Each of the 100 trials requires pipe
+EOF after the first group kill, before reaping the leader.
+
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
 interrupted versus restarted pipe reads, and concurrent process- and
 thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).

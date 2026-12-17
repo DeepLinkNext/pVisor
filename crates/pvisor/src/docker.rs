@@ -1726,16 +1726,25 @@ impl Store {
             std::thread::sleep(Duration::from_millis(20));
         }
         if self.generation_active(&instance)? {
-            // Let PID 1 reap the workload and checkpoint before tearing down its VM.
             let grace = Duration::from_secs(2);
-            let deadline = Instant::now() + grace;
+            let mut deadline = Instant::now() + grace;
             let mut control = self.connect(&instance).ok();
             if let Some(stream) = &mut control {
                 stream.set_write_timeout(Some(grace))?;
                 let kill = Request::Stop {
                     signal: libc::SIGKILL,
                 };
-                let _ = GuestFrameWrite::write_frame(stream, &kill);
+                if GuestFrameWrite::write_frame(stream, &kill).is_ok()
+                    && !timeout.is_zero()
+                    && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                    && !remaining.is_zero()
+                    && stream.set_read_timeout(Some(remaining)).is_ok()
+                    && let Ok(reply) = GuestFrameRead::read_frame::<Reply>(stream)
+                    && workload_reaped(&reply)
+                {
+                    // Allow a WAL barrier and its retry. Only the owner can confirm exit.
+                    deadline = Instant::now() + Duration::from_secs(60);
+                }
             }
             while self.generation_active(&instance)? && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
@@ -3233,9 +3242,23 @@ pub use pvisor_guest::api::{
     Reply as GuestReply, Request as GuestRequest, StdinFrame as GuestStdin,
 };
 
+fn workload_reaped(reply: &Reply) -> bool {
+    matches!(reply, Reply::Value { value } if value == "workload_reaped")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::reaped(Reply::Value { value: "workload_reaped".into() }, true)]
+    #[case::unknown(Reply::Value { value: "unknown".into() }, false)]
+    #[case::signalled(Reply::Ready, false)]
+    #[case::exec_exit(Reply::Exit { code: 0 }, false)]
+    #[case::error(Reply::Error { message: "failed".into() }, false)]
+    fn stop_requires_explicit_reaping(#[case] reply: Reply, #[case] expected: bool) {
+        assert_eq!(workload_reaped(&reply), expected);
+    }
 
     #[test]
     fn startup_diagnostic_excludes_previous_generations_without_truncating_logs() {
