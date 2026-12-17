@@ -6,6 +6,9 @@ include!("root_stage/replay.rs");
 #[path = "root_stage/batch.rs"]
 mod batch;
 use batch::Replica;
+#[path = "root_stage/barrier.rs"]
+mod barrier;
+use barrier::Barrier;
 use std::{
     os::fd::AsRawFd,
     sync::{Arc, mpsc},
@@ -50,6 +53,7 @@ struct Publication {
     end: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
+    pending: Option<Barrier>,
     ready: Option<Replica>,
     recovery: Option<Replica>,
     refresh: Option<mpsc::Receiver<io::Result<Replica>>>,
@@ -188,14 +192,14 @@ impl RootStage {
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
-        self.commit_batch_with_barrier(window, staged_end, sync_volume)
+        self.commit_batch_with_barrier(window, staged_end, Barrier::finish)
     }
 
     fn commit_batch_with_barrier(
         &self,
         window: &Arc<File>,
         staged_end: u64,
-        barrier: impl FnOnce(&File) -> io::Result<()>,
+        barrier: impl FnOnce(&Barrier) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end)?;
@@ -205,16 +209,15 @@ impl RootStage {
         if self.synced() == end as u64 {
             return Ok(());
         }
-        // The parent survives the exchange and any permission changes on the upper.
-        let parent = self
-            .target
-            .parent()
-            .ok_or_else(|| invalid("root WAL target has no parent"))?;
-        let volume = File::open(parent)?;
         if last.end != end {
             self.publish(&mut last, window, end)?;
         }
-        barrier(&volume)?;
+        barrier(
+            last.pending
+                .as_ref()
+                .ok_or_else(|| invalid("missing WAL barrier"))?,
+        )?;
+        last.pending = None;
         self.synced
             .store(end as u64, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -281,10 +284,18 @@ impl RootStage {
         let result = window
             .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
             .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
-            .and_then(|()| exchange(&candidate.upper(), &self.target));
-        if let Err(err) = result {
-            mapped.truncate(old_len);
-            return Err(err);
+            .and_then(|()| {
+                let upper = candidate.upper();
+                let barrier = Barrier::prepare(&upper, &self.target)?;
+                exchange(&upper, &self.target)?;
+                Ok(barrier)
+            });
+        match result {
+            Ok(barrier) => last.pending = Some(barrier),
+            Err(err) => {
+                mapped.truncate(old_len);
+                return Err(err);
+            }
         }
         last.end = end;
         let retired_slot = candidate.upper();

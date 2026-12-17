@@ -35,6 +35,8 @@ fn drain_event(event: &EventFd) {
 fn heavy(opcode: u32) -> bool {
     matches!(opcode, x if x == Opcode::Read as u32 || x == Opcode::Write as u32
         || x == Opcode::Fsync as u32 || x == Opcode::Fsyncdir as u32
+        || x == Opcode::Syncfs as u32 || x == Opcode::WalAppend as u32
+        || x == Opcode::WalRead as u32
         || x == Opcode::Open as u32 || x == Opcode::Create as u32
         || x == Opcode::Setattr as u32 || x == Opcode::Rename as u32
         || x == Opcode::Rename2 as u32 || x == Opcode::Unlink as u32
@@ -963,6 +965,9 @@ mod tests {
     #[case::no_thief(false, Opcode::Read, false)]
     #[case::metadata(true, Opcode::Getattr, false)]
     #[case::heavy(true, Opcode::Read, true)]
+    #[case::syncfs(true, Opcode::Syncfs, true)]
+    #[case::wal_append(true, Opcode::WalAppend, true)]
+    #[case::wal_read(true, Opcode::WalRead, true)]
     fn rescue_only_runs_with_a_candidate_and_a_thief(
         #[case] second_ready: bool,
         #[case] op: Opcode,
@@ -998,13 +1003,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blocked_owner_backlog_is_stolen_and_completed_on_its_original_ring() {
+    #[rstest::rstest]
+    #[case::read(Opcode::Read)]
+    #[case::barrier(Opcode::Syncfs)]
+    #[case::reclaim(Opcode::WalAppend)]
+    fn blocked_owner_backlog_is_stolen_and_completed_on_its_original_ring(#[case] op: Opcode) {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let high = VirtQueue::new(GuestAddress(0), &mem, 8);
         let first = VirtQueue::new(GuestAddress(0x400), &mem, 8);
         let second = VirtQueue::new(GuestAddress(0x800), &mem, 8);
-        fill(&first, &mem, 0x4000, &[Opcode::Read, Opcode::Getattr]);
+        fill(&first, &mem, 0x4000, &[op, Opcode::Getattr]);
         fill(&high, &mem, 0x6000, &[Opcode::Forget]);
         let gate = crate::devices::virtio::memory_gate::register(&mem);
         let runtime = runtime(

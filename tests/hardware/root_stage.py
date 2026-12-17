@@ -147,6 +147,7 @@ def pipeline(root, binary):
             PVISOR_REQUIRE_ROOT_WAL="1",
             PVISOR_VM_FS_WORKERS="2",
             TEST_WAL_APPEND_FAULT=str(fault),
+            TEST_WAL_STAGE=str(stage),
         )
         args = [
             binary,
@@ -180,7 +181,9 @@ def pipeline(root, binary):
                     time.sleep(0.005)
 
             try:
-                wait_for((stage / "entered").exists)
+                entered = stage / "entered"
+                wait_for(lambda: entered.exists() and entered.stat().st_size == 1)
+                print(f"{action} barrier: {entered.read_text()}")
                 assert (upper / "wal-barrier").read_bytes() == b"source"
                 assert (upper / ".wh.rename-source").is_file()
                 if action == "transfer":

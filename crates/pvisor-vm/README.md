@@ -68,6 +68,18 @@ Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日�
 Root WAL ABI 6 uses boot-local, monotonically increasing logical offsets.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.
+On Linux EXT, XFS, Btrfs and tmpfs, the host syncs the private upper's
+regular files and directories bottom-up before exchange, then syncs the
+moved upper and both exchange parents. Batches hold up to 256 pending descriptors.
+Groups of at least four regular files first request writeback. At most 16 fsync
+calls run concurrently per publication, with a join between directory levels.
+Every file requires an explicit fsync before its parent and the exchange.
+A failed pre-exchange sync leaves the prior upper in place. A post-exchange retry reuses pinned directories.
+Unknown filesystems, unopenable permission-restricted entries, symlinks,
+unknown types and trees deeper than 64 levels use the volume barrier.
+Other platforms keep the volume barrier. SYNCFS and WAL requests participate
+in the same delayed queue rescue as FSYNC on multiqueue devices.
+
 Private data frames are validated in sequence and remain available for guest
 refaults without becoming host names.
 
