@@ -640,6 +640,7 @@ mod tests {
             parent.end,
             Sha256::new(),
             Sha256::digest(digest).into(),
+            None,
         )?;
         let mut replica = cp.materialize(template)?;
         let sibling = cp.materialize(template)?;

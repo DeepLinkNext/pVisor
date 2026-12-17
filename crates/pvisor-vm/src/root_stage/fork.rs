@@ -114,7 +114,12 @@ impl RootStage {
             .filter(|r| r.end == end)
             .ok_or_else(|| invalid("stale WAL checkpoint"))?;
         let header = self.header(window)?;
-        if header[IDS as usize + WAL_HEADER_SIZE..][..last.mapped.len()] != last.mapped[..] {
+        let prefix = &header[IDS as usize + WAL_HEADER_SIZE..][..end.min(WAL_MAPPED_PAYLOAD)];
+        let unchanged = match self.template.checkpoint.get().and_then(|c| c.mapped_digest) {
+            Some(digest) => <[u8; 32]>::from(Sha256::digest(prefix)) == digest,
+            None => prefix == last.mapped.as_slice(),
+        };
+        if !unchanged {
             return Err(invalid("accepted WAL prefix changed"));
         }
         let tmp = tempfile::NamedTempFile::new_in(root)?;
@@ -176,9 +181,20 @@ impl RootStage {
             hash.update(&buf[..n]);
             at += n as u64;
         }
-        // Release verification buffers before restore allocates the long-lived WAL prefix.
+        // Keep a capture-time integrity check even when replay no longer
+        // needs a private copy. Exclude the mutable ABI header and padding.
+        let mapped_digest = (end >= WAL_MAPPED_PAYLOAD as u64).then(|| {
+            let payload = &header[IDS as usize + WAL_HEADER_SIZE..][..WAL_MAPPED_PAYLOAD];
+            Sha256::digest(payload).into()
+        });
         drop((header, stored, buf));
-        let checkpoint = batch::Checkpoint::open(self.fork_root()?, end as usize, hash, expected)?;
+        let checkpoint = batch::Checkpoint::open(
+            self.fork_root()?,
+            end as usize,
+            hash,
+            expected,
+            mapped_digest,
+        )?;
         let mut restore = crate::startup_profile::Span::new("root_wal.restore_replay", "runner");
         let replay = &self.template.replay_bytes;
         self.template

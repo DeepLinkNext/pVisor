@@ -53,6 +53,8 @@ enum Leaf {
 }
 
 pub(in crate::root_stage) struct Checkpoint {
+    // Local to this restore. The serialized checkpoint format stays unchanged.
+    pub(in crate::root_stage) mapped_digest: Option<[u8; 32]>,
     file: File,
     index: Index,
     data_len: u64,
@@ -471,6 +473,7 @@ impl Checkpoint {
         end: usize,
         mut binding: Sha256,
         expected: [u8; 32],
+        mapped_digest: Option<[u8; 32]>,
     ) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
@@ -551,6 +554,7 @@ impl Checkpoint {
             }
         }
         Ok(Self {
+            mapped_digest,
             shared,
             file,
             index,

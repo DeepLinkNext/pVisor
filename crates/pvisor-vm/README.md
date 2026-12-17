@@ -99,7 +99,13 @@ Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,
 restore. It excludes digest verification and checkpoint file copies.
 
 Each VM keeps the ABI header and 1 MiB mapped payload in its own memfd.
-The remainder is sparse up to the inherited end. Append offsets stay
+When a verified restore checkpoint covers the entire payload, every replica
+starts replay at or beyond its end. The host retains a SHA-256 digest of
+the payload for capture-time integrity checks and skips the separate
+publication copy. Ordinary sources and shorter checkpoints keep the byte
+copy, even if later appends fill the window. The digest is local to the
+restored process and does not change the checkpoint format.
+The remainder of the memfd is sparse up to the inherited end. Append offsets stay
 monotonic. Refaults and replay can read across the shared/private boundary.
 Reclaim hints never punch the shared file, whose lifetime follows its links
 and open descriptors. Each new capture streams the full history again.

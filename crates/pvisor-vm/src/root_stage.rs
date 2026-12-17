@@ -306,11 +306,17 @@ impl RootStage {
                 None => Replica::new(&self.template)?,
             },
         };
-        // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
+        // All replicas start at the checkpoint cursor. A fully covered window
+        // is behind every replay, including refresh and recovery.
+        let checkpoint = self.template.checkpoint.get();
+        let size = if checkpoint.is_some_and(|c| c.mapped_digest.is_some()) {
+            0
+        } else {
+            end.min(WAL_MAPPED_PAYLOAD)
+        };
         let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
         let old_len = mapped.len();
-        let size = end.min(WAL_MAPPED_PAYLOAD);
         mapped.resize(size, 0);
         let result = window
             .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
@@ -324,13 +330,7 @@ impl RootStage {
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
         // A restored VM can defer its second private tree until its first mutation.
-        if retired.is_none()
-            && self
-                .template
-                .checkpoint
-                .get()
-                .is_some_and(|c| c.end() == end)
-        {
+        if retired.is_none() && checkpoint.is_some_and(|c| c.end() == end) {
             return Ok(());
         }
         let template = Arc::clone(&self.template);
@@ -484,6 +484,91 @@ mod tests {
         file.set_len(WAL_WINDOW_SIZE as u64)?;
         let digest = stage.freeze_spool(&file, mapped)?;
         assert_eq!(stage.freeze_spool(&file, mapped)?, digest);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::short(WAL_MAPPED_PAYLOAD - 1)]
+    #[case::exact(WAL_MAPPED_PAYLOAD)]
+    #[case::tail(WAL_MAPPED_PAYLOAD + 1)]
+    fn checkpoint_coverage_controls_prefix_retention(#[case] cut: usize) -> io::Result<()> {
+        let (_temp, parent, mut writer) = root_fixture(true)?;
+        let mut bytes = Vec::new();
+        let mut append = |bytes: &mut Vec<u8>, size| {
+            writer
+                .commit_stream(
+                    Operation::PrivateData {
+                        data: vec![42; size],
+                    },
+                    |frame| {
+                        bytes.extend_from_slice(frame);
+                        Ok::<(), model::wire::WireError>(())
+                    },
+                )
+                .unwrap();
+        };
+        append(&mut bytes, model::CHUNK_BYTES);
+        let overhead = bytes.len() - model::CHUNK_BYTES;
+        while cut - bytes.len() > model::CHUNK_BYTES + overhead {
+            append(&mut bytes, model::CHUNK_BYTES);
+        }
+        let remaining = cut - bytes.len() - overhead;
+        append(&mut bytes, remaining);
+        assert_eq!(bytes.len(), cut);
+        let write = |file: &File, bytes: &[u8]| -> io::Result<u64> {
+            let mapped = bytes.len().min(WAL_MAPPED_PAYLOAD);
+            file.write_all_at(&bytes[..mapped], WAL_HEADER_SIZE as u64)?;
+            file.write_all_at(&bytes[mapped..], WAL_WINDOW_SIZE as u64)?;
+            file.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
+            Ok(bytes.len().max(WAL_MAPPED_PAYLOAD) as u64)
+        };
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let staged = write(&window, &bytes)?;
+        parent.commit_batch_with_barrier(&window, staged, |_| Ok(()))?;
+        let digest = parent.freeze_spool(&window, staged)?;
+        assert_eq!(
+            parent.cursor.lock().unwrap().mapped.len(),
+            cut.min(WAL_MAPPED_PAYLOAD)
+        );
+
+        let (_dest, child, _) = root_fixture(true)?;
+        let dst = child.template.scratch.path();
+        for name in ["window", "checkpoint"] {
+            fs::hard_link(parent.template.scratch.path().join(name), dst.join(name))?;
+        }
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(dst, &private)?;
+        child.restore_spool(&private, digest)?;
+        let check_prefix = |end: usize| {
+            let last = child.cursor.lock().unwrap();
+            if cut >= WAL_MAPPED_PAYLOAD {
+                assert_eq!(last.mapped.capacity(), 0);
+            } else {
+                assert_eq!(last.mapped.len(), end.min(WAL_MAPPED_PAYLOAD));
+            }
+        };
+        check_prefix(cut);
+        append(&mut bytes, 512);
+        let staged = write(&private, &bytes)?;
+        assert!(
+            child
+                .commit_batch_with_barrier(&private, staged, |_| Err(io::Error::other("barrier")))
+                .is_err()
+        );
+        assert_eq!(child.synced(), cut as u64);
+        child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
+        check_prefix(bytes.len());
+        let offset = (WAL_HEADER_SIZE + WAL_MAPPED_PAYLOAD - 1) as u64;
+        private.write_all_at(&[bytes[WAL_MAPPED_PAYLOAD - 1] ^ 1], offset)?;
+        let err = child.freeze_spool(&private, staged).unwrap_err();
+        assert_eq!(err.to_string(), "accepted WAL prefix changed");
+        private.write_all_at(&[bytes[WAL_MAPPED_PAYLOAD - 1]], offset)?;
+        child.freeze_spool(&private, staged)?;
+        check_prefix(bytes.len());
+        child.cleanup();
+        parent.cleanup();
         Ok(())
     }
 
