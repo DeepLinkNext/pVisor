@@ -225,6 +225,17 @@ impl Stream {
         }
     }
 
+    // Claim only the tail sealed by this sync. A worker already staging
+    // earlier data keeps exclusive ownership of the queue.
+    fn seal_for_sync(&mut self) -> bool {
+        let inline = !self.transferring && self.pending.is_empty() && !self.tail.is_empty();
+        self.seal();
+        if inline {
+            self.transferring = true;
+        }
+        inline
+    }
+
     fn publication_ready(&self, end: usize) -> Option<Result<()>> {
         if end <= self.acknowledged {
             Some(Ok(()))
@@ -274,14 +285,10 @@ impl Journal {
             return Ok(None);
         };
         let exclusive = self.write_reservation.lock();
-        let mut s = self.wait_for(|| {
-            let s = self.stream.lock();
-            if s.has_space(space) {
-                Some(Ok(s))
-            } else {
-                s.transfer_error.map(Err)
-            }
-        })?;
+        // A slow checkpoint must not block unrelated lookups behind the
+        // stage lock. Other producers can still consume WAL budget before
+        // append, so each frame rechecks admission under that lock.
+        let mut s = self.acquire_frame(space.bytes, space)?;
         s.reserved = space;
         Ok(Some(WriteReservation {
             journal: self,
@@ -353,11 +360,16 @@ impl Journal {
     pub(super) fn sync(self: &Arc<Self>) -> Result<()> {
         let mut s = self.stream.lock();
         let end = s.end;
-        s.seal();
+        let inline = s.seal_for_sync();
         s.submissions = s.submissions.wrapping_add(1);
         s.transfer_error = None;
-        self.start(&mut s);
+        if !inline {
+            self.start(&mut s);
+        }
         drop(s);
+        if inline {
+            self.run(Some(end));
+        }
 
         // The caller owns the barrier, leaving the work queue free to stage
         // later segments even on a single vCPU. Only one cursor may be in flight.
@@ -448,10 +460,10 @@ impl Journal {
         }
         s.transferring = true;
         let journal = self.clone();
-        work_queue::submit_work_func(move || journal.run(), WorkPriority::Normal);
+        work_queue::submit_work_func(move || journal.run(None), WorkPriority::Normal);
     }
 
-    fn run(self: &Arc<Self>) {
+    fn run(self: &Arc<Self>, sync_end: Option<usize>) {
         loop {
             let (offset, bytes, submission) = {
                 let mut s = self.stream.lock();
@@ -491,6 +503,15 @@ impl Journal {
                 }
                 Err(err) if s.submissions == submission => s.transfer_error = Some(err),
                 Err(_) => {}
+            }
+            if let Some(end) = sync_end {
+                debug_assert!(s.released <= end);
+                // Leave concurrent suffixes and raced retries to the worker.
+                s.transferring = false;
+                self.start(&mut s);
+                drop(s);
+                self.progress.wake_all();
+                return;
             }
             drop(s);
             self.progress.wake_all();
@@ -714,6 +735,23 @@ mod reservation_tests {
             s.dead_blocks(first + 2).collect::<Vec<_>>(),
             vec![first + 3]
         );
+    }
+
+    #[ktest]
+    fn only_an_idle_sync_claims_a_single_tail() {
+        let mut s = Stream::default();
+        assert!(!s.seal_for_sync());
+        s.tail.push(1);
+        assert!(s.seal_for_sync());
+        assert!(s.transferring);
+        s.tail.push(2);
+        assert!(!s.seal_for_sync());
+        s.transferring = false;
+        s.tail.push(3);
+        assert!(!s.seal_for_sync());
+        assert_eq!(s.pending.len(), 3);
+        assert_eq!(s.acknowledged, 0);
+        assert_eq!(s.released, 0);
     }
 
     #[ktest]

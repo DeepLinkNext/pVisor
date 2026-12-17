@@ -268,7 +268,11 @@ target/debug/examples/vm_api_case target/root-stage-probe`. The runner compiles
 a test-only `LD_PRELOAD` shim to hold the first marked directory or volume barrier after exchange.
 It checks that two writers exceed the transient queue while that barrier is
 blocked, then checks the old prefix, ordered appends, transfer and barrier
-errors, retry, and VMM termination. This does not simulate storage power loss.
+errors, retry, and VMM termination. With the outstanding budget exhausted,
+an unrelated metadata read must complete before the host releases the barrier.
+A failed transfer of a short final segment must preserve the published file
+until a successful retry appends the exact suffix once.
+This does not simulate storage power loss.
 
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):

@@ -197,6 +197,27 @@ fn wal_pipeline(action: &str) -> io::Result<()> {
         println!("WAL_PIPELINE_OK");
         return Ok(());
     }
+    if action == "tail" {
+        let mut file = fs::File::create_new("/tail")?;
+        for _ in 0..32 {
+            file.write_all(&[1; 65536])?;
+        }
+        file.sync_all()?;
+        println!("WAL_TAIL_READY");
+        io::stdout().flush()?;
+        wait_for("/readonly/go")?;
+        file.write_all(b"last")?;
+        assert_eq!(file.sync_all().unwrap_err().raw_os_error(), Some(5));
+        println!("WAL_TAIL_FAILED");
+        io::stdout().flush()?;
+        wait_for("/readonly/retry")?;
+        file.sync_all()?;
+        println!("WAL_PIPELINE_OK");
+        return Ok(());
+    }
+    if action == "budget" {
+        return wal_budget();
+    }
     let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
     wait_for("/readonly/go")?;
     if action == "transfer" {
@@ -262,6 +283,40 @@ fn wal_pipeline(action: &str) -> io::Result<()> {
         result?;
     }
     second?;
+    println!("WAL_PIPELINE_OK");
+    Ok(())
+}
+
+fn wal_budget() -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+
+    let reader = fs::File::open("/wal-barrier")?;
+    let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
+    wait_for("/readonly/go")?;
+    let writer = thread::spawn(|| -> io::Result<()> {
+        let file = fs::File::create_new("/budget")?;
+        // Reuse one extent. Framing pushes the stream past 256 MiB.
+        for i in 1..=4096 {
+            file.write_all_at(&[0x5a; 65536], 0)?;
+            WRITES.store(i, Ordering::Release);
+        }
+        file.sync_all()
+    });
+    loop {
+        let n = WRITES.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(300));
+        if n >= 4000 && n == WRITES.load(Ordering::Acquire) {
+            assert!(n < 4096 && !writer.is_finished());
+            break;
+        }
+    }
+    assert_eq!(reader.metadata()?.len(), 6);
+    assert!(!first.is_finished());
+    println!("WAL_STAGED budget");
+    io::stdout().flush()?;
+    first.join().unwrap()?;
+    writer.join().unwrap()?;
     println!("WAL_PIPELINE_OK");
     Ok(())
 }

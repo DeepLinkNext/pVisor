@@ -133,6 +133,8 @@ def pipeline(root, binary):
         (4, "stop"),
         (2, "kill"),
         (2, "late"),
+        (2, "budget"),
+        (2, "tail"),
     ]:
         stage, control = root / f"stage-{action}", root / f"control-{action}"
         stage.mkdir()
@@ -186,6 +188,20 @@ def pipeline(root, binary):
                 print(f"{action} barrier: {entered.read_text()}")
                 assert (upper / "wal-barrier").read_bytes() == b"source"
                 assert (upper / ".wh.rename-source").is_file()
+                if action == "tail":
+                    (stage / "release").touch()
+                    wait_for(lambda: "WAL_TAIL_READY" in output.read_text())
+                    assert (upper / "tail").stat().st_size == 2 << 20
+                    fault.touch()
+                    (control / "go").touch()
+                    wait_for(lambda: "WAL_TAIL_FAILED" in output.read_text())
+                    assert (upper / "tail").stat().st_size == 2 << 20
+                    fault.unlink()
+                    (control / "retry").touch()
+                    assert proc.wait(timeout=30) == 0, output.read_text()
+                    assert "WAL_PIPELINE_OK" in output.read_text()
+                    assert (upper / "tail").read_bytes() == b"\x01" * (2 << 20) + b"last"
+                    continue
                 if action == "transfer":
                     fault.touch()
                 (control / "go").touch()
@@ -197,7 +213,8 @@ def pipeline(root, binary):
                     )
                     assert not (upper / "later").exists()
                 else:
-                    wait_for(lambda: marker in output.read_text())
+                    wait_for(lambda: marker in output.read_text(), 20 if action == "budget" else 10)
+                assert not (upper / "budget").exists()
                 assert not (upper / "append").exists()
                 assert not (upper / "private-0").exists()
                 assert not (upper / "backpressure").exists()
@@ -223,6 +240,9 @@ def pipeline(root, binary):
             assert (upper / "later").read_bytes() == b"next"
             assert (upper / "wal-barrier").read_bytes() == b"source"
             print(f"resumed WAL after {action}")
+            continue
+        if action == "budget":
+            assert (upper / "budget").read_bytes() == b"\x5a" * 65536
             continue
         if action == "transfer":
             accepted = int(output.read_text().split("WAL_BACKPRESSURE ")[1].split()[0])

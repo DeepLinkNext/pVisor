@@ -683,8 +683,12 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the stage and reservation locks.
 
-Each sync seals a complete frame prefix. A single background worker stages
-segments in order; a sync caller publishes only after its prefix has arrived.
+Each sync seals a complete frame prefix. When the queue is idle, the caller
+stages its own final segment (at most 64 KiB) before publication. It uses the
+same bounded DMA wait as the transfer worker. A fatal signal may have to wait
+for this transfer to finish or time out. The background worker owns backlogs,
+concurrent suffixes and retries. Only one transfer runs at a time and a sync
+caller publishes only after its prefix has arrived.
 Only one caller can advance the shared cursor and wait for the host barrier at
 a time. Later transfers neither move that cursor nor acknowledge a sync.
 WAL `SYNCFS` uses request lane 0, separate from root `WAL_APPEND` and `WAL_READ`
@@ -723,9 +727,11 @@ checkpoint. If that prefix was insufficient, they synchronously checkpoint
 the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
-Data writes up to 256 KiB wait for transient WAL space before taking the
-stage lock. Reserving space does not add bytes to a checkpoint. Larger
-writes still wait for space under the stage lock to keep syscall ordering.
+Data writes up to 256 KiB check the framed write budget and wait for transient
+queue space before taking the stage lock. Only queue space is reserved.
+Each frame rechecks the outstanding budget under the lock because other
+producers can consume credit in between. Larger writes still wait for space
+under the stage lock to keep syscall ordering.
 
 After a further 64 MiB of successful checkpoints the guest scans complete
 64 KiB spool blocks. It pins both ends of each file edit before append and
