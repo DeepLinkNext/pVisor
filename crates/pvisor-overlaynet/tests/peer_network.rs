@@ -418,6 +418,8 @@ mod tcp_guests {
         input: Vec<u8>,
         output: VecDeque<Vec<u8>>,
         output_offset: usize,
+        frames_sent: usize,
+        frames_received: usize,
         link: Link,
         interface: Interface,
         sockets: SocketSet<'static>,
@@ -447,6 +449,8 @@ mod tcp_guests {
                 input: vec![],
                 output: VecDeque::new(),
                 output_offset: 0,
+                frames_sent: 0,
+                frames_received: 0,
                 link,
                 interface,
                 sockets,
@@ -481,6 +485,7 @@ mod tcp_guests {
                 }
                 self.link.rx.push_back(self.input[4..4 + length].to_vec());
                 self.input.drain(..4 + length);
+                self.frames_received += 1;
             }
             self.interface.poll(now, &mut self.link, &mut self.sockets);
             let delayed = self.faults.delayed.take();
@@ -522,6 +527,7 @@ mod tcp_guests {
                         if self.output_offset == bytes.len() {
                             self.output.pop_front();
                             self.output_offset = 0;
+                            self.frames_sent += 1;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -530,6 +536,14 @@ mod tcp_guests {
                 }
             }
         }
+    }
+
+    // The two guests only exchange frames with each other. Count complete
+    // frames on the wire, after the sender has injected loss and duplicates.
+    fn drained(sender: &Guest, receiver: &Guest) -> bool {
+        sender.output.is_empty()
+            && receiver.input.is_empty()
+            && sender.frames_sent == receiver.frames_received
     }
 
     fn next_guest_tick(now: SmolInstant, guests: &mut [&mut Guest]) -> SmolInstant {
@@ -543,6 +557,15 @@ mod tcp_guests {
             || guests.iter().any(|guest| guest.faults.delayed.is_some())
         {
             return now;
+        }
+        // A lost packet can leave just a retransmission timer. Waiting for
+        // real I/O on every such tick charges the simulated loss to the watchdog.
+        if let [left, right] = guests
+            && let Some(timer) = next
+            && drained(left, right)
+            && drained(right, left)
+        {
+            return timer;
         }
         let mut fds: Vec<_> = guests
             .iter()
@@ -572,6 +595,25 @@ mod tcp_guests {
             return now;
         }
         next.unwrap_or(now)
+    }
+
+    #[rstest::rstest]
+    fn peer_clock_accounts_for_queued_in_flight_and_delivered_frames() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut sender = Guest::new(a, 11);
+        let mut receiver = Guest::new(b, 12);
+        let now = SmolInstant::ZERO;
+        assert!(drained(&sender, &receiver));
+        sender.queue_frame(&arp(11, 12, false));
+        assert!(!drained(&sender, &receiver));
+        sender.poll(now);
+        assert_eq!(sender.frames_sent, 1);
+        assert!(!drained(&sender, &receiver));
+        receiver.poll(now);
+        assert!(drained(&sender, &receiver));
+        assert!(!drained(&receiver, &sender));
+        sender.poll(now);
+        assert!(drained(&receiver, &sender));
     }
 
     #[rstest::rstest]
