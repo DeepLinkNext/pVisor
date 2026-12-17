@@ -35,6 +35,8 @@ pub mod tcp {
         Unaddressable,
         /// The specified address is in use.
         AddressInUse,
+        /// Insufficient memory for the socket buffers.
+        NoBuffers,
     }
 
     impl From<smoltcp::socket::tcp::ListenError> for ListenError {
@@ -55,6 +57,8 @@ pub mod tcp {
         Unaddressable,
         /// The specified address is in use.
         AddressInUse,
+        /// Insufficient memory for the socket buffers.
+        NoBuffers,
     }
 
     impl From<smoltcp::socket::tcp::ConnectError> for ConnectError {

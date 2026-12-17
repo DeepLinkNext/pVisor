@@ -79,25 +79,55 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     None
 }
 
-pub(super) fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
+fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
     let order = greater_order_of(layout.size()).max(greater_order_of(layout.align()));
+    allocate(guard, order, order, layout.size(), 1).map(|(addr, _)| addr)
+}
+
+pub(super) fn try_refill(
+    guard: &DisabledLocalIrqGuard,
+    size: usize,
+    count: usize,
+) -> Option<(Paddr, usize)> {
+    allocate(
+        guard,
+        greater_order_of(size),
+        greater_order_of(size * count),
+        size,
+        count,
+    )
+}
+
+fn allocate(
+    guard: &DisabledLocalIrqGuard,
+    min: BuddyOrder,
+    max: BuddyOrder,
+    size: usize,
+    count: usize,
+) -> Option<(Paddr, usize)> {
     let mut local = LOCAL_POOL.get_on_cpu(guard.current_cpu()).lock();
     let mut global = OnDemandGlobalLock::new();
-    let addr = (order < MAX_LOCAL_BUDDY_ORDER)
-        .then(|| local.alloc_chunk(order))
-        .flatten()
-        .or_else(|| global.get().alloc_chunk(order))?;
-    let remainder = size_of_order(order) - layout.size();
+    let (addr, order) = local
+        .alloc_up_to(min, max)
+        .or_else(|| global.get().alloc_up_to(min, max))?;
+    let bytes = size_of_order(order);
+    let taken = if count == 1 {
+        1
+    } else {
+        (bytes / size).min(count)
+    };
+    let used = taken * size;
+    let remainder = bytes - used;
     if remainder != 0 {
         do_dealloc(
             &mut local,
             &mut global,
-            core::iter::once((addr + layout.size(), remainder)),
+            core::iter::once((addr + used, remainder)),
             false,
         );
     }
     balancing::balance(&mut local, &mut global);
-    Some(addr)
+    Some((addr, taken))
 }
 
 pub(super) fn dealloc(

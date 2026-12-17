@@ -56,6 +56,7 @@ pub(super) fn config() -> Option<(u64, u64)> {
 
 pub(super) struct WalStage {
     writer: Writer,
+    payload: Vec<u8>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
@@ -174,6 +175,12 @@ impl ReadAhead {
 }
 
 impl WalCache {
+    pub(super) fn reclaim_for_fault(&self) {
+        if let Some(mut idle) = self.queue.try_lock() {
+            BaselineReader::trim_to(&mut idle, 0, 32);
+        }
+    }
+
     fn page_target(&self, tracked: usize) -> usize {
         if tracked <= self.base_pages {
             return self.base_pages;
@@ -205,6 +212,30 @@ pub(super) struct BaselineReader {
     idle: IdlePages,
 }
 
+fn read_batch(mut pages: usize, mut reserve: impl FnMut(usize) -> bool) -> Result<usize> {
+    while !reserve(pages * PAGE_SIZE) {
+        if pages <= 1 {
+            return_errno!(Errno::ENOMEM);
+        }
+        pages = pages.div_ceil(2);
+    }
+    Ok(pages)
+}
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use ostd::prelude::ktest;
+
+    #[ktest]
+    fn read_batch_falls_back_to_whole_pages() {
+        assert_eq!(read_batch(15, |_| true).unwrap(), 15);
+        assert_eq!(read_batch(15, |n| n <= 4 * PAGE_SIZE).unwrap(), 4);
+        assert_eq!(read_batch(3, |n| n <= PAGE_SIZE).unwrap(), 1);
+        assert!(read_batch(16, |_| false).is_err());
+    }
+}
+
 impl BaselineReader {
     fn write_guard(&self) -> PageWriteGuard<'_> {
         let _guard = self.idle.queue.lock();
@@ -232,17 +263,23 @@ impl BaselineReader {
                 return Ok(());
             }
             let mut buf = Vec::new();
-            buf.try_reserve_exact(end - start)
-                .map_err(|_| Error::new(Errno::ENOMEM))?;
-            buf.resize(end - start, 0);
-            if single_page {
-                self.idle.journal.read(source, &mut buf)?;
-            } else {
-                self.fill_edits(&edits, start, &mut buf)?;
+            let batch = read_batch(pages.len(), |bytes| buf.try_reserve_exact(bytes).is_ok())?;
+            for (i, chunk) in pages.chunks(batch).enumerate() {
+                // Holes are implicit zeros, including when reusing a previous batch.
+                buf.clear();
+                buf.resize(chunk.len() * PAGE_SIZE, 0);
+                if single_page {
+                    self.idle.journal.read(source, &mut buf)?;
+                } else {
+                    self.fill_edits(&edits, start + i * batch * PAGE_SIZE, &mut buf)?;
+                }
+                let mut src = VmReader::from(buf.as_slice());
+                for page in chunk {
+                    page.writer().write(&mut src);
+                }
             }
-            let mut src = VmReader::from(buf.as_slice());
+            // Publish only after all reads succeed.
             for page in pages {
-                page.writer().write(&mut src);
                 page.set_up_to_date();
             }
             drop(edits);
@@ -370,7 +407,11 @@ impl BaselineReader {
 
     fn trim(cache: &WalCache, idle: &mut CleanPages, count: usize) {
         let target = cache.page_target(idle.pages.len());
-        let attempts = idle.pages.len().min(16 + count);
+        Self::trim_to(idle, target, 16 + count);
+    }
+
+    fn trim_to(idle: &mut CleanPages, target: usize, limit: usize) {
+        let attempts = idle.pages.len().min(limit);
         for _ in 0..attempts {
             if idle.pages.len() <= target {
                 break;
@@ -552,6 +593,7 @@ impl WalStage {
         let ram = crate::vm::mem_total();
         Ok(Self {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
+            payload: Vec::new(),
             objects,
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(CleanPages::default()),
@@ -977,7 +1019,7 @@ impl WalStage {
     ) -> Result<usize> {
         let offset = range.start;
         let length = range.len();
-        let mut data = self.writer.recycle_stream_payload();
+        let mut data = core::mem::take(&mut self.payload);
         data.try_reserve_exact(length.saturating_sub(data.len()))
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(length, 0);
@@ -1017,6 +1059,8 @@ impl WalStage {
         };
         pages.baseline.edits.lock().replace(offset..end, payload);
         apply(data);
+        // Keep the payload through intervening metadata commits.
+        self.payload = self.writer.recycle_stream_payload();
         drop(lease);
         pages.baseline.remember_clean(touched.start, touched.len());
         reader.skip(copied);

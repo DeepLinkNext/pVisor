@@ -32,7 +32,10 @@ use xarray::{Cursor, LockedXArray, XArray};
 use crate::{
     prelude::*,
     vm::{
-        page_cache::{CachePage, CachePageExt, PageCacheBackend, PageRun, cache_page::PageState},
+        page_cache::{
+            CachePage, CachePageExt, LockedCachePage, PageCacheBackend, PageRun,
+            cache_page::PageState,
+        },
         vmar::Rmap,
     },
 };
@@ -463,6 +466,12 @@ impl Vmo {
     /// Drop a clean file page, preserving private COW copies. The caller
     /// excludes buffered writes and resizing while reclaiming the slot.
     pub(crate) fn reclaim_clean_page(&self, idx: usize) -> bool {
+        self.reclaim_file_page(idx, None)
+    }
+
+    /// A delayed filesystem candidate must still identify the resident frame.
+    /// The caller excludes buffered writes and resizing for this slot.
+    pub(crate) fn reclaim_file_page(&self, idx: usize, expected: Option<usize>) -> bool {
         let Some(mut mappings) = self.rmap.try_lock() else {
             return false;
         };
@@ -470,10 +479,13 @@ impl Vmo {
             let mut pages = self.pages.lock();
             let mut slot = pages.cursor_mut(idx as u64);
             let Some(page) = slot.load() else { return true };
+            if expected.is_some_and(|paddr| paddr != page.paddr()) {
+                return true;
+            }
             let Some(locked) = page.clone().try_lock() else {
                 return false;
             };
-            if !locked.state().is_up_to_date() {
+            if locked.is_writing_back() || !locked.state().is_up_to_date() {
                 return false;
             }
             locked.set_evicted();
@@ -943,6 +955,26 @@ pub(crate) struct BackedVmo<'a> {
     backend: Arc<dyn PageCacheBackend>,
 }
 
+// Keep the full range locked through freeze/unmap without a range-sized allocation.
+type PageBatches<T> = LinkedList<Vec<(usize, T)>>;
+const PAGES_PER_BATCH: usize = 64;
+
+fn push_page<T>(batches: &mut PageBatches<T>, idx: usize, page: T) {
+    if let Some(tail) = batches.back_mut()
+        && tail.len() < PAGES_PER_BATCH
+    {
+        tail.push((idx, page));
+    } else {
+        let mut next = Vec::with_capacity(if batches.is_empty() {
+            4
+        } else {
+            PAGES_PER_BATCH
+        });
+        next.push((idx, page));
+        batches.push_back(next);
+    }
+}
+
 enum PageSelection {
     Flush,
     Evict,
@@ -985,13 +1017,13 @@ impl<'a> BackedVmo<'a> {
         // concurrent page fault caused by a write operation will synchronize via the page table
         // lock. Either the mapped item will be freezed below or the page fault handler will see the
         // page as up to date and be blocked on the page lock.
-        let mut locked_dirty_pages = Vec::new();
-        for (idx, page) in pages_to_flush {
+        let mut locked_dirty_pages = PageBatches::new();
+        for (idx, page) in pages_to_flush.into_iter().flatten() {
             let mut locked_page = page.lock();
             locked_page.wait_until_finish_writing_back();
             if locked_page.state().is_dirty() {
                 locked_page.prepare_writeback();
-                locked_dirty_pages.push((idx, locked_page));
+                push_page(&mut locked_dirty_pages, idx, locked_page);
             }
         }
 
@@ -1001,6 +1033,13 @@ impl<'a> BackedVmo<'a> {
         // Therefore, we can release the reverse-mapping lock now.
         drop(locked_rmap);
 
+        for mut pages in locked_dirty_pages {
+            self.flush_batch(&mut pages)?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(&self, locked_dirty_pages: &mut [(usize, LockedCachePage)]) -> Result<()> {
         let mut io_batch = IoBatch::with_capacity(locked_dirty_pages.len());
         for locked_page_run in locked_dirty_pages
             .chunk_by_mut(|(page_idx, _), (next_page_idx, _)| page_idx + 1 == *next_page_idx)
@@ -1055,18 +1094,15 @@ impl<'a> BackedVmo<'a> {
         // table. A concurrent page fault will synchronize via the page table lock. Either the
         // mapped item will be unmapped below or the page fault handler will see the page as removed
         // and be blocked on the page lock.
-        let locked_up_to_date_pages = up_to_date_pages
-            .into_iter()
-            .filter_map(|(idx, page)| {
-                let locked_page = page.lock();
-                locked_page.wait_until_finish_writing_back();
-                if !locked_page.state().is_up_to_date() {
-                    return None;
-                }
+        let mut locked_up_to_date_pages = PageBatches::new();
+        for (idx, page) in up_to_date_pages.into_iter().flatten() {
+            let locked_page = page.lock();
+            locked_page.wait_until_finish_writing_back();
+            if locked_page.state().is_up_to_date() {
                 locked_page.set_evicted();
-                Some((idx, locked_page))
-            })
-            .collect::<Vec<_>>();
+                push_page(&mut locked_up_to_date_pages, idx, locked_page);
+            }
+        }
         if locked_up_to_date_pages.is_empty() {
             return Ok(());
         }
@@ -1077,7 +1113,7 @@ impl<'a> BackedVmo<'a> {
         // Therefore, we can release the reverse-mapping lock now.
         drop(locked_rmap);
 
-        for (idx, page) in locked_up_to_date_pages {
+        for (idx, page) in locked_up_to_date_pages.into_iter().flatten() {
             let mut locked_pages = self.pages.lock();
             let mut cursor_mut = locked_pages.cursor_mut(idx as u64);
             let removed_page = cursor_mut.remove();
@@ -1117,7 +1153,7 @@ impl<'a> BackedVmo<'a> {
 
         drop(locked_rmap);
 
-        for (_, page) in removed_pages {
+        for (_, page) in removed_pages.into_iter().flatten() {
             let locked_page = page.lock();
             locked_page.wait_until_finish_writing_back();
         }
@@ -1227,12 +1263,12 @@ impl<'a> BackedVmo<'a> {
         &self,
         page_idx_range: &Range<usize>,
         cond: PageSelection,
-    ) -> Vec<(usize, CachePage)> {
+    ) -> PageBatches<CachePage> {
         if page_idx_range.is_empty() {
-            return Vec::new();
+            return PageBatches::new();
         }
 
-        let mut collected_pages = Vec::new();
+        let mut collected_pages = PageBatches::new();
 
         let preempt_guard = disable_preempt();
         let mut cursor = self
@@ -1244,7 +1280,7 @@ impl<'a> BackedVmo<'a> {
             if let Some(page) = cursor.load()
                 && cond.should_collect(&page)
             {
-                collected_pages.push((index, page.clone()));
+                push_page(&mut collected_pages, index, page.clone());
             }
 
             let Some(next_index) = cursor.next_present() else {
@@ -1264,19 +1300,19 @@ impl<'a> BackedVmo<'a> {
         &self,
         mut locked_pages: LockedXArray<CachePage>,
         page_idx_range: &Range<usize>,
-    ) -> Vec<(usize, CachePage)> {
+    ) -> PageBatches<CachePage> {
         if page_idx_range.is_empty() {
-            return Vec::new();
+            return PageBatches::new();
         }
 
-        let mut removed_pages = Vec::new();
+        let mut removed_pages = PageBatches::new();
 
         let mut cursor_mut = locked_pages.cursor_mut(page_idx_range.start as u64);
         let mut index = page_idx_range.start;
 
         loop {
             if let Some(page) = cursor_mut.remove() {
-                removed_pages.push((index, page.clone()));
+                push_page(&mut removed_pages, index, page.clone());
             }
 
             let Some(next_index) = cursor_mut.next_present() else {

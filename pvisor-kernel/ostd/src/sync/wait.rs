@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{
+    collections::LinkedList,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{LocalIrqDisabled, SpinLock};
@@ -43,7 +46,10 @@ use crate::task::{Task, scheduler};
 pub struct WaitQueue {
     // A copy of `wakers.len()`, used for the lock-free fast path in `wake_one` and `wake_all`.
     num_wakers: AtomicU32,
-    wakers: SpinLock<VecDeque<Arc<Waker>>, LocalIrqDisabled>,
+    // A live Waiter owns its Waker. A cancelled registration must not
+    // keep the task (and its kernel stack) alive until the next wake.
+    // Separate nodes avoid a contiguous resize with interrupts disabled.
+    wakers: SpinLock<LinkedList<Weak<Waker>>, LocalIrqDisabled>,
 }
 
 impl WaitQueue {
@@ -51,7 +57,7 @@ impl WaitQueue {
     pub const fn new() -> Self {
         WaitQueue {
             num_wakers: AtomicU32::new(0),
-            wakers: SpinLock::new(VecDeque::new()),
+            wakers: SpinLock::new(LinkedList::new()),
         }
     }
 
@@ -101,7 +107,7 @@ impl WaitQueue {
             // Avoid holding lock when calling `wake_up`
             drop(wakers);
 
-            if waker.wake_up() {
+            if waker.upgrade().is_some_and(|waker| waker.wake_up()) {
                 return true;
             }
         }
@@ -125,7 +131,7 @@ impl WaitQueue {
             // Avoid holding lock when calling `wake_up`
             drop(wakers);
 
-            if waker.wake_up() {
+            if waker.upgrade().is_some_and(|waker| waker.wake_up()) {
                 num_woken += 1;
             }
         }
@@ -144,7 +150,19 @@ impl WaitQueue {
     #[doc(hidden)]
     pub fn enqueue(&self, waker: Arc<Waker>) {
         let mut wakers = self.wakers.lock();
-        wakers.push_back(waker);
+        // Timeouts can greatly outnumber wakeups. Prune dead entries
+        // without an unbounded scan on the IRQ-disabled enqueue path.
+        for _ in 0..8 {
+            if !wakers
+                .front()
+                .is_some_and(|entry| entry.strong_count() == 0)
+            {
+                break;
+            }
+            wakers.pop_front();
+            self.num_wakers.fetch_sub(1, Ordering::Release);
+        }
+        wakers.push_back(Arc::downgrade(&waker));
         self.num_wakers.fetch_add(1, Ordering::Acquire);
     }
 }
@@ -324,6 +342,43 @@ mod test {
         queue_wake(|queue| {
             queue.wake_all();
         });
+    }
+
+    #[ktest]
+    fn cancelled_entries_release_tasks_and_preserve_fifo() {
+        let queue = WaitQueue::new();
+        let (first, w1) = Waiter::new_pair();
+        queue.enqueue(w1.clone());
+        for _ in 0..2048 {
+            let (waiter, waker) = Waiter::new_pair();
+            let weak = Arc::downgrade(&waker);
+            queue.enqueue(waker);
+            drop(waiter);
+            assert!(weak.upgrade().is_none());
+        }
+        let (last, w2) = Waiter::new_pair();
+        queue.enqueue(w2.clone());
+        assert!(queue.wake_one());
+        assert!(w1.has_woken.load(Ordering::Acquire));
+        assert!(!w2.has_woken.load(Ordering::Acquire));
+        first.wait();
+        assert_eq!(queue.wake_all(), 1);
+        last.wait();
+        assert!(queue.is_empty());
+        assert!(!queue.wake_one());
+    }
+
+    #[ktest]
+    fn timeout_only_queue_prunes_expired_registrations() {
+        let queue = WaitQueue::new();
+        for _ in 0..2048 {
+            let (waiter, waker) = Waiter::new_pair();
+            queue.enqueue(waker);
+            drop(waiter);
+            assert_eq!(queue.num_wakers.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(queue.wake_all(), 0);
+        assert!(queue.is_empty());
     }
 
     #[ktest]

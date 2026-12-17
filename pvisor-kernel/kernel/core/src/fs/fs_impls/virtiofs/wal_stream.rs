@@ -60,6 +60,8 @@ struct Stream {
     // Keep the in-flight segment charged and readable until transfer completes.
     pending: VecDeque<Arc<Vec<u8>>>,
     tail: Vec<u8>,
+    // Retain at most one write burst of completed transfers.
+    spare: [Vec<u8>; MAX_RESERVED_WRITE / TRANSFER],
     reserved: QueueSpace,
     transferring: bool,
     publishing: bool,
@@ -161,6 +163,57 @@ impl Stream {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
         self.end - self.released + self.reserved.bytes + space.bytes <= BUFFER_BYTES
             && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
+    }
+
+    fn recycle(&mut self, bytes: Arc<Vec<u8>>) {
+        if bytes.capacity() == TRANSFER
+            && let Some(slot) = self.spare.iter_mut().find(|v| v.capacity() == 0)
+            && let Ok(mut buf) = Arc::try_unwrap(bytes)
+        {
+            buf.clear();
+            *slot = buf;
+        }
+    }
+
+    // Reserve before changing the accepted prefix. Even if a 64 KiB
+    // transfer cannot grow, the next frame can fit in a fresh segment.
+    fn buffer_frame(
+        &mut self,
+        frame: &[u8],
+        reserve: impl Fn(&mut Vec<u8>, usize) -> Result<()>,
+    ) -> Result<bool> {
+        let split = frame.len().min(TRANSFER - self.tail.len());
+        let (prefix, suffix) = frame.split_at(split);
+        let mut prepare = |buf: &mut Vec<u8>, additional: usize| {
+            let len = buf.len() + additional;
+            if len > buf.capacity()
+                && len >= CHUNK_BYTES
+                && let Some(slot) = self.spare.iter_mut().find(|v| v.capacity() >= len)
+            {
+                slot.extend_from_slice(buf);
+                *buf = core::mem::take(slot);
+                return Ok(());
+            }
+            reserve(buf, additional)
+        };
+        let mut next = Vec::new();
+        prepare(&mut next, suffix.len())?;
+        if let Err(err) = prepare(&mut self.tail, prefix.len()) {
+            if self.tail.is_empty() {
+                return Err(err);
+            }
+            prepare(&mut next, frame.len())?;
+            next.extend_from_slice(frame);
+        } else {
+            self.tail.extend_from_slice(prefix);
+            if suffix.is_empty() {
+                return Ok(false);
+            }
+            next.extend_from_slice(suffix);
+        }
+        self.seal();
+        self.tail = next;
+        Ok(true)
     }
 
     fn seal(&mut self) {
@@ -285,17 +338,7 @@ impl Journal {
         }
         let end = s.end + frame.len();
 
-        // Bound contiguous allocations to one transfer. A frame can span
-        // transfers, but reserve both pieces before changing the stream.
-        let (prefix, suffix) = frame.split_at(frame.len().min(TRANSFER - s.tail.len()));
-        let mut next = Vec::new();
-        reserve_transfer(&mut next, suffix.len())?;
-        reserve_transfer(&mut s.tail, prefix.len())?;
-        s.tail.extend_from_slice(prefix);
-        if !suffix.is_empty() {
-            next.extend_from_slice(suffix);
-            s.seal();
-            s.tail = next;
+        if s.buffer_frame(frame, reserve_transfer)? {
             self.start(s);
         }
         s.end = end;
@@ -426,6 +469,7 @@ impl Journal {
                 Ok(()) => {
                     s.pending.pop_front();
                     s.released = offset + bytes.len();
+                    s.recycle(bytes);
                     if s.pressure == Some(s.released) {
                         s.pressure = None;
                         if !s.publishing && s.released > s.acknowledged {
@@ -687,6 +731,62 @@ mod reservation_tests {
             assert_eq!(credit.bytes - bytes, frames * (MAX_FRAME - CHUNK_BYTES));
         }
         assert!(QueueSpace::for_write(MAX_RESERVED_WRITE + 1).is_none());
+    }
+
+    #[ktest]
+    fn failed_tail_growth_preserves_frames_and_queue_credit() {
+        for len in [TRANSFER / 2, TRANSFER - 2] {
+            let mut s = Stream {
+                tail: vec![1; len],
+                ..Default::default()
+            };
+            let frame = [2; 8];
+            let limited = |v: &mut Vec<u8>, n: usize| {
+                if v.len() + n > 4 {
+                    return_errno!(Errno::ENOMEM);
+                }
+                reserve_transfer(v, n)
+            };
+            assert!(s.buffer_frame(&frame, limited).is_err());
+            assert!(s.pending.is_empty());
+            assert_eq!(s.tail.len(), len);
+            assert!(
+                s.buffer_frame(&frame, |v, n| {
+                    if v.len() + n > TRANSFER / 2 {
+                        return_errno!(Errno::ENOMEM);
+                    }
+                    reserve_transfer(v, n)
+                })
+                .unwrap()
+            );
+            assert_eq!(s.pending.len(), 1);
+            assert_eq!(s.pending[0].len(), len);
+            assert!(s.pending[0].iter().all(|&x| x == 1));
+            assert_eq!(s.tail.as_slice(), &frame);
+        }
+    }
+
+    #[ktest]
+    fn recycled_transfer_preserves_prefix_without_allocating_large_buffers() {
+        let mut s = Stream {
+            tail: vec![1; 8],
+            ..Default::default()
+        };
+        let bytes = Arc::new(vec![3; TRANSFER]);
+        s.recycle(bytes.clone());
+        assert!(s.spare.iter().all(|v| v.capacity() == 0));
+        s.recycle(bytes);
+        let frame = vec![2; CHUNK_BYTES];
+        let small_only = |buf: &mut Vec<u8>, n: usize| {
+            if buf.len() + n > 4096 {
+                return_errno!(Errno::ENOMEM);
+            }
+            reserve_transfer(buf, n)
+        };
+        assert!(!s.buffer_frame(&frame, small_only).unwrap());
+        assert_eq!(&s.tail[..8], &[1; 8]);
+        assert_eq!(&s.tail[8..], frame.as_slice());
+        assert!(s.pending.is_empty());
     }
 
     #[ktest]

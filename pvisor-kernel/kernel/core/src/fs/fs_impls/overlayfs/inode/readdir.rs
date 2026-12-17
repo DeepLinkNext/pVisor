@@ -178,6 +178,22 @@ impl OverlayInode {
                 continue;
             }
             let layer_dir = self.layer_dir(entry.layer_index)?;
+            // A nonempty immutable file cannot be a whiteout. Project its
+            // number without pinning a dentry and inode for every listed name.
+            if stable_lower
+                && entry.layer_index != 0
+                && entry.type_ == InodeType::File
+                && let Some(metadata) = layer_dir.inode().immutable_child_metadata(&entry.name)?
+                && metadata.type_ == InodeType::File
+                && metadata.size != 0
+                && metadata.nr_hard_links == 1
+            {
+                if entry.overlay_ino == 0 {
+                    let id = fs.identity().layer_id(entry.layer_index, metadata.ino);
+                    entry.overlay_ino = fs.identity().project(id, false).ino;
+                }
+                continue;
+            }
             let (child, observed) = match layer_dir
                 .as_dir_dentry_or_err()?
                 .lookup_child_observed(&entry.name, None)

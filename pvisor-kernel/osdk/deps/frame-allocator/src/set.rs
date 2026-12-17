@@ -107,15 +107,24 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
     /// The function will choose and remove a buddy chunk of the given order
     /// from the set. The address of the chunk will be returned.
     pub(crate) fn alloc_chunk(&mut self, order: BuddyOrder) -> Option<Paddr> {
-        // Find the first non-empty size class larger than the requested order.
-        let mut non_empty = None;
-        for (i, list) in self.lists.iter_mut().enumerate().skip(order) {
-            if !list.is_empty() {
-                non_empty = Some(i);
-                break;
-            }
-        }
-        let non_empty = non_empty?;
+        self.alloc_up_to(order, order).map(|(addr, _)| addr)
+    }
+
+    /// Prefer the smallest usable buddy, splitting only above the refill limit.
+    pub(crate) fn alloc_up_to(
+        &mut self,
+        min: BuddyOrder,
+        max: BuddyOrder,
+    ) -> Option<(Paddr, BuddyOrder)> {
+        debug_assert!(min <= max);
+        let non_empty = self
+            .lists
+            .iter()
+            .enumerate()
+            .skip(min)
+            .find(|(_, list)| !list.is_empty())?
+            .0;
+        let order = non_empty.min(max);
         let mut chunk = {
             let head = self.lists[non_empty].pop_front().unwrap();
             debug_assert_eq!(head.meta().order(), non_empty as BuddyOrder);
@@ -142,7 +151,7 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         let head_frame = chunk.take().unwrap().into_unique_head();
         let paddr = head_frame.paddr();
         head_frame.reset_as_unused(); // It will "drop" the frame without up-calling us.
-        Some(paddr)
+        Some((paddr, order))
     }
 }
 
@@ -151,6 +160,24 @@ mod test {
     use super::*;
     use crate::test::MockMemoryRegion;
     use ostd::prelude::ktest;
+
+    #[ktest]
+    fn short_refills_preserve_contiguous_buddies() {
+        let size = size_of_order(5);
+        let region = MockMemoryRegion::alloc(3 * size);
+        let base = region.paddr().next_multiple_of(size);
+        let mut pool = BuddySet::<6>::new_empty();
+        pool.insert_chunk(base, 5);
+        pool.insert_chunk(base + size, 0);
+        pool.insert_chunk(base + size + size_of_order(2), 2);
+        assert_eq!(
+            pool.alloc_up_to(1, 4),
+            Some((base + size + size_of_order(2), 2))
+        );
+        assert_eq!(pool.alloc_up_to(0, 3), Some((base + size, 0)));
+        assert_eq!(pool.alloc_chunk(5), Some(base));
+        assert_eq!(pool.total_size(), 0);
+    }
 
     #[ktest]
     fn draining_pools_coalesces_split_buddies() {

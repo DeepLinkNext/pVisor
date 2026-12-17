@@ -65,7 +65,7 @@ impl PageCacheBackend for VirtioFsInode {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         validate_page_range(idx, 1, self.size())?;
-        self.remember_image_pages(idx, core::iter::once(&locked_page))?;
+        self.remember_read_pages(idx, core::iter::once(&locked_page))?;
         if let Some(file) = self.packed_image_file()? {
             fill_packed_page(file.bytes(), idx, locked_page);
             return Ok(());
@@ -89,7 +89,7 @@ impl PageCacheBackend for VirtioFsInode {
                 let first = pages.start_idx();
                 let mut batch = SmallVec::<[_; 16]>::new();
                 batch.extend((&mut pages).take(batch.inline_size()));
-                self.remember_image_pages(first, batch.iter())?;
+                self.remember_read_pages(first, batch.iter())?;
                 let file = self.packed_image_file()?.ok_or(Errno::EIO)?;
                 for (offset, page) in batch.into_iter().enumerate() {
                     fill_packed_page(file.bytes(), first + offset, page);
@@ -115,7 +115,7 @@ impl PageCacheBackend for VirtioFsInode {
                 chunk.push(locked_page)?;
             }
 
-            self.remember_image_pages(chunk_start, chunk.pages.iter())?;
+            self.remember_read_pages(chunk_start, chunk.pages.iter())?;
             let read_req = handle.request(read_offset, read_len);
             submit_read_chunk(&session, nodeid, handle.clone(), read_req, chunk, io_batch)?;
         }
@@ -274,15 +274,34 @@ impl PreparedWritePage {
 }
 
 impl VirtioFsInode {
-    fn remember_image_pages<'a>(
+    pub(in crate::fs::fs_impls::virtiofs) fn reclaim_read_page(
+        (owner, idx, paddr): &(Weak<Self>, usize, usize),
+    ) -> bool {
+        let Some(inode) = owner.upgrade() else {
+            return true;
+        };
+        // Buffered writes, truncate and invalidation take the write
+        // lock. This may be our own read or fault, so never block.
+        let Some(inner) = inode.inner.try_read() else {
+            return false;
+        };
+        inner
+            .page_cache()
+            .is_none_or(|cache| cache.as_vmo().reclaim_file_page(*idx, Some(*paddr)))
+    }
+
+    fn remember_read_pages<'a>(
         &self,
         first: usize,
         pages: impl ExactSizeIterator<Item = &'a LockedCachePage>,
     ) -> Result<()> {
-        let Some(vmo) = self.image_vmo.get() else {
-            return Ok(());
-        };
         let fs = self.fs_ref();
+        let Some(vmo) = self.image_vmo.get() else {
+            let entries = pages
+                .enumerate()
+                .map(|(offset, page)| (self.weak_self.clone(), first + offset, page.paddr()));
+            return fs.clean.remember(entries, Self::reclaim_read_page);
+        };
         let image = fs.image().ok_or(Errno::EIO)?;
         image.remember_pages(pages.enumerate().map(|(offset, page)| {
             (

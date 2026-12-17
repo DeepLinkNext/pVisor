@@ -6,7 +6,7 @@ use ostd::cpu::num_cpus;
 
 use super::{BuddyOrder, BuddySet, MAX_LOCAL_BUDDY_ORDER, OnDemandGlobalLock, lesser_order_of};
 
-use crate::chunk::split_to_order;
+use crate::chunk::{size_of_order, split_to_order};
 
 /// Controls the expected size of cache for each CPU-local free pool.
 ///
@@ -65,9 +65,9 @@ pub(super) fn balance(
         }
 
         let expected_removal = local_size - expected_local_size;
-        let lesser_order = lesser_order_of(expected_removal);
-
-        balance_to(local, &mut *global.get(), lesser_order);
+        if let Some(order) = lesser_order_of(expected_removal) {
+            balance_to(local, &mut *global.get(), order);
+        }
     } else if local_size < minimal_local_size {
         // Move global frames to the local pool.
         if global_size == 0 {
@@ -75,9 +75,9 @@ pub(super) fn balance(
         }
 
         let expected_allocation = expected_local_size - local_size;
-        let lesser_order = lesser_order_of(expected_allocation);
-
-        balance_to(&mut *global.get(), local, lesser_order);
+        if let Some(order) = lesser_order_of(expected_allocation) {
+            balance_to(&mut *global.get(), local, order);
+        }
     }
 }
 
@@ -87,23 +87,51 @@ fn balance_to<const MAX_ORDER1: BuddyOrder, const MAX_ORDER2: BuddyOrder>(
     b: &mut BuddySet<MAX_ORDER2>,
     order: BuddyOrder,
 ) {
-    let allocated_from_a = a.alloc_chunk(order);
+    // Only the source loses blocks. Once an order misses, retrying that
+    // order cannot help until the pool locks are released.
+    let mut remaining = size_of_order(order);
+    for current in (order.min(1)..=order).rev() {
+        let bytes = size_of_order(current);
+        while remaining >= bytes {
+            let Some(addr) = a.alloc_chunk(current) else {
+                break;
+            };
+            let target = current.min(MAX_ORDER2 - 1);
+            for addr in split_to_order(addr, current, target) {
+                b.insert_chunk(addr, target);
+            }
+            remaining -= bytes;
+        }
+        if remaining == 0 {
+            return;
+        }
+    }
+}
 
-    if let Some(addr) = allocated_from_a {
-        if order >= MAX_ORDER2 {
-            let inserted_order = MAX_ORDER2 - 1;
-            split_to_order(addr, order, inserted_order).for_each(|addr| {
-                b.insert_chunk(addr, inserted_order);
-            });
-        } else {
-            b.insert_chunk(addr, order);
-        }
-    } else {
-        // Maybe the chunk size is too large.
-        // Try to reduce the order and balance again.
-        if order > 1 {
-            balance_to(a, b, order - 1);
-            balance_to(a, b, order - 1);
-        }
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::test::MockMemoryRegion;
+    use ostd::{mm::PAGE_SIZE, prelude::ktest};
+
+    #[ktest]
+    fn fragmented_pool_transfers_only_available_pairs() {
+        let region = MockMemoryRegion::alloc(16 * PAGE_SIZE);
+        let base = region.paddr().next_multiple_of(4 * PAGE_SIZE);
+        let mut src = BuddySet::<4>::new_empty();
+        let mut dst = BuddySet::<3>::new_empty();
+        src.insert_chunk(base, 1);
+        src.insert_chunk(base + 4 * PAGE_SIZE, 1);
+        src.insert_chunk(base + 8 * PAGE_SIZE, 0);
+        balance_to(&mut src, &mut dst, 3);
+        assert_eq!(src.total_size(), PAGE_SIZE);
+        assert_eq!(dst.total_size(), 4 * PAGE_SIZE);
+        balance_to(&mut src, &mut dst, 0);
+        assert_eq!(src.total_size(), 0);
+        assert_eq!(dst.total_size(), 5 * PAGE_SIZE);
+        assert_eq!(dst.alloc_chunk(0), Some(base + 8 * PAGE_SIZE));
+        assert!(dst.alloc_chunk(1).is_some());
+        assert!(dst.alloc_chunk(1).is_some());
+        assert_eq!(dst.total_size(), 0);
     }
 }

@@ -9,6 +9,7 @@ pub mod utils;
 pub mod vfs;
 
 pub use fs_impls::devtmpfs;
+pub(crate) use fs_impls::virtiofs::reclaim_for_fault;
 pub(crate) use fs_impls::{cgroupfs, configfs, devpts, procfs, pseudofs, ramfs, sysfs, tmpfs};
 
 use crate::{

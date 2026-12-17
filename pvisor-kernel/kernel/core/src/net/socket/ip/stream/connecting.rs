@@ -34,6 +34,9 @@ impl ConnectingStream {
         let tcp_conn =
             match TcpConnection::new_connect(bound_port, remote_endpoint, option, observer) {
                 Ok(tcp_conn) => tcp_conn,
+                Err((bound_port, ConnectError::NoBuffers)) => {
+                    return Err((Errno::ENOBUFS.into(), bound_port));
+                }
                 Err((bound_port, ConnectError::AddressInUse)) => {
                     return Err((
                         Error::with_message(Errno::EADDRNOTAVAIL, "connection key conflicts"),

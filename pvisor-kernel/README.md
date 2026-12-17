@@ -710,7 +710,9 @@ An incompatible embedded bundle uses the ordinary root rather than attempting
 WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
 back when the WAL root is unavailable.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
-payload. Up to 256 MiB of frames, including metadata, may be outstanding
+payload. If a transfer buffer cannot grow, the guest can seal its existing
+bytes and start a smaller segment after reserving the complete next frame.
+Up to 256 MiB of frames, including metadata, may be outstanding
 after the last successful host barrier. A complete data or metadata frame starts background
 writeback once 128 MiB is outstanding and no earlier checkpoint is pending.
 When the next frame would exceed the limit, writers wait for any pending
@@ -735,6 +737,45 @@ bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
 A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
 retrying requests with outstanding DMA.
+
+Pipes and Unix stream and sequenced-packet sockets use individual pages for
+each 64 KiB ring. Pipes keep the 4 KiB atomic write limit. Page-cache
+invalidation and writeback keep range-wide mapping synchronization and
+store page lists in blocks of up to 64 entries. RCU queues preserve the
+grace-period boundary and FIFO order with up to 128 callbacks per block.
+TLB flushes retain frames in batches of at most 128 references. Remote
+queues share the batches until their flush and RCU grace period complete.
+Total memory still depends on the number of pages and pending callbacks.
+Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
+file size. If that allocation fails, it retries with smaller chunks down
+to one page. Empty files skip the allocation. If no suitable buffer fits,
+copy-up returns `ENOMEM` before publishing the temporary file.
+Wait queues hold weak waker references in FIFO order. Expired registrations
+can release the waiting task before a later wake. Each enqueue removes up
+to eight expired entries from the head.
+Timer queues use a tree keyed by deadline and callback identity. Cancelling
+or replacing a timer removes its queued entry immediately.
+TCP retains 128 KiB per direction. If either buffer cannot be allocated,
+connect and listen return `ENOBUFS`. An incoming handshake leaves the
+listener available for retransmission when no replacement buffers fit.
+
+Demand allocation for anonymous, copy-on-write and cache pages leaves
+an estimated 1/64 of usable RAM, capped at 8 MiB, for kernel work such as
+signal delivery and teardown. Concurrent allocations can still exhaust
+this reserve. Under pressure, a user-mode page fault that returns
+`ENOMEM` can retry once after waiting up to 20 ms for teardown outside
+the VMAR locks. Kernel copies skip this wait. Persistent failures can
+still terminate the faulting process.
+
+The lower image and ordinary virtio-fs mounts track read pages in separate
+per-mount queues. Each targets one eighth of usable guest RAM and starts
+trimming earlier when free memory falls below one sixteenth. Each admission
+examines at most the incoming page count plus 32 candidates, in batches of
+up to 32. The queues store references in 128-entry blocks. Reclaim checks
+that the frame still matches the slot. Busy pages rotate to the tail and
+may temporarily exceed the target. Dirty pages and pages undergoing
+writeback on writable mounts are skipped. The root WAL clean-page budget
+and writeback protocol are independent.
 
 Task stacks are contiguous in virtual memory, with unmapped guard pages. Their
 backing frames can be discontiguous. If a child stack cannot be allocated,

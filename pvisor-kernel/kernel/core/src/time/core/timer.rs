@@ -2,9 +2,8 @@
 
 use alloc::{
     boxed::Box,
-    collections::BinaryHeap,
+    collections::BTreeMap,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -73,12 +72,15 @@ impl TimerGuard<'_> {
         let timer_weak = Arc::downgrade(self.timer);
         let new_timer_callback = Arc::new(TimerCallback::new(expired_time, timer_weak));
 
-        if let Some(timer_callback) = self.inner.timer_callback.upgrade() {
+        let previous = self.inner.timer_callback.upgrade();
+        if let Some(timer_callback) = &previous {
             timer_callback.cancel();
         }
 
         self.inner.timer_callback = Arc::downgrade(&new_timer_callback);
-        self.timer.timer_manager.insert(new_timer_callback);
+        self.timer
+            .timer_manager
+            .insert(new_timer_callback, previous.as_ref());
     }
 
     /// Cancels the currently set `TimerCallback`.
@@ -87,7 +89,7 @@ impl TimerGuard<'_> {
     pub(crate) fn cancel(&self) {
         if let Some(timer_callback) = self.inner.timer_callback.upgrade() {
             timer_callback.cancel();
-            self.timer.timer_manager.rearm_if_head(&timer_callback);
+            self.timer.timer_manager.remove_cancelled(&timer_callback);
         }
     }
 
@@ -153,12 +155,12 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        if self.timer_manager.notifies_deadline()
-            && let Some(callback) = self.inner.get_mut().timer_callback.upgrade()
+        if let Some(callback) = self.inner.get_mut().timer_callback.upgrade()
+            && !callback.is_cancelled()
         {
             let _irq = ostd::irq::disable_local();
             callback.cancel();
-            self.timer_manager.rearm_if_head(&callback);
+            self.timer_manager.remove_cancelled(&callback);
         }
     }
 }
@@ -170,7 +172,7 @@ impl Drop for Timer {
 /// will be actually dropped after all the created timers have been dropped.
 pub(crate) struct TimerManager {
     clock: Arc<dyn Clock>,
-    timer_callbacks: SpinLock<BinaryHeap<Arc<TimerCallback>>>,
+    timer_callbacks: SpinLock<BTreeMap<(Duration, usize), Arc<TimerCallback>>>,
     has_callbacks: AtomicBool,
     wall_clock: bool,
 }
@@ -190,7 +192,7 @@ impl TimerManager {
         ACTIVE_CPU_QUEUES.load(Ordering::Acquire) != 0
     }
 
-    // Called under the heap lock. Cancelled entries count until removed.
+    // Called under the queue lock. Cancelled entries count until removed.
     fn set_active(&self, active: bool) {
         if self.has_callbacks.load(Ordering::Relaxed) == active {
             return;
@@ -218,7 +220,7 @@ impl TimerManager {
     fn new_with_clock(clock: Arc<dyn Clock>, wall_clock: bool) -> Arc<Self> {
         Arc::new(Self {
             clock,
-            timer_callbacks: SpinLock::new(BinaryHeap::new()),
+            timer_callbacks: SpinLock::new(BTreeMap::new()),
             has_callbacks: AtomicBool::new(false),
             wall_clock,
         })
@@ -240,18 +242,21 @@ impl TimerManager {
         }
     }
 
-    fn insert(&self, timer_callback: Arc<TimerCallback>) {
+    fn insert(&self, timer_callback: Arc<TimerCallback>, previous: Option<&Arc<TimerCallback>>) {
         let mut callbacks = self.timer_callbacks.disable_irq().lock();
         let head_changed = self.notifies_deadline()
-            && callbacks.peek().is_none_or(|head| {
+            && callbacks.first_key_value().is_none_or(|(_, head)| {
                 head.is_cancelled() || timer_callback.expired_time < head.expired_time
             });
         if callbacks.is_empty() {
             self.set_active(true);
         }
-        callbacks.push(timer_callback);
+        if let Some(previous) = previous {
+            callbacks.remove(&previous.key());
+        }
+        callbacks.insert(timer_callback.key(), timer_callback);
         if head_changed {
-            // Keep IRQs disabled via TimerGuard, but release the heap before
+            // Keep IRQs disabled via TimerGuard, but release the queue before
             // the combiner reads its head.
             drop(callbacks);
             self.deadline_changed();
@@ -274,15 +279,18 @@ impl TimerManager {
         }
     }
 
-    fn rearm_if_head(&self, timer: &Arc<TimerCallback>) {
-        if self.notifies_deadline()
-            && self
-                .timer_callbacks
-                .disable_irq()
-                .lock()
-                .peek()
-                .is_some_and(|head| Arc::ptr_eq(head, timer))
-        {
+    fn remove_cancelled(&self, timer: &Arc<TimerCallback>) {
+        let mut callbacks = self.timer_callbacks.disable_irq().lock();
+        let head_changed = self.notifies_deadline()
+            && callbacks
+                .first_key_value()
+                .is_some_and(|(_, head)| Arc::ptr_eq(head, timer));
+        callbacks.remove(&timer.key());
+        if callbacks.is_empty() {
+            self.set_active(false);
+        }
+        drop(callbacks);
+        if head_changed {
             self.deadline_changed();
         }
     }
@@ -294,19 +302,24 @@ impl TimerManager {
 
     /// Returns the first live deadline without reading or flushing the clock.
     pub(crate) fn next_expiration(&self) -> Option<Duration> {
-        // An empty heap is common on task switches. The first insertion
+        // An empty queue is common on task switches. The first insertion
         // publishes the change before notifying the deadline owner.
         if !self.has_callbacks.load(Ordering::Acquire) {
             return None;
         }
         let mut callbacks = self.timer_callbacks.disable_irq().lock();
-        while callbacks.peek().is_some_and(|timer| timer.is_cancelled()) {
-            callbacks.pop();
+        while callbacks
+            .first_key_value()
+            .is_some_and(|(_, timer)| timer.is_cancelled())
+        {
+            callbacks.pop_first();
         }
         if callbacks.is_empty() {
             self.set_active(false);
         }
-        callbacks.peek().map(|timer| timer.expired_time)
+        callbacks
+            .first_key_value()
+            .map(|(_, timer)| timer.expired_time)
     }
 
     /// Checks and processes the managed timers.
@@ -324,25 +337,28 @@ impl TimerManager {
                 return;
             }
 
-            let mut callbacks = Vec::new();
-            let current_time = self.clock.read_time();
-            while let Some(t) = timeout_list.peek() {
-                if t.is_cancelled() {
-                    // Just ignore the cancelled callback
-                    timeout_list.pop();
-                } else if t.expired_time <= current_time {
-                    callbacks.push(timeout_list.pop().unwrap());
-                } else {
-                    break;
-                }
+            let now = self.clock.read_time();
+            if timeout_list
+                .first_key_value()
+                .is_none_or(|((when, _), _)| *when > now)
+            {
+                return;
             }
-            if timeout_list.is_empty() {
+            // An Arc address cannot equal usize::MAX. Keep all equal deadlines
+            // in this batch and invoke callbacks outside the queue lock.
+            if timeout_list
+                .last_key_value()
+                .is_some_and(|((when, _), _)| *when <= now)
+            {
                 self.set_active(false);
+                core::mem::take(&mut *timeout_list)
+            } else {
+                let future = timeout_list.split_off(&(now, usize::MAX));
+                core::mem::replace(&mut *timeout_list, future)
             }
-            callbacks
         };
 
-        for callback in callbacks {
+        for callback in callbacks.into_values() {
             callback.call();
         }
     }
@@ -364,6 +380,11 @@ struct TimerCallback {
 }
 
 impl TimerCallback {
+    // The queue owns the Arc, so its address stays unique until removal.
+    fn key(self: &Arc<Self>) -> (Duration, usize) {
+        (self.expired_time, Arc::as_ptr(self) as usize)
+    }
+
     /// Creates an instance of `TimerCallback`.
     fn new(timeout: Duration, timer: Weak<Timer>) -> Self {
         Self {
@@ -404,28 +425,5 @@ impl TimerCallback {
         // Pass the `timer_guard` guard to the callback, allowing it to prevent race conditions.
         // The callback may choose to use the guard or drop it if not needed.
         (timer.registered_callback)(timer_guard);
-    }
-}
-
-impl PartialEq for TimerCallback {
-    fn eq(&self, other: &Self) -> bool {
-        self.expired_time == other.expired_time
-    }
-}
-
-impl Eq for TimerCallback {}
-
-impl PartialOrd for TimerCallback {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerCallback {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // We want `TimerCallback`s to be processed in ascending order of `expired_time`,
-        // and the in-order management of `TimerCallback`s currently relies on a maximum heap,
-        // so we need the reverse instruction here.
-        self.expired_time.cmp(&other.expired_time).reverse()
     }
 }

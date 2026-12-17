@@ -270,6 +270,9 @@ def docker(root, binary):
         return result.stdout
 
     env = docker_env(root)
+    with (root / "context/tree/copy-interrupt").open("wb") as stream:
+        for index in range(48):
+            stream.write(bytes([index]) * (1 << 20))
     cli("build", "--network", "none", "-t", "wal:local", "context")
     output = cli(
         "run",
@@ -301,6 +304,35 @@ def docker(root, binary):
     assert "IDENTITY_OK" in cli("start", "-a", "identity")
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
+    scratch = root / "memory"
+    scratch.mkdir()
+    assert "MEMORY_BATCHES_OK" in cli(
+        "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none",
+        "-v", f"{scratch}:/work:rw", "wal:local", "memory-batches",
+    )
+    assert (scratch / "mapped").read_bytes() == b"i" * 4097 + bytes(8 * 1024 * 1024 - 4097)
+    with (scratch / "stream").open("wb") as stream:
+        for index in range(160):
+            stream.write(bytes([index]) * (1 << 20))
+    assert "MOUNTED_CACHE_OK" in cli(
+        "run", "--rm", "--cpus", "2", "--memory", "128m", "--network", "none",
+        "-v", f"{scratch}:/work:rw", "wal:local", "mounted-cache",
+    )
+    with (scratch / "stream").open("rb") as stream:
+        for index in range(160):
+            block = bytearray([index]) * (1 << 20)
+            if index == 0:
+                block[4096] = 0x59
+            assert stream.read(len(block)) == block
+        assert not stream.read(1)
+    assert "INTERRUPT_COPY_OK" in cli(
+        "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none",
+        "wal:local", "interrupt-copy",
+    )
+    assert "MEMORY_PRESSURE_OK" in cli(
+        "run", "--rm", "--cpus", "2", "--memory", "128m", "--network", "none",
+        "wal:local", "memory-pressure",
+    )
     quota = cli(
         "run",
         "--rm",

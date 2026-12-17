@@ -23,12 +23,11 @@ pub(crate) fn greater_order_of(size: usize) -> BuddyOrder {
     size.next_power_of_two().trailing_zeros() as BuddyOrder
 }
 
-/// Returns a order that covers at most the given size.
-///
-/// The size must be larger than 0.
-pub(crate) fn lesser_order_of(size: usize) -> BuddyOrder {
-    let size = size / PAGE_SIZE;
-    (usize::BITS - size.leading_zeros() - 1) as BuddyOrder
+/// Returns the largest buddy order that fits, or `None` for less than a page.
+pub(crate) fn lesser_order_of(size: usize) -> Option<BuddyOrder> {
+    (size / PAGE_SIZE)
+        .checked_ilog2()
+        .map(|order| order as BuddyOrder)
 }
 
 /// Splits a range into chunks.
@@ -58,11 +57,7 @@ pub(crate) fn split_to_chunks(
         type Item = (Paddr, BuddyOrder);
 
         fn next(&mut self) -> Option<Self::Item> {
-            if self.size == 0 {
-                return None;
-            }
-
-            let order = max_order_from(self.addr).min(lesser_order_of(self.size));
+            let order = max_order_from(self.addr).min(lesser_order_of(self.size)?);
             let chunk_size = size_of_order(order);
             let chunk_addr = self.addr;
 
@@ -278,9 +273,13 @@ mod test {
     fn lesser_order_of_works() {
         #[track_caller]
         fn assert_lesser_order_of(nframes: usize, expected: BuddyOrder) {
-            assert_eq!(lesser_order_of(nframes * PAGE_SIZE), expected);
+            assert_eq!(lesser_order_of(nframes * PAGE_SIZE), Some(expected));
         }
 
+        assert_eq!(lesser_order_of(0), None);
+        assert_eq!(lesser_order_of(PAGE_SIZE / 4), None);
+        assert_eq!(lesser_order_of(PAGE_SIZE - 1), None);
+        assert_eq!(lesser_order_of(PAGE_SIZE * 2 - 1), Some(0));
         assert_lesser_order_of(1, 0);
         assert_lesser_order_of(2, 1);
         assert_lesser_order_of(3, 1);

@@ -54,26 +54,17 @@ impl Init {
         peer_addr: UnixSocketAddrBound,
         pollee: Pollee,
         peer_cred: SocketCred,
-    ) -> (Connected, Connected) {
-        let Init {
-            addr,
-            is_read_shutdown,
-            is_write_shutdown,
-        } = self;
-
+    ) -> Result<(Connected, Connected), (Error, Self)> {
         pollee.invalidate();
-
-        let cred = SocketCred::<ReadOp>::new_current();
-        let (this_conn, peer_conn) = Connected::new_pair(
-            addr,
+        Connected::new_pair(
+            self.addr.clone(),
             Some(peer_addr),
-            EndpointState::new(pollee, is_read_shutdown.into_inner()),
-            EndpointState::new(Pollee::new(), is_write_shutdown.into_inner()),
-            cred,
+            EndpointState::new(pollee, self.is_read_shutdown()),
+            EndpointState::new(Pollee::new(), self.is_write_shutdown()),
+            SocketCred::<ReadOp>::new_current(),
             peer_cred,
-        );
-
-        (this_conn, peer_conn)
+        )
+        .map_err(|err| (err, self))
     }
 
     pub(super) fn listen(
