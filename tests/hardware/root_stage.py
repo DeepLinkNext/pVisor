@@ -126,7 +126,14 @@ def pipeline(root, binary):
     )
     tree = root / "context/tree"
     (tree / "readonly").mkdir()
-    for cpus, action in [(1, "release"), (4, "fail"), (1, "transfer"), (4, "stop")]:
+    for cpus, action in [
+        (1, "release"),
+        (4, "fail"),
+        (1, "transfer"),
+        (4, "stop"),
+        (2, "kill"),
+        (2, "late"),
+    ]:
         stage, control = root / f"stage-{action}", root / f"control-{action}"
         stage.mkdir()
         control.mkdir()
@@ -164,8 +171,8 @@ def pipeline(root, binary):
             ) as proc,
         ):
 
-            def wait_for(ready):
-                deadline = time.monotonic() + 10
+            def wait_for(ready, timeout=10):
+                deadline = time.monotonic() + timeout
                 while not ready():
                     assert proc.poll() is None, output.read_text()
                     if time.monotonic() >= deadline:
@@ -180,7 +187,14 @@ def pipeline(root, binary):
                     fault.touch()
                 (control / "go").touch()
                 marker = "WAL_BACKPRESSURE" if action == "transfer" else "WAL_STAGED"
-                wait_for(lambda: marker in output.read_text())
+                if action in ("kill", "late"):
+                    wait_for(
+                        lambda: "WAL_RESUME" in output.read_text(),
+                        40 if action == "late" else 5,
+                    )
+                    assert not (upper / "later").exists()
+                else:
+                    wait_for(lambda: marker in output.read_text())
                 assert not (upper / "append").exists()
                 assert not (upper / "private-0").exists()
                 assert not (upper / "backpressure").exists()
@@ -195,13 +209,18 @@ def pipeline(root, binary):
                     continue
                 if action == "transfer":
                     fault.unlink()
-                (stage / ("fail" if action == "fail" else "release")).touch()
+                (stage / ("fail" if action in ("fail", "kill") else "release")).touch()
                 assert proc.wait(timeout=30) == 0, output.read_text()
             finally:
                 if proc.poll() is None:
                     (stage / "release").touch()
                     proc.kill()
         assert "WAL_PIPELINE_OK" in output.read_text()
+        if action in ("kill", "late"):
+            assert (upper / "later").read_bytes() == b"next"
+            assert (upper / "wal-barrier").read_bytes() == b"source"
+            print(f"resumed WAL after {action}")
+            continue
         if action == "transfer":
             accepted = int(output.read_text().split("WAL_BACKPRESSURE ")[1].split()[0])
             assert (upper / "backpressure").read_bytes() == b"\x5a" * accepted

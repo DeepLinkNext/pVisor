@@ -31,7 +31,7 @@ int syncfs(int fd) {
         int marker = openat(fd, "entered", O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (marker >= 0) {
             close(marker);
-            for (int i = 0; i < 15000; ++i) {
+            for (int i = 0; i < 45000; ++i) {
                 if (faccessat(fd, "release", F_OK, 0) == 0)
                     return syscall(SYS_syncfs, fd);
                 if (faccessat(fd, "fail", F_OK, 0) == 0) {

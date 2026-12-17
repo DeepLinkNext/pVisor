@@ -170,6 +170,33 @@ fn wait_for(path: &str) -> io::Result<()> {
 
 fn wal_pipeline(action: &str) -> io::Result<()> {
     fs::rename("/rename-source", "/wal-barrier")?;
+    if action == "kill" || action == "late" {
+        let start = Instant::now();
+        if action == "kill" {
+            use std::os::unix::process::ExitStatusExt;
+            let mut child = std::process::Command::new("/probe")
+                .arg("wal-sync-child")
+                .spawn()?;
+            wait_for("/readonly/go")?;
+            child.kill()?;
+            assert_eq!(child.wait()?.signal(), Some(9));
+        } else {
+            let error = fs::File::open("/wal-barrier")?.sync_all().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(110));
+            assert!(start.elapsed() >= Duration::from_secs(29));
+        }
+        fs::write("/later", b"next")?;
+        println!("WAL_RESUME");
+        io::stdout().flush()?;
+        let later = fs::File::open("/later")?;
+        if action == "kill" {
+            // A failed reply still belongs to the abandoned barrier.
+            assert_eq!(later.sync_all().unwrap_err().raw_os_error(), Some(5));
+        }
+        later.sync_all()?;
+        println!("WAL_PIPELINE_OK");
+        return Ok(());
+    }
     let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
     wait_for("/readonly/go")?;
     if action == "transfer" {
@@ -883,6 +910,7 @@ fn main() -> io::Result<()> {
         .take_while(|word| *word != "--");
     let wal = args.clone().any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-sync-child") => return fs::File::open("/wal-barrier")?.sync_all(),
         Some("wal-pipeline") => {
             assert!(wal);
             return wal_pipeline(&std::env::args().nth(2).unwrap());

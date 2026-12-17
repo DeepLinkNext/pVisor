@@ -53,8 +53,19 @@ pub struct FuseSession {
     negotiated_flags2: FuseInitFlags2,
 }
 
+/// A submitted SYNCFS whose reply may outlive the syncing task.
+pub struct WalSync(Arc<FuseWaiter>);
+
+impl WalSync {
+    /// A timed-out wait preserves the request and can be resumed without resubmitting.
+    pub fn wait(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
+        let payload = self.0.wait_wal(wait)?.payload_len()?;
+        self.0.parse_reply::<SyncFsOperation>(payload)
+    }
+}
+
 /// Waits for WAL descriptor admission or completion.
-/// Returns false only when the wait expires without satisfying the predicate.
+/// Returns false if the deadline or cancellation wins before the predicate.
 pub type WalWait<'a> = dyn Fn(&WaitQueue, &mut dyn FnMut() -> bool) -> bool + 'a;
 
 impl FuseSession {
@@ -577,8 +588,8 @@ impl FuseSession {
         self.do_fuse_op(FUSE_ROOT_ID, SyncFsOperation)
     }
 
-    /// Requests publication and backing synchronization of the private WAL.
-    pub fn wal_sync(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
+    /// Submits the current cursor. Keep it fixed until the returned request completes.
+    pub fn start_wal_sync(&self, wait: &WalWait<'_>) -> Result<WalSync, FuseError> {
         let waiter = self.device.submit_fuse_op_as(
             FUSE_ROOT_ID,
             &mut SyncFsOperation,
@@ -587,8 +598,7 @@ impl FuseSession {
             request_credentials(),
             Some(wait),
         )?;
-        let payload = waiter.wait_wal(wait)?.payload_len()?;
-        waiter.parse_reply::<SyncFsOperation>(payload)
+        Ok(WalSync(waiter))
     }
 }
 

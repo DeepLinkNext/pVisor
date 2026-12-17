@@ -698,8 +698,11 @@ caller receives its barrier error; another waiter can retry. A failed
 transfer affects only prefixes beyond the staged end. A failed write sync does
 not roll back staged bytes. A failed final sync fails container completion.
 Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
-worker. An unconfirmed transport request instead stalls the generation; its
-DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
+worker. If a SYNCFS caller times out or receives SIGKILL, the journal retains
+the submitted barrier and its fixed cursor. A later sync waits for the same
+reply before advancing the cursor. No credit is granted on timeout or failure.
+An unconfirmed data transfer still stalls the generation and retains its DMA
+buffers. Unpublished WAL is not crash-recoverable.
 
 WAL ABI 6 adds block release hints to ABI 5, retaining timestamps, symlink ownership and compound
 rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
@@ -735,11 +738,13 @@ length continues to grow. Use allocated blocks for its physical footprint.
 `PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
 bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
-A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
-retrying requests with outstanding DMA.
+A stalled WAL data transfer fails the generation with `ETIMEDOUT`. A slow
+barrier retains its request until the completion is known.
 
 Pipes and Unix stream and sequenced-packet sockets use individual pages for
-each 64 KiB ring. Pipes keep the 4 KiB atomic write limit. Page-cache
+each 64 KiB ring. Admission checks preserve the kernel page reserve. Pipe
+handles are reserved before publishing readers or writers. Pipes keep the
+4 KiB atomic write limit. Page-cache
 invalidation and writeback keep range-wide mapping synchronization and
 store page lists in blocks of up to 64 entries. RCU queues preserve the
 grace-period boundary and FIFO order with up to 128 callbacks per block.

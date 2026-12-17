@@ -12,7 +12,7 @@ use core::{
 use ostd::sync::WaitQueue;
 
 use aster_fuse::FuseError;
-use aster_virtio::device::filesystem::device::{FuseSession, WalWait};
+use aster_virtio::device::filesystem::device::{FuseSession, WalSync, WalWait};
 
 use super::wal_namespace::{
     CHUNK_BYTES, ROOT_WAL_MAX_BYTES, WAL_BLOCK, WAL_RELEASE, wire::MAX_FRAME,
@@ -65,6 +65,8 @@ struct Stream {
     reserved: QueueSpace,
     transferring: bool,
     publishing: bool,
+    // A caller may time out or be killed while the host still owns the barrier.
+    pending_sync: Option<WalSync>,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
@@ -400,10 +402,10 @@ impl Journal {
         if let Some(result) = ready() {
             return result;
         }
-        match self.progress.wait_until_or_timeout(ready, &STALL_TIMEOUT) {
+        match self.progress.pause_killable(ready, STALL_TIMEOUT) {
             Ok(result) => result,
-            // A queued caller owns no DMA. Only wal_io can declare the transport stalled.
-            Err(_) => Err(Errno::ETIMEDOUT.into()),
+            Err(error) if error.error() == Errno::ETIME => Err(Errno::ETIMEDOUT.into()),
+            Err(error) => Err(error),
         }
     }
 
@@ -530,7 +532,47 @@ impl Journal {
     }
 
     fn publish(&self, previous: usize, end: usize) -> Result<()> {
-        // A lost reply can retry the same cursor without restaging its bytes.
+        let clock = MonotonicClock::get();
+        let deadline = clock.read_time() + STALL_TIMEOUT;
+        let interrupted = core::cell::Cell::new(false);
+        let wait = |queue: &WaitQueue, ready: &mut dyn FnMut() -> bool| {
+            let remaining = deadline.saturating_sub(clock.read_time());
+            if remaining.is_zero() {
+                return ready();
+            }
+            match queue.pause_killable(|| ready().then_some(()), remaining) {
+                Ok(()) => true,
+                Err(error) => {
+                    interrupted.set(error.error() == Errno::EINTR);
+                    false
+                }
+            }
+        };
+        let convert = |err| match err {
+            FuseError::TimedOut if interrupted.get() => Error::new(Errno::EINTR),
+            other => Error::from(other),
+        };
+        let complete = |request: WalSync| {
+            let result = request.wait(&wait);
+            if matches!(result, Err(FuseError::TimedOut)) {
+                self.stream.lock().pending_sync = Some(request);
+            }
+            result.map_err(convert)
+        };
+
+        // The host reads the shared cursor during dispatch. Resolve any previous
+        // request before changing it, even when the old caller no longer exists.
+        let pending = self.stream.lock().pending_sync.take();
+        if let Some(request) = pending {
+            complete(request)?;
+            if end == previous {
+                return Ok(());
+            }
+        }
+        // A data transfer may have stalled while the prior barrier was pending.
+        if self.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
         if end > previous {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             crate::device::publish_wal_cursor(previous, end)?;
@@ -538,7 +580,7 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
             self.stream.lock().published = end;
         }
-        self.wal_io(|wait| self.session.wal_sync(wait))
+        complete(self.session.start_wal_sync(&wait).map_err(convert)?)
     }
 
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {
