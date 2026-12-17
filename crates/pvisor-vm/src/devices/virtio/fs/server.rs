@@ -185,7 +185,7 @@ impl WalSpool {
         {
             return Err(einval());
         }
-        crate::root_stage::read_staged_wal(&self.file, offset, bytes)
+        self.stage.read_wal(&self.file, offset, bytes)
     }
 }
 

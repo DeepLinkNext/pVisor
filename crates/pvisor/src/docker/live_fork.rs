@@ -357,6 +357,11 @@ fn copy_fork_trees(
     // Replay reconstructs the published upper. Scratch replicas stay with the source.
     fs::create_dir(&upper)?;
     fs::create_dir(&work)?;
+    // Keep the immutable history outside the per-child tree inventory.
+    fs::rename(
+        dir.join("work/branch-wal/window"),
+        stage.join("wal-history"),
+    )?;
     copy_live_tree(&dir.join("work/branch-wal"), &work.join("branch-wal"))?;
     Ok((
         crate::environment_snapshot::inventory(&upper)?,
@@ -699,6 +704,10 @@ impl Store {
                     == names.len(),
             "invalid or duplicate child names"
         );
+        ensure!(
+            !rust_native() || (!offload && placements.is_empty() && pool.is_none()),
+            "root WAL live fork does not support offload or managed children"
+        );
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;
@@ -731,10 +740,6 @@ impl Store {
             saved.root_wal == rust_native(),
             "fork guest kernel selection changed"
         );
-        ensure!(
-            !saved.root_wal || (!offload && placements.is_empty() && pool.is_none()),
-            "root WAL live fork does not support offload or managed children"
-        );
         let mut children = Vec::new();
         let mut staged = Vec::new();
         for name in names {
@@ -757,6 +762,12 @@ impl Store {
                     &copy_live_tree(&stage.path().join(part), &dir.join(part))? == inventory,
                     "fork filesystem changed"
                 );
+            }
+            if saved.root_wal {
+                fs::hard_link(
+                    stage.path().join("wal-history"),
+                    dir.join("work/branch-wal/window"),
+                )?;
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
             if !placements.is_empty() {

@@ -1502,11 +1502,15 @@ pvisor container branch source --names child1 child2
 ```
 
 The parent and children use one or two vCPUs each. Ordinary child RAM uses
-the same sealed backing as Linux live fork. Each child replays an independent
-copy of the root WAL. Fork requires a fully synced, unreclaimed WAL of at
-most 8 MiB including record overhead. This limit applies at capture only.
-A rejected capture leaves the source running. Start a fresh parent if the
-history exceeds the limit. Further syncs do not shorten it.
+the same sealed backing as Linux live fork. The source and its children read
+one shared, read-only WAL history. Each VM retains its own mapped window and
+appends new data privately. A later fork from the same source creates a new
+history and leaves existing children on their original history.
+
+Capture requires a synced WAL with no history reclamation. If the host has
+already reclaimed WAL blocks, start a fresh source. Each child still replays
+the history into its own writable root, so large histories increase startup
+time. Keep the store private and on a filesystem that supports hard links.
 Nested branches, managed children, offload and durable snapshots are unsupported.
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a

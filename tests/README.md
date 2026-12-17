@@ -281,11 +281,12 @@ for cpus in 1 2; do
 done
 ```
 
-Each run builds a local scratch image in an isolated store, branches four
-children, removes the parent and checks RAM and WAL file identities via
-`/proc`. The guest verifies inherited heap bytes, an open descriptor
-past the mapped WAL prefix, and independent writes. Rejected offload and
-oversized history exercise parent recovery. Use `--children 2` on smaller hosts.
+Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
+open file. It checks the source and four children for read-only descriptors
+to one history inode, forks the source again and removes it. The guest
+verifies inherited heap bytes, descriptor offsets, detached data and
+independent 2 MiB appends. The runner checks private WAL blocks, shared
+RAM identity and an unchanged history digest. Use `--children 2` on smaller hosts.
 
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):

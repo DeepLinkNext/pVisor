@@ -66,12 +66,18 @@ disables the mapped image index, lower and logical data caches, logical
 directory and negative entry caches, and read-only flush elision.
 
 During live fork, the frozen server checks the published, accepted and
-synced offsets and rejects staged tails or reclaimed history. The 8 MiB
-limit bounds the logical WAL copied and replayed for each child. The
-server snapshot stores a SHA-256 digest of the session IDs, mapped window
-and append area. The runner copies the baseline and window under
-`work/branch-wal`. Restore maps a private WAL outside ordinary COW RAM,
-checks the digest and replays the publication before guest execution.
+synced offsets and rejects staged tails or a recovery checkpoint. It streams
+the session IDs, mapped window and spool tail into one read-only file and
+binds its SHA-256 digest to the server snapshot. The source switches reads
+to the frozen file before punching holes in its private tail. The runner
+hard-links the same inode into each child's `work/branch-wal/window`.
+Restore checks the digest and replays the publication into a private upper.
+
+Each VM keeps the ABI header and 1 MiB mapped payload in its own memfd.
+The remainder is sparse up to the inherited end. Append offsets stay
+monotonic. Refaults and replay can read across the shared/private boundary.
+Reclaim hints never punch the shared file, whose lifetime follows its links
+and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 

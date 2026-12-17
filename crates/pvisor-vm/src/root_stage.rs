@@ -31,16 +31,16 @@ pub(crate) fn wal_spool_offset(offset: u64) -> u64 {
     WAL_WINDOW_SIZE as u64 + (offset - WAL_MAPPED_PAYLOAD as u64)
 }
 
-pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+fn read_staged_wal(file: &File, base: u64, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
     let mapped = (WAL_MAPPED_PAYLOAD as u64)
         .saturating_sub(offset)
         .min(bytes.len() as u64) as usize;
     let (prefix, tail) = bytes.split_at_mut(mapped);
     if !prefix.is_empty() {
-        file.read_exact_at(prefix, WAL_HEADER_SIZE as u64 + offset)?;
+        file.read_exact_at(prefix, base + WAL_HEADER_SIZE as u64 + offset)?;
     }
     if !tail.is_empty() {
-        file.read_exact_at(tail, wal_spool_offset(offset + mapped as u64))?;
+        file.read_exact_at(tail, base + wal_spool_offset(offset + mapped as u64))?;
     }
     Ok(())
 }
@@ -98,6 +98,7 @@ impl Publication {
 
 struct ReplicaTemplate {
     fork_root: Option<PathBuf>,
+    history: std::sync::RwLock<Option<fork::History>>,
     scratch: tempfile::TempDir,
     mask: Option<String>,
     baseline: u64,
@@ -112,97 +113,11 @@ pub(crate) struct RootStage {
     cursor: std::sync::Mutex<Publication>,
 }
 
-// Bound the full copy and replay cost per child until checkpointed forks are supported.
-const FORK_MAX: u64 = 8 << 20;
-const FORK_IDS: usize = 16;
-
-pub(crate) fn load_fork_window(mount: &Path, window: &File) -> io::Result<(u64, u64)> {
-    let source = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(mount.join("window"))?;
-    let size = source.metadata()?.len();
-    if !(FORK_IDS as u64 + WAL_WINDOW_SIZE as u64..=FORK_IDS as u64 + wal_spool_offset(FORK_MAX))
-        .contains(&size)
-    {
-        return Err(invalid("WAL fork window size"));
-    }
-    let mut ids = [0; FORK_IDS];
-    source.read_exact_at(&mut ids, 0)?;
-    let mut bytes = vec![0; size as usize - FORK_IDS];
-    source.read_exact_at(&mut bytes, FORK_IDS as u64)?;
-    if bytes[8..16] != wal_abi_version().to_le_bytes() {
-        return Err(invalid("WAL fork ABI mismatch"));
-    }
-    window.write_all_at(&bytes, 0)?;
-    Ok((
-        u64::from_le_bytes(ids[..8].try_into().unwrap()),
-        u64::from_le_bytes(ids[8..].try_into().unwrap()),
-    ))
-}
+#[path = "root_stage/fork.rs"]
+mod fork;
+pub(crate) use fork::load_fork_window;
 
 impl RootStage {
-    fn fork_bytes(&self, window: &File) -> io::Result<Vec<u8>> {
-        let len = window.metadata()?.len();
-        if !(WAL_WINDOW_SIZE as u64..=wal_spool_offset(FORK_MAX)).contains(&len) {
-            return Err(invalid("invalid WAL fork size (8 MiB maximum)"));
-        }
-        let mut bytes = vec![0; FORK_IDS + len as usize];
-        bytes[..8].copy_from_slice(&self.template.baseline.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.template.generation.to_le_bytes());
-        let data = &mut bytes[FORK_IDS..];
-        window.read_exact_at(data, 0)?;
-        if data[8..16] != wal_abi_version().to_le_bytes() {
-            return Err(invalid("WAL fork ABI mismatch"));
-        }
-        Ok(bytes)
-    }
-
-    pub(crate) fn freeze_spool(&self, window: &File, staged: u64) -> io::Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
-        let root = self
-            .template
-            .fork_root
-            .as_ref()
-            .ok_or_else(|| invalid("live WAL spool requires fork mode"))?;
-        let mut last = self.cursor.lock().unwrap();
-        let end = published_end(window, last.end)?;
-        if staged > FORK_MAX {
-            return Err(invalid("WAL history exceeds live fork limit of 8 MiB"));
-        }
-        if end != last.end
-            || self.synced() != end as u64
-            || staged != (end as u64).max(WAL_MAPPED_PAYLOAD as u64)
-            || wal_spool_offset(staged) != window.metadata()?.len()
-            || last.recovery.is_some()
-        {
-            return Err(invalid(
-                "WAL fork needs a synced publication and intact bounded history",
-            ));
-        }
-        last.ready = last.wait_for_spare(REFRESH_TIMEOUT)?;
-        let bytes = self.fork_bytes(window)?;
-        if bytes[FORK_IDS + WAL_HEADER_SIZE..][..last.mapped.len()] != last.mapped[..] {
-            return Err(invalid("accepted WAL prefix changed"));
-        }
-        let tmp = tempfile::NamedTempFile::new_in(root)?;
-        tmp.as_file().write_all_at(&bytes, 0)?;
-        tmp.persist(root.join("window")).map_err(|e| e.error)?;
-        Ok(Sha256::digest(bytes).into())
-    }
-
-    pub(crate) fn restore_spool(&self, window: &Arc<File>, expected: [u8; 32]) -> io::Result<u64> {
-        use sha2::{Digest, Sha256};
-        let bytes = self.fork_bytes(window)?;
-        if self.template.fork_root.is_none() || <[u8; 32]>::from(Sha256::digest(&bytes)) != expected
-        {
-            return Err(invalid("WAL fork binding mismatch"));
-        }
-        let staged = (bytes.len() - FORK_IDS - WAL_WINDOW_SIZE + WAL_MAPPED_PAYLOAD) as u64;
-        self.commit_batch(window, staged)?;
-        Ok(staged)
-    }
-
     pub(crate) fn new(
         scratch: tempfile::TempDir,
         target: PathBuf,
@@ -214,6 +129,7 @@ impl RootStage {
         Self {
             template: Arc::new(ReplicaTemplate {
                 fork_root,
+                history: Default::default(),
                 scratch,
                 mask,
                 baseline,
@@ -334,7 +250,7 @@ impl RootStage {
                 None => Replica::new(&self.template),
             }
             .and_then(|mut base| {
-                base.apply_batch(through, through, &last.mapped, window)?;
+                base.apply_batch(through, through, &last.mapped, window, &self.template)?;
                 Ok(base)
             });
             match updated {
@@ -349,9 +265,21 @@ impl RootStage {
             }
         }
         let mut released = 0;
+        let shared = self
+            .template
+            .history
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |h| h.end);
         for range in ranges {
-            let len = range.end - range.start;
-            punch(window, wal_spool_offset(range.start), len)?;
+            // The shared prefix stays pinned until the last branch drops it.
+            let start = range.start.max(shared);
+            if start >= range.end {
+                continue;
+            }
+            let len = range.end - start;
+            punch(window, wal_spool_offset(start), len)?;
             released += len;
         }
         Ok(released)
@@ -373,7 +301,7 @@ impl RootStage {
         mapped.resize(size, 0);
         let result = window
             .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
-            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
+            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window, &self.template))
             .and_then(|()| exchange(&candidate.upper(), &self.target));
         if let Err(err) = result {
             mapped.truncate(old_len);
@@ -393,7 +321,7 @@ impl RootStage {
                 }
                 None => Replica::new(&template)?,
             };
-            spare.apply_batch(end, end, &mapped, &window)?;
+            spare.apply_batch(end, end, &mapped, &window, &template)?;
             Ok(spare)
         });
         match refresh {
@@ -528,11 +456,87 @@ mod tests {
         assert!(stage.freeze_spool(&file, mapped - 1).is_err());
         file.set_len(wal_spool_offset(mapped + 1))?;
         assert!(stage.freeze_spool(&file, mapped + 1).is_err());
-        file.set_len(wal_spool_offset(FORK_MAX + 1))?;
-        assert!(stage.freeze_spool(&file, FORK_MAX + 1).is_err());
         file.set_len(WAL_WINDOW_SIZE as u64)?;
         let digest = stage.freeze_spool(&file, mapped)?;
         assert_eq!(stage.freeze_spool(&file, mapped)?, digest);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn shared_tail_survives_rotation_and_reads_cross_the_private_boundary() -> io::Result<()> {
+        let (_temp, source, mut writer) = root_fixture(true)?;
+        let dir = source.template.scratch.path();
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let mut history = Vec::new();
+        for value in 0..80 {
+            writer
+                .commit_stream(
+                    Operation::PrivateData {
+                        data: vec![value; model::CHUNK_BYTES],
+                    },
+                    |frame| {
+                        history.extend_from_slice(frame);
+                        Ok::<(), model::wire::WireError>(())
+                    },
+                )
+                .unwrap();
+        }
+        let split = history.len() as u64;
+        window.write_all_at(&history[..WAL_MAPPED_PAYLOAD], WAL_HEADER_SIZE as u64)?;
+        window.write_all_at(&history[WAL_MAPPED_PAYLOAD..], WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&split.to_le_bytes(), 0)?;
+        source.commit_batch_with_barrier(&window, split, |_| Ok(()))?;
+        let digest = source.freeze_spool(&window, split)?;
+        let (_temp2, child, _) = root_fixture(true)?;
+        let child_dir = child.template.scratch.path();
+        let path = child_dir.join("window");
+        let private = Arc::new(tempfile::tempfile()?);
+        fs::copy(dir.join("window"), &path)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .write_all_at(b"bad", WAL_WINDOW_SIZE as u64 + 32)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o400))?;
+        load_fork_window(child_dir, &private)?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert_eq!(child.synced(), 0);
+        fs::remove_file(&path)?;
+        fs::hard_link(dir.join("window"), &path)?;
+        load_fork_window(child_dir, &private)?;
+        child.restore_spool(&private, digest)?;
+        writer
+            .commit_stream(
+                Operation::PrivateData {
+                    data: vec![97; 512],
+                },
+                |frame| {
+                    history.extend_from_slice(frame);
+                    Ok::<(), model::wire::WireError>(())
+                },
+            )
+            .unwrap();
+        let end = history.len() as u64;
+        window.write_all_at(&history[split as usize..], wal_spool_offset(split))?;
+        window.write_all_at(&end.to_le_bytes(), 0)?;
+        source.commit_batch_with_barrier(&window, end, |_| Ok(()))?;
+        let mut read = vec![0; history.len()];
+        source.read_wal(&window, 0, &mut read)?;
+        assert_eq!(read, history);
+        assert_ne!(source.freeze_spool(&window, end)?, digest);
+        assert_ne!(path.metadata()?.ino(), dir.join("window").metadata()?.ino());
+        fs::remove_file(path)?;
+        read.fill(0);
+        child.read_wal(&private, 0, &mut read[..split as usize])?;
+        assert_eq!(&read[..split as usize], &history[..split as usize]);
+        let id = (WAL_MAPPED_PAYLOAD / model::WAL_BLOCK) as u64;
+        assert_eq!(child.reclaim(&private, &id.to_le_bytes())?, 0);
+        read.fill(0);
+        source.read_wal(&window, 0, &mut read)?;
+        assert_eq!(read, history);
+        child.cleanup();
+        source.cleanup();
         Ok(())
     }
 
@@ -570,6 +574,10 @@ mod tests {
         let digest = parent.freeze_spool(&window, staged)?;
         assert!(parent.target.join("seed").exists());
         let (_dest, child, _) = root_fixture(true)?;
+        fs::hard_link(
+            root.join("window"),
+            child.template.scratch.path().join("window"),
+        )?;
         let private = Arc::new(tempfile::tempfile()?);
         assert_eq!(load_fork_window(&root, &private)?, parent.session_ids());
         private.write_all_at(b"!", WAL_HEADER_SIZE as u64)?;

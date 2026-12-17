@@ -139,13 +139,14 @@ impl Replica {
         accepted_end: usize,
         mapped: &[u8],
         window: &File,
+        root: &ReplicaTemplate,
     ) -> io::Result<()> {
         self.advance(end, accepted_end, |buf, offset| {
             let copied = buf.len().min(mapped.len().saturating_sub(offset));
             if copied > 0 {
                 buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
             }
-            read_staged_wal(window, (offset + copied) as u64, &mut buf[copied..])
+            root.read_wal(window, (offset + copied) as u64, &mut buf[copied..])
         })
     }
 

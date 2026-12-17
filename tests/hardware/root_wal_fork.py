@@ -1,6 +1,7 @@
-"""Exercise same-host OCI live fork with the Rust kernel and a private root WAL."""
+"""Verify shared WAL history and private appends during Rust native OCI live fork."""
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -9,8 +10,10 @@ import time
 from pathlib import Path
 
 
-def mappings(binary, root, count):
+def mappings(binary, root, count, phase):
     rows = []
+    base = next((root / "store/instances").glob("*/work/branch-wal/window"), None)
+    expected = base.stat() if base else None
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             if (proc / "exe").resolve() != binary:
@@ -22,12 +25,43 @@ def mappings(binary, root, count):
             continue
         ram = {line.split()[4] for line in lines if "memfd:pvisor-live-fork" in line}
         wal = {line.split()[4] for line in lines if "memfd:pvisor-wal" in line}
-        if ram or wal:
-            assert len(ram) == len(wal) == 1, (proc, ram, wal)
-            rows.append((ram.pop(), wal.pop()))
+        if not wal:
+            continue
+        assert len(wal) == 1, (proc, wal)
+        private = {}
+        history_open = False
+        for fd in (proc / "fd").iterdir():
+            try:
+                stat = fd.stat()
+                if str(stat.st_ino) in wal and "memfd:pvisor-wal" in os.readlink(fd):
+                    private[stat.st_ino] = stat.st_blocks * 512
+                if expected and os.path.samestat(stat, expected):
+                    info = (proc / "fdinfo" / fd.name).read_text().splitlines()
+                    flags = next(line.split()[1] for line in info if line.startswith("flags:"))
+                    assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY
+                    history_open = True
+            except FileNotFoundError:
+                continue
+        if phase != "source":
+            assert history_open, proc
+        assert len(private) == 1, private
+        rows.append((ram, *private.popitem()))
     assert len(rows) == count, rows
-    assert len({ram for ram, _ in rows}) == 1, rows
-    assert len({wal for _, wal in rows}) == count, rows
+    assert len({inode for _, inode, _ in rows}) == count, rows
+    if phase in ("ready", "append"):
+        assert all(len(ram) == 1 for ram, _, _ in rows), rows
+        assert len(set.union(*(ram for ram, _, _ in rows))) == 1, rows
+    return sum(size for _, _, size in rows)
+
+
+def history(root, count):
+    files = list((root / "store/instances").glob("*/work/branch-wal/window"))
+    assert len(files) == count, files
+    stats = [file.stat() for file in files]
+    assert len({(s.st_dev, s.st_ino) for s in stats}) == 1
+    assert all(not s.st_mode & 0o222 for s in stats)
+    assert stats[0].st_size > 26 << 20
+    return stats[0].st_blocks * 512, hashlib.sha256(files[0].read_bytes()).digest()
 
 
 def exercise(root, binary, probe, cpus, count):
@@ -80,7 +114,7 @@ def exercise(root, binary, probe, cpus, count):
         values = []
         for seed in seeds:
             data = seed.read_bytes()
-            assert len(data) == 2 << 20 and data[1:] == bytes([42]) * (len(data) - 1), seed
+            assert len(data) == 24 << 20 and data[1:] == bytes([42]) * (len(data) - 1), seed
             values.append(data[0])
         assert sorted(values) == sorted(expected), values
 
@@ -92,43 +126,54 @@ def exercise(root, binary, probe, cpus, count):
             "container", "branch", "parent", "--offload", "--names", "denied",
             reject="does not support offload",
         )
+        before = mappings(binary, root, 1, "source")
+        assert before > 24 << 20, before
         run("container", "branch", "parent", "--names", *children)
         for name in children:
             wait(name, "prime:71:71")
         published([42] * (count + 1))
+        frozen = mappings(binary, root, count + 1, "frozen")
+        assert frozen < (count + 1) * (2 << 20), frozen
+        shared, digest = history(root, count)
         guest("parent", "set", "99")
         wait("parent", "99:99:71")
         assert guest("parent", "check") == "99"
         published([42] * count + [99])
+        run("container", "branch", "parent", "--names", "later")
+        assert guest("later", "check") == "99"
+        run("rm", "-f", "later")
         run("rm", "-f", "parent")
-        mappings(binary, root, count)
+        assert history(root, count) == (shared, digest)
+        private = mappings(binary, root, count, "ready")
+        assert private < count * (2 << 20), private
         for i, name in enumerate(children, 10):
             assert guest(name, "check") == "42"
             guest(name, "set", "read")
             wait(name, "read:71:71")
             guest(name, "set", str(i))
             wait(name, f"{i}:{i}:71")
+            guest(name, "set", "append")
+            wait(name, f"append:{i}:71")
         published(range(10, 10 + count))
+        after = mappings(binary, root, count, "append")
+        assert count * (2 << 20) <= after - private < count * (3 << 20), (after, private)
+        assert history(root, count) == (shared, digest)
+        print(
+            f"WAL allocated bytes source={before} shared={shared} frozen={frozen} "
+            f"private={private} after={after}"
+        )
         for i, name in enumerate(children, 10):
             guest(name, "set", "verify")
             wait(name, f"verify:{i}:71")
             assert guest(name, "check") == str(i)
             run("rm", "-f", name)
 
-        start("large")
-        guest("large", "set", "oversize")
-        wait("large", "oversize:71:71")
-        run("container", "branch", "large", "--names", "denied", reject="8 MiB")
-        assert guest("large", "check") == "42"
-        guest("large", "set", "98")
-        wait("large", "98:98:71")
-        assert guest("large", "check") == "98"
     except Exception:
         for log in (root / "store/instances").glob("*/*.log"):
             print(log.name, log.read_text(errors="replace")[-1000:])
         raise
     finally:
-        for name in ("parent", *children, "large", "denied"):
+        for name in ("parent", *children, "later", "denied"):
             run("rm", "-f", name, cleanup=True)
 
 
@@ -143,5 +188,7 @@ if __name__ == "__main__":
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f"expected executable at {path}")
     with tempfile.TemporaryDirectory(prefix="wal-fork-") as directory:
-        exercise(Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children)
+        exercise(
+            Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children
+        )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")

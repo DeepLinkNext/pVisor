@@ -53,7 +53,7 @@ jobs:
       - name: Docker checkpoint, container restart and staged bind isolation
         id: docker
         run: python3 tests/hardware/root_stage.py docker target/debug/pvisor "$RUNNER_TEMP/probe"
-      - name: Rust root WAL live fork and parent recovery
+      - name: Rust root WAL live fork and shared history isolation
         run: |
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_wal_fork_guest.rs -o "$RUNNER_TEMP/fork-probe"
           for cpus in 1 2; do

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 const M: usize = 1 << 20;
+const SEED: usize = 24 * M;
 fn write(path: &str, bytes: &[u8]) {
     let mut f = fs::File::create(path).unwrap();
     f.write_all(bytes).unwrap();
@@ -18,14 +19,24 @@ fn main() {
         Some("get") => print!("{}", fs::read_to_string("/result").unwrap_or_default()),
         Some("check") => {
             let bytes = fs::read("/seed").unwrap();
-            assert_eq!(bytes.len(), 2 * M);
+            assert_eq!(bytes.len(), SEED);
             assert!(bytes[1..].iter().all(|&b| b == 42));
             print!("{}", bytes[0])
         }
         _ => {
             let mut x = vec![0u8; 48 * M];
             std::hint::black_box(&mut x);
-            write("/seed", &vec![42; 2 * M]);
+            let mut detached = fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open("/detached")
+                .unwrap();
+            fs::remove_file("/detached").unwrap();
+            detached.write_all(&vec![53; 2 * M]).unwrap();
+            detached.sync_all().unwrap();
+            // Exceed the guest clean page budget before reading the unlinked file.
+            write("/seed", &vec![42; SEED]);
             let mut fd = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -48,13 +59,21 @@ fn main() {
                         std::hint::black_box(&mut x);
                         fd.seek(SeekFrom::Start(M as u64 + 19)).unwrap();
                     }
-                    "read" => assert!(x.iter().all(|&v| v == 71)),
+                    "read" => {
+                        assert!(x.iter().all(|&v| v == 71));
+                        assert!(!fs::exists("/detached").unwrap());
+                        detached.seek(SeekFrom::Start(0)).unwrap();
+                        let mut data = Vec::new();
+                        detached.read_to_end(&mut data).unwrap();
+                        assert_eq!(data, vec![53; 2 * M]);
+                    }
                     "verify" => {
                         assert!(x[..8 * M].iter().all(|&v| v == x[0]));
                         assert!(x[8 * M..].iter().all(|&v| v == 71));
                         assert_eq!(fd.stream_position().unwrap(), 1);
+                        assert_eq!(fs::read("/delta").unwrap(), vec![x[0]; 2 * M]);
                     }
-                    "oversize" => write("/too-large", &vec![13; 9 * M]),
+                    "append" => write("/delta", &vec![x[0]; 2 * M]),
                     _ => {
                         let id = cmd.parse::<u8>().unwrap();
                         assert!(x.iter().all(|&v| v == 71));
