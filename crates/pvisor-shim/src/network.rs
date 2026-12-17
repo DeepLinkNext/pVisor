@@ -7,7 +7,9 @@
 //! bypassed from inside the VM (see pvisor-overlaynet's `vm_smoltcp`
 //! interception profile).
 
-use pvisor_overlaynet::api::{EgressControl, VmNetworkConfiguration, VmNetworkRuntime};
+use pvisor_overlaynet::api::{
+    EgressControl, InterceptionObservation, VmNetworkConfiguration, VmNetworkRuntime,
+};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +22,7 @@ pub(crate) struct VmNetworkAttachment {
     backend: pvisor_overlaynet::api::VmNetwork,
     guest_stream: std::os::unix::net::UnixStream,
     egress: pvisor_overlaynet::api::EgressRuntime,
+    metrics: pvisor_overlaynet::api::InterceptionMetrics,
 }
 
 /// Where the egress sidecar container's Create publishes the OpenSandbox
@@ -40,7 +43,7 @@ pub(crate) fn egress_gate_path(sandbox_id: &str) -> PathBuf {
 
 /// The OpenSandbox egress policy as the server hands it to the sidecar:
 /// `{"defaultAction": "allow"|"deny", "egress": [{"action", "target"}]}`.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct EgressRules {
     #[serde(rename = "defaultAction", default)]
     pub(crate) default_action: String,
@@ -48,7 +51,7 @@ pub(crate) struct EgressRules {
     pub(crate) egress: Vec<EgressRule>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct EgressRule {
     pub(crate) action: String,
     pub(crate) target: String,
@@ -210,6 +213,7 @@ impl VmNetworkAttachment {
                 execution_id: Some("containerd-shim".to_string()),
             },
         );
+        let metrics = vm_config.metrics.clone();
         let (transport, guest_stream) = std::os::unix::net::UnixStream::pair()?;
         transport.set_nonblocking(true)?;
         let backend = pvisor_overlaynet::api::VmNetwork::start_with_io(vm_config, move || {
@@ -231,7 +235,15 @@ impl VmNetworkAttachment {
             backend,
             guest_stream,
             egress,
+            metrics,
         })
+    }
+
+    /// Counters observed so far without shutting the backend down. Used by
+    /// the VM runner's exit hook, where closing the guest stream while the
+    /// VMM net worker is still alive would log a spurious backend failure.
+    pub(crate) fn snapshot(&self) -> pvisor_overlaynet::api::InterceptionSnapshot {
+        self.metrics.snapshot()
     }
 
     /// The shared egress runtime; a policy replaced here takes effect for
@@ -267,6 +279,7 @@ impl VmNetworkAttachment {
             backend,
             guest_stream,
             egress,
+            metrics: _,
         } = self;
         drop(egress);
         drop(guest_stream);
@@ -288,7 +301,7 @@ const GATE_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 
 /// The OpenSandbox egress sidecar's local policy API response. The sidecar
 /// updates this on every POST/PATCH; it does not rewrite the boot-time gate.
-#[derive(serde::Deserialize)]
+#[derive(PartialEq, Eq, serde::Deserialize)]
 struct SidecarPolicyResponse {
     #[serde(default)]
     mode: Option<String>,
@@ -309,22 +322,23 @@ pub(crate) fn watch_sidecar_policy(
     if token.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
         return;
     }
+    let request = format!(
+        "GET /policy HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\
+         OPENSANDBOX-EGRESS-AUTH: {token}\r\nConnection: close\r\n\r\n"
+    );
     std::thread::Builder::new()
         .name("pvisor-egress-api".into())
         .spawn(move || {
             if crate::child::setns_by_path(&netns, crate::plan::NamespaceKind::Network).is_err() {
                 return;
             }
-            let mut last = None;
+            let mut last: Option<EgressRules> = None;
             loop {
                 std::thread::sleep(GATE_WATCH_INTERVAL);
-                let Some(rules) = fetch_sidecar_policy(&token) else {
+                let Some(rules) = fetch_sidecar_policy(&request) else {
                     continue;
                 };
-                let Ok(rendered) = serde_json::to_string(&rules) else {
-                    continue;
-                };
-                if last.as_deref() == Some(rendered.as_str()) {
+                if last.as_ref() == Some(&rules) {
                     continue;
                 }
                 let applied = egress_rules_config(&rules, allow_private)
@@ -332,7 +346,7 @@ pub(crate) fn watch_sidecar_policy(
                     .map(|policy| egress.replace_policy(policy));
                 match applied {
                     Ok(()) => {
-                        last = Some(rendered);
+                        last = Some(rules);
                         eprintln!("pvisor shim: egress policy hot-swapped from sidecar API");
                     }
                     Err(error) => eprintln!(
@@ -344,7 +358,7 @@ pub(crate) fn watch_sidecar_policy(
         .expect("spawn sidecar policy watcher");
 }
 
-fn fetch_sidecar_policy(token: &str) -> Option<EgressRules> {
+fn fetch_sidecar_policy(request: &str) -> Option<EgressRules> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -359,10 +373,6 @@ fn fetch_sidecar_policy(token: &str) -> Option<EgressRules> {
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(2)))
         .ok()?;
-    let request = format!(
-        "GET /policy HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\
-         OPENSANDBOX-EGRESS-AUTH: {token}\r\nConnection: close\r\n\r\n"
-    );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
@@ -399,31 +409,34 @@ pub(crate) fn watch_gate(
         .name("pvisor-egress-gate".into())
         .spawn(move || {
             // The file may have changed since the runner compiled its initial policy.
+            let mut watch = crate::watch::FileWatch::new(&gate);
             let mut last = String::new();
             loop {
-                std::thread::sleep(GATE_WATCH_INTERVAL);
-                let Ok(contents) = std::fs::read_to_string(&gate) else {
-                    // A vanished gate means teardown; the runner process
-                    // exits soon and takes this thread with it.
-                    continue;
-                };
-                if contents == last {
-                    continue;
+                if let Ok(contents) = std::fs::read_to_string(&gate)
+                    && contents != last
+                {
+                    last = contents;
+                    let applied = serde_json::from_str::<EgressRules>(&last)
+                        .map_err(anyhow::Error::new)
+                        .and_then(|rules| {
+                            let config = egress_rules_config(&rules, allow_private)?;
+                            let policy = pvisor_core::NetworkPolicy::compile(&config)?;
+                            egress.replace_policy(policy);
+                            Ok(())
+                        });
+                    match applied {
+                        Ok(()) => eprintln!("pvisor shim: egress policy hot-swapped from gate"),
+                        Err(error) => eprintln!(
+                            "pvisor shim: egress gate republish rejected, keeping previous policy: {error:#}"
+                        ),
+                    }
                 }
-                last = contents;
-                let applied = serde_json::from_str::<EgressRules>(&last)
-                    .map_err(anyhow::Error::new)
-                    .and_then(|rules| {
-                        let config = egress_rules_config(&rules, allow_private)?;
-                        let policy = pvisor_core::NetworkPolicy::compile(&config)?;
-                        egress.replace_policy(policy);
-                        Ok(())
-                    });
-                match applied {
-                    Ok(()) => eprintln!("pvisor shim: egress policy hot-swapped from gate"),
-                    Err(error) => eprintln!(
-                        "pvisor shim: egress gate republish rejected, keeping previous policy: {error:#}"
-                    ),
+                let changed = match watch.as_mut() {
+                    Some(watch) => watch.wait_next(),
+                    None => false,
+                };
+                if !changed {
+                    std::thread::sleep(GATE_WATCH_INTERVAL);
                 }
             }
         })

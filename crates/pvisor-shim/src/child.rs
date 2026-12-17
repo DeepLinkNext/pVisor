@@ -1219,23 +1219,67 @@ fn vm_runner_main() -> Result<i32> {
         .ok()
         .map(|fds| (fds.stdin, fds.stdout, fds.stderr));
 
-    let result = crate::vm::boot_vm(&plan, network, stdio);
-    if let Some(attachment) = owned_attachment {
-        log_network_snapshot(&plan.id, attachment);
+    let cleanup = std::sync::Arc::new(std::sync::Mutex::new(Some(RunnerExitCleanup {
+        id: plan.id.clone(),
+        owned_attachment,
+        gated_attachment,
+        control_socket: crate::sockets::control_socket_path(&plan.id),
+        bridge_sockets: plan
+            .injections
+            .iter()
+            .filter_map(|injection| {
+                injection
+                    .bridge
+                    .map(|port| crate::sockets::bridge_socket_path(&plan.id, port))
+            })
+            .collect(),
+    })));
+    let hook_cleanup = cleanup.clone();
+    let exit_hook = move || {
+        let state = hook_cleanup.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(state) = state {
+            finish_runner_exit(state);
+        }
+    };
+    let result = crate::vm::boot_vm(&plan, network, stdio, Some(Box::new(exit_hook)));
+    // Normal VM shutdown exits inside boot_vm; setup failures return here and
+    // still need the same socket cleanup and network snapshot.
+    let remaining = cleanup.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(state) = remaining {
+        finish_runner_exit(state);
     }
-    if let Some(attachment) = gated_attachment {
-        log_network_snapshot(&plan.id, attachment);
+    result
+}
+
+#[cfg(feature = "vm")]
+struct RunnerExitCleanup {
+    id: String,
+    owned_attachment: Option<crate::network::VmNetworkAttachment>,
+    gated_attachment: Option<crate::network::VmNetworkAttachment>,
+    control_socket: std::path::PathBuf,
+    bridge_sockets: Vec<std::path::PathBuf>,
+}
+
+#[cfg(feature = "vm")]
+fn finish_runner_exit(cleanup: RunnerExitCleanup) {
+    // The runner is about to exit; keep the attachment alive instead of
+    // closing its guest stream while the VMM net worker can still observe it,
+    // which libkrun reports as a fatal backend failure.
+    if let Some(attachment) = cleanup.owned_attachment {
+        log_network_snapshot(&cleanup.id, &attachment);
+        std::mem::forget(attachment);
+    }
+    if let Some(attachment) = cleanup.gated_attachment {
+        log_network_snapshot(&cleanup.id, &attachment);
+        std::mem::forget(attachment);
     }
     // Belt and braces next to the delete-path unlink: a task whose delete
     // never arrives (shim crash, force teardown) still leaves no control or
     // bridge sockets behind once its runner exits.
-    let _ = std::fs::remove_file(crate::sockets::control_socket_path(&plan.id));
-    for injection in &plan.injections {
-        if let Some(port) = injection.bridge {
-            let _ = std::fs::remove_file(crate::sockets::bridge_socket_path(&plan.id, port));
-        }
+    let _ = std::fs::remove_file(&cleanup.control_socket);
+    for path in &cleanup.bridge_sockets {
+        let _ = std::fs::remove_file(path);
     }
-    result
 }
 
 #[cfg(feature = "vm")]
@@ -1273,18 +1317,16 @@ fn bind_pod_resolv_conf(plan: &ContainerPlan) {
 }
 
 #[cfg(feature = "vm")]
-fn log_network_snapshot(id: &str, attachment: crate::network::VmNetworkAttachment) {
-    match attachment.shutdown() {
-        Ok(snapshot) => eprintln!(
-            "pvisor shim: vm network snapshot for {id}: flows_opened={} denied={} connect_failures={} dns_queries={} targets={:?}",
-            snapshot.tcp_flows_opened,
-            snapshot.tcp_flows_denied,
-            snapshot.tcp_connect_failures,
-            snapshot.dns_queries,
-            snapshot.targets
-        ),
-        Err(error) => eprintln!("pvisor shim: vm network shutdown for {id}: {error:#}"),
-    }
+fn log_network_snapshot(id: &str, attachment: &crate::network::VmNetworkAttachment) {
+    let snapshot = attachment.snapshot();
+    eprintln!(
+        "pvisor shim: vm network snapshot for {id}: flows_opened={} denied={} connect_failures={} dns_queries={} targets={:?}",
+        snapshot.tcp_flows_opened,
+        snapshot.tcp_flows_denied,
+        snapshot.tcp_connect_failures,
+        snapshot.dns_queries,
+        snapshot.targets
+    );
 }
 
 /// Sockets the parent-death handler unlinks, precomputed as C strings: the
@@ -1446,6 +1488,7 @@ fn wait_for_egress_rules(
     timeout: std::time::Duration,
 ) -> Result<Option<crate::network::EgressRules>> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut watch = crate::watch::FileWatch::new(gate);
     loop {
         match std::fs::read_to_string(gate) {
             Ok(contents) => match serde_json::from_str(&contents) {
@@ -1454,17 +1497,33 @@ fn wait_for_egress_rules(
                     if std::time::Instant::now() >= deadline {
                         return Ok(None);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    wait_for_gate_change(watch.as_mut(), deadline);
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                wait_for_gate_change(watch.as_mut(), deadline);
             }
             Err(error) => return Err(error).with_context(|| format!("read {}", gate.display())),
         }
+    }
+}
+
+#[cfg(feature = "vm")]
+fn wait_for_gate_change(watch: Option<&mut crate::watch::FileWatch>, deadline: std::time::Instant) {
+    if let Some(watch) = watch
+        && watch.wait_until(deadline)
+    {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if now < deadline {
+        std::thread::sleep(std::cmp::min(
+            std::time::Duration::from_millis(100),
+            deadline - now,
+        ));
     }
 }
 
@@ -2465,6 +2524,66 @@ fn bridge_proxy_main() -> Result<()> {
     Ok(())
 }
 
+/// Deadline for a bridged connection to reach a guest listener that has
+/// completed its loopback TCP connect and written its readiness byte.
+#[cfg(feature = "vm")]
+const BRIDGE_READY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long one host-to-vsock connection waits for the guest readiness byte
+/// before dropping it and retrying; pre-boot libkrun connections can stall.
+#[cfg(feature = "vm")]
+const BRIDGE_READY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(feature = "vm")]
+fn connect_bridge_guest(socket: &str) -> Result<std::os::unix::net::UnixStream> {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + BRIDGE_READY_DEADLINE;
+    let mut delay = std::time::Duration::from_millis(10);
+    loop {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(mut unix) => {
+                unix.set_read_timeout(Some(BRIDGE_READY_READ_TIMEOUT))
+                    .with_context(|| format!("set bridge readiness timeout {socket}"))?;
+                let mut byte = [0u8; 1];
+                match unix.read(&mut byte) {
+                    Ok(1) if byte[0] == pvisor_guest::api::BRIDGE_READY_BYTE => {
+                        unix.set_read_timeout(None)
+                            .with_context(|| format!("clear bridge readiness timeout {socket}"))?;
+                        return Ok(unix);
+                    }
+                    Ok(0) => {}
+                    Ok(_) => {
+                        anyhow::bail!("invalid bridge readiness byte {} from {socket}", byte[0])
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("read bridge readiness from {socket}"));
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => return Err(error).with_context(|| format!("bridge connect {socket}")),
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            anyhow::bail!("bridge guest {socket} did not become ready within 10s");
+        }
+        std::thread::sleep(std::cmp::min(delay, deadline - now));
+        delay = std::cmp::min(delay * 2, std::time::Duration::from_millis(100));
+    }
+}
+
 /// Copy bytes both ways between one accepted TCP connection and the
 /// vsock-backed unix socket: a single unix connection is a single guest
 /// vsock connection, so both directions must share it.
@@ -2472,8 +2591,7 @@ fn bridge_proxy_main() -> Result<()> {
 fn pump_bridge(stream: std::net::TcpStream, socket: &str) -> Result<()> {
     use std::net::Shutdown;
 
-    let mut unix = std::os::unix::net::UnixStream::connect(socket)
-        .with_context(|| format!("bridge connect {socket}"))?;
+    let mut unix = connect_bridge_guest(socket)?;
     let mut unix_write = unix.try_clone().context("clone bridge unix stream")?;
     let mut tcp_write = stream.try_clone().context("clone bridge tcp stream")?;
     let _ = stream.set_nodelay(true);
@@ -2494,6 +2612,35 @@ fn pump_bridge(stream: std::net::TcpStream, socket: &str) -> Result<()> {
 /// Interval between guest-listener polls; port-exposure latency is bounded by it.
 #[cfg(feature = "vm")]
 const EXPOSE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Faster early polling so services started right after boot are exposed
+/// promptly, then steady-state density uses `EXPOSE_POLL_INTERVAL`.
+#[cfg(feature = "vm")]
+const EXPOSE_FAST_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(feature = "vm")]
+const EXPOSE_FAST_POLL_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(feature = "vm")]
+const EXPOSE_BOOT_POLL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Poll faster while booting and right after the guest control adapter
+/// becomes available, then relax to the steady-state interval.
+#[cfg(feature = "vm")]
+fn expose_poll_interval(
+    started: std::time::Instant,
+    ready_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    match ready_at {
+        Some(ready) if now.saturating_duration_since(ready) < EXPOSE_FAST_POLL_WINDOW => {
+            EXPOSE_FAST_POLL_INTERVAL
+        }
+        Some(_) => EXPOSE_POLL_INTERVAL,
+        None if now.saturating_duration_since(started) < EXPOSE_BOOT_POLL_WINDOW => {
+            EXPOSE_FAST_POLL_INTERVAL
+        }
+        None => EXPOSE_POLL_INTERVAL,
+    }
+}
 
 /// Read timeout for one listener poll round trip.
 #[cfg(feature = "vm")]
@@ -2539,40 +2686,46 @@ fn spawn_expose_poller(plan: &ContainerPlan) {
         .filter_map(|injection| injection.bridge)
         .collect();
     let id = plan.id.clone();
-    let exposed: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u16, Child>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     std::thread::Builder::new()
         .name("pvisor-expose".into())
-        .spawn(move || loop {
-            std::thread::sleep(EXPOSE_POLL_INTERVAL);
-            // A failing poll (booting VM, exec disabled, teardown) retries
-            // on the next tick; exposure is advisory.
-            let Ok(reported) = query_guest_listeners(&control) else {
-                continue;
-            };
-            let mut exposed = exposed.lock().unwrap();
-            let current: std::collections::BTreeSet<u16> =
-                exposed.keys().copied().collect();
-            let (add, remove) = expose_delta(&reported, &bridged, &current, budget);
-            for port in remove {
-                if let Some(mut child) = exposed.remove(&port) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    debug!("task {id}: stopped exposing guest port {port}");
-                }
-            }
-            for port in add {
-                match spawn_expose_proxy(&netns, &control, port) {
-                    Ok(child) => {
-                        exposed.insert(port, child);
-                        log::info!(
-                            "task {id}: exposing guest port {port} in the pod network namespace"
-                        );
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let mut ready_at: Option<std::time::Instant> = None;
+            let mut listeners = ListenerQuery::new(&control);
+            let mut exposed: std::collections::HashMap<u16, Child> =
+                std::collections::HashMap::new();
+            loop {
+                let interval = expose_poll_interval(started, ready_at, std::time::Instant::now());
+                std::thread::sleep(interval);
+                // A failing poll (booting VM, exec disabled, teardown) retries
+                // on the next tick; exposure is advisory.
+                let Ok(reported) = listeners.query() else {
+                    continue;
+                };
+                ready_at.get_or_insert_with(std::time::Instant::now);
+                let current: std::collections::BTreeSet<u16> =
+                    exposed.keys().copied().collect();
+                let (add, remove) = expose_delta(&reported, &bridged, &current, budget);
+                for port in remove {
+                    if let Some(mut child) = exposed.remove(&port) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        debug!("task {id}: stopped exposing guest port {port}");
                     }
-                    Err(error) => {
-                        debug!(
-                            "task {id}: exposure proxy for port {port} failed to spawn: {error:#}"
-                        );
+                }
+                for port in add {
+                    match spawn_expose_proxy(&netns, &control, port) {
+                        Ok(child) => {
+                            exposed.insert(port, child);
+                            log::info!(
+                                "task {id}: exposing guest port {port} in the pod network namespace"
+                            );
+                        }
+                        Err(error) => {
+                            debug!(
+                                "task {id}: exposure proxy for port {port} failed to spawn: {error:#}"
+                            );
+                        }
                     }
                 }
             }
@@ -2605,21 +2758,47 @@ fn expose_delta(
     (add, remove)
 }
 
-/// One `Listeners` request over the task's control socket. Failing while the
-/// VM boots, exec is disabled or the socket is gone is expected; the caller
-/// retries on the next tick.
+/// Reusable `Listeners` control connection. A connection survives successful
+/// polls; failures drop it so the next tick reconnects.
 #[cfg(feature = "vm")]
-fn query_guest_listeners(control: &Path) -> Result<Vec<u16>> {
-    use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
+struct ListenerQuery {
+    control: std::path::PathBuf,
+    stream: Option<std::os::unix::net::UnixStream>,
+}
 
-    let mut stream = std::os::unix::net::UnixStream::connect(control)?;
-    stream.set_read_timeout(Some(EXPOSE_POLL_TIMEOUT))?;
-    GuestFrameWrite::write_frame(&mut stream, &Request::Listeners {})?;
-    match GuestFrameRead::read_frame::<Reply>(&mut stream)? {
-        Reply::Value { value } => serde_json::from_value(value).context("parse Listeners reply"),
-        Reply::Error { message } => anyhow::bail!("Listeners rejected: {message}"),
-        Reply::Failure { message, .. } => anyhow::bail!("Listeners failed: {message}"),
-        reply => anyhow::bail!("unexpected Listeners reply: {reply:?}"),
+#[cfg(feature = "vm")]
+impl ListenerQuery {
+    fn new(control: &Path) -> Self {
+        Self {
+            control: control.to_path_buf(),
+            stream: None,
+        }
+    }
+
+    fn query(&mut self) -> Result<Vec<u16>> {
+        use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
+
+        if self.stream.is_none() {
+            let stream = std::os::unix::net::UnixStream::connect(&self.control)?;
+            stream.set_read_timeout(Some(EXPOSE_POLL_TIMEOUT))?;
+            self.stream = Some(stream);
+        }
+        let result = (|| {
+            let stream = self.stream.as_mut().context("listener stream")?;
+            GuestFrameWrite::write_frame(stream, &Request::Listeners {})?;
+            match GuestFrameRead::read_frame::<Reply>(stream)? {
+                Reply::Value { value } => {
+                    serde_json::from_value(value).context("parse Listeners reply")
+                }
+                Reply::Error { message } => anyhow::bail!("Listeners rejected: {message}"),
+                Reply::Failure { message, .. } => anyhow::bail!("Listeners failed: {message}"),
+                reply => anyhow::bail!("unexpected Listeners reply: {reply:?}"),
+            }
+        })();
+        if result.is_err() {
+            self.stream = None;
+        }
+        result
     }
 }
 
@@ -2774,6 +2953,33 @@ mod tests {
         let outcome = wait_for_egress_rules(&gate, std::time::Duration::from_millis(400)).unwrap();
         assert!(outcome.is_none(), "garbage must fall back, not error");
         assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+    }
+
+    #[cfg(feature = "vm")]
+    #[test]
+    fn expose_poll_relaxes_after_boot_and_readiness_windows() {
+        let started = std::time::Instant::now();
+        let early = started + std::time::Duration::from_secs(1);
+        let booted = started + std::time::Duration::from_secs(31);
+        assert_eq!(
+            expose_poll_interval(started, None, early),
+            EXPOSE_FAST_POLL_INTERVAL
+        );
+        assert_eq!(
+            expose_poll_interval(started, None, booted),
+            EXPOSE_POLL_INTERVAL
+        );
+        let ready = started + std::time::Duration::from_secs(2);
+        let ready_recent = ready + std::time::Duration::from_secs(9);
+        let ready_old = ready + EXPOSE_FAST_POLL_WINDOW;
+        assert_eq!(
+            expose_poll_interval(started, Some(ready), ready_recent),
+            EXPOSE_FAST_POLL_INTERVAL
+        );
+        assert_eq!(
+            expose_poll_interval(started, Some(ready), ready_old),
+            EXPOSE_POLL_INTERVAL
+        );
     }
 
     #[cfg(feature = "vm")]
@@ -2992,7 +3198,7 @@ mod tests {
 
     #[cfg(feature = "vm")]
     #[test]
-    fn expose_query_parses_listener_replies() {
+    fn expose_query_reuses_one_connection_for_listener_replies() {
         use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
 
         let directory = tempfile::tempdir().unwrap();
@@ -3000,21 +3206,27 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
         let guest = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(matches!(
-                GuestFrameRead::read_frame::<Request>(&mut stream).unwrap(),
-                Request::Listeners {}
-            ));
-            GuestFrameWrite::write_frame(
-                &mut stream,
-                &Reply::Value {
-                    value: serde_json::json!([80u16, 443u16]),
-                },
-            )
-            .unwrap();
+            for expected in [vec![80u16, 443], vec![443, 8080]] {
+                assert!(matches!(
+                    GuestFrameRead::read_frame::<Request>(&mut stream).unwrap(),
+                    Request::Listeners {}
+                ));
+                GuestFrameWrite::write_frame(
+                    &mut stream,
+                    &Reply::Value {
+                        value: serde_json::json!(expected),
+                    },
+                )
+                .unwrap();
+            }
         });
-        assert_eq!(query_guest_listeners(&control).unwrap(), vec![80, 443]);
+        let mut query = ListenerQuery::new(&control);
+        assert_eq!(query.query().unwrap(), vec![80, 443]);
+        assert_eq!(query.query().unwrap(), vec![443, 8080]);
+        drop(query);
         guest.join().unwrap();
-        assert!(query_guest_listeners(&control).is_err());
+        let missing = directory.path().join("missing.sock");
+        assert!(ListenerQuery::new(&missing).query().is_err());
     }
 
     #[cfg(feature = "vm")]

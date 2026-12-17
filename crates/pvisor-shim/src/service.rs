@@ -76,6 +76,16 @@ fn notify_exit(sender: &watch::Sender<Option<ExitInfo>>, exit: ExitInfo) {
     sender.send_replace(Some(exit));
 }
 
+async fn open_container_io(
+    io: crate::plan::IoPlan,
+    label: &'static str,
+) -> ttrpc::Result<ContainerIo> {
+    tokio::task::spawn_blocking(move || ContainerIo::open(&io))
+        .await
+        .map_err(|error| rpc_error(Code::INTERNAL, format!("{label} join: {error}")))?
+        .map_err(|error| rpc_error(Code::INTERNAL, format!("{label}: {error:#}")))
+}
+
 async fn collect_metrics_any(dir: PathBuf) -> ttrpc::Result<Any> {
     tokio::task::spawn_blocking(move || {
         let metrics = crate::stats::collect(&dir)?;
@@ -136,6 +146,8 @@ struct LiveTask {
     execs: HashMap<String, LiveExec>,
     /// Host cgroup the task's init process (or VM runner) was attached to.
     cgroup: Option<crate::plan::CgroupPlan>,
+    /// Resolved cgroup v2 directory cached from `cgroup` at creation.
+    cgroup_dir: Option<PathBuf>,
     /// Highest cgroup directory the shim creates; kubelet/containerd-owned
     /// paths exist before Create and are never removed by the shim.
     cgroup_created_root: Option<PathBuf>,
@@ -145,6 +157,8 @@ struct LiveTask {
     vm_network: Option<crate::network::VmNetworkAttachment>,
     /// Task runs in a libkrun VM: exec goes through the guest agent.
     vm: bool,
+    /// VM control listener is enabled (`io.pvisor.vm.exec` not `off`).
+    vm_exec: bool,
 }
 
 /// The pod sandbox served by this shim instance: the holder process (the
@@ -377,8 +391,7 @@ impl PvisorTask {
         let plan = build_exec_plan(&process, &req.id, &req.exec_id, 0, io, true)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
 
-        let mut owned_io = ContainerIo::open(&plan.io)
-            .map_err(|error| rpc_error(Code::INTERNAL, format!("open exec io: {error:#}")))?;
+        let mut owned_io = open_container_io(plan.io.clone(), "open exec io").await?;
         let Some((stdin, stdout, stderr)) = owned_io.take_child_fds() else {
             return Err(rpc_error(Code::INTERNAL, "exec io without child fds"));
         };
@@ -513,14 +526,23 @@ fn vm_exec_connect_and_start(
     // Fail fast on plan shapes the guest would reject (bad env entries,
     // unknown rlimit names) before any connection is opened.
     crate::plan::guest_config(&plan.process, true)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut delay = std::time::Duration::from_millis(10);
     let mut stream = None;
-    for _ in 0..300 {
+    loop {
         match std::os::unix::net::UnixStream::connect(socket_path) {
             Ok(connection) => {
                 stream = Some(connection);
                 break;
             }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::cmp::min(delay, deadline - now));
+                delay = std::cmp::min(delay * 2, std::time::Duration::from_millis(100));
+            }
         }
     }
     let mut stream = stream.context("guest control socket never came up")?;
@@ -952,8 +974,14 @@ impl Task for PvisorTask {
         // mounts; the VM tier stages them from the plan instead.
         let mut occupied_mounts = plan.mounts.clone();
         occupied_mounts.extend(plan.rootfs_mounts.iter().cloned());
-        plan.injections = crate::inject::resolve(&plan.annotations, &plan.rootfs, &occupied_mounts)
-            .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
+        plan.injections = tokio::task::spawn_blocking({
+            let annotations = plan.annotations.clone();
+            let rootfs = plan.rootfs.clone();
+            move || crate::inject::resolve(&annotations, &rootfs, &occupied_mounts)
+        })
+        .await
+        .map_err(|error| rpc_error(Code::INTERNAL, format!("resolve injections join: {error}")))?
+        .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
         let wants_vm = plan.wants_vm();
         let cgroup_created_root = plan
             .cgroup
@@ -963,8 +991,13 @@ impl Task for PvisorTask {
         // VM pod volumes shadow rootfs staging; Create delivers payloads to the volume's host source.
         // Synthetic installers copy nothing; existing real-installer output is retained.
         if wants_vm {
-            Self::stage_volume_delivered_payloads(&mut plan)
-                .map_err(|error| rpc_error(Code::INTERNAL, format!("{error:#}")))?;
+            plan = tokio::task::spawn_blocking(move || {
+                Self::stage_volume_delivered_payloads(&mut plan)?;
+                Ok::<_, anyhow::Error>(plan)
+            })
+            .await
+            .map_err(|error| rpc_error(Code::INTERNAL, format!("stage payloads join: {error}")))?
+            .map_err(|error| rpc_error(Code::INTERNAL, format!("{error:#}")))?;
         }
         // Per-container shims coordinate egress through a gate file keyed by CRI sandbox ID.
         // The container-tier sidecar publishes policy; egress-auth workloads wait for it before VM boot.
@@ -1047,8 +1080,7 @@ impl Task for PvisorTask {
 
         // The shim owns the task IO; descriptors travel to the init child
         // through fd inheritance.
-        let mut owned_io = ContainerIo::open(&plan.io)
-            .map_err(|error| rpc_error(Code::INTERNAL, format!("open task io: {error:#}")))?;
+        let mut owned_io = open_container_io(plan.io.clone(), "open task io").await?;
         let stdio = Self::stdio_fds(&owned_io);
         let plan_path = bundle.join("pvisor-plan.json");
         let plan_bytes = serde_json::to_vec(&plan)
@@ -1205,6 +1237,10 @@ impl Task for PvisorTask {
                 .collect();
         }
         let (exit_tx, _) = watch::channel(None);
+        #[cfg(feature = "vm")]
+        let vm_exec = wants_vm && crate::plan::vm_exec_enabled(&plan.annotations);
+        #[cfg(not(feature = "vm"))]
+        let vm_exec = false;
         self.inner.tasks.lock().expect("tasks mutex").insert(
             req.id.clone(),
             LiveTask {
@@ -1214,8 +1250,10 @@ impl Task for PvisorTask {
                 io: owned_io,
                 execs: HashMap::new(),
                 cgroup: plan.cgroup.clone(),
+                cgroup_dir: plan.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir),
                 cgroup_created_root,
                 vm: wants_vm,
+                vm_exec,
                 #[cfg(feature = "vm")]
                 vm_network,
             },
@@ -1395,18 +1433,18 @@ impl Task for PvisorTask {
     }
 
     async fn stats(&self, _ctx: &TtrpcContext, req: StatsRequest) -> ttrpc::Result<StatsResponse> {
-        let cgroup = {
+        let (has_cgroup, dir) = {
             let tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
-            live.cgroup.clone()
+            (live.cgroup.is_some(), live.cgroup_dir.clone())
         };
-        let Some(cgroup) = cgroup else {
+        if !has_cgroup {
             return Err(rpc_error(
                 Code::FAILED_PRECONDITION,
                 format!("task {} has no cgroup", req.id),
             ));
-        };
-        let dir = crate::cgroup::cgroup_dir(&cgroup).ok_or_else(|| {
+        }
+        let dir = dir.ok_or_else(|| {
             rpc_error(
                 Code::FAILED_PRECONDITION,
                 format!("task {} has no cgroup path", req.id),
@@ -1427,7 +1465,7 @@ impl Task for PvisorTask {
                 "exec process spec required",
             ));
         }
-        let (bundle, init_pid, is_vm) = {
+        let (bundle, init_pid, is_vm, vm_exec) = {
             let tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
             if live.entry.status != TaskStatus::Running {
@@ -1446,16 +1484,27 @@ impl Task for PvisorTask {
                 live.entry.bundle.clone(),
                 live.entry.pid.unwrap_or(0),
                 live.vm,
+                live.vm_exec,
             )
         };
 
         if is_vm {
             #[cfg(feature = "vm")]
             {
+                if !vm_exec {
+                    return Err(rpc_error(
+                        Code::FAILED_PRECONDITION,
+                        format!(
+                            "exec is disabled for task {} (io.pvisor.vm.exec=off)",
+                            req.id
+                        ),
+                    ));
+                }
                 return self.exec_in_vm(req, bundle, init_pid).await;
             }
             #[cfg(not(feature = "vm"))]
             {
+                let _ = vm_exec;
                 return Err(rpc_error(
                     Code::UNIMPLEMENTED,
                     "exec in VMs requires building the shim with --features vm",
@@ -1475,8 +1524,7 @@ impl Task for PvisorTask {
         let plan = build_exec_plan(&process, &req.id, &req.exec_id, init_pid, io, false)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
 
-        let mut owned_io = ContainerIo::open(&plan.io)
-            .map_err(|error| rpc_error(Code::INTERNAL, format!("open exec io: {error:#}")))?;
+        let mut owned_io = open_container_io(plan.io.clone(), "open exec io").await?;
         let stdio = Self::stdio_fds(&owned_io);
         let plan_path = bundle.join(format!("pvisor-exec-{}.json", req.exec_id));
         let plan_bytes = serde_json::to_vec(&plan)
@@ -1669,8 +1717,8 @@ impl Task for PvisorTask {
             }
         }
         if let Some(created_root) = live.cgroup_created_root.as_ref()
-            && let Some(dir) = live.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir)
-            && let Err(error) = crate::cgroup::remove(&dir, created_root)
+            && let Some(dir) = live.cgroup_dir.as_ref()
+            && let Err(error) = crate::cgroup::remove(dir, created_root)
         {
             warn!("remove task cgroup for {}: {error}", req.id);
         }

@@ -41,6 +41,8 @@ mod state;
 mod stats;
 #[cfg(all(target_os = "linux", feature = "vm"))]
 mod vm;
+#[cfg(all(target_os = "linux", feature = "vm"))]
+mod watch;
 
 #[cfg(all(test, target_os = "linux"))]
 mod internal_spawn_lifetime_tests;

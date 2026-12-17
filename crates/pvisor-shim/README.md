@@ -321,7 +321,8 @@ Exec into a VM task rides the same `pvisor-guest` control protocol the CLI
 and `pvisor-daemon` use — there is no shim-specific guest agent any more.
 The guest supervisor starts its host-only vsock listener (port 1025) from
 `/.pvisor-guest.json` whenever `control` is enabled (`io.pvisor.vm.exec=off`
-disables exec: neither the listener nor the host proxy exists). libkrun
+disables exec: neither the listener nor the host proxy exists, and the shim
+rejects exec requests for that task immediately). libkrun
 proxies host connections from `/run/pvisor-control-<task-id-hash>.sock`
 into the guest (the socket cannot live in the bundle because Unix socket
 paths are capped at 108 bytes and containerd bundle paths exceed that;
@@ -431,8 +432,10 @@ holders never inject.
 The node config's `vm.auto_expose` (see below) lets VM-tier tasks match the
 container-tier experience: a service that starts listening inside the guest
 becomes reachable at `podIP:port` without any per-pod declaration. The VM
-runner polls the guest control channel's `Listeners` observation (every
-500 ms) and keeps one exposure proxy per reported TCP port — the proxy
+runner polls the guest control channel's `Listeners` observation (100 ms
+while booting and for the first 10 s after control readiness, then every
+500 ms) over one reused control connection and keeps one exposure proxy per
+reported TCP port — the proxy
 joins the pod network namespace, listens on `0.0.0.0:<port>` and relays
 each connection through the control channel's `Connect` request, which
 dials the guest's `127.0.0.1:<port>`. The guest's PID 1 supervisor answers
@@ -521,12 +524,14 @@ regression, not a mystery.
   sidecar's Create, which kubelet issues milliseconds after the workload's
   Start. The boot-time read tolerates torn writes (the sidecar publishes
   non-atomically): unparseable content is treated as not-yet-arrived and
-  retried for the whole window, and a gate that is still absent or
-  uncompilable at the deadline boots deny-all — an empty allowlist on a
-  real NIC — instead of no network, so the task is never stranded offline.
+  retried for the whole window (an inotify wakeup with bounded polling
+  fallback), and a gate that is still absent or uncompilable at the
+  deadline boots deny-all — an empty allowlist on a real NIC — instead of
+  no network, so the task is never stranded offline.
   The gate stays a live channel for the task's lifetime: a runner
   thread applies its first read too, covering updates during initial VM setup,
-  then hot-swaps the compiled overlaynet policy on every change (a rule set that fails to compile keeps the previous policy and is
+  then waits on the gate file's inotify events (bounded polling fallback) and
+  hot-swaps the compiled overlaynet policy on every change (a rule set that fails to compile keeps the previous policy and is
   logged). The sidecar's runtime API updates nftables inside the pod netns
   and exposes `GET /policy` on `127.0.0.1:18080` (authenticated with
   `OPENSANDBOX-EGRESS-AUTH`). The runner polls that API from the pod netns
