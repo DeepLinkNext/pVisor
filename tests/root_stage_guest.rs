@@ -192,6 +192,7 @@ fn wait_for(path: &str) -> io::Result<()> {
 }
 
 fn wal_pipeline(action: &str) -> io::Result<()> {
+    eprintln!("WAL_PIPELINE_START {action}");
     fs::rename("/rename-source", "/wal-barrier")?;
     if action == "kill" || action == "late" {
         let start = Instant::now();
@@ -241,7 +242,13 @@ fn wal_pipeline(action: &str) -> io::Result<()> {
     if action == "budget" {
         return wal_budget();
     }
-    let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
+    let first = thread::spawn(|| {
+        let file = fs::File::open("/wal-barrier")?;
+        eprintln!("WAL_SYNC_START");
+        let result = file.sync_all();
+        eprintln!("WAL_SYNC_DONE {result:?}");
+        result
+    });
     wait_for("/readonly/go")?;
     if action == "transfer" {
         let mut file = fs::File::create_new("/backpressure")?;

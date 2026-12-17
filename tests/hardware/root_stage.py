@@ -174,27 +174,30 @@ def pipeline(root, binary):
             ) as proc,
         ):
 
-            def wait_for(ready, timeout=10):
+            def wait_for(phase, ready, timeout=10):
                 deadline = time.monotonic() + timeout
                 while not ready():
                     assert proc.poll() is None, output.read_text()
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"WAL pipeline stalled: {output.read_text()}")
+                        raise TimeoutError(
+                            f"WAL pipeline stalled: {action}, {cpus} vCPU, waiting for {phase}, "
+                            f"published={(upper / 'wal-barrier').exists()}: {output.read_text()}"
+                        )
                     time.sleep(0.005)
 
             try:
                 entered = stage / "entered"
-                wait_for(lambda: entered.exists() and entered.stat().st_size == 1)
+                wait_for("syncfs barrier", lambda: entered.exists() and entered.stat().st_size == 1)
                 print(f"{action} barrier: {entered.read_text()}")
                 assert (upper / "wal-barrier").read_bytes() == b"source"
                 assert (upper / ".wh.rename-source").is_file()
                 if action == "tail":
                     (stage / "release").touch()
-                    wait_for(lambda: "WAL_TAIL_READY" in output.read_text())
+                    wait_for("WAL_TAIL_READY", lambda: "WAL_TAIL_READY" in output.read_text())
                     assert (upper / "tail").stat().st_size == 2 << 20
                     fault.touch()
                     (control / "go").touch()
-                    wait_for(lambda: "WAL_TAIL_FAILED" in output.read_text())
+                    wait_for("WAL_TAIL_FAILED", lambda: "WAL_TAIL_FAILED" in output.read_text())
                     assert (upper / "tail").stat().st_size == 2 << 20
                     fault.unlink()
                     (control / "retry").touch()
@@ -208,12 +211,17 @@ def pipeline(root, binary):
                 marker = "WAL_BACKPRESSURE" if action == "transfer" else "WAL_STAGED"
                 if action in ("kill", "late"):
                     wait_for(
+                        "WAL_RESUME",
                         lambda: "WAL_RESUME" in output.read_text(),
                         40 if action == "late" else 5,
                     )
                     assert not (upper / "later").exists()
                 else:
-                    wait_for(lambda: marker in output.read_text(), 20 if action == "budget" else 10)
+                    wait_for(
+                        marker,
+                        lambda: marker in output.read_text(),
+                        20 if action == "budget" else 10,
+                    )
                 assert not (upper / "budget").exists()
                 assert not (upper / "append").exists()
                 assert not (upper / "private-0").exists()
