@@ -75,8 +75,13 @@ Groups of at least four regular files first request writeback. At most 16 fsync
 calls run concurrently per publication, with a join between directory levels.
 Every file requires an explicit fsync before its parent and the exchange.
 A failed pre-exchange sync leaves the prior upper in place. A post-exchange retry reuses pinned directories.
-Unknown filesystems, unopenable permission-restricted entries, symlinks,
-unknown types and trees deeper than 64 levels use the volume barrier.
+On ext4 with a verified internal journal, ordered data, barriers and no fast
+commit, symlinks shorter than 60 bytes with zero allocated blocks use the
+journal. A temporary sibling directory is created and removed and the source
+parent fsynced before exchange, committing metadata after the last link edit.
+Links are never followed. All other symlinks, unknown filesystems, permission
+failures opening entries, unknown types and trees deeper than 64 levels use
+the volume barrier.
 Other platforms keep the volume barrier. SYNCFS and WAL requests participate
 in the same delayed queue rescue as FSYNC on multiqueue devices.
 

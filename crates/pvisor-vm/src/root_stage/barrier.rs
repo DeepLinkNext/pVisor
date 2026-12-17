@@ -23,7 +23,7 @@ impl Barrier {
             // EXT, XFS, Btrfs and tmpfs support directory fsync.
             let magic = fstatfs(&target)?.filesystem_type().0 as u64;
             if matches!(magic, 0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994) {
-                if let Some((upper, source)) = linux::prepare(upper)? {
+                if let Some((upper, source)) = linux::prepare(upper, magic == 0xef53)? {
                     return Ok(Self::Tree {
                         upper,
                         source,
@@ -60,19 +60,41 @@ mod linux {
     use super::*;
     use nix::{
         dir::{Dir, Type},
-        fcntl::{OFlag, openat},
-        sys::stat::Mode,
+        fcntl::{AtFlags, OFlag, openat},
+        sys::stat::{Mode, fstatat},
     };
     use std::{
         fs::OpenOptions,
-        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        },
         thread,
     };
 
     const DIR: i32 = libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NOATIME;
     const MAX_DEPTH: usize = 64;
 
-    pub(super) fn prepare(path: &Path) -> io::Result<Option<(File, File)>> {
+    fn ordered_journal(dir: &File) -> Option<bool> {
+        let dev = dir.metadata().ok()?.dev();
+        let device = std::fs::read_link(format!(
+            "/sys/dev/block/{}:{}",
+            libc::major(dev),
+            libc::minor(dev)
+        ))
+        .ok()?;
+        let name = device.file_name()?.to_str()?;
+        let options = std::fs::read_to_string(format!("/proc/fs/ext4/{name}/options")).ok()?;
+        let journal = format!("/proc/fs/jbd2/{name}-8/info");
+        Some(Path::new(&journal).is_file() && ordered(&options))
+    }
+
+    fn ordered(options: &str) -> bool {
+        let has = |key| options.lines().any(|line| line == key);
+        has("data=ordered") && has("barrier") && !has("fast_commit")
+    }
+
+    pub(super) fn prepare(path: &Path, ext: bool) -> io::Result<Option<(File, File)>> {
         let parent = path
             .parent()
             .ok_or_else(|| invalid("missing WAL source parent"))?;
@@ -82,8 +104,17 @@ mod linux {
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
             Err(err) => return Err(err),
         };
-        if !flush(&upper, MAX_DEPTH, &File::sync_all)? {
+        let mut links = None;
+        if !flush(&upper, MAX_DEPTH, &File::sync_all, &mut || {
+            *links.get_or_insert_with(|| ext && ordered_journal(&upper) == Some(true))
+        })? {
             return Ok(None);
+        }
+        if links == Some(true) {
+            // Pin a directory transaction after all inline link metadata changes.
+            // Its fsync waits for that journal commit before exchange.
+            tempfile::tempdir_in(parent)?.close()?;
+            source.sync_all()?;
         }
         Ok(Some((upper, source)))
     }
@@ -158,9 +189,10 @@ mod linux {
         dir: &File,
         depth: usize,
         sync: &(impl Fn(&File) -> io::Result<()> + Sync),
+        allow_inline: &mut dyn FnMut() -> bool,
     ) -> io::Result<bool> {
         let mut pending = Vec::new();
-        if !walk(dir, depth, &mut pending, sync)? {
+        if !walk(dir, depth, &mut pending, sync, allow_inline)? {
             return Ok(false);
         }
         drain(&mut pending, sync)?;
@@ -174,6 +206,7 @@ mod linux {
         depth: usize,
         pending: &mut Vec<Entry>,
         sync: &(impl Fn(&File) -> io::Result<()> + Sync),
+        allow_inline: &mut dyn FnMut() -> bool,
     ) -> io::Result<bool> {
         if depth == 0 {
             return Ok(false);
@@ -188,6 +221,16 @@ mod linux {
             let directory = match entry.file_type() {
                 Some(Type::Directory) => true,
                 Some(Type::File) => false,
+                Some(Type::Symlink) if allow_inline() => {
+                    let st = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+                    if st.st_mode & libc::S_IFMT != libc::S_IFLNK
+                        || !(1..60).contains(&st.st_size)
+                        || st.st_blocks != 0
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 _ => return Ok(false),
             };
             let mut flags =
@@ -210,7 +253,7 @@ mod linux {
                 Err(err) => return Err(err.into()),
             };
             if directory {
-                if !walk(&child, depth - 1, pending, sync)? {
+                if !walk(&child, depth - 1, pending, sync, allow_inline)? {
                     return Ok(false);
                 }
             } else {
@@ -232,6 +275,50 @@ mod linux {
             os::unix::fs::{MetadataExt, symlink},
             sync::Mutex,
         };
+
+        fn flush(
+            dir: &File,
+            depth: usize,
+            sync: &(impl Fn(&File) -> io::Result<()> + Sync),
+        ) -> io::Result<bool> {
+            super::flush(dir, depth, sync, &mut || false)
+        }
+
+        #[rstest::rstest]
+        #[case::inline(59, true, true)]
+        #[case::external(60, true, false)]
+        #[case::unknown_journal(3, false, false)]
+        fn link_barrier_never_opens_target(
+            #[case] size: usize,
+            #[case] allowed: bool,
+            #[case] accepted: bool,
+        ) -> io::Result<()> {
+            let tree = tempfile::tempdir()?;
+            let path = tree.path().join("link");
+            symlink("x".repeat(size), &path)?;
+            let inline = path.symlink_metadata()?.blocks() == 0;
+            let root = File::open(tree.path())?;
+            let ok = super::flush(
+                &root,
+                MAX_DEPTH,
+                &|fd| {
+                    assert!(fd.metadata()?.is_dir());
+                    Ok(())
+                },
+                &mut || allowed,
+            )?;
+            assert_eq!(ok, accepted && inline);
+            Ok(())
+        }
+
+        #[rstest::rstest]
+        #[case::ordered("barrier\ndata=ordered\n", true)]
+        #[case::no_barrier("data=ordered\n", false)]
+        #[case::writeback("barrier\ndata=writeback\n", false)]
+        #[case::fast("barrier\ndata=ordered\nfast_commit\n", false)]
+        fn journal_options(#[case] options: &str, #[case] expected: bool) {
+            assert_eq!(ordered(options), expected);
+        }
 
         #[rstest::rstest]
         #[case::success(false)]
