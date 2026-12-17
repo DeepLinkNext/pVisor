@@ -731,7 +731,10 @@ the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
 Data writes up to 256 KiB check the framed write budget and wait for transient
-queue space before taking the stage lock. Only queue space is reserved.
+queue space before taking the stage lock. Waiting for the exclusive writer
+slot uses the same SIGKILL-interruptible wait as queue admission. Dropping
+the reservation wakes contenders even if all bytes were used. Only queue
+space is reserved.
 Each frame rechecks the outstanding budget under the lock because other
 producers can consume credit in between. Larger writes still wait for space
 under the stage lock to keep syscall ordering.

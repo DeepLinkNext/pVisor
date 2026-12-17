@@ -62,7 +62,7 @@ struct Stream {
     tail: Vec<u8>,
     // Retain at most one write burst of completed transfers.
     spare: [Vec<u8>; MAX_RESERVED_WRITE / TRANSFER],
-    reserved: QueueSpace,
+    reserved: Option<QueueSpace>,
     transferring: bool,
     publishing: bool,
     // A caller may time out or be killed while the host still owns the barrier.
@@ -80,6 +80,13 @@ struct Stream {
 struct QueueSpace {
     bytes: usize,
     segments: usize,
+}
+
+#[derive(Clone, Copy)]
+enum QueueRequest {
+    Reserve(QueueSpace),
+    Append,
+    UseReservation,
 }
 
 impl QueueSpace {
@@ -167,8 +174,9 @@ impl Stream {
 
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
-        self.end - self.released + self.reserved.bytes + space.bytes <= BUFFER_BYTES
-            && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
+        let reserved = self.reserved.unwrap_or_default();
+        self.end - self.released + reserved.bytes + space.bytes <= BUFFER_BYTES
+            && segments + reserved.segments + space.segments <= MAX_SEGMENTS
     }
 
     fn recycle(&mut self, bytes: Arc<Vec<u8>>) {
@@ -255,7 +263,6 @@ impl Stream {
 pub(super) struct Journal {
     session: Arc<FuseSession>,
     stream: Mutex<Stream>,
-    write_reservation: Mutex<()>,
     progress: WaitQueue,
     stalled: AtomicBool,
 }
@@ -265,7 +272,6 @@ impl Journal {
         Self {
             session,
             stream: Mutex::new(Stream::default()),
-            write_reservation: Mutex::new(()),
             progress: WaitQueue::new(),
             stalled: AtomicBool::new(false),
         }
@@ -288,26 +294,16 @@ impl Journal {
         let Some(space) = QueueSpace::for_write(bytes) else {
             return Ok(None);
         };
-        let exclusive = self.write_reservation.lock();
         // A slow checkpoint must not block unrelated lookups behind the
         // stage lock. Other producers can still consume WAL budget before
         // append, so each frame rechecks admission under that lock.
-        let mut s = self.acquire_frame(space.bytes, space)?;
-        s.reserved = space;
-        Ok(Some(WriteReservation {
-            journal: self,
-            _exclusive: exclusive,
-        }))
+        let mut s = self.acquire_frame(space.bytes, QueueRequest::Reserve(space))?;
+        s.reserved = Some(space);
+        Ok(Some(WriteReservation { journal: self }))
     }
 
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
-        let mut s = self.acquire_frame(
-            frame.len(),
-            QueueSpace {
-                bytes: frame.len(),
-                segments: 1,
-            },
-        )?;
+        let mut s = self.acquire_frame(frame.len(), QueueRequest::Append)?;
         self.append_locked(&mut s, frame)
     }
 
@@ -316,10 +312,18 @@ impl Journal {
     fn acquire_frame(
         self: &Arc<Self>,
         bytes: usize,
-        space: QueueSpace,
+        request: QueueRequest,
     ) -> Result<MutexGuard<'_, Stream>> {
         let ready = || {
             let s = self.stream.lock();
+            // Wait for ownership on the same killable queue as the byte budget.
+            // A staged append must never wait for another writer to take the stage.
+            let space = match request {
+                QueueRequest::Reserve(_) if s.reserved.is_some() => return None,
+                QueueRequest::Reserve(space) => space,
+                QueueRequest::Append => QueueSpace { bytes, segments: 1 },
+                QueueRequest::UseReservation => QueueSpace::default(),
+            };
             if let Err(err) = s.admission(bytes)? {
                 if s.transfer_error.is_some() || err.error() != Errno::ENOSPC {
                     return Some(Err(s.transfer_error.unwrap_or(err)));
@@ -700,28 +704,28 @@ impl Journal {
 
 pub(super) struct WriteReservation<'a> {
     journal: &'a Arc<Journal>,
-    _exclusive: MutexGuard<'a, ()>,
 }
 
 impl WriteReservation<'_> {
     pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
         let mut s = self
             .journal
-            .acquire_frame(frame.len(), QueueSpace::default())?;
-        debug_assert!(s.reserved.segments > 0 && frame.len() <= s.reserved.bytes);
+            .acquire_frame(frame.len(), QueueRequest::UseReservation)?;
+        let mut remaining = s.reserved.unwrap();
+        debug_assert!(remaining.segments > 0 && frame.len() <= remaining.bytes);
         self.journal.append_locked(&mut s, frame)?;
-        s.reserved.bytes -= frame.len();
-        s.reserved.segments -= 1;
+        remaining.bytes -= frame.len();
+        remaining.segments -= 1;
+        s.reserved = Some(remaining);
         Ok(())
     }
 }
 
 impl Drop for WriteReservation<'_> {
     fn drop(&mut self) {
-        let unused = core::mem::take(&mut self.journal.stream.lock().reserved);
-        if unused.bytes != 0 || unused.segments != 0 {
-            self.journal.progress.wake_all();
-        }
+        // A fully consumed reservation still owns the writer slot.
+        self.journal.stream.lock().reserved = None;
+        self.journal.progress.wake_all();
     }
 }
 
@@ -895,15 +899,16 @@ mod reservation_tests {
 
     #[ktest]
     fn sealing_a_tail_cannot_consume_reserved_space() {
+        let reserved = QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap();
         let mut s = Stream {
             end: MAPPED_BYTES,
             tail: vec![0; TRANSFER],
-            reserved: QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap(),
+            reserved: Some(reserved),
             ..Default::default()
         };
         let fits = QueueSpace {
-            bytes: BUFFER_BYTES - s.end - s.reserved.bytes,
-            segments: MAX_SEGMENTS - s.reserved.segments - 1,
+            bytes: BUFFER_BYTES - s.end - reserved.bytes,
+            segments: MAX_SEGMENTS - reserved.segments - 1,
         };
         let too_many = QueueSpace {
             segments: fits.segments + 1,

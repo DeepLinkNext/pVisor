@@ -287,11 +287,44 @@ fn wal_pipeline(action: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn kill_budget_waiter(file: fs::File) -> io::Result<()> {
+    use std::{io::Read, os::unix::process::ExitStatusExt, process::Stdio};
+
+    let mut child = std::process::Command::new("/probe")
+        .arg("wal-budget-child")
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = [0];
+    child.stdout.take().unwrap().read_exact(&mut ready)?;
+    assert_eq!(ready, [1]);
+    let stat = format!("/proc/{}/stat", child.id());
+    let start = Instant::now();
+    while !fs::read_to_string(&stat)?.contains(") D ") {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.kill()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            assert_eq!(status.signal(), Some(9));
+            return Ok(());
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "blocked WAL writer survived SIGKILL"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn wal_budget() -> io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static WRITES: AtomicUsize = AtomicUsize::new(0);
 
     let reader = fs::File::open("/wal-barrier")?;
+    let other = fs::File::create_new("/budget-waiter")?;
     let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
     wait_for("/readonly/go")?;
     let writer = thread::spawn(|| -> io::Result<()> {
@@ -313,6 +346,9 @@ fn wal_budget() -> io::Result<()> {
     }
     assert_eq!(reader.metadata()?.len(), 6);
     assert!(!first.is_finished());
+    kill_budget_waiter(other)?;
+    assert_eq!(fs::metadata("/budget-waiter")?.len(), 0);
+    assert!(!writer.is_finished());
     println!("WAL_STAGED budget");
     io::stdout().flush()?;
     first.join().unwrap()?;
@@ -965,6 +1001,14 @@ fn main() -> io::Result<()> {
         .take_while(|word| *word != "--");
     let wal = args.clone().any(|word| word == "PVISOR_ROOT_WAL=1");
     match std::env::args().nth(1).as_deref() {
+        Some("wal-budget-child") => {
+            use std::os::fd::AsFd;
+            // The parent passes a separate writable WAL file as stdin.
+            let mut file = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+            io::stdout().write_all(&[1])?;
+            io::stdout().flush()?;
+            return file.write_all(&[1]);
+        }
         Some("wal-sync-child") => return fs::File::open("/wal-barrier")?.sync_all(),
         Some("wal-pipeline") => {
             assert!(wal);
