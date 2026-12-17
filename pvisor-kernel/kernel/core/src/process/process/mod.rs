@@ -138,6 +138,8 @@ pub struct Process {
     sig_dispositions: Mutex<Arc<Mutex<SigDispositions>>>,
     /// The process-level sigqueue.
     sig_queues: SigQueues,
+    // Remains set even after another thread dequeues the fatal broadcast.
+    pub(super) killed_by_broadcast: AtomicBool,
     /// The signal that the process should receive when parent process exits.
     parent_death_signal: AtomicSigNum,
     /// The signal that should be sent to the parent when this process exits.
@@ -262,6 +264,7 @@ impl Process {
                 has_child_subreaper: AtomicBool::new(false),
                 sig_dispositions: Mutex::new(sig_dispositions),
                 sig_queues: SigQueues::new(),
+                killed_by_broadcast: AtomicBool::new(false),
                 parent_death_signal: AtomicSigNum::new_empty(),
                 exit_signal: AtomicSigNum::new_empty(),
                 prof_clock,

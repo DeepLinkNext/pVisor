@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::Ordering;
+
 use super::{
     Pgid, Pid, Process, pid_table,
     posix_thread::AsPosixThread,
-    signal::{constants::SIGCONT, sig_num::SigNum, signals::Signal},
+    signal::{
+        constants::{SIGCONT, SIGKILL},
+        sig_num::SigNum,
+        signals::Signal,
+    },
 };
 use crate::{
     prelude::*,
@@ -64,17 +70,30 @@ pub(crate) fn kill_group<S: Signal + Clone>(
 
     let inner = process_group.lock();
     for process in inner.iter() {
-        let res = kill_process(
-            &process,
-            signal.clone().map(|s| Box::new(s) as Box<dyn Signal>),
-            ctx,
-        );
+        let res = broadcast_to(&process, signal.as_ref(), ctx);
         if res.is_err_and(|err| err.error() != Errno::EPERM) {
             result = res;
         }
     }
 
     result
+}
+
+// The caller holds the group or PID table lock, also taken by fork at publication.
+fn broadcast_to<S: Signal + Clone>(
+    process: &Process,
+    signal: Option<&S>,
+    ctx: &Context,
+) -> Result<()> {
+    kill_process(
+        process,
+        signal.cloned().map(|s| Box::new(s) as Box<dyn Signal>),
+        ctx,
+    )?;
+    if signal.is_some_and(|s| s.num() == SIGKILL) {
+        process.killed_by_broadcast.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 /// Sends a signal to a target thread, using the current process
@@ -136,11 +155,7 @@ pub(crate) fn kill_all<S: Signal + Clone>(signal: Option<S>, ctx: &Context) -> R
             continue;
         }
 
-        let res = kill_process(
-            &process,
-            signal.clone().map(|s| Box::new(s) as Box<dyn Signal>),
-            ctx,
-        );
+        let res = broadcast_to(&process, signal.as_ref(), ctx);
         if res.is_err_and(|err| err.error() != Errno::EPERM) {
             result = res;
         }
