@@ -140,14 +140,18 @@ impl WorkQueue {
             inner.pending += 1;
             inner.pending
         };
-        // Notify once per potential CPU, not once per item in an unbounded burst.
-        // Restricted items may need a different CPU even at high queue depth.
         if let Some(pool) = self.worker_pool.upgrade() {
-            let cpus = pool.cpu_set().count();
-            if depth <= cpus || !work_item.cpu_affinity().is_full() {
+            // Signal bursts contend on the same receiver. Let one worker drain
+            // them instead of waking peers for every simultaneous expiration.
+            if depth == 1 || !work_item.cpu_affinity().is_full() {
                 pool.notify_work(&work_item);
-            } else if depth == cpus + 1 {
-                // All earlier wakes may have succeeded just before those workers blocked.
+            } else if pool.is_high_priority() {
+                if depth == 2 {
+                    pool.watch_backlog();
+                }
+            } else if depth <= pool.cpu_set().count() {
+                pool.notify_work(&work_item);
+            } else if depth == pool.cpu_set().count() + 1 {
                 pool.request_growth();
             }
         }

@@ -3,7 +3,7 @@
 #![expect(dead_code)]
 
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -67,8 +67,11 @@ pub(crate) struct Monitor {
     worker_pool: Weak<WorkerPool>,
     bound_task: Arc<Task>,
     work_available: WaitQueue,
-    growth_requested: AtomicBool,
+    requests: AtomicU8,
 }
+
+const WATCH: u8 = 1;
+const GROW: u8 = 2;
 
 impl LocalWorkerPool {
     fn new(worker_pool: Weak<WorkerPool>, cpu_id: CpuId) -> Self {
@@ -188,7 +191,16 @@ impl WorkerPool {
     }
 
     pub(super) fn request_growth(&self) {
-        if !self.monitor.growth_requested.swap(true, Ordering::AcqRel) {
+        self.notify_monitor(GROW);
+    }
+
+    // A successful wake does not guarantee progress if that worker blocks.
+    pub(super) fn watch_backlog(&self) {
+        self.notify_monitor(WATCH);
+    }
+
+    fn notify_monitor(&self, request: u8) {
+        if self.monitor.requests.fetch_or(request, Ordering::AcqRel) & request == 0 {
             self.monitor.work_available.wake_one();
         }
     }
@@ -317,7 +329,7 @@ impl Monitor {
                 worker_pool,
                 bound_task,
                 work_available: WaitQueue::new(),
-                growth_requested: AtomicBool::new(false),
+                requests: AtomicU8::new(0),
             }
         })
     }
@@ -332,8 +344,15 @@ impl Monitor {
         let clock = MonotonicClock::get();
         let mut check_at = None;
         loop {
+            // Keep WATCH latched until the deadline. Further bursts need
+            // neither a monitor wake nor another timeout registration.
+            let mask = if check_at.is_some() {
+                GROW
+            } else {
+                GROW | WATCH
+            };
             let requested = || {
-                (self.growth_requested.load(Ordering::Acquire)
+                (self.requests.load(Ordering::Acquire) & mask != 0
                     || self.worker_pool.strong_count() == 0)
                     .then_some(())
             };
@@ -346,17 +365,19 @@ impl Monitor {
             let Some(pool) = self.worker_pool.upgrade() else {
                 return;
             };
-            let growth = self.growth_requested.swap(false, Ordering::AcqRel);
-            if !pool.has_backlog() {
+            let now = clock.read_time();
+            let expired = check_at.is_some_and(|deadline| now >= deadline);
+            let keep = if expired { 0 } else { WATCH };
+            let requests = self.requests.fetch_and(keep, Ordering::AcqRel);
+            if (expired || requests & WATCH == 0) && !pool.has_backlog() {
                 check_at = None;
                 continue;
             }
-            let now = clock.read_time();
             // New submissions must not keep postponing the stall check.
-            if check_at.is_some_and(|deadline| now >= deadline) {
+            if expired {
                 pool.schedule();
                 check_at = None;
-            } else if growth {
+            } else if requests & GROW != 0 {
                 pool.add_missing_workers();
             }
             if check_at.is_none() {
