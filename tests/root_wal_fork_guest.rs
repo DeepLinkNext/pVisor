@@ -37,6 +37,7 @@ fn main() {
             detached.sync_all().unwrap();
             // Exceed the guest clean page budget before reading the unlinked file.
             write("/seed", &vec![42; SEED]);
+            write("/stable", &vec![17; M / 4]);
             let mut fd = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -71,6 +72,7 @@ fn main() {
                         assert!(x[..8 * M].iter().all(|&v| v == x[0]));
                         assert!(x[8 * M..].iter().all(|&v| v == 71));
                         assert_eq!(fd.stream_position().unwrap(), 1);
+                        assert_eq!(fs::read("/stable").unwrap(), vec![17; M / 4]);
                         assert_eq!(fs::read("/delta").unwrap(), vec![x[0]; 2 * M]);
                     }
                     "append" => write("/delta", &vec![x[0]; 2 * M]),

@@ -288,7 +288,10 @@ verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared
 RAM identity, one shared checkpoint inode, and unchanged history and
 checkpoint digests. Every child must report zero WAL replay bytes on
-restore. Use `--children 2` on smaller hosts.
+restore. The 24 MiB file starts on one shared read-only inode and splits
+one child at a time on first write. An untouched 256 KiB file stays shared
+through writes and sibling removal. Stopped cp must refuse overwriting
+a pinned file and still allow reading it. Use `--children 2` on smaller hosts.
 
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):

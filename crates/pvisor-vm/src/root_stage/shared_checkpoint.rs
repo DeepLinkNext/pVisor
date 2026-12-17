@@ -1,5 +1,5 @@
-//! One private spare becomes a read-only fork image. File extents precede
-//! a bounded namespace index so capture never buffers the entire upper.
+//! A checkpoint binds the namespace and per-object content digests to the WAL.
+//! Each replica owns its directories and pins immutable data until first mutation.
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ struct Index {
     leaves: Vec<(u64, OsString, Leaf)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Attr {
     mode: u32,
     times: [(i64, i64); 2],
@@ -32,6 +32,12 @@ struct Attr {
 
 #[derive(Serialize, Deserialize)]
 enum Leaf {
+    Shared {
+        object: u64,
+        attr: Attr,
+        size: u64,
+        digest: [u8; 32],
+    },
     File {
         attr: Attr,
         node: Option<Vec<u8>>,
@@ -50,6 +56,80 @@ pub(in crate::root_stage) struct Checkpoint {
     file: File,
     index: Index,
     data_len: u64,
+    shared: BTreeMap<u64, Arc<SharedFile>>,
+}
+
+pub(super) struct SharedFile {
+    path: PathBuf,
+    pub(super) key: (u64, u64),
+    attr: Attr,
+    size: u64,
+}
+
+fn open_data(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+// Hash logical nonzero pages with their positions, independent of extent
+// splitting and allocation of zero blocks. Never expand a large sparse hole.
+fn sparse_data(
+    file: &File,
+    size: u64,
+    output: Option<&File>,
+    buf: &mut [u8],
+) -> io::Result<[u8; 32]> {
+    use nix::unistd::{Whence, lseek};
+    const PAGE: u64 = 4096;
+    if let Some(out) = output {
+        out.set_len(size)?;
+    }
+    let mut hash = Sha256::new_with_prefix(size.to_le_bytes());
+    let mut pos = 0;
+    while pos < size {
+        let (start, end) = match lseek(file, pos as i64, Whence::SeekData) {
+            Ok(at) => (at as u64, lseek(file, at, Whence::SeekHole)? as u64),
+            Err(nix::errno::Errno::ENXIO) => break,
+            Err(nix::errno::Errno::EINVAL) => (pos, size),
+            Err(e) => return Err(e.into()),
+        };
+        if start < pos || start >= end || start >= size {
+            return Err(invalid("bad checkpoint extent"));
+        }
+        pos = start / PAGE * PAGE;
+        let end = end.next_multiple_of(PAGE).min(size);
+        while pos < end {
+            let n = buf.len().min((end - pos) as usize);
+            file.read_exact_at(&mut buf[..n], pos)?;
+            for (i, page) in buf[..n].chunks(PAGE as usize).enumerate() {
+                if page.iter().any(|&b| b != 0) {
+                    hash.update((pos + i as u64 * PAGE).to_le_bytes());
+                    hash.update(page);
+                }
+            }
+            if let Some(out) = output {
+                out.write_all_at(&buf[..n], pos)?;
+            }
+            pos += n as u64;
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+impl SharedFile {
+    fn check(&self, path: &Path) -> io::Result<()> {
+        let m = path.symlink_metadata()?;
+        if !m.is_file()
+            || (m.dev(), m.ino()) != self.key
+            || m.mode() & 0o222 != 0
+            || m.len() != self.size
+        {
+            return Err(invalid("checkpoint object changed"));
+        }
+        Ok(())
+    }
 }
 
 fn times(m: &fs::Metadata) -> [(i64, i64); 2] {
@@ -91,6 +171,7 @@ fn child(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
 }
 
 struct Pack {
+    objects: tempfile::TempDir,
     output: tempfile::NamedTempFile,
     offset: u64,
     hash: Sha256,
@@ -105,13 +186,40 @@ impl Pack {
         Ok(())
     }
 
-    fn regular(&mut self, path: &Path, info: &fs::Metadata) -> io::Result<Leaf> {
+    fn regular(
+        &mut self,
+        path: &Path,
+        info: &fs::Metadata,
+        object: Option<u64>,
+    ) -> io::Result<Leaf> {
         use nix::unistd::{Whence, lseek};
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         let size = info.len();
+        let attr = Attr::read(path, info)?;
+        let node = guest_stat::read_named(path, c"user.pvisor.virtual_node")?;
+        if let Some(object) = object.filter(|_| size > 0 && node.is_none()) {
+            let dest = self.objects.path().join(object.to_string());
+            let output = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&dest)?;
+            let digest = sparse_data(&file, size, Some(&output), &mut self.buffer)?;
+            if let Some(owner) = &attr.owner {
+                guest_stat::write(&dest, owner)?;
+            }
+            stamp(&dest, attr.times)?;
+            output.set_permissions(Permissions::from_mode(0o400))?;
+            return Ok(Leaf::Shared {
+                object,
+                attr,
+                size,
+                digest,
+            });
+        }
         let mut extents = Vec::new();
         let mut pos = 0;
         while pos < size {
@@ -139,8 +247,8 @@ impl Pack {
             }
         }
         Ok(Leaf::File {
-            attr: Attr::read(path, info)?,
-            node: guest_stat::read_named(path, c"user.pvisor.virtual_node")?,
+            attr,
+            node,
             size,
             extents,
         })
@@ -148,11 +256,44 @@ impl Pack {
 }
 
 impl Replica {
+    // Only an unpublished candidate is edited. A failure drops the candidate
+    // before exchange, so no partial alias group can become visible.
+    pub(super) fn make_private(&mut self, object: u64, changes: &mut Changes) -> io::Result<()> {
+        let Some(pin) = self.shared.get(&object) else {
+            return Ok(());
+        };
+        let names = self
+            .stage
+            .tree
+            .names
+            .get(&object)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| invalid("missing shared WAL object"))?;
+        let mut paths = Vec::with_capacity(names.len());
+        for (dir, name) in names {
+            self.open_dir(*dir, changes)?;
+            let path = child(&self.stage.tree.directories[dir], name)?;
+            pin.check(&path)?;
+            paths.push(path);
+        }
+        let tmp = tempfile::NamedTempFile::new_in(self.scratch.path())?;
+        let data = open_data(&paths[0])?;
+        sparse_data(&data, pin.size, Some(tmp.as_file()), &mut vec![0; CHUNK])?;
+        pin.attr.apply(tmp.path())?;
+        for path in paths {
+            fs::remove_file(&path)?;
+            fs::hard_link(tmp.path(), path)?;
+        }
+        self.shared.remove(&object);
+        Ok(())
+    }
+
     pub(in crate::root_stage) fn export(&self, root: &Path) -> io::Result<[u8; 32]> {
         if !self.stage.view.records().is_empty() {
             return Err(invalid("checkpoint still has pending records"));
         }
         let mut pack = Pack {
+            objects: tempfile::tempdir_in(root)?,
             output: tempfile::NamedTempFile::new_in(root)?,
             offset: 0,
             hash: Sha256::new(),
@@ -223,7 +364,18 @@ impl Replica {
                             if restricted {
                                 fs::set_permissions(&src, Permissions::from_mode(0o600))?;
                             }
-                            let leaf = pack.regular(&src, &info);
+                            let object = self
+                                .stage
+                                .view
+                                .lookup(id, entry.file_name().as_bytes())
+                                .ok()
+                                .flatten()
+                                .filter(|key| {
+                                    tree.names.get(key).is_some_and(|names| {
+                                        names.contains(&(id, entry.file_name()))
+                                    })
+                                });
+                            let leaf = pack.regular(&src, &info, object);
                             if restricted {
                                 fs::set_permissions(&src, info.permissions())?;
                             }
@@ -256,6 +408,12 @@ impl Replica {
         pack.output
             .as_file()
             .set_permissions(Permissions::from_mode(0o400))?;
+        let objects = root.join("objects");
+        if objects.try_exists()? {
+            exchange(pack.objects.path(), &objects)?;
+        } else {
+            fs::rename(pack.objects.path(), &objects)?;
+        }
         pack.output
             .persist(root.join("checkpoint"))
             .map_err(|e| e.error)?;
@@ -312,7 +470,48 @@ impl Checkpoint {
         if used != buf.len() || index.end != end {
             return Err(invalid("checkpoint cursor mismatch"));
         }
+        let mut shared = BTreeMap::new();
+        buf.resize(CHUNK, 0);
+        for (dir, name, leaf) in &index.leaves {
+            let Leaf::Shared {
+                object,
+                attr,
+                size,
+                digest,
+            } = leaf
+            else {
+                continue;
+            };
+            let objects = root.join("objects");
+            if !objects.symlink_metadata()?.is_dir()
+                || !index
+                    .names
+                    .get(object)
+                    .is_some_and(|names| names.contains(&(*dir, name.clone())))
+            {
+                return Err(invalid("invalid checkpoint object name"));
+            }
+            let path = objects.join(object.to_string());
+            let data = open_data(&path)?;
+            let m = data.metadata()?;
+            let pin = SharedFile {
+                path,
+                key: (m.dev(), m.ino()),
+                attr: attr.clone(),
+                size: *size,
+            };
+            pin.check(&pin.path)?;
+            if times(&m)[1] != attr.times[1]
+                || guest_stat::read(&pin.path)? != attr.owner
+                || guest_stat::read_named(&pin.path, c"user.pvisor.virtual_node")?.is_some()
+                || sparse_data(&data, *size, None, &mut buf)? != *digest
+                || shared.insert(*object, Arc::new(pin)).is_some()
+            {
+                return Err(invalid("checkpoint object mismatch"));
+            }
+        }
         Ok(Self {
+            shared,
             file,
             index,
             data_len,
@@ -352,6 +551,11 @@ impl Checkpoint {
                 name,
             )?;
             match leaf {
+                Leaf::Shared { object, .. } => {
+                    let pin = &self.shared[object];
+                    fs::hard_link(&pin.path, &path)?;
+                    pin.check(&path)?;
+                }
                 Leaf::File {
                     attr,
                     node,
@@ -423,6 +627,7 @@ impl Checkpoint {
             whiteouts: index.whiteouts.clone(),
         };
         Ok(Replica {
+            shared: self.shared.clone(),
             scratch,
             stage: Stage {
                 tree,

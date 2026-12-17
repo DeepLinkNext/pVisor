@@ -41,6 +41,7 @@ impl ReplayFile {
 }
 
 pub(super) struct Replica {
+    shared: BTreeMap<u64, Arc<shared_checkpoint::SharedFile>>,
     scratch: tempfile::TempDir,
     stage: Stage,
     pub(super) end: usize,
@@ -127,6 +128,7 @@ impl Replica {
         Ok(Self {
             scratch,
             stage,
+            shared: Default::default(),
             end: 0,
             parents,
             markers: Default::default(),
@@ -307,8 +309,14 @@ impl Replica {
 
     fn apply(&mut self, record: &Record, changes: &mut Changes) -> io::Result<()> {
         use Operation::*;
-        if matches!(record.operation(), PrivateData { .. }) {
-            return Ok(());
+        match record.operation() {
+            PrivateData { .. } => return Ok(()),
+            Write { object, .. }
+            | Resize { object, .. }
+            | Chmod { object, .. }
+            | SetAttrs { object, .. }
+            | SetTimes { object, .. } => self.make_private(*object, changes)?,
+            _ => {}
         }
         if let Write {
             object,
@@ -416,6 +424,7 @@ impl Replica {
         }
         let created = self.stage.tree.apply(record)?;
         if let Some(id) = removed.filter(|id| !self.stage.tree.names.contains_key(id)) {
+            self.shared.remove(&id);
             changes.writable.retain(|(key, _)| *key != id);
             self.stage.tree.guest_attrs.remove(&id);
             self.stage.tree.whiteouts.remove(&id);
@@ -589,6 +598,96 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::chmod(Operation::Chmod{object:3,mode:0o600})]
+    #[case::owner(Operation::SetAttrs{object:3,uid:11,gid:12,mode:0o644})]
+    #[case::time(Operation::SetTimes{object:3,atime: Duration::from_secs(10),mtime: Duration::from_secs(20)})]
+    #[case::resize(Operation::Resize{object:3,size:1})]
+    fn checkpoint_detaches_all_current_names_on_first_mutation(
+        #[case] mutation: Operation,
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let template = &root.template;
+        let mut parent = Replica::new(template)?;
+        let advance = |replica: &mut Replica, bytes: &[u8]| {
+            replica.advance(bytes.len(), 0, |buf, at| {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                Ok(())
+            })
+        };
+        for op in [
+            Operation::Create {
+                directory: 2,
+                name: b"seed".to_vec(),
+                mode: 0o640,
+                owner: Some((1, 2)),
+            },
+            Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"abc".to_vec(),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        advance(&mut parent, writer.bytes())?;
+        let dir = template.scratch.path();
+        let digest = parent.export(dir)?;
+        let cp = Checkpoint::open(
+            dir,
+            parent.end,
+            Sha256::new(),
+            Sha256::digest(digest).into(),
+        )?;
+        let mut replica = cp.materialize(template)?;
+        let sibling = cp.materialize(template)?;
+        let source = sibling.upper().join("seed");
+        let m = source.metadata()?;
+        let owner = guest_stat::read(&source)?;
+        for op in [
+            Operation::Rename {
+                from_directory: 2,
+                from: b"seed".to_vec(),
+                to_directory: 2,
+                to: b"moved".to_vec(),
+                replace: false,
+                whiteout: None,
+            },
+            Operation::Link {
+                directory: 2,
+                name: b"link".to_vec(),
+                object: 3,
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        advance(&mut replica, writer.bytes())?;
+        let moved = replica.upper().join("moved");
+        let link = replica.upper().join("link");
+        assert_eq!(m.ino(), moved.metadata()?.ino());
+        assert_eq!(m.ino(), link.metadata()?.ino());
+        writer.commit(mutation.clone()).unwrap();
+        advance(&mut replica, writer.bytes())?;
+        let private = moved.metadata()?;
+        assert_ne!(private.ino(), m.ino());
+        assert_eq!(private.ino(), link.metadata()?.ino());
+        match mutation {
+            Operation::Chmod { .. } => assert_eq!(private.mode() & 0o777, 0o600),
+            Operation::SetAttrs { .. } => {
+                assert_eq!(guest_stat::read(&link)?.unwrap(), b"11:12:0644")
+            }
+            Operation::SetTimes { .. } => assert_eq!(private.mtime(), 20),
+            Operation::Resize { .. } => assert_eq!(fs::read(&link)?, b"a"),
+            _ => unreachable!(),
+        }
+        assert_eq!(fs::read(&source)?, b"abc");
+        assert_eq!(source.metadata()?.mode(), m.mode());
+        assert_eq!(source.metadata()?.mtime(), m.mtime());
+        assert_eq!(guest_stat::read(&source)?, owner);
+        Ok(())
+    }
 
     #[rstest::rstest]
     fn replay_flushes_before_resize_and_explicit_times() -> io::Result<()> {

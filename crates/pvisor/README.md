@@ -1509,11 +1509,13 @@ history and leaves existing children on their original history.
 
 Capture requires a synced WAL with no history reclamation. If the host has
 already reclaimed WAL blocks, start a fresh source. Children share one
-read-only filesystem checkpoint per capture. Each child restores its own
-writable root from this checkpoint and replays only later changes. Budget
-space for the history, the checkpoint and the private roots. Capture and
-restore time still depend on their sizes. Keep the store private and on a
-filesystem that supports hard links.
+read-only filesystem checkpoint per capture. Each child builds a private
+directory tree and replays only later changes. Nonempty tracked regular
+files share checkpoint inodes until a data or metadata change. Budget for
+a whole-file copy on first mutation in each replica, including the refresh
+spare. Capture and verification still read the data. Keep the store private
+and on one filesystem that supports hard links. Use running container `cp`
+to change a shared file. Stopped `cp` refuses writes to pinned files.
 Nested branches, managed children, offload and durable snapshots are unsupported.
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a

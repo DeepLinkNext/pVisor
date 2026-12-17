@@ -67,19 +67,28 @@ directory and negative entry caches, and read-only flush elision.
 
 During live fork, the frozen server checks the published, accepted and
 synced offsets and rejects staged tails or a prior reclaim checkpoint.
-The runner hard-links two read-only files into each child's `work/branch-wal`.
-The snapshot binds both files with SHA-256.
+The runner hard-links the following read-only files into each child's
+`work/branch-wal`. The snapshot binds the history and checkpoint index
+with SHA-256. The index in turn authenticates each shared file.
 
 - `window` holds the session IDs, mapped window and spool tail. The source
   switches reads before punching holes in its private tail. Guests can still
   refault data, including that of unlinked open files.
-- `checkpoint` contains sparse file extents and a binary index of the
-  synchronized spare, including namespace IDs, link topology, sequence,
-  xattrs and overlay markers. The index limit is 64 MiB. The format is
-  private to live forks using the same build.
+- `checkpoint` captures the synchronized spare's namespace IDs, links,
+  sequence, xattrs and overlay markers. Its binary index is limited to
+  64 MiB. Empty files, virtual nodes and untracked entries are materialized
+  privately. Any inline extents precede the index.
+- `objects/<id>` holds one sparse, mode-0400 file per tracked nonempty
+  regular object. A child pins these inodes independently of its parent
+  and siblings. The format is private to live forks using the same build.
 
-Restore verifies both files and the cursor before publishing a private
-upper. The second private tree is deferred until a mutation or reclaim
+Restore verifies the files and cursor before publishing a private directory
+tree with hard links to immutable objects. Link, unlink and rename update
+the private namespace. Before writing, truncating or changing file metadata,
+the unpublished replica copies the file once, restores its attributes and
+relinks all current aliases to that private inode. A failed candidate is
+discarded before exchange. Recovery replicas retain links to unchanged data.
+The second private tree is deferred until a mutation or reclaim
 needs it. Replacement replicas also start at the checkpoint cursor.
 Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,
 `root_wal.restore_replay` reports the bytes read by the replay loop during

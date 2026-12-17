@@ -354,7 +354,7 @@ fn copy_fork_trees(
             copy_live_tree(&dir.join("work"), &work)?,
         ));
     }
-    // Replay reconstructs the published upper. Scratch replicas stay with the source.
+    // Restoring the checkpoint publishes the upper. Scratch replicas stay with the source.
     fs::create_dir(&upper)?;
     fs::create_dir(&work)?;
     // Keep the immutable history outside the per-child tree inventory.
@@ -365,6 +365,10 @@ fn copy_fork_trees(
     fs::rename(
         dir.join("work/branch-wal/checkpoint"),
         stage.join("wal-checkpoint"),
+    )?;
+    fs::rename(
+        dir.join("work/branch-wal/objects"),
+        stage.join("wal-objects"),
     )?;
     copy_live_tree(&dir.join("work/branch-wal"), &work.join("branch-wal"))?;
     Ok((
@@ -776,6 +780,19 @@ impl Store {
                     stage.path().join("wal-checkpoint"),
                     dir.join("work/branch-wal/checkpoint"),
                 )?;
+                // Keep one pin per child so the source, staging directory and
+                // any sibling can disappear independently.
+                let objects = dir.join("work/branch-wal/objects");
+                fs::create_dir(&objects)?;
+                for entry in fs::read_dir(stage.path().join("wal-objects"))? {
+                    let entry = entry?;
+                    ensure!(
+                        entry.file_type()?.is_file()
+                            && entry.file_name().to_string_lossy().parse::<u64>().is_ok(),
+                        "invalid WAL checkpoint object"
+                    );
+                    fs::hard_link(entry.path(), objects.join(entry.file_name()))?;
+                }
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
             if !placements.is_empty() {

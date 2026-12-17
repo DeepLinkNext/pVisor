@@ -701,12 +701,44 @@ mod tests {
         assert!(child.template.checkpoint.get().is_none());
         fs::remove_file(&cp)?;
         fs::hard_link(src.join("checkpoint"), &cp)?;
+        let pins = dst.join("objects");
+        fs::create_dir(&pins)?;
+        let original = src.join("objects").join(object.to_string());
+        let pin = pins.join(object.to_string());
+        assert!(child.restore_spool(&private, digest).is_err());
+        fs::copy(&original, &pin)?;
+        fs::set_permissions(&pin, Permissions::from_mode(0o600))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&pin)?
+            .write_all_at(b"bad", 0)?;
+        if let Some(owner) = guest_stat::read(&original)? {
+            guest_stat::write(&pin, &owner)?;
+        }
+        let m = original.metadata()?;
+        set_times(
+            &pin,
+            [libc::timespec {
+                tv_sec: m.mtime() as _,
+                tv_nsec: m.mtime_nsec() as _,
+            }; 2],
+        )?;
+        fs::set_permissions(&pin, Permissions::from_mode(0o400))?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert!(child.template.checkpoint.get().is_none());
+        fs::remove_file(&pin)?;
+        fs::hard_link(&original, &pin)?;
         child.restore_spool(&private, digest)?;
         assert_eq!(child.template.replay_bytes.load(Ordering::Relaxed), 0);
         let path = child.target.join("data");
         let meta = path.metadata()?;
         assert_eq!((meta.mtime(), meta.mtime_nsec()), (101, 456));
         assert_eq!(meta.ino(), child.target.join("alias").metadata()?.ino());
+        assert_eq!(meta.ino(), pin.metadata()?.ino());
+        assert_eq!(meta.mode() & 0o222, 0);
+        let replica = Replica::new(&child.template)?;
+        let backup = replica.fork(&child.template)?;
+        assert_eq!(backup.upper().join("data").metadata()?.ino(), meta.ino());
         assert_ne!(meta.ino(), source.target.join("data").metadata()?.ino());
         assert!(child.target.join(".wh.removed").is_file());
         assert_eq!(fs::read_link(child.target.join("sym"))?, Path::new("alias"));
@@ -724,6 +756,14 @@ mod tests {
             write(&private, writer.bytes())?;
             child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
             assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
+            assert_ne!(path.metadata()?.ino(), meta.ino());
+            assert_eq!(
+                path.metadata()?.ino(),
+                child.target.join("alias").metadata()?.ino()
+            );
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o640);
+            assert_eq!(fs::read(&pin)?[0], 0);
+            assert!(path.metadata()?.blocks() * 512 < 1 << 20);
             assert_eq!(fs::read(source.target.join("alias"))?[0], 0);
             let mut state = child.cursor.lock().unwrap();
             drop(state.wait_for_spare(REFRESH_TIMEOUT)?);

@@ -66,7 +66,10 @@ def shared_file(root, count, name):
     stats = [file.stat() for file in files]
     assert len({(s.st_dev, s.st_ino) for s in stats}) == 1
     assert all(not s.st_mode & 0o222 for s in stats)
-    assert stats[0].st_size > (26 if name == "window" else 24) << 20
+    if name == "window":
+        assert stats[0].st_size > 26 << 20
+    else:
+        assert 0 < stats[0].st_size < 1 << 20
     return stats[0].st_blocks * 512, hashlib.sha256(files[0].read_bytes()).digest()
 
 
@@ -125,6 +128,24 @@ def exercise(root, binary, probe, cpus, count):
             values.append(data[0])
         assert sorted(values) == sorted(expected), values
 
+    def cow_files(total, changed):
+        roots = [p.parents[2] for p in (root / "store/instances").glob("*/work/branch-wal/objects")]
+        assert len(roots) == total, roots
+        for name, size, value, dirty in (("seed", 24 << 20, 42, changed), ("stable", 1 << 18, 17, 0)):
+            pins = []
+            private = set()
+            for instance in roots:
+                pin, = [p for p in (instance / "work/branch-wal/objects").iterdir()
+                        if p.stat().st_size == size]
+                meta = pin.stat()
+                assert not meta.st_mode & 0o222
+                pins.append((meta.st_dev, meta.st_ino))
+                upper = (instance / "upper" / name).stat()
+                if not os.path.samestat(meta, upper):
+                    private.add((upper.st_dev, upper.st_ino))
+            assert len(set(pins)) == 1 and len(private) == dirty, (name, pins, private, dirty)
+            assert pin.read_bytes() == bytes([value]) * size
+
     children = [f"child{i}" for i in range(count)]
     try:
         run("build", "--network", "none", "-t", "fork:local", "context")
@@ -139,6 +160,7 @@ def exercise(root, binary, probe, cpus, count):
         for name in children:
             wait(name, "prime:71:71")
         published([42] * (count + 1))
+        cow_files(count, 0)
         frozen = mappings(binary, root, count + 1, "frozen")
         assert frozen < (count + 1) * (2 << 20), frozen
         shared, digest = shared_file(root, count, "window")
@@ -158,6 +180,12 @@ def exercise(root, binary, probe, cpus, count):
         published([42] * count + [99])
         run("container", "branch", "parent", "--names", "later")
         assert guest("later", "check") == "99"
+        run("stop", "later")
+        (root / "replacement").write_bytes(b"must stay private")
+        run("cp", "replacement", "later:/seed", reject="use running cp")
+        run("cp", "later:/seed", "copied")
+        assert (root / "copied").read_bytes() == bytes([99]) + bytes([42]) * ((24 << 20) - 1)
+        print("PASS stopped cp refuses pinned writes and permits reads")
         run("rm", "-f", "later")
         run("rm", "-f", "parent")
         assert shared_file(root, count, "window") == (shared, digest)
@@ -168,11 +196,15 @@ def exercise(root, binary, probe, cpus, count):
             assert guest(name, "check") == "42"
             guest(name, "set", "read")
             wait(name, "read:71:71")
+            cow_files(count, i - 10)
             guest(name, "set", str(i))
             wait(name, f"{i}:{i}:71")
+            cow_files(count, i - 9)
             guest(name, "set", "append")
             wait(name, f"append:{i}:71")
         published(range(10, 10 + count))
+        cow_files(count, count)
+        print(f"COW seed=24MiB shared_inodes=1 private_after_write={count} stable_inodes=1")
         after = mappings(binary, root, count, "append")
         assert count * (2 << 20) <= after - private < count * (3 << 20), (after, private)
         assert shared_file(root, count, "window") == (shared, digest)
@@ -186,6 +218,9 @@ def exercise(root, binary, probe, cpus, count):
             wait(name, f"verify:{i}:71")
             assert guest(name, "check") == str(i)
             run("rm", "-f", name)
+            remaining = count - (i - 9)
+            if remaining:
+                cow_files(remaining, remaining)
 
     except Exception:
         for log in (root / "store/instances").glob("*/*.log"):
