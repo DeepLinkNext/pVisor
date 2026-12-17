@@ -78,12 +78,14 @@ pub fn arch_memory_regions(
                         panic!("Kernel doesn't fit in RAM");
                     }
 
-                    let ram_last_addr = kernel_load_addr + kernel_size as u64 + size as u64;
+                    let kernel_end = kernel_load_addr + kernel_size as u64;
+                    // The separate kernel mapping must not push RAM into virtio MMIO.
+                    let len = size.min((MMIO_MEM_START - kernel_end) as usize);
                     (
-                        ram_last_addr,
+                        kernel_end + len as u64,
                         vec![
                             (GuestAddress(0), kernel_load_addr as usize),
-                            (GuestAddress(kernel_load_addr + kernel_size as u64), size),
+                            (GuestAddress(kernel_end), len),
                         ],
                     )
                 } else {
@@ -372,6 +374,31 @@ mod tests {
             regions[1].0
         );
         assert_eq!(1usize << 29, regions[1].1);
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[rstest::rstest]
+    #[case::just_below_gap(3327)]
+    #[case::at_gap(3328)]
+    #[case::first_high_mib(3329)]
+    #[case::high_gib_boundary(4352)]
+    fn kernel_mapping_respects_mmio_gap(#[case] mib: usize) {
+        let (info, regions) =
+            arch_memory_regions(mib << 20, Some(KERNEL_LOAD_ADDR), KERNEL_SIZE, 0, None);
+        let (start, len) = regions[1];
+        assert_eq!(start.raw_value() + len as u64, MMIO_MEM_START);
+        let high = (mib as u64 * (1 << 20)).saturating_sub(MMIO_MEM_START);
+        assert_eq!(info.ram_above_gap, high);
+        if high == 0 {
+            assert_eq!(info.ram_last_addr, MMIO_MEM_START);
+            assert_eq!(info.shm_start_addr, FIRST_ADDR_PAST_32BITS);
+        } else {
+            assert_eq!(
+                regions[2],
+                (GuestAddress(FIRST_ADDR_PAST_32BITS), high as usize)
+            );
+            assert!(info.shm_start_addr >= FIRST_ADDR_PAST_32BITS + high);
+        }
     }
 
     #[test]

@@ -56,6 +56,12 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` 可关闭。Linux 固件不收到该启动参数，
 沿用原接收路径。
 
+On Linux x86_64/KVM, the root WAL uses the first shared-memory address
+above guest RAM. It stays at 4 GiB when RAM fits below the MMIO gap.
+For larger guests the VMM passes the relocated byte address in
+`pvisor_wal_base`. The read-only image index, when present, follows at a
+2 MiB offset and remains outside virtio DMA memory.
+
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 

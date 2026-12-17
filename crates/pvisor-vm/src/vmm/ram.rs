@@ -9,7 +9,17 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMem
 
 pub use crate::api::RamReclaim;
 
-pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 20));
+pub(crate) const DEFAULT_WAL_GPA: u64 = 1 << 32;
+pub(crate) const IMAGE_INDEX_OFFSET: u64 = 2 << 20;
+
+pub(crate) fn wal_gpa(info: &crate::arch::ArchMemoryInfo) -> u64 {
+    // Root WAL excludes DAX, so the first shared window is available.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        info.shm_start_addr
+    } else {
+        DEFAULT_WAL_GPA
+    }
+}
 
 const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
@@ -75,12 +85,13 @@ pub(crate) fn map_direct_ring(
     memory: GuestMemoryMmap,
     file: Arc<File>,
 ) -> std::io::Result<GuestMemoryMmap> {
-    map_diagnostic_window(memory, file, DIRECT_RING_SIZE)
+    map_shared_window(memory, file, DIRECT_RING_GPA, DIRECT_RING_SIZE)
 }
 
-pub(crate) fn map_diagnostic_window(
+pub(crate) fn map_shared_window(
     memory: GuestMemoryMmap,
     file: Arc<File>,
+    address: GuestAddress,
     size: usize,
 ) -> std::io::Result<GuestMemoryMmap> {
     use vm_memory::{GuestRegionMmap, mmap::MmapRegionBuilder};
@@ -91,8 +102,8 @@ pub(crate) fn map_diagnostic_window(
         .with_mmap_flags(libc::MAP_SHARED)
         .build()
         .map_err(std::io::Error::other)?;
-    let region = GuestRegionMmap::new(region, DIRECT_RING_GPA)
-        .ok_or_else(|| std::io::Error::other("invalid direct ring address"))?;
+    let region = GuestRegionMmap::new(region, address)
+        .ok_or_else(|| std::io::Error::other("invalid shared window address"))?;
     memory
         .insert_region(Arc::new(region))
         .map_err(std::io::Error::other)
