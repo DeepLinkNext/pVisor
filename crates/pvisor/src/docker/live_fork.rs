@@ -362,6 +362,10 @@ fn copy_fork_trees(
         dir.join("work/branch-wal/window"),
         stage.join("wal-history"),
     )?;
+    fs::rename(
+        dir.join("work/branch-wal/checkpoint"),
+        stage.join("wal-checkpoint"),
+    )?;
     copy_live_tree(&dir.join("work/branch-wal"), &work.join("branch-wal"))?;
     Ok((
         crate::environment_snapshot::inventory(&upper)?,
@@ -767,6 +771,10 @@ impl Store {
                 fs::hard_link(
                     stage.path().join("wal-history"),
                     dir.join("work/branch-wal/window"),
+                )?;
+                fs::hard_link(
+                    stage.path().join("wal-checkpoint"),
+                    dir.join("work/branch-wal/checkpoint"),
                 )?;
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;

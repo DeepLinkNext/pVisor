@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ def mappings(binary, root, count, phase):
     rows = []
     base = next((root / "store/instances").glob("*/work/branch-wal/window"), None)
     expected = base.stat() if base else None
+    checkpoint = base.with_name("checkpoint").stat() if base else None
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             if (proc / "exe").resolve() != binary:
@@ -30,20 +32,24 @@ def mappings(binary, root, count, phase):
         assert len(wal) == 1, (proc, wal)
         private = {}
         history_open = False
+        checkpoint_open = False
         for fd in (proc / "fd").iterdir():
             try:
                 stat = fd.stat()
                 if str(stat.st_ino) in wal and "memfd:pvisor-wal" in os.readlink(fd):
                     private[stat.st_ino] = stat.st_blocks * 512
-                if expected and os.path.samestat(stat, expected):
+                if expected and (os.path.samestat(stat, expected) or os.path.samestat(stat, checkpoint)):
                     info = (proc / "fdinfo" / fd.name).read_text().splitlines()
                     flags = next(line.split()[1] for line in info if line.startswith("flags:"))
                     assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY
-                    history_open = True
+                    history_open |= os.path.samestat(stat, expected)
+                    checkpoint_open |= os.path.samestat(stat, checkpoint)
             except FileNotFoundError:
                 continue
         if phase != "source":
             assert history_open, proc
+        if phase in ("ready", "append"):
+            assert checkpoint_open, proc
         assert len(private) == 1, private
         rows.append((ram, *private.popitem()))
     assert len(rows) == count, rows
@@ -54,13 +60,13 @@ def mappings(binary, root, count, phase):
     return sum(size for _, _, size in rows)
 
 
-def history(root, count):
-    files = list((root / "store/instances").glob("*/work/branch-wal/window"))
+def shared_file(root, count, name):
+    files = list((root / "store/instances").glob(f"*/work/branch-wal/{name}"))
     assert len(files) == count, files
     stats = [file.stat() for file in files]
     assert len({(s.st_dev, s.st_ino) for s in stats}) == 1
     assert all(not s.st_mode & 0o222 for s in stats)
-    assert stats[0].st_size > 26 << 20
+    assert stats[0].st_size > (26 if name == "window" else 24) << 20
     return stats[0].st_blocks * 512, hashlib.sha256(files[0].read_bytes()).digest()
 
 
@@ -74,6 +80,7 @@ def exercise(root, binary, probe, cpus, count):
         os.environ,
         PVISOR_GUEST_KERNEL="rust-native",
         PVISOR_REQUIRE_ROOT_WAL="1",
+        PVISOR_STARTUP_PROFILE="1",
         PVISOR_DOCKER_HOME=str(root / "store"),
         PVISOR_IMAGE_STORE=str(root / "images"),
         PVISOR_CACHE_LOCATION=str(root / "cache"),
@@ -134,7 +141,17 @@ def exercise(root, binary, probe, cpus, count):
         published([42] * (count + 1))
         frozen = mappings(binary, root, count + 1, "frozen")
         assert frozen < (count + 1) * (2 << 20), frozen
-        shared, digest = history(root, count)
+        shared, digest = shared_file(root, count, "window")
+        checkpoint = shared_file(root, count, "checkpoint")
+        restored = set()
+        for log in (root / "store/instances").glob("*/*.log"):
+            for line in log.read_text(errors="replace").splitlines():
+                if "root_wal.restore_replay" in line:
+                    record = json.loads(line.split("pvisor-startup-profile ", 1)[1])
+                    assert record["bytes"] == 0 and record["outcome"] == "ok", record
+                    restored.add(record["pid"])
+        assert len(restored) == count, restored
+        print(f"checkpoint_bytes={checkpoint[0]} restores={len(restored)} replay_bytes=0")
         guest("parent", "set", "99")
         wait("parent", "99:99:71")
         assert guest("parent", "check") == "99"
@@ -143,7 +160,8 @@ def exercise(root, binary, probe, cpus, count):
         assert guest("later", "check") == "99"
         run("rm", "-f", "later")
         run("rm", "-f", "parent")
-        assert history(root, count) == (shared, digest)
+        assert shared_file(root, count, "window") == (shared, digest)
+        assert shared_file(root, count, "checkpoint") == checkpoint
         private = mappings(binary, root, count, "ready")
         assert private < count * (2 << 20), private
         for i, name in enumerate(children, 10):
@@ -157,7 +175,8 @@ def exercise(root, binary, probe, cpus, count):
         published(range(10, 10 + count))
         after = mappings(binary, root, count, "append")
         assert count * (2 << 20) <= after - private < count * (3 << 20), (after, private)
-        assert history(root, count) == (shared, digest)
+        assert shared_file(root, count, "window") == (shared, digest)
+        assert shared_file(root, count, "checkpoint") == checkpoint
         print(
             f"WAL allocated bytes source={before} shared={shared} frozen={frozen} "
             f"private={private} after={after}"

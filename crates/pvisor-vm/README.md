@@ -66,12 +66,24 @@ disables the mapped image index, lower and logical data caches, logical
 directory and negative entry caches, and read-only flush elision.
 
 During live fork, the frozen server checks the published, accepted and
-synced offsets and rejects staged tails or a recovery checkpoint. It streams
-the session IDs, mapped window and spool tail into one read-only file and
-binds its SHA-256 digest to the server snapshot. The source switches reads
-to the frozen file before punching holes in its private tail. The runner
-hard-links the same inode into each child's `work/branch-wal/window`.
-Restore checks the digest and replays the publication into a private upper.
+synced offsets and rejects staged tails or a prior reclaim checkpoint.
+The runner hard-links two read-only files into each child's `work/branch-wal`.
+The snapshot binds both files with SHA-256.
+
+- `window` holds the session IDs, mapped window and spool tail. The source
+  switches reads before punching holes in its private tail. Guests can still
+  refault data, including that of unlinked open files.
+- `checkpoint` contains sparse file extents and a binary index of the
+  synchronized spare, including namespace IDs, link topology, sequence,
+  xattrs and overlay markers. The index limit is 64 MiB. The format is
+  private to live forks using the same build.
+
+Restore verifies both files and the cursor before publishing a private
+upper. The second private tree is deferred until a mutation or reclaim
+needs it. Replacement replicas also start at the checkpoint cursor.
+Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,
+`root_wal.restore_replay` reports the bytes read by the replay loop during
+restore. It excludes digest verification and checkpoint file copies.
 
 Each VM keeps the ABI header and 1 MiB mapped payload in its own memfd.
 The remainder is sparse up to the inherited end. Append offsets stay

@@ -101,6 +101,18 @@ impl RootStage {
             ));
         }
         last.ready = last.wait_for_spare(REFRESH_TIMEOUT)?;
+        if last.ready.is_none() {
+            let mut spare = Replica::new(&self.template)?;
+            if end > 0 {
+                spare.apply_batch(end, end, &last.mapped, window, &self.template)?;
+            }
+            last.ready = Some(spare);
+        }
+        let spare = last
+            .ready
+            .as_ref()
+            .filter(|r| r.end == end)
+            .ok_or_else(|| invalid("stale WAL checkpoint"))?;
         let header = self.header(window)?;
         if header[IDS as usize + WAL_HEADER_SIZE..][..last.mapped.len()] != last.mapped[..] {
             return Err(invalid("accepted WAL prefix changed"));
@@ -118,6 +130,7 @@ impl RootStage {
             hash.update(&buf[..n]);
             at += n as u64;
         }
+        hash.update(spare.export(root)?);
         tmp.as_file()
             .set_permissions(Permissions::from_mode(0o400))?;
         let file = File::open(tmp.path())?;
@@ -163,12 +176,17 @@ impl RootStage {
             hash.update(&buf[..n]);
             at += n as u64;
         }
-        if <[u8; 32]>::from(hash.finalize()) != expected {
-            return Err(invalid("WAL fork binding mismatch"));
-        }
+        let checkpoint = batch::Checkpoint::open(self.fork_root()?, end as usize, hash, expected)?;
+        let mut restore = crate::startup_profile::Span::new("root_wal.restore_replay", "runner");
+        let replay = &self.template.replay_bytes;
+        self.template
+            .checkpoint
+            .set(checkpoint)
+            .map_err(|_| invalid("duplicate WAL checkpoint"))?;
         *self.template.history.write().unwrap() = Some(History { file, end });
         let staged = end.max(WAL_MAPPED_PAYLOAD as u64);
         self.commit_batch(window, staged)?;
+        restore.complete(Some(replay.load(std::sync::atomic::Ordering::Relaxed)));
         Ok(staged)
     }
 }

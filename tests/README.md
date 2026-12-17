@@ -286,7 +286,9 @@ open file. It checks the source and four children for read-only descriptors
 to one history inode, forks the source again and removes it. The guest
 verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared
-RAM identity and an unchanged history digest. Use `--children 2` on smaller hosts.
+RAM identity, one shared checkpoint inode, and unchanged history and
+checkpoint digests. Every child must report zero WAL replay bytes on
+restore. Use `--children 2` on smaller hosts.
 
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):

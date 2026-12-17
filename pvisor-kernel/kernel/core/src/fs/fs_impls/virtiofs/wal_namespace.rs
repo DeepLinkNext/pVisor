@@ -163,12 +163,14 @@ impl Record {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize, serde::Deserialize))]
 struct ObjectLinks {
     count: usize,
     writable: bool,
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Namespace {
     baseline: u64,
     generation: u64,
@@ -183,6 +185,8 @@ pub struct Namespace {
     links: BTreeMap<Object, ObjectLinks>,
     xattrs: Entries<Vec<u8>>,
     discarded: usize,
+    // The host checkpoints a fully drained view and resumes at `discarded`.
+    #[cfg_attr(not(target_os = "none"), serde(skip))]
     commits: Vec<Record>,
     limit: usize,
 }

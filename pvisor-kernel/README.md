@@ -125,7 +125,10 @@ The combined product firmware receipt retains both payloads' source identities.
 `--firmware` cannot override the Rust native payload; it is rejected for this
 selection instead of loading a file or falling back to Linux.
 
-The profile requires a fresh VM without EFI, TEE, snapshots or restore.
+The profile excludes EFI, TEE and durable snapshots. Linux x86_64 KVM also
+supports [experimental OCI live fork](../crates/pvisor/README.md#experimental-rust-root-wal-live-fork)
+with a synchronized WAL root and one or two vCPUs. The checkpoint encoding
+is host-only. The guest keeps its existing WAL offsets and wire format.
 Linux x86_64/KVM accepts **1–64 vCPUs**, with at least **16 MiB**
 or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 1–10 vCPUs, 17 MiB for 11, 24 MiB for 16, 48 MiB for 32 and 96 MiB for 64.

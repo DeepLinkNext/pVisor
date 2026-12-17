@@ -99,6 +99,8 @@ impl Publication {
 struct ReplicaTemplate {
     fork_root: Option<PathBuf>,
     history: std::sync::RwLock<Option<fork::History>>,
+    checkpoint: std::sync::OnceLock<batch::Checkpoint>,
+    replay_bytes: std::sync::atomic::AtomicUsize,
     scratch: tempfile::TempDir,
     mask: Option<String>,
     baseline: u64,
@@ -130,6 +132,8 @@ impl RootStage {
             template: Arc::new(ReplicaTemplate {
                 fork_root,
                 history: Default::default(),
+                checkpoint: Default::default(),
+                replay_bytes: Default::default(),
                 scratch,
                 mask,
                 baseline,
@@ -239,9 +243,18 @@ impl RootStage {
         if last.recovery.as_ref().is_none_or(|base| base.end < through) {
             // The refresh worker may still be reading the prefix. Its completed
             // spare also protects the previous checkpoint while advancing it.
-            let spare = last
-                .wait_for_spare(REFRESH_TIMEOUT)?
-                .ok_or_else(|| invalid("missing WAL spare"))?;
+            let spare = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+                Some(spare) => spare,
+                None if self
+                    .template
+                    .checkpoint
+                    .get()
+                    .is_some_and(|c| c.end() == through) =>
+                {
+                    Replica::new(&self.template)?
+                }
+                None => return Err(invalid("missing WAL spare")),
+            };
             if spare.end != through {
                 return Err(invalid("stale WAL spare"));
             }
@@ -310,6 +323,16 @@ impl RootStage {
         last.end = end;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
+        // A restored VM can defer its second private tree until its first mutation.
+        if retired.is_none()
+            && self
+                .template
+                .checkpoint
+                .get()
+                .is_some_and(|c| c.end() == end)
+        {
+            return Ok(());
+        }
         let template = Arc::clone(&self.template);
         let mapped = Arc::clone(&last.mapped);
         let window = Arc::clone(window);
@@ -490,6 +513,7 @@ mod tests {
         let digest = source.freeze_spool(&window, split)?;
         let (_temp2, child, _) = root_fixture(true)?;
         let child_dir = child.template.scratch.path();
+        fs::hard_link(dir.join("checkpoint"), child_dir.join("checkpoint"))?;
         let path = child_dir.join("window");
         let private = Arc::new(tempfile::tempfile()?);
         fs::copy(dir.join("window"), &path)?;
@@ -541,7 +565,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn fork_replays_only_a_verified_publication_and_preserves_the_parent() -> io::Result<()> {
+    fn fork_restores_only_a_verified_checkpoint_and_preserves_the_parent() -> io::Result<()> {
         let (_source, parent, mut writer) = root_fixture(true)?;
         let root = parent.template.scratch.path().to_owned();
         let window = Arc::new(tempfile::tempfile()?);
@@ -578,6 +602,10 @@ mod tests {
             root.join("window"),
             child.template.scratch.path().join("window"),
         )?;
+        fs::hard_link(
+            root.join("checkpoint"),
+            child.template.scratch.path().join("checkpoint"),
+        )?;
         let private = Arc::new(tempfile::tempfile()?);
         assert_eq!(load_fork_window(&root, &private)?, parent.session_ids());
         private.write_all_at(b"!", WAL_HEADER_SIZE as u64)?;
@@ -593,6 +621,118 @@ mod tests {
         assert_eq!(parent.freeze_spool(&window, staged)?, digest);
         child.cleanup();
         parent.cleanup();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    fn checkpoint_restores_namespace_and_only_replays_new_frames() -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (_temp, source, mut writer) = root_fixture(true)?;
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let Outcome::Created(object) = writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"data".to_vec(),
+                mode: 0o640,
+                owner: Some((42, 43)),
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        for op in [
+            Operation::Link {
+                directory: 2,
+                name: b"alias".to_vec(),
+                object,
+            },
+            Operation::Symlink {
+                directory: 2,
+                name: b"sym".to_vec(),
+                target: "alias".into(),
+                owner: (44, 45),
+            },
+            Operation::Whiteout {
+                directory: 2,
+                name: b"removed".to_vec(),
+            },
+            Operation::Mkdir {
+                directory: 2,
+                name: b"nested".to_vec(),
+                mode: 0o700,
+                owner: None,
+            },
+            Operation::Write {
+                object,
+                offset: 2 << 20,
+                data: b"seed".to_vec(),
+            },
+            Operation::SetTimes {
+                object,
+                atime: Duration::new(100, 123),
+                mtime: Duration::new(101, 456),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let write = |file: &File, bytes: &[u8]| -> io::Result<()> {
+            file.write_all_at(bytes, WAL_HEADER_SIZE as u64)?;
+            file.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)
+        };
+        let staged = WAL_MAPPED_PAYLOAD as u64;
+        let cut = writer.bytes().len();
+        write(&window, writer.bytes())?;
+        source.commit_batch_with_barrier(&window, staged, |_| Ok(()))?;
+        let digest = source.freeze_spool(&window, staged)?;
+        let (_temp2, child, _) = root_fixture(true)?;
+        let src = source.template.scratch.path();
+        let dst = child.template.scratch.path();
+        let cp = dst.join("checkpoint");
+        fs::hard_link(src.join("window"), dst.join("window"))?;
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(dst, &private)?;
+        fs::write(&cp, b"corrupted checkpoint")?;
+        fs::set_permissions(&cp, Permissions::from_mode(0o400))?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert!(child.target.read_dir()?.next().is_none());
+        assert!(child.template.checkpoint.get().is_none());
+        fs::remove_file(&cp)?;
+        fs::hard_link(src.join("checkpoint"), &cp)?;
+        child.restore_spool(&private, digest)?;
+        assert_eq!(child.template.replay_bytes.load(Ordering::Relaxed), 0);
+        let path = child.target.join("data");
+        let meta = path.metadata()?;
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (101, 456));
+        assert_eq!(meta.ino(), child.target.join("alias").metadata()?.ino());
+        assert_ne!(meta.ino(), source.target.join("data").metadata()?.ino());
+        assert!(child.target.join(".wh.removed").is_file());
+        assert_eq!(fs::read_link(child.target.join("sym"))?, Path::new("alias"));
+        assert!(child.target.join("nested").is_dir());
+        assert_eq!(fs::read(&path)?[2 << 20..], *b"seed");
+        // A missing spare must also start at the checkpoint cursor.
+        for byte in [b'x', b'y'] {
+            writer
+                .commit(Operation::Write {
+                    object,
+                    offset: 0,
+                    data: vec![byte],
+                })
+                .unwrap();
+            write(&private, writer.bytes())?;
+            child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
+            assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
+            assert_eq!(fs::read(source.target.join("alias"))?[0], 0);
+            let mut state = child.cursor.lock().unwrap();
+            drop(state.wait_for_spare(REFRESH_TIMEOUT)?);
+        }
+        assert!(
+            child.template.replay_bytes.load(Ordering::Relaxed) <= 4 * (writer.bytes().len() - cut)
+        );
+        child.cleanup();
+        source.cleanup();
         Ok(())
     }
 

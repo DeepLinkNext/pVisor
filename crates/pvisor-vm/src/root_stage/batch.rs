@@ -4,6 +4,9 @@ use std::collections::VecDeque;
 
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[path = "shared_checkpoint.rs"]
+mod shared_checkpoint;
+pub(super) use shared_checkpoint::Checkpoint;
 
 const MAX_REPLAY_FILES: usize = 8;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
@@ -83,6 +86,9 @@ impl Changes {
 
 impl Replica {
     pub(super) fn new(root: &ReplicaTemplate) -> io::Result<Self> {
+        if let Some(checkpoint) = root.checkpoint.get() {
+            return checkpoint.materialize(root);
+        }
         let scratch = tempfile::tempdir_in(root.scratch.path())?;
         let mut stage = Stage::create(
             &root
@@ -141,7 +147,20 @@ impl Replica {
         window: &File,
         root: &ReplicaTemplate,
     ) -> io::Result<()> {
+        if let Some(checkpoint) = root.checkpoint.get() {
+            if self.end < checkpoint.end() || end < self.end {
+                return Err(invalid("cannot replay a checkpointed WAL prefix"));
+            }
+            if self.end == end {
+                return Ok(());
+            }
+        }
+        let count = cfg!(test) || crate::startup_profile::enabled();
         self.advance(end, accepted_end, |buf, offset| {
+            if count {
+                root.replay_bytes
+                    .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+            }
             let copied = buf.len().min(mapped.len().saturating_sub(offset));
             if copied > 0 {
                 buf[..copied].copy_from_slice(&mapped[offset..offset + copied]);
