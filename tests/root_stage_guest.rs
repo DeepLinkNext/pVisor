@@ -731,6 +731,36 @@ fn memory_pressure(child: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn pipe_pressure() -> io::Result<()> {
+    use std::io::Read;
+
+    // The runner caps RAM at 128 MiB. Every live pipe owns 64 KiB.
+    let mut pipes = Vec::with_capacity(2048);
+    loop {
+        match io::pipe() {
+            Ok(pair) => {
+                pipes.push(pair);
+                assert!(pipes.len() < 2048);
+            }
+            Err(err) => {
+                assert_eq!(err.raw_os_error(), Some(12));
+                break;
+            }
+        }
+    }
+    assert!(!pipes.is_empty());
+    drop(pipes);
+    let (mut reader, mut writer) = io::pipe()?;
+    writer.write_all(b"ready")?;
+    drop(writer);
+    let mut bytes = [0; 5];
+    reader.read_exact(&mut bytes)?;
+    assert_eq!(&bytes, b"ready");
+    assert_eq!(reader.read(&mut bytes)?, 0);
+    println!("PIPE_PRESSURE_OK");
+    Ok(())
+}
+
 fn memory_batches() -> io::Result<()> {
     use std::{io::Read, os::fd::FromRawFd};
     unsafe extern "C" {
@@ -876,6 +906,7 @@ fn main() -> io::Result<()> {
             }
             return Ok(());
         }
+        Some("pipe-pressure") => return pipe_pressure(),
         Some("wal-identity") => return wal_identity(wal),
         Some("identity-child") => {
             let file = fs::File::open("/identity")?;

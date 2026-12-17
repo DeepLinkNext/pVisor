@@ -350,6 +350,10 @@ def docker(root, binary):
         "run", "--rm", "--cpus", "2", "--memory", "256m", "--network", "none",
         "wal:local", "interrupt-copy",
     )
+    assert "PIPE_PRESSURE_OK" in cli(
+        "run", "--rm", "--cpus", "2", "--memory", "128m", "--network", "none",
+        "wal:local", "pipe-pressure",
+    )
     assert "MEMORY_PRESSURE_OK" in cli(
         "run", "--rm", "--cpus", "2", "--memory", "128m", "--network", "none",
         "wal:local", "memory-pressure",

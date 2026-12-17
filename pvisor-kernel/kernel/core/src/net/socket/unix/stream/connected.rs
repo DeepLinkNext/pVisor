@@ -71,7 +71,7 @@ impl Connected {
             peer_inner.addr.call_once(|| peer_addr.clone().into());
         }
 
-        let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner);
+        let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner)?;
 
         let this = Connected {
             addr,

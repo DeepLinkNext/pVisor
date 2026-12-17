@@ -31,6 +31,7 @@ pub(crate) fn byte_ring(capacity: usize) -> Result<(ByteProducer, ByteConsumer)>
     let mut pages = Vec::new();
     pages.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     for _ in 0..count {
+        crate::vm::check_page_headroom()?;
         pages.push(FrameAllocOptions::new().zeroed(false).alloc_frame()?);
     }
     let ring = Arc::try_new(ByteRing {

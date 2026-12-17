@@ -19,7 +19,7 @@ use crate::{
     process::{
         posix_thread::AsPosixThread,
         signal::{
-            PollHandle, Pollable,
+            PollHandle, Pollable, Pollee,
             constants::SIGPIPE,
             signals::user::{UserSignal, UserSignalKind},
         },
@@ -40,10 +40,6 @@ pub(in crate::fs) struct PipeHandle {
 }
 
 impl PipeHandle {
-    fn new(inner: Arc<PipeObj>, access_mode: AccessMode) -> Box<Self> {
-        Box::new(Self { inner, access_mode })
-    }
-
     fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
         // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
         debug_assert!(self.access_mode.is_readable());
@@ -225,6 +221,9 @@ impl Pipe {
     ) -> Result<Box<dyn PerOpenFileOps>> {
         check_status_flags(status_flags)?;
 
+        // Reserve before publishing a reader or writer to a waiting peer.
+        let slot = Box::<PipeHandle>::try_new_uninit().map_err(|_| Errno::ENOMEM)?;
+        let make_handle = |inner| Box::write(slot, PipeHandle { inner, access_mode });
         let mut pipe = self.pipe.lock();
         let pipe_obj = pipe.get_or_create_pipe_obj()?;
 
@@ -239,7 +238,7 @@ impl Pipe {
                 }
 
                 let has_writer = pipe_obj.num_writer.load(Ordering::Relaxed) > 0;
-                let handle = PipeHandle::new(pipe_obj, access_mode);
+                let handle = make_handle(pipe_obj);
 
                 // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/pipe.c#L1166-L1175>
                 if is_named_pipe && !status_flags.contains(StatusFlags::O_NONBLOCK) && !has_writer {
@@ -262,7 +261,7 @@ impl Pipe {
                 }
 
                 let has_reader = pipe_obj.num_reader.load(Ordering::Relaxed) > 0;
-                let handle = PipeHandle::new(pipe_obj, access_mode);
+                let handle = make_handle(pipe_obj);
 
                 // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/pipe.c#L1184-L1195>
                 if is_named_pipe && !has_reader {
@@ -290,7 +289,7 @@ impl Pipe {
                     pipe_obj.writer.activate();
                 }
 
-                PipeHandle::new(pipe_obj, access_mode)
+                make_handle(pipe_obj)
             }
         };
 
@@ -379,8 +378,8 @@ const PIPE_BUF: usize = 2;
 
 fn new_pair() -> Result<(PipeReader, PipeWriter)> {
     let (producer, consumer) = byte_ring(DEFAULT_PIPE_BUF_SIZE)?;
-    let (producer_state, consumer_state) =
-        Endpoint::new_pair(EndpointState::default(), EndpointState::default());
+    let state = || Pollee::try_new().map(|pollee| EndpointState::new(pollee, false));
+    let (producer_state, consumer_state) = Endpoint::new_pair(state()?, state()?)?;
 
     Ok((
         PipeReader::new(consumer, consumer_state),
