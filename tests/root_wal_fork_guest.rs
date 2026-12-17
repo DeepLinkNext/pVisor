@@ -69,6 +69,7 @@ fn main() {
                         assert_eq!(data, vec![53; 2 * M]);
                     }
                     "verify" => {
+                        assert_eq!(fs::read("/image-data").unwrap(), vec![83; 4096]);
                         assert!(x[..8 * M].iter().all(|&v| v == x[0]));
                         assert!(x[8 * M..].iter().all(|&v| v == 71));
                         assert_eq!(fd.stream_position().unwrap(), 1);

@@ -108,6 +108,7 @@ struct ReplicaTemplate {
 }
 
 pub(crate) struct RootStage {
+    image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
     // WAL_APPEND must be able to check its budget while SYNCFS holds cursor.
@@ -129,6 +130,7 @@ impl RootStage {
         fork_root: Option<PathBuf>,
     ) -> Self {
         Self {
+            image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,
                 history: Default::default(),
@@ -484,6 +486,72 @@ mod tests {
         file.set_len(WAL_WINDOW_SIZE as u64)?;
         let digest = stage.freeze_spool(&file, mapped)?;
         assert_eq!(stage.freeze_spool(&file, mapped)?, digest);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::same(Some(4), b"viewdata", Some(4), true)]
+    #[case::guest_bytes(Some(4), b"VIEWdata", Some(4), false)]
+    #[case::host_table(Some(4), b"viewDATA", Some(4), false)]
+    #[case::boundary(Some(4), b"viewdata", Some(5), false)]
+    #[case::missing(Some(4), b"viewdata", None, false)]
+    #[case::unexpected(None, b"viewdata", Some(4), false)]
+    fn fork_binds_image_and_object_table(
+        #[case] source: Option<usize>,
+        #[case] bytes: &[u8],
+        #[case] restored: Option<usize>,
+        #[case] valid: bool,
+    ) -> io::Result<()> {
+        let (src, mut parent, _) = root_fixture(true)?;
+        let (dst, mut child, _) = root_fixture(true)?;
+        let bind = |stage: &mut RootStage, dir: &Path, bytes: &[u8], len| {
+            let path = dir.join("index");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, Permissions::from_mode(0o400))?;
+            stage.bind_image_index(&File::open(path)?, len)
+        };
+        if let Some(len) = source {
+            bind(&mut parent, src.path(), b"viewdata", len)?;
+        }
+        if let Some(len) = restored {
+            bind(&mut child, dst.path(), bytes, len)?;
+        }
+        let file = tempfile::tempfile()?;
+        file.set_len(WAL_WINDOW_SIZE as u64)?;
+        file.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let staged = WAL_MAPPED_PAYLOAD as u64;
+        let digest = parent.freeze_spool(&file, staged)?;
+        let root = child.template.scratch.path();
+        for name in ["window", "checkpoint"] {
+            fs::hard_link(parent.template.scratch.path().join(name), root.join(name))?;
+        }
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(root, &private)?;
+        let result = child.restore_spool(&private, digest);
+        if valid {
+            assert_eq!(result?, staged);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "WAL checkpoint binding mismatch"
+            );
+            assert!(child.template.checkpoint.get().is_none());
+            assert!(fs::read_dir(&child.target)?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn fork_rejects_writable_or_invalid_image_range() -> io::Result<()> {
+        let (temp, mut stage, _) = root_fixture(true)?;
+        let path = temp.path().join("index");
+        fs::write(&path, b"view")?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        let file = File::open(&path)?;
+        assert!(stage.bind_image_index(&file, 4).is_err());
+        fs::set_permissions(path, Permissions::from_mode(0o400))?;
+        assert!(stage.bind_image_index(&file, 0).is_err());
+        assert!(stage.bind_image_index(&file, 5).is_err());
         Ok(())
     }
 

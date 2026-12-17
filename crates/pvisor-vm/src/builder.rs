@@ -477,8 +477,7 @@ impl<B: Backend> Builder<B> {
                 }
             }
         }
-        let image = if !branch
-            && cfg!(pvisor_mapped_image_lower)
+        let image = if cfg!(pvisor_mapped_image_lower)
             && lowers.len() == 1
             && cfg.excluded_paths.is_empty()
         {
@@ -550,7 +549,7 @@ impl<B: Backend> Builder<B> {
                 rng.try_next_u64().map_err(io::Error::other)?,
             )
         };
-        let stage = crate::root_stage::RootStage::new(
+        let mut stage = crate::root_stage::RootStage::new(
             scratch,
             target,
             baseline_id,
@@ -558,6 +557,9 @@ impl<B: Backend> Builder<B> {
             mask,
             fork_root,
         );
+        if let Some(image) = image.as_ref().filter(|_| branch) {
+            stage.bind_image_index(&image.index, image.len)?;
+        }
         if !restoring {
             stage.write_masks(&window)?;
         }

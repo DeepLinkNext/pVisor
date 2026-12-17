@@ -62,8 +62,18 @@ Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日�
 On Linux x86-64 KVM, the Rust native snapshot profile requires
 `PVISOR_REQUIRE_ROOT_WAL=1`, one or two vCPUs and live-fork RAM backing
 or a matching child restore. Ineligible roots fail startup. The profile
-disables the mapped image index, lower and logical data caches, logical
-directory and negative entry caches, and read-only flush elision.
+disables lower and logical data caches, logical directory and negative
+entry caches, and read-only flush elision.
+
+A compatible guest with one stable, unmasked image lower can use the
+same read-only image index as a fresh WAL VM. Each runner opens the
+pinned revision and maps the cached index outside guest RAM and virtio
+DMA, with read-only guest access. The host object reader stays local to
+each runner. The fork digest binds the mapped length and the entire index
+file, including its host-only revision and object table. Each runner hashes
+the file once during setup. A restore with a different index or a change
+in index availability fails before guest execution. Roots without a
+representable index keep the virtio-fs lower path.
 
 During live fork, the frozen server checks the published, accepted and
 synced offsets and rejects staged tails or a prior reclaim checkpoint.

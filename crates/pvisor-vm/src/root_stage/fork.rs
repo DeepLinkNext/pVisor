@@ -67,6 +67,37 @@ impl ReplicaTemplate {
 }
 
 impl RootStage {
+    // The guest retains object IDs in RAM. Bind both the mapped bytes and
+    // the host-only revision and object table to the same fork.
+    pub(crate) fn bind_image_index(&mut self, index: &File, mapped: usize) -> io::Result<()> {
+        let info = index.metadata()?;
+        if !info.is_file() || info.mode() & 0o222 != 0 || mapped == 0 || mapped as u64 > info.len()
+        {
+            return Err(invalid("invalid read-only fork image index"));
+        }
+        let mut hash = Sha256::new_with_prefix((mapped as u64).to_le_bytes());
+        let mut buf = vec![0; CHUNK.min(info.len() as usize)];
+        let mut at = 0;
+        while at < info.len() {
+            let n = buf.len().min((info.len() - at) as usize);
+            index.read_exact_at(&mut buf[..n], at)?;
+            hash.update(&buf[..n]);
+            at += n as u64;
+        }
+        self.image_digest = Some(hash.finalize().into());
+        Ok(())
+    }
+
+    fn fork_hash(&self, header: &[u8]) -> Sha256 {
+        let mut hash = Sha256::new();
+        if let Some(digest) = self.image_digest {
+            hash.update(b"pvisor-fork-image-v1");
+            hash.update(digest);
+        }
+        hash.update(header);
+        hash
+    }
+
     pub(crate) fn read_wal(&self, window: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         self.template.read_wal(window, offset, bytes)
     }
@@ -124,7 +155,7 @@ impl RootStage {
         }
         let tmp = tempfile::NamedTempFile::new_in(root)?;
         tmp.as_file().write_all_at(&header, 0)?;
-        let mut hash = Sha256::new_with_prefix(&header);
+        let mut hash = self.fork_hash(&header);
         let mut buf = vec![0; CHUNK];
         let mut at = WAL_MAPPED_PAYLOAD as u64;
         while at < staged {
@@ -172,7 +203,7 @@ impl RootStage {
         if stored != header {
             return Err(invalid("WAL fork header changed"));
         }
-        let mut hash = Sha256::new_with_prefix(&header);
+        let mut hash = self.fork_hash(&header);
         let mut buf = vec![0; CHUNK];
         let mut at = header.len() as u64;
         while at < len {

@@ -15,6 +15,7 @@ from pathlib import Path
 
 def mappings(binary, root, count, phase):
     rows = []
+    indexes = set()
     base = next((root / "store/instances").glob("*/work/branch-wal/window"), None)
     expected = base.stat() if base else None
     checkpoint = base.with_name("checkpoint").stat() if base else None
@@ -32,6 +33,13 @@ def mappings(binary, root, count, phase):
         if not wal:
             continue
         assert len(wal) == 1, (proc, wal)
+        index, = (line.split(None, 5) for line in lines if "/guest-index-" in line)
+        region, flags, offset, device, inode, path = index
+        start, end = (int(addr, 16) for addr in region.split("-"))
+        assert flags.endswith("p") and int(offset, 16) == 0 and end > start, index
+        info = Path(path).stat()
+        assert info.st_ino == int(inode) and not info.st_mode & 0o222, index
+        indexes.add((device, inode, end - start))
         private = {}
         history_open = False
         checkpoint_open = False
@@ -59,7 +67,8 @@ def mappings(binary, root, count, phase):
     if phase in ("ready", "append"):
         assert all(len(ram) == 1 for ram, _, _ in rows), rows
         assert len(set.union(*(ram for ram, _, _ in rows))) == 1, rows
-    return sum(size for _, _, size in rows)
+    assert len(indexes) == 1, indexes
+    return sum(size for _, _, size in rows), indexes.pop()
 
 
 def verify_restore_profile(root, count):
@@ -154,6 +163,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
     for sub in ("dev", "proc", "sys", "etc", "run", "tmp"):
         (tree / sub).mkdir(parents=True)
     shutil.copy2(probe, tree / "probe")
+    (tree / "image-data").write_bytes(bytes([83]) * 4096)
     (root / "context/Dockerfile").write_text('FROM scratch\nCOPY tree/ /\nENTRYPOINT ["/probe"]\n')
     env = dict(
         os.environ,
@@ -230,14 +240,15 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
             "container", "branch", "parent", "--offload", "--names", "denied",
             reject="does not support offload",
         )
-        before = mappings(binary, root, 1, "source")
+        before, index = mappings(binary, root, 1, "source")
         assert before > 24 << 20, before
         run("container", "branch", "parent", "--names", *children)
         for name in children:
             wait(name, "prime:71:71")
         published([42] * (count + 1))
         cow_files(count, 0)
-        frozen = mappings(binary, root, count + 1, "frozen")
+        frozen, current = mappings(binary, root, count + 1, "frozen")
+        assert current == index
         assert frozen < (count + 1) * (2 << 20), frozen
         shared, digest = shared_file(root, count, "window")
         checkpoint = shared_file(root, count, "checkpoint")
@@ -260,7 +271,8 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         run("rm", "-f", "parent")
         assert shared_file(root, count, "window") == (shared, digest)
         assert shared_file(root, count, "checkpoint") == checkpoint
-        private = mappings(binary, root, count, "ready")
+        private, current = mappings(binary, root, count, "ready")
+        assert current == index
         assert private < count * (2 << 20), private
         for i, name in enumerate(children, 10):
             assert guest(name, "check") == "42"
@@ -277,7 +289,8 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         if expect_copy_up:
             verify_copy_up(root, 24 << 20, count, expect_copy_up)
         print(f"COW seed=24MiB shared_inodes=1 private_after_write={count} stable_inodes=1")
-        after = mappings(binary, root, count, "append")
+        after, current = mappings(binary, root, count, "append")
+        assert current == index
         assert count * (2 << 20) <= after - private < count * (3 << 20), (after, private)
         assert shared_file(root, count, "window") == (shared, digest)
         assert shared_file(root, count, "checkpoint") == checkpoint

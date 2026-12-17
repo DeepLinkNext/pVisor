@@ -287,7 +287,9 @@ to one history inode, forks the source again and removes it. The guest
 verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared
 RAM identity, one shared checkpoint inode, and unchanged history and
-checkpoint digests. Startup profiles must show one kernel unpack in the
+checkpoint digests. It checks that the source and children map the same
+read-only image index and that each child can first read an image file
+after source removal. Startup profiles must show one kernel unpack in the
 cold source. Restored children must report zero WAL replay bytes and skip
 both kernel unpacking and kernel owner copies, including on the second
 fork. The 24 MiB file starts on one shared read-only inode and splits
