@@ -127,7 +127,9 @@ If an exchange fails, a new spare can be built from the private checkpoint
 and the remaining suffix. This adds up to one full private tree during normal
 operation. This is session-local recovery. A crashed VM cannot resume from it.
 
-Replay buffers contiguous writes by object within a private batch. A link or
+Within a private batch, replay coalesces up to 64 KiB of contiguous writes
+per object. The host flushes the pending bytes before appending a record
+that would exceed this limit or start at a different offset. A link or
 rename preserves the pending bytes. Removing the last name discards them;
 resize and explicit timestamps flush that object first. Eviction and batch
 completion flush surviving data before exchange. This does not remove bytes

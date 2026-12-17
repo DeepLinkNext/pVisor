@@ -9,7 +9,8 @@ mod shared_checkpoint;
 pub(super) use shared_checkpoint::Checkpoint;
 
 const MAX_REPLAY_FILES: usize = 8;
-const MAX_WRITE_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BYTES: usize = 64 * 1024;
+const _: () = assert!(model::CHUNK_BYTES <= MAX_WRITE_BYTES);
 
 struct ReplayFile {
     file: File,
@@ -598,6 +599,30 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn replay_flushes_a_full_64_kib_run_before_buffering_the_tail() -> io::Result<()> {
+        let mut file = ReplayFile {
+            file: tempfile::tempfile()?,
+            offset: 0,
+            data: Vec::new(),
+        };
+        let mut expected = vec![0; 64 * 1024];
+        for (i, chunk) in expected.chunks_mut(model::CHUNK_BYTES).enumerate() {
+            chunk.fill(i as u8 + 1);
+            file.write((i * model::CHUNK_BYTES) as u64, chunk)?;
+        }
+        assert_eq!(file.file.metadata()?.len(), 0);
+        file.write(expected.len() as u64, b"tail")?;
+        assert_eq!(file.file.metadata()?.len(), expected.len() as u64);
+        assert_eq!(file.data, b"tail");
+        file.flush()?;
+        expected.extend_from_slice(b"tail");
+        let mut actual = vec![0; expected.len()];
+        file.file.read_exact_at(&mut actual, 0)?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[rstest::rstest]
     #[case::chmod(Operation::Chmod{object:3,mode:0o600})]
