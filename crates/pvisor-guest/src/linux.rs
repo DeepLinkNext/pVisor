@@ -855,6 +855,53 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     workload(&config)
 }
 
+/// How long one bridged connection waits for its guest service to start
+/// listening after the host side connects.
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn write_bridge_ready(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let byte = [pvisor_guest::api::BRIDGE_READY_BYTE];
+    loop {
+        let written = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+        if written == 1 {
+            return Ok(());
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "bridge readiness byte was not written",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Retry a guest loopback connect while an injected or in-guest service is
+/// still starting, bounded so a dead target fails promptly.
+fn retry_bridge_connect<T>(
+    mut connect: impl FnMut() -> io::Result<T>,
+    timeout: Duration,
+) -> io::Result<T> {
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match connect() {
+            Ok(connected) => return Ok(connected),
+            Err(error) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(std::cmp::min(delay, deadline - now));
+                delay = std::cmp::min(delay * 2, Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 /// Accept loop of one port bridge: every AF_VSOCK connection is pumped to
 /// guest 127.0.0.1:tcp_port and back. One guest TCP connection per vsock
 /// connection; both directions share it.
@@ -877,16 +924,23 @@ fn run_port_bridge(listener: std::os::fd::OwnedFd, tcp_port: u16, vsock_port: u3
             return;
         }
         let client = unsafe { std::os::fd::OwnedFd::from_raw_fd(client) };
-        let service = match std::net::TcpStream::connect(("127.0.0.1", tcp_port)) {
-            Ok(service) => service,
-            Err(error) => {
-                eprintln!(
-                    "pvisor guest: bridge vsock {vsock_port} to 127.0.0.1:{tcp_port}: {error}"
-                );
-                continue;
-            }
-        };
         std::thread::spawn(move || {
+            let service = match retry_bridge_connect(
+                || std::net::TcpStream::connect(("127.0.0.1", tcp_port)),
+                BRIDGE_CONNECT_TIMEOUT,
+            ) {
+                Ok(service) => service,
+                Err(error) => {
+                    eprintln!(
+                        "pvisor guest: bridge vsock {vsock_port} to 127.0.0.1:{tcp_port}: {error}"
+                    );
+                    return;
+                }
+            };
+            if let Err(error) = write_bridge_ready(client.as_raw_fd()) {
+                eprintln!("pvisor guest: bridge vsock {vsock_port} readiness handshake: {error}");
+                return;
+            }
             let _ = pump_vsock_to_tcp(client, service);
         });
     }
@@ -1032,6 +1086,50 @@ fn sync_writeback_mounts() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_connect_retries_until_the_guest_service_listens() {
+        let attempts = std::cell::Cell::new(0u32);
+        let value = retry_bridge_connect(
+            || {
+                let next = attempts.get() + 1;
+                attempts.set(next);
+                if next < 3 {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "service not listening yet",
+                    ))
+                } else {
+                    Ok(next)
+                }
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(value, 3);
+        assert_eq!(attempts.get(), 3);
+
+        let mut calls = 0u32;
+        let error = retry_bridge_connect(
+            || {
+                calls += 1;
+                Err::<(), _>(io::Error::new(io::ErrorKind::ConnectionRefused, "closed"))
+            },
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(calls >= 2, "bounded retry attempted {calls} times");
+    }
+
+    #[test]
+    fn bridge_ready_byte_marks_a_connected_guest_listener() {
+        let (mut near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_bridge_ready(far.as_raw_fd()).unwrap();
+        let mut byte = [0u8; 1];
+        near.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], pvisor_guest::api::BRIDGE_READY_BYTE);
+    }
 
     #[test]
     fn standard_stream_aliases_are_process_relative_and_idempotent() {

@@ -133,12 +133,42 @@ fn serve(
                 value: super::files::info(config)?,
             },
         ),
-        Request::Listeners {} => GuestFrameWrite::write_frame(
-            &mut stream,
-            &Reply::Value {
-                value: super::files::listeners()?,
-            },
-        ),
+        Request::Listeners {} => {
+            let mut next = Request::Listeners {};
+            loop {
+                match next {
+                    Request::Listeners {} => GuestFrameWrite::write_frame(
+                        &mut stream,
+                        &Reply::Value {
+                            value: super::files::listeners()?,
+                        },
+                    )?,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "control connection accepts only repeated Listeners requests",
+                        ));
+                    }
+                }
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                next = match GuestFrameRead::read_frame::<Request>(&mut stream) {
+                    Ok(request) => request,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+        }
         Request::File { request } => super::files::serve(&mut stream, request),
         Request::ReclaimAllocator {
             pid,
@@ -1547,6 +1577,14 @@ mod tests {
             "missing {wildcard_port} in {ports:?}"
         );
         assert!(ports.windows(2).all(|pair| pair[0] < pair[1]));
+        GuestFrameWrite::write_frame(&mut client, &Request::Listeners {}).unwrap();
+        let Reply::Value { value } = GuestFrameRead::read_frame::<Reply>(&mut client).unwrap()
+        else {
+            panic!("repeated Listeners must reply with Value");
+        };
+        let repeated: Vec<u16> = serde_json::from_value(value).unwrap();
+        assert_eq!(repeated, ports);
+        drop(client);
         handler.join().unwrap().unwrap();
     }
 
