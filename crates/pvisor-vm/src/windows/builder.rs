@@ -24,6 +24,7 @@ pub(crate) struct Builder {
     implicit_init: bool,
     ports: Vec<crate::vmm::resources::PortConfig>,
     port_names: std::collections::BTreeSet<String>,
+    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -67,7 +68,21 @@ impl Builder {
             implicit_init: cfg!(feature = "init-blob"),
             ports: Vec::new(),
             port_names: Default::default(),
+            exit_hook: None,
         })
+    }
+    pub(crate) fn on_exit(
+        &mut self,
+        hook: Box<dyn FnOnce() + Send + 'static>,
+    ) -> io::Result<()> {
+        if self.exit_hook.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exit callback already registered",
+            ));
+        }
+        self.exit_hook = Some(hook);
+        Ok(())
     }
     pub(crate) fn raw_disk(&mut self, path: PathBuf, read_only: bool) -> io::Result<usize> {
         #[cfg(feature = "blk")]
@@ -327,6 +342,11 @@ impl Builder {
             Arc::new(AtomicI32::new(i32::MAX)),
         )
         .map_err(|e| io::Error::other(format!("WHP boot: {e:?}")))?;
+        if let Some(hook) = self.exit_hook.take() {
+            vm.lock()
+                .map_err(|_| io::Error::other("poisoned VMM"))?
+                .set_exit_hook(hook);
+        }
         // Devices own their configuration now; release duplicate synthetic bytes.
         self.resources.fs.clear();
         on_ready(VmmHandle {

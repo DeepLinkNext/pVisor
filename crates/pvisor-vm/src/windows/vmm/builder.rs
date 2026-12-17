@@ -1636,6 +1636,7 @@ pub fn build_microvm(
         vcpus_handles: Vec::new(),
         exit_evt,
         exit_observers: Vec::new(),
+        exit_hook: None,
         exit_code: exit_code.clone(),
         vm,
         mmio_device_manager,

@@ -228,6 +228,7 @@ pub struct Vmm {
 
     exit_evt: EventFd,
     exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
+    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     exit_code: Arc<AtomicI32>,
     paused: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -812,6 +813,10 @@ impl Vmm {
             .map_err(Error::I8042Error)
     }
 
+    pub(crate) fn set_exit_hook(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) {
+        self.exit_hook = Some(hook);
+    }
+
     /// Waits for all vCPUs to exit and terminates the Firecracker process.
     pub fn stop(&mut self, exit_code: i32) {
         info!("Vmm is stopping.");
@@ -821,6 +826,11 @@ impl Vmm {
                 .lock()
                 .expect("Poisoned mutex for exit observer")
                 .on_vmm_exit();
+        }
+        if let Some(hook) = self.exit_hook.take() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+                error!("VM exit callback panicked");
+            }
         }
 
         // Exit from Firecracker using the provided exit code. Safe because we're terminating

@@ -260,6 +260,11 @@ mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=r
   crates/pvisor-vm/src/probes/whp_guest.rs -o whp-guest
 ```
 
+`VmConfiguration::on_exit` 注册正常 guest 退出前的单次回调。回调在设备退出
+observer 之后、runner 以 workload 退出码结束进程之前，在 VMM 事件循环线程执行；
+调用方必须保证它及时返回且不回调 VM，panic 会被记录并隔离。建立失败或异常终止
+不会执行回调；重复注册返回 `AlreadyExists` 且保留首个回调。
+
 ## 必须遵守的 API 边界
 
 1. **唯一对外入口是 `pvisor_vm::api`。** `lib.rs` 只公开 `api`；其他模块属于私有实现，不允许其他 crate 直接访问，也不通过另一个公开模块绕过这个边界。
