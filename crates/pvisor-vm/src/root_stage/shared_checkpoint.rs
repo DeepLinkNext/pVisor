@@ -118,6 +118,46 @@ fn sparse_data(
     Ok(hash.finalize().into())
 }
 
+#[cfg(target_os = "linux")]
+fn clone_file(src: &File, dest: &File) -> io::Result<()> {
+    // FICLONE takes a source fd by value. Both files stay open for the ioctl.
+    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clone_file(_src: &File, _dest: &File) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+fn copy_up(src: &File, dest: &File, size: u64) -> io::Result<()> {
+    match clone_file(src, dest) {
+        Ok(()) => {
+            if dest.metadata()?.len() != size {
+                return Err(invalid("incomplete checkpoint reflink"));
+            }
+        }
+        Err(err) if can_copy_instead(&err) => {
+            // A failed clone can leave extents in holes of the sparse source.
+            dest.set_len(0)?;
+            sparse_data(src, size, Some(dest), &mut vec![0; CHUNK])?;
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+fn can_copy_instead(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS)
+    )
+}
+
 impl SharedFile {
     fn check(&self, path: &Path) -> io::Result<()> {
         let m = path.symlink_metadata()?;
@@ -278,7 +318,7 @@ impl Replica {
         }
         let tmp = tempfile::NamedTempFile::new_in(self.scratch.path())?;
         let data = open_data(&paths[0])?;
-        sparse_data(&data, pin.size, Some(tmp.as_file()), &mut vec![0; CHUNK])?;
+        copy_up(&data, tmp.as_file(), pin.size)?;
         pin.attr.apply(tmp.path())?;
         for path in paths {
             fs::remove_file(&path)?;
@@ -639,5 +679,55 @@ impl Checkpoint {
             opaque_markers: index.opaque.clone(),
             reserved: index.reserved.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::unsupported(libc::EOPNOTSUPP, true)]
+    #[case::ioctl(libc::ENOTTY, true)]
+    #[case::geometry(libc::EINVAL, true)]
+    #[case::cross_device(libc::EXDEV, true)]
+    #[case::unavailable(libc::ENOSYS, true)]
+    #[case::space(libc::ENOSPC, false)]
+    #[case::quota(libc::EDQUOT, false)]
+    #[case::permission(libc::EPERM, false)]
+    #[case::access(libc::EACCES, false)]
+    #[case::storage(libc::EIO, false)]
+    fn only_capability_or_geometry_errors_allow_copy(#[case] code: i32, #[case] fallback: bool) {
+        assert_eq!(
+            can_copy_instead(&io::Error::from_raw_os_error(code)),
+            fallback
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::partial_last_block(7)]
+    #[case::whole_block(4096)]
+    fn copy_up_keeps_sparse_tail_and_isolates_writes(#[case] len: usize) -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pin");
+        let start = 4 << 20;
+        let size = start + len as u64;
+        File::create_new(&path)?.write_all_at(&vec![42; len], start)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o400))?;
+        let src = open_data(&path)?;
+        let dest = tempfile::tempfile_in(dir.path())?;
+        copy_up(&src, &dest, size)?;
+        assert_eq!(dest.metadata()?.len(), size);
+        assert_ne!(src.metadata()?.ino(), dest.metadata()?.ino());
+        let mut bytes = vec![0; len];
+        dest.read_exact_at(&mut bytes, start)?;
+        assert_eq!(bytes, vec![42; len]);
+        dest.write_all_at(b"X", start)?;
+        dest.write_all_at(b"Y", 0)?;
+        src.read_exact_at(&mut bytes, start)?;
+        assert_eq!(bytes, vec![42; len]);
+        src.read_exact_at(&mut bytes[..1], 0)?;
+        assert_eq!(bytes[0], 0);
+        Ok(())
     }
 }

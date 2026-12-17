@@ -293,6 +293,13 @@ one child at a time on first write. An untouched 256 KiB file stays shared
 through writes and sibling removal. Stopped cp must refuse overwriting
 a pinned file and still allow reading it. Use `--children 2` on smaller hosts.
 
+For physical sharing checks, set `TMPDIR` to a private directory on the
+filesystem under test and add `--expect-copy-up reflink` on reflink-enabled
+XFS or `--expect-copy-up copy` on ext4. These opt-in Linux x86-64 checks
+use FIEMAP on uncompressed files with 4 KiB blocks. They compare the
+checkpoint and published seed data after every child writes one byte.
+Distinct inodes and allocated block counts alone cannot establish sharing.
+
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):
 

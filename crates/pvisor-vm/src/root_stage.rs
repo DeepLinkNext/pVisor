@@ -447,12 +447,14 @@ mod tests {
 
     fn root_fixture(fork: bool) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
-        let scratch = tempfile::tempdir_in(temp.path())?;
+        // Match the VM builder when TMPDIR contains a symlink.
+        let root = temp.path().canonicalize()?;
+        let scratch = tempfile::tempdir_in(&root)?;
         let base = scratch.path().join("wal");
         for name in ["upper", "work"] {
             fs::create_dir_all(base.join(name))?;
         }
-        let target = temp.path().join("upper");
+        let target = root.join("upper");
         fs::create_dir(&target)?;
         let fork_root = fork.then(|| scratch.path().to_owned());
         let root = RootStage::new(scratch, target.clone(), 1, 2, None, fork_root);

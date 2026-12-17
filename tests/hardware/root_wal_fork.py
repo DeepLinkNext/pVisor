@@ -1,10 +1,12 @@
 """Verify shared WAL history and private appends during Rust native OCI live fork."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -73,7 +75,56 @@ def shared_file(root, count, name):
     return stats[0].st_blocks * 512, hashlib.sha256(files[0].read_bytes()).digest()
 
 
-def exercise(root, binary, probe, cpus, count):
+def physical_blocks(path):
+    """Map fully populated, 4 KiB aligned test files via Linux x86-64 FIEMAP."""
+    header = struct.Struct("=QQIIII")
+    extent = struct.Struct("=QQQ16xI12x")
+    block = 4096
+    capacity = 128
+    buf = bytearray(header.size + capacity * extent.size)
+    locations = []
+    with path.open("rb") as file:
+        length = os.fstat(file.fileno()).st_size
+        assert length and length % block == 0
+        while len(locations) * block < length:
+            start = len(locations) * block
+            header.pack_into(buf, 0, start, length - start, 1, 0, capacity, 0)  # FIEMAP_FLAG_SYNC
+            fcntl.ioctl(file, 0xC020660B, buf)  # FS_IOC_FIEMAP
+            mapped = header.unpack_from(buf)[3]
+            assert 0 < mapped <= capacity, path
+            for i in range(mapped):
+                logical, physical, size, flags = extent.unpack_from(buf, header.size + i * extent.size)
+                assert flags & ~0x2001 == 0, (path, flags)  # SHARED or LAST
+                assert logical == len(locations) * block and physical and size > 0
+                assert not (physical % block or size % block)
+                locations.extend(range(physical, physical + min(size, length - logical), block))
+    return locations
+
+
+def verify_copy_up(root, size, count, strategy):
+    instances = root / "store/instances"
+    pin = next(p for p in instances.glob("*/work/branch-wal/objects/*") if p.stat().st_size == size)
+    original = physical_blocks(pin)
+    unique = set(original)
+    private = []
+    for path in instances.glob("*/upper/seed"):
+        assert path.stat().st_dev == pin.stat().st_dev
+        current = physical_blocks(path)
+        assert len(current) == len(original) and current[0] not in unique
+        changed = sum(a != b for a, b in zip(original, current))
+        if strategy == "reflink":
+            assert 0 < changed < len(original), changed
+        else:
+            assert set(current).isdisjoint(unique)
+        unique.update(current)
+        private.append(changed)
+    assert len(private) == count
+    print(f"copy_up={strategy} blocks_per_seed={len(original)} "
+          f"private_4k_blocks={private} unique_seed_bytes={len(unique) * 4096}")
+    return len(unique) * 4096
+
+
+def exercise(root, binary, probe, cpus, count, expect_copy_up):
     tree = root / "context/tree"
     for sub in ("dev", "proc", "sys", "etc", "run", "tmp"):
         (tree / sub).mkdir(parents=True)
@@ -204,6 +255,8 @@ def exercise(root, binary, probe, cpus, count):
             wait(name, f"append:{i}:71")
         published(range(10, 10 + count))
         cow_files(count, count)
+        if expect_copy_up:
+            verify_copy_up(root, 24 << 20, count, expect_copy_up)
         print(f"COW seed=24MiB shared_inodes=1 private_after_write={count} stable_inodes=1")
         after = mappings(binary, root, count, "append")
         assert count * (2 << 20) <= after - private < count * (3 << 20), (after, private)
@@ -237,12 +290,15 @@ if __name__ == "__main__":
     parser.add_argument("probe", type=Path)
     parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--children", type=int, choices=(2, 3, 4), default=4)
+    parser.add_argument("--expect-copy-up", choices=("reflink", "copy"),
+                        help="check physical extent sharing on 4 KiB XFS or ext4")
     args = parser.parse_args()
     for path in (args.binary, args.probe):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f"expected executable at {path}")
     with tempfile.TemporaryDirectory(prefix="wal-fork-") as directory:
         exercise(
-            Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children
+            Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children,
+            args.expect_copy_up,
         )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")
