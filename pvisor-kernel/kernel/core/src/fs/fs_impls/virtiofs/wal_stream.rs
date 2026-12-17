@@ -12,7 +12,7 @@ use core::{
 use ostd::sync::WaitQueue;
 
 use aster_fuse::FuseError;
-use aster_virtio::device::filesystem::device::{FuseSession, WalSync, WalWait};
+use aster_virtio::device::filesystem::device::{FuseSession, WalAppend, WalSync, WalWait};
 
 use super::wal_namespace::{
     CHUNK_BYTES, ROOT_WAL_MAX_BYTES, WAL_BLOCK, WAL_RELEASE, wire::MAX_FRAME,
@@ -20,7 +20,7 @@ use super::wal_namespace::{
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
-    time::{clocks::MonotonicClock, wait::WaitTimeout},
+    time::clocks::MonotonicClock,
 };
 
 const MAPPED_BYTES: usize = 1 << 20;
@@ -67,6 +67,10 @@ struct Stream {
     publishing: bool,
     // A caller may time out or be killed while the host still owns the barrier.
     pending_sync: Option<WalSync>,
+    // Bound to the immutable front segment until its exact reply arrives.
+    pending_append: Option<WalAppend>,
+    // Do not queue another reclaim hint while an earlier one is unresolved.
+    pending_release: Option<WalAppend>,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
@@ -426,27 +430,28 @@ impl Journal {
         self.progress.wake_all();
     }
 
-    fn wal_io<T>(
-        &self,
-        io: impl FnOnce(&WalWait<'_>) -> core::result::Result<T, FuseError>,
-    ) -> Result<T> {
-        if self.stalled.load(Ordering::Acquire) {
-            return Err(Errno::ETIMEDOUT.into());
-        }
-        let monotonic = MonotonicClock::get();
-        let deadline = monotonic.read_time() + STALL_TIMEOUT;
+    fn bounded_io<T>(io: impl FnOnce(&WalWait<'_>) -> Result<T>) -> Result<T> {
+        let clock = MonotonicClock::get();
+        let deadline = clock.read_time() + STALL_TIMEOUT;
+        let interrupted = core::cell::Cell::new(false);
         let wait = |queue: &WaitQueue, ready: &mut dyn FnMut() -> bool| {
-            let remaining = deadline.saturating_sub(monotonic.read_time());
-            queue
-                .wait_until_or_timeout(|| ready().then_some(()), &remaining)
-                .is_ok()
+            let remaining = deadline.saturating_sub(clock.read_time());
+            if remaining.is_zero() {
+                return ready();
+            }
+            match queue.pause_killable(|| ready().then_some(()), remaining) {
+                Ok(()) => true,
+                Err(error) => {
+                    interrupted.set(error.error() == Errno::EINTR);
+                    false
+                }
+            }
         };
         match io(&wait) {
-            Err(FuseError::TimedOut) => {
-                self.mark_stalled();
-                Err(Errno::ETIMEDOUT.into())
+            Err(error) if interrupted.get() && error.error() == Errno::ETIMEDOUT => {
+                Err(Errno::EINTR.into())
             }
-            result => result.map_err(Error::from),
+            result => result,
         }
     }
 
@@ -501,6 +506,8 @@ impl Journal {
                         }
                     }
                 }
+                // A killed inline caller leaves its segment for the worker.
+                Err(err) if sync_end.is_some() && err.error() == Errno::EINTR => {}
                 Err(err) if s.submissions == submission => s.transfer_error = Some(err),
                 Err(_) => {}
             }
@@ -523,6 +530,13 @@ impl Journal {
         if end - s.scanned < RECLAIM_INTERVAL {
             return;
         }
+        if let Some(request) = s.pending_release.take() {
+            let poll = |_: &WaitQueue, ready: &mut dyn FnMut() -> bool| ready();
+            if matches!(request.wait(&poll), Err(FuseError::TimedOut)) {
+                s.pending_release = Some(request);
+                return;
+            }
+        }
         s.track_complete_blocks(end);
         let mut first = MAPPED_BYTES / WAL_BLOCK;
         let mut batch = [0u8; RELEASE_BATCH * 8];
@@ -537,11 +551,18 @@ impl Journal {
                 return;
             }
             drop(s);
-            // Keep unacknowledged hints in the tree for the next scan.
-            if self
-                .wal_io(|wait| self.session.wal_append(WAL_RELEASE, &batch[..len], wait))
-                .is_err()
-            {
+            // Dead block IDs are never reused. Keep unacknowledged hints for retry.
+            let release = Self::bounded_io(|wait| {
+                let request = self
+                    .session
+                    .start_wal_append(WAL_RELEASE, &batch[..len], wait)?;
+                let result = request.wait(wait);
+                if matches!(result, Err(FuseError::TimedOut)) {
+                    self.stream.lock().pending_release = Some(request);
+                }
+                result.map_err(Error::from)
+            });
+            if release.is_err() {
                 return;
             }
             s = self.stream.lock();
@@ -553,32 +574,16 @@ impl Journal {
     }
 
     fn publish(&self, previous: usize, end: usize) -> Result<()> {
-        let clock = MonotonicClock::get();
-        let deadline = clock.read_time() + STALL_TIMEOUT;
-        let interrupted = core::cell::Cell::new(false);
-        let wait = |queue: &WaitQueue, ready: &mut dyn FnMut() -> bool| {
-            let remaining = deadline.saturating_sub(clock.read_time());
-            if remaining.is_zero() {
-                return ready();
-            }
-            match queue.pause_killable(|| ready().then_some(()), remaining) {
-                Ok(()) => true,
-                Err(error) => {
-                    interrupted.set(error.error() == Errno::EINTR);
-                    false
-                }
-            }
-        };
-        let convert = |err| match err {
-            FuseError::TimedOut if interrupted.get() => Error::new(Errno::EINTR),
-            other => Error::from(other),
-        };
+        Self::bounded_io(|wait| self.publish_with(previous, end, wait))
+    }
+
+    fn publish_with(&self, previous: usize, end: usize, wait: &WalWait<'_>) -> Result<()> {
         let complete = |request: WalSync| {
-            let result = request.wait(&wait);
+            let result = request.wait(wait);
             if matches!(result, Err(FuseError::TimedOut)) {
                 self.stream.lock().pending_sync = Some(request);
             }
-            result.map_err(convert)
+            result.map_err(Error::from)
         };
 
         // The host reads the shared cursor during dispatch. Resolve any previous
@@ -601,7 +606,7 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
             self.stream.lock().published = end;
         }
-        complete(self.session.start_wal_sync(&wait).map_err(convert)?)
+        complete(self.session.start_wal_sync(wait)?)
     }
 
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {
@@ -613,9 +618,21 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
         }
         if mapped < bytes.len() {
-            self.wal_io(|wait| {
-                self.session
-                    .wal_append((offset + mapped) as u64, &bytes[mapped..], wait)
+            Self::bounded_io(|wait| {
+                let pending = self.stream.lock().pending_append.take();
+                let request = match pending {
+                    Some(request) => request,
+                    None => self.session.start_wal_append(
+                        (offset + mapped) as u64,
+                        &bytes[mapped..],
+                        wait,
+                    )?,
+                };
+                let result = request.wait(wait);
+                if matches!(result, Err(FuseError::TimedOut)) {
+                    self.stream.lock().pending_append = Some(request);
+                }
+                result.map_err(Error::from)
             })?;
         }
         Ok(())
@@ -664,13 +681,20 @@ impl Journal {
             return Ok(());
         }
         let mut pos = offset + mapped;
-        self.wal_io(|wait| {
+        if self.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
+        let result = Self::bounded_io(|wait| {
             for chunk in dst[mapped..stored].chunks_mut(TRANSFER) {
                 self.session.wal_read(pos as u64, chunk, wait)?;
                 pos += chunk.len();
             }
             Ok(())
-        })
+        });
+        if matches!(&result, Err(e) if e.error() == Errno::ETIMEDOUT) {
+            self.mark_stalled();
+        }
+        result
     }
 }
 

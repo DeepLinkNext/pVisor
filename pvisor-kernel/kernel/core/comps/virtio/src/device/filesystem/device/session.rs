@@ -53,6 +53,20 @@ pub struct FuseSession {
     negotiated_flags2: FuseInitFlags2,
 }
 
+/// A submitted WAL append. A timeout does not release its queue-owned buffers.
+pub struct WalAppend(Arc<FuseWaiter>);
+
+impl WalAppend {
+    /// Resume waiting for the original full-length write acknowledgement.
+    pub fn wait(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
+        match self.0.wait_wal(wait)? {
+            FuseCompletion::Complete(_) => Ok(()),
+            FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
+            _ => Err(FuseError::MalformedResponse),
+        }
+    }
+}
+
 /// A submitted SYNCFS whose reply may outlive the syncing task.
 pub struct WalSync(Arc<FuseWaiter>);
 
@@ -347,12 +361,12 @@ impl FuseSession {
     }
 
     /// Stages bytes without advancing the supervisor's published cursor.
-    pub fn wal_append(
+    pub fn start_wal_append(
         &self,
         offset: u64,
         bytes: &[u8],
         wait: &WalWait<'_>,
-    ) -> Result<(), FuseError> {
+    ) -> Result<WalAppend, FuseError> {
         let buf = self.alloc_write_buf(bytes.len())?;
         buf.writer()
             .unwrap()
@@ -372,11 +386,7 @@ impl FuseSession {
             request_credentials(),
             Some(wait),
         )?;
-        match waiter.wait_wal(wait)? {
-            FuseCompletion::Complete(_) => Ok(()),
-            FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
-            _ => Err(FuseError::MalformedResponse),
-        }
+        Ok(WalAppend(waiter))
     }
 
     /// Reads into one or more DMA buffers and returns the validated byte count.

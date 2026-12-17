@@ -31,7 +31,7 @@ use request::{FuseRequest, IndexChange, IndexEpoch, RequestBufs};
 use spin::Once;
 use waiter::{FuseWaiter, ReplyBufs};
 
-pub use self::session::{AttrVersion, FuseSession, WalSync, WalWait};
+pub use self::session::{AttrVersion, FuseSession, WalAppend, WalSync, WalWait};
 use super::config::FileSystemFeatures;
 
 static REQUEST_CREDENTIALS: Once<fn() -> (u32, u32, u32)> = Once::new();
