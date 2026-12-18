@@ -122,6 +122,9 @@ unsafe fn init() {
 
     boot::init_after_heap();
 
+    #[cfg(target_arch = "x86_64")]
+    mm::tlb::backlog::init(&boot::boot_info().kernel_cmdline, cpu::num_cpus());
+
     // SAFETY: This function is called only once on the BSP.
     unsafe { arch::late_init_on_bsp() };
 

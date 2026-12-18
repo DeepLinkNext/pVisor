@@ -96,6 +96,14 @@ charges 2 MiB per reservation against one twelfth of the current free
 estimate. A full queue skips new offers. Returning a completed block
 does not enqueue it again.
 
+On x86_64 WAL fork boots with multiple CPUs, the kernel tracks frame
+references held by pending TLB reclamation callbacks. At 1,024 references
+(4 MiB at 4 KiB per page), each CPU entering user mode reports a quiescent
+state after the normal atomic-context check. Remote flushes can hold
+duplicate references, so this threshold estimates pressure rather than
+unique resident bytes. The extra reports stop below the threshold.
+The TLB flush order and RCU grace-period requirements are unchanged.
+
 WAL fork boots remember possible 256 KiB blocks in a fixed 4,096-slot
 table. At the start of each timed wait the reporter selects 5 ms if it
 finds at least 16 occupied slots, otherwise 200 ms. Hints estimate the
