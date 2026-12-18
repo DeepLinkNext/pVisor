@@ -1075,6 +1075,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         vcpus_handles: Vec::new(),
         exit_evt,
         exit_observers: Vec::new(),
+        exit_hook: None,
         exit_code: exit_code.clone(),
         paused: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

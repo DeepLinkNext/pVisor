@@ -340,6 +340,9 @@ impl VmConfiguration for VmBuilder {
     fn task_stdio(&mut self, stdin: RawFd, stdout: RawFd, stderr: RawFd) -> io::Result<()> {
         self.inner.task_stdio(stdin, stdout, stderr)
     }
+    fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+        self.inner.on_exit(hook)
+    }
     fn network_with_options(
         &mut self,
         stream: impl Into<NetworkStream>,

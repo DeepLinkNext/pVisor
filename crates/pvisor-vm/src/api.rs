@@ -451,6 +451,29 @@ pub trait VmConfiguration: Sized {
     /// On the experimental Rust native kernel, captured streams use named
     /// virtio-serial ports rather than the primary TTY.
     fn task_stdio(&mut self, stdin: i32, stdout: i32, stderr: i32) -> io::Result<()>;
+    /// Register a callback that runs once on normal guest-initiated shutdown,
+    /// immediately before the runner exits with the guest workload status.
+    /// The callback runs on the VMM event-loop thread after device exit
+    /// observers; it must be prompt, must not call back into the VM, and its
+    /// panics are logged and contained so the exit status is preserved. Setup
+    /// failure or abnormal process termination does not run it. At most one
+    /// callback is accepted; a second call returns `AlreadyExists` without
+    /// replacing the first. `run_live_fork` follows the same contract.
+    ///
+    /// ```
+    /// use pvisor_vm::api::{VmBuilder, VmConfiguration};
+    /// use std::io;
+    ///
+    /// let mut vm = VmBuilder::new(1, 128)?;
+    /// vm.on_exit(Box::new(|| {}))?;
+    /// let err = match vm.on_exit(Box::new(|| {})) {
+    ///     Ok(()) => panic!("second callback accepted"),
+    ///     Err(err) => err,
+    /// };
+    /// assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
     /// Transfer the framed Ethernet stream and explicit guest-init options.
     /// Has network() ownership/nonblocking requirements; unavailable networking
     /// returns Unsupported, and no implicit TSI path is installed. Windows
