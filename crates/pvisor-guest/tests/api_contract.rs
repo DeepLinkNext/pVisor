@@ -121,6 +121,7 @@ fn control_and_serial_records_keep_their_wire_shapes_and_credit_identities() {
         u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize,
         bytes.len() - 4
     );
+    roundtrip(Request::SyncRoot {});
     assert_eq!(SERIAL_MAX_REQUESTS, 32);
     for frame in [
         SerialHostFrame::Request(SerialRequest {

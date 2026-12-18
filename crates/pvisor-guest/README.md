@@ -17,6 +17,10 @@ request IDs, credits and operation-specific permissions. Partial I/O errors can
 leave a frame incomplete; discard that transport rather than retry uncertain
 work. `GuestSignal` parses Linux signal strings on every supported host.
 
+SyncRoot uses the supervisor's vsock connection to synchronize the root
+mount before capture. A failed or missing acknowledgement aborts capture.
+This operation is unavailable on serial control.
+
 `GuestExitReport` encodes a borrowed token and bounded status. The `EXIT_*`
 constants retain the existing ioctl numbers, token size and report layout.
 Encoding does not claim, consume or authenticate exit authority. Portable API

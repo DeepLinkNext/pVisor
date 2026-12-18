@@ -98,6 +98,16 @@ fn consume_input(stream: &mut UnixStream, output: &mut impl Write) -> io::Result
     }
 }
 
+fn fork_reply(stream: &mut UnixStream, result: io::Result<()>) -> io::Result<()> {
+    let reply = match result {
+        Ok(()) => Reply::Ready,
+        Err(err) => Reply::Error {
+            message: err.to_string(),
+        },
+    };
+    GuestFrameWrite::write_frame(stream, &reply)
+}
+
 fn serve(
     mut stream: UnixStream,
     config: &GuestConfig,
@@ -126,6 +136,13 @@ fn serve(
     };
     stream.set_read_timeout(None)?;
     match request {
+        Request::SyncRoot {} => {
+            let root = std::fs::File::open("/")?;
+            fork_reply(
+                &mut stream,
+                check(unsafe { libc::syncfs(root.as_raw_fd()) }),
+            )
+        }
         Request::Ping {} => GuestFrameWrite::write_frame(&mut stream, &Reply::Ready),
         Request::Info {} => GuestFrameWrite::write_frame(
             &mut stream,

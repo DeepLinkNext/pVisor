@@ -274,6 +274,18 @@ impl Source {
                             stage.canonicalize()? == stage && stage.is_dir(),
                             "invalid staging directory"
                         );
+                        if self.root_wal {
+                            let mut guest = UnixStream::connect(&self.control)?;
+                            guest.set_write_timeout(Some(Duration::from_secs(5)))?;
+                            guest.set_read_timeout(Some(Duration::from_secs(30)))?;
+                            guest.write_frame(&Request::SyncRoot {})?;
+                            let reply: Reply =
+                                guest.read_frame().context("sync root before fork")?;
+                            ensure!(
+                                matches!(reply, Reply::Ready),
+                                "guest root sync failed: {reply:?}"
+                            );
+                        }
                         crate::util::startup_mark("oci-fork.source.capture.begin");
                         let ram = memory_file()?;
                         let (machine, extents, upper, work) = handle

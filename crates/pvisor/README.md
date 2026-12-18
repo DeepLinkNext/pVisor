@@ -1491,8 +1491,11 @@ response, ready publication and caller observation carry the same generation ID.
 
 Use a CLI built with a compatible native kernel on Linux x86-64 KVM.
 Keep both settings for the parent and the branch command. Use an isolated
-image with no external mounts and wait for the application to sync its files
-and report readiness before branching.
+image with no external mounts. Flush application buffers and pause writers
+until branching completes. The source supervisor calls syncfs on the root
+before capture. A sync error or missing acknowledgement fails the branch.
+This publishes pending guest filesystem writes to the host upper. It cannot
+flush userspace buffers or serialize concurrent application writes.
 
 ```sh
 export PVISOR_GUEST_KERNEL=rust-native PVISOR_REQUIRE_ROOT_WAL=1

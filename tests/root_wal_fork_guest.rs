@@ -17,6 +17,7 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("set") => write("/cmd", args[2].as_bytes()),
         Some("get") => print!("{}", fs::read_to_string("/result").unwrap_or_default()),
+        Some("pending") => fs::write("/pending", b"before fork").unwrap(),
         Some("check") => {
             let bytes = fs::read("/seed").unwrap();
             assert_eq!(bytes.len(), SEED);

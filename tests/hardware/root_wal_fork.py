@@ -242,7 +242,12 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         )
         before, index = mappings(binary, root, 1, "source")
         assert before > 24 << 20, before
+        guest("parent", "pending")  # No fsync or syncfs from the workload.
         run("container", "branch", "parent", "--names", *children)
+        pending = list((root / "store/instances").glob("*/upper/pending"))
+        assert len(pending) == count + 1
+        assert all(path.read_bytes() == b"before fork" for path in pending)
+        print("PASS branch publishes pending root writes")
         for name in children:
             wait(name, "prime:71:71")
         published([42] * (count + 1))

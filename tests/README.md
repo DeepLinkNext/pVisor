@@ -282,7 +282,9 @@ done
 ```
 
 Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
-open file. It checks the source and four children for read-only descriptors
+open file. Before capture the guest closes a new file without syncing it.
+The host must see its content in every upper when branch returns. The
+test checks the source and four children for read-only descriptors
 to one history inode, forks the source again and removes it. The guest
 verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared

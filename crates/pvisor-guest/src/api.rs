@@ -322,6 +322,9 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub enum Request {
     /// Check that the guest supervisor is accepting requests.
     Ping {},
+    /// Publish pending root filesystem changes before a quiescent WAL fork.
+    /// Returns Ready only after syncfs succeeds. Writers must stay idle until capture.
+    SyncRoot {},
     /// Attach framed input to the main process; explicit EOF closes its stdin.
     Input {},
     /// Signal the main workload's process group; does not signal host processes.
