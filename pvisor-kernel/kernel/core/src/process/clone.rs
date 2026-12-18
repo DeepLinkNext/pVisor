@@ -55,7 +55,7 @@ bitflags! {
         const CLONE_SETTLS  = 0x00080000;       /* Set TLS info.  */
         const CLONE_PARENT_SETTID = 0x00100000; /* Store TID in userlevel buffer before MM copy.  */
         const CLONE_CHILD_CLEARTID = 0x00200000;/* Register exit futex and memory location to clear.  */
-        const CLONE_DETACHED = 0x00400000;      /* Create clone detached.  */
+        const CLONE_DETACHED = 0x00400000;
         const CLONE_UNTRACED = 0x00800000;      /* Set if the tracing process can't force CLONE_PTRACE on this clone.  */
         const CLONE_CHILD_SETTID = 0x01000000;  /* Store TID in userlevel buffer in the child.  */
         const CLONE_NEWCGROUP   = 0x02000000;	/* New cgroup namespace.  */
@@ -121,7 +121,12 @@ impl CloneArgs {
         stack: u64,
     ) -> Result<Self> {
         const FLAG_MASK: u64 = 0xff;
-        let flags = CloneFlags::from(raw_flags & !FLAG_MASK);
+        let mut flags = CloneFlags::from(raw_flags & !FLAG_MASK);
+        if flags.contains(CloneFlags::CLONE_DETACHED | CloneFlags::CLONE_PIDFD) {
+            return_errno_with_message!(Errno::EINVAL, "CLONE_DETACHED conflicts with CLONE_PIDFD");
+        }
+        // Legacy clone ignores this obsolete bit, unlike clone3.
+        flags.remove(CloneFlags::CLONE_DETACHED);
         let exit_signal = match (raw_flags & FLAG_MASK) as u8 {
             0 => None,
             sig_num => SigNum::try_from(sig_num).ok(),

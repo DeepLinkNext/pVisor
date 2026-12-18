@@ -46,12 +46,8 @@ pub(super) fn sys_waitid(
             _ => err,
         })?;
 
-    let Some(wait_status) = wait_status else {
-        return Ok(SyscallReturn::Return(0));
-    };
-
     if infoq_addr != 0 {
-        let siginfo = {
+        let siginfo = if let Some(wait_status) = wait_status {
             let (si_code, si_status) = calculate_si_code_and_si_status(&wait_status);
             let pid = wait_status.pid();
             let uid = wait_status.uid();
@@ -61,6 +57,9 @@ pub(super) fn sys_waitid(
             siginfo.set_status(si_status);
 
             siginfo
+        } else {
+            // WNOHANG with no matching event must clear si_pid and si_signo.
+            siginfo_t::default()
         };
 
         ctx.user_space().write_val(infoq_addr as usize, &siginfo)?;

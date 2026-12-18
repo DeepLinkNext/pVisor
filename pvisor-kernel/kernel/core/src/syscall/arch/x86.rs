@@ -165,6 +165,7 @@ use super::{
     statx::sys_statx,
     symlink::{sys_symlink, sys_symlinkat},
     sync::{sys_sync, sys_syncfs},
+    sys_rseq,
     sysinfo::sys_sysinfo,
     tgkill::{sys_tgkill, sys_tkill},
     time::sys_time,
@@ -418,6 +419,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PREADV2 = 327          => sys_preadv2(args[..6]);
     SYS_PWRITEV2 = 328         => sys_pwritev2(args[..6]);
     SYS_STATX = 332            => sys_statx(args[..5]);
+    SYS_RSEQ = 334             => sys_rseq(args[..0]);
     SYS_PIDFD_SEND_SIGNAL = 424 => sys_pidfd_send_signal(args[..4]);
     SYS_MOVE_MOUNT = 429        => sys_move_mount(args[..5]);
     SYS_FSOPEN = 430           => sys_fsopen(args[..2]);

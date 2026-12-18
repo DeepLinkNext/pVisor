@@ -85,6 +85,17 @@ and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
 cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
 
+The guest returns `ENOSYS` for libc's `rseq` registration probe without a
+warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
+`CLONE_PIDFD`. That combination and any `clone3` request with
+`CLONE_DETACHED` fail with `EINVAL`. `waitid` reports exits only with
+`WEXITED` and preserves them for a later wait when given `WNOWAIT`.
+`wait4` always waits for exits and rejects both explicit flags.
+
+Build [the syscall probe](tests/syscall_compat.c) with
+`cc -static -O2 -Wall -Wextra -Werror` and run it in a Rust guest.
+Expect `SYSCALL_COMPAT_OK` and exit status 0.
+
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers

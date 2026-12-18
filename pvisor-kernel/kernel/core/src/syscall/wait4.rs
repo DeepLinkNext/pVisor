@@ -24,14 +24,10 @@ pub(super) fn sys_wait4(
     debug!("wait4 current pid = {}", ctx.process.pid());
     let process_filter = ProcessFilter::from_id(wait_pid as _)?;
 
-    if wait_options.intersects(WaitOptions::WSTOPPED | WaitOptions::WCONTINUED)
-        && wait_options.contains(WaitOptions::WNOWAIT)
-    {
-        return_errno_with_message!(
-            Errno::EINVAL,
-            "WNOWAIT cannot be used toghther with WSTOPPED or WCONTINUED"
-        );
+    if wait_options.intersects(WaitOptions::WEXITED | WaitOptions::WNOWAIT) {
+        return_errno_with_message!(Errno::EINVAL, "WEXITED and WNOWAIT are waitid-only options");
     }
+    let wait_options = wait_options | WaitOptions::WEXITED;
 
     let wait_status =
         do_wait(process_filter, wait_options, ctx).map_err(|err| match err.error() {
