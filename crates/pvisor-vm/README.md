@@ -65,6 +65,17 @@ or a matching child restore. Ineligible roots fail startup. The profile
 disables lower and logical data caches, logical directory and negative
 entry caches, and read-only flush elision.
 
+A fresh Rust WAL fork source can release reported free pages from its
+unsealed, unlinked RAM memfd. The balloon worker checks the exact backing
+file and shared writable mapping, excludes device windows and punches only
+the reported page-aligned range at its backing offset. The RAM file keeps
+its size. The worker holds the device lease through completion, so snapshot
+capture waits for the operation and the guest cannot reuse pages early.
+A failed punch is logged and the report is acknowledged. Private restores,
+WAL windows and other files cannot be punched. Set
+`PVISOR_DIAG_WAL_RECLAIM=off` before starting a source to disable this
+optimization without changing guest free-page reporting.
+
 A compatible guest with one stable, unmasked image lower can use the
 same read-only image index as a fresh WAL VM. Each runner opens the
 pinned revision and maps the cached index outside guest RAM and virtio

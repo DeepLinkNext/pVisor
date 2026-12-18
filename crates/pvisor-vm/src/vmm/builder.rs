@@ -1151,6 +1151,22 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         vm_resources
             .rust_native_kernel
             .then(|| _shm_manager.regions()),
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(all(target_arch = "x86_64", not(feature = "aws-nitro")))]
+            if vm_resources.rust_native_kernel
+                && vm_resources.snapshot_profile
+                && vm_resources.root_wal.is_some()
+                && vm_resources.machine_restore.is_none()
+                && std::env::var("PVISOR_DIAG_WAL_RECLAIM").as_deref() != Ok("off")
+            {
+                vm_resources.ram_backing.clone()
+            } else {
+                None
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "aws-nitro"))))]
+            None
+        },
     )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
@@ -2718,13 +2734,14 @@ fn attach_balloon_device(
     event_manager: &mut EventManager,
     intc: IrqChip,
     _native_windows: Option<Vec<(GuestAddress, usize)>>,
+    #[cfg(target_os = "linux")] source: Option<Arc<std::fs::File>>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let balloon = crate::devices::virtio::Balloon::new().unwrap();
     #[cfg(target_os = "linux")]
     let balloon = match _native_windows {
-        Some(windows) => balloon.with_native_ram_policy(windows),
+        Some(windows) => balloon.with_native_ram_policy(windows, source),
         None => balloon,
     };
     let balloon = Arc::new(Mutex::new(balloon));
