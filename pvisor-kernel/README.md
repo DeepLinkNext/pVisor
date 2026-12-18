@@ -209,6 +209,10 @@ CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
 In x2APIC mode an IPI is one ICR write, without error-status or delivery
 polling.
+Remote calls notify on an empty-to-nonempty queue transition. Each interrupt
+detaches up to 16 callbacks, executes them outside the queue lock and publishes
+each FIFO completion before running the next callback. Waiters track their
+last ticket per CPU. Remote rescheduling uses a separate coalesced flag.
 Linux aarch64/KVM and macOS aarch64/HVF still require one vCPU and at least 256 MiB.
 ARM64 uses the existing RAM base `0x80000000`, an Image/header entry at
 `0x80200000`, FDT in `x0`, GICv3, the architectural timer and PSCI.
@@ -452,7 +456,9 @@ Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
 competition. Work queues wake local workers first, then eligible idle peers.
-Unrestricted bursts request parallel execution up to the pool CPU count.
+Unrestricted normal work requests parallel execution up to the pool CPU count.
+High-priority signal bursts notify one worker and request a stall check rather
+than waking a worker on every CPU for the same receiver.
 The monitor starts missing workers according to queued demand and checks
 for stalls every 100 ms while work remains. Each activated CPU retains one
 worker per pool without an idle timer. Extra workers retire after one second
@@ -879,7 +885,7 @@ handles are reserved before publishing readers or writers. Pipes keep the
 4 KiB atomic write limit. Page-cache
 invalidation and writeback keep range-wide mapping synchronization and
 store page lists in blocks of up to 64 entries. RCU queues preserve the
-grace-period boundary and FIFO order with up to 128 callbacks per block.
+grace-period boundary and dequeue callbacks in FIFO order.
 TLB flushes retain frames in batches of at most 128 references. Remote
 queues share the batches until their flush and RCU grace period complete.
 Total memory still depends on the number of pages and pending callbacks.
@@ -887,9 +893,8 @@ Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
 copy-up returns `ENOMEM` before publishing the temporary file.
-Wait queues hold weak waker references in FIFO order. Expired registrations
-can release the waiting task before a later wake. Each enqueue removes up
-to eight expired entries from the head.
+Wait queues track FIFO registrations by slot and ticket. Dropping a
+registration removes its unconsumed entry without waiting for a wake.
 Timer queues use a tree keyed by deadline and callback identity. Cancelling
 or replacing a timer removes its queued entry immediately.
 TCP retains 128 KiB per direction. If either buffer cannot be allocated,
@@ -1133,6 +1138,12 @@ after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
 discard across a hole. `tests/rcu_idle.c` checks anonymous memory
 reclamation while another vCPU stays idle. A new RCU grace period wakes
 halted x86 vCPUs to report from task context, not from the interrupt handler.
+Each CPU reports once per generation. Task switches, idle transitions and
+eligible returns to user mode drain at most 32 callbacks each. This allows
+a syscall loop to release evicted pages without waiting for another runnable
+task. A CPU cannot halt while ready callbacks remain.
+`tests/maps_fault.c` reads `/proc/self/maps` into untouched buffers while
+another thread changes mappings. Expect `MAPS_FAULT_OK` on one or more vCPUs.
 
 On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
 and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the

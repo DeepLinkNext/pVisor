@@ -298,8 +298,8 @@ pub(crate) mod backlog {
     }
 
     pub(crate) fn needs_progress() -> bool {
-        // This estimate only schedules a quiescent point. RCU owns reclamation.
-        under_pressure(PENDING.load(Relaxed))
+        // Only SMP WAL fork guests gate user-entry reports on frame pressure.
+        !ENABLED.load(Relaxed) || under_pressure(PENDING.load(Relaxed))
     }
 
     pub(super) fn references(frames: &LinkedList<FrameBatch>) -> usize {
