@@ -168,41 +168,36 @@ fn insert<const MAX_ORDER: BuddyOrder>(
     reporting: bool,
     may_report: bool,
 ) -> Option<Paddr> {
-    use super::free_report::{self, IDLE_ORDER, REPORT_BYTES, REPORT_ORDER, try_reserve};
+    use super::free_report::{self, REPORT_BYTES, REPORT_ORDER, try_reserve};
     let (base, merged_order) = pool.insert_chunk(addr, order);
     if may_report && merged_order >= REPORT_ORDER && try_reserve() {
         let address = addr & !(REPORT_BYTES - 1);
         pool.reserve_chunk_at(base, merged_order, address, REPORT_ORDER);
         Some(address)
     } else {
-        if reporting && merged_order >= IDLE_ORDER {
+        if reporting && merged_order >= 2 {
             free_report::remember(addr, order);
-        } else if reporting && merged_order >= 2 {
-            free_report::remember_split(addr);
         }
         None
     }
 }
 
-pub(super) fn claim_idle(addr: Paddr) -> bool {
-    use super::free_report::IDLE_ORDER;
+pub(super) fn claim_idle(addr: Paddr, target: BuddyOrder) -> bool {
     for cpu in all_cpus() {
         if LOCAL_POOL
             .get_on_cpu(cpu)
             .lock()
-            .try_reserve_at(addr, IDLE_ORDER)
+            .try_reserve_at(addr, target)
         {
             return true;
         }
     }
-    OnDemandGlobalLock::new()
-        .get()
-        .try_reserve_at(addr, IDLE_ORDER)
+    OnDemandGlobalLock::new().get().try_reserve_at(addr, target)
 }
 
 // Find the pool owning the first fragment, then recheck coverage under
 // two nonblocking locks in CPU order. Never hold the global lock here.
-pub(super) fn claim_split(addr: Paddr) -> bool {
+pub(super) fn claim_split(addr: Paddr, target: BuddyOrder) -> bool {
     let Some(first) = all_cpus().find(|&cpu| {
         LOCAL_POOL
             .get_on_cpu(cpu)
@@ -223,7 +218,7 @@ pub(super) fn claim_split(addr: Paddr) -> bool {
         let Some(mut right) = LOCAL_POOL.get_on_cpu(hi).try_lock() else {
             continue;
         };
-        if left.try_reserve_split(&mut right, addr) {
+        if left.try_reserve_split(&mut right, addr, target) {
             return true;
         }
     }

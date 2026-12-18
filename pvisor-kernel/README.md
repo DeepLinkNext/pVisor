@@ -101,10 +101,15 @@ table. After at least 200 ms without a change in pending buddy activity,
 the reporter checks that no other non-idle task is runnable. Intact and
 split blocks share a budget of 160 blocks (40 MiB) per slice. If that
 budget runs out with slots still unvisited, the worker waits for another
-quiet interval and resumes at the next slot. A generation visits the
-table at most once, in at most four slices (160 MiB). New candidates,
-runnable work, memory pressure or an immediate reservation can interrupt
-the scan. Without pending work the reporter sleeps without a timer.
+quiet interval and resumes at the next slot. The 256 KiB scan visits
+the table once at most, in up to four slices (160 MiB).
+
+If whole blocks could not be reserved, one more quiet interval allows
+a single 64 KiB pass over failed hints in the visited portion. Each
+quarter needs a separate ownership check. This adds at most 512 blocks
+(32 MiB) per generation. New candidates, runnable work, memory pressure
+or an immediate reservation can interrupt either scan. Without pending
+work the reporter sleeps without a timer.
 
 Hints may collide or become stale. The reporter first tries to reserve
 the entire aligned block from one pool. On SMP it can also try two

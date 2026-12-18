@@ -127,6 +127,9 @@ pub fn take_block() -> Option<ReservedBlock> {
 
 pub(super) const IDLE_ORDER: BuddyOrder = 6;
 const IDLE_BYTES: usize = 4096 << IDLE_ORDER;
+pub(super) const FINE_ORDER: BuddyOrder = 4;
+const FINE_BYTES: usize = 4096 << FINE_ORDER;
+const FINE_BLOCKS: usize = (32 << 20) / FINE_BYTES;
 const EMPTY: usize = usize::MAX;
 // One slot per 256 KiB for the first GiB. Larger guests may alias slots.
 const SLOTS: usize = 4096;
@@ -153,13 +156,6 @@ pub(super) fn remember(addr: Paddr, order: BuddyOrder) {
     note_candidate();
 }
 
-pub(super) fn remember_split(addr: Paddr) {
-    // Pool ownership can change before the sweep. Recheck both cases there.
-    if ostd::cpu::num_cpus() > 1 {
-        remember(addr, 0);
-    }
-}
-
 fn note_candidate() {
     if ACTIVITY.fetch_add(1, Ordering::Release) == 0 {
         let guard = irq::disable_local();
@@ -182,20 +178,29 @@ pub fn idle_activity() -> usize {
     ACTIVITY.load(Ordering::Acquire)
 }
 
-/// Single-consumer cursor. Each generation visits at most one table, in
-/// bounded slices separated by fresh quiet intervals.
+/// Single-consumer cursor. Each generation scans the table in
+/// bounded slices, then revisits failed hints once at finer granularity.
 #[derive(Default)]
 pub struct IdleSweep {
     cursor: usize,
     remaining: usize,
     budget: usize,
     extra: usize,
+    deferred: bool,
+    fine: bool,
+    fine_cursor: usize,
+    next_piece: Option<Paddr>,
 }
 
 impl IdleSweep {
-    /// Only schedule another timer if the byte cap cut the scan short.
-    pub fn needs_follow_up(&self) -> bool {
+    fn can_resume(&self) -> bool {
         self.remaining != 0 && self.budget == 0 && self.extra != 0
+    }
+
+    /// Finish the coarse scan before scheduling one optional fine pass.
+    pub fn needs_follow_up(&self) -> bool {
+        !self.fine
+            && (self.can_resume() || (self.deferred && (self.remaining == 0 || self.budget == 0)))
     }
 
     /// Called after a quiet interval. New activity supersedes a continuation.
@@ -208,27 +213,75 @@ impl IdleSweep {
             return false;
         }
         if observed != 0 {
-            self.remaining = SLOTS;
-            self.extra = MAX_SLICES - 1;
-        } else {
+            *self = Self {
+                cursor: self.cursor,
+                fine_cursor: self.cursor,
+                remaining: SLOTS,
+                extra: MAX_SLICES - 1,
+                ..Default::default()
+            };
+        } else if self.can_resume() {
             self.extra -= 1;
+        } else {
+            // Only revisit slots already checked at 256 KiB. Keep the main
+            // cursor at the first unvisited slot for the next generation.
+            self.fine = true;
+            self.remaining = SLOTS - self.remaining;
+            self.budget = FINE_BLOCKS;
+            return true;
         }
         self.budget = BLOCKS_PER_SLICE;
         true
     }
 
-    /// The sole worker owns all `held` earlier tokens in this chain. The idle
-    /// predicate may yield and must run outside allocator locks.
-    pub fn next_block(&mut self, idle: impl Fn() -> bool, held: usize) -> Option<ReservedBlock> {
-        while self.remaining != 0 && self.budget != 0 {
-            let slot = &HINTS[self.cursor];
-            self.cursor = (self.cursor + 1) % SLOTS;
+    fn candidate(&mut self) -> Option<Paddr> {
+        if let Some(addr) = self.next_piece {
+            let next = addr + FINE_BYTES;
+            self.next_piece = (next % IDLE_BYTES != 0).then_some(next);
+            return Some(addr);
+        }
+        let cursor = if self.fine {
+            &mut self.fine_cursor
+        } else {
+            &mut self.cursor
+        };
+        while self.remaining != 0 {
+            let slot = &HINTS[*cursor];
+            *cursor = (*cursor + 1) % SLOTS;
             self.remaining -= 1;
             if slot.load(Ordering::Relaxed) == EMPTY {
                 continue;
             }
+            let addr = slot.swap(EMPTY, Ordering::Relaxed);
+            if addr != EMPTY {
+                if self.fine {
+                    self.next_piece = Some(addr + FINE_BYTES);
+                }
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    fn stop(&mut self) {
+        *self = Self {
+            cursor: self.cursor,
+            ..Default::default()
+        };
+    }
+
+    /// The sole worker owns all `held` earlier tokens in this chain. The idle
+    /// predicate may yield and must run outside allocator locks.
+    pub fn next_block(&mut self, idle: impl Fn() -> bool, held: usize) -> Option<ReservedBlock> {
+        let (order, bytes) = if self.fine {
+            (FINE_ORDER, FINE_BYTES)
+        } else {
+            (IDLE_ORDER, IDLE_BYTES)
+        };
+        while self.budget != 0 {
+            let addr = self.candidate()?;
             if idle_activity() != 0 || !idle() {
-                self.remaining = 0;
+                self.stop();
                 break;
             }
             let guard = irq::disable_local();
@@ -239,24 +292,30 @@ impl IdleSweep {
                 if queue.reserved != held
                     || held >= queue.limit
                     || free < 4 * REPORT_BYTES
-                    || (held + 1) * IDLE_BYTES > free / 12
+                    || (held + 1) * bytes > free / 12
                 {
-                    self.remaining = 0;
+                    self.stop();
                     break;
                 }
                 queue.reserved += 1;
             }
             // Never acquire a pool while holding the report queue lock.
-            let addr = slot.swap(EMPTY, Ordering::Relaxed);
-            if addr != EMPTY
-                && (pools::claim_idle(addr)
-                    || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr)))
+            if pools::claim_idle(addr, order)
+                || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr, order))
             {
-                TOTAL_FREE_SIZE.sub(guard.current_cpu(), IDLE_BYTES);
+                TOTAL_FREE_SIZE.sub(guard.current_cpu(), bytes);
                 self.budget -= 1;
-                return Some(ReservedBlock(addr, IDLE_BYTES));
+                return Some(ReservedBlock(addr, bytes));
             }
             PENDING.lock().reserved -= 1;
+            // Never overwrite a newer hint or generate another wakeup.
+            if !self.fine
+                && hint(addr)
+                    .compare_exchange(EMPTY, addr, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.deferred = true;
+            }
         }
         None
     }
@@ -294,6 +353,30 @@ mod test {
             extra: MAX_SLICES - 1,
             ..Default::default()
         };
+        assert!(!sweep.needs_follow_up());
+        assert!(!sweep.begin(0));
+    }
+
+    #[ktest]
+    fn fine_pass_only_revisits_the_coarse_prefix_once() {
+        let mut sweep = IdleSweep {
+            cursor: 2,
+            fine_cursor: SLOTS - 1,
+            remaining: SLOTS - 3,
+            deferred: true,
+            ..Default::default()
+        };
+        assert!(sweep.begin(0));
+        assert!(sweep.fine);
+        assert_eq!(sweep.remaining, 3);
+        assert_eq!(sweep.budget * FINE_BYTES, 32 << 20);
+        sweep.next_piece = Some(IDLE_BYTES + FINE_BYTES);
+        for i in 1..4 {
+            assert_eq!(sweep.candidate(), Some(IDLE_BYTES + i * FINE_BYTES));
+        }
+        assert!(sweep.next_piece.is_none());
+        assert_eq!(sweep.cursor, 2);
+        sweep.budget = 0;
         assert!(!sweep.needs_follow_up());
         assert!(!sweep.begin(0));
     }

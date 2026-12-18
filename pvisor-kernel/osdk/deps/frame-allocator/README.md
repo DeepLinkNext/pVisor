@@ -17,20 +17,24 @@ the owning pool locks transfers ownership. The sole reporting worker
 releases the report queue lock before touching pools. It checks individual
 local pools and then the global pool for intact blocks.
 
-On SMP guests, local merges of 16 to 128 KiB also supply possible split
-addresses in the same 4,096-slot table. If no single pool holds the
-block, the worker tries two local locks in CPU order without waiting.
+Local merges of 16 to 128 KiB also supply hints in the same 4,096-slot
+table. If no single pool holds the block on SMP, the worker tries two
+local locks in CPU order without waiting.
 It first verifies a gapless sequence of free buddy heads in those pools,
 then removes them while still holding both locks. Failed validation
 leaves both lists unchanged. No global drain or heap allocation is needed.
 A completed reservation returns as one block through the normal deallocation path,
 credits its actual size and bypasses hint generation.
 
-Each quiet interval admits up to 160 successful reservations of 256 KiB.
+Each coarse slice admits up to 160 successful reservations of 256 KiB.
 If the budget runs out, the worker can resume the unvisited suffix after
-another quiet interval, up to three times. Reservations already held in
-the same chain count against queue and free-space limits. Any unrelated
-reservation gives immediate reports priority.
+another quiet interval, up to three times. The worker puts failed hints
+back only in empty slots. After the coarse slices and another quiet
+interval, it revisits the scanned prefix at most once and reserves up to
+512 aligned 64 KiB blocks. This pass does not advance the coarse cursor.
+Every piece is validated and returned independently. Reservations already
+held in the same chain count against queue and free-space limits. Any
+unrelated reservation gives immediate reports priority.
 
 This crate is part of the [Asterinas](https://github.com/asterinas/asterinas)
 project.

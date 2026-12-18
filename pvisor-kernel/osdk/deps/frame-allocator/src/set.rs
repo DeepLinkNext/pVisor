@@ -79,11 +79,17 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
 
     // Both pools must stay locked through validation and removal. A missing
     // head can belong to an allocated page, another pool, or a larger buddy.
-    pub(crate) fn try_reserve_split(&mut self, other: &mut Self, address: Paddr) -> bool {
+    pub(crate) fn try_reserve_split(
+        &mut self,
+        other: &mut Self,
+        address: Paddr,
+        target: BuddyOrder,
+    ) -> bool {
         use crate::free_report::IDLE_ORDER;
 
-        let end = address + size_of_order(IDLE_ORDER);
-        debug_assert_eq!(address % size_of_order(IDLE_ORDER), 0);
+        assert!(target <= IDLE_ORDER);
+        let end = address + size_of_order(target);
+        debug_assert_eq!(address % size_of_order(target), 0);
         let mut cursor = address;
         let mut plan = [(false, 0u8); 1 << IDLE_ORDER];
         let mut count = 0;
@@ -220,15 +226,33 @@ mod test {
             let pool = if i % 2 == 0 { &mut left } else { &mut right };
             pool.insert_chunk(addr + i * page, 0);
         }
-        assert!(!left.try_reserve_split(&mut right, addr));
+        assert!(!left.try_reserve_split(&mut right, addr, IDLE_ORDER));
         assert_eq!(left.total_size() + right.total_size(), size - page);
         right.insert_chunk(addr + size - page, 0);
-        assert!(right.try_reserve_split(&mut left, addr));
+        assert!(right.try_reserve_split(&mut left, addr, IDLE_ORDER));
         assert_eq!(left.total_size() + right.total_size(), 0);
-        assert!(!left.try_reserve_split(&mut right, addr));
+        assert!(!left.try_reserve_split(&mut right, addr, IDLE_ORDER));
         left.insert_chunk(addr, IDLE_ORDER);
-        assert!(!left.try_reserve_split(&mut right, addr));
+        assert!(!left.try_reserve_split(&mut right, addr, IDLE_ORDER));
         assert_eq!(left.alloc_chunk(IDLE_ORDER), Some(addr));
+    }
+
+    #[ktest]
+    fn partial_report_preserves_adjacent_buddy() {
+        use crate::free_report::FINE_ORDER;
+        let bytes = size_of_order(FINE_ORDER);
+        let region = MockMemoryRegion::alloc(4 * bytes);
+        let base = region.paddr().next_multiple_of(2 * bytes);
+        let mut a = BuddySet::<8>::new_empty();
+        let mut b = BuddySet::<8>::new_empty();
+        a.insert_chunk(base, FINE_ORDER - 1);
+        b.insert_chunk(base + bytes, FINE_ORDER);
+        assert!(!a.try_reserve_split(&mut b, base, FINE_ORDER));
+        assert_eq!(a.total_size(), bytes / 2);
+        b.insert_chunk(base + bytes / 2, FINE_ORDER - 1);
+        assert!(a.try_reserve_split(&mut b, base, FINE_ORDER));
+        assert_eq!(a.total_size(), 0);
+        assert_eq!(b.alloc_chunk(FINE_ORDER), Some(base + bytes));
     }
 
     #[ktest]
