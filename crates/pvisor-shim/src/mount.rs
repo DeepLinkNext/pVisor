@@ -128,6 +128,7 @@ mod linux {
     /// namespace, keeping the runner's own network namespace path when set.
     /// Retaining the inherited entries makes mount memory grow with Pod count
     /// times the current mount table size.
+    #[cfg(feature = "vm")]
     pub(crate) fn detach_inherited_netns_mounts(keep: Option<&Path>) -> usize {
         let keep = keep.and_then(|path| fs::canonicalize(path).ok());
         let keep_in_netns = keep.as_deref().is_some_and(|path| {
@@ -514,14 +515,13 @@ mod linux {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "vm"))]
-pub(crate) use linux::bind_file;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     apply_masked_paths, apply_mounts, apply_readonly_paths, apply_sysctls,
-    detach_inherited_netns_mounts, ensure_minimal_dev_nodes, make_mounts_private, mount_proc,
-    pivot_root, remount_root_readonly,
+    ensure_minimal_dev_nodes, make_mounts_private, mount_proc, pivot_root, remount_root_readonly,
 };
+#[cfg(all(target_os = "linux", feature = "vm"))]
+pub(crate) use linux::{bind_file, detach_inherited_netns_mounts};
 
 #[cfg(test)]
 mod tests {
