@@ -233,7 +233,10 @@ resize and explicit timestamps flush that object first. Eviction and batch
 completion flush surviving data before exchange. This does not remove bytes
 from the guest's journal or change previously published checkpoints. A regular
 write or resize without a materialized path rejects the batch and retains the
-previous publication.
+previous publication. If the upper is already absent when a new prefix is
+submitted, publication returns `ENOENT` before consuming the spare replica.
+Retry after restoring the upper can still apply just the missing suffix.
+The atomic exchange remains authoritative if the upper disappears during replay.
 
 ## 设备支持范围
 
