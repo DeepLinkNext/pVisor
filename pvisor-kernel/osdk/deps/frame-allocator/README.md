@@ -38,10 +38,17 @@ If the budget runs out, the worker can resume the unvisited suffix after
 another quiet interval, up to three times. The worker puts failed hints
 back only in empty slots. After the coarse slices and another quiet
 interval, it revisits the scanned prefix at most once and reserves up to
-512 aligned 64 KiB blocks. This pass does not advance the coarse cursor.
-Every piece is validated and returned independently. Reservations already
-held in the same chain count against queue and free-space limits. Any
-unrelated reservation gives immediate reports priority.
+512 aligned 64 KiB blocks. Only a failed 64 KiB reservation can yield
+two 32 KiB candidates. The same fine pass tries at most 256 halves and
+reserves at most 128 (4 MiB), independently of the 64 KiB budget.
+Each half gets a fresh ownership check. Neither half creates a new hint,
+and stopping a pass discards its pending half. This pass does not advance
+the coarse cursor or request an additional quiet interval.
+
+Every piece is validated and returned independently. Mixed chains count
+each earlier fine reservation as 64 KiB for the free-space limit. The
+allocator debits and credits only the actual size. Any unrelated
+reservation gives immediate reports priority.
 
 This crate is part of the [Asterinas](https://github.com/asterinas/asterinas)
 project.

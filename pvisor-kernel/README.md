@@ -118,9 +118,13 @@ the table once at most, in up to four slices (160 MiB).
 If whole blocks could not be reserved, one more quiet interval allows
 a single 64 KiB pass over failed hints in the visited portion. Each
 quarter needs a separate ownership check. This adds at most 512 blocks
-(32 MiB) per generation. New candidates, runnable work, memory pressure
-or an immediate reservation can interrupt either scan. Without pending
-work the reporter sleeps without a timer.
+(32 MiB) per generation. If a 64 KiB reservation fails, the same pass
+can try its two aligned 32 KiB halves independently. Per generation,
+at most 256 half-block attempts can reserve up to 128 blocks (4 MiB).
+A failed half is skipped. Smaller blocks do not consume the 64 KiB
+budget or schedule an extra wake. New candidates, runnable work,
+memory pressure or an immediate reservation can interrupt either scan.
+Without pending work the reporter sleeps without a timer.
 
 Hints may collide or become stale. The reporter first tries to reserve
 the entire aligned block from one pool. On SMP it can also try two

@@ -133,6 +133,10 @@ const IDLE_BYTES: usize = 4096 << IDLE_ORDER;
 pub(super) const FINE_ORDER: BuddyOrder = 4;
 const FINE_BYTES: usize = 4096 << FINE_ORDER;
 const FINE_BLOCKS: usize = (32 << 20) / FINE_BYTES;
+const HALF_ORDER: BuddyOrder = FINE_ORDER - 1;
+const HALF_BYTES: usize = FINE_BYTES / 2;
+const HALF_BLOCKS: usize = (4 << 20) / HALF_BYTES;
+const HALF_ATTEMPTS: usize = 2 * HALF_BLOCKS;
 const EMPTY: usize = usize::MAX;
 // One slot per 256 KiB for the first GiB. Larger guests may alias slots.
 const SLOTS: usize = 4096;
@@ -212,6 +216,35 @@ pub struct IdleSweep {
     fine: bool,
     fine_cursor: usize,
     next_piece: Option<Paddr>,
+    halves: HalfBudget,
+}
+
+// Keep half-block work local to one fine pass. Failed pool lookups also
+// cost time, so bound attempts independently of successful reservations.
+#[derive(Default)]
+struct HalfBudget {
+    next: Option<Paddr>,
+    attempts: usize,
+    reserved: usize,
+}
+
+impl HalfBudget {
+    fn split(&mut self, addr: Paddr) {
+        debug_assert_eq!(addr % FINE_BYTES, 0);
+        self.next = Some(addr);
+    }
+
+    fn take(&mut self) -> Option<Paddr> {
+        let addr = self.next.take()?;
+        if self.attempts == HALF_ATTEMPTS || self.reserved == HALF_BLOCKS {
+            return None;
+        }
+        self.attempts += 1;
+        if addr % FINE_BYTES == 0 {
+            self.next = Some(addr + HALF_BYTES);
+        }
+        Some(addr)
+    }
 }
 
 impl IdleSweep {
@@ -295,13 +328,14 @@ impl IdleSweep {
     /// The sole worker owns all `held` earlier tokens in this chain. The idle
     /// predicate may yield and must run outside allocator locks.
     pub fn next_block(&mut self, idle: impl Fn() -> bool, held: usize) -> Option<ReservedBlock> {
-        let (order, bytes) = if self.fine {
-            (FINE_ORDER, FINE_BYTES)
-        } else {
-            (IDLE_ORDER, IDLE_BYTES)
-        };
         while self.budget != 0 {
-            let addr = self.candidate()?;
+            let (addr, order, bytes) = if let Some(addr) = self.halves.take() {
+                (addr, HALF_ORDER, HALF_BYTES)
+            } else if self.fine {
+                (self.candidate()?, FINE_ORDER, FINE_BYTES)
+            } else {
+                (self.candidate()?, IDLE_ORDER, IDLE_BYTES)
+            };
             if idle_activity() != 0 || !idle() {
                 self.stop();
                 break;
@@ -310,11 +344,14 @@ impl IdleSweep {
             {
                 let mut queue = PENDING.lock();
                 let free = super::load_total_free_size();
+                // Fine chains can mix 64 and 32 KiB. Charge held tokens at
+                // the larger size so a smaller tail cannot bypass the cap.
+                let held_bytes = held * bytes.max(FINE_BYTES);
                 // Any other reservation belongs to an immediate producer.
                 if queue.reserved != held
                     || held >= queue.limit
                     || free < 4 * REPORT_BYTES
-                    || (held + 1) * bytes > free / 12
+                    || held_bytes + bytes > free / 12
                 {
                     self.stop();
                     break;
@@ -326,10 +363,19 @@ impl IdleSweep {
                 || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr, order))
             {
                 TOTAL_FREE_SIZE.sub(guard.current_cpu(), bytes);
-                self.budget -= 1;
+                if order == HALF_ORDER {
+                    self.halves.reserved += 1;
+                } else {
+                    self.budget -= 1;
+                }
                 return Some(ReservedBlock(addr, bytes));
             }
             PENDING.lock().reserved -= 1;
+            // Only split a failed 64 KiB candidate. Each half must pass
+            // the normal idle, pressure and ownership checks on its own.
+            if order == FINE_ORDER {
+                self.halves.split(addr);
+            }
             // Never overwrite a newer hint or generate another wakeup.
             if !self.fine
                 && hint(addr)
@@ -396,6 +442,36 @@ mod test {
         };
         assert!(!sweep.needs_follow_up());
         assert!(!sweep.begin(0));
+    }
+
+    #[ktest]
+    fn half_blocks_are_aligned_and_bounded_even_on_misses() {
+        let mut halves = HalfBudget::default();
+        for i in 0..HALF_ATTEMPTS / 2 {
+            let base = i * FINE_BYTES;
+            halves.split(base);
+            assert_eq!(halves.take(), Some(base));
+            assert_eq!(halves.take(), Some(base + HALF_BYTES));
+            assert_eq!(halves.take(), None);
+        }
+        halves.split(0);
+        assert_eq!(halves.take(), None);
+    }
+
+    #[ktest]
+    fn half_block_cap_stops_mid_pair_and_interruptions_clear_the_tail() {
+        let mut sweep = IdleSweep::default();
+        sweep.halves.reserved = HALF_BLOCKS - 1;
+        sweep.halves.split(0);
+        assert_eq!(sweep.halves.take(), Some(0));
+        sweep.halves.reserved += 1;
+        assert_eq!(sweep.halves.take(), None);
+        assert_eq!(sweep.halves.reserved * HALF_BYTES, 4 << 20);
+        sweep.halves.split(FINE_BYTES);
+        sweep.stop();
+        assert_eq!(sweep.halves.take(), None);
+        assert_eq!(sweep.halves.attempts, 0);
+        assert_eq!(sweep.halves.reserved, 0);
     }
 
     #[ktest]
