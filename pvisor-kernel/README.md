@@ -98,14 +98,22 @@ offers. Returning a completed block does not enqueue it again.
 WAL fork boots also remember newly coalesced 256 KiB candidates in a fixed
 1,024-slot table. After at least 200 ms without a change in pending buddy
 activity, the reporter checks that no other non-idle task is runnable.
-The ordinary pass reports up to 160 blocks (40 MiB).
-Each pass walks its table at most once. Immediate 2 MiB reports use the
-existing separate queue budget. New candidates or runnable work can end
-a pass early. Without pending work the reporter sleeps without a timer.
+The ordinary pass reports up to 160 blocks (40 MiB). On SMP guests,
+a second 1,024-slot table tracks possible splits across local buddy pools.
+If the ordinary pass finishes with split candidates, another 200 ms quiet
+interval permits one extra pass of up to 128 blocks (32 MiB). Each pass
+walks its table at most once. The combined bound is 72 MiB of idle reports
+per cycle. Immediate 2 MiB reports use the existing separate queue budget.
+New candidates or runnable work can end a pass early. Without pending work
+the reporter sleeps without a timer.
 
 Hints may collide or become stale. The reporter must reserve the entire
 aligned block under the owning pool locks before notifying the device.
-The allocator can reuse the block only after descriptor completion.
+The split pass tries two CPU-local locks without waiting. It skips busy
+pairs, gaps and blocks requiring more than two pools. The allocator can
+reuse the block only after descriptor completion. Both passes use the
+same queue and freeze protocol. The budget limits reported bytes, not
+the change in host PSS.
 The allocator defers the reporter wake to a softirq: waking a task can use
 the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.

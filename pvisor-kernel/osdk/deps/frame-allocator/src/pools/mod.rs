@@ -177,6 +177,8 @@ fn insert<const MAX_ORDER: BuddyOrder>(
     } else {
         if reporting && merged_order >= IDLE_ORDER {
             free_report::remember(addr, order);
+        } else if reporting && merged_order >= 2 {
+            free_report::remember_split(addr);
         }
         None
     }
@@ -196,6 +198,36 @@ pub(super) fn claim_idle(addr: Paddr) -> bool {
     OnDemandGlobalLock::new()
         .get()
         .try_reserve_at(addr, IDLE_ORDER)
+}
+
+// Find the pool owning the first fragment, then recheck coverage under
+// two nonblocking locks in CPU order. Never hold the global lock here.
+pub(super) fn claim_split(addr: Paddr) -> bool {
+    let Some(first) = all_cpus().find(|&cpu| {
+        LOCAL_POOL
+            .get_on_cpu(cpu)
+            .try_lock()
+            .is_some_and(|mut pool| pool.fragment_at(addr).is_some())
+    }) else {
+        return false;
+    };
+    for second in all_cpus().filter(|&cpu| cpu != first) {
+        let (lo, hi) = if u32::from(first) < u32::from(second) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let Some(mut left) = LOCAL_POOL.get_on_cpu(lo).try_lock() else {
+            continue;
+        };
+        let Some(mut right) = LOCAL_POOL.get_on_cpu(hi).try_lock() else {
+            continue;
+        };
+        if left.try_reserve_split(&mut right, addr) {
+            return true;
+        }
+    }
+    false
 }
 
 type GlobalLockGuard = SpinLockGuard<'static, BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled>;

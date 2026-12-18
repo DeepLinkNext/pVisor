@@ -135,7 +135,7 @@ pub(crate) fn run_free_page_reporting() {
                 return block;
             }
             let observed = free_report::idle_activity();
-            if observed == 0 {
+            if observed == 0 && !sweep.needs_follow_up() {
                 if let Some(block) = ready.wait_until(|| {
                     free_report::take_block()
                         .map(Some)

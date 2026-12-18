@@ -130,6 +130,9 @@ const IDLE_BYTES: usize = 4096 << IDLE_ORDER;
 const EMPTY: usize = usize::MAX;
 const SLOTS: usize = 1024;
 const MAX_BLOCKS: usize = 160;
+const MAX_SPLIT_BLOCKS: usize = 128;
+static SPLIT_PENDING: AtomicBool = AtomicBool::new(false);
+static SPLIT_HINTS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(EMPTY) }; SLOTS];
 static IDLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 // Collisions lose opportunities only. A hint never confers ownership.
@@ -148,6 +151,20 @@ pub(super) fn remember(addr: Paddr, order: BuddyOrder) {
     for address in (base..base + bytes).step_by(IDLE_BYTES) {
         hint(address).store(address, Ordering::Relaxed);
     }
+    note_candidate();
+}
+
+pub(super) fn remember_split(addr: Paddr) {
+    if !IDLE_ENABLED.load(Ordering::Acquire) || ostd::cpu::num_cpus() < 2 {
+        return;
+    }
+    let base = addr & !(IDLE_BYTES - 1);
+    SPLIT_HINTS[base / IDLE_BYTES % SLOTS].store(base, Ordering::Relaxed);
+    SPLIT_PENDING.store(true, Ordering::Relaxed);
+    note_candidate();
+}
+
+fn note_candidate() {
     if ACTIVITY.fetch_add(1, Ordering::Release) == 0 {
         let guard = irq::disable_local();
         let notify = PENDING.lock().notify.unwrap();
@@ -173,15 +190,24 @@ pub fn idle_activity() -> usize {
 #[derive(Default)]
 pub struct IdleSweep {
     cursor: usize,
+    split_cursor: usize,
+    split_pass: bool,
+    follow_up: bool,
     remaining: usize,
     budget: usize,
 }
 
 impl IdleSweep {
+    /// Whether a completed ordinary pass has split candidates to check
+    /// after one more quiet interval. No timer is needed otherwise.
+    pub fn needs_follow_up(&self) -> bool {
+        self.follow_up && self.remaining == 0
+    }
+
     /// Start a pass only if the pending generation is unchanged. Call after
     /// a quiet interval with no immediate report waiting.
     pub fn begin(&mut self, observed: usize) -> bool {
-        if observed == 0
+        if (observed == 0 && !self.needs_follow_up())
             || ACTIVITY
                 .compare_exchange(observed, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -189,7 +215,13 @@ impl IdleSweep {
             return false;
         }
         self.remaining = SLOTS;
-        self.budget = MAX_BLOCKS;
+        self.split_pass = observed == 0;
+        self.follow_up = !self.split_pass && SPLIT_PENDING.swap(false, Ordering::Relaxed);
+        self.budget = if self.split_pass {
+            MAX_SPLIT_BLOCKS
+        } else {
+            MAX_BLOCKS
+        };
         true
     }
 
@@ -198,8 +230,13 @@ impl IdleSweep {
     /// the returned block until the device completes the descriptor.
     pub fn next_block(&mut self, idle: impl Fn() -> bool) -> Option<ReservedBlock> {
         while self.remaining != 0 && self.budget != 0 {
-            let slot = &HINTS[self.cursor];
-            self.cursor = (self.cursor + 1) % SLOTS;
+            let (hints, cursor) = if self.split_pass {
+                (&SPLIT_HINTS, &mut self.split_cursor)
+            } else {
+                (&HINTS, &mut self.cursor)
+            };
+            let slot = &hints[*cursor];
+            *cursor = (*cursor + 1) % SLOTS;
             self.remaining -= 1;
             if slot.load(Ordering::Relaxed) == EMPTY {
                 continue;
@@ -217,12 +254,21 @@ impl IdleSweep {
             }
             // Never acquire a pool while holding the report queue lock.
             let addr = slot.swap(EMPTY, Ordering::Relaxed);
-            if addr != EMPTY && pools::claim_idle(addr) {
+            let claimed = addr != EMPTY
+                && if self.split_pass {
+                    pools::claim_split(addr)
+                } else {
+                    pools::claim_idle(addr)
+                };
+            if claimed {
                 TOTAL_FREE_SIZE.sub(guard.current_cpu(), IDLE_BYTES);
                 self.budget -= 1;
                 return Some(ReservedBlock(addr, IDLE_BYTES));
             }
             PENDING.lock().reserved -= 1;
+        }
+        if self.remaining != 0 && self.budget != 0 {
+            self.follow_up = false;
         }
         self.remaining = 0;
         None
