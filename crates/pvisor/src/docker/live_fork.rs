@@ -176,6 +176,24 @@ impl ForkState {
     }
 }
 
+pub(super) fn reseed_linux(store: &Store, instance: &Instance) -> anyhow::Result<()> {
+    if rust_native() {
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let mut guest = store.connect(instance)?;
+    guest.write_frame(&Request::ReseedLinux {})?;
+    guest.write_frame(&seed)?;
+    seed.fill(0);
+    let reply: Reply = guest.read_frame().context("reseed Linux fork child")?;
+    ensure!(
+        matches!(reply, Reply::Ready),
+        "Linux fork reseed failed: {reply:?}"
+    );
+    Ok(())
+}
+
 pub(super) struct RunningRecord(std::thread::JoinHandle<anyhow::Result<tempfile::NamedTempFile>>);
 
 impl RunningRecord {

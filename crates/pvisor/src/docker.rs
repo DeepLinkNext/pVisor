@@ -2582,6 +2582,10 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                 && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
             {
                 crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if prepared_running.is_some() {
+                    live_fork::reseed_linux(store, instance)?;
+                }
                 instance.state = "running".into();
                 running_since = Some(Instant::now());
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

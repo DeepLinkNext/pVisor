@@ -279,6 +279,9 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         private, current = mappings(binary, root, count, "ready")
         assert current == index
         assert private < count * (2 << 20), private
+        draws = [bytes.fromhex(guest(name, "random")) for name in children]
+        assert all(len(draw) == 32 for draw in draws) and len(set(draws)) == count
+        print("PASS independent child urandom draws")
         for i, name in enumerate(children, 10):
             assert guest(name, "check") == "42"
             guest(name, "set", "read")

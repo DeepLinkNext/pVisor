@@ -144,7 +144,10 @@ impl RootStage {
             .as_ref()
             .filter(|r| r.end == end)
             .ok_or_else(|| invalid("stale WAL checkpoint"))?;
-        let header = self.header(window)?;
+        let mut header = self.header(window)?;
+        // The private restore seed must never enter shared history.
+        header[IDS as usize + model::FORK_SEED_OFFSET..IDS as usize + model::ROOT_MASK_OFFSET]
+            .fill(0);
         let prefix = &header[IDS as usize + WAL_HEADER_SIZE..][..end.min(WAL_MAPPED_PAYLOAD)];
         let unchanged = match self.template.checkpoint.get().and_then(|c| c.mapped_digest) {
             Some(digest) => <[u8; 32]>::from(Sha256::digest(prefix)) == digest,
@@ -226,6 +229,16 @@ impl RootStage {
             expected,
             mapped_digest,
         )?;
+        // Set the private slot after verifying the frozen header and before
+        // any restored vCPU runs. A nonzero first word signals a pending seed.
+        use rand::TryRngCore;
+        let mut seed = [0; model::FORK_SEED_BYTES];
+        while seed[..8] == [0; 8] {
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut seed)
+                .map_err(io::Error::other)?;
+        }
+        window.write_all_at(&seed, model::FORK_SEED_OFFSET as u64)?;
         let mut restore = crate::startup_profile::Span::new("root_wal.restore_replay", "runner");
         let replay = &self.template.replay_bytes;
         self.template

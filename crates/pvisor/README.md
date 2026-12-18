@@ -1487,6 +1487,14 @@ ready after the caller times out. With `PVISOR_STARTUP_TIMING=1`, a wait that
 continues past 30 seconds emits `oci.start.wait.30s`. The wait, guest Ping
 response, ready publication and caller observation carry the same generation ID.
 
+For live forks, issue new work only after child readiness. The Linux guest
+supervisor mixes fresh host randomness into the kernel and requests an
+immediate reseed before reporting the child ready. This requires a writable
+urandom device and support for RNDRESEEDCRNG. Linux tasks can run during
+resume before this handshake. Both guest kernels inherit any application
+PRNG state, buffered random bytes and already issued IDs in RAM. Quiesce
+the workload before capture and refresh such application state per child.
+
 ### Experimental Rust root WAL live fork
 
 Use a CLI built with a compatible native kernel on Linux x86-64 KVM.

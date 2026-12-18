@@ -41,6 +41,17 @@ pub(super) fn init_wal_window() -> Result<()> {
     if u64::from_le(memory.read_once::<u64>(8)?) != expected {
         return_errno_with_message!(Errno::EPROTO, "incompatible root WAL window");
     }
+    #[cfg(target_arch = "x86_64")]
+    if ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "pvisor_wal_fork=1")
+    {
+        random::install_fork_seed(
+            memory.slice(crate::fs::FORK_SEED_OFFSET..crate::fs::ROOT_MASK_OFFSET),
+        );
+    }
     WAL_WINDOW.call_once(|| Mutex::new(memory));
     Ok(())
 }

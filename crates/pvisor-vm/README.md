@@ -122,7 +122,12 @@ and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 
-Root WAL ABI 6 uses boot-local, monotonically increasing logical offsets.
+Root WAL ABI 7 uses boot-local, monotonically increasing logical offsets.
+Bytes 16 through 47 of the window hold a private restore seed. Capture
+zeros this slot in the shared history. After validating the checkpoint,
+each restore fills the private slot from the host OS before running vCPUs.
+The root mask length moves to offset 48, leaving 4040 bytes for masks.
+Host and embedded kernel must use the same ABI.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.
 Private data frames are validated in sequence and remain available for guest

@@ -609,6 +609,9 @@ mod tests {
         let private = Arc::new(tempfile::tempfile()?);
         load_fork_window(dst, &private)?;
         child.restore_spool(&private, digest)?;
+        let mut seed = [0; model::FORK_SEED_BYTES];
+        private.read_exact_at(&mut seed, model::FORK_SEED_OFFSET as u64)?;
+        assert_ne!(seed[..8], [0; 8]);
         let check_prefix = |end: usize| {
             let last = child.cursor.lock().unwrap();
             if cut >= WAL_MAPPED_PAYLOAD {
@@ -634,6 +637,11 @@ mod tests {
         assert_eq!(err.to_string(), "accepted WAL prefix changed");
         private.write_all_at(&[bytes[WAL_MAPPED_PAYLOAD - 1]], offset)?;
         child.freeze_spool(&private, staged)?;
+        // A second capture before the guest consumes the seed must redact it.
+        let next = tempfile::tempfile()?;
+        load_fork_window(dst, &next)?;
+        next.read_exact_at(&mut seed, model::FORK_SEED_OFFSET as u64)?;
+        assert_eq!(seed, [0; model::FORK_SEED_BYTES]);
         check_prefix(bytes.len());
         child.cleanup();
         parent.cleanup();

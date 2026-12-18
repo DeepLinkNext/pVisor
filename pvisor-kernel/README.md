@@ -704,8 +704,12 @@ Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
 worker. An unconfirmed transport request instead stalls the generation; its
 DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 6 adds block release hints to ABI 5, retaining timestamps, symlink ownership and compound
-rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
+WAL ABI 7 reserves window bytes 16 through 47 for a private restore seed
+and moves the root mask length to byte 48. On x86-64 WAL fork boots,
+the first random request after restore consumes and clears this seed
+under the kernel generator lock. It mixes the seed with prior generator
+output before serving the request. This does not alter userspace state
+inherited in RAM. ABI 7 retains the block release hints from ABI 6. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.

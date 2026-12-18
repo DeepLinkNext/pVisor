@@ -122,6 +122,7 @@ fn control_and_serial_records_keep_their_wire_shapes_and_credit_identities() {
         bytes.len() - 4
     );
     roundtrip(Request::SyncRoot {});
+    roundtrip(Request::ReseedLinux {});
     assert_eq!(SERIAL_MAX_REQUESTS, 32);
     for frame in [
         SerialHostFrame::Request(SerialRequest {

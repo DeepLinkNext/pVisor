@@ -9,6 +9,8 @@ pub mod utils;
 pub mod vfs;
 
 pub use fs_impls::devtmpfs;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use fs_impls::virtiofs::{FORK_SEED_OFFSET, ROOT_MASK_OFFSET};
 pub(crate) use fs_impls::{cgroupfs, configfs, devpts, procfs, pseudofs, ramfs, sysfs, tmpfs};
 
 use crate::{

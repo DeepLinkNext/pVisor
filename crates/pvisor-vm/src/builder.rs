@@ -703,6 +703,9 @@ impl<B: Backend> Builder<B> {
                 epoch.as_nanos()
             )
             .unwrap();
+            if self.resources.snapshot_profile {
+                prolog.push_str(" pvisor_wal_fork=1");
+            }
             if let Some(image) = &wal.image {
                 write!(prolog, " pvisor_image_index={}", image.len).unwrap();
             }
