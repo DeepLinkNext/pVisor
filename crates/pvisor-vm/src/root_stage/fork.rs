@@ -201,6 +201,15 @@ impl RootStage {
     }
 
     pub(crate) fn restore_spool(&self, window: &Arc<File>, expected: [u8; 32]) -> io::Result<u64> {
+        self.restore_spool_with_barrier(window, expected, sync_volume)
+    }
+
+    pub(super) fn restore_spool_with_barrier(
+        &self,
+        window: &Arc<File>,
+        expected: [u8; 32],
+        barrier: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let file = open_history(self.fork_root()?)?;
         let header = self.header(window)?;
         let end = published_end(window, 0)? as u64;
@@ -254,7 +263,7 @@ impl RootStage {
             .map_err(|_| invalid("duplicate WAL checkpoint"))?;
         *self.template.history.write().unwrap() = Some(History { file, end });
         let staged = end.max(WAL_MAPPED_PAYLOAD as u64);
-        self.commit_batch(window, staged)?;
+        self.commit_batch_with_barrier(window, staged, barrier)?;
         restore.complete(Some(replay.load(std::sync::atomic::Ordering::Relaxed)));
         Ok(staged)
     }

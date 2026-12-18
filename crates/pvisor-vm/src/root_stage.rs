@@ -357,9 +357,10 @@ impl RootStage {
         last.end = end;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
-        // A restored VM can defer its second private tree until its first mutation.
-        if retired.is_none() && checkpoint.is_some_and(|c| c.end() == end) {
-            return barrier();
+        // The verified live checkpoint inherits the source's synced cursor.
+        // Its initial private namespace contains no new guest frames.
+        if retired.is_none() && accepted_end == 0 && checkpoint.is_some_and(|c| c.end() == end) {
+            return Ok(());
         }
         let template = Arc::clone(&self.template);
         let mapped = Arc::clone(&last.mapped);
@@ -651,7 +652,10 @@ mod tests {
         }
         let private = Arc::new(tempfile::tempfile()?);
         load_fork_window(dst, &private)?;
-        child.restore_spool(&private, digest)?;
+        child.restore_spool_with_barrier(&private, digest, |_| {
+            panic!("verified checkpoint repeated the source volume barrier")
+        })?;
+        assert_eq!(child.synced(), cut as u64);
         let mut seed = [0; model::FORK_SEED_BYTES];
         private.read_exact_at(&mut seed, model::FORK_SEED_OFFSET as u64)?;
         assert_ne!(seed[..8], [0; 8]);

@@ -104,8 +104,13 @@ with SHA-256. The index in turn authenticates each shared file.
   and siblings. The format is private to live forks using the same build.
 
 Restore verifies the files and cursor before publishing a private directory
-tree with hard links to immutable objects. Link, unlink and rename update
-the private namespace. Before writing, truncating or changing file metadata,
+tree with hard links to immutable objects. A fresh live restore whose
+verified checkpoint covers the entire published cursor inherits the
+source's synced offset without another volume-wide sync. This does not
+make the child's private namespace crash-durable. Later WAL publications
+still require their own successful barrier to advance the synced offset.
+
+Link, unlink and rename update the private namespace. Before writing, truncating or changing file metadata,
 the unpublished replica creates a private inode, restores attributes and
 relinks all current aliases together. Linux tries FICLONE at this point so
 unchanged extents stay shared. Unsupported ioctls, incompatible geometry

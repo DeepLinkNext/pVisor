@@ -2554,6 +2554,12 @@ checkpoint、持久化计时和 frontend/owner 关联日志默认关闭；设置
 `pid` 标识进程，`tid` 在 Linux/macOS 上标识宿主线程，其他平台为 `0`；
 记录不包含目标路径或序列化内容。关闭时回执发布不生成这些记录或额外的序列化计时。
 
+开启计时后，`oci-fork.client.request.begin` 和 `oci-fork.source.request.received`
+记录分支请求的发送和接收。Rust WAL 路径的 `oci-fork.source.sync.begin`、
+`sync.sent` 和 `sync.ready` 分别标记开始连接、写完请求和收到成功回复。
+`oci-fork.source.capture.begin` 到 `oci-fork.source.quiesced` 包含通道排空和冻结，
+随后到 `oci-fork.source.ram.captured` 包含 CPU、设备和内存捕获。
+
 普通 host 执行另外标记 `process.spawn_begin` / `process.spawn_ready`，供分析器截断启动窗口。
 这些标记说明宿主已创建进程，不证明应用或 VM guest 就绪。不同进程、不同 profiler 的相对
 时钟不共用 epoch，重叠 span 不能相加。采集和离线汇总见

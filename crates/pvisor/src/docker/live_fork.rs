@@ -292,23 +292,28 @@ impl Source {
                             stage.canonicalize()? == stage && stage.is_dir(),
                             "invalid staging directory"
                         );
+                        crate::util::startup_mark("oci-fork.source.request.received");
                         if self.root_wal {
+                            crate::util::startup_mark("oci-fork.source.sync.begin");
                             let mut guest = UnixStream::connect(&self.control)?;
                             guest.set_write_timeout(Some(Duration::from_secs(5)))?;
                             guest.set_read_timeout(Some(Duration::from_secs(30)))?;
                             guest.write_frame(&Request::SyncRoot {})?;
+                            crate::util::startup_mark("oci-fork.source.sync.sent");
                             let reply: Reply =
                                 guest.read_frame().context("sync root before fork")?;
                             ensure!(
                                 matches!(reply, Reply::Ready),
                                 "guest root sync failed: {reply:?}"
                             );
+                            crate::util::startup_mark("oci-fork.source.sync.ready");
                         }
                         crate::util::startup_mark("oci-fork.source.capture.begin");
                         let ram = memory_file()?;
                         let (machine, extents, upper, work) = handle
                             .with_snapshot_quiesced(Duration::from_secs(30), |frozen| {
                                 let op = (|| -> anyhow::Result<_> {
+                                    crate::util::startup_mark("oci-fork.source.quiesced");
                                     let (mut state, extents) = frozen
                                         .capture_branch_state(&ram)
                                         .map_err(anyhow::Error::msg)?;
@@ -762,6 +767,7 @@ impl Store {
         );
         let mut stream = UnixStream::connect(socket(&source)?.with_extension("fork"))?;
         stream.set_read_timeout(Some(deadline.limit(Duration::from_secs(120))?))?;
+        crate::util::startup_mark("oci-fork.client.request.begin");
         stream.write_all(id.as_bytes())?;
         let mut ok = [0];
         stream.read_exact(&mut ok)?;
