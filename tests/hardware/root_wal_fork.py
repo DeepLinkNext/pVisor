@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -158,7 +159,7 @@ def verify_copy_up(root, size, count, strategy):
     return len(unique) * 4096
 
 
-def exercise(root, binary, probe, cpus, count, expect_copy_up):
+def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pending"):
     tree = root / "context/tree"
     for sub in ("dev", "proc", "sys", "etc", "run", "tmp"):
         (tree / sub).mkdir(parents=True)
@@ -170,6 +171,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         PVISOR_GUEST_KERNEL="rust-native",
         PVISOR_REQUIRE_ROOT_WAL="1",
         PVISOR_STARTUP_PROFILE="1",
+        PVISOR_STARTUP_TIMING="1",
         PVISOR_DOCKER_HOME=str(root / "store"),
         PVISOR_IMAGE_STORE=str(root / "images"),
         PVISOR_CACHE_LOCATION=str(root / "cache"),
@@ -242,12 +244,33 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up):
         )
         before, index = mappings(binary, root, 1, "source")
         assert before > 24 << 20, before
-        guest("parent", "pending")  # No fsync or syncfs from the workload.
+        if sync_case == "pending":
+            guest("parent", "pending")  # No fsync or syncfs from the workload.
+        else:
+            guest("parent", "synced")
+            if sync_case == "tmpfs":
+                run("exec", "-e", "TMPDIR=/dev/shm", "parent", "/probe", "scratch")
+        instances = root / "store/instances"
+        visible = list(instances.glob("*/upper/pending"))
+        assert len(visible) == int(sync_case != "pending"), visible
+        if visible:
+            assert visible[0].read_bytes() == b"before fork"
+        start_ns = time.monotonic_ns()
         run("container", "branch", "parent", "--names", *children)
+        branch_us = (time.monotonic_ns() - start_ns) // 1000
+        marks = {}
+        pattern = r"stage=oci-fork[.]source[.]sync[.](sent|ready) monotonic_us=(\d+)"
+        for log in instances.glob("*/*.log"):
+            for stage, stamp in re.findall(pattern, log.read_text(errors="replace")):
+                if int(stamp) >= start_ns // 1000:
+                    marks[stage] = int(stamp)
+        sync_us = marks["ready"] - marks["sent"]
+        assert 0 <= sync_us <= branch_us, (marks, branch_us)
+        print(f"sync_case={sync_case} source_sync_us={sync_us} branch_us={branch_us}")
         pending = list((root / "store/instances").glob("*/upper/pending"))
         assert len(pending) == count + 1
         assert all(path.read_bytes() == b"before fork" for path in pending)
-        print("PASS branch publishes pending root writes")
+        print(f"PASS branch publishes {sync_case} root writes")
         for name in children:
             wait(name, "prime:71:71")
         published([42] * (count + 1))
@@ -330,6 +353,8 @@ if __name__ == "__main__":
     parser.add_argument("probe", type=Path)
     parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--children", type=int, choices=(2, 3, 4), default=4)
+    parser.add_argument("--sync-case", choices=("pending", "clean", "tmpfs"), default="pending",
+                        help="fork after an unsynced write, a synced write or synced write plus tmpfs scratch")
     parser.add_argument("--expect-copy-up", choices=("reflink", "copy"),
                         help="check physical extent sharing on 4 KiB XFS or ext4")
     args = parser.parse_args()
@@ -339,6 +364,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="wal-fork-") as directory:
         exercise(
             Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children,
-            args.expect_copy_up,
+            args.expect_copy_up, args.sync_case,
         )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")

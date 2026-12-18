@@ -282,9 +282,23 @@ done
 ```
 
 Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
-open file. Before capture the guest closes a new file without syncing it.
-The host must see its content in every upper when branch returns. After
-source removal, each child must return a distinct 32-byte urandom draw. It checks the source and four children for read-only descriptors
+open file. The default `--sync-case pending` closes a new file without
+syncing it. Use `--sync-case clean` to sync it first, or `--sync-case tmpfs`
+to also create and delete a temporary file in the guest's `/dev/shm`.
+The probe checks host visibility before capture and records the source
+sync interval and total branch time separately. Set `PVISOR_WAL_SYNC=tree`
+on the host to exercise the optional root WAL barrier on ext4. XFS uses
+the volume barrier.
+
+For workloads that respect `TMPDIR`, use `pvisor exec -e TMPDIR=/dev/shm parent ...`
+to keep disposable scratch files out of the root WAL. This consumes guest
+memory. Live files may be included in a RAM snapshot. Keep persistent
+outputs and executables on a suitable filesystem, since this tmpfs is
+mounted with `noexec`. Explicit paths under `/tmp` are unaffected.
+
+When branch returns, the host must see the new file in every upper.
+After source removal, each child must return a distinct 32-byte urandom
+draw. The probe checks the source and four children for read-only descriptors
 to one history inode, forks the source again and removes it. The guest
 verifies inherited heap bytes, descriptor offsets, detached data and
 independent 2 MiB appends. The runner checks private WAL blocks, shared

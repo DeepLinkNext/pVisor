@@ -18,6 +18,14 @@ fn main() {
         Some("set") => write("/cmd", args[2].as_bytes()),
         Some("get") => print!("{}", fs::read_to_string("/result").unwrap_or_default()),
         Some("pending") => fs::write("/pending", b"before fork").unwrap(),
+        Some("synced") => write("/pending", b"before fork"),
+        Some("scratch") => {
+            let dir = env::temp_dir();
+            assert_eq!(dir, std::path::Path::new("/dev/shm"));
+            let path = dir.join("fork-scratch");
+            fs::write(&path, b"temporary").unwrap();
+            fs::remove_file(path).unwrap();
+        }
         Some("random") => {
             let mut bytes = [0u8; 32];
             fs::File::open("/dev/urandom")
