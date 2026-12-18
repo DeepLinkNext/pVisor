@@ -19,6 +19,8 @@ pub(super) const REPORTING: u64 = 1 << 5;
 const REPORT_QUEUE: u16 = 4;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("pvisor_free_page_reporting", ENABLED);
+static WAL_FORK: AtomicBool = AtomicBool::new(false);
+aster_cmdline::define_flag_param!("pvisor_wal_fork", WAL_FORK);
 static DEVICE: Once<Mutex<(DeviceTransport, VirtQueue)>> = Once::new();
 static REPORT_READY: WaitQueue = WaitQueue::new();
 static REPORT_WAKE: Once<Arc<Taskless>> = Once::new();
@@ -66,12 +68,15 @@ pub fn run_free_page_reporting() {
             REPORT_READY.wake_one();
         })
     });
-    free_report::enable(|_guard| {
-        REPORT_WAKE.get().unwrap().schedule_urgent();
-        // A tickless CPU may have no imminent interrupt to drain the softirq.
-        #[cfg(target_arch = "x86_64")]
-        ostd::smp::kick_local(_guard);
-    });
+    free_report::enable(
+        |_guard| {
+            REPORT_WAKE.get().unwrap().schedule_urgent();
+            // A tickless CPU may have no imminent interrupt to drain the softirq.
+            #[cfg(target_arch = "x86_64")]
+            ostd::smp::kick_local(_guard);
+        },
+        WAL_FORK.load(Ordering::Relaxed),
+    );
     loop {
         let block = REPORT_READY.wait_until(free_report::take_block);
         let token = {

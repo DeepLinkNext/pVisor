@@ -89,9 +89,11 @@ On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers
 newly coalesced, aligned 2 MiB blocks when at least 8 MiB appears free.
-At most one block is reserved until the host returns the descriptor. A
-simultaneous free while that slot is occupied is not retried, and small
-free blocks are not reported. Returned blocks are not offered again by
+Ordinary boots reserve one block at a time. With `pvisor_wal_fork=1`
+the allocator can hold up to 24 blocks, including producers and the one
+descriptor in flight. Each additional reservation must keep the total
+within one twelfth of the current free estimate. A full queue skips new
+offers. Small free blocks are not reported. Returned blocks are not offered again by
 the return operation. There is no periodic scan or balloon inflation.
 The allocator defers the reporter wake to a softirq: waking a task can use
 the heap, including when the freed frame came from a heap slab.
