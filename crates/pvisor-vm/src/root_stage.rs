@@ -227,9 +227,10 @@ impl RootStage {
             .ok_or_else(|| invalid("root WAL target has no parent"))?;
         let volume = File::open(parent)?;
         if last.end != end {
-            self.publish(&mut last, window, end)?;
+            self.publish(&mut last, window, end, || barrier(&volume))?;
+        } else {
+            barrier(&volume)?;
         }
-        barrier(&volume)?;
         self.synced
             .store(end as u64, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -300,7 +301,13 @@ impl RootStage {
         Ok(released)
     }
 
-    fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
+    fn publish(
+        &self,
+        last: &mut Publication,
+        window: &Arc<File>,
+        end: usize,
+        barrier: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
             None => match &last.recovery {
@@ -318,6 +325,7 @@ impl RootStage {
         };
         let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
+        let shared = candidate.shared_objects();
         let old_len = mapped.len();
         mapped.resize(size, 0);
         let result = window
@@ -329,16 +337,17 @@ impl RootStage {
             return Err(err);
         }
         last.end = end;
+        let detached = candidate.shared_objects() < shared;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
         // A restored VM can defer its second private tree until its first mutation.
         if retired.is_none() && checkpoint.is_some_and(|c| c.end() == end) {
-            return Ok(());
+            return barrier();
         }
         let template = Arc::clone(&self.template);
         let mapped = Arc::clone(&last.mapped);
         let window = Arc::clone(window);
-        let refresh = spawn_refresh(move || {
+        let refresh = move || {
             let mut spare = match retired {
                 Some(spare) => {
                     exchange(&retired_slot, &spare.upper())?;
@@ -348,14 +357,24 @@ impl RootStage {
             };
             spare.apply_batch(end, end, &mapped, &window, &template)?;
             Ok(spare)
-        });
-        match refresh {
+        };
+        let start_refresh = || match spawn_refresh(refresh) {
             Ok(worker) => last.refresh = Some(worker),
             Err(err) => {
-                log::warn!("root WAL committed; could not start private replica refresh: {err}")
+                log::warn!("root WAL published; could not start private replica refresh: {err}")
             }
+        };
+        // A volume-wide sync can pick up a second whole-file copy. Keep
+        // the spare out of that barrier when checkpoint pins were dropped.
+        // Even on sync failure the exchanged tree remains the accepted one.
+        if detached {
+            let result = barrier();
+            start_refresh();
+            result
+        } else {
+            start_refresh();
+            barrier()
         }
-        Ok(())
     }
 }
 
@@ -917,6 +936,15 @@ mod tests {
                 })
                 .unwrap();
             write(&private, writer.bytes())?;
+            if byte == b'x' {
+                let synced = child.synced();
+                let failed = child.commit_batch_with_barrier(&private, staged, |_| {
+                    Err(io::Error::other("failed after copy-up"))
+                });
+                assert_eq!(failed.unwrap_err().to_string(), "failed after copy-up");
+                assert_eq!(child.synced(), synced);
+                assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
+            }
             child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
             assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
             assert_ne!(path.metadata()?.ino(), meta.ino());

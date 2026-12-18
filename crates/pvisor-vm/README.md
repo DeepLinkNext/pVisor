@@ -98,10 +98,16 @@ the private namespace. Before writing, truncating or changing file metadata,
 the unpublished replica creates a private inode, restores attributes and
 relinks all current aliases together. Linux tries FICLONE at this point so
 unchanged extents stay shared. Unsupported ioctls, incompatible geometry
-and cross-device clone failures fall back to sparse copy. Permission, quota,
+and cross-device clone failures fall back to copying data extents without
+rehashing the verified object. Dense files still need a full copy for each
+modified replica on filesystems without clone support. Permission, quota,
 space and I/O failures abort the candidate before exchange. The published
-tree and refresh spare detach independently. Recovery replicas retain links
-to unchanged objects.
+tree and refresh spare detach independently. When a batch releases a
+checkpoint pin, the spare starts refreshing after the volume sync attempt
+so the foreground barrier does not also flush a second copy. The next
+publication still waits for its spare. A failed sync leaves the published
+cursor ahead of the synced cursor and can be retried without another
+exchange. Recovery replicas retain links to unchanged objects.
 The second private tree is deferred until a mutation or reclaim
 needs it. Replacement replicas also start at the checkpoint cursor.
 Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,

@@ -75,20 +75,14 @@ fn open_data(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-// Hash logical nonzero pages with their positions, independent of extent
-// splitting and allocation of zero blocks. Never expand a large sparse hole.
-fn sparse_data(
+const PAGE: u64 = 4096;
+
+fn data_extents(
     file: &File,
     size: u64,
-    output: Option<&File>,
-    buf: &mut [u8],
-) -> io::Result<[u8; 32]> {
+    mut visit: impl FnMut(u64, u64) -> io::Result<()>,
+) -> io::Result<()> {
     use nix::unistd::{Whence, lseek};
-    const PAGE: u64 = 4096;
-    if let Some(out) = output {
-        out.set_len(size)?;
-    }
-    let mut hash = Sha256::new_with_prefix(size.to_le_bytes());
     let mut pos = 0;
     while pos < size {
         let (start, end) = match lseek(file, pos as i64, Whence::SeekData) {
@@ -102,6 +96,25 @@ fn sparse_data(
         }
         pos = start / PAGE * PAGE;
         let end = end.next_multiple_of(PAGE).min(size);
+        visit(pos, end)?;
+        pos = end;
+    }
+    Ok(())
+}
+
+// Hash logical nonzero pages with their positions, independent of extent
+// splitting and allocation of zero blocks. Never expand a large sparse hole.
+fn sparse_data(
+    file: &File,
+    size: u64,
+    output: Option<&File>,
+    buf: &mut [u8],
+) -> io::Result<[u8; 32]> {
+    if let Some(out) = output {
+        out.set_len(size)?;
+    }
+    let mut hash = Sha256::new_with_prefix(size.to_le_bytes());
+    data_extents(file, size, |mut pos, end| {
         while pos < end {
             let n = buf.len().min((end - pos) as usize);
             file.read_exact_at(&mut buf[..n], pos)?;
@@ -116,7 +129,8 @@ fn sparse_data(
             }
             pos += n as u64;
         }
-    }
+        Ok(())
+    })?;
     Ok(hash.finalize().into())
 }
 
@@ -144,13 +158,32 @@ fn copy_up(src: &File, dest: &File, size: u64) -> io::Result<()> {
             }
         }
         Err(err) if can_copy_instead(&err) => {
-            // A failed clone can leave extents in holes of the sparse source.
-            dest.set_len(0)?;
-            sparse_data(src, size, Some(dest), &mut vec![0; CHUNK])?;
+            copy_extents(src, dest, size)?;
         }
         Err(err) => return Err(err),
     }
     Ok(())
+}
+
+fn copy_extents(src: &File, dest: &File, size: u64) -> io::Result<()> {
+    if src.metadata()?.len() != size {
+        return Err(invalid("checkpoint size changed"));
+    }
+    // A failed clone can leave extents in holes of the sparse source.
+    dest.set_len(0)?;
+    dest.set_len(size)?;
+    // Restore already verified this immutable inode. Copy data extents
+    // without hashing them again or expanding the holes between them.
+    let mut buf = vec![0; CHUNK];
+    data_extents(src, size, |mut pos, end| {
+        while pos < end {
+            let n = (end - pos).min(buf.len() as u64) as usize;
+            src.read_exact_at(&mut buf[..n], pos)?;
+            dest.write_all_at(&buf[..n], pos)?;
+            pos += n as u64;
+        }
+        Ok(())
+    })
 }
 
 fn can_copy_instead(err: &io::Error) -> bool {
@@ -706,6 +739,28 @@ mod tests {
             can_copy_instead(&io::Error::from_raw_os_error(code)),
             fallback
         );
+    }
+
+    #[rstest::rstest]
+    fn fallback_replaces_partial_clone_and_keeps_holes_zero() -> io::Result<()> {
+        let src = tempfile::tempfile()?;
+        let dest = tempfile::tempfile()?;
+        let end = 4 << 20;
+        src.write_all_at(b"start", 0)?;
+        src.write_all_at(b"end", end)?;
+        dest.write_all_at(b"stale", end / 2)?;
+        dest.set_len(end * 2)?;
+        assert!(copy_extents(&src, &dest, end + 4).is_err());
+        copy_extents(&src, &dest, end + 3)?;
+        assert_eq!(dest.metadata()?.len(), end + 3);
+        let mut buf = [0; 5];
+        dest.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"start");
+        dest.read_exact_at(&mut buf, end / 2)?;
+        assert_eq!(buf, [0; 5]);
+        dest.read_exact_at(&mut buf[..3], end)?;
+        assert_eq!(&buf[..3], b"end");
+        Ok(())
     }
 
     #[rstest::rstest]

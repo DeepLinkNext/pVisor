@@ -142,6 +142,10 @@ impl Replica {
         self.scratch.path().join("tree/upper")
     }
 
+    pub(super) fn shared_objects(&self) -> usize {
+        self.shared.len()
+    }
+
     pub(super) fn apply_batch(
         &mut self,
         end: usize,
