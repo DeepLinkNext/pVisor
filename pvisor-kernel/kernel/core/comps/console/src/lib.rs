@@ -31,6 +31,19 @@ pub trait AnyConsoleDevice: Send + Sync + Any + Debug {
 
 pub const UART_CONSOLE_NAME: &str = "Uart-Console";
 
+static SYSTEM_CONSOLE: Once<&'static str> = Once::new();
+
+/// Records the registered device backing /dev/console after TTY setup.
+/// Only the first selection takes effect.
+pub fn set_system_console(name: &'static str) {
+    SYSTEM_CONSOLE.call_once(|| name);
+}
+
+/// Returns the selected device name, or None during early boot.
+pub fn system_console_name() -> Option<&'static str> {
+    SYSTEM_CONSOLE.get().copied()
+}
+
 pub fn register_device(name: String, device: Arc<dyn AnyConsoleDevice>) {
     COMPONENT
         .get()

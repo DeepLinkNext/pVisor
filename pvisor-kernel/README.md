@@ -213,6 +213,12 @@ The default console is `hvc0`; `console=ttyS0` selects a serial console when
 available. `/dev/console`, `/dev/tty` and PTYs remain available. Graphical VTs,
 framebuffer devices and evdev are not built. An unsupported or unavailable
 console fails initialization.
+
+After the system console is registered, warnings and less severe log records
+go only to that device. Earlier records, errors and more severe messages
+still reach all registered consoles, with early output as the fallback
+when none are registered. The default warning threshold is unchanged.
+
 The guest supervisor can configure the virtio Ethernet device's IPv4 address,
 netmask and on-link default gateway through socket ioctls. These operations
 require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
