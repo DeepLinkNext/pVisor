@@ -42,15 +42,19 @@ impl GuestSignal for str {
 /// Write one bounded frame. Failure may follow a partial write; do not retry it.
 impl<W: Write + ?Sized> GuestFrameWrite for W {
     fn write_frame<T: Serialize>(&mut self, value: &T) -> io::Result<()> {
-        let bytes = serde_json::to_vec(value)?;
-        if bytes.len() > MAX_FRAME {
+        // A separate length write costs a second vsock packet even for Ready.
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut frame, value)?;
+        let len = frame.len() - 4;
+        if len > MAX_FRAME {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "guest control frame exceeds 1 MiB",
             ));
         }
-        self.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        self.write_all(&bytes)
+        frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        self.write_all(&frame)
     }
 }
 
@@ -97,6 +101,42 @@ mod tests {
             assert!(GuestSignal::parse_signal(invalid).is_err(), "{invalid}");
         }
     }
+    #[rstest::rstest]
+    #[case(usize::MAX)]
+    #[case(2)]
+    fn frame_writes_keep_the_wire_format_with_short_writes(#[case] limit: usize) {
+        struct Sink {
+            bytes: Vec<u8>,
+            limit: usize,
+            calls: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                let n = self.limit.min(bytes.len());
+                self.bytes.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink {
+            bytes: Vec::new(),
+            limit,
+            calls: 0,
+        };
+        let ping = Request::Ping {};
+        let body = serde_json::to_vec(&ping).unwrap();
+        sink.write_frame(&ping).unwrap();
+        assert_eq!(sink.calls, (4 + body.len()).div_ceil(limit));
+        assert_eq!(&sink.bytes[..4], &(body.len() as u32).to_be_bytes());
+        assert_eq!(&sink.bytes[4..], body);
+        let calls = sink.calls;
+        assert!(sink.write_frame(&"x".repeat(MAX_FRAME)).is_err());
+        assert_eq!(sink.calls, calls);
+    }
+
     #[test]
     fn frames_reject_oversize_and_unknown_operations() {
         assert!(

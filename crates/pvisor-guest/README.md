@@ -11,7 +11,10 @@ not receive executable commands; command construction and process ownership stay
 inside the guest binary. Default launch records are non-launchable.
 
 `GuestFrameRead` and `GuestFrameWrite` operate on existing synchronous streams.
-Frames retain a four-byte big-endian length and bounded JSON payload. Codec
+Frames retain a four-byte big-endian length and bounded JSON payload. The writer
+serializes into one buffer and checks the payload size before sending any bytes.
+It uses one `write_all` for the complete frame so a short control message can
+travel in one vsock packet. Readers still handle fragmented frames. Codec
 success does not authorize a request: the host-only adapter checks generations,
 request IDs, credits and operation-specific permissions. Partial I/O errors can
 leave a frame incomplete; discard that transport rather than retry uncertain

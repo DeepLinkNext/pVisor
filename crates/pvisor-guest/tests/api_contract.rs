@@ -245,8 +245,11 @@ fn fragmented_and_interrupted_reads_keep_consecutive_frames_separate() {
     assert_eq!(stream.bytes.position() as usize, size);
 }
 
-#[test]
-fn partial_frame_write_propagates_error_without_restarting_or_flushing() {
+#[rstest::rstest]
+#[case::in_header(2)]
+#[case::after_header(4)]
+#[case::in_payload(7)]
+fn partial_frame_write_propagates_error_without_restarting_or_flushing(#[case] budget: usize) {
     struct Budget {
         bytes: Vec<u8>,
         calls: usize,
@@ -267,19 +270,18 @@ fn partial_frame_write_propagates_error_without_restarting_or_flushing() {
             panic!("framing does not own flush")
         }
     }
-    let mut expected = Vec::new();
-    expected.write_frame(&"body").unwrap();
+    let expected = b"\x00\x00\x00\x06\"body\"";
     let mut stream = Budget {
         bytes: Vec::new(),
         calls: 0,
-        remaining: 7,
+        remaining: budget,
     };
     assert_eq!(
         stream.write_frame(&"body").unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
-    assert_eq!(stream.bytes, expected[..7]);
-    assert_eq!(stream.calls, 3);
+    assert_eq!(stream.bytes, expected[..budget]);
+    assert_eq!(stream.calls, 2);
 }
 
 #[test]
