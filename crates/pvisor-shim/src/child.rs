@@ -1033,6 +1033,7 @@ fn vm_runner_main() -> Result<i32> {
         return Err(std::io::Error::last_os_error()).context("unshare(CLONE_NEWNS)");
     }
     mount::make_mounts_private()?;
+    mount::detach_inherited_netns_mounts(pod_netns.as_deref().map(Path::new));
     // Spec mounts (proc/sysfs/...) are guest-kernel business in a VM; only
     // the snapshotter rootfs entries need materializing.
     mount::apply_mounts(&plan.rootfs_mounts, &plan.rootfs)?;
