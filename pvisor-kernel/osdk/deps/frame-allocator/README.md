@@ -11,5 +11,11 @@ drains local buddy pools into the global pool so blocks freed on different CPUs
 can coalesce. A cache refill alone does not trigger this recovery: on refill
 failure, the allocator retries the caller's actual request.
 
+When the free-page reporter enables the WAL fork backlog, freed buddies
+also supply best-effort 256 KiB hints. Only a successful removal under
+the owning pool locks transfers ownership. The sole reporting worker
+releases the report queue lock before touching pools. It checks individual
+local pools and then the global pool for intact blocks.
+
 This crate is part of the [Asterinas](https://github.com/asterinas/asterinas)
 project.

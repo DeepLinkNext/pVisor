@@ -93,8 +93,19 @@ Ordinary boots reserve one block at a time. With `pvisor_wal_fork=1`
 the allocator can hold up to 24 blocks, including producers and the one
 descriptor in flight. Each additional reservation must keep the total
 within one twelfth of the current free estimate. A full queue skips new
-offers. Small free blocks are not reported. Returned blocks are not offered again by
-the return operation. There is no periodic scan or balloon inflation.
+offers. Returning a completed block does not enqueue it again.
+
+WAL fork boots also remember newly coalesced 256 KiB candidates in a fixed
+1,024-slot table. After at least 200 ms without a change in pending buddy
+activity, the reporter checks that no other non-idle task is runnable.
+The ordinary pass reports up to 160 blocks (40 MiB).
+Each pass walks its table at most once. Immediate 2 MiB reports use the
+existing separate queue budget. New candidates or runnable work can end
+a pass early. Without pending work the reporter sleeps without a timer.
+
+Hints may collide or become stale. The reporter must reserve the entire
+aligned block under the owning pool locks before notifying the device.
+The allocator can reuse the block only after descriptor completion.
 The allocator defers the reporter wake to a softirq: waking a task can use
 the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.

@@ -73,6 +73,18 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         (base, order)
     }
 
+    pub(crate) fn try_reserve_at(&mut self, address: Paddr, target: BuddyOrder) -> bool {
+        debug_assert_eq!(address % size_of_order(target), 0);
+        for order in target..MAX_ORDER {
+            let base = address & !(size_of_order(order) - 1);
+            if self.lists[order].contains(base) {
+                self.reserve_chunk_at(base, order, address, target);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn reserve_chunk_at(
         &mut self,
         base: Paddr,
@@ -151,6 +163,23 @@ mod test {
     use super::*;
     use crate::test::MockMemoryRegion;
     use ostd::prelude::ktest;
+
+    #[ktest]
+    fn stale_idle_hint_cannot_reclaim_a_reused_block() {
+        let size = size_of_order(2);
+        let region = MockMemoryRegion::alloc(2 * size);
+        let addr = region.paddr().next_multiple_of(size);
+        let mut pool = BuddySet::<3>::new_empty();
+        pool.insert_chunk(addr, 2);
+        let upper = addr + size / 2;
+        assert!(pool.try_reserve_at(upper, 1));
+        assert_eq!(pool.total_size(), size / 2);
+        assert!(!pool.try_reserve_at(upper, 1));
+        assert!(!pool.try_reserve_at(addr, 2));
+        assert_eq!(pool.alloc_chunk(1), Some(addr));
+        assert!(!pool.try_reserve_at(addr, 1));
+        assert_eq!(pool.total_size(), 0);
+    }
 
     #[ktest]
     fn draining_pools_coalesces_split_buddies() {

@@ -4,7 +4,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use aster_softirq::Taskless;
-use osdk_frame_allocator::free_report::{self, REPORT_BYTES, ReservedBlock};
+use osdk_frame_allocator::free_report::{self, ReservedBlock};
 use ostd::{
     mm::{Daddr, HasDaddr},
     sync::{Mutex, WaitQueue},
@@ -59,7 +59,10 @@ pub fn has_free_page_reporter() -> bool {
 }
 
 /// Runs the sole reporter after scheduler initialization.
-pub fn run_free_page_reporting() {
+///
+/// The selector must wait on the supplied queue and return an exclusively
+/// reserved block. Only one selector may consume allocator reservations.
+pub fn run_free_page_reporting(mut next: impl FnMut(&WaitQueue) -> ReservedBlock) {
     let Some(device) = DEVICE.get() else {
         return;
     };
@@ -78,7 +81,7 @@ pub fn run_free_page_reporting() {
         WAL_FORK.load(Ordering::Relaxed),
     );
     loop {
-        let block = REPORT_READY.wait_until(free_report::take_block);
+        let block = next(&REPORT_READY);
         let token = {
             let mut device = device.lock();
             let queue = &mut device.1;
@@ -103,6 +106,6 @@ impl HasDaddr for ReportBuffer<'_> {
 
 impl DmaBuf for ReportBuffer<'_> {
     fn len(&self) -> usize {
-        REPORT_BYTES
+        self.0.bytes()
     }
 }

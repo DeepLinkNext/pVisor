@@ -226,7 +226,7 @@ fn init_in_first_kthread() {
     crate::thread::init_in_first_kthread();
     #[cfg(target_arch = "x86_64")]
     if aster_virtio::has_free_page_reporter() {
-        ThreadOptions::new(aster_virtio::run_free_page_reporting).spawn();
+        ThreadOptions::new(crate::time::idle::run_free_page_reporting).spawn();
     }
     crate::fs::init_in_first_kthread();
     crate::device::init_in_first_kthread();
