@@ -97,8 +97,11 @@ estimate. A full queue skips new offers. Returning a completed block
 does not enqueue it again.
 
 WAL fork boots remember possible 256 KiB blocks in a fixed 4,096-slot
-table. After at least 200 ms without a change in pending buddy activity,
-the reporter checks that no other non-idle task is runnable. Intact and
+table. At the start of each timed wait the reporter selects 5 ms if it
+finds at least 16 occupied slots, otherwise 200 ms. Hints estimate the
+backlog and may include partially free blocks. After a quiet interval
+with no change in pending buddy activity, the reporter checks that no
+other non-idle task is runnable. Intact and
 split blocks share a budget of 160 blocks (40 MiB) per slice. If that
 budget runs out with slots still unvisited, the worker waits for another
 quiet interval and resumes at the next slot. The 256 KiB scan visits

@@ -26,6 +26,13 @@ leaves both lists unchanged. No global drain or heap allocation is needed.
 A completed reservation returns as one block through the normal deallocation path,
 credits its actual size and bypasses hint generation.
 
+Before each timed wait the worker looks for 16 occupied hint slots.
+These cover 4 MiB of candidate address space, including fragments.
+Finding that many shortens the quiet interval from 200 ms to 5 ms.
+The read-only scan leaves hints and the sweep cursor unchanged.
+Only the worker estimates the backlog, so freeing a block requires
+no extra accounting.
+
 Each coarse slice admits up to 160 successful reservations of 256 KiB.
 If the budget runs out, the worker can resume the unvisited suffix after
 another quiet interval, up to three times. The worker puts failed hints

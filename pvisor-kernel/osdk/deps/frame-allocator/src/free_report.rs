@@ -2,7 +2,10 @@
 
 //! Bounded ownership transfer of free buddy blocks to a page reporter.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use ostd::{
     cpu::PinCurrentCpu,
@@ -178,6 +181,25 @@ pub fn idle_activity() -> usize {
     ACTIVITY.load(Ordering::Acquire)
 }
 
+/// Quiet interval for the reporting worker when a sweep or follow-up is pending.
+/// The hint count is approximate. Recheck activity and idleness after the wait.
+pub fn quiet_interval() -> Duration {
+    interval_for_hints(&HINTS)
+}
+
+fn interval_for_hints(hints: &[AtomicUsize]) -> Duration {
+    // Count distinct candidate regions, not frees of the same hot pages.
+    const BURST: usize = (4 << 20) / IDLE_BYTES;
+    let mut pending = hints
+        .iter()
+        .filter(|slot| slot.load(Ordering::Relaxed) != EMPTY);
+    if pending.nth(BURST - 1).is_some() {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(200)
+    }
+}
+
 /// Single-consumer cursor. Each generation scans the table in
 /// bounded slices, then revisits failed hints once at finer granularity.
 #[derive(Default)]
@@ -325,6 +347,25 @@ impl IdleSweep {
 mod test {
     use super::*;
     use ostd::prelude::ktest;
+
+    #[ktest]
+    fn quiet_interval_tracks_distinct_hints_without_consuming_them() {
+        let hints = [const { AtomicUsize::new(EMPTY) }; 32];
+        let interval = || interval_for_hints(&hints).as_millis();
+        assert_eq!(interval(), 200);
+        for _ in 0..64 {
+            hints[0].store(0, Ordering::Relaxed);
+        }
+        for i in 1..15 {
+            hints[i * 2].store(i * 2 * IDLE_BYTES, Ordering::Relaxed);
+        }
+        assert_eq!(interval(), 200);
+        hints[31].store(31 * IDLE_BYTES, Ordering::Relaxed);
+        assert_eq!(interval(), 5);
+        assert_eq!(interval(), 5);
+        hints[0].store(EMPTY, Ordering::Relaxed);
+        assert_eq!(interval(), 200);
+    }
 
     #[ktest]
     fn idle_continuations_preserve_cursor_and_stop_at_cap() {

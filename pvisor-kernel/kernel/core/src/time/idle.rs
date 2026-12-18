@@ -120,7 +120,6 @@ pub(crate) fn run_free_page_reporting() {
     use crate::time::wait::WaitTimeout;
     use osdk_frame_allocator::free_report::{self, IdleSweep};
 
-    const QUIET: Duration = Duration::from_millis(200);
     let mut sweep = IdleSweep::default();
     let idle = || {
         if crate::sched::nr_queued_and_running() == (0, 1) {
@@ -146,7 +145,9 @@ pub(crate) fn run_free_page_reporting() {
                 }) {
                     return Some(block);
                 }
-            } else if let Ok(block) = ready.wait_until_or_timeout(free_report::take_block, &QUIET) {
+            } else if let Ok(block) =
+                ready.wait_until_or_timeout(free_report::take_block, &free_report::quiet_interval())
+            {
                 return Some(block);
             } else {
                 // Expired waiters stay enqueued until a wake. We are the only consumer.
