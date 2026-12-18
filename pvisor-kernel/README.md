@@ -90,30 +90,31 @@ reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers
 newly coalesced, aligned 2 MiB blocks when at least 8 MiB appears free.
 Ordinary boots reserve one block at a time. With `pvisor_wal_fork=1`
-the allocator can hold up to 24 blocks, including producers and the one
-descriptor in flight. Each additional reservation must keep the total
-within one twelfth of the current free estimate. A full queue skips new
-offers. Returning a completed block does not enqueue it again.
+the allocator can hold up to 24 reservations, including producers and
+all blocks in the one in-flight chain. Each additional immediate offer
+charges 2 MiB per reservation against one twelfth of the current free
+estimate. A full queue skips new offers. Returning a completed block
+does not enqueue it again.
 
-WAL fork boots also remember newly coalesced 256 KiB candidates in a fixed
-1,024-slot table. After at least 200 ms without a change in pending buddy
-activity, the reporter checks that no other non-idle task is runnable.
-The ordinary pass reports up to 160 blocks (40 MiB). On SMP guests,
-a second 1,024-slot table tracks possible splits across local buddy pools.
-If the ordinary pass finishes with split candidates, another 200 ms quiet
-interval permits one extra pass of up to 128 blocks (32 MiB). Each pass
-walks its table at most once. The combined bound is 72 MiB of idle reports
-per cycle. Immediate 2 MiB reports use the existing separate queue budget.
-New candidates or runnable work can end a pass early. Without pending work
-the reporter sleeps without a timer.
+WAL fork boots remember possible 256 KiB blocks in a fixed 4,096-slot
+table. After at least 200 ms without a change in pending buddy activity,
+the reporter checks that no other non-idle task is runnable. Intact and
+split blocks share a budget of 160 blocks (40 MiB) per slice. If that
+budget runs out with slots still unvisited, the worker waits for another
+quiet interval and resumes at the next slot. A generation visits the
+table at most once, in at most four slices (160 MiB). New candidates,
+runnable work, memory pressure or an immediate reservation can interrupt
+the scan. Without pending work the reporter sleeps without a timer.
 
-Hints may collide or become stale. The reporter must reserve the entire
-aligned block under the owning pool locks before notifying the device.
-The split pass tries two CPU-local locks without waiting. It skips busy
-pairs, gaps and blocks requiring more than two pools. The allocator can
-reuse the block only after descriptor completion. Both passes use the
-same queue and freeze protocol. The budget limits reported bytes, not
-the change in host PSS.
+Hints may collide or become stale. The reporter first tries to reserve
+the entire aligned block from one pool. On SMP it can also try two
+CPU-local locks without waiting. It skips busy pairs, gaps and blocks
+requiring more than two pools. Up to eight reserved idle blocks share a
+single virtio request. All remain unavailable to the allocator until
+the device returns the chain. Immediate reports still use a single
+2 MiB descriptor and a separate byte budget. The existing freeze protocol
+covers both kinds of requests. Reported bytes need not equal host PSS
+savings.
 The allocator defers the reporter wake to a softirq: waking a task can use
 the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.

@@ -129,10 +129,13 @@ pub(crate) fn run_free_page_reporting() {
         crate::thread::Thread::yield_now();
         crate::sched::nr_queued_and_running() == (0, 1)
     };
-    aster_virtio::run_free_page_reporting(|ready| {
+    aster_virtio::run_free_page_reporting(|ready, held| {
+        if held != 0 {
+            return sweep.next_block(idle, held);
+        }
         loop {
-            if let Some(block) = free_report::take_block().or_else(|| sweep.next_block(idle)) {
-                return block;
+            if let Some(block) = free_report::take_block().or_else(|| sweep.next_block(idle, 0)) {
+                return Some(block);
             }
             let observed = free_report::idle_activity();
             if observed == 0 && !sweep.needs_follow_up() {
@@ -141,10 +144,10 @@ pub(crate) fn run_free_page_reporting() {
                         .map(Some)
                         .or_else(|| (free_report::idle_activity() != 0).then_some(None))
                 }) {
-                    return block;
+                    return Some(block);
                 }
             } else if let Ok(block) = ready.wait_until_or_timeout(free_report::take_block, &QUIET) {
-                return block;
+                return Some(block);
             } else {
                 // Expired waiters stay enqueued until a wake. We are the only consumer.
                 ready.wake_all();

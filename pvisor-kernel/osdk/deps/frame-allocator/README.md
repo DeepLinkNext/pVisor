@@ -18,14 +18,19 @@ releases the report queue lock before touching pools. It checks individual
 local pools and then the global pool for intact blocks.
 
 On SMP guests, local merges of 16 to 128 KiB also supply possible split
-addresses. After a second quiet interval the worker tries to reserve
-up to 128 aligned 256 KiB blocks spanning two local pools. It acquires
-both locks in CPU order with nonblocking attempts. It first verifies a
-gapless sequence of free buddy heads in those pools, then removes them
-while still holding both locks. Failed validation leaves both lists
-unchanged. No global drain or heap allocation is needed. A completed
-reservation returns as one block through the normal deallocation path,
+addresses in the same 4,096-slot table. If no single pool holds the
+block, the worker tries two local locks in CPU order without waiting.
+It first verifies a gapless sequence of free buddy heads in those pools,
+then removes them while still holding both locks. Failed validation
+leaves both lists unchanged. No global drain or heap allocation is needed.
+A completed reservation returns as one block through the normal deallocation path,
 credits its actual size and bypasses hint generation.
+
+Each quiet interval admits up to 160 successful reservations of 256 KiB.
+If the budget runs out, the worker can resume the unvisited suffix after
+another quiet interval, up to three times. Reservations already held in
+the same chain count against queue and free-space limits. Any unrelated
+reservation gives immediate reports priority.
 
 This crate is part of the [Asterinas](https://github.com/asterinas/asterinas)
 project.

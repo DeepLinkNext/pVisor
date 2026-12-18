@@ -18,7 +18,7 @@ pub(super) const REPORT_ORDER: BuddyOrder = 9;
 pub const REPORT_BYTES: usize = 2 << 20;
 
 // No heap allocation or task wakeups while a pool lock is held. Count
-// producers and the in-flight descriptor as well as queued blocks.
+// producers and in-flight descriptors as well as queued blocks.
 const CAPACITY: usize = 24;
 type Notifier = fn(&irq::DisabledLocalIrqGuard);
 struct Pending {
@@ -42,8 +42,8 @@ static PENDING: SpinLock<Pending, LocalIrqDisabled> = SpinLock::new(Pending {
 ///
 /// `notify` runs on the frame-free path with IRQs disabled and possibly with the
 /// heap locked. It must only queue deferred work, not wake tasks or use the heap.
-/// Use a bounded backlog for bursty frees in live-fork guests. The device
-/// still receives only one descriptor at a time.
+/// Use a bounded backlog for bursty frees in live-fork guests. Only one
+/// descriptor chain is in flight at a time.
 pub fn enable(notify: Notifier, backlog: bool) {
     let mut queue = PENDING.lock();
     assert!(queue.notify.is_none());
@@ -128,11 +128,10 @@ pub fn take_block() -> Option<ReservedBlock> {
 pub(super) const IDLE_ORDER: BuddyOrder = 6;
 const IDLE_BYTES: usize = 4096 << IDLE_ORDER;
 const EMPTY: usize = usize::MAX;
-const SLOTS: usize = 1024;
-const MAX_BLOCKS: usize = 160;
-const MAX_SPLIT_BLOCKS: usize = 128;
-static SPLIT_PENDING: AtomicBool = AtomicBool::new(false);
-static SPLIT_HINTS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(EMPTY) }; SLOTS];
+// One slot per 256 KiB for the first GiB. Larger guests may alias slots.
+const SLOTS: usize = 4096;
+const BLOCKS_PER_SLICE: usize = (40 << 20) / IDLE_BYTES;
+const MAX_SLICES: usize = 4;
 static IDLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 // Collisions lose opportunities only. A hint never confers ownership.
@@ -155,13 +154,10 @@ pub(super) fn remember(addr: Paddr, order: BuddyOrder) {
 }
 
 pub(super) fn remember_split(addr: Paddr) {
-    if !IDLE_ENABLED.load(Ordering::Acquire) || ostd::cpu::num_cpus() < 2 {
-        return;
+    // Pool ownership can change before the sweep. Recheck both cases there.
+    if ostd::cpu::num_cpus() > 1 {
+        remember(addr, 0);
     }
-    let base = addr & !(IDLE_BYTES - 1);
-    SPLIT_HINTS[base / IDLE_BYTES % SLOTS].store(base, Ordering::Relaxed);
-    SPLIT_PENDING.store(true, Ordering::Relaxed);
-    note_candidate();
 }
 
 fn note_candidate() {
@@ -186,26 +182,23 @@ pub fn idle_activity() -> usize {
     ACTIVITY.load(Ordering::Acquire)
 }
 
-/// Single-consumer cursor. Each quiet interval admits at most one table pass.
+/// Single-consumer cursor. Each generation visits at most one table, in
+/// bounded slices separated by fresh quiet intervals.
 #[derive(Default)]
 pub struct IdleSweep {
     cursor: usize,
-    split_cursor: usize,
-    split_pass: bool,
-    follow_up: bool,
     remaining: usize,
     budget: usize,
+    extra: usize,
 }
 
 impl IdleSweep {
-    /// Whether a completed ordinary pass has split candidates to check
-    /// after one more quiet interval. No timer is needed otherwise.
+    /// Only schedule another timer if the byte cap cut the scan short.
     pub fn needs_follow_up(&self) -> bool {
-        self.follow_up && self.remaining == 0
+        self.remaining != 0 && self.budget == 0 && self.extra != 0
     }
 
-    /// Start a pass only if the pending generation is unchanged. Call after
-    /// a quiet interval with no immediate report waiting.
+    /// Called after a quiet interval. New activity supersedes a continuation.
     pub fn begin(&mut self, observed: usize) -> bool {
         if (observed == 0 && !self.needs_follow_up())
             || ACTIVITY
@@ -214,63 +207,94 @@ impl IdleSweep {
         {
             return false;
         }
-        self.remaining = SLOTS;
-        self.split_pass = observed == 0;
-        self.follow_up = !self.split_pass && SPLIT_PENDING.swap(false, Ordering::Relaxed);
-        self.budget = if self.split_pass {
-            MAX_SPLIT_BLOCKS
+        if observed != 0 {
+            self.remaining = SLOTS;
+            self.extra = MAX_SLICES - 1;
         } else {
-            MAX_BLOCKS
-        };
+            self.extra -= 1;
+        }
+        self.budget = BLOCKS_PER_SLICE;
         true
     }
 
-    /// Called only by the reporting thread. The predicate may yield and runs
-    /// outside allocator locks. Stop on pressure or foreground work and retain
-    /// the returned block until the device completes the descriptor.
-    pub fn next_block(&mut self, idle: impl Fn() -> bool) -> Option<ReservedBlock> {
+    /// The sole worker owns all `held` earlier tokens in this chain. The idle
+    /// predicate may yield and must run outside allocator locks.
+    pub fn next_block(&mut self, idle: impl Fn() -> bool, held: usize) -> Option<ReservedBlock> {
         while self.remaining != 0 && self.budget != 0 {
-            let (hints, cursor) = if self.split_pass {
-                (&SPLIT_HINTS, &mut self.split_cursor)
-            } else {
-                (&HINTS, &mut self.cursor)
-            };
-            let slot = &hints[*cursor];
-            *cursor = (*cursor + 1) % SLOTS;
+            let slot = &HINTS[self.cursor];
+            self.cursor = (self.cursor + 1) % SLOTS;
             self.remaining -= 1;
             if slot.load(Ordering::Relaxed) == EMPTY {
                 continue;
             }
             if idle_activity() != 0 || !idle() {
+                self.remaining = 0;
                 break;
             }
             let guard = irq::disable_local();
             {
                 let mut queue = PENDING.lock();
-                if queue.reserved != 0 || super::load_total_free_size() < 4 * REPORT_BYTES {
+                let free = super::load_total_free_size();
+                // Any other reservation belongs to an immediate producer.
+                if queue.reserved != held
+                    || held >= queue.limit
+                    || free < 4 * REPORT_BYTES
+                    || (held + 1) * IDLE_BYTES > free / 12
+                {
+                    self.remaining = 0;
                     break;
                 }
                 queue.reserved += 1;
             }
             // Never acquire a pool while holding the report queue lock.
             let addr = slot.swap(EMPTY, Ordering::Relaxed);
-            let claimed = addr != EMPTY
-                && if self.split_pass {
-                    pools::claim_split(addr)
-                } else {
-                    pools::claim_idle(addr)
-                };
-            if claimed {
+            if addr != EMPTY
+                && (pools::claim_idle(addr)
+                    || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr)))
+            {
                 TOTAL_FREE_SIZE.sub(guard.current_cpu(), IDLE_BYTES);
                 self.budget -= 1;
                 return Some(ReservedBlock(addr, IDLE_BYTES));
             }
             PENDING.lock().reserved -= 1;
         }
-        if self.remaining != 0 && self.budget != 0 {
-            self.follow_up = false;
-        }
-        self.remaining = 0;
         None
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use ostd::prelude::ktest;
+
+    #[ktest]
+    fn idle_continuations_preserve_cursor_and_stop_at_cap() {
+        let mut sweep = IdleSweep::default();
+        assert!(!sweep.begin(0));
+        sweep.remaining = SLOTS;
+        sweep.extra = MAX_SLICES - 1;
+        for slice in 1..MAX_SLICES {
+            // Model a full slice without modifying live allocator state.
+            sweep.remaining -= BLOCKS_PER_SLICE;
+            sweep.cursor += BLOCKS_PER_SLICE;
+            sweep.budget = 0;
+            assert!(sweep.begin(0));
+            assert_eq!(sweep.budget * IDLE_BYTES, 40 << 20);
+            assert_eq!(sweep.cursor, slice * BLOCKS_PER_SLICE);
+            assert_eq!(sweep.remaining, SLOTS - sweep.cursor);
+            assert!(!sweep.needs_follow_up());
+        }
+        sweep.budget = 0;
+        assert!(!sweep.begin(0));
+    }
+
+    #[ktest]
+    fn idle_table_end_never_schedules_an_extra_slice() {
+        let mut sweep = IdleSweep {
+            extra: MAX_SLICES - 1,
+            ..Default::default()
+        };
+        assert!(!sweep.needs_follow_up());
+        assert!(!sweep.begin(0));
     }
 }

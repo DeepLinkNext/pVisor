@@ -9,6 +9,7 @@ use ostd::{
     mm::{Daddr, HasDaddr},
     sync::{Mutex, WaitQueue},
 };
+use smallvec::SmallVec;
 use spin::Once;
 
 use crate::{
@@ -16,6 +17,8 @@ use crate::{
 };
 
 pub(super) const REPORTING: u64 = 1 << 5;
+// Up to 2 MiB of idle blocks per request, with no heap allocation.
+const BATCH: usize = 8;
 const REPORT_QUEUE: u16 = 4;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("pvisor_free_page_reporting", ENABLED);
@@ -40,7 +43,15 @@ pub(super) fn init(mut transport: DeviceTransport, selected: u64) -> Result<(), 
     {
         return Err(VirtioDeviceError::UnsupportedConfig);
     }
-    let queue = VirtQueue::new(REPORT_QUEUE, 1, transport.as_mut())?;
+    let queue = VirtQueue::new(
+        REPORT_QUEUE,
+        if WAL_FORK.load(Ordering::Relaxed) {
+            BATCH as u16
+        } else {
+            1
+        },
+        transport.as_mut(),
+    )?;
     transport.register_queue_callback(
         REPORT_QUEUE,
         Box::new(|_| {
@@ -60,9 +71,9 @@ pub fn has_free_page_reporter() -> bool {
 
 /// Runs the sole reporter after scheduler initialization.
 ///
-/// The selector must wait on the supplied queue and return an exclusively
-/// reserved block. Only one selector may consume allocator reservations.
-pub fn run_free_page_reporting(mut next: impl FnMut(&WaitQueue) -> ReservedBlock) {
+/// The sole selector waits for the first reservation. With blocks already
+/// held, it must return immediately if no further idle block is available.
+pub fn run_free_page_reporting(mut next: impl FnMut(&WaitQueue, usize) -> Option<ReservedBlock>) {
     let Some(device) = DEVICE.get() else {
         return;
     };
@@ -81,30 +92,44 @@ pub fn run_free_page_reporting(mut next: impl FnMut(&WaitQueue) -> ReservedBlock
         WAL_FORK.load(Ordering::Relaxed),
     );
     loop {
-        let block = next(&REPORT_READY);
+        let Some(first) = next(&REPORT_READY, 0) else {
+            continue;
+        };
+        let idle = first.bytes() < free_report::REPORT_BYTES;
+        let mut batch = SmallVec::<[ReportBuffer; BATCH]>::new();
+        batch.push(ReportBuffer(first));
+        while idle && batch.len() < BATCH {
+            let Some(block) = next(&REPORT_READY, batch.len()) else {
+                break;
+            };
+            batch.push(ReportBuffer(block));
+        }
+        let outputs: SmallVec<[&ReportBuffer; BATCH]> = batch.iter().collect();
         let token = {
             let mut device = device.lock();
             let queue = &mut device.1;
-            let token = queue.add_output_bufs(&[&ReportBuffer(&block)]).unwrap();
+            let token = queue.add_output_bufs(&outputs[..]).unwrap();
             queue.notify();
             token
         };
         let returned = COMPLETED.wait_until(|| device.lock().1.pop_used().ok());
         assert_eq!(returned.0, token);
-        drop(block);
+        // Keep every reservation until the entire chain is returned.
+        drop(outputs);
+        drop(batch);
     }
 }
 
-struct ReportBuffer<'a>(&'a ReservedBlock);
+struct ReportBuffer(ReservedBlock);
 
-impl HasDaddr for ReportBuffer<'_> {
+impl HasDaddr for ReportBuffer {
     fn daddr(&self) -> Daddr {
         // pVisor VirtIO-MMIO without ACCESS_PLATFORM uses guest physical addresses.
         self.0.address()
     }
 }
 
-impl DmaBuf for ReportBuffer<'_> {
+impl DmaBuf for ReportBuffer {
     fn len(&self) -> usize {
         self.0.bytes()
     }
