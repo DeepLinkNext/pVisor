@@ -58,11 +58,12 @@ pub(in crate::root_stage) struct Checkpoint {
     file: File,
     index: Index,
     data_len: u64,
+    objects: PathBuf,
     shared: BTreeMap<u64, Arc<SharedFile>>,
 }
 
 pub(super) struct SharedFile {
-    path: PathBuf,
+    pub(super) local: bool,
     pub(super) key: (u64, u64),
     attr: Attr,
     size: u64,
@@ -198,7 +199,8 @@ impl SharedFile {
         let m = path.symlink_metadata()?;
         if !m.is_file()
             || (m.dev(), m.ino()) != self.key
-            || m.mode() & 0o222 != 0
+            || (!self.local && m.mode() & 0o222 != 0)
+            || (self.local && m.mode() & 0o7777 != self.attr.mode)
             || m.len() != self.size
         {
             return Err(invalid("checkpoint object changed"));
@@ -330,7 +332,88 @@ impl Pack {
     }
 }
 
+// One unpublished batch hands off stable links. The worker never opens
+// the published tree, and dropping a failed or cancelled refresh unpins it.
+#[derive(Default)]
+pub(in crate::root_stage) struct Links {
+    dir: Option<tempfile::TempDir>,
+    files: BTreeMap<u64, Arc<SharedFile>>,
+}
+
+impl Links {
+    pub(super) fn contains(&self, id: u64) -> bool {
+        self.files.contains_key(&id)
+    }
+
+    fn pin(&mut self, scratch: &Path, id: u64, path: &Path) -> io::Result<Arc<SharedFile>> {
+        let m = path.symlink_metadata()?;
+        if !m.is_file()
+            || m.len() == 0
+            || m.mode() & 0o400 == 0
+            || guest_stat::read_named(path, c"user.pvisor.virtual_node")?.is_some()
+        {
+            return Err(invalid("not a shareable data file"));
+        }
+        let pin = Arc::new(SharedFile {
+            local: true,
+            key: (m.dev(), m.ino()),
+            attr: Attr::read(path, &m)?,
+            size: m.len(),
+        });
+        if self.dir.is_none() {
+            self.dir = Some(tempfile::tempdir_in(scratch)?);
+        }
+        let link = self.dir.as_ref().unwrap().path().join(id.to_string());
+        fs::hard_link(path, &link)?;
+        pin.check(&link)?;
+        self.files.insert(id, Arc::clone(&pin));
+        Ok(pin)
+    }
+}
+
 impl Replica {
+    pub(in crate::root_stage) fn pin_versions(&mut self, ids: BTreeSet<u64>) -> Links {
+        let mut links = Links::default();
+        for id in ids {
+            let Some(path) = self.stage.tree.file_path(id) else {
+                continue;
+            };
+            // A missing name, restricted directory or link limit just leaves
+            // this object on the normal replay path.
+            if let Ok(pin) = links.pin(self.scratch.path(), id, &path) {
+                self.shared.insert(id, pin);
+            }
+        }
+        links
+    }
+
+    pub(super) fn install_versions(
+        &mut self,
+        links: &Links,
+        changes: &mut Changes,
+    ) -> io::Result<()> {
+        let Some(dir) = &links.dir else { return Ok(()) };
+        for (&id, pin) in &links.files {
+            let src = dir.path().join(id.to_string());
+            pin.check(&src)?;
+            let names = self
+                .stage
+                .tree
+                .names
+                .get(&id)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| invalid("missing WAL version target"))?;
+            for (parent, name) in names {
+                self.open_dir(*parent, changes)?;
+                let path = child(&self.stage.tree.directories[parent], name)?;
+                fs::remove_file(&path)?;
+                fs::hard_link(&src, &path)?;
+            }
+            self.shared.insert(id, Arc::clone(pin));
+        }
+        Ok(())
+    }
+
     // Only an unpublished candidate is edited. A failure drops the candidate
     // before exchange, so no partial alias group can become visible.
     pub(super) fn make_private(&mut self, object: u64, changes: &mut Changes) -> io::Result<()> {
@@ -350,6 +433,15 @@ impl Replica {
             let path = child(&self.stage.tree.directories[dir], name)?;
             pin.check(&path)?;
             paths.push(path);
+        }
+        // After the other tree has detached, the retired inode may already
+        // be private. Never take this shortcut for an immutable checkpoint.
+        if pin.local
+            && Arc::strong_count(pin) == 1
+            && paths[0].symlink_metadata()?.nlink() == paths.len() as u64
+        {
+            self.shared.remove(&object);
+            return Ok(());
         }
         let tmp = tempfile::NamedTempFile::new_in(self.scratch.path())?;
         let data = open_data(&paths[0])?;
@@ -571,15 +663,15 @@ impl Checkpoint {
             let data = open_data(&path)?;
             let m = data.metadata()?;
             let pin = SharedFile {
-                path,
+                local: false,
                 key: (m.dev(), m.ino()),
                 attr: attr.clone(),
                 size: *size,
             };
-            pin.check(&pin.path)?;
+            pin.check(&path)?;
             if times(&m)[1] != attr.times[1]
-                || guest_stat::read(&pin.path)? != attr.owner
-                || guest_stat::read_named(&pin.path, c"user.pvisor.virtual_node")?.is_some()
+                || guest_stat::read(&path)? != attr.owner
+                || guest_stat::read_named(&path, c"user.pvisor.virtual_node")?.is_some()
                 || sparse_data(&data, *size, None, &mut buf)? != *digest
                 || shared.insert(*object, Arc::new(pin)).is_some()
             {
@@ -588,6 +680,7 @@ impl Checkpoint {
         }
         Ok(Self {
             mapped_digest,
+            objects: root.join("objects"),
             shared,
             file,
             index,
@@ -630,7 +723,7 @@ impl Checkpoint {
             match leaf {
                 Leaf::Shared { object, .. } => {
                     let pin = &self.shared[object];
-                    fs::hard_link(&pin.path, &path)?;
+                    fs::hard_link(self.objects.join(object.to_string()), &path)?;
                     pin.check(&path)?;
                 }
                 Leaf::File {

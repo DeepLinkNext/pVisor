@@ -5,7 +5,7 @@ mod model;
 include!("root_stage/replay.rs");
 #[path = "root_stage/batch.rs"]
 mod batch;
-use batch::Replica;
+use batch::{Replica, Versions};
 use std::{
     os::fd::AsRawFd,
     sync::{Arc, mpsc},
@@ -266,7 +266,14 @@ impl RootStage {
                 None => Replica::new(&self.template),
             }
             .and_then(|mut base| {
-                base.apply_batch(through, through, &last.mapped, window, &self.template)?;
+                base.apply_batch(
+                    through,
+                    through,
+                    &last.mapped,
+                    window,
+                    &self.template,
+                    Versions::None,
+                )?;
                 Ok(base)
             });
             match updated {
@@ -326,18 +333,28 @@ impl RootStage {
         let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
         let shared = candidate.shared_objects();
+        let mut ids = BTreeSet::new();
+        let versions =
+            if checkpoint.is_some() && candidate.end == accepted_end && last.active.is_some() {
+                Versions::Capture(&mut ids)
+            } else {
+                Versions::None
+            };
         let old_len = mapped.len();
         mapped.resize(size, 0);
         let result = window
             .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
-            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window, &self.template))
-            .and_then(|()| exchange(&candidate.upper(), &self.target));
-        if let Err(err) = result {
-            mapped.truncate(old_len);
-            return Err(err);
-        }
+            .and_then(|()| {
+                candidate.apply_batch(end, accepted_end, mapped, window, &self.template, versions)
+            })
+            .and_then(|()| {
+                let detached = candidate.shared_objects() < shared;
+                let links = candidate.pin_versions(ids);
+                exchange(&candidate.upper(), &self.target)?;
+                Ok((detached, links))
+            });
+        let (detached, links) = result.inspect_err(|_| mapped.truncate(old_len))?;
         last.end = end;
-        let detached = candidate.shared_objects() < shared;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
         // A restored VM can defer its second private tree until its first mutation.
@@ -355,7 +372,14 @@ impl RootStage {
                 }
                 None => Replica::new(&template)?,
             };
-            spare.apply_batch(end, end, &mapped, &window, &template)?;
+            spare.apply_batch(
+                end,
+                end,
+                &mapped,
+                &window,
+                &template,
+                Versions::Refresh(&links),
+            )?;
             Ok(spare)
         };
         let start_refresh = || match spawn_refresh(refresh) {
@@ -957,7 +981,13 @@ mod tests {
             assert!(path.metadata()?.blocks() * 512 < 1 << 20);
             assert_eq!(fs::read(source.target.join("alias"))?[0], 0);
             let mut state = child.cursor.lock().unwrap();
-            drop(state.wait_for_spare(REFRESH_TIMEOUT)?);
+            let spare = state.wait_for_spare(REFRESH_TIMEOUT)?.unwrap();
+            let other = spare.upper().join("alias");
+            assert_eq!(fs::read(&other)?[0], byte);
+            if byte == b'x' {
+                assert_eq!(path.metadata()?.ino(), other.metadata()?.ino());
+                assert_eq!(path.metadata()?.nlink(), 4);
+            }
         }
         assert!(
             child.template.replay_bytes.load(Ordering::Relaxed) <= 4 * (writer.bytes().len() - cut)
@@ -1693,7 +1723,7 @@ mod tests {
                 .unwrap();
             let bytes = writer.bytes();
             let mut read = 0;
-            replica.advance(bytes.len(), 0, |buf, offset| {
+            replica.advance(bytes.len(), 0, Versions::None, |buf, offset| {
                 assert_eq!(offset, start + read);
                 buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
                 read += buf.len();

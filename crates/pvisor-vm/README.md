@@ -99,15 +99,30 @@ the unpublished replica creates a private inode, restores attributes and
 relinks all current aliases together. Linux tries FICLONE at this point so
 unchanged extents stay shared. Unsupported ioctls, incompatible geometry
 and cross-device clone failures fall back to copying data extents without
-rehashing the verified object. Dense files still need a full copy for each
-modified replica on filesystems without clone support. Permission, quota,
-space and I/O failures abort the candidate before exchange. The published
-tree and refresh spare detach independently. When a batch releases a
-checkpoint pin, the spare starts refreshing after the volume sync attempt
-so the foreground barrier does not also flush a second copy. The next
-publication still waits for its spare. A failed sync leaves the published
-cursor ahead of the synced cursor and can be retried without another
-exchange. Recovery replicas retain links to unchanged objects.
+rehashing the verified object. Dense files still need a full copy on
+filesystems without clone support. A failed copy aborts the candidate before
+exchange.
+
+In a restored VM, the candidate pins the first data copy of a checkpoint
+file and newly created nonempty regular files before exchange. The spare
+consumes every frame and replays namespace operations, but replaces writes
+and truncates for pinned files with links to the completed versions. A
+temporary link keeps each source available without reopening the published
+tree. Unreadable files, unavailable links and rebuilt candidates behind
+the accepted cursor use normal replay.
+
+These links are local to the VM. A later mutation detaches all aliases in
+the candidate before changing bytes or metadata. Once the retired replica
+owns the last links, it can update in place. Further writes alternate
+between private inodes to avoid repeated whole-file copies on ext4.
+Ordinary WAL publications without a restore checkpoint keep independent
+replicas.
+
+When a batch releases a pin, the spare starts refreshing after the volume
+sync attempt. The next publication still waits for its spare. A failed
+sync leaves the published cursor ahead of the synced cursor and can be
+retried without another exchange. Recovery replicas retain links to
+unchanged objects.
 The second private tree is deferred until a mutation or reclaim
 needs it. Replacement replicas also start at the checkpoint cursor.
 Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,

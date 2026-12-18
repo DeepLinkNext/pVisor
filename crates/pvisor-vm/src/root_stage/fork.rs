@@ -135,7 +135,14 @@ impl RootStage {
         if last.ready.is_none() {
             let mut spare = Replica::new(&self.template)?;
             if end > 0 {
-                spare.apply_batch(end, end, &last.mapped, window, &self.template)?;
+                spare.apply_batch(
+                    end,
+                    end,
+                    &last.mapped,
+                    window,
+                    &self.template,
+                    Versions::None,
+                )?;
             }
             last.ready = Some(spare);
         }

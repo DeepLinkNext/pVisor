@@ -8,6 +8,12 @@ mod checkpoint;
 mod shared_checkpoint;
 pub(super) use shared_checkpoint::Checkpoint;
 
+pub(super) enum Versions<'a> {
+    None,
+    Capture(&'a mut BTreeSet<u64>),
+    Refresh(&'a shared_checkpoint::Links),
+}
+
 const MAX_REPLAY_FILES: usize = 8;
 const MAX_WRITE_BYTES: usize = 64 * 1024;
 const _: () = assert!(model::CHUNK_BYTES <= MAX_WRITE_BYTES);
@@ -153,6 +159,7 @@ impl Replica {
         mapped: &[u8],
         window: &File,
         root: &ReplicaTemplate,
+        versions: Versions<'_>,
     ) -> io::Result<()> {
         if let Some(checkpoint) = root.checkpoint.get() {
             if self.end < checkpoint.end() || end < self.end {
@@ -163,7 +170,7 @@ impl Replica {
             }
         }
         let count = cfg!(test) || crate::startup_profile::enabled();
-        self.advance(end, accepted_end, |buf, offset| {
+        self.advance(end, accepted_end, versions, |buf, offset| {
             if count {
                 root.replay_bytes
                     .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
@@ -180,6 +187,7 @@ impl Replica {
         &mut self,
         end: usize,
         accepted_end: usize,
+        mut versions: Versions<'_>,
         read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut changes = Changes::default();
@@ -202,10 +210,34 @@ impl Replica {
                 .drain_records()
                 .next()
                 .ok_or_else(|| invalid("missing WAL record"))?;
+            // Both views consume every frame. Only the spare's physical
+            // writes can be replaced by the final inode from this batch.
+            match (&mut versions, record.operation()) {
+                (Versions::Capture(ids), Operation::Create { .. }) => {
+                    if let Outcome::Created(id) = record.result() {
+                        ids.insert(id);
+                    }
+                }
+                (
+                    Versions::Capture(ids),
+                    Operation::Write { object, .. } | Operation::Resize { object, .. },
+                ) => {
+                    // First copy-up only. Repeatedly edited files should not
+                    // require another full ext4 copy for every small write.
+                    if self.shared.get(object).is_some_and(|pin| !pin.local) {
+                        ids.insert(*object);
+                    }
+                }
+                (
+                    Versions::Refresh(links),
+                    Operation::Write { object, .. } | Operation::Resize { object, .. },
+                ) if links.contains(*object) => return Ok(()),
+                _ => {}
+            }
             self.apply(&record, &mut changes)
         })?;
         changes.flush_writes()?;
-        self.finish(changes)?;
+        self.finish(changes, versions)?;
         self.end = end;
         Ok(())
     }
@@ -524,7 +556,7 @@ impl Replica {
         Ok(())
     }
 
-    fn finish(&mut self, mut changes: Changes) -> io::Result<()> {
+    fn finish(&mut self, mut changes: Changes, versions: Versions<'_>) -> io::Result<()> {
         let upper = self.upper();
         let tree = &self.stage.tree;
         if tree.directories.get(&2) != Some(&upper)
@@ -567,6 +599,10 @@ impl Replica {
             self.open_object(object, &mut changes)?;
             tree.finish_owner(object)?;
         }
+        if let Versions::Refresh(links) = versions {
+            self.install_versions(links, &mut changes)?;
+        }
+        let tree = &self.stage.tree;
         let mut dirs: Vec<_> = changes
             .dirs
             .into_iter()
@@ -641,7 +677,7 @@ mod tests {
         let template = &root.template;
         let mut parent = Replica::new(template)?;
         let advance = |replica: &mut Replica, bytes: &[u8]| {
-            replica.advance(bytes.len(), 0, |buf, at| {
+            replica.advance(bytes.len(), 0, Versions::None, |buf, at| {
                 buf.copy_from_slice(&bytes[at..at + buf.len()]);
                 Ok(())
             })
@@ -720,6 +756,81 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::write(Operation::Write {object: 3, offset: 0, data: vec![b'x']})]
+    #[case::resize(Operation::Resize {object: 3, size: 1})]
+    #[case::chmod(Operation::Chmod {object: 3, mode: 0o600})]
+    #[case::owner(Operation::SetAttrs {object: 3, uid: 11, gid: 12, mode: 0o644})]
+    #[case::time(Operation::SetTimes {object: 3, atime: Duration::from_secs(1), mtime: Duration::from_secs(2)})]
+    fn spare_detaches_local_versions_before_mutation(
+        #[case] mutation: Operation,
+    ) -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut active = Replica::new(&root.template)?;
+        let mut spare = Replica::new(&root.template)?;
+        let replay = |replica: &mut Replica, bytes: &[u8], versions: Versions<'_>| {
+            replica.advance(bytes.len(), 0, versions, |buf, at| {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                Ok(())
+            })
+        };
+        for op in [
+            Operation::Create {
+                directory: 2,
+                name: b"seed".to_vec(),
+                mode: 0o640,
+                owner: Some((1, 2)),
+            },
+            Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"abcd".to_vec(),
+            },
+            Operation::Resize { object: 3, size: 3 },
+            Operation::Link {
+                directory: 2,
+                name: b"link".to_vec(),
+                object: 3,
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let mut ids = BTreeSet::new();
+        replay(&mut active, writer.bytes(), Versions::Capture(&mut ids))?;
+        let links = active.pin_versions(ids);
+        replay(&mut spare, writer.bytes(), Versions::Refresh(&links))?;
+        drop(links);
+        let old = active.upper().join("seed");
+        let alias = spare.upper().join("link");
+        let original = old.metadata()?;
+        let owner = guest_stat::read(&old)?;
+        assert_eq!(original.nlink(), 4);
+        assert_eq!(alias.metadata()?.ino(), original.ino());
+        assert_eq!(fs::read(&alias)?, b"abc");
+
+        writer.commit(mutation).unwrap();
+        let mut ids = BTreeSet::new();
+        replay(&mut spare, writer.bytes(), Versions::Capture(&mut ids))?;
+        assert!(ids.is_empty());
+        assert_ne!(alias.metadata()?.ino(), original.ino());
+        assert_eq!(
+            alias.metadata()?.ino(),
+            spare.upper().join("seed").metadata()?.ino()
+        );
+        assert_eq!(fs::read(&old)?, b"abc");
+        assert_eq!(old.metadata()?.mode(), original.mode());
+        assert_eq!(old.metadata()?.mtime(), original.mtime());
+        assert_eq!(guest_stat::read(&old)?, owner);
+
+        // The retired replica can update its last references in place.
+        replay(&mut active, writer.bytes(), Versions::None)?;
+        assert_eq!(old.metadata()?.ino(), original.ino());
+        assert_eq!(fs::read(&old)?, fs::read(&alias)?);
+        assert_eq!(old.metadata()?.mode(), alias.metadata()?.mode());
+        assert_eq!(guest_stat::read(&old)?, guest_stat::read(&alias)?);
+        Ok(())
+    }
+
+    #[rstest::rstest]
     fn replay_flushes_before_resize_and_explicit_times() -> io::Result<()> {
         let (_temp, root, mut writer) = super::super::tests::fixture()?;
         let mut replica = Replica::new(&root.template)?;
@@ -750,7 +861,7 @@ mod tests {
             writer.commit(op).unwrap();
         }
         let bytes = writer.bytes();
-        replica.advance(bytes.len(), 0, |buf, offset| {
+        replica.advance(bytes.len(), 0, Versions::None, |buf, offset| {
             buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
             Ok(())
         })?;
@@ -885,7 +996,7 @@ mod tests {
                 writer.commit(op).unwrap();
             }
             let bytes = writer.bytes();
-            replica.advance(bytes.len(), 0, |buf, offset| {
+            replica.advance(bytes.len(), 0, Versions::None, |buf, offset| {
                 buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
                 Ok(())
             })
