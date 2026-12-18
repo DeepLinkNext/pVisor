@@ -134,11 +134,30 @@ between private inodes to avoid repeated whole-file copies on ext4.
 Ordinary WAL publications without a restore checkpoint keep independent
 replicas.
 
-When a batch releases a pin, the spare starts refreshing after the volume
-sync attempt. The next publication still waits for its spare. A failed
-sync leaves the published cursor ahead of the synced cursor and can be
-retried without another exchange. Recovery replicas retain links to
-unchanged objects.
+The default Linux root WAL barrier uses `syncfs` on the host filesystem.
+On a shared volume it can wait for unrelated writes. To test a narrower
+barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
+a fork-enabled VM. This experiment targets ext4. XFS keeps the
+volume barrier. Each replica first scans its entire upper. Later
+publications include directories changed during spare refresh and
+foreground replay. Before exchange the host fsyncs regular files directly
+in these directories and then the directories, deepest first. After
+exchange it fsyncs both parent directories.
+Private overlay work stays outside the published tree. Moving a subtree
+into the upper adds all its directories to the next flush.
+
+Unsupported filesystems, symlinks, special files, inaccessible entries
+and scans exceeding 4096 directories or 4096 entries use the volume
+barrier. File or directory sync errors fail the request. A pre-exchange
+failure discards the candidate. After exchange, a retry uses the volume
+barrier before advancing the synced cursor. The opt-in mode does not
+provide crash recovery for live snapshots or cover unrelated host writes.
+
+When a batch releases a pin or uses a tree barrier, the spare starts
+refreshing after the barrier attempt. The next publication still waits for
+its spare. A failed post-exchange sync leaves the published cursor ahead
+of the synced cursor and can be retried without another exchange.
+Recovery replicas retain links to unchanged objects.
 The second private tree is deferred until a mutation or reclaim
 needs it. Replacement replicas also start at the checkpoint cursor.
 Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,

@@ -87,6 +87,7 @@ impl Replica {
         }
         result.and(restore)?;
         Ok(Self {
+            dirty_dirs: None,
             shared: self.shared.clone(),
             scratch,
             stage,

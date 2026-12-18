@@ -5,6 +5,8 @@ mod model;
 include!("root_stage/replay.rs");
 #[path = "root_stage/batch.rs"]
 mod batch;
+#[path = "root_stage/tree_sync.rs"]
+mod tree_sync;
 use batch::{Replica, Versions};
 use std::{
     os::fd::AsRawFd,
@@ -108,6 +110,7 @@ struct ReplicaTemplate {
 }
 
 pub(crate) struct RootStage {
+    tree_sync: bool,
     image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
@@ -130,6 +133,9 @@ impl RootStage {
         fork_root: Option<PathBuf>,
     ) -> Self {
         Self {
+            tree_sync: cfg!(target_os = "linux")
+                && fork_root.is_some()
+                && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
             image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,
@@ -227,7 +233,10 @@ impl RootStage {
             .ok_or_else(|| invalid("root WAL target has no parent"))?;
         let volume = File::open(parent)?;
         if last.end != end {
-            self.publish(&mut last, window, end, || barrier(&volume))?;
+            self.publish(&mut last, window, end, |slot| match slot {
+                Some(slot) => tree_sync::finish(&slot, &volume, File::sync_all),
+                None => barrier(&volume),
+            })?;
         } else {
             barrier(&volume)?;
         }
@@ -313,7 +322,7 @@ impl RootStage {
         last: &mut Publication,
         window: &Arc<File>,
         end: usize,
-        barrier: impl FnOnce() -> io::Result<()>,
+        barrier: impl FnOnce(Option<File>) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
@@ -350,10 +359,20 @@ impl RootStage {
             .and_then(|()| {
                 let detached = candidate.shared_objects() < shared;
                 let links = candidate.pin_versions(ids);
+                // A checkpoint-only restore inherits the source cursor. Failed
+                // publications must retry with the full volume barrier.
+                let slot = if self.tree_sync
+                    && self.synced() == accepted_end as u64
+                    && !(last.active.is_none() && checkpoint.is_some_and(|c| c.end() == end))
+                {
+                    tree_sync::prepare(&mut candidate)?
+                } else {
+                    None
+                };
                 exchange(&candidate.upper(), &self.target)?;
-                Ok((detached, links))
+                Ok((detached, links, slot))
             });
-        let (detached, links) = result.inspect_err(|_| mapped.truncate(old_len))?;
+        let (detached, links, slot) = result.inspect_err(|_| mapped.truncate(old_len))?;
         last.end = end;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
@@ -392,13 +411,13 @@ impl RootStage {
         // A volume-wide sync can pick up a second whole-file copy. Keep
         // the spare out of that barrier when checkpoint pins were dropped.
         // Even on sync failure the exchanged tree remains the accepted one.
-        if detached {
-            let result = barrier();
+        if detached || slot.is_some() {
+            let result = barrier(slot);
             start_refresh();
             result
         } else {
             start_refresh();
-            barrier()
+            barrier(None)
         }
     }
 }
@@ -1047,6 +1066,60 @@ mod tests {
         let attrs = root.target.join("new").metadata()?;
         assert_eq!((attrs.atime(), attrs.atime_nsec()), (123, 456));
         assert_eq!((attrs.mtime(), attrs.mtime_nsec()), (789, 123));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn tree_sync_tracks_moved_subtrees_across_spare_refresh() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let apply = |replica: &mut Replica, bytes: &[u8]| {
+            replica.advance(bytes.len(), replica.end, Versions::None, |buf, pos| {
+                buf.copy_from_slice(&bytes[pos..pos + buf.len()]);
+                Ok(())
+            })
+        };
+        let mkdir = |directory, name: &[u8]| Operation::Mkdir {
+            directory,
+            name: name.to_vec(),
+            mode: 0o755,
+            owner: None,
+        };
+        writer.commit(mkdir(3, b"pending")).unwrap();
+        writer.commit(mkdir(4, b"nested")).unwrap();
+        writer
+            .commit(Operation::Whiteout {
+                directory: 3,
+                name: b"temp".to_vec(),
+            })
+            .unwrap();
+        apply(&mut replica, writer.bytes())?;
+        assert_eq!(
+            replica.sync_dirs().cloned().collect::<Vec<_>>(),
+            [replica.upper()]
+        );
+        replica.dirty_dirs = Some(BTreeSet::new());
+        writer
+            .commit(Operation::Rename {
+                from_directory: 3,
+                from: b"pending".to_vec(),
+                to_directory: 2,
+                to: b"visible".to_vec(),
+                replace: false,
+                whiteout: None,
+            })
+            .unwrap();
+        apply(&mut replica, writer.bytes())?;
+        writer.commit(mkdir(2, b"other")).unwrap();
+        apply(&mut replica, writer.bytes())?;
+        let dirs = replica.sync_dirs().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(
+            dirs,
+            ["", "visible", "visible/nested", "other"]
+                .map(|p| replica.upper().join(p))
+                .into_iter()
+                .collect()
+        );
         Ok(())
     }
 

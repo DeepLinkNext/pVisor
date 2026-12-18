@@ -48,6 +48,8 @@ impl ReplayFile {
 }
 
 pub(super) struct Replica {
+    // None until this replica has completed its first full tree flush.
+    pub(super) dirty_dirs: Option<BTreeSet<u64>>,
     shared: BTreeMap<u64, Arc<shared_checkpoint::SharedFile>>,
     scratch: tempfile::TempDir,
     stage: Stage,
@@ -133,6 +135,7 @@ impl Replica {
             })
             .collect();
         Ok(Self {
+            dirty_dirs: None,
             scratch,
             stage,
             shared: Default::default(),
@@ -142,6 +145,24 @@ impl Replica {
             opaque_markers: Default::default(),
             reserved,
         })
+    }
+
+    pub(super) fn sync_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        // Only upper is exchanged. moved() visits every descendant when
+        // a directory crosses from private overlay work into upper.
+        let upper = self.upper();
+        self.stage
+            .tree
+            .directories
+            .iter()
+            .filter_map(move |(id, path)| {
+                (path.starts_with(&upper)
+                    && self
+                        .dirty_dirs
+                        .as_ref()
+                        .is_none_or(|dirty| dirty.contains(id)))
+                .then_some(path)
+            })
     }
 
     pub(super) fn upper(&self) -> PathBuf {
@@ -352,7 +373,22 @@ impl Replica {
             | Resize { object, .. }
             | Chmod { object, .. }
             | SetAttrs { object, .. }
-            | SetTimes { object, .. } => self.make_private(*object, changes)?,
+            | SetTimes { object, .. } => {
+                // The descriptor used for a write may refer to a work alias
+                // even though the same inode is visible through upper.
+                if let Some(dirty) = &mut self.dirty_dirs {
+                    if let Some(names) = self
+                        .stage
+                        .tree
+                        .names
+                        .get(object)
+                        .filter(|names| names.len() > 1)
+                    {
+                        dirty.extend(names.iter().map(|(dir, _)| *dir));
+                    }
+                }
+                self.make_private(*object, changes)?;
+            }
             _ => {}
         }
         if let Write {
@@ -603,6 +639,13 @@ impl Replica {
             self.install_versions(links, &mut changes)?;
         }
         let tree = &self.stage.tree;
+        // Include refresh work when the spare becomes the next candidate.
+        if let Some(dirty) = &mut self.dirty_dirs {
+            dirty.extend(&changes.dirs);
+            if dirty.len() > MAX_ENTRIES {
+                self.dirty_dirs = None;
+            }
+        }
         let mut dirs: Vec<_> = changes
             .dirs
             .into_iter()

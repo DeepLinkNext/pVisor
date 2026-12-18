@@ -797,6 +797,7 @@ impl Checkpoint {
             whiteouts: index.whiteouts.clone(),
         };
         Ok(Replica {
+            dirty_dirs: None,
             shared: self.shared.clone(),
             scratch,
             stage: Stage {
