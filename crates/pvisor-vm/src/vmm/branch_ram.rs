@@ -44,6 +44,27 @@ pub(crate) fn validate_delta(delta: &File, base: &File) -> io::Result<()> {
     Ok(())
 }
 
+// Only remove the live device mapping from the ownership view. The guest
+// keeps the window, and BranchRam still validates every remaining region.
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub(super) fn without_wal_window(
+    memory: &GuestMemoryMmap,
+    gpa: u64,
+    wal: &File,
+) -> Result<GuestMemoryMmap, String> {
+    let (ordinary, window) = memory
+        .remove_region(vm_memory::GuestAddress(gpa), super::ram::WAL_WINDOW_SIZE as u64)
+        .map_err(|e| format!("missing WAL window: {e:?}"))?;
+    if window.flags() & libc::MAP_SHARED == 0
+        || !window.file_offset().is_some_and(|offset| {
+            offset.start() == 0 && std::ptr::eq(offset.file(), wal)
+        })
+    {
+        return Err("expected the shared root WAL window".into());
+    }
+    Ok(ordinary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +123,52 @@ mod tests {
         let mut bytes = vec![0; 16384];
         memory.read_slice(&mut bytes, GuestAddress(0)).unwrap();
         bytes
+    }
+
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    #[rstest::rstest]
+    #[case::low(false, 1 << 32)]
+    #[case::relocated(true, 10 << 30)]
+    fn wal_window_stays_live_outside_the_delta(#[case] compact: bool, #[case] gpa: u64) {
+        use crate::vmm::ram;
+        let input = restore(compact);
+        let base = input.map_ram(&[(GuestAddress(0), 16384)]).unwrap();
+        let window = Arc::new(ram::root_wal_window().unwrap());
+        use vm_memory::{FileOffset, GuestRegionMmap, mmap::MmapRegionBuilder};
+        let region = MmapRegionBuilder::new(ram::WAL_WINDOW_SIZE)
+            .with_file_offset(FileOffset::from_arc(window.clone(), 0))
+            .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+            .with_mmap_flags(libc::MAP_SHARED)
+            .build()
+            .unwrap();
+        let region = GuestRegionMmap::new(region, GuestAddress(gpa)).unwrap();
+        let memory = base.insert_region(Arc::new(region)).unwrap();
+        let delta = Arc::new(tempfile::tempfile().unwrap());
+        assert!(BranchRam::new(&memory, &input, delta.clone()).is_err());
+        assert!(without_wal_window(&memory, gpa + 4096, &window).is_err());
+        let other = ram::root_wal_window().unwrap();
+        assert!(without_wal_window(&memory, gpa, &other).is_err());
+        let ordinary = without_wal_window(&memory, gpa, &window).unwrap();
+        let mut owner = BranchRam::new(&ordinary, &input, delta.clone()).unwrap();
+        drop(ordinary);
+        let host = memory.get_host_address(GuestAddress(gpa)).unwrap();
+        assert!(!owner.private_candidate(host as u64).unwrap());
+        for value in [0x61u8, 0x62] {
+            memory.write_slice(&[value], GuestAddress(8192)).unwrap();
+            memory.write_slice(&[value], GuestAddress(gpa)).unwrap();
+            // No other user of these mappings is running.
+            let report = unsafe { owner.offload() }.unwrap();
+            assert!((4096..=16384).contains(&report.resident_before));
+            assert_eq!(report.resident_after, Some(0));
+            assert_eq!(bytes(&memory)[8192], value);
+            assert_eq!(delta.metadata().unwrap().len(), 16384);
+            let mut seen = [0];
+            window.read_exact_at(&mut seen, 0).unwrap();
+            assert_eq!(seen, [value]);
+            window.write_all_at(&[value + 1], 0).unwrap();
+            memory.read_slice(&mut seen, GuestAddress(gpa)).unwrap();
+            assert_eq!(seen, [value + 1]);
+        }
     }
 
     #[test]
