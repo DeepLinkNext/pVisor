@@ -12,7 +12,7 @@ fn supported(dir: &File) -> io::Result<bool> {
     let magic = unsafe { stat.assume_init() }.f_type;
     // Serial file fsyncs on loop-backed XFS can exhaust the guest's
     // commit deadline. Keep other filesystems on the original barrier.
-    Ok(magic == libc::EXT4_SUPER_MAGIC)
+    Ok(i128::from(magic) == i128::from(libc::EXT4_SUPER_MAGIC))
 }
 
 #[cfg(not(target_os = "linux"))]
