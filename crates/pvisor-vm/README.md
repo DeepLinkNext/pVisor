@@ -2499,6 +2499,16 @@ The backing-byte counters include these copied pages. If the limits cannot be
 met, offload fails before writing new pages. On transition failure the runner
 must terminate.
 
+When a restore includes a root WAL window, the branch excludes only that
+shared mapping from delta ownership, pool eligibility and residency accounting.
+The live device keeps its mapping. The VMM verifies the address, length, file
+identity and offset before validating the remaining regions against the snapshot.
+This does not enable Rust native live fork in the CLI.
+
+Branch offload counts present page-table entries across the restored RAM ranges
+before and after reclaim. This includes compact restores and pages remapped to
+the pool or delta. Shared pages count towards each branch's residency, so the
+drop in resident bytes can exceed physical memory freed on the host.
 
 On Linux x86-64 a restored branch can use a physical page pool together with
 its private offload delta. The scanner admits resident anonymous CoW pages and

@@ -1060,6 +1060,15 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
                 .machine_restore
                 .as_ref()
                 .ok_or("missing branch restore state")?;
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            if let Some(wal) = &vm_resources.root_wal {
+                let ordinary = super::branch_ram::without_wal_window(
+                    &guest_memory,
+                    arch_memory_info.shm_start_addr,
+                    &wal.window,
+                )?;
+                return super::branch_ram::BranchRam::new(&ordinary, restore, delta.clone());
+            }
             super::branch_ram::BranchRam::new(&guest_memory, restore, delta.clone())
         })
         .transpose()
