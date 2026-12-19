@@ -1,6 +1,5 @@
 //! Benchmark: B-VM-GUEST-ENG (benchmark/REGISTRY.md#b-vm-guest-eng), role engineering A/B.
-//! Motivation: catch guest CPU, memory, storage, tmpfs, virtio-fs metadata and
-//! cross-vCPU wake regressions.
+//! Motivation: catch regressions in kernel mechanisms and file I/O separately.
 //! Conclusion sought: a per-kernel verdict per workload, with a fixed Firecracker reference.
 //! Design: identical guest probe, fresh writable backing, guest clock and verified results.
 //! Benchmark: B-VM-STARTUP-ENG (benchmark/REGISTRY.md#b-vm-startup-eng), role engineering A/B.
@@ -21,6 +20,7 @@ use std::{
 };
 
 mod handoff;
+mod micro;
 pub(crate) mod publication;
 
 struct Subjects {
@@ -62,9 +62,13 @@ impl Subjects {
 
 fn rootfs(root: &Path, guest: &Path) -> Result<()> {
     fs::create_dir(root)?;
-    for dir in ["dev", "ram", "work"] {
+    for dir in ["dev", "ram", "work", "etc"] {
         fs::create_dir(root.join(dir))?;
     }
+    fs::write(
+        root.join("etc/hosts"),
+        "127.0.0.1 localhost\n::1 localhost\n",
+    )?;
     fs::copy(guest, root.join("probe"))?;
     Ok(())
 }
@@ -186,12 +190,14 @@ impl Subjects {
     }
 }
 
-/// Replay failed cells plus a guest-local control on the original runner, outside Criterion.
+/// Replay failed cells on the original runner, outside Criterion.
 /// Derive commands from the fixed matrix, never from archived argv or comparison row names.
 pub(crate) fn diagnose(batch: &Path) -> Result<()> {
     let batch = batch.canonicalize()?;
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(batch.join("comparison/comparison.json"))?)?;
+    let tier = vm_matrix::Tier::selected()?;
+    ensure!(report["guest_tier"] == tier.name(), "wrong comparison tier");
     let threshold = report["threshold_pct"]
         .as_f64()
         .context("missing gate threshold")?;
@@ -211,6 +217,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
         };
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(batch.join(arm).join("manifest.json"))?)?;
+        ensure!(manifest["guest_tier"] == tier.name(), "{arm} tier mismatch");
         ensure!(
             manifest["pvisor_workspace"] == "base-private-workspace-candidate-rootfs-stage-wal",
             "{arm} uses a different workspace protocol"
@@ -231,7 +238,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
     let destination = batch.join("paired-diagnostic");
     fs::create_dir(&destination)?;
     let mut read_challenges = Vec::new();
-    for (backend, name, metric, cpus) in vm_matrix::cells().filter(|(b, ..)| *b != REFERENCE) {
+    for (backend, name, metric, cpus) in vm_matrix::cells(tier).filter(|(b, ..)| *b != REFERENCE) {
         let row = rows
             .iter()
             .find(|row| row["condition"] == name)
@@ -244,7 +251,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
         {
             read_challenges.push(metric.clone());
         }
-        if passed && name != "linux-tmpfs-shuffled-overwrite" {
+        if passed {
             continue;
         }
         let mut changes = Vec::new();
@@ -278,6 +285,9 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
         )?;
         println!("{name}: 16 paired blocks, median change {median:+.2}%, lower bound {lower:+.2}%");
     }
+    if read_challenges.is_empty() {
+        return Ok(());
+    }
     if let Some(probe) = std::env::var_os("PVISOR_BENCH_HANDOFF_PROBE") {
         handoff::compare(&batch.join("handoff"), &arms[1].1, &PathBuf::from(probe))?;
     }
@@ -291,6 +301,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
 }
 
 pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
+    let tier = vm_matrix::Tier::selected()?;
     let batch = output()?;
     let subjects = Subjects::prepared(required("PVISOR_BENCH_GUEST")?, !startup)?;
     let backing_fs = backing_fs(&batch)?;
@@ -299,6 +310,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
         batch.join("manifest.json"),
         &json!({
             "benchmark":if startup {"B-VM-STARTUP-ENG"} else {"B-VM-GUEST-ENG"},
+            "guest_tier":tier.name(),
             "vcpus":if startup {json!(4)} else {json!(vm_matrix::GUEST_VCPU_COUNTS)},
             "memory_mib":256,
             "backing_fs":backing_fs,"host":checked(Command::new("uname").arg("-a"))?.trim(),
@@ -349,7 +361,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
             })
             .collect()
     } else {
-        vm_matrix::cells().collect()
+        vm_matrix::cells(tier).collect()
     };
     for (backend, name, metric, cpus) in cells {
         let logs = batch.join(&name);
@@ -389,7 +401,7 @@ mod tests {
 
     #[test]
     fn only_workspace_cells_use_stage() {
-        let results: Vec<_> = vm_matrix::cells()
+        let results: Vec<_> = vm_matrix::cells(vm_matrix::Tier::All)
             .filter(|(backend, _, metric, _)| *backend != REFERENCE && uses_stage(metric))
             .collect();
         assert_eq!(results.len(), 20);

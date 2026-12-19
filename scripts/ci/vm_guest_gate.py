@@ -57,7 +57,7 @@ def main():
     lowers = {}
     changes = {}
     blocks = 0
-    rejected = []
+    rejected = False
     for row in failed:
         condition = row["condition"]
         if not isinstance(condition, str) or not re.fullmatch(r"[a-z0-9-]{1,64}", condition):
@@ -66,34 +66,22 @@ def main():
         if summary.get("condition") != condition:
             raise ValueError(f"paired summary condition mismatch: {condition}")
         count = summary.get("blocks")
-        if type(count) is not int or count <= 0:
+        if type(count) is not int or count != 16:
             raise ValueError(f"invalid paired block count: {condition}")
         blocks = max(blocks, count)
         median = number(summary["median_paired_change_pct"])
-        lower = number(summary.get("lower_paired_change_pct", median))
+        lower = number(summary["lower_paired_change_pct"])
         passed = summary.get("paired_passed")
-        if type(passed) is not bool:
-            passed = lower <= threshold
+        if passed is not (lower <= threshold) or lower > median:
+            raise ValueError(f"inconsistent paired verdict: {condition}")
         medians[condition] = median
         lowers[condition] = lower
         changes[condition] = number(row["change_pct"])
         if not passed:
-            rejected.append((condition, changes[condition], median, lower))
+            rejected = True
 
-    if rejected:
-        print(
-            "| Condition | Sequential | Paired median | Lower bound | Gate |\n"
-            "| --- | ---: | ---: | ---: | --- |"
-        )
-        for condition, sequential, paired, lower in rejected:
-            print(
-                f"| `{condition}` | {sequential:+.2f}% | {paired:+.2f}% | "
-                f"{lower:+.2f}% | REGRESSION |"
-            )
-        print(f"Paired replay also exceeds the {threshold:g}% threshold.")
-        return 1
-
-    original["gate_passed"] = True
+    if not rejected:
+        original["gate_passed"] = True
     original["paired_confirmation"] = {
         "blocks": blocks,
         "threshold_pct": threshold,
@@ -101,7 +89,7 @@ def main():
         "lower_bounds": lowers,
     }
     for row in original["rows"]:
-        if row["condition"] in medians:
+        if row["condition"] in lowers and lowers[row["condition"]] <= threshold:
             row["paired_confirmed"] = True
 
     temporary = Path(args.comparison).with_suffix(".tmp")
@@ -111,10 +99,14 @@ def main():
     print("| Condition | Sequential | Paired median | Lower bound | Gate |")
     print("| --- | ---: | ---: | ---: | --- |")
     for condition, median in medians.items():
+        verdict = "PASS" if lowers[condition] <= threshold else "REGRESSION"
         print(
             f"| `{condition}` | {changes[condition]:+.2f}% | {median:+.2f}% | "
-            f"{lowers[condition]:+.2f}% | PASS |"
+            f"{lowers[condition]:+.2f}% | {verdict} |"
         )
+    if rejected:
+        print(f"Paired replay also exceeds the {threshold:g}% threshold.")
+        return 1
     print("Failed sequential cells are within the threshold on paired replay.")
     return 0
 

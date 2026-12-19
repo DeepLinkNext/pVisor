@@ -27,6 +27,7 @@ jobs:
     outputs:
       pr: ${{ steps.tables.outputs.pr }}
       guest: ${{ steps.tables.outputs.guest }}
+      io: ${{ steps.tables.outputs.io }}
       startup: ${{ steps.tables.outputs.startup }}
     steps:
       # For fork runs github.sha is on the default branch, never the fork.
@@ -48,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [guest, startup]
+        kind: [guest, startup, io]
     concurrency:
       group: vm-${{ matrix.kind }}-comment-pr-${{ needs.prepare.outputs.pr }}
       cancel-in-progress: false

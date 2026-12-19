@@ -5,10 +5,10 @@ Benchmark: B-VM-GUEST-ENG ([注册表](../REGISTRY.md#b-vm-guest-eng))，enginee
 
 ## 门禁判据
 
-PR 的目标提交和待合并版本在同一台 Linux x86_64/KVM 主机上顺序测量。每个版本都跑
+每个分片在同一台 Linux x86_64/KVM 主机上顺序测量目标提交和待合并版本。每个版本都跑
 pvisor-vm + Linux 固件、pvisor-vm + 嵌入式 Rust native kernel、固定的 Firecracker；
-每个后端保留原有 17 项，再用 4 vCPU 各跑一次同一组负载。每版共 102 项：
-68 个独立的产品门禁和 34 个必测参照。每项只与同后端、同 vCPU 数的基线比较。
+每个后端保留原有 17 项并增加 5 项，再用 4 vCPU 跑一次同组负载。每版共 132 项：
+88 个独立的产品门禁和 44 个必测参照。每项只与同后端、同 vCPU 数的基线比较。
 每项取 Criterion 的 `median.point_estimate`（ns/整项操作，越小越好）。
 两个 pVisor 后端各自和自己的基线比：**顺序比较中任意一项超过基线的 115% 时，
 在同一 runner 上用 16 对平衡 AB/BA 试次复核；复核的配对变化下四分位
@@ -17,16 +17,21 @@ pvisor-vm + Linux 固件、pvisor-vm + 嵌入式 Rust native kernel、固定的 
 Firecracker 的两个读数用来识别宿主波动，不要求 pVisor 快于它。三个后端都必须给出有效结果；
 缺 KVM、缺制品、超时、校验失败、缺少估计值都不放行。
 
-将 GitHub 状态检查 **`VM guest regression gate`** 设为目标分支的 required check，
-才能用这个失败状态阻止合并。PR 的 **Conversation** 中，GitHub Actions 会更新同一条
-**VM guest performance** 评论。表格按负载和 vCPU 数分 34 行，三列并排显示各后端的基线 → 候选
+CI 将 `core`（CPU、系统调用、进程、IPC、同步、定时器、FD、内存）与 `io`
+（磁盘、tmpfs 和文件树）分配给两台独立 runner 并行运行，每片 11 项 × 两档 CPU × 三后端。
+30 分钟是每片硬上限，不含排队和前置构建；不跨 runner 比较绝对读数。
+分片减少关键路径上的 VM 启动次数，但总 runner 用量可能增加。
+分支保护应要求聚合 `CI`，或同时要求 `VM guest regression gate` 和
+`VM io regression gate`。PR 的 **Conversation** 中分别更新两张 22 行表，并排显示各后端的基线 → 候选
 中位耗时（ms/整项）和变化率；顺序比较超过阈值的 pVisor 项会标红，平衡复核确认未超阈值的项按普通通过展示，并在表头注明复核数量。
+末两列是候选版本的 RNGK 耗时除以 Linux FW 和 Firecracker 耗时，小于 1 表示 RNGK 耗时更低。
+只用于排查差距，不影响门禁，也不代表随机配对的跨后端结论。
 若本次测量未产出完整报告，评论会给出运行链接而不是显示通过。评论不改变门禁结果。
-[benchmark CI](../../.github/workflows/pvisor-benchmark.yml) 在同仓库 PR 的两项 VM 门禁结束后直接调用
+[benchmark CI](../../.github/workflows/pvisor-benchmark.yml) 在同仓库 PR 的 VM 门禁结束后直接调用
 [评论工作流](../../.github/workflows/vm-guest-comment.yml)，不需要先合并 PR。运行时表与启动表由
 `github-actions[bot]` 分别发布，后续提交更新原评论。只有发布作业需要写 PR 评论的权限；
 fork 和 Dependabot 使用默认分支的 `workflow_run` 发布路径，该工作流合入默认分支后生效。
-作业摘要仍显示每项判定；`vm-guest-<run_id>` 制品保留构建
+作业摘要仍显示每项判定；`vm-guest-<run_id>` 和 `vm-io-<run_id>` 制品保留构建
 SHA、制品哈希、逐次命令与日志、Criterion 样本及 `comparison/report.md` 和 `comparison.json`。
 若 CI 在测量阶段失败，先看失败 cell 的 `stderr.log`、`stdout.log` 和 `exit.json`。
 
@@ -50,6 +55,11 @@ vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负�
 | --- | --- |
 | `cpu-integer` | 800 万次有数据依赖的 xorshift32；检查最终值 |
 | `syscall-getpid` | 131,072 次直接 `SYS_getpid`，每次检查 PID，测进入和返回 guest 内核的成本 |
+| `process-fork-wait` | 128 次 fork、子进程退出和 waitpid，逐次核对 PID 和退出码 |
+| `sync-futex-roundtrip` | 固定在同一 vCPU 的两个线程交换 4,096 次私有 futex；首次握手、建线程和 join 不计时 |
+| `timer-arm-cancel` | 同一单调时钟 timerfd 上 8,192 轮设置与取消；校验返回的旧状态，不测到期精度 |
+| `fd-dup-close` | 预置 256 个管道读端副本，32,768 轮关闭并复用中间槽，计时后核对数据 |
+| `memory-discard` | 对已写入的 16 MiB 匿名映射分 256 段执行 `MADV_DONTNEED`；计时外读回验零 |
 | `ipc-pipe-roundtrip` | 两个进程经两条管道完成 4,096 次单字节请求/应答，每次验证应答；不含 fork、首次握手及 waitpid；4 vCPU 版不约束两个进程的放置 |
 | `memory-copy` | 在已触页的两个 16 MiB 缓冲区间复制 16 次；验证目标字节 |
 | `memory-map-touch` | 私有匿名映射 32 MiB，并对每个 4 KiB 页首次写一个字节；不含读回校验和解除映射 |
@@ -81,6 +91,50 @@ Firecracker 仍使用独占 ext4 镜像、virtio-blk 和 Writeback 模式以传�
 stage 路径不同，这组门禁用于检查候选变化，不作为等价 stage 实现的基准排名。
 这里测的是各自文件路径的读写，不是裸盘带宽或断电持久性。
 
+## 本地三后端分类对照 {#microbench}
+
+工程诊断 B-VM-GUEST-ENG，复用[三后端随机区组](guest-kernels.md)的运行与统计协议。
+这里比较同一套制品的三种后端，**不是** PR 的两版 Stage 回归门禁。pVisor 的文件树与
+磁盘负载使用普通 virtio-fs，Firecracker 使用 ext4/virtio-blk；既不测 WAL 又不测断电持久性。
+启动项测宿主启动 VMM 到观察到首条用户命令标记，不含 daemon 预热。
+
+先按[本地复现](#本地复现)准备 VM API runner、Linux 固件和固定版本的 Firecracker 与 Linux 内核。
+任务只构建测量工具和静态探针，不自动下载或替换被测制品。无需准备制品即可列目录。
+
+```bash
+mise run microbench -- list
+export PVISOR_BENCH_LINUX_FW=/prepared/libkrunfw.so.5
+export PVISOR_BENCH_FIRECRACKER=/prepared/firecracker
+export PVISOR_BENCH_FC_KERNEL=/prepared/vmlinux
+# 可选：PVISOR_BENCH_BINARY 覆盖 target/release/examples/vm_api_case
+# 可选：CPU_LIST=2,3,4,5；默认在当前允许的 CPU 中选 4 个不同物理核
+mise run microbench                              # all，22 项 × 两档 CPU + 直接启动
+mise run microbench -- core                      # 只跑内核机制分片
+mise run microbench -- io                        # 只跑文件与存储分片
+mise run microbench -- memory                    # 只跑内存子系统
+mise run microbench -- sync-futex-roundtrip      # 单一负载的两档 CPU
+mise run microbench -- memory-discard-4vcpu --quick
+```
+
+| 子系统选择器 | 项目 |
+|---|---|
+| `cpu` / `syscall` | 整数运算 / getpid |
+| `process` / `sync` / `timer` | fork 回收 / 同核 futex / timerfd 设置取消 |
+| `ipc` / `smp` | 普通管道 / 强制跨核管道（2、4 vCPU） |
+| `memory` | 拷贝、首次触页、匿名页丢弃 |
+| `vfs` | FD 复用、文件树、tmpfs 元数据及目录遍历 |
+| `storage` / `tmpfs` | 磁盘文件 / 内存文件数据路径 |
+| `startup` | 4 vCPU 直接启动 |
+
+`core` 和 `io` 沿用 CI 的调度分片；例如 `vfs` 下的 FD 复用属于 `core`，文件树属于 `io`。
+完整模式每项先预热一组，再执行 30 个三后端平衡随机区组。`--quick` 只跑 6 个正式区组，
+不计算区间，也不做回归判定。每台 VM 均执行正确性检查。任何一项失败即停止，不生成完整报告。
+
+每次在 `benchmark/vm/.data/micro.*/result/` 生成 `report.md` 总表、按子系统命名的
+Markdown 分表、`summary.json`、`manifest.json` 和逐次原始证据。表中两列比值取各臂
+中位数之比；最后一列是同一区组内 RNGK 减 Firecracker 的配对差中位数及符号区间，
+区间跨零时不要仅凭比值下结论。每项区间未做多重比较校正。
+
 ## 本地复现
 
 需要可读写的 `/dev/kvm`、`e2fsprogs`、支持静态链接的 C 编译器和两套被测制品。
@@ -106,7 +160,7 @@ set -euo pipefail
 mkdir -p benchmark/vm/.data
 batch="$(mktemp -d "$PWD/benchmark/vm/.data/gate.XXXXXX")"
 export PVISOR_BENCH_GUEST="$batch/probe"
-cc -O2 -static -Wall -Wextra -Werror benchmark/vm/probe.c -o "$PVISOR_BENCH_GUEST"
+cc -O2 -static -pthread -Wall -Wextra -Werror benchmark/vm/probe.c -o "$PVISOR_BENCH_GUEST"
 export PVISOR_BENCH_FIRECRACKER=/prepared/firecracker
 export PVISOR_BENCH_FC_KERNEL=/prepared/vmlinux-6.1.141
 
@@ -119,13 +173,14 @@ measure candidate "$CANDIDATE_VM" "$CANDIDATE_FW"
 mise run benchmark-compare -- "$batch/criterion" --suite vm-guest --output "$batch/comparison"
 ```
 
+默认运行完整矩阵。只跑单片时，在测量、比较和复核前统一设置
+`export PVISOR_BENCH_GUEST_TIER=core` 或 `io`。每片使用独立新目录。
 共享同一候选 harness、探针、Firecracker 和对照内核；每对版本使用新批次，避免读取上次残留结果。
 不要沿用未测 4 vCPU 的基线：用新探针和矩阵对目标提交重新测量，否则比较会失败。
 不要在测量机上同时构建或执行另一个 benchmark。顺序 cohort 中的百分比仅用于门禁，
 不能当作随机配对的因果结论。失败后保留证据，不反复执行择优。
 
-CI 在原 runner 上对未通过的 pVisor 项和固定的 guest 本地对照
-`linux-tmpfs-shuffled-overwrite` 执行复核。`vm/guest --diagnose "$batch"` 校验探针、两版
+CI 仅在原 runner 上对未通过的 pVisor 项执行复核。`vm/guest --diagnose "$batch"` 校验探针、两版
 VMM 和固件哈希，在新 VM 中交替执行 16 对试次；先后顺序在每四对内平衡。
 `PVISOR_BENCH_REVISION_BUILDS` 指向 CI 下载的两个 `benchmark-build-*` 目录，
 其他输入路径与测量相同。未通过项的配对变化下四分位不超过阈值时门禁通过，否则失败；
@@ -143,7 +198,7 @@ export PVISOR_BENCH_HANDOFF_PROBE="$batch/handoff-probe"
 cc -O2 -static -Wall -Wextra -Werror benchmark/vm/handoff_probe.c -o "$PVISOR_BENCH_HANDOFF_PROBE"
 ```
 
-诊断在同一候选上随机交替显式 `0`、`1`、`auto`，每项 15 组，分别测原始四个
+仅在单 vCPU RNGK 热读或乱序读触发复核时，诊断在同一候选上随机交替显式 `0`、`1`、`auto`，每项 15 组，分别测原始四个
 共享磁盘负载和 256 次热 `pread`（连续／每次先等待 1 ms）。guest 读计时不含等待；
 VMM 用户态与内核态 CPU 时间包含 VM 启停及校验，不能解释为单个请求的 CPU 成本。
 每项另用非计时 VM 核验协商并记录全程路径计数。`handoff/summary.md` 在 CI

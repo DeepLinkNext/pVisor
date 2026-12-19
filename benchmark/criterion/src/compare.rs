@@ -57,20 +57,27 @@ fn run(args: Args) -> Result<()> {
         "cannot gate a cohort against itself"
     );
     fs::create_dir(&args.output).context("comparison output must be fresh")?;
+    let tier = vm_matrix::Tier::selected()?;
     let (title, group, conditions): (_, _, Vec<_>) = match args.suite {
         Suite::Process => (
             "Process",
             "process_smoke",
             ["native", "host-run", "status", "review"]
                 .into_iter()
-                .map(|name| (name.to_owned(), false))
+                .map(|name| (name.to_owned(), false, None))
                 .collect(),
         ),
         Suite::VmGuest => (
             "VM guest",
             vm_matrix::GROUP,
-            vm_matrix::cells()
-                .map(|(backend, name, _, _)| (name, backend == vm_matrix::REFERENCE))
+            vm_matrix::cells(tier)
+                .map(|(backend, name, metric, _)| {
+                    (
+                        name,
+                        backend == vm_matrix::REFERENCE,
+                        Some(vm_matrix::domain(&metric)),
+                    )
+                })
                 .collect(),
         ),
         Suite::VmStartup => (
@@ -82,9 +89,10 @@ fn run(args: Args) -> Result<()> {
                     (
                         format!("{b}-{}", vm_matrix::DIRECT_START),
                         b == vm_matrix::REFERENCE,
+                        None,
                     )
                 })
-                .chain([(vm_matrix::WARM_START.into(), false)])
+                .chain([(vm_matrix::WARM_START.into(), false, None)])
                 .collect(),
         ),
     };
@@ -96,7 +104,7 @@ Criterion 0.7.0 median estimates; sequential cohorts, not a causal A/B result.\n
     );
     let mut rows = Vec::new();
     let mut passed = true;
-    for (condition, reference) in conditions {
+    for (condition, reference, domain) in conditions {
         let root = args.root.join(group).join(&condition);
         let candidate = median(&root.join(&args.candidate).join("estimates.json"))?;
         let baseline = median(&root.join(&args.baseline).join("estimates.json"))?;
@@ -111,8 +119,12 @@ Criterion 0.7.0 median estimates; sequential cohorts, not a causal A/B result.\n
                 Some(false) => "REGRESSION",
             }
         ));
-        rows.push(json!({"condition":condition, "baseline_ns_per_op":baseline,
-            "candidate_ns_per_op":candidate, "change_pct":change, "passed":pass}));
+        let mut row = json!({"condition":condition, "baseline_ns_per_op":baseline,
+            "candidate_ns_per_op":candidate, "change_pct":change, "passed":pass});
+        if let Some(domain) = domain {
+            row["domain"] = json!(domain);
+        }
+        rows.push(row);
     }
     fs::write(args.output.join("report.md"), report)?;
     let mut comparison = json!({
@@ -121,6 +133,7 @@ Criterion 0.7.0 median estimates; sequential cohorts, not a causal A/B result.\n
     });
     if args.suite == Suite::VmGuest {
         comparison["guest_vcpu_counts"] = json!(vm_matrix::GUEST_VCPU_COUNTS);
+        comparison["guest_tier"] = json!(tier.name());
     }
     fs::write(
         args.output.join("comparison.json"),
@@ -190,7 +203,7 @@ mod tests {
     fn vm_gate_requires_all_cells_and_never_averages_away_a_tmpfs_regression() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join(vm_matrix::GROUP);
-        for (backend, name, _, _) in vm_matrix::cells() {
+        for (backend, name, _, _) in vm_matrix::cells(vm_matrix::Tier::All) {
             for arm in ["main", "new"] {
                 let cell = root.join(&name).join(arm);
                 fs::create_dir_all(&cell).unwrap();
@@ -221,7 +234,7 @@ mod tests {
             serde_json::from_slice(&fs::read(d.path().join("pass/comparison.json")).unwrap())
                 .unwrap();
         assert_eq!(report["guest_vcpu_counts"], json!([1, 2, 4]));
-        assert_eq!(report["rows"].as_array().unwrap().len(), 102);
+        assert_eq!(report["rows"].as_array().unwrap().len(), 132);
         let path = root.join("rust-native-tmpfs-metadata/new/estimates.json");
         fs::write(&path, r#"{"median":{"point_estimate":116}}"#).unwrap();
         assert!(gate("slow").is_err());
@@ -276,7 +289,7 @@ mod tests {
             "tmpfs-read",
             "tmpfs-metadata",
         ];
-        for (_, name, metric, _) in vm_matrix::cells() {
+        for (_, name, metric, _) in vm_matrix::cells(vm_matrix::Tier::All) {
             for arm in ["main", "new"] {
                 if arm == "main" && !legacy.contains(&metric.as_str()) {
                     continue;

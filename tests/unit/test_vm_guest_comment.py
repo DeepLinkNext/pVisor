@@ -141,16 +141,18 @@ class VmGuestCommentTests(unittest.TestCase):
 
     @patch.object(reporter, "comparison")
     def test_direct_pr_reads_its_own_run_and_attempt(self, comparison):
-        comparison.side_effect = ["guest table", "startup table"]
+        comparison.side_effect = ["guest table", "startup table", "io table"]
         event = {"repository": {"id": 456, "full_name": "base/pvisor"}, "pull_request": self.pull}
         outputs = reporter.prepare(event, {"GITHUB_RUN_ID": "321", "GITHUB_RUN_ATTEMPT": "2"})
         self.assertEqual(
-            outputs, {"pr": "7", "guest": '"guest table"', "startup": '"startup table"'}
+            outputs,
+            {"pr": "7", "guest": '"guest table"', "startup": '"startup table"', "io": '"io table"'},
         )
         self.assertEqual(
-            comparison.call_args.args,
+            comparison.call_args_list[1].args,
             ("repos/base/pvisor", {"id": 321, "run_attempt": 2}, "startup"),
         )
+        self.assertEqual(comparison.call_args.args[-1], "io")
         event["repository"]["id"] = 789
         with self.assertRaisesRegex(ValueError, "fork reports require"):
             reporter.prepare(event, {})
@@ -178,11 +180,47 @@ class VmGuestCommentTests(unittest.TestCase):
         )
         self.assertEqual(text.count("❌"), 1)
 
+    def test_both_tiers_require_complete_three_backend_pairs(self):
+        for tier, prefix in [("io", "disk"), ("core", "memory")]:
+            data = report(four_vcpus=True)
+            data["guest_tier"] = tier
+            data["rows"] = [
+                row
+                for row in data["rows"]
+                if any(
+                    row["condition"].endswith(f"workload-{i}{suffix}")
+                    for i in range(11)
+                    for suffix in ("", "-4vcpu")
+                )
+            ]
+            for row in data["rows"]:
+                row["condition"] = row["condition"].replace("workload", prefix)
+            rendered = reporter.render(data)
+            self.assertIn("**PASS** · 0/44", rendered)
+            self.assertIn("RNGK/FW | RNGK/FC", rendered)
+            self.assertEqual(rendered.count("| 1× | 0.833× |"), 22)
+            data["rows"].pop()
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                reporter.render(data)
+
     def test_expanded_matrix_cannot_publish_without_four_vcpu_measurements(self):
         data = report(four_vcpus=True)
         data["rows"] = [row for row in data["rows"] if not row["condition"].endswith("-4vcpu")]
         with self.assertRaisesRegex(ValueError, "incomplete"):
             reporter.render(data)
+
+    def test_grouped_report_rejects_conflicting_or_unsafe_domains(self):
+        data = report()
+        for row in data["rows"]:
+            row["domain"] = "tmpfs" if "tmpfs" in row["condition"] else "memory"
+        text = reporter.render(data)
+        self.assertEqual(text.count("### tmpfs"), 1)
+        self.assertEqual(text.count("### memory"), 1)
+        self.assertEqual(text.count("\n| `"), 17)
+        for invalid in ("sync", "@user"):
+            data["rows"][0]["domain"] = invalid
+            with self.assertRaisesRegex(ValueError, "domain"):
+                reporter.render(data)
 
     def test_paired_confirmation_passes_without_hiding_the_sequential_change(self):
         data = report(slow=True)
@@ -238,6 +276,7 @@ class VmGuestCommentTests(unittest.TestCase):
             json.dumps({"artifacts": [self.artifact]}),
             zipped("comparison.json", json.dumps(report(slow=True))),
             '{"artifacts":[]}',
+            '{"artifacts":[]}',
         ]
         outputs = reporter.prepare(self.event, {})
         api = self.write_comment(json.loads(outputs["guest"]), pages)
@@ -252,7 +291,7 @@ class VmGuestCommentTests(unittest.TestCase):
 
     @patch.object(reporter, "gh")
     def test_first_run_without_comparison_posts_incomplete_not_pass(self, gh):
-        gh.side_effect = [json.dumps(self.pull), '{"artifacts":[]}', '{"artifacts":[]}']
+        gh.side_effect = [json.dumps(self.pull), *(['{"artifacts":[]}'] * 3)]
         outputs = reporter.prepare(self.event, {})
         api = self.write_comment(json.loads(outputs["startup"]), [[]], "startup")
         self.assertEqual(
@@ -274,6 +313,7 @@ class VmGuestCommentTests(unittest.TestCase):
             json.dumps({"artifacts": [self.artifact]}),
             zipped("../comparison.json", "@someone"),
             '{"artifacts":[]}',
+            '{"artifacts":[]}',
         ]
         table = json.loads(reporter.prepare(self.event, {})["guest"])
         self.assertIn("Invalid comparison artifact", table)
@@ -292,6 +332,7 @@ class VmGuestCommentTests(unittest.TestCase):
             '{"artifacts":[]}',
             json.dumps({"artifacts": [artifact]}),
             zipped("comparison.json", json.dumps(startup_report())),
+            '{"artifacts":[]}',
         ]
         outputs = reporter.prepare(self.event, {})
         api = self.write_comment(json.loads(outputs["startup"]), [[existing]], "startup")
@@ -337,6 +378,8 @@ class VmGuestCommentTests(unittest.TestCase):
         self.run["run_attempt"] = 2
         gh.side_effect = [
             json.dumps(self.pull),
+            '{"artifacts":[]}',
+            '{"jobs":[{"name":"Process and Run Bundle report"}]}',
             '{"artifacts":[]}',
             '{"jobs":[{"name":"Process and Run Bundle report"}]}',
             '{"artifacts":[]}',

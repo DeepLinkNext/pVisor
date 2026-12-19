@@ -18,7 +18,22 @@ const PERMUTATIONS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
-pub(crate) fn measure() -> Result<()> {
+pub(crate) fn measure(selector: Option<&str>, quick: bool) -> Result<()> {
+    let cases = if let Some(selector) = selector {
+        let plan = super::micro::plan(selector)?;
+        if selector == "list" {
+            for (name, cpus) in plan {
+                println!("{:10} {name} ({cpus} vCPU)", vm_matrix::domain(&name));
+            }
+            return Ok(());
+        }
+        plan
+    } else {
+        let mut cases = vec![(vm_matrix::DIRECT_START.to_owned(), 4)];
+        cases.extend(vm_matrix::ORIGINAL.map(|name| (format!("{name}-4vcpu"), 4)));
+        cases
+    };
+    let blocks = if quick { 6 } else { BLOCKS };
     let batch = output()?;
     let runtime = Subjects::prepared(required("PVISOR_BENCH_GUEST")?, false)?;
     let startup = Subjects::prepared(required("PVISOR_BENCH_STARTUP_GUEST")?, false)?;
@@ -26,8 +41,9 @@ pub(crate) fn measure() -> Result<()> {
     save(
         batch.join("manifest.json"),
         &json!({
-            "benchmark": "B-GUEST-KERNEL",
-            "blocks_per_operation": BLOCKS, "seed": SEED, "vcpus": 4, "memory_mib": 256,
+            "benchmark": if selector.is_some() {"B-VM-GUEST-ENG"} else {"B-GUEST-KERNEL"},
+            "selection":selector, "cases":cases, "pvisor_workspace":"passthrough",
+            "blocks_per_operation": blocks, "seed": SEED, "vcpus": if selector.is_none() {json!(4)} else {json!(cases.iter().map(|c| c.1).collect::<BTreeSet<_>>())}, "memory_mib": 256,
             "backing_fs": filesystem, "affinity": physical_affinity()?,
             "host": checked(Command::new("uname").arg("-a"))?.trim(),
             "harness_sha256": sha(&std::env::current_exe()?)?,
@@ -38,6 +54,7 @@ pub(crate) fn measure() -> Result<()> {
     )?;
     for (name, contents) in [
         ("publication.rs", include_str!("publication.rs")),
+        ("micro.rs", include_str!("micro.rs")),
         ("vm_guest.rs", include_str!("../vm_guest.rs")),
         ("vm_matrix.rs", include_str!("../vm_matrix.rs")),
         ("probe.c", include_str!("../../../vm/probe.c")),
@@ -55,16 +72,22 @@ pub(crate) fn measure() -> Result<()> {
     startup.prepare_template(&direct)?;
     runtime.prepare_template(&guest)?;
     let mut seed = SEED;
-    let mut rows = vec![operation(
-        &startup,
-        &direct,
-        vm_matrix::DIRECT_START,
-        &mut seed,
-    )?];
-    for (_, _, metric, _) in vm_matrix::cells()
-        .filter(|(backend, _, _, cpus)| *backend == vm_matrix::BACKENDS[0] && *cpus == 4)
-    {
-        rows.push(operation(&runtime, &guest, &metric, &mut seed)?);
+    let mut rows = Vec::new();
+    for (metric, cpus) in cases {
+        let (subjects, dir) = if metric == vm_matrix::DIRECT_START {
+            (&startup, &direct)
+        } else {
+            (&runtime, &guest)
+        };
+        let mut row = operation(subjects, dir, &metric, cpus, blocks, &mut seed)?;
+        if selector.is_some() {
+            row["domain"] = json!(vm_matrix::domain(&metric));
+            row["vcpus"] = json!(cpus);
+        }
+        rows.push(row);
+    }
+    if selector.is_some() {
+        super::micro::write_reports(&batch, &rows, blocks)?;
     }
     save(batch.join("summary.json"), &json!(rows))
 }
@@ -112,6 +135,8 @@ fn operation(
     subjects: &Subjects,
     batch: &Path,
     metric: &str,
+    cpus: u32,
+    count: usize,
     seed: &mut u64,
 ) -> Result<serde_json::Value> {
     let logs = batch.join(metric);
@@ -127,7 +152,7 @@ fn operation(
             let backend = vm_matrix::BACKENDS[index];
             let arm = path.join(backend);
             values[index] = subjects
-                .operation(batch, &arm, backend, metric, 4)
+                .operation(batch, &arm, backend, metric, cpus)
                 .with_context(|| format!("trial failed: {}", arm.display()))?
                 .as_secs_f64()
                 * 1000.;
@@ -137,6 +162,7 @@ fn operation(
     run("warmup", PERMUTATIONS[0])?;
     let blocks = schedule(seed)
         .into_iter()
+        .take(count)
         .enumerate()
         .map(|(i, order)| run(&format!("{i:02}"), order))
         .collect::<Result<Vec<_>>>()?;
@@ -147,21 +173,26 @@ fn operation(
 }
 
 fn summarize(metric: &str, blocks: &[[f64; 3]]) -> serde_json::Value {
-    assert_eq!(blocks.len(), BLOCKS);
+    let n = blocks.len();
+    assert!(matches!(n, 6 | BLOCKS));
     let sorted = |select: fn(&[f64; 3]) -> f64| {
         let mut values: Vec<_> = blocks.iter().map(select).collect();
         values.sort_by(f64::total_cmp);
         values
     };
-    let median = |v: &[f64]| (v[14] + v[15]) / 2.;
+    let median = |v: &[f64]| (v[n / 2 - 1] + v[n / 2]) / 2.;
     let arm = |select| median(&sorted(select));
     let contrast = |select| {
         let v = sorted(select);
         // For n=30, binomial sign coverage of ranks [10,21] is 95.72%.
-        json!({"median": median(&v), "ci95": [v[9], v[20]]})
+        if n == BLOCKS {
+            json!({"median": median(&v), "ci95": [v[9], v[20]]})
+        } else {
+            json!({"median": median(&v)})
+        }
     };
     json!({
-        "metric": metric, "n": BLOCKS,
+        "metric": metric, "n": n,
         "p50_ms": [arm(|v| v[0]), arm(|v| v[1]), arm(|v| v[2])],
         "rust_minus_linux_ms": contrast(|v| v[1] - v[0]),
         "rust_minus_firecracker_ms": contrast(|v| v[1] - v[2]),
@@ -171,6 +202,17 @@ fn summarize(metric: &str, blocks: &[[f64; 3]]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_sample_uses_middle_two_without_claiming_a_sign_interval() {
+        let blocks = [1., 2., 3., 4., 5., 6.].map(|x| [x, 2. * x, 3. * x]);
+        let summary = summarize("quick", &blocks);
+        assert_eq!(summary["p50_ms"], json!([3.5, 7., 10.5]));
+        assert_eq!(
+            summary["rust_minus_firecracker_ms"],
+            json!({"median": -3.5})
+        );
+    }
 
     #[test]
     fn every_six_blocks_have_each_order_once() {

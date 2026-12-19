@@ -13,7 +13,15 @@ SCRIPT = ROOT / "scripts/ci/vm_guest_gate.py"
 
 class VmGuestGateTests(unittest.TestCase):
     def run_gate(
-        self, status, *, kind="guest", paired=1.68, lower=None, paired_passed=True, write=True
+        self,
+        status,
+        *,
+        kind="guest",
+        paired=1.68,
+        lower=None,
+        paired_passed=True,
+        write=True,
+        blocks=16,
     ):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -42,7 +50,7 @@ class VmGuestGateTests(unittest.TestCase):
                 json.dumps(
                     {
                         "condition": "linux-tmpfs-shuffled-overwrite",
-                        "blocks": 16,
+                        "blocks": blocks,
                         "median_paired_change_pct": paired,
                         "lower_paired_change_pct": paired if lower is None else lower,
                         "paired_passed": paired_passed,
@@ -100,6 +108,13 @@ class VmGuestGateTests(unittest.TestCase):
         result, _ = self.run_gate(1, write=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("invalid paired confirmation", result.stderr)
+
+    def test_short_or_contradictory_confirmation_fails_closed(self):
+        for kwargs in ({"blocks": 15}, {"paired": 21, "lower": 17, "paired_passed": True}):
+            with self.subTest(kwargs=kwargs):
+                result, _ = self.run_gate(1, **kwargs)
+                self.assertIn("invalid paired confirmation", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
 
     def test_startup_failure_has_no_paired_confirmation(self):
         result, _ = self.run_gate(1, kind="startup")

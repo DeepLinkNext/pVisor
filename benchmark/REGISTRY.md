@@ -257,6 +257,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
+- **Nightly 正确性复用：** `wal_scan_reclaim.py --verify-pressure-only` 仅核验原生与 RNGK 的 4,096 文件摘要、压缩描述符和元数据对照，不采集或发布性能结果。
 - **`git add -A` 并行预扫描诊断：** 用相同 Git 仓库分别对照并行预加载和串行检查、1 和 4 vCPU，以及 RNGK 单核 tickless 与周期 tick。校验最终 Git 树，不将关闭预加载当作跳过文件检查。预扫描和线程阶段使用独立的 Trace2 样本归因。
 - **`git add -A` 路径诊断：** 复用编译与 Git 本地对照的输入和计时边界。在 RNGK WAL 与 Firecracker 各自比较普通 `.git`、仅索引放 tmpfs、仅新对象放 tmpfs、两者均放 tmpfs。只测 `git add -A`，并核对最终索引树。Git Trace2 和系统调用跟踪使用独立 VM，不纳入延迟对照。
 - **RNGK WAL 编译与 Git 本地对照：** 同机同预算，以相同用户态工具链和 zlib 1.3.1 工作树对比 RNGK Image Pack rootfs stage 的 WAL 开关，以 Firecracker + ext4 作整条路径参照。分别计时从零构建 `libz.a`、单文件增量构建、`git status`、`git grep` 和 `git add`；每种工作流使用新 VM，不把启动或退出发布计入命令时钟。核对归档内容、Git 输出和索引。报告随机平衡区组的中位数和配对区间，保留 `.data/` 下的制品、日志和样本，不将对照差异归因于单一文件系统。
@@ -1194,6 +1195,8 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VM-GUEST-ENG：guest 内部操作的回归门禁 {#b-vm-guest-eng}
 
+- **本地机制对照（诊断，不替代 Stage 门禁）：** `mise run microbench` 用同一静态探针按子系统比较 Linux FW、RNGK 与 Firecracker。运行时覆盖两档 vCPU，另列 4 vCPU 直接启动。沿用 B-GUEST-KERNEL 的普通 virtio-fs / ext4、四物理核绑定和随机平衡区组；30 组给出配对差区间，快速 6 组仅给探索性中位数。不同分组不合并为总分。
+- **当前 PR 矩阵：** 保留 17 个既有负载，增加 fork/exit/wait、Futex 等待唤醒、定时器重设取消、FD 复用、匿名页丢弃。按 `core`（11 项内核机制）和 `io`（11 项文件与存储）并行分片，分片间不比较时钟；每片在同一 runner 顺序测两版、三个后端和两档 vCPU。两片合计每版 88 个产品门禁、44 个必测参照，全部通过才放行。只复核超阈值的产品项，读路径专项诊断仅在对应读项超阈值时运行。保留 15% 阈值、16 对复核、逐项校验和独立新 VM；不改变 B-GUEST-KERNEL 的 17 项运行时口径。
 - **角色与问题：** engineering A/B。候选版本是否使 Linux 固件或 Rust native guest 的计算、系统调用、进程间通信、跨 vCPU 唤醒、内存、磁盘文件或 virtio-fs 多文件元数据操作变慢？
 - **结论形式：** 按后端、负载列出基线和候选的 Criterion 中位耗时。两个 pVisor 后端各自对比本后端基线；顺序比较单项变慢超过 15% 时，用 16 对平衡试次复核，复核的配对变化下四分位仍超过 15% 才失败。固定 Firecracker 是同机参照，不是产品性能下限。
 - **实验设计：** 同一台 Linux x86_64/KVM 主机，256 MiB，使用相同静态探针；保留原 17 项（1 vCPU，跨 vCPU 唤醒项为 2 vCPU），另以 4 vCPU 跑同一组负载。每项只和同后端、同 vCPU 数的基线比较；各版本用自身默认定时器策略。每次新 VM 在 guest 内计时。分别采样整数循环、系统调用、单/跨 vCPU 双进程管道往返、内存复制和匿名映射首次触页。文件负载区分顺序写、预热后顺序/乱序读和乱序覆写；磁盘写含 fsync；`/work` 上另外创建、`stat` 和删除 32×32 个文件，覆盖 virtio-fs 根的多文件元数据路径。tmpfs 单独测数据读写、单文件元数据和多文件目录遍历。检查数据、挂载类型和成功完成标记；4 vCPU 组另核验 guest 在线 CPU 数，跨 vCPU 唤醒项还要确认两端位于不同 vCPU。缺项或失败不计作通过。pVisor 使用 virtio-fs，Firecracker 使用 ext4/virtio-blk，不宣称裸盘等价。跨 vCPU 唤醒和多文件元数据项直接来自 kata 3.31.0 对照中发现的跨核 IPI 与目录元数据路径，用来防止后续回归。
