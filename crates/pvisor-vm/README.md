@@ -490,6 +490,12 @@ byte write to port `0x505`. The VMM logs the kernel panic and exits with 151
 even if PID 1 already reported success. Ordinary reboot and workload status
 keep their existing path. This notification does not publish or recover WAL.
 
+For a detached native container, set `PVISOR_KRUN_LOG=1` and
+`RUST_LOG=error,native_panic=debug` before launch to log up to 32 serial
+backtrace PCs on pvpanic. Keep the matching kernel ELF for symbolization.
+This best-effort trace excludes registers and panic text. Enabling full
+`init_or_kernel` debug logging separately includes raw serial data.
+
 For hardware acceptance, compile a disposable x86_64 native bundle with
 `panic!("pvpanic probe")` replacing `restart(ExitCode::Success)` in
 `sys_reboot` (the supervisor reports workload status before this call). For

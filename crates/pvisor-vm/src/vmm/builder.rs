@@ -801,6 +801,10 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     };
 
     let mut serial_devices = Vec::new();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let panic_trace = (vm_resources.rust_native_kernel && vm_resources.disable_implicit_console
+        && log::log_enabled!(target: "native_panic", log::Level::Debug))
+        .then(port_io::PanicTrace::default);
 
     if (cfg!(feature = "efi") || vm_resources.firmware_config.is_some())
         && !vm_resources.disable_implicit_console
@@ -809,7 +813,11 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     };
     if vm_resources.rust_native_kernel {
         let diagnostics: Box<dyn io::Write + Send> = if vm_resources.disable_implicit_console {
-            Box::new(port_io::PortOutputLog::default())
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let output = port_io::PortOutputLog::native(panic_trace.clone());
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let output = port_io::PortOutputLog::default();
+            Box::new(output)
         } else {
             Box::new(std::io::stderr())
         };
@@ -928,6 +936,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
             kernel_cmdline.insert("pvisor_pvpanic", "1")?;
             for vcpu in &mut vcpus {
                 vcpu.pvpanic_enabled = true;
+                vcpu.panic_trace = panic_trace.clone();
             }
         }
     }

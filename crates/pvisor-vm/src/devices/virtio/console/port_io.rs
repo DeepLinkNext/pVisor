@@ -227,9 +227,47 @@ fn make_non_blocking(as_rw_fd: &impl AsRawFd) -> Result<(), nix::Error> {
     Ok(())
 }
 
+// Only the native serial port feeds this trace. Never retain messages or registers.
+#[derive(Clone, Default)]
+pub(crate) struct PanicTrace(std::sync::Arc<std::sync::Mutex<Option<Vec<u64>>>>);
+
+impl PanicTrace {
+    fn line(&self, bytes: &[u8]) {
+        let Ok(line) = std::str::from_utf8(bytes) else { return };
+        let line = line.trim();
+        if line == "Printing stack trace:" {
+            if let Ok(mut trace) = self.0.lock() {
+                *trace = Some(Vec::new());
+            }
+            return;
+        }
+        let Some((frame, rest)) = line.split_once(": fn 0x") else { return };
+        let Some((_, pc)) = rest.split_once(" - pc 0x") else { return };
+        let Some(pc) = pc.strip_suffix(" / registers:") else { return };
+        if let (Ok(index), Ok(pc), Ok(mut trace)) =
+            (frame.parse::<usize>(), u64::from_str_radix(pc, 16), self.0.lock())
+        {
+            if let Some(frames) = trace.as_mut() {
+                if frames.len() < 32 && index == frames.len() + 1 {
+                    frames.push(pc);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn report(&self) {
+        let frames = self.0.try_lock().ok().and_then(|mut trace| trace.take());
+        if let Some(frames) = frames {
+            log::debug!(target: "native_panic", "Guest kernel PCs: {frames:#x?}");
+        }
+    }
+}
+
 // Guest diagnostics are debug logs, separate from workload stdout/stderr.
 #[derive(Default)]
 pub struct PortOutputLog {
+    trace: Option<PanicTrace>,
     buf: Vec<u8>,
 }
 
@@ -239,6 +277,11 @@ impl PortOutputLog {
 
     fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn native(trace: Option<PanicTrace>) -> Self {
+        Self { trace, ..Self::default() }
     }
 
     fn force_flush(&mut self) {
@@ -277,6 +320,9 @@ impl PortOutputLog {
         let mut start = 0;
         for (i, ch) in self.buf.iter().cloned().enumerate() {
             if ch == b'\n' {
+                if let Some(trace) = &self.trace {
+                    trace.line(&self.buf[start..i]);
+                }
                 log::log!(target: PortOutputLog::LOG_TARGET, Level::Debug, "{}", String::from_utf8_lossy(&self.buf[start..i]));
                 start = i + 1;
             }
@@ -459,6 +505,24 @@ mod tests {
 
     thread_local! {
         static RECORDS: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn native_panic_trace_is_bounded_and_isolated() {
+        use std::io::Write;
+        let trace = PanicTrace::default();
+        let mut serial = PortOutputLog { trace: Some(trace.clone()), ..Default::default() };
+        let frame = |i| format!("{i:4}: fn 0xffffffff80000000 - pc 0xffffffff80000001 / registers:\r\n");
+        serial.write_all(frame(1).as_bytes()).unwrap();
+        assert!(trace.0.lock().unwrap().is_none());
+        serial.write_all(b"Printing stack ").unwrap();
+        serial.write_all(b"trace:\r\nrax 0x1234\n1: fn 0x1 - pc 0xZZ / registers:\n").unwrap();
+        for i in 1..=40 {
+            serial.write_all(frame(i).as_bytes()).unwrap();
+        }
+        assert_eq!(trace.0.lock().unwrap().as_deref(), Some([0xffffffff80000001; 32].as_slice()));
+        serial.write_all(b"Printing stack trace:\n").unwrap();
+        assert!(trace.0.lock().unwrap().as_ref().unwrap().is_empty());
     }
 
     struct Capture;
