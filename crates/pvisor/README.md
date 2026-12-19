@@ -150,7 +150,16 @@ paths use that override unless a caller explicitly supplies another signal.
 For a nonzero stop timeout, PID 1 can acknowledge that all children were
 reaped when the host escalates to SIGKILL. Only this reply allows up to 60 s
 for final writeback before forced VM teardown. It does not confirm VM exit or
-override the authenticated exit status. Zero-timeout removal keeps its short grace.
+override the authenticated exit status. Zero-timeout removal keeps its short
+grace except for explicit `rm -f` of an isolated, running, one-shot WAL fork
+child on Linux x86-64. This operation directs the owner to terminate that VM
+without requesting a final guest sync of the private tree being deleted.
+Uncommitted guest changes are discarded even if later cleanup fails.
+The VM still has a 10-second termination deadline. Once its lease is gone,
+the owner has up to 30 seconds to finish its exit record. Removal still
+requires the original generation to be inactive. Ordinary stop, kill, parent
+VMs, children without WAL and instances with external mounts keep their
+existing shutdown paths.
 Empty/null Compose values inherit the image default rather than the image
 parser's legacy empty-spelling SIGTERM fallback.
 Docker-style workloads use the generic guest's pipe/PTY output adapter rather
@@ -1801,6 +1810,14 @@ client liveness probes through the public stopped-container removal path.
 Liveness probes open existing lease files without creating them, so observation
 cannot recreate a lock while the owner is deleting its directory. Anonymous
 volume retention considers other containers, excluding the instance being removed.
+
+On Linux x86-64, explicit removal by full ID reads the selected Session directly.
+After stop, removal checks the same ID and generation again. For ordinary
+non-Compose removal, the catalog protects rename, directory synchronization
+and shared image reclamation. A lease on the retired directory fences concurrent
+cleanup of the same ID. Private tree deletion then runs outside the catalog,
+serialized per store to bound concurrent filesystem work. A failed deletion can
+be retried with `pvisor rm --retired ID` after the original remover exits.
 
 Published TCP relays cancel the guest tunnel on client reset or failed input
 writes, releasing the bounded connection slot without waiting for the guest

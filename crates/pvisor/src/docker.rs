@@ -632,6 +632,11 @@ fn uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+enum StopIntent<'a> {
+    Stop(Option<&'a str>),
+    Remove,
+}
+
 impl Store {
     /// Open user-private container state and the common local image store.
     /// `PVISOR_DOCKER_HOME` selects container state; images use `PVISOR_IMAGE_STORE`,
@@ -1060,9 +1065,9 @@ impl Store {
             .with_context(|| format!("No such container: {selector}"))
     }
 
-    /// Resolve a start selector. A present full ID is read directly; names and
+    /// Resolve a start or removal selector. A present full ID is read directly; names and
     /// prefixes still use the catalog's exact-name/prefix semantics.
-    fn resolve_start(&self, selector: &str) -> anyhow::Result<Instance> {
+    fn resolve_for_mutation(&self, selector: &str) -> anyhow::Result<Instance> {
         if valid_container_id(selector)
             && let Some(instance) = self.observe_instance_by_id(selector)?
         {
@@ -1466,7 +1471,7 @@ impl Store {
         let mut output = None;
         {
             let _guard = self.lock_for_start(deadline)?;
-            instance = self.resolve_start(selector)?;
+            instance = self.resolve_for_mutation(selector)?;
             ensure!(
                 instance
                     .compose
@@ -1682,7 +1687,7 @@ impl Store {
         self.stop_selected(
             || self.resolve(selector).map(Some),
             timeout,
-            requested_signal,
+            StopIntent::Stop(requested_signal),
         )
         .map(|_| ())
     }
@@ -1691,8 +1696,12 @@ impl Store {
         &self,
         select: impl FnOnce() -> anyhow::Result<Option<Instance>>,
         timeout: Duration,
-        requested_signal: Option<&str>,
+        intent: StopIntent<'_>,
     ) -> anyhow::Result<Option<Instance>> {
+        let requested_signal = match intent {
+            StopIntent::Stop(signal) => signal,
+            StopIntent::Remove => Some("SIGKILL"),
+        };
         let parsed_signal = requested_signal
             .map(GuestSignal::parse_signal)
             .transpose()?;
@@ -1723,41 +1732,46 @@ impl Store {
         if !self.active(&instance)? {
             return Ok(Some(instance));
         }
-        let request = Request::Stop {
-            signal: parsed_signal
-                .or(instance.config.stop_signal)
-                .unwrap_or(instance.image.stop_signal),
-        };
-        let _ = self.request(&instance, &request);
-        while self.generation_active(&instance)? {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if self.generation_active(&instance)? {
-            let grace = Duration::from_secs(2);
-            let mut deadline = Instant::now() + grace;
-            let mut control = self.connect(&instance).ok();
-            if let Some(stream) = &mut control {
-                stream.set_write_timeout(Some(grace))?;
-                let kill = Request::Stop {
-                    signal: libc::SIGKILL,
-                };
-                if GuestFrameWrite::write_frame(stream, &kill).is_ok()
-                    && !timeout.is_zero()
-                    && let Some(remaining) = deadline.checked_duration_since(Instant::now())
-                    && !remaining.is_zero()
-                    && stream.set_read_timeout(Some(remaining)).is_ok()
-                    && let Ok(reply) = GuestFrameRead::read_frame::<Reply>(stream)
-                    && workload_reaped(&reply)
-                {
-                    // Allow a WAL barrier and its retry. Only the owner can confirm exit.
-                    deadline = Instant::now() + Duration::from_secs(60);
+        // A forced removal of an isolated WAL child discards its private root.
+        // Do not start a final guest sync that can outlive the killed vCPUs.
+        let discard = matches!(intent, StopIntent::Remove) && self.disposable_wal_child(&instance);
+        if !discard {
+            let request = Request::Stop {
+                signal: parsed_signal
+                    .or(instance.config.stop_signal)
+                    .unwrap_or(instance.image.stop_signal),
+            };
+            let _ = self.request(&instance, &request);
+            while self.generation_active(&instance)? {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    break;
                 }
-            }
-            while self.generation_active(&instance)? && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.generation_active(&instance)? {
+                let grace = Duration::from_secs(2);
+                let mut deadline = Instant::now() + grace;
+                let mut control = self.connect(&instance).ok();
+                if let Some(stream) = &mut control {
+                    stream.set_write_timeout(Some(grace))?;
+                    let kill = Request::Stop {
+                        signal: libc::SIGKILL,
+                    };
+                    if GuestFrameWrite::write_frame(stream, &kill).is_ok()
+                        && !timeout.is_zero()
+                        && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        && !remaining.is_zero()
+                        && stream.set_read_timeout(Some(remaining)).is_ok()
+                        && let Ok(reply) = GuestFrameRead::read_frame::<Reply>(stream)
+                        && workload_reaped(&reply)
+                    {
+                        // Allow a WAL barrier and its retry. Only the owner can confirm exit.
+                        deadline = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+                while self.generation_active(&instance)? && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
         {
@@ -1771,16 +1785,52 @@ impl Store {
                 &instance.generation,
             )?;
         }
+        let directory = self.directory(&instance.id);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.directory(&instance.id).exists() && self.generation_active(&instance)? {
-            ensure!(
-                Instant::now() < deadline,
-                "owner did not confirm VM termination"
-            );
+        let mut owner_deadline = None;
+        while self.generation_active(&instance)? {
+            let vm = lease_active(&directory.join("vm.lock"))?;
+            // Only a reaped, one-shot VM may use the separate receipt budget.
+            if discard && !vm && owner_deadline.is_none() {
+                owner_deadline = Some(Instant::now() + Duration::from_secs(30));
+            }
+            let limit = if vm {
+                deadline
+            } else {
+                owner_deadline.unwrap_or(deadline)
+            };
+            if Instant::now() >= limit {
+                let owner = lease_active(&directory.join("owner.lock"))?;
+                if !self.generation_active(&instance)? {
+                    break;
+                }
+                bail!(
+                    "owner did not confirm VM termination (vm lease active={vm}, owner lease active={owner})"
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(Some(instance))
     }
+
+    fn disposable_wal_child(&self, instance: &Instance) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let dir = self.directory(&instance.id);
+            instance.state == "running"
+                && instance.compose.is_none()
+                && live_fork::validate(&instance.config).is_ok()
+                && dir.join("fork.json").is_file()
+                && dir.join("work/branch-wal/window").is_file()
+                && dir.join("work/branch-wal/checkpoint").is_file()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = instance;
+            false
+        }
+    }
+
     /// Deliver a Linux signal to the selected main execution without a grace
     /// timer or later escalation. SIGKILL uses confirmed forced teardown and
     /// suppresses automatic restart; other signals may leave it running.
@@ -1806,27 +1856,29 @@ impl Store {
     /// Delete a stopped container. Named volumes always survive; `volumes` also
     /// removes its anonymous volumes. Force termination must be requested first.
     pub fn remove(&self, selector: &str, volumes: bool) -> anyhow::Result<()> {
-        let _guard = self.lock()?;
-        let instance = self.resolve(selector)?;
-        self.remove_selected(&instance, volumes)
+        let guard = self.lock()?;
+        let instance = self.resolve_for_mutation(selector)?;
+        self.remove_selected(&instance, volumes, guard)
     }
 
     /// Stop and remove a container admitted through one selector lookup.
     /// A completed auto-removal satisfies removal of that same container.
+    /// A running isolated WAL fork child is terminated directly through its owner.
+    /// This discards uncommitted private changes even if later cleanup fails.
     pub fn force_remove(&self, selector: &str, volumes: bool) -> anyhow::Result<()> {
         let admitted = self
             .stop_selected(
-                || self.resolve(selector).map(Some),
+                || self.resolve_for_mutation(selector).map(Some),
                 Duration::ZERO,
-                Some("SIGKILL"),
+                StopIntent::Remove,
             )?
             .context("forced removal did not admit a container")?;
         self.remove_after_stop(&admitted, volumes)
     }
 
     fn remove_after_stop(&self, admitted: &Instance, volumes: bool) -> anyhow::Result<()> {
-        let _guard = self.lock()?;
-        let Some(current) = self.find_id(&admitted.id)? else {
+        let guard = self.lock()?;
+        let Some(current) = self.observe_instance_by_id(&admitted.id)? else {
             return match self.directory(&admitted.id).symlink_metadata() {
                 Ok(_) => bail!("container directory remains without a catalog record"),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1846,7 +1898,7 @@ impl Store {
             current.generation == admitted.generation,
             "container execution changed during forced removal"
         );
-        self.remove_selected(&current, volumes)
+        self.remove_selected(&current, volumes, guard)
     }
 
     fn find_id(&self, id: &str) -> anyhow::Result<Option<Instance>> {
@@ -1859,7 +1911,7 @@ impl Store {
         timeout: Duration,
         signal: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.stop_selected(|| self.find_id(id), timeout, signal)
+        self.stop_selected(|| self.find_id(id), timeout, StopIntent::Stop(signal))
             .map(|_| ())
     }
 
@@ -1870,32 +1922,37 @@ impl Store {
         volumes: bool,
     ) -> anyhow::Result<()> {
         self.stop_recorded(id, timeout, None)?;
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         if let Some(instance) = self.find_id(id)? {
-            self.remove_selected(&instance, volumes)?;
+            self.remove_selected(&instance, volumes, guard)?;
         }
         Ok(())
     }
 
     fn remove_pending_recorded(&self, id: &str, volumes: bool) -> anyhow::Result<()> {
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         if let Some(instance) = self.find_id(id)? {
             ensure!(
                 instance.state == "created" && !self.active(&instance)?,
                 "pending replacement has unexpected lifecycle; preserve it for inspection"
             );
-            self.remove_selected(&instance, volumes)?;
+            self.remove_selected(&instance, volumes, guard)?;
         }
         Ok(())
     }
 
-    fn remove_selected(&self, instance: &Instance, volumes: bool) -> anyhow::Result<()> {
+    fn remove_selected(
+        &self,
+        instance: &Instance,
+        volumes: bool,
+        catalog: File,
+    ) -> anyhow::Result<()> {
         ensure!(
             !self.active(instance)? && instance.state != "starting",
             "cannot remove a running container"
         );
         let _stages = staging::lock_previous(self, instance, true)?;
-        self.remove_instance_files(instance, volumes)
+        self.retire_files(instance, volumes, Some(catalog))
     }
     /// Finish an authorized directory deletion by full container ID.
     /// Repeating a completed retirement is harmless. Active records are refused.
@@ -1920,7 +1977,7 @@ impl Store {
         match retired.symlink_metadata() {
             Ok(metadata) => {
                 ensure!(metadata.is_dir(), "invalid retired container directory");
-                self.reap_retired(&retired, id)
+                self.reap_retired(&retired, id, None)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -1930,6 +1987,15 @@ impl Store {
     // Caller holds the catalog lock and has fenced the workload. A completing
     // owner retains its own lease; public removal independently refuses owners.
     fn remove_instance_files(&self, instance: &Instance, volumes: bool) -> anyhow::Result<()> {
+        self.retire_files(instance, volumes, None)
+    }
+
+    fn retire_files(
+        &self,
+        instance: &Instance,
+        volumes: bool,
+        mut catalog: Option<File>,
+    ) -> anyhow::Result<()> {
         if volumes {
             for mount in &instance.config.mounts {
                 if let Some(name) = mount
@@ -1969,7 +2035,13 @@ impl Store {
             .map(|member| self.prepare_compose_retirement(instance, member, &directory))
             .transpose()?;
         fs::rename(directory, &retired)?;
-        self.reap_retired(&retired, &instance.id)?;
+        // Compose must retain the catalog through retirement receipt removal.
+        let release = if receipt.is_none() {
+            catalog.take()
+        } else {
+            None
+        };
+        self.reap_retired(&retired, &instance.id, release)?;
         if let Some(receipt) = receipt {
             self.finish_compose_retirement(&receipt)?;
         }
@@ -2024,7 +2096,12 @@ impl Store {
         Ok(true)
     }
 
-    fn reap_retired(&self, directory: &Path, id: &str) -> anyhow::Result<()> {
+    fn reap_retired(
+        &self,
+        directory: &Path,
+        id: &str,
+        _catalog: Option<File>,
+    ) -> anyhow::Result<()> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         use pvisor_journal::api::{DurableFiles, Persistence};
 
@@ -2032,7 +2109,26 @@ impl Store {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             (|| -> anyhow::Result<()> {
+                // A retry must not race the original remover after catalog unlock.
+                let lease = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(directory)?;
+                lease
+                    .try_lock_exclusive()
+                    .context("retirement already in progress")?;
                 if self.reap_retired_images(directory)? {
+                    // The durable rename and shared image work are complete. Only
+                    // this private tree remains, fenced by the directory lease.
+                    let _cleanup = if let Some(catalog) = _catalog {
+                        drop(catalog);
+                        // Serialize bulk unlinks per store without delaying owner receipts.
+                        let queue = File::open(self.retired_root())?;
+                        FileExt::lock_exclusive(&queue)?;
+                        Some(queue)
+                    } else {
+                        None
+                    };
                     // Keep the plan through a partial directory deletion. Once the
                     // plan is gone, only an empty retirement directory can remain.
                     let entries = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
@@ -4984,6 +5080,8 @@ mod tests {
         assert_eq!(observed.id, target.id);
         assert_eq!(observed.generation, target.generation);
         assert!(store.resolve(&target.id).is_err());
+        store.force_remove(&target.id, false).unwrap();
+        assert!(!store.directory(&target.id).exists());
     }
 
     #[test]
@@ -4992,15 +5090,21 @@ mod tests {
         let mut config = request();
         config.name = Some("e".repeat(64));
         let named = store.create(config).unwrap();
-        assert_eq!(store.resolve_start(&named.name).unwrap().id, named.id);
+        assert_eq!(
+            store.resolve_for_mutation(&named.name).unwrap().id,
+            named.id
+        );
 
         let target = store.create(request()).unwrap();
         let unrelated = store.directory(&"d".repeat(64));
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("instance.json"), b"invalid").unwrap();
 
-        assert_eq!(store.resolve_start(&target.id).unwrap().id, target.id);
-        assert!(store.resolve_start(&target.name).is_err());
+        assert_eq!(
+            store.resolve_for_mutation(&target.id).unwrap().id,
+            target.id
+        );
+        assert!(store.resolve_for_mutation(&target.name).is_err());
     }
 
     #[test]
@@ -5227,6 +5331,40 @@ mod tests {
         assert_eq!(fs::read(named.join("value")).unwrap(), b"retained");
         drop(owner);
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn docker_removal_waits_for_private_cleanup_outside_the_catalog() {
+        let (_temporary, store, _) = fixture();
+        let instance = store.create(request()).unwrap();
+        private_directory(&store.retired_root()).unwrap();
+        let queue = File::open(store.retired_root()).unwrap();
+        queue.try_lock_exclusive().unwrap();
+        let observer = File::open(store.root.join("catalog.lock")).unwrap();
+        let retired = store.retired_directory(&instance.id);
+        let remover = store.clone();
+        let id = instance.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let _ = tx.send(remover.force_remove(&id, false));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !retired.exists() || observer.try_lock_exclusive().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "catalog remained locked during cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(retired.join(RETIRED_IMAGES).is_file());
+        assert!(rx.try_recv().is_err());
+        drop(observer);
+        assert!(store.remove_retired(&instance.id).is_err());
+        drop(queue);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        task.join().unwrap();
+        assert!(!retired.exists());
+    }
+
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn docker_removal_keeps_the_plan_until_the_retired_directory_is_empty() {
@@ -5243,6 +5381,13 @@ mod tests {
         fs::rename(directory, &retired).unwrap();
         let store = Store::open(temporary.path().join("docker")).unwrap();
         assert!(store.all().unwrap().is_empty());
+
+        let lease = File::open(&retired).unwrap();
+        lease.try_lock_exclusive().unwrap();
+        let busy = store.remove_retired(&instance.id).unwrap_err();
+        assert!(format!("{busy:#}").contains("retirement already in progress"));
+        assert_eq!(fs::read(retired.join(RETIRED_IMAGES)).unwrap(), plan);
+        drop(lease);
 
         let plan_path = retired.join(RETIRED_IMAGES);
         fs::remove_file(&plan_path).unwrap();
@@ -5303,6 +5448,32 @@ mod tests {
         assert!(!store.directory(&instance.id).exists());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn docker_force_remove_only_discards_running_isolated_wal_children() {
+        let (_tmp, store, _) = fixture();
+        let mut child = store.create(request()).unwrap();
+        child.config.branchable = true;
+        child.config.network = false;
+        child.state = "running".into();
+        let dir = store.directory(&child.id);
+        let wal = dir.join("work/branch-wal");
+        fs::create_dir_all(&wal).unwrap();
+        fs::write(wal.join("checkpoint"), []).unwrap();
+        fs::write(wal.join("window"), []).unwrap();
+        assert!(!store.disposable_wal_child(&child));
+        fs::write(dir.join("fork.json"), []).unwrap();
+        assert!(store.disposable_wal_child(&child));
+        child.state = "starting".into();
+        assert!(!store.disposable_wal_child(&child));
+        child.state = "running".into();
+        child.config.network = true;
+        assert!(!store.disposable_wal_child(&child));
+        child.config.network = false;
+        fs::remove_file(wal.join("window")).unwrap();
+        assert!(!store.disposable_wal_child(&child));
+    }
+
     #[test]
     fn docker_force_remove_does_not_follow_a_reused_name_or_execution() {
         let (_temporary, store, _) = fixture();
@@ -5313,7 +5484,7 @@ mod tests {
             .stop_selected(
                 || store.resolve("reused").map(Some),
                 Duration::ZERO,
-                Some("SIGKILL"),
+                StopIntent::Remove,
             )
             .unwrap()
             .unwrap();
