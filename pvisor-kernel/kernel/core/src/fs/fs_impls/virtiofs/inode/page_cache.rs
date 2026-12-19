@@ -285,9 +285,24 @@ impl VirtioFsInode {
         let Some(inner) = inode.inner.try_read() else {
             return false;
         };
-        inner
-            .page_cache()
-            .is_none_or(|cache| cache.as_vmo().reclaim_file_page(*idx, Some(*paddr)))
+        let Some(cache) = &inner.page_cache else {
+            return true;
+        };
+        if cache.pages.as_vmo().reclaim_file_page(*idx, Some(*paddr)) {
+            return true;
+        }
+        // An invalidated slot can still be waiting for a refill. Exclude readers
+        // before removing it, and recheck exposure across the lock transition.
+        if cache.exposed {
+            return false;
+        }
+        drop(inner);
+        let Some(inner) = inode.inner.try_write() else {
+            return false;
+        };
+        inner.page_cache.as_ref().is_none_or(|cache| {
+            !cache.exposed && cache.pages.as_vmo().reclaim_immutable_page(*idx, *paddr)
+        })
     }
 
     fn remember_read_pages<'a>(

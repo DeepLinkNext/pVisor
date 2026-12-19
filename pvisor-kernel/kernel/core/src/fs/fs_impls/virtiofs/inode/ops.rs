@@ -217,8 +217,18 @@ impl VirtioFsInode {
             .checked_add(write_len)
             .ok_or_else(|| Error::with_message(Errno::EOVERFLOW, "virtiofs write size overflow"))?;
 
-        if let Some(cache) = &inner.page_cache {
-            cache.invalidate(offset..write_end)?;
+        if let Some(cache) = &mut inner.page_cache
+            && offset < cache.pages.size()
+        {
+            // A private clean slot can be refilled without an RCU grace period per write.
+            let index = offset / PAGE_SIZE;
+            let reset = !cache.exposed
+                && write_len != 0
+                && index == (write_end - 1) / PAGE_SIZE
+                && cache.pages.invalidate_private_page(index);
+            if !reset {
+                cache.invalidate(offset..write_end)?;
+            }
         }
 
         let written = self.do_direct_write(offset, reader, fh, flags)?;

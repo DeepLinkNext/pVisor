@@ -109,6 +109,8 @@ pub(crate) use options::VmoOptions;
 /// - `UpToDate -> Dirty`: buffered writes modify the page under the page lock,
 ///   or the page is mapped writably to userspace.
 /// - `Dirty -> UpToDate`: the VMO writeback path hands the page to the backend.
+/// - `UpToDate -> Uninit`: an exclusively owned file cache invalidates clean
+///   data before a write to the backend, retaining the frame for refills.
 /// - `UpToDate -> Evicted`: the page is evicted and the page lock is held until
 ///   the page is removed from the VMO.
 ///
@@ -497,8 +499,8 @@ impl Vmo {
         true
     }
 
-    /// Reclaims the registered frame of a read-only backend, including an
-    /// abandoned, uninitialized frame after a failed read.
+    /// Reclaims a read-only frame, including an uninitialized slot. Mutable
+    /// files must exclude all readers and writers and have no exposed mappings.
     pub(crate) fn reclaim_immutable_page(&self, idx: usize, paddr: usize) -> bool {
         let Some(mut mappings) = self.rmap.try_lock() else {
             return false;

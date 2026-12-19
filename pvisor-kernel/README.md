@@ -781,9 +781,12 @@ restoring the host write limit, and the host contents before closing the
 dirty mapping.
 
 On virtio-fs, buffered reads alone use a private clean page cache. A write
-evicts overlapping pages under the inode lock and sends only the caller's
+invalidates overlapping pages under the inode lock and sends only the caller's
 bytes on its own file handle. It returns the host's accepted count or error;
-subsequent buffered reads refill evicted pages from the server. `fsync` does
+subsequent buffered reads refill invalidated pages from the server. For a
+write within one page, an exclusively owned clean cache can keep the frame
+uninitialized instead of retiring the slot through RCU. The frame remains
+eligible for reclaim. `fsync` does
 not scan this clean cache, but still sends and waits for the server `FSYNC`.
 Handing out the cache VMO (including for `mmap`) switches the inode to its
 mapped write-through and flush path under the same lock. This transition is
