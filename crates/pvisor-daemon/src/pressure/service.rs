@@ -255,7 +255,7 @@ async fn handle(owner: &Arc<Mutex<Owner>>, envelope: Envelope) -> Result<Snapsho
     let mut state = owner.lock().await;
     let entry = state.policy.snapshot.entries.get_mut(&id).unwrap();
     match &result {
-        Ok(()) => entry.state = State::Active,
+        Ok(_) => entry.state = State::Active,
         Err(error) => {
             entry.state = State::Failed;
             entry.error = Some(format!("{error:#}").chars().take(512).collect());
@@ -301,6 +301,12 @@ fn check_budget(root: &Path, budget: u64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ControlAck {
+    Completed,
+    BranchDeltaBudget,
+}
+
 impl Bound {
     fn check_cgroup(&self) -> Result<()> {
         let m = fs::symlink_metadata(&self.binding.cgroup)
@@ -330,7 +336,7 @@ impl Bound {
         Ok(())
     }
 
-    async fn control(&self, command: HostVmCommand) -> Result<()> {
+    async fn control(&self, command: HostVmCommand) -> Result<ControlAck> {
         self.check_cgroup()?;
         let m = fs::symlink_metadata(&self.binding.socket)?;
         ensure!(
@@ -352,6 +358,17 @@ impl Bound {
                 pvisor::docker::managed::exchange(&path, device, inode, &target, command)
             })
             .await??;
+            if let Some(pvisor::docker::managed::OffloadRefusal::BranchDeltaBudget) =
+                status.offload_refusal
+            {
+                ensure!(
+                    expected == pvisor_core::operation::VmState::Offloaded
+                        && status.state == pvisor_core::operation::VmState::Running
+                        && status.memory.is_none(),
+                    "inconsistent branch offload refusal"
+                );
+                return Ok(ControlAck::BranchDeltaBudget);
+            }
             ensure!(
                 status.state == expected,
                 "container native state was not acknowledged"
@@ -365,7 +382,7 @@ impl Bound {
             } else {
                 ensure!(status.memory.is_none(), "unexpected container RAM report");
             }
-            return Ok(());
+            return Ok(ControlAck::Completed);
         }
         let Target::Session(target) = &self.binding.target else {
             unreachable!()
@@ -410,7 +427,7 @@ impl Bound {
                 _ => anyhow::bail!("native control did not acknowledge expected VM state"),
             }
         }
-        Ok(())
+        Ok(ControlAck::Completed)
     }
 }
 
@@ -606,7 +623,12 @@ pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
                         // must finish or retain uncertainty before releasing slots.
                         let result = bound.control(command).await;
                         let mut state = owner.lock().await;
-                        state.policy.finish(action, result);
+                        match (action, result) {
+                            (Action::Offload(id), Ok(ControlAck::BranchDeltaBudget)) => state.policy.refuse_offload(id),
+                            (action, Ok(ControlAck::Completed)) => state.policy.finish(action, Ok(())),
+                            (action, Ok(ControlAck::BranchDeltaBudget)) => state.policy.finish(action, Err(anyhow::anyhow!("unexpected resume refusal"))),
+                            (action, Err(error)) => state.policy.finish(action, Err(error)),
+                        }
                         let _ = state.save();
                     });
                 }
@@ -1042,6 +1064,10 @@ mod tests {
                 ),
                 (
                     HostVmCommand::Offload { file: None },
+                    pvisor_core::operation::VmState::Running,
+                ),
+                (
+                    HostVmCommand::Offload { file: None },
                     pvisor_core::operation::VmState::Offloaded,
                 ),
                 (
@@ -1068,7 +1094,15 @@ mod tests {
                         version: 1,
                         request_id: request.request_id,
                         target: target.clone(),
-                        result: Ok(pvisor::docker::managed::Status { state, memory }),
+                        result: Ok(pvisor::docker::managed::Status {
+                            state,
+                            memory,
+                            offload_refusal: (matches!(expected, HostVmCommand::Offload { .. })
+                                && state == pvisor_core::operation::VmState::Running)
+                                .then_some(
+                                    pvisor::docker::managed::OffloadRefusal::BranchDeltaBudget,
+                                ),
+                        }),
                     },
                 )
                 .await
@@ -1076,6 +1110,13 @@ mod tests {
             }
         });
         bound.control(HostVmCommand::Status).await.unwrap();
+        assert_eq!(
+            bound
+                .control(HostVmCommand::Offload { file: None })
+                .await
+                .unwrap(),
+            ControlAck::BranchDeltaBudget,
+        );
         bound
             .control(HostVmCommand::Offload { file: None })
             .await

@@ -157,7 +157,7 @@ mod tests {
             memory.write_slice(&[value], GuestAddress(8192)).unwrap();
             memory.write_slice(&[value], GuestAddress(gpa)).unwrap();
             // No other user of these mappings is running.
-            let report = unsafe { owner.offload() }.unwrap();
+            let report = unsafe { owner.offload() }.unwrap().unwrap();
             assert!((4096..=16384).contains(&report.resident_before));
             assert_eq!(report.resident_after, Some(0));
             assert_eq!(bytes(&memory)[8192], value);
@@ -181,7 +181,7 @@ mod tests {
                 .write_slice(&[id as u8 + 1], GuestAddress(23))
                 .unwrap();
             let expected = bytes(memory);
-            let first = unsafe { owner.offload() }.unwrap();
+            let first = unsafe { owner.offload() }.unwrap().unwrap();
             assert_eq!(first.resident_before, 16384);
             assert_eq!(first.resident_after, Some(0));
             assert_eq!(first.newly_private_bytes, 4096);
@@ -193,7 +193,7 @@ mod tests {
                 .write_slice(&[id as u8 + 9], GuestAddress(24))
                 .unwrap();
             let expected = bytes(memory);
-            let again = unsafe { owner.offload() }.unwrap();
+            let again = unsafe { owner.offload() }.unwrap().unwrap();
             assert_eq!(again.newly_private_bytes, 0);
             assert_eq!(again.private_backing_bytes, 4096);
             assert_eq!(bytes(memory), expected);
@@ -206,7 +206,7 @@ mod tests {
         drop(input);
         for (id, (memory, owner)) in branches.iter_mut().enumerate() {
             assert_eq!(bytes(memory)[23], id as u8 + 2);
-            unsafe { owner.offload() }.unwrap();
+            unsafe { owner.offload() }.unwrap().unwrap();
             assert_eq!(bytes(memory)[24], id as u8 + 10);
         }
     }
@@ -233,14 +233,14 @@ mod tests {
         first.0.write_slice(&[0x37], GuestAddress(0)).unwrap();
         let host = first.0.get_host_address(GuestAddress(0)).unwrap();
         assert!(first.1.private_candidate(host as u64).unwrap());
-        assert_eq!(unsafe { first.1.offload() }.unwrap().newly_private_bytes, 4096);
+        assert_eq!(unsafe { first.1.offload() }.unwrap().unwrap().newly_private_bytes, 4096);
         assert!(!first.1.private_candidate(host as u64).unwrap());
         assert_eq!(bytes(&first.0)[0], 0x37);
         for (memory, owner) in siblings {
             let mut page = [0];
             memory.read_slice(&mut page, GuestAddress(0)).unwrap();
             assert_eq!(page, [0x91]);
-            let report = unsafe { owner.offload() }.unwrap();
+            let report = unsafe { owner.offload() }.unwrap().unwrap();
             assert!(report.resident_before >= 4096);
             assert_eq!(report.resident_after, Some(0));
             assert_eq!(report.newly_private_bytes, 0);
@@ -253,10 +253,10 @@ mod tests {
         let input = restore(false);
         let (memory, mut owner) = branch(&input);
         memory.write_slice(&vec![0; 4096], GuestAddress(0)).unwrap();
-        unsafe { owner.offload() }.unwrap();
+        unsafe { owner.offload() }.unwrap().unwrap();
         assert_eq!(&bytes(&memory)[..4096], &[0; 4096]);
         memory.write_slice(b"later", GuestAddress(4100)).unwrap();
-        let report = unsafe { owner.offload() }.unwrap();
+        let report = unsafe { owner.offload() }.unwrap().unwrap();
         assert_eq!(report.newly_private_bytes, 4096);
         assert_eq!(report.private_backing_bytes, 8192);
         assert_eq!(&bytes(&memory)[4100..4105], b"later");
@@ -273,7 +273,7 @@ mod tests {
             .write_slice(b"zero branch", GuestAddress(8192))
             .unwrap();
         let before = bytes(&memory);
-        unsafe { owner.offload() }.unwrap();
+        unsafe { owner.offload() }.unwrap().unwrap();
         assert_eq!(bytes(&memory), before);
         let (_, other) = branch(&input);
         assert!(other.private.is_empty());
@@ -297,14 +297,14 @@ mod tests {
         }
         let mut expected = vec![0; size];
         memory.read_slice(&mut expected, GuestAddress(0)).unwrap();
-        let report = unsafe { owner.offload() }.unwrap();
+        let report = unsafe { owner.offload() }.unwrap().unwrap();
         assert_eq!(report.delta_runs, MAX_DELTA_RUNS);
         assert_eq!(owner.padding_pages, 1);
         let mut actual = vec![0; size];
         memory.read_slice(&mut actual, GuestAddress(0)).unwrap();
         assert_eq!(actual, expected);
         memory.write_slice(&[0x44], GuestAddress(4096)).unwrap();
-        assert_eq!(unsafe { owner.offload() }.unwrap().newly_private_bytes, 0);
+        assert_eq!(unsafe { owner.offload() }.unwrap().unwrap().newly_private_bytes, 0);
         assert_eq!(memory.read_obj::<u8>(GuestAddress(4096)).unwrap(), 0x44);
         assert_eq!(sibling.read_obj::<u8>(GuestAddress(4096)).unwrap(), 0x93);
     }
@@ -336,6 +336,47 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(cost, 2);
         assert_eq!(added, pages(&[19, 20]));
+    }
+
+    #[rstest::rstest]
+    #[case::unbridgeable_gaps(4, MAX_DELTA_RUNS + 1)]
+    #[case::padding_over_ten_percent(2, MAX_DELTA_RUNS * 2)]
+    fn refused_delta_keeps_live_ram_and_allows_later_offload(
+        #[case] stride: usize,
+        #[case] runs: usize,
+    ) {
+        let mut input = restore(false);
+        let size = stride * runs * 4096;
+        let base = tempfile::tempfile().unwrap();
+        base.set_len(size as u64).unwrap();
+        input.ram_file = Arc::new(base);
+        input.state.ram[0].len = size as u64;
+        let layout = [(GuestAddress(0), size)];
+        let memory = input.map_ram(&layout).unwrap();
+        let sibling = input.map_ram(&layout).unwrap();
+        let delta = Arc::new(tempfile::tempfile().unwrap());
+        let mut owner = BranchRam::new(&memory, &input, delta.clone()).unwrap();
+        // First establish an existing shared delta mapping and a known disk image.
+        memory.write_obj(0xabu8, GuestAddress(0)).unwrap();
+        unsafe { owner.offload() }.unwrap().unwrap();
+        for offset in (stride * 4096..size).step_by(stride * 4096) {
+            memory.write_obj(0x35u8, GuestAddress(offset as u64)).unwrap();
+        }
+        let before = delta.metadata().unwrap().blocks();
+        assert!(unsafe { owner.offload() }.unwrap().is_none());
+        assert_eq!(delta.metadata().unwrap().blocks(), before);
+        assert_eq!(owner.private, BTreeSet::from([0]));
+        assert_eq!(owner.padding_pages, 0);
+        assert_eq!(memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0xab);
+        let address = GuestAddress((stride * 4096) as u64);
+        assert_eq!(memory.read_obj::<u8>(address).unwrap(), 0x35);
+        assert_eq!(sibling.read_obj::<u8>(address).unwrap(), 0);
+        // A later workload makes the layout contiguous.
+        memory.write_slice(&vec![0x57; size], GuestAddress(0)).unwrap();
+        let report = unsafe { owner.offload() }.unwrap().unwrap();
+        assert_eq!(report.delta_runs, 1);
+        assert_eq!(memory.read_obj::<u8>(address).unwrap(), 0x57);
+        assert_eq!(sibling.read_obj::<u8>(address).unwrap(), 0);
     }
 
     #[test]
@@ -400,6 +441,9 @@ struct Range {
     length: usize,
     offset: u64,
 }
+
+#[derive(Debug)]
+struct DeltaBudgetExceeded(String);
 
 pub(super) struct BranchRam {
     delta: Arc<File>,
@@ -526,7 +570,7 @@ impl BranchRam {
         next: &mut BTreeSet<u64>,
         added: &mut BTreeSet<u64>,
         limit: usize,
-    ) -> io::Result<(Vec<Range>, usize)> {
+    ) -> Result<(Vec<Range>, usize), DeltaBudgetExceeded> {
         let runs = self.runs(next);
         if runs.len() <= limit {
             return Ok((runs, 0));
@@ -552,7 +596,7 @@ impl BranchRam {
         let padding = singles + 2 * doubles;
         let data_pages = next.len() - self.padding_pages;
         if doubles > gaps[1].len() || self.padding_pages + padding > data_pages / 10 {
-            return Err(io::Error::other(format!(
+            return Err(DeltaBudgetExceeded(format!(
                 "branch delta VMA budget exceeded: {} runs, {} one-page and {} two-page gaps, {} prior padding pages, {} data pages",
                 runs.len(), gaps[0].len(), gaps[1].len(), self.padding_pages, data_pages
             )));
@@ -569,11 +613,13 @@ impl BranchRam {
         Ok((self.runs(next), padding))
     }
 
+    /// None means planning exceeded the delta budget before any write or remap.
+    ///
     /// # Safety
     /// All recorded mappings must still be exclusively owned and unchanged.
     /// No CPU/device/host writer or other pager may access RAM until return.
     /// On any error the caller must terminate, never resume or retry the VM.
-    pub(super) unsafe fn offload(&mut self) -> Result<Report, String> {
+    pub(super) unsafe fn offload(&mut self) -> Result<Option<Report>, String> {
         if self.poisoned {
             return Err("failed branch offload; terminate VMM".into());
         }
@@ -610,7 +656,7 @@ impl BranchRam {
         Ok(resident)
     }
 
-    unsafe fn offload_inner(&mut self) -> io::Result<Report> {
+    unsafe fn offload_inner(&mut self) -> io::Result<Option<Report>> {
         let mut added = BTreeSet::new();
         let resident_before = self.scan_pages(|offset, entry| {
             if !self.private.contains(&offset) && needs_save(entry) {
@@ -618,7 +664,13 @@ impl BranchRam {
             }
         })?;
         let mut next = self.private.union(&added).copied().collect::<BTreeSet<_>>();
-        let (private_runs, padding) = self.compact_delta_runs(&mut next, &mut added, MAX_DELTA_RUNS)?;
+        let (private_runs, padding) = match self.compact_delta_runs(&mut next, &mut added, MAX_DELTA_RUNS) {
+            Ok(plan) => plan,
+            Err(DeltaBudgetExceeded(reason)) => {
+                log::warn!("{reason}");
+                return Ok(None);
+            }
+        };
         // Stage every new COW page before changing any mapping. Zero writes are
         // intentional: a modified-to-zero page overrides nonzero baseline bytes.
         let added_runs = self.runs(&added);
@@ -675,7 +727,7 @@ impl BranchRam {
         }
         let logical_bytes = self.ranges.iter().map(|r| r.length as u64).sum();
         let private_backing_bytes = self.private.len() as u64 * self.page as u64;
-        Ok(Report {
+        Ok(Some(Report {
             logical_bytes,
             resident_before,
             resident_after: self.scan_pages(|_, _| {}).ok(),
@@ -683,6 +735,6 @@ impl BranchRam {
             private_backing_bytes,
             retained_base_bytes: logical_bytes - private_backing_bytes,
             delta_runs: private_runs.len(),
-        })
+        }))
     }
 }

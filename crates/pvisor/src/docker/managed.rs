@@ -11,7 +11,7 @@ use pvisor_core::{
     host_protocol::HostVmCommand,
     operation::{VmMemory, VmState},
 };
-use pvisor_vm::api::VmControl;
+use pvisor_vm::api::VmOffload;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -71,6 +71,14 @@ pub struct Request {
     /// Only Status, Offload {file: None}, and Resume are supported.
     pub command: HostVmCommand,
 }
+/// A declined offload that left the VM running and its RAM untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffloadRefusal {
+    /// The private delta would exceed the allowed mapping or padding budget.
+    BranchDeltaBudget,
+}
+
 /// Acknowledged native state. Resume acknowledgement is not guest HTTP readiness;
 /// the caller must check the existing guest channel before sending tools.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +88,9 @@ pub struct Status {
     pub state: VmState,
     /// Best-effort native reclaim report; not a guaranteed physical saving.
     pub memory: Option<VmMemory>,
+    /// Present only on the offload response, never on a later status query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_refusal: Option<OffloadRefusal>,
 }
 /// Correlated response. Failure may follow effects; retain reservations until
 /// independent process/cgroup/mount teardown is confirmed.
@@ -189,7 +200,7 @@ pub(super) fn validate_config(config: &super::Create) -> Result<()> {
 struct Control {
     target: Target,
     backing: PathBuf,
-    vm: Arc<dyn VmControl>,
+    vm: Arc<dyn VmOffload>,
     status: Status,
     failed: bool,
 }
@@ -216,14 +227,22 @@ impl Control {
                     self.status.state == VmState::Running,
                     "offload requires Running"
                 );
-                self.vm.offload_ram().map(|report| Status {
-                    state: VmState::Offloaded,
-                    memory: Some(VmMemory {
-                        backing_file: self.backing.clone(),
-                        backed_bytes: report.backed_bytes,
-                        resident_before_bytes: report.resident_before_bytes,
-                        resident_after_bytes: report.resident_after_bytes,
-                    }),
+                self.vm.try_offload_ram().map(|outcome| match outcome {
+                    None => Status {
+                        state: VmState::Running,
+                        memory: None,
+                        offload_refusal: Some(OffloadRefusal::BranchDeltaBudget),
+                    },
+                    Some(report) => Status {
+                        state: VmState::Offloaded,
+                        offload_refusal: None,
+                        memory: Some(VmMemory {
+                            backing_file: self.backing.clone(),
+                            backed_bytes: report.backed_bytes,
+                            resident_before_bytes: report.resident_before_bytes,
+                            resident_after_bytes: report.resident_after_bytes,
+                        }),
+                    },
                 })
             }
             HostVmCommand::Resume => {
@@ -233,6 +252,7 @@ impl Control {
                 );
                 self.vm.resume().map(|()| Status {
                     state: VmState::Running,
+                    offload_refusal: None,
                     memory: None,
                 })
             }
@@ -240,7 +260,9 @@ impl Control {
         };
         match result {
             Ok(status) => {
-                self.status = status.clone();
+                if status.offload_refusal.is_none() {
+                    self.status = status.clone();
+                }
                 Ok(status)
             }
             Err(error) => {
@@ -275,7 +297,7 @@ impl Endpoint {
             stop: Arc::new(AtomicBool::new(false)),
         })
     }
-    pub(super) fn start(&mut self, vm: Arc<dyn VmControl>) -> Result<()> {
+    pub(super) fn start(&mut self, vm: Arc<dyn VmOffload>) -> Result<()> {
         let listener = self
             .listener
             .take()
@@ -286,6 +308,7 @@ impl Endpoint {
             backing: self.backing.clone(),
             vm,
             status: Status {
+                offload_refusal: None,
                 state: VmState::Running,
                 memory: None,
             },
@@ -353,13 +376,23 @@ impl Drop for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvisor_vm::api::RamReclaim;
+    use pvisor_vm::api::{RamReclaim, VmControl};
     use std::sync::atomic::AtomicUsize;
     #[derive(Default)]
     struct Mock {
         paused: AtomicBool,
         calls: AtomicUsize,
         fail: AtomicBool,
+        refuse: AtomicBool,
+    }
+    impl VmOffload for Mock {
+        fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String> {
+            if self.refuse.swap(false, Ordering::SeqCst) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(None);
+            }
+            self.offload_ram().map(Some)
+        }
     }
     impl VmControl for Mock {
         fn is_paused(&self) -> Result<bool, String> {
@@ -400,6 +433,7 @@ mod tests {
                 backing: "/private/ram".into(),
                 vm: vm.clone(),
                 status: Status {
+                    offload_refusal: None,
                     state: VmState::Running,
                     memory: None,
                 },
@@ -444,6 +478,34 @@ mod tests {
         assert!(c.apply(&r).is_err());
         assert_eq!(vm.calls.load(Ordering::SeqCst), 2);
     }
+    #[test]
+    fn refused_offload_is_a_running_one_shot_acknowledgement() {
+        let (mut c, vm) = control();
+        vm.refuse.store(true, Ordering::SeqCst);
+        let r = request(&c, HostVmCommand::Offload { file: None });
+        let reply = c.apply(&r).unwrap();
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({
+                "state": "running", "memory": null, "offload_refusal": "branch_delta_budget"
+            })
+        );
+        let r = request(&c, HostVmCommand::Status);
+        let status = c.apply(&r).unwrap();
+        assert_eq!(status.state, VmState::Running);
+        assert!(
+            serde_json::to_value(status)
+                .unwrap()
+                .get("offload_refusal")
+                .is_none()
+        );
+        let r = request(&c, HostVmCommand::Resume);
+        assert!(c.apply(&r).is_err());
+        let r = request(&c, HostVmCommand::Offload { file: None });
+        assert_eq!(c.apply(&r).unwrap().state, VmState::Offloaded);
+        assert_eq!(vm.calls.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn failed_native_transition_fences_later_controls() {
         let (mut c, vm) = control();

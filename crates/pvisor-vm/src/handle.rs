@@ -297,6 +297,14 @@ impl VmmHandle {
         &self,
         idle_epoch: Option<u64>,
     ) -> Result<Option<RamReclaim>, String> {
+        self.offload_transition(idle_epoch, false)
+    }
+
+    fn offload_transition(
+        &self,
+        idle_epoch: Option<u64>,
+        allow_refusal: bool,
+    ) -> Result<Option<RamReclaim>, String> {
         // In this profile automatic reclaim must carry its original idle epoch.
         // Manual offload remains unsupported; a manual pause/resume is unchanged.
         if idle_epoch.is_none() && self.idle.status().enabled {
@@ -317,6 +325,9 @@ impl VmmHandle {
                 return Err(
                     "whole-VM offload is incompatible with experimental RAM preparation".into(),
                 );
+            }
+            if allow_refusal && (locked.is_paused() || locked.device_memory_gate().is_idle_closed()) {
+                return Err("conditional offload requires a running VM with an open RAM gate".into());
             }
             if idle_epoch.is_some() {
                 if !locked.is_paused() {
@@ -353,7 +364,13 @@ impl VmmHandle {
         // A wake after admission is latched; never interrupt writeback or reopen
         // RAM writers until native reclaim and host publication have completed.
         let reclaim_started = std::time::Instant::now();
-        let result = locked.offload_ram();
+        let result = match locked.offload_ram() {
+            // Only undo our own pause. Keep the transition lock through gate reopen
+            // and all vCPU acknowledgements. A failed resume remains fatal.
+            Ok(None) if allow_refusal => locked.resume().map(|()| None),
+            Ok(None) => Err(vmm::Error::VcpuControl("branch delta VMA budget exceeded".into())),
+            other => other,
+        };
         if let Some(epoch) = idle_epoch {
             self.idle.trace_offload(
                 epoch,
@@ -368,7 +385,7 @@ impl VmmHandle {
         if result.is_err() {
             locked.fail_control();
         }
-        result.map(Some).map_err(|error| error.to_string())
+        result.map_err(|error| error.to_string())
     }
 
     fn control(&self, paused: bool) -> Result<(), String> {
@@ -385,6 +402,12 @@ impl VmmHandle {
             vmm.resume()
         };
         result.map_err(|error| error.to_string())
+    }
+}
+
+impl crate::api::VmOffload for VmmHandle {
+    fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String> {
+        self.offload_transition(None, true)
     }
 }
 

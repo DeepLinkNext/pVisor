@@ -38,6 +38,50 @@ fn charges(a: u64, b: u64) -> BTreeMap<String, u64> {
 }
 
 #[test]
+fn budget_refusal_releases_slot_and_skips_only_the_current_wait() {
+    let mut p = pair();
+    p.config.max_writebacks = 1;
+    assert_eq!(
+        p.plan(19, &charges(8, 8)).unwrap(),
+        [Action::Offload(id(1))]
+    );
+    p.refuse_offload(id(1));
+    assert_eq!(p.snapshot.writebacks, 0);
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Waiting);
+    assert_eq!(
+        p.plan(19, &charges(8, 8)).unwrap(),
+        [Action::Offload(id(2))]
+    );
+    p.refuse_offload(id(2));
+    assert!(p.plan(19, &charges(8, 8)).unwrap().is_empty());
+    p.acquire(&id(1), id(42)).unwrap();
+    assert!(p.plan(12, &charges(6, 6)).unwrap().is_empty());
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Ready);
+    p.wait(&id(1), Some(id(42))).unwrap();
+    assert_eq!(
+        p.plan(19, &charges(8, 8)).unwrap(),
+        [Action::Offload(id(1))]
+    );
+}
+
+#[test]
+fn acquire_during_refused_offload_preserves_resident_fifo_request() {
+    let mut p = pair();
+    p.config.max_writebacks = 1;
+    assert_eq!(
+        p.plan(19, &charges(8, 8)).unwrap(),
+        [Action::Offload(id(1))]
+    );
+    p.acquire(&id(1), id(41)).unwrap();
+    p.refuse_offload(id(1));
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Queued);
+    assert_eq!(p.snapshot.entries[&id(1)].token, Some(id(41)));
+    assert!(p.plan(12, &charges(6, 6)).unwrap().is_empty());
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Ready);
+    assert_eq!(p.snapshot.writebacks, 0);
+}
+
+#[test]
 fn abundant_memory_never_offloads_model_wait() {
     let mut p = pair();
     assert!(p.plan(12, &charges(6, 6)).unwrap().is_empty());

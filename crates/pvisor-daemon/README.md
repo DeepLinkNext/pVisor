@@ -1764,6 +1764,12 @@ inherit placement. Bind each returned child's container ID and generation, then
 use Wait/Acquire around guest work. The daemon alone controls offload for those
 children. Account for the source and physical pool within the node budget.
 
+A validated `branch_delta_budget` refusal leaves the child resident and releases
+only the writeback slot. The scheduler keeps any pending Acquire in FIFO order,
+skips that child for the rest of this wait and can choose another candidate.
+A new Wait makes the child eligible again. No memory relief is credited on
+refusal. Uncertain transitions still retain their reservations until teardown.
+
 The optional physical pool must belong to the intended sharing domain. The
 scanner checks present private CoW pages at sample and commit under the VM
 barrier. Clean restored pages retain their existing backing. Pages already

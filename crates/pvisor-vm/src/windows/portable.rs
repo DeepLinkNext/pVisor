@@ -430,6 +430,11 @@ impl RuntimeSupport for VmPlatform {
         crate::firmware_store::resolve(directory)
     }
 }
+impl VmOffload for VmmHandle {
+    fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String> {
+        Err(unsupported("RAM offload").to_string())
+    }
+}
 impl VmControl for VmmHandle {
     fn is_paused(&self) -> Result<bool, String> {
         let vm = self.vmm.upgrade().ok_or("VMM has stopped")?;

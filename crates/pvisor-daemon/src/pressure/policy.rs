@@ -18,6 +18,8 @@ pub(super) struct Policy {
     admission: VecDeque<String>,
     requests: VecDeque<String>,
     uncertain_writebacks: std::collections::BTreeSet<String>,
+    // Do not spend every free writeback slot on the same fragmented waiter.
+    refused_this_wait: std::collections::BTreeSet<String>,
     pressure: bool,
 }
 
@@ -68,6 +70,7 @@ impl Policy {
             admission: VecDeque::new(),
             requests: VecDeque::new(),
             uncertain_writebacks: Default::default(),
+            refused_this_wait: Default::default(),
             pressure: false,
         })
     }
@@ -118,6 +121,7 @@ impl Policy {
         );
         e.state = State::Waiting;
         e.token = None;
+        self.refused_this_wait.remove(id);
         Ok(())
     }
 
@@ -151,6 +155,7 @@ impl Policy {
         if self.uncertain_writebacks.remove(id) {
             self.snapshot.writebacks -= 1;
         }
+        self.refused_this_wait.remove(id);
         self.entry(id)?.state = State::Released;
         self.admission.retain(|v| v != id);
         self.requests.retain(|v| v != id);
@@ -451,6 +456,9 @@ impl Policy {
                 if physical_relief >= physical_need && commitment_relief >= commitment_need {
                     break;
                 }
+                if self.refused_this_wait.contains(id) {
+                    continue;
+                }
                 if matches!(e.state, State::Waiting | State::Queued) {
                     // Offloading a blocked resident head cannot create capacity
                     // for that same VM's full execution allowance. Reclaim safe
@@ -528,6 +536,20 @@ impl Policy {
             }
         }
         Ok(actions)
+    }
+
+    pub(super) fn refuse_offload(&mut self, id: String) {
+        let e = self.snapshot.entries.get_mut(&id).unwrap();
+        debug_assert_eq!(e.state, State::Offloading);
+        self.snapshot.writebacks -= 1;
+        // An Acquire may have arrived during preflight. Keep its token and FIFO
+        // position, but the resident VM needs no restore or memory credit.
+        e.state = if e.token.is_some() {
+            State::Queued
+        } else {
+            State::Waiting
+        };
+        self.refused_this_wait.insert(id);
     }
 
     pub(super) fn finish(&mut self, action: Action, result: Result<()>) {

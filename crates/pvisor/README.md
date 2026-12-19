@@ -2806,3 +2806,9 @@ file in the Session directory. Use `pvisor container resume a` before issuing
 the next guest command. Each child retains the sealed shared base across cycles
 and after the parent exits. Use a disk-backed Session directory to reclaim
 host memory. The private delta lasts for the running Session.
+
+If a branch exceeds the delta mapping or padding budget before writeback,
+manual offload reports an error after the child resumes. Do not send a resume
+for this refusal. Managed offload returns `state=running`, no memory report
+and `offload_refusal=branch_delta_budget` for that request only. An uncertain
+transition or a failed resume still requires teardown.

@@ -544,6 +544,17 @@ pub trait VmControl: Send + Sync {
     fn offload_ram(&self) -> Result<RamReclaim, String>;
 }
 
+/// Offload for owners that can skip a fragmented branch and select another VM.
+/// This extension leaves the unconditional `VmControl` contract unchanged.
+pub trait VmOffload: VmControl {
+    /// Requires a running VM outside guest-idle control. Serializes pause,
+    /// device drain and reclaim. Some means offloaded and paused until resume.
+    /// None means only the branch delta budget was exceeded before writeback
+    /// and the VM has resumed. Errors, including unsupported platforms and
+    /// failed resume, provide no permission to retry or resume the runner.
+    fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String>;
+}
+
 /// Explicit, optional RAM deduplication; independent of `VmControl` mocks.
 /// Transitions serialize with other handle operations. Advice never replaces a
 /// mapping, changes its backing, pauses the VM or makes an advice failure fatal.

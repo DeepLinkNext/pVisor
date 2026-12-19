@@ -518,7 +518,7 @@ impl Vmm {
     }
 
     /// Pause and flush/reclaim file-backed RAM. Host device mappings stay valid.
-    pub fn offload_ram(&mut self) -> Result<ram::RamReclaim> {
+    pub fn offload_ram(&mut self) -> Result<Option<ram::RamReclaim>> {
         let is_branch = self.has_branch_ram();
         if self.compact_restore_ram && !is_branch {
             return Err(Error::VcpuControl(
@@ -558,11 +558,11 @@ impl Vmm {
             // CPUs are parked, device writers drained, and the gate stays closed until resume.
             let report = unsafe { branch.offload() }.map_err(Error::VcpuControl)?;
             self.control_failed = false;
-            return Ok(ram::RamReclaim {
+            return Ok(report.map(|report| ram::RamReclaim {
                 backed_bytes: report.logical_bytes,
                 resident_before_bytes: Some(report.resident_before),
                 resident_after_bytes: report.resident_after,
-            });
+            }));
         }
         let before = ram::residency(&self.guest_memory);
         #[cfg(target_os = "macos")]
@@ -583,11 +583,11 @@ impl Vmm {
         let backed_bytes = ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?;
         let after = ram::residency(&self.guest_memory);
         self.control_failed = false;
-        Ok(ram::RamReclaim {
+        Ok(Some(ram::RamReclaim {
             backed_bytes,
             resident_before_bytes: before,
             resident_after_bytes: after,
-        })
+        }))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

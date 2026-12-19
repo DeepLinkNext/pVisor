@@ -2496,8 +2496,12 @@ remains read-only. If the branch would exceed 4,096 delta runs, offload copies
 the smallest one- or two-page gaps within each RAM region until the runs fit.
 Padding across all offloads is limited to 10% of the non-padding delta pages.
 The backing-byte counters include these copied pages. If the limits cannot be
-met, offload fails before writing new pages. On transition failure the runner
-must terminate.
+met, planning stops before any delta write or remap. For a running VM,
+`VmOffload::try_offload_ram` returns `Ok(None)` only after reopening the device
+gate and receiving the vCPU resume acknowledgements. `Ok(Some(report))` keeps
+the VM offloaded until explicit resume. Inventory, writeback, remapping, reclaim
+and resume failures remain fatal. Unconditional `VmControl::offload_ram` keeps
+its fail-stop contract.
 
 When a restore includes a root WAL window, the branch excludes only that
 shared mapping from delta ownership, pool eligibility and residency accounting.
