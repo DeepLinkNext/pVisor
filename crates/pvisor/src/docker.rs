@@ -1578,7 +1578,10 @@ impl Store {
         instance: Instance,
         budget: StartupDeadline,
     ) -> anyhow::Result<Instance> {
-        let default_end = Instant::now() + Duration::from_secs(30);
+        let started = Instant::now();
+        let fork =
+            instance.config.branchable && self.directory(&instance.id).join("fork.json").is_file();
+        let default_end = started + Duration::from_secs(30);
         let deadline = budget.readiness_end(default_end);
         let mut warned = false;
         crate::util::startup_mark_run("oci.start.wait.begin", &instance.generation);
@@ -1642,11 +1645,18 @@ impl Store {
                 Instant::now() < deadline,
                 "container startup timed out; inspect logs before retrying"
             );
-            std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            );
+            // Only probe the generation's ready marker at high frequency.
+            // Recheck the full record and completion receipt at least every
+            // 20 ms, or immediately once publication is visible.
+            let next = deadline.min(Instant::now() + Duration::from_millis(20));
+            loop {
+                let remaining = next.saturating_duration_since(Instant::now());
+                let interval = readiness_interval(fork, started.elapsed());
+                std::thread::sleep(remaining.min(interval));
+                if interval >= remaining || ready.is_file() {
+                    break;
+                }
+            }
         }
     }
     fn diagnostic(&self, instance: &Instance) -> anyhow::Result<File> {
@@ -2473,6 +2483,16 @@ impl Drop for PublishedListeners {
     }
 }
 
+// Bound the extra polls to the initial fork restore window. Ordinary
+// starts and slow restores retain the existing 20 ms cadence.
+fn readiness_interval(fork: bool, elapsed: Duration) -> Duration {
+    if fork && elapsed < Duration::from_millis(160) {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(20)
+    }
+}
+
 fn owner(store: &Store, mut instance: Instance) -> anyhow::Result<()> {
     use std::os::fd::FromRawFd;
     let directory = store.directory(&instance.id);
@@ -2560,6 +2580,7 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
         } else {
             None
         };
+        let started = Instant::now();
         let mut health = None;
         loop {
             publications.check()?;
@@ -2625,7 +2646,11 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                 let _ = child.wait()?;
                 return Ok(137);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let restoring = prepared_running.is_some();
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let restoring = false;
+            std::thread::sleep(readiness_interval(restoring, started.elapsed()));
         }
     })();
     settle_owner_generation(store, instance, &mut stages, result, spawned)?;
@@ -4581,6 +4606,22 @@ mod tests {
         config.unset_env = vec!["IMAGE_ENV".into()];
         assert!(!store.create(config).unwrap().env.contains_key("IMAGE_ENV"));
     }
+
+    #[rstest::rstest]
+    #[case::ordinary(false, 0, 20)]
+    #[case::restoring(true, 159, 2)]
+    #[case::slow(true, 160, 20)]
+    fn fork_readiness_polling_is_bounded(
+        #[case] fork: bool,
+        #[case] elapsed: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(
+            readiness_interval(fork, Duration::from_millis(elapsed)),
+            Duration::from_millis(expected)
+        );
+    }
+
     #[test]
     fn docker_start_expired_wait_preserves_the_active_generation() {
         let (_temporary, store, _) = fixture();
