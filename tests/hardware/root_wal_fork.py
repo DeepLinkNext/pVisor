@@ -34,7 +34,7 @@ def mappings(binary, root, count, phase):
         if not wal:
             continue
         assert len(wal) == 1, (proc, wal)
-        index, = (line.split(None, 5) for line in lines if "/guest-index-" in line)
+        (index,) = (line.split(None, 5) for line in lines if "/guest-index-" in line)
         region, flags, offset, device, inode, path = index
         start, end = (int(addr, 16) for addr in region.split("-"))
         assert flags.endswith("p") and int(offset, 16) == 0 and end > start, index
@@ -49,7 +49,9 @@ def mappings(binary, root, count, phase):
                 stat = fd.stat()
                 if str(stat.st_ino) in wal and "memfd:pvisor-wal" in os.readlink(fd):
                     private[stat.st_ino] = stat.st_blocks * 512
-                if expected and (os.path.samestat(stat, expected) or os.path.samestat(stat, checkpoint)):
+                if expected and (
+                    os.path.samestat(stat, expected) or os.path.samestat(stat, checkpoint)
+                ):
                     info = (proc / "fdinfo" / fd.name).read_text().splitlines()
                     flags = next(line.split()[1] for line in info if line.startswith("flags:"))
                     assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY
@@ -128,7 +130,9 @@ def physical_blocks(path):
             mapped = header.unpack_from(buf)[3]
             assert 0 < mapped <= capacity, path
             for i in range(mapped):
-                logical, physical, size, flags = extent.unpack_from(buf, header.size + i * extent.size)
+                logical, physical, size, flags = extent.unpack_from(
+                    buf, header.size + i * extent.size
+                )
                 assert flags & ~0x2001 == 0, (path, flags)  # SHARED or LAST
                 assert logical == len(locations) * block and physical and size > 0
                 assert not (physical % block or size % block)
@@ -154,8 +158,10 @@ def verify_copy_up(root, size, count, strategy):
         unique.update(current)
         private.append(changed)
     assert len(private) == count
-    print(f"copy_up={strategy} blocks_per_seed={len(original)} "
-          f"private_4k_blocks={private} unique_seed_bytes={len(unique) * 4096}")
+    print(
+        f"copy_up={strategy} blocks_per_seed={len(original)} "
+        f"private_4k_blocks={private} unique_seed_bytes={len(unique) * 4096}"
+    )
     return len(unique) * 4096
 
 
@@ -200,8 +206,18 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
 
     def start(name):
         run(
-            "run", "-d", "--name", name, "--branchable", "--network", "none",
-            "--cpus", str(cpus), "--memory", "384m", "fork:local",
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--branchable",
+            "--network",
+            "none",
+            "--cpus",
+            str(cpus),
+            "--memory",
+            "384m",
+            "fork:local",
         )
         wait(name, "ready")
         guest(name, "set", "prime")
@@ -219,12 +235,18 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
     def cow_files(total, changed):
         roots = [p.parents[2] for p in (root / "store/instances").glob("*/work/branch-wal/objects")]
         assert len(roots) == total, roots
-        for name, size, value, dirty in (("seed", 24 << 20, 42, changed), ("stable", 1 << 18, 17, 0)):
+        for name, size, value, dirty in (
+            ("seed", 24 << 20, 42, changed),
+            ("stable", 1 << 18, 17, 0),
+        ):
             pins = []
             private = set()
             for instance in roots:
-                pin, = [p for p in (instance / "work/branch-wal/objects").iterdir()
-                        if p.stat().st_size == size]
+                (pin,) = [
+                    p
+                    for p in (instance / "work/branch-wal/objects").iterdir()
+                    if p.stat().st_size == size
+                ]
                 meta = pin.stat()
                 assert not meta.st_mode & 0o222
                 pins.append((meta.st_dev, meta.st_ino))
@@ -239,7 +261,12 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
         run("build", "--network", "none", "-t", "fork:local", "context")
         start("parent")
         run(
-            "container", "branch", "parent", "--offload", "--names", "denied",
+            "container",
+            "branch",
+            "parent",
+            "--offload",
+            "--names",
+            "denied",
             reject="does not support offload",
         )
         before, index = mappings(binary, root, 1, "source")
@@ -353,17 +380,29 @@ if __name__ == "__main__":
     parser.add_argument("probe", type=Path)
     parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--children", type=int, choices=(2, 3, 4), default=4)
-    parser.add_argument("--sync-case", choices=("pending", "clean", "tmpfs"), default="pending",
-                        help="fork after an unsynced write, a synced write or synced write plus tmpfs scratch")
-    parser.add_argument("--expect-copy-up", choices=("reflink", "copy"),
-                        help="check physical extent sharing on 4 KiB XFS or ext4")
+    parser.add_argument(
+        "--sync-case",
+        choices=("pending", "clean", "tmpfs"),
+        default="pending",
+        help="fork after an unsynced write, a synced write or synced write plus tmpfs scratch",
+    )
+    parser.add_argument(
+        "--expect-copy-up",
+        choices=("reflink", "copy"),
+        help="check physical extent sharing on 4 KiB XFS or ext4",
+    )
     args = parser.parse_args()
     for path in (args.binary, args.probe):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f"expected executable at {path}")
     with tempfile.TemporaryDirectory(prefix="wal-fork-") as directory:
         exercise(
-            Path(directory), args.binary.resolve(), args.probe.resolve(), args.cpus, args.children,
-            args.expect_copy_up, args.sync_case,
+            Path(directory),
+            args.binary.resolve(),
+            args.probe.resolve(),
+            args.cpus,
+            args.children,
+            args.expect_copy_up,
+            args.sync_case,
         )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")

@@ -974,7 +974,7 @@ mod tests {
         assert!(child.target.join("nested").is_dir());
         assert_eq!(fs::read(&path)?[2 << 20..], *b"seed");
         // A missing spare must also start at the checkpoint cursor.
-        for byte in [b'x', b'y'] {
+        for byte in *b"xy" {
             writer
                 .commit(Operation::Write {
                     object,
