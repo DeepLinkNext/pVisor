@@ -785,10 +785,6 @@ impl Store {
                     == names.len(),
             "invalid or duplicate child names"
         );
-        ensure!(
-            !rust_native() || (!offload && placements.is_empty() && pool.is_none()),
-            "root WAL live fork does not support offload or managed children"
-        );
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;

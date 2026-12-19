@@ -2689,7 +2689,7 @@ When a restore includes a root WAL window, the branch excludes only that
 shared mapping from delta ownership, pool eligibility and residency accounting.
 The live device keeps its mapping. The VMM verifies the address, length, file
 identity and offset before validating the remaining regions against the snapshot.
-This does not enable Rust native live fork in the CLI.
+See the [Rust WAL branch options](../pvisor/README.md#experimental-rust-root-wal-live-fork) for CLI and managed offload.
 
 Branch offload counts present page-table entries across the restored RAM ranges
 before and after reclaim. This includes compact restores and pages remapped to

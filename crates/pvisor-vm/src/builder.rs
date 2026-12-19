@@ -635,12 +635,12 @@ impl<B: Backend> Builder<B> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.resources.rust_native_kernel
             && self.resources.snapshot_profile
-            && ((!restoring && self.resources.ram_backing.is_none())
-                || self.resources.branch_delta.is_some())
+            && !restoring
+            && self.resources.ram_backing.is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Rust native live fork requires RAM backing or restore without offload",
+                "Rust native live fork requires RAM backing or a matching restore",
             ));
         }
         if self.resources.rust_native_kernel

@@ -7,10 +7,13 @@ import json
 import os
 import re
 import shutil
+import socket
+import stat
 import struct
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 
@@ -165,7 +168,93 @@ def verify_copy_up(root, size, count, strategy):
     return len(unique) * 4096
 
 
-def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pending", memory="384m"):
+class PressureChild:
+    """Act as the sole cooperative scheduler inside an isolated hardware test."""
+
+    def __init__(self, instances, cid, leaf):
+        assert re.fullmatch("[a-f0-9]{64}", cid)
+        (marker,) = (instances / cid).glob("ready-*")
+        generation = marker.name.removeprefix("ready-")
+        assert re.fullmatch("[a-f0-9]{32}", generation)
+        self.target = {"container_id": cid, "generation": generation}
+        self.leaf = leaf
+        self.path = Path(f"/tmp/pvisor-host-{os.getuid()}/docker-{generation}.sock")
+        self.identity = self.path.lstat()
+        assert stat.S_ISSOCK(self.identity.st_mode)
+        assert self.identity.st_uid == os.getuid() and stat.S_IMODE(self.identity.st_mode) == 0o600
+        self.pid = self.call("status", "running")
+
+    def call(self, operation, expected):
+        command = {"operation": operation}
+        if operation == "offload":
+            command["file"] = None
+        request = {
+            "version": 1,
+            "request_id": str(uuid.uuid4()),
+            "target": self.target,
+            "command": command,
+        }
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(45)
+            stream.connect(str(self.path))
+            peer = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            pid, uid, _ = struct.unpack("3i", peer)
+            assert uid == os.getuid() and os.path.samestat(self.identity, self.path.lstat())
+            assert str(pid) in (self.leaf / "cgroup.procs").read_text().split()
+            stream.sendall(json.dumps(request).encode() + b"\n")
+            with stream.makefile("rb") as reader:
+                raw = reader.readline(65537)
+        assert len(raw) <= 65536 and raw.endswith(b"\n")
+        reply = json.loads(raw)
+        assert all(reply[k] == request[k] for k in ("version", "request_id", "target"))
+        result = reply["result"]
+        assert "Ok" in result and result["Ok"]["state"] == expected, result
+        if operation == "offload":
+            report = result["Ok"]["memory"]
+            assert report["backed_bytes"] > 0, report
+            before = report["resident_before_bytes"]
+            after = report["resident_after_bytes"]
+            assert before > after >= 0, report
+            print(f"OFFLOAD {self.leaf.name} before={before} after={after}")
+        return pid
+
+
+def verify_pool(owners):
+    """Require distinct VMMs to map a common physical pool slot."""
+    deadline = time.monotonic() + 175
+    while time.monotonic() < deadline:
+        seen = set()
+        for owner in owners.values():
+            slots = set()
+            for line in Path(f"/proc/{owner.pid}/maps").read_text().splitlines():
+                if "memfd:pvisor-shared-ram" not in line:
+                    continue
+                span, flags, offset, dev, inode, _ = line.split(None, 5)
+                assert flags.endswith("p"), line
+                start, end = (int(value, 16) for value in span.split("-"))
+                for delta in range(0, end - start, 4096):
+                    slots.add((dev, inode, int(offset, 16) + delta))
+            if seen.intersection(slots):
+                print("PASS common physical pool slot across restored children")
+                return
+            seen.update(slots)
+        time.sleep(0.2)
+    raise AssertionError("no shared physical pool slot observed across children")
+
+
+def exercise(
+    root,
+    binary,
+    probe,
+    cpus,
+    count,
+    expect_copy_up,
+    sync_case="pending",
+    memory="384m",
+    offload=False,
+    leaves=(),
+    pool=None,
+):
     tree = root / "context/tree"
     for sub in ("dev", "proc", "sys", "etc", "run", "tmp"):
         (tree / sub).mkdir(parents=True)
@@ -256,19 +345,22 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
             assert len(set(pins)) == 1 and len(private) == dirty, (name, pins, private, dirty)
             assert pin.read_bytes() == bytes([value]) * size
 
+    owners = {}
+
+    def round_trip(name):
+        if name in owners:
+            owners[name].call("offload", "offloaded")
+            owners[name].call("status", "offloaded")
+            owners[name].call("resume", "running")
+        elif offload:
+            run("container", "offload", name)
+            run("container", "resume", name)
+
     children = [f"child{i}" for i in range(count)]
     try:
         run("build", "--network", "none", "-t", "fork:local", "context")
         start("parent")
-        run(
-            "container",
-            "branch",
-            "parent",
-            "--offload",
-            "--names",
-            "denied",
-            reject="does not support offload",
-        )
+        run("container", "offload", "parent", reject="created with --offload")
         before, index = mappings(binary, root, 1, "source")
         assert before > 24 << 20, before
         if sync_case == "pending":
@@ -283,8 +375,17 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
         if visible:
             assert visible[0].read_bytes() == b"before fork"
         start_ns = time.monotonic_ns()
-        run("container", "branch", "parent", "--names", *children)
+        flags = ["--offload"] if offload else []
+        for leaf in leaves:
+            flags.extend(["--pressure-cgroup", leaf])
+        if pool:
+            flags.extend(["--memory-pool", pool])
+        run("container", "branch", "parent", *flags, "--names", *children)
         branch_us = (time.monotonic_ns() - start_ns) // 1000
+        if leaves:
+            for name, leaf in zip(children, leaves, strict=True):
+                cid = json.loads(run("container", "inspect", name))[0]["Id"]
+                owners[name] = PressureChild(instances, cid, leaf)
         marks = {}
         pattern = r"stage=oci-fork[.]source[.]sync[.](sent|ready) monotonic_us=(\d+)"
         for log in instances.glob("*/*.log"):
@@ -316,6 +417,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
         run("container", "branch", "parent", "--names", "later")
         assert guest("later", "check") == "99"
         verify_restore_profile(root, count + 1)
+        run("container", "offload", "later", reject="created with --offload")
         run("stop", "later")
         (root / "replacement").write_bytes(b"must stay private")
         run("cp", "replacement", "later:/seed", reject="use running cp")
@@ -332,8 +434,14 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
         draws = [bytes.fromhex(guest(name, "random")) for name in children]
         assert all(len(draw) == 32 for draw in draws) and len(set(draws)) == count
         print("PASS independent child urandom draws")
+        if pool:
+            for name in children:
+                guest(name, "set", "share")
+                wait(name, "share:71:71")
+            verify_pool(owners)
         for i, name in enumerate(children, 10):
             assert guest(name, "check") == "42"
+            round_trip(name)
             guest(name, "set", "read")
             wait(name, "read:71:71")
             cow_files(count, i - 10)
@@ -357,6 +465,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
             f"private={private} after={after}"
         )
         for i, name in enumerate(children, 10):
+            round_trip(name)
             guest(name, "set", "verify")
             wait(name, f"verify:{i}:71")
             assert guest(name, "check") == str(i)
@@ -370,7 +479,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
             print(log.name, log.read_text(errors="replace")[-1000:])
         raise
     finally:
-        for name in ("parent", *children, "later", "denied"):
+        for name in ("parent", *children, "later"):
             run("rm", "-f", name, cleanup=True)
 
 
@@ -392,7 +501,13 @@ if __name__ == "__main__":
         help="check physical extent sharing on 4 KiB XFS or ext4",
     )
     parser.add_argument("--memory", choices=("384m", "8g"), default="384m")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offload", action="store_true", help="offload twice per child")
+    mode.add_argument("--pressure-cgroup", type=Path, action="append", default=[])
+    parser.add_argument("--memory-pool", type=Path)
     args = parser.parse_args()
+    if (args.memory_pool or args.pressure_cgroup) and len(args.pressure_cgroup) != args.children:
+        parser.error("supply one --pressure-cgroup per child for managed mode")
     for path in (args.binary, args.probe):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f"expected executable at {path}")
@@ -406,5 +521,8 @@ if __name__ == "__main__":
             args.expect_copy_up,
             args.sync_case,
             args.memory,
+            args.offload,
+            [leaf.resolve(strict=True) for leaf in args.pressure_cgroup],
+            args.memory_pool.resolve(strict=True) if args.memory_pool else None,
         )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")

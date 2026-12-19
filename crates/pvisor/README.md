@@ -1544,7 +1544,25 @@ including the refresh spare. Capture and verification still read the data.
 Keep the store private and on one filesystem that supports hard links.
 Use running container `cp` to change a shared file. Stopped `cp` refuses
 writes to pinned files.
-Nested branches, managed children, offload and durable snapshots are unsupported.
+For a quiescent child, pass `--offload` at branch creation and use
+`pvisor container offload CHILD` and `pvisor container resume CHILD` between
+commands. Wait for resume to succeed before issuing more work. Each child
+keeps a private sparse RAM delta separate from its WAL and filesystem.
+Offloading does not create a durable checkpoint or force a WAL commit.
+
+For pressure management use one `--pressure-cgroup PATH` per child in
+name order instead of `--offload`. Use distinct empty cgroup v2 leaves and
+bind the returned generations to the pressure owner before dispatch. Only
+the owner may transition these children. Use Wait/Acquire at model wait
+boundaries and check guest readiness again before dispatch. The CLI does
+not infer wait times or select a pressure threshold. See the
+[pressure owner workflow](../pvisor-daemon/README.md#pressure-managed-live-oci-fork-linux-x86-64).
+
+With pressure management, `--memory-pool SOCKET` enables physical sharing
+of private pages across children in the same trust domain. The parent has
+no pool. The scanner excludes the WAL window and any page already owned by
+the child delta. The owner must budget for the shared pool and the sparse
+delta files. Nested branches and durable snapshots are unsupported.
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
