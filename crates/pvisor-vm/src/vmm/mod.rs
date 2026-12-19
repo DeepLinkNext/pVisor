@@ -783,6 +783,13 @@ impl Vmm {
         self.branch_ram.as_ref().ok_or_else(|| std::io::Error::other("missing branch owner"))?.private_candidate(address)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn branch_can_replace_free_range(&self, start: u64, len: usize) -> bool {
+        self.branch_ram
+            .as_ref()
+            .is_some_and(|owner| owner.can_replace_free_range(start, len))
+    }
+
     pub(crate) fn has_branch_ram(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         { self.branch_ram.is_some() }

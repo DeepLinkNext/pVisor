@@ -171,6 +171,39 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::compact(true)]
+    #[case::file(false)]
+    fn free_reports_preserve_delta_ownership_and_future_writes(#[case] compact: bool) {
+        let input = restore(compact);
+        let (memory, mut owner) = branch(&input);
+        let (sibling, _) = branch(&input);
+        let start = memory.get_host_address(GuestAddress(0)).unwrap() as u64;
+        assert!(owner.can_replace_free_range(start, 16384));
+        for (address, len) in [
+            (start, 0),
+            (start + 1, 4096),
+            (start, 4095),
+            (start + 12288, 8192),
+            (u64::MAX, 4096),
+        ] {
+            assert!(!owner.can_replace_free_range(address, len));
+        }
+        memory.write_slice(&[0x88], GuestAddress(4096)).unwrap();
+        // No vCPU or device holds the mappings in this fixture.
+        unsafe { owner.offload() }.unwrap().unwrap();
+        assert!(owner.can_replace_free_range(start, 4096));
+        assert!(!owner.can_replace_free_range(start + 4096, 4096));
+        assert!(!owner.can_replace_free_range(start, 12288));
+        assert!(owner.can_replace_free_range(start + 8192, 8192));
+        memory.write_slice(&[0x99], GuestAddress(4096)).unwrap();
+        unsafe { owner.offload() }.unwrap().unwrap();
+        assert_eq!(bytes(&memory)[4096], 0x99);
+        assert_ne!(bytes(&sibling)[4096], 0x99);
+        owner.poisoned = true;
+        assert!(!owner.can_replace_free_range(start, 4096));
+    }
+
     #[test]
     fn four_branches_keep_cow_changes_and_shared_base_across_repeated_offload() {
         let input = restore(false);
@@ -523,6 +556,30 @@ impl BranchRam {
             private: BTreeSet::new(),
             padding_pages: 0,
             poisoned: false,
+        })
+    }
+
+    // Replacing a MAP_SHARED delta would detach future writes from offload.
+    // Check the entire descriptor, including any compaction padding.
+    pub(super) fn can_replace_free_range(&self, start: u64, len: usize) -> bool {
+        if self.poisoned || len == 0 || !len.is_multiple_of(self.page) {
+            return false;
+        }
+        self.ranges.iter().any(|range| {
+            let Some(offset) = start.checked_sub(range.host as u64) else {
+                return false;
+            };
+            if !offset.is_multiple_of(self.page as u64)
+                || offset > range.length.saturating_sub(len) as u64
+                || len > range.length
+            {
+                return false;
+            }
+            let first = range.offset + offset;
+            self.private
+                .range(first..first + len as u64)
+                .next()
+                .is_none()
         })
     }
 
