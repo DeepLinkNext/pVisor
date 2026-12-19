@@ -31,16 +31,18 @@ use crate::queue::VirtQueue;
 /// queue.
 pub(crate) const MAX_DMA_BUFS_PER_REQUEST: usize = 64;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
+pub(super) enum Inline {
+    Off,
+    Getattr,
+    Metadata,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum SubmitMode {
-    Interrupt,
-    InlineGetattr,
-    InlineMetadata,
+    Interrupt(Inline),
     Handoff,
-    Auto {
-        inline_metadata: bool,
-        gap_ticks: u64,
-    },
+    Auto { inline: Inline, gap_ticks: u64 },
 }
 
 #[derive(Default)]
@@ -218,25 +220,26 @@ impl FsRequestQueue {
                 FuseOpcode::Lookup | FuseOpcode::Getattr | FuseOpcode::CheckMountpoint
             );
             let eligible = alone && (metadata || opcode == FuseOpcode::Write);
-            let (inline_metadata, poll) = match self.mode {
-                SubmitMode::Interrupt => (false, false),
-                SubmitMode::InlineGetattr => (opcode == FuseOpcode::Getattr, false),
-                SubmitMode::InlineMetadata => (true, false),
-                SubmitMode::Handoff => (false, eligible),
-                SubmitMode::Auto {
-                    inline_metadata,
-                    gap_ticks,
-                } => {
+            let (inline, poll) = match self.mode {
+                SubmitMode::Interrupt(inline) => (inline, false),
+                SubmitMode::Handoff => (Inline::Off, eligible),
+                SubmitMode::Auto { inline, gap_ticks } => {
                     let poll = if eligible {
                         inner.burst.should_poll(ostd::arch::read_tsc(), gap_ticks)
                     } else {
                         inner.burst = Burst::default();
                         false
                     };
-                    (inline_metadata && !poll, poll)
+                    (inline, poll)
                 }
             };
-            let inline = alone && inline_metadata && metadata && !deferred;
+            let can_inline = alone
+                && !deferred
+                && match inline {
+                    Inline::Off => false,
+                    Inline::Getattr => opcode == FuseOpcode::Getattr,
+                    Inline::Metadata => metadata,
+                };
             if poll {
                 inner.queue.disable_callback();
             }
@@ -261,7 +264,7 @@ impl FsRequestQueue {
             };
             inner.in_flight_requests.put_at(token as usize, request);
 
-            if !(inline && inner.queue.notify_inline_metadata()) {
+            if poll || !can_inline || !inner.queue.notify_inline_metadata() {
                 if inner.queue.should_notify() {
                     inner.queue.notify();
                 }
@@ -284,21 +287,12 @@ impl FsRequestQueue {
                 inner.queue.enable_callback();
             }
             let mut used = inner.queue.pop_used().ok();
-            if poll
-                && let SubmitMode::Auto {
-                    inline_metadata, ..
-                } = self.mode
-            {
+            if poll && matches!(self.mode, SubmitMode::Auto { .. }) {
                 inner.burst.record(used.is_some());
                 // An unclaimed metadata request can complete on this vCPU even
                 // if the worker was descheduled. A worker-owned request keeps
                 // its normal completion path with interrupts already armed.
-                if used.is_none()
-                    && inline_metadata
-                    && metadata
-                    && !deferred
-                    && inner.queue.notify_inline_metadata()
-                {
+                if used.is_none() && can_inline && inner.queue.notify_inline_metadata() {
                     used = inner.queue.pop_used().ok();
                 }
             }

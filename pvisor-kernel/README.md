@@ -308,8 +308,12 @@ or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
 Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
-On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
-defaults to `auto`. A request after an idle gap still uses inline metadata
+On eligible mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF` defaults
+to `1` (bounded polling) on both single-vCPU and SMP boots. SMP snapshot
+profiles retain ordinary notifications. The queue lock serializes admission,
+polling and interrupt rearming. A busy queue, hiprio request or `FSYNC` keeps
+the interrupt path. The host must have at least two distinct physical cores
+available. With `auto`, a request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
 the same queue can instead poll the used ring briefly; repeated misses back
 off. The poll samples only the used cursor. The guest rearms interrupts before

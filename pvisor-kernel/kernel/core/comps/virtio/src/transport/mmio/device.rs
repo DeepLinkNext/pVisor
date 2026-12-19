@@ -30,6 +30,51 @@ use crate::{
 const FS_IRQ_READ_ACK: u64 = 1 << 22;
 const FS_IRQ_TAKE: usize = 0x1fc;
 
+fn fs_transport_features(offered: u64, smp: bool) -> u64 {
+    use crate::transport::{
+        FS_AUTO_HANDOFF, FS_QUEUE_HANDOFF, FS_SMP_INLINE_GETATTR, FS_SMP_INLINE_LOOKUP,
+    };
+
+    // Handoff is serialized by the individual request queue, not the vCPU.
+    let handoff = if offered & FS_AUTO_HANDOFF != 0 {
+        FS_AUTO_HANDOFF
+    } else {
+        offered & FS_QUEUE_HANDOFF
+    };
+    let inline = if smp && offered & FS_SMP_INLINE_GETATTR != 0 {
+        offered & (FS_SMP_INLINE_GETATTR | FS_SMP_INLINE_LOOKUP)
+    } else {
+        0
+    };
+    FS_IRQ_READ_ACK | handoff | inline
+}
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use crate::transport::{
+        FS_AUTO_HANDOFF, FS_QUEUE_HANDOFF, FS_SMP_INLINE_GETATTR, FS_SMP_INLINE_LOOKUP,
+    };
+    use ostd::prelude::ktest;
+
+    #[ktest]
+    fn handoff_and_smp_metadata_are_independent() {
+        let inline = FS_SMP_INLINE_GETATTR | FS_SMP_INLINE_LOOKUP;
+        for policy in [0, FS_AUTO_HANDOFF, FS_QUEUE_HANDOFF] {
+            let offered = FS_IRQ_READ_ACK | policy | inline;
+            assert_eq!(fs_transport_features(offered, true), offered);
+            assert_eq!(
+                fs_transport_features(offered, false),
+                FS_IRQ_READ_ACK | policy
+            );
+            assert_eq!(
+                fs_transport_features(offered & !FS_SMP_INLINE_GETATTR, true),
+                FS_IRQ_READ_ACK | policy
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct VirtioMmioDevice {
     device_id: u32,
@@ -242,20 +287,7 @@ impl VirtioTransport for VirtioMmioTransport {
                 .unwrap()
                 == u32::from_le_bytes(*b"pVis")
         {
-            FS_IRQ_READ_ACK
-                | if ostd::cpu::num_cpus() == 1 {
-                    if offered & crate::transport::FS_AUTO_HANDOFF != 0 {
-                        crate::transport::FS_AUTO_HANDOFF
-                    } else {
-                        offered & crate::transport::FS_QUEUE_HANDOFF
-                    }
-                } else if offered & crate::transport::FS_SMP_INLINE_GETATTR != 0 {
-                    offered
-                        & (crate::transport::FS_SMP_INLINE_GETATTR
-                            | crate::transport::FS_SMP_INLINE_LOOKUP)
-                } else {
-                    0
-                }
+            fs_transport_features(offered, ostd::cpu::num_cpus() > 1)
         } else {
             0
         }
