@@ -29,9 +29,8 @@ static WAL_WINDOW: Once<Mutex<IoMem>> = Once::new();
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn init_wal_window() -> Result<()> {
-    const GPA: usize = 1 << 32;
     let memory = IoMem::acquire_with_cache_policy(
-        GPA..GPA + PAGE_SIZE + WAL_CAPACITY,
+        super::wal_window_range(0, PAGE_SIZE + WAL_CAPACITY)?,
         CachePolicy::Writeback,
     )?;
     let expected: u64 = include_str!("../../fs/fs_impls/virtiofs/wal_abi_version")
@@ -40,6 +39,17 @@ pub(super) fn init_wal_window() -> Result<()> {
         .unwrap();
     if u64::from_le(memory.read_once::<u64>(8)?) != expected {
         return_errno_with_message!(Errno::EPROTO, "incompatible root WAL window");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "pvisor_wal_fork=1")
+    {
+        random::install_fork_seed(
+            memory.slice(crate::fs::FORK_SEED_OFFSET..crate::fs::ROOT_MASK_OFFSET),
+        );
     }
     WAL_WINDOW.call_once(|| Mutex::new(memory));
     Ok(())

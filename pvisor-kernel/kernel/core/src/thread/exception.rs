@@ -22,7 +22,7 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
     if let Ok(page_fault_info) = PageFaultInfo::try_from(&exception) {
         let user_space = ctx.user_space();
         let vmar = user_space.vmar();
-        match handle_page_fault_from_vmar(vmar, &page_fault_info) {
+        match handle_user_page_fault(vmar, &page_fault_info) {
             Ok(()) => return,
             Err(e) if e.error() == Errno::ENXIO => {
                 ctx.posix_thread.enqueue_signal(Box::new(FaultSignal::new(
@@ -41,16 +41,46 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
     generate_fault_signal(exception, ctx, user_ctx);
 }
 
+/// A dying process may have woken its parent before its page tables and
+/// deferred TLB references have been released. Allow one short interval for
+/// teardown, with all VMAR locks dropped. Kernel copies can hold other locks
+/// and must never take this path.
+fn handle_user_page_fault(vmar: &Vmar, info: &PageFaultInfo) -> Result<()> {
+    use core::time::Duration;
+
+    use ostd::sync::Waiter;
+
+    let Err(err) = vmar.handle_page_fault(info) else {
+        return Ok(());
+    };
+    if err.error() != Errno::ENOMEM {
+        return Err(report_fault(info, err));
+    }
+    if crate::vm::check_page_headroom().is_err() {
+        crate::fs::reclaim_for_fault();
+        if crate::vm::check_page_headroom().is_err() {
+            let (waiter, _) = Waiter::new_pair();
+            let _ = waiter.wait_until_or_timeout(
+                || crate::vm::check_page_headroom().ok(),
+                &Duration::from_millis(20),
+            );
+        }
+    }
+    handle_page_fault_from_vmar(vmar, info)
+}
+
 /// Handles the page fault occurs in the VMAR.
 fn handle_page_fault_from_vmar(vmar: &Vmar, page_fault_info: &PageFaultInfo) -> Result<()> {
-    if let Err(e) = vmar.handle_page_fault(page_fault_info) {
-        warn!(
-            "page fault handler failed: info: {:#x?}, err: {:?}",
-            page_fault_info, e
-        );
-        return Err(e);
-    }
-    Ok(())
+    vmar.handle_page_fault(page_fault_info)
+        .map_err(|err| report_fault(page_fault_info, err))
+}
+
+fn report_fault(info: &PageFaultInfo, err: Error) -> Error {
+    warn!(
+        "page fault handler failed: info: {:#x?}, err: {:?}",
+        info, err
+    );
+    err
 }
 
 /// A trait that converts CPU exceptions into fault signals.

@@ -585,7 +585,18 @@ impl VmMapping {
         let vmo = match &self.mapped_mem {
             MappedMemory::Vmo(vmo) => vmo,
             MappedMemory::Anonymous => {
-                // Anonymous mapping. Allocate a new frame.
+                if !is_write && !self.map_mode.is_shared() {
+                    // The permanent reference keeps the COW fast path from
+                    // ever upgrading this frame to writable in place.
+                    static ZERO: spin::Once<UFrame> = spin::Once::new();
+                    if let Some(frame) = ZERO.get() {
+                        return Ok((frame.clone(), true));
+                    }
+                    crate::vm::check_page_headroom()?;
+                    let frame = FrameAllocOptions::new().alloc_frame()?;
+                    return Ok((ZERO.call_once(|| frame.into()).clone(), true));
+                }
+                crate::vm::check_page_headroom()?;
                 return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
             }
             MappedMemory::Device(_) => {
@@ -603,6 +614,7 @@ impl VmMapping {
                 return Err(VmoCommitError::Err(Error::new(Errno::ENXIO)));
             }
             // The page index is outside the VMO. This is only allowed in private mapping.
+            crate::vm::check_page_headroom()?;
             return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
         }
 
@@ -1122,6 +1134,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
 }
 
 fn duplicate_frame(src: &UFrame) -> Result<Frame<()>> {
+    crate::vm::check_page_headroom()?;
     let new_frame = FrameAllocOptions::new().zeroed(false).alloc_frame()?;
     new_frame.writer().write(&mut src.reader());
     Ok(new_frame)

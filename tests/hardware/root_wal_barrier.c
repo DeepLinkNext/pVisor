@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -26,14 +27,23 @@ ssize_t pwrite64(int fd, const void *data, size_t len, off64_t offset) {
     return syscall(SYS_pwrite64, fd, data, len, offset);
 }
 
-int syncfs(int fd) {
-    if (faccessat(fd, "upper/wal-barrier", F_OK, 0) == 0) {
+static int barrier(int fd, long call) {
+    const char *stage = getenv("TEST_WAL_STAGE");
+    struct stat dir, target;
+    if (stage && fstat(fd, &dir) == 0 && S_ISDIR(dir.st_mode) &&
+        stat(stage, &target) == 0 && dir.st_dev == target.st_dev &&
+        dir.st_ino == target.st_ino && faccessat(fd, "upper/wal-barrier", F_OK, 0) == 0) {
         int marker = openat(fd, "entered", O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (marker >= 0) {
+            char kind = call == SYS_fsync ? 'D' : 'V';
+            if (write(marker, &kind, 1) != 1) {
+                close(marker);
+                return -1;
+            }
             close(marker);
-            for (int i = 0; i < 15000; ++i) {
+            for (int i = 0; i < 45000; ++i) {
                 if (faccessat(fd, "release", F_OK, 0) == 0)
-                    return syscall(SYS_syncfs, fd);
+                    return syscall(call, fd);
                 if (faccessat(fd, "fail", F_OK, 0) == 0) {
                     errno = EIO;
                     return -1;
@@ -44,5 +54,13 @@ int syncfs(int fd) {
             return -1;
         }
     }
-    return syscall(SYS_syncfs, fd);
+    return syscall(call, fd);
+}
+
+int fsync(int fd) {
+    return barrier(fd, SYS_fsync);
+}
+
+int syncfs(int fd) {
+    return barrier(fd, SYS_syncfs);
 }

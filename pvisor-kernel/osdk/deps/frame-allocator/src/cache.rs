@@ -52,12 +52,11 @@ impl<const NR_CONT_FRAMES: usize, const COUNT: usize> CacheArray<NR_CONT_FRAMES,
             return Some(frame);
         }
 
-        let nr_to_alloc = COUNT * 2 / 3;
-        let allocated = super::pools::try_alloc(
-            guard,
-            Layout::from_size_align(nr_to_alloc * Self::segment_size(), PAGE_SIZE).unwrap(),
-        );
-        let Some(allocated) = allocated else {
+        // A refill is a hint. Use smaller free runs before splitting a
+        // large buddy that a future contiguous request might need.
+        let Some((allocated, nr_to_alloc)) =
+            super::pools::try_refill(guard, Self::segment_size(), COUNT * 2 / 3)
+        else {
             return super::pools::alloc(
                 guard,
                 Layout::from_size_align(Self::segment_size(), PAGE_SIZE).unwrap(),

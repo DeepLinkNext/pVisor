@@ -2,11 +2,13 @@
 
 //! Virtio-fs filesystem support backed by FUSE requests.
 
+mod clean_pages;
 mod data_object;
 mod dir;
 mod dir_index;
 mod file;
 mod fs;
+pub(crate) use fs::reclaim_for_fault;
 mod image_index;
 mod inode;
 mod open_handle;
@@ -14,6 +16,8 @@ mod pvisor_ioctl;
 mod wal_file;
 #[allow(dead_code)] // The decoder and producer-only API are exercised by host probes.
 mod wal_namespace;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use wal_namespace::{FORK_SEED_OFFSET, ROOT_MASK_OFFSET};
 mod wal_stage;
 mod wal_stream;
 

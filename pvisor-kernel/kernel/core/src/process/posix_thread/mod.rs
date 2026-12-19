@@ -241,7 +241,7 @@ impl PosixThread {
             (Some((_, PauseReason::Sleep)), true) => SleepingState::Interruptible,
             (Some((_, PauseReason::StopBySignal)), true) => SleepingState::StopBySignal,
             (Some((_, PauseReason::StopByPtrace)), true) => SleepingState::StopByPtrace,
-            (None, true) => SleepingState::Uninterruptible,
+            (None | Some((_, PauseReason::Killable)), true) => SleepingState::Uninterruptible,
             (_, false) => SleepingState::Running,
         }
     }

@@ -106,6 +106,9 @@ impl TryFrom<Clone3Args> for CloneArgs {
             .ok()
             .and_then(CloneFlags::from_bits)
             .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid clone flags"))?;
+        if flags.contains(CloneFlags::CLONE_DETACHED) {
+            return_errno_with_message!(Errno::EINVAL, "clone3 rejects CLONE_DETACHED");
+        }
         let exit_signal = if value.exit_signal == 0 {
             None
         } else {

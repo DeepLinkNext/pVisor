@@ -16,7 +16,9 @@ type Object = u64;
 type Name = Vec<u8>;
 type Entries<T> = BTreeMap<Directory, BTreeMap<Name, T>>;
 
-pub const ROOT_MASK_OFFSET: usize = 16;
+pub const FORK_SEED_OFFSET: usize = 16;
+pub const FORK_SEED_BYTES: usize = 32;
+pub const ROOT_MASK_OFFSET: usize = FORK_SEED_OFFSET + FORK_SEED_BYTES;
 pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
 pub const WAL_BLOCK: usize = 64 * 1024;
 // WAL_APPEND at this otherwise invalid offset carries little-endian dead block IDs.
@@ -163,12 +165,14 @@ impl Record {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize, serde::Deserialize))]
 struct ObjectLinks {
     count: usize,
     writable: bool,
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "none"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Namespace {
     baseline: u64,
     generation: u64,
@@ -183,6 +187,8 @@ pub struct Namespace {
     links: BTreeMap<Object, ObjectLinks>,
     xattrs: Entries<Vec<u8>>,
     discarded: usize,
+    // The host checkpoints a fully drained view and resumes at `discarded`.
+    #[cfg_attr(not(target_os = "none"), serde(skip))]
     commits: Vec<Record>,
     limit: usize,
 }

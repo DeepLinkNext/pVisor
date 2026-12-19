@@ -617,6 +617,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Err(Error::new(Errno::ENOTDIR))
     }
 
+    /// Returns immutable lookup metadata without populating the dentry cache.
+    /// `None` requests a normal lookup, including for a missing name.
+    fn immutable_child_metadata(&self, _name: &str) -> Result<Option<Metadata>> {
+        Ok(None)
+    }
+
     /// Looks up a child and returns attributes obtained by that lookup, if any.
     fn lookup_observed(&self, name: &str) -> Result<LookupObservation> {
         Ok(LookupObservation::Present(self.lookup(name)?, None))

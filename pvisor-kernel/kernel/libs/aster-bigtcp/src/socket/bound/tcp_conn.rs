@@ -319,7 +319,9 @@ impl<E: Ext> TcpConnection<E> {
         }
 
         let socket = {
-            let mut socket = new_tcp_socket();
+            let Some(mut socket) = new_tcp_socket() else {
+                return Err((bound, ConnectError::NoBuffers));
+            };
 
             option.apply(&mut socket);
 

@@ -15,9 +15,9 @@ pub(crate) mod branch_ram;
 /// Handles setup and initialization a `Vmm` object.
 pub mod builder;
 pub(crate) mod device_manager;
-pub mod ram;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_ring_bells;
+pub mod ram;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.
@@ -244,6 +244,8 @@ pub struct Vmm {
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     snapshot_devices_frozen: bool,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    has_root_wal: bool,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -405,11 +407,24 @@ impl Vmm {
 
     /// Pause all vCPUs. Device workers and host I/O remain active.
     pub fn pause(&mut self) -> Result<()> {
-        self.set_paused(true)
+        self.set_paused_with_timeout(true, Duration::from_secs(3))
     }
 
     /// Resume all vCPUs. Guest clocks retain their existing wall-time semantics.
     pub fn resume(&mut self) -> Result<()> {
+        self.resume_with_timeout(Duration::from_secs(3))
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn resume_after_ram_maintenance(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.device_memory_gate.cold_faults().is_some() {
+            return self.resume_with_timeout(Self::RAM_CONTROL_TIMEOUT);
+        }
+        self.resume()
+    }
+
+    fn resume_with_timeout(&mut self, timeout: Duration) -> Result<()> {
         if self.control_failed {
             return Err(Error::VcpuControl(
                 "previous transition failed; terminate VMM".into(),
@@ -457,7 +472,7 @@ impl Vmm {
             self.snapshot_devices_frozen = false;
             self.snapshot_freeze_requested = false;
         }
-        self.set_paused(false)
+        self.set_paused_with_timeout(false, timeout)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -591,15 +606,17 @@ impl Vmm {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn pause_for_ram_maintenance(&mut self) -> Result<()> {
-        // KVM may already be blocked in a missing fault when the pause kick is
-        // sent. Complete all acknowledgements before deferring that transaction;
-        // abandoning a request would poison the next transition's response queue.
-        self.set_paused_with_timeout(true, Duration::from_secs(30))
-    }
+    const RAM_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    fn set_paused(&mut self, paused: bool) -> Result<()> {
-        self.set_paused_with_timeout(paused, Duration::from_secs(3))
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn pause_for_ram_maintenance(&mut self) -> Result<bool> {
+        if self.control_failed || self.paused {
+            return Err(Error::VcpuControl("invalid RAM maintenance state".into()));
+        }
+        self.control_failed = true;
+        self.paused = prepare_ram_pause(&self.vcpus_handles, Duration::from_secs(3))?;
+        self.control_failed = false;
+        Ok(self.paused)
     }
 
     fn set_paused_with_timeout(&mut self, paused: bool, timeout: Duration) -> Result<()> {
@@ -636,7 +653,7 @@ impl Vmm {
                 Ok(response) if response == expected => (),
                 response => {
                     return Err(Error::VcpuControl(format!(
-                        "unexpected response: {response:?}"
+                        "expected {expected:?}, unexpected response: {response:?}"
                     )));
                 }
             }
@@ -780,7 +797,10 @@ impl Vmm {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn branch_share_candidate(&self, address: u64) -> std::io::Result<bool> {
-        self.branch_ram.as_ref().ok_or_else(|| std::io::Error::other("missing branch owner"))?.private_candidate(address)
+        self.branch_ram
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing branch owner"))?
+            .private_candidate(address)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -792,9 +812,13 @@ impl Vmm {
 
     pub(crate) fn has_branch_ram(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { self.branch_ram.is_some() }
+        {
+            self.branch_ram.is_some()
+        }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { false }
+        {
+            false
+        }
     }
 
     /// Returns a reference to the inner `GuestMemoryMmap` object if present, or `None` otherwise.
@@ -909,6 +933,46 @@ impl Subscriber for Vmm {
             self.exit_evt.as_raw_fd() as u64,
         )]
     }
+}
+
+// Each CPU stops running guest code before announcing readiness. Until all
+// arrive, dropping the commit sender cancels this attempt, even for late CPUs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prepare_ram_pause(handles: &[VcpuHandle], timeout: Duration) -> Result<bool> {
+    use crossbeam_channel::{bounded, RecvTimeoutError};
+    let deadline = Instant::now() + timeout;
+    let (ready, arrivals) = bounded(handles.len());
+    let (commit, decision) = bounded(handles.len());
+    for handle in handles {
+        handle
+            .send_event(VcpuEvent::PrepareRam {
+                ready: ready.clone(),
+                commit: decision.clone(),
+            })
+            .map_err(Error::VcpuEvent)?;
+    }
+    drop(ready);
+    drop(decision);
+    for _ in handles {
+        match arrivals.recv_deadline(deadline) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => return Ok(false),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Error::VcpuControl("lost RAM pause participant".into()));
+            }
+        }
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    // Every parked CPU consumes exactly one decision. From this point failures
+    // are terminal and only the normal acknowledged Resume may restart CPUs.
+    for _ in handles {
+        commit
+            .send(())
+            .map_err(|_| Error::VcpuControl("RAM pause commit failed".into()))?;
+    }
+    Ok(true)
 }
 
 // Only a normal VMM shutdown can use an authenticated guest workload status.

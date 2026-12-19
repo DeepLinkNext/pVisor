@@ -33,11 +33,12 @@ impl<T> Endpoint<T> {
     /// For the first instance, `this` is on the local endpoint and `peer` is on the remote
     /// endpoint; for the second instance, `this` is on the remote endpoint and `peer` is on the
     /// local endpoint.
-    pub(crate) fn new_pair(this: T, peer: T) -> (Endpoint<T>, Endpoint<T>) {
-        let inner = Arc::new(Inner {
+    pub(crate) fn new_pair(this: T, peer: T) -> Result<(Endpoint<T>, Endpoint<T>)> {
+        let inner = Arc::try_new(Inner {
             client: this,
             server: peer,
-        });
+        })
+        .map_err(|_| Errno::ENOMEM)?;
 
         let client = Endpoint {
             inner: inner.clone(),
@@ -48,7 +49,7 @@ impl<T> Endpoint<T> {
             location: Location::Server,
         };
 
-        (client, server)
+        Ok((client, server))
     }
 
     /// Returns a reference to the `T` on the local endpoint.

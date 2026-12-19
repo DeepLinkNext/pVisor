@@ -1,8 +1,8 @@
 //! VM-local barrier for device RAM access, including retained descriptor slices.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, OnceLock, Weak,
 };
 use std::time::{Duration, Instant};
 use vm_memory::{GuestMemory, GuestMemoryMmap};
@@ -73,7 +73,11 @@ impl ReadHints {
 /// One outstanding balloon chain. The guest cannot reuse its pages before
 /// completion; no device lease is retained while the pager drains devices.
 #[derive(Default)]
-pub(crate) struct SharedFreeReports(Mutex<Option<Arc<FreeReport>>>);
+pub(crate) struct SharedFreeReports {
+    pending: Mutex<Option<Arc<FreeReport>>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    submitted: Condvar,
+}
 pub(crate) struct FreeReport {
     pub(crate) ranges: Vec<(u64, usize)>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -103,25 +107,35 @@ impl SharedFreeReports {
             done: AtomicBool::new(false),
             event,
         });
-        let mut pending = self.0.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
         assert!(
             pending.is_none(),
             "only one free-page report may be outstanding"
         );
         *pending = Some(report.clone());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.submitted.notify_one();
         report
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn wait_for_report(&self, timeout: Duration) {
+        let pending = self.pending.lock().unwrap();
+        drop(
+            self.submitted
+                .wait_timeout_while(pending, timeout, |slot| slot.is_none())
+                .unwrap(),
+        );
+    }
+
     pub(crate) fn pending(&self) -> Option<Arc<FreeReport>> {
-        self.0.lock().unwrap().clone()
+        self.pending.lock().unwrap().clone()
     }
     /// Called after remapping and releasing all retired pool references.
     pub(crate) fn complete(&self, report: &Arc<FreeReport>) -> std::io::Result<()> {
-        let mut pending = self.0.lock().unwrap();
-        assert!(
-            pending
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, report))
-        );
+        let mut pending = self.pending.lock().unwrap();
+        assert!(pending
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, report)));
         *pending = None;
         report.done.store(true, Ordering::Release);
         report.event.write(1)
@@ -482,6 +496,38 @@ mod tests {
         assert!(ordinary_free_reports(Some(OsStr::new("1"))).is_some());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::already_queued(true)]
+    #[case::submitted_after_start(false)]
+    fn pager_wakes_for_a_whole_chain(#[case] queued: bool) {
+        use crate::utils::eventfd::{EventFd, EFD_NONBLOCK};
+        let reports = Arc::new(SharedFreeReports::default());
+        let submit = || {
+            reports.submit(
+                vec![(4096, 4096), (16384, 8192)],
+                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+            )
+        };
+        let first = queued.then(&submit);
+        let worker = reports.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.wait_for_report(Duration::from_secs(5));
+            tx.send(worker.pending().unwrap()).unwrap();
+        });
+        let report = first.unwrap_or_else(submit);
+        let observed = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread.join().unwrap();
+        assert!(Arc::ptr_eq(&observed, &report));
+        assert_eq!(observed.ranges.len(), 2);
+        assert!(!report.is_done());
+        reports.complete(&observed).unwrap();
+        reports.wait_for_report(Duration::ZERO);
+        assert!(reports.pending().is_none());
+        assert!(report.is_done());
+    }
+
     #[test]
     fn read_hints_align_bound_and_split_without_payload_access() {
         let hints = ReadHints::default();
@@ -524,10 +570,9 @@ mod tests {
         assert!(Arc::ptr_eq(&access.read_hints().unwrap(), &hints));
         let other = Arc::new(MemoryGate::default());
         assert!(other.enter().read_hints().is_none());
-        assert!(
-            gate.install_read_hints(Arc::new(ReadHints::default()))
-                .is_err()
-        );
+        assert!(gate
+            .install_read_hints(Arc::new(ReadHints::default()))
+            .is_err());
         drop(access);
         gate.close(Duration::ZERO).unwrap();
     }

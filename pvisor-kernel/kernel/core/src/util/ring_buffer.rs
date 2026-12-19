@@ -2,147 +2,154 @@
 
 use core::{
     num::Wrapping,
-    ops::{Deref, Range},
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ostd::mm::io::util::HasVmReaderWriter;
-pub(crate) use ring_buffer::{Consumer, Producer, RbConsumer, RbProducer, RingBuffer};
+use ostd::mm::{Frame, FrameAllocOptions, io::util::HasVmReaderWriter};
+pub(crate) use ring_buffer::RingBuffer;
 
 use super::{MultiRead, MultiWrite};
 use crate::prelude::*;
 
-/// Extension methods for writing bytes to a [`Producer<u8, _>`].
-pub(crate) trait ProducerU8Ext {
-    /// Writes data from `reader` to the ring buffer.
-    ///
-    /// Returns the number of bytes written.
-    fn write_fallible(&mut self, reader: &mut dyn MultiRead) -> Result<usize>;
-
-    /// Writes up to `max_len` bytes from `reader` to the ring buffer.
-    ///
-    /// Returns the number of bytes written.
-    fn write_fallible_with_max_len(
-        &mut self,
-        reader: &mut dyn MultiRead,
-        max_len: usize,
-    ) -> Result<usize>;
+// One producer and one consumer. Each endpoint is serialized by its caller.
+// The counters also identify positions of Unix socket ancillary data.
+struct ByteRing {
+    pages: Vec<Frame<()>>,
+    capacity: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
 }
 
-impl<R: Deref<Target = RingBuffer<u8>>> ProducerU8Ext for Producer<u8, R> {
-    fn write_fallible(&mut self, reader: &mut dyn MultiRead) -> Result<usize> {
-        self.write_fallible_with_max_len(reader, usize::MAX)
+pub(crate) struct ByteProducer(Arc<ByteRing>);
+pub(crate) struct ByteConsumer(Arc<ByteRing>);
+
+/// Allocate a byte stream without requiring adjacent physical pages.
+pub(crate) fn byte_ring(capacity: usize) -> Result<(ByteProducer, ByteConsumer)> {
+    assert!(capacity.is_power_of_two());
+    let count = capacity.div_ceil(PAGE_SIZE);
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
+    for _ in 0..count {
+        crate::vm::check_page_headroom()?;
+        pages.push(FrameAllocOptions::new().zeroed(false).alloc_frame()?);
     }
-
-    fn write_fallible_with_max_len(
-        &mut self,
-        reader: &mut dyn MultiRead,
-        max_len: usize,
-    ) -> Result<usize> {
-        let free_len = self.free_len().min(max_len);
-
-        let tail = self.tail();
-        let offset = tail.0 & (self.capacity() - 1);
-
-        let write_len = if offset + free_len > self.capacity() {
-            // Write into two separate parts
-            let mut write_len = 0;
-
-            let mut writer = self.segment().writer();
-            writer.skip(offset).limit(self.capacity() - offset);
-            write_len += reader.read(&mut writer)?;
-
-            let mut writer = self.segment().writer();
-            writer.limit(free_len - (self.capacity() - offset));
-            write_len += reader.read(&mut writer)?;
-
-            write_len
-        } else {
-            let mut writer = self.segment().writer();
-            writer.skip(offset).limit(free_len);
-            reader.read(&mut writer)?
-        };
-
-        self.commit_write(write_len);
-        Ok(write_len)
-    }
+    let ring = Arc::try_new(ByteRing {
+        pages,
+        capacity,
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+    })
+    .map_err(|_| Errno::ENOMEM)?;
+    Ok((ByteProducer(ring.clone()), ByteConsumer(ring)))
 }
 
-/// Extension methods for byte ring buffers.
-pub(crate) trait RingBufferU8Ext {
-    /// Picks data from an absolute ring-counter range into `writer` without consuming it.
-    ///
-    /// Returns the number of bytes copied.
-    fn pick_fallible(
+impl ByteRing {
+    fn head(&self) -> Wrapping<usize> {
+        Wrapping(self.head.load(Ordering::Acquire))
+    }
+
+    fn tail(&self) -> Wrapping<usize> {
+        Wrapping(self.tail.load(Ordering::Acquire))
+    }
+
+    fn copy(
         &self,
-        range: Range<Wrapping<usize>>,
-        writer: &mut dyn MultiWrite,
-    ) -> Result<usize>;
+        start: Wrapping<usize>,
+        len: usize,
+        mut chunk: impl FnMut(&Frame<()>, usize, usize) -> Result<usize>,
+    ) -> Result<usize> {
+        let mut copied = 0;
+        while copied < len {
+            let pos = (start + Wrapping(copied)).0 & (self.capacity - 1);
+            let offset = pos % PAGE_SIZE;
+            let n = (len - copied)
+                .min(PAGE_SIZE - offset)
+                .min(self.capacity - pos);
+            let actual = chunk(&self.pages[pos / PAGE_SIZE], offset, n)?;
+            copied += actual;
+            if actual < n {
+                break;
+            }
+        }
+        Ok(copied)
+    }
 }
 
-impl RingBufferU8Ext for RingBuffer<u8> {
-    fn pick_fallible(
+impl ByteProducer {
+    pub(crate) fn tail(&self) -> Wrapping<usize> {
+        self.0.tail()
+    }
+
+    pub(crate) fn free_len(&self) -> usize {
+        self.0.capacity - (self.tail() - self.0.head()).0
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.free_len() == 0
+    }
+
+    pub(crate) fn write_fallible(&mut self, reader: &mut dyn MultiRead) -> Result<usize> {
+        let start = self.tail();
+        let len = self.free_len().min(reader.sum_lens());
+        let n = self.0.copy(start, len, |page, offset, n| {
+            let mut dst = page.writer();
+            dst.skip(offset).limit(n);
+            Ok(reader.read(&mut dst)?)
+        })?;
+        self.0
+            .tail
+            .store((start + Wrapping(n)).0, Ordering::Release);
+        Ok(n)
+    }
+}
+
+impl ByteConsumer {
+    pub(crate) fn head(&self) -> Wrapping<usize> {
+        self.0.head()
+    }
+
+    pub(crate) fn tail(&self) -> Wrapping<usize> {
+        self.0.tail()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        (self.tail() - self.head()).0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn pick_fallible(
         &self,
         range: Range<Wrapping<usize>>,
         writer: &mut dyn MultiWrite,
     ) -> Result<usize> {
         let len = (range.end - range.start).0;
-        let offset = range.start.0 & (self.capacity() - 1);
-
-        if offset + len > self.capacity() {
-            // Read from two separate parts
-            let mut read_len = 0;
-
-            let mut reader = self.segment().reader();
-            reader.skip(offset).limit(self.capacity() - offset);
-            read_len += writer.write(&mut reader)?;
-
-            let mut reader = self.segment().reader();
-            reader.limit(len - (self.capacity() - offset));
-            read_len += writer.write(&mut reader)?;
-
-            Ok(read_len)
-        } else {
-            let mut reader = self.segment().reader();
-            reader.skip(offset).limit(len);
-            Ok(writer.write(&mut reader)?)
+        let offset = (range.start - self.head()).0;
+        let available = self.len();
+        if offset > available || len > available - offset {
+            return_errno!(Errno::EINVAL);
         }
-    }
-}
-
-/// Extension methods for reading bytes from a [`Consumer<u8, _>`].
-pub(crate) trait ConsumerU8Ext {
-    /// Reads data from the ring buffer into `writer`.
-    ///
-    /// Returns the number of bytes read.
-    fn read_fallible(&mut self, writer: &mut dyn MultiWrite) -> Result<usize>;
-
-    /// Reads up to `max_len` bytes from the ring buffer into `writer`.
-    ///
-    /// Returns the number of bytes read.
-    fn read_fallible_with_max_len(
-        &mut self,
-        writer: &mut dyn MultiWrite,
-        max_len: usize,
-    ) -> Result<usize>;
-}
-
-impl<R: Deref<Target = RingBuffer<u8>>> ConsumerU8Ext for Consumer<u8, R> {
-    fn read_fallible(&mut self, writer: &mut dyn MultiWrite) -> Result<usize> {
-        self.read_fallible_with_max_len(writer, usize::MAX)
+        self.0.copy(range.start, len, |page, offset, n| {
+            let mut src = page.reader();
+            src.skip(offset).limit(n);
+            Ok(writer.write(&mut src)?)
+        })
     }
 
-    fn read_fallible_with_max_len(
-        &mut self,
-        writer: &mut dyn MultiWrite,
-        max_len: usize,
-    ) -> Result<usize> {
-        let len = self.len().min(max_len);
-        let head = self.head();
-        let read_len = self
-            .ring_buffer()
-            .pick_fallible(head..head + Wrapping(len), writer)?;
-        self.commit_read(read_len);
-        Ok(read_len)
+    pub(crate) fn commit_read(&mut self, n: usize) {
+        assert!(n <= self.len());
+        self.0
+            .head
+            .store((self.head() + Wrapping(n)).0, Ordering::Release);
+    }
+
+    pub(crate) fn read_fallible(&mut self, writer: &mut dyn MultiWrite) -> Result<usize> {
+        let n = self.pick_fallible(self.head()..self.tail(), writer)?;
+        self.commit_read(n);
+        Ok(n)
     }
 }
 
@@ -155,10 +162,8 @@ mod test {
     use super::*;
 
     #[ktest]
-    fn rb_write_read_one_with_ext() {
-        let rb = RingBuffer::<u8>::new(1);
-
-        let (mut prod, mut cons) = rb.split();
+    fn byte_ring_one_byte() {
+        let (mut prod, mut cons) = byte_ring(1).unwrap();
 
         let input = [u8::MAX];
         assert_eq!(
@@ -171,7 +176,7 @@ mod test {
                 .unwrap(),
             0
         );
-        assert_eq!(prod.len(), 1);
+        assert_eq!(cons.len(), 1);
 
         let mut output = [0u8];
         assert_eq!(
@@ -184,17 +189,15 @@ mod test {
                 .unwrap(),
             0
         );
-        assert_eq!(cons.free_len(), 1);
+        assert_eq!(prod.free_len(), 1);
 
         assert_eq!(output, input);
     }
 
     #[ktest]
-    fn rb_write_read_all_with_ext() {
-        let rb = RingBuffer::<u8>::new(4 * PAGE_SIZE);
-        assert_eq!(rb.capacity(), 4 * PAGE_SIZE);
-
-        let (mut prod, mut cons) = rb.split();
+    fn byte_ring_crosses_pages() {
+        let (mut prod, mut cons) = byte_ring(4 * PAGE_SIZE).unwrap();
+        assert_eq!(prod.free_len(), 4 * PAGE_SIZE);
 
         let step = 128;
         let mut input = vec![0u8; step];
@@ -205,7 +208,7 @@ mod test {
                 .unwrap();
             assert_eq!(write_len, step);
         }
-        assert!(cons.is_full());
+        assert!(prod.is_full());
 
         let mut output = vec![0u8; step];
         for i in (0..4 * PAGE_SIZE).step_by(step) {
@@ -216,7 +219,7 @@ mod test {
             assert_eq!(output[0], i as u8);
             assert_eq!(output[step - 1], i as u8);
         }
-        assert!(prod.is_empty());
+        assert!(cons.is_empty());
     }
 
     fn reader_from(buf: &[u8]) -> VmReader<'_> {

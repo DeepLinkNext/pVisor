@@ -18,6 +18,7 @@ struct State {
     children: BTreeMap<u32, Child>,
     next_generation: u64,
     stopping: bool,
+    reaped: bool,
 }
 
 struct Child {
@@ -202,13 +203,20 @@ impl Processes {
         super::reclaim::run(&mut entry.reclaim, pid, trim)
     }
 
+    pub(super) fn reaped(&self) -> bool {
+        self.0.lock().unwrap().reaped
+    }
+
     pub(super) fn supervise(&self, main: Process) -> io::Result<i32> {
         let mut main_exit = None;
         loop {
             // Observe before consuming: the registry lock fences signals and
             // registrations against reaping and PID reuse, without polling.
             if exited(0)?.is_none() {
-                return main_exit.ok_or_else(|| io::Error::other("workload exit was not observed"));
+                let code =
+                    main_exit.ok_or_else(|| io::Error::other("workload exit was not observed"))?;
+                self.0.lock().unwrap().reaped = true;
+                return Ok(code);
             }
             let mut state = self.0.lock().unwrap();
             // Command::spawn reaps failed execs itself while holding this lock.
@@ -765,7 +773,9 @@ mod tests {
             assert_eq!(process.wait().unwrap(), 143);
             fs::write(done, b"done").unwrap();
         });
+        assert!(!processes.reaped());
         assert_eq!(processes.supervise(main).unwrap(), 0);
+        assert!(processes.reaped());
         worker.join().unwrap();
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);

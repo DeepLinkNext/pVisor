@@ -11,7 +11,10 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
     },
     sync::{
         Arc, Mutex,
@@ -98,6 +101,32 @@ fn consume_input(stream: &mut UnixStream, output: &mut impl Write) -> io::Result
     }
 }
 
+fn fork_reply(stream: &mut UnixStream, result: io::Result<()>) -> io::Result<()> {
+    let reply = match result {
+        Ok(()) => Reply::Ready,
+        Err(err) => Reply::Error {
+            message: err.to_string(),
+        },
+    };
+    GuestFrameWrite::write_frame(stream, &reply)
+}
+
+fn reseed_linux(mut seed: [u8; 32]) -> io::Result<()> {
+    let mut random = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/dev/urandom")?;
+    let meta = random.metadata()?;
+    if !meta.file_type().is_char_device() || meta.rdev() != libc::makedev(1, 9) {
+        return Err(io::Error::other("expected Linux urandom device"));
+    }
+    random.write_all(&seed)?;
+    seed.fill(0);
+    // Linux _IO('R', 0x07) mixes the pool immediately without crediting entropy.
+    const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+    check(unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG as _, 0) })
+}
+
 fn serve(
     mut stream: UnixStream,
     config: &GuestConfig,
@@ -124,8 +153,21 @@ fn serve(
     } else {
         request
     };
-    stream.set_read_timeout(None)?;
+    if !matches!(request, Request::ReseedLinux {}) {
+        stream.set_read_timeout(None)?;
+    }
     match request {
+        Request::ReseedLinux {} => {
+            let seed: [u8; 32] = GuestFrameRead::read_frame(&mut stream)?;
+            fork_reply(&mut stream, reseed_linux(seed))
+        }
+        Request::SyncRoot {} => {
+            let root = std::fs::File::open("/")?;
+            fork_reply(
+                &mut stream,
+                check(unsafe { libc::syncfs(root.as_raw_fd()) }),
+            )
+        }
         Request::Ping {} => GuestFrameWrite::write_frame(&mut stream, &Reply::Ready),
         Request::Info {} => GuestFrameWrite::write_frame(
             &mut stream,
@@ -210,6 +252,14 @@ fn serve(
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
         Request::Stop { signal } => {
+            if signal == libc::SIGKILL && processes.reaped() {
+                return GuestFrameWrite::write_frame(
+                    &mut stream,
+                    &Reply::Value {
+                        value: "workload_reaped".into(),
+                    },
+                );
+            }
             processes.signal(pid, signal)?;
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
@@ -773,6 +823,33 @@ fn serial_loop(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[rstest::rstest]
+    #[case::late_kill(libc::SIGKILL, true)]
+    #[case::late_term(libc::SIGTERM, false)]
+    fn stop_after_reap(#[case] signal: i32, #[case] acknowledge: bool) {
+        let processes = Processes::default();
+        let config = GuestConfig {
+            argv: vec!["/bin/true".into()],
+            cwd: "/".into(),
+            ..Default::default()
+        };
+        let process = processes.spawn(&config, false).unwrap().process;
+        let pid = process.id();
+        assert_eq!(processes.supervise(process).unwrap(), 0);
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        GuestFrameWrite::write_frame(&mut host, &Request::Stop { signal }).unwrap();
+        let result = serve(guest, &config, &processes, pid, &Arc::new(Mutex::new(None)));
+        if acknowledge {
+            result.unwrap();
+            assert!(matches!(
+                GuestFrameRead::read_frame::<Reply>(&mut host).unwrap(),
+                Reply::Value { value } if value == "workload_reaped"
+            ));
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+    }
 
     #[test]
     fn serial_request_id_replay_closes_the_connection_before_readmission() {

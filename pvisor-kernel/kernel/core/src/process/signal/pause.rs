@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::time::Duration;
+
 use ostd::sync::{WaitQueue, Waiter};
 
 use super::sig_mask::SigMask;
@@ -63,6 +65,15 @@ pub(crate) trait Pause: WaitTimeout {
         F: FnMut() -> Option<R>,
     {
         self.pause_until_or_timeout_impl(cond, None, reason)
+    }
+
+    /// Waits for completion or a timeout, allowing only SIGKILL to interrupt.
+    fn pause_killable<F, R>(&self, cond: F, duration: Duration) -> Result<R>
+    where
+        F: FnMut() -> Option<R>,
+    {
+        let timeout = ManagedTimeout::new(duration);
+        self.pause_until_or_timeout_impl(cond, Some(&timeout), PauseReason::Killable)
     }
 
     /// Pauses until the condition is met, the timeout is reached, or a signal interrupts.
@@ -148,7 +159,9 @@ impl Pause for Waiter {
 
         let cancel_cond = || {
             let has_pending = match reason {
-                PauseReason::StopByPtrace => posix_thread.has_pending_sigkill(),
+                PauseReason::StopByPtrace | PauseReason::Killable => {
+                    posix_thread.has_pending_sigkill()
+                }
                 _ => posix_thread.has_pending(),
             };
 
@@ -254,6 +267,7 @@ impl Pause for WaitQueue {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PauseReason {
     Sleep,
+    Killable,
     StopBySignal,
     StopByPtrace,
 }

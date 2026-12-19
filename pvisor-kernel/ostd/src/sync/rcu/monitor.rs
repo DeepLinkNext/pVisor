@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::VecDeque;
+use alloc::collections::LinkedList;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::{
@@ -78,7 +78,7 @@ impl RcuMonitor {
         };
 
         // Invoke the callbacks to notify the completion of GP
-        for f in callbacks {
+        for f in callbacks.into_iter().flatten() {
             (f)();
         }
     }
@@ -87,9 +87,9 @@ impl RcuMonitor {
     where
         F: FnOnce() + Send + 'static,
     {
+        let callback = Box::new(f);
         let mut state = self.state.disable_irq().lock();
-
-        state.next_callbacks.push_back(Box::new(f));
+        enqueue(&mut state.next_callbacks, callback);
 
         if !state.current_gp.is_complete() {
             return;
@@ -111,7 +111,7 @@ impl State {
     fn new() -> Self {
         Self {
             current_gp: GracePeriod::new(),
-            next_callbacks: VecDeque::new(),
+            next_callbacks: Callbacks::new(),
             halted: CpuSet::new_empty(),
         }
     }
@@ -124,7 +124,28 @@ impl State {
     }
 }
 
-type Callbacks = VecDeque<Box<dyn FnOnce() + Send + 'static>>;
+type Callback = Box<dyn FnOnce() + Send + 'static>;
+type Callbacks = LinkedList<Vec<Callback>>;
+
+// Large invalidations can queue thousands of callbacks before the next quiescent state.
+// Keep each allocation small and move a complete grace period in O(1).
+const CALLBACKS_PER_BLOCK: usize = 128;
+
+fn enqueue(callbacks: &mut Callbacks, callback: Callback) {
+    if let Some(tail) = callbacks.back_mut()
+        && tail.len() < CALLBACKS_PER_BLOCK
+    {
+        tail.push(callback);
+    } else {
+        let mut block = Vec::with_capacity(if callbacks.is_empty() {
+            4
+        } else {
+            CALLBACKS_PER_BLOCK
+        });
+        block.push(callback);
+        callbacks.push_back(block);
+    }
+}
 
 struct GracePeriod {
     callbacks: Callbacks,
@@ -165,5 +186,32 @@ impl GracePeriod {
         self.is_complete = false;
         self.cpu_mask.store(&CpuSet::new_empty(), Relaxed);
         self.callbacks = callbacks;
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use core::sync::atomic::AtomicUsize;
+
+    #[ktest]
+    fn callbacks_cross_blocks_in_order_and_stay_in_their_generation() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut pending = Callbacks::new();
+        let n = 2 * CALLBACKS_PER_BLOCK + 1;
+        for i in 0..n {
+            let count = count.clone();
+            enqueue(
+                &mut pending,
+                Box::new(move || assert_eq!(count.fetch_add(1, Relaxed), i)),
+            );
+        }
+        assert_eq!(pending.len(), 3);
+        let ready = core::mem::take(&mut pending);
+        enqueue(&mut pending, Box::new(|| panic!("next grace period")));
+        for callback in ready.into_iter().flatten() {
+            callback();
+        }
+        assert_eq!(count.load(Relaxed), n);
     }
 }

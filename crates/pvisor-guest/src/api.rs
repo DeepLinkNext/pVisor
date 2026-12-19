@@ -330,9 +330,17 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub enum Request {
     /// Check that the guest supervisor is accepting requests.
     Ping {},
+    /// Publish pending root filesystem changes before a quiescent WAL fork.
+    /// Returns Ready only after syncfs succeeds. Writers must stay idle until capture.
+    SyncRoot {},
+    /// Mix the following 32-byte host entropy frame into a restored Linux guest.
+    /// Returns Ready only after the kernel has reseeded its generator.
+    ReseedLinux {},
     /// Attach framed input to the main process; explicit EOF closes its stdin.
     Input {},
     /// Signal the main workload's process group; does not signal host processes.
+    /// After PID 1 has reaped all children, SIGKILL may return a `Value` of
+    /// `"workload_reaped"`. This is not an exit or writeback receipt.
     Stop {
         /// Linux signal number, from 1 through 64.
         signal: i32,

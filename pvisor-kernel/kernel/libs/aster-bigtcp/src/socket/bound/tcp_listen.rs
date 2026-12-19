@@ -86,7 +86,9 @@ impl<E: Ext> TcpListener<E> {
         }
 
         let socket = {
-            let mut socket = new_tcp_socket();
+            let Some(mut socket) = new_tcp_socket() else {
+                return Err((bound, ListenError::NoBuffers));
+            };
 
             option.apply(&mut socket);
 
@@ -217,6 +219,12 @@ impl<E: Ext> TcpListenerBg<E> {
             return (TcpProcessResult::Processed, None);
         }
 
+        // Reserve a replacement before consuming the listening socket. On
+        // pressure leave it listening and let the peer retry the handshake.
+        let Some(mut new_socket) = new_tcp_socket() else {
+            return (TcpProcessResult::Processed, None);
+        };
+
         let result = match backlog
             .socket
             .process(iface.context_mut(), ip_repr, tcp_repr, payload)
@@ -229,12 +237,8 @@ impl<E: Ext> TcpListenerBg<E> {
             return (result, None);
         }
 
-        let new_socket = {
-            let mut socket = new_tcp_socket();
-            RawTcpOption::inherit(&backlog.socket, &mut socket);
-            socket.listen(backlog.socket.listen_endpoint()).unwrap();
-            socket
-        };
+        RawTcpOption::inherit(&backlog.socket, &mut new_socket);
+        new_socket.listen(backlog.socket.listen_endpoint()).unwrap();
 
         let conn = TcpConnection::new_cyclic(
             self.bound

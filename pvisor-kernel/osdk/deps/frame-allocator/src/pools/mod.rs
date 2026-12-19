@@ -79,31 +79,62 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     None
 }
 
-pub(super) fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
+fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
     let order = greater_order_of(layout.size()).max(greater_order_of(layout.align()));
+    allocate(guard, order, order, layout.size(), 1).map(|(addr, _)| addr)
+}
+
+pub(super) fn try_refill(
+    guard: &DisabledLocalIrqGuard,
+    size: usize,
+    count: usize,
+) -> Option<(Paddr, usize)> {
+    allocate(
+        guard,
+        greater_order_of(size),
+        greater_order_of(size * count),
+        size,
+        count,
+    )
+}
+
+fn allocate(
+    guard: &DisabledLocalIrqGuard,
+    min: BuddyOrder,
+    max: BuddyOrder,
+    size: usize,
+    count: usize,
+) -> Option<(Paddr, usize)> {
     let mut local = LOCAL_POOL.get_on_cpu(guard.current_cpu()).lock();
     let mut global = OnDemandGlobalLock::new();
-    let addr = (order < MAX_LOCAL_BUDDY_ORDER)
-        .then(|| local.alloc_chunk(order))
-        .flatten()
-        .or_else(|| global.get().alloc_chunk(order))?;
-    let remainder = size_of_order(order) - layout.size();
+    let (addr, order) = local
+        .alloc_up_to(min, max)
+        .or_else(|| global.get().alloc_up_to(min, max))?;
+    let bytes = size_of_order(order);
+    let taken = if count == 1 {
+        1
+    } else {
+        (bytes / size).min(count)
+    };
+    let used = taken * size;
+    let remainder = bytes - used;
     if remainder != 0 {
         do_dealloc(
             &mut local,
             &mut global,
-            core::iter::once((addr + layout.size(), remainder)),
+            core::iter::once((addr + used, remainder)),
             false,
         );
     }
     balancing::balance(&mut local, &mut global);
-    Some(addr)
+    Some((addr, taken))
 }
 
 pub(super) fn dealloc(
     guard: &DisabledLocalIrqGuard,
     segments: impl Iterator<Item = (Paddr, usize)>,
 ) {
+    super::free_report::note_free();
     dealloc_impl(guard, segments, true);
 }
 
@@ -148,9 +179,9 @@ fn do_dealloc(
         split_to_chunks(addr, size).for_each(|(addr, order)| {
             let may_report = reporting && report.is_none();
             let candidate = if order >= MAX_LOCAL_BUDDY_ORDER {
-                insert(global_pool.get(), addr, order, may_report)
+                insert(global_pool.get(), addr, order, reporting, may_report)
             } else {
-                insert(local_pool, addr, order, may_report)
+                insert(local_pool, addr, order, reporting, may_report)
             };
             if candidate.is_some() {
                 report = candidate;
@@ -165,16 +196,63 @@ fn insert<const MAX_ORDER: BuddyOrder>(
     addr: Paddr,
     order: BuddyOrder,
     reporting: bool,
+    may_report: bool,
 ) -> Option<Paddr> {
-    use super::free_report::{REPORT_BYTES, REPORT_ORDER, try_reserve};
+    use super::free_report::{self, REPORT_BYTES, REPORT_ORDER, try_reserve};
     let (base, merged_order) = pool.insert_chunk(addr, order);
-    if reporting && merged_order >= REPORT_ORDER && try_reserve() {
+    if may_report && merged_order >= REPORT_ORDER && try_reserve() {
         let address = addr & !(REPORT_BYTES - 1);
         pool.reserve_chunk_at(base, merged_order, address, REPORT_ORDER);
         Some(address)
     } else {
+        if reporting && merged_order >= 2 {
+            free_report::remember(addr, order);
+        }
         None
     }
+}
+
+pub(super) fn claim_idle(addr: Paddr, target: BuddyOrder) -> bool {
+    for cpu in all_cpus() {
+        if LOCAL_POOL
+            .get_on_cpu(cpu)
+            .lock()
+            .try_reserve_at(addr, target)
+        {
+            return true;
+        }
+    }
+    OnDemandGlobalLock::new().get().try_reserve_at(addr, target)
+}
+
+// Find the pool owning the first fragment, then recheck coverage under
+// two nonblocking locks in CPU order. Never hold the global lock here.
+pub(super) fn claim_split(addr: Paddr, target: BuddyOrder) -> bool {
+    let Some(first) = all_cpus().find(|&cpu| {
+        LOCAL_POOL
+            .get_on_cpu(cpu)
+            .try_lock()
+            .is_some_and(|mut pool| pool.fragment_at(addr).is_some())
+    }) else {
+        return false;
+    };
+    for second in all_cpus().filter(|&cpu| cpu != first) {
+        let (lo, hi) = if u32::from(first) < u32::from(second) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let Some(mut left) = LOCAL_POOL.get_on_cpu(lo).try_lock() else {
+            continue;
+        };
+        let Some(mut right) = LOCAL_POOL.get_on_cpu(hi).try_lock() else {
+            continue;
+        };
+        if left.try_reserve_split(&mut right, addr, target) {
+            return true;
+        }
+    }
+    false
 }
 
 type GlobalLockGuard = SpinLockGuard<'static, BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled>;

@@ -252,6 +252,17 @@ impl<K: Eq + Ord + Clone + Send + Sync + 'static> FsCache<K> {
         }
     }
 
+    /// Snapshot live filesystems without allocating, waiting for a mount,
+    /// or recreating an expired root dentry under memory pressure.
+    pub(in crate::fs) fn try_live<const N: usize>(&self) -> [Option<Arc<dyn FileSystem>>; N] {
+        let entries = self.entries.try_lock();
+        let mut live = entries
+            .iter()
+            .flat_map(|entries| entries.values())
+            .filter_map(|entry| entry.fs.upgrade());
+        core::array::from_fn(|_| live.next())
+    }
+
     /// Gets or creates a file system and its root dentry for `key`.
     ///
     /// A live entry is checked against `required_flags` while the cache is locked and

@@ -20,7 +20,7 @@ use crate::{
     process::signal::Pollee,
     util::{
         MultiRead, MultiWrite,
-        ring_buffer::{ProducerU8Ext, RbConsumer, RbProducer, RingBuffer, RingBufferU8Ext},
+        ring_buffer::{ByteConsumer, ByteProducer, byte_ring},
     },
 };
 
@@ -39,9 +39,9 @@ impl Connected {
         peer_state: EndpointState,
         cred: SocketCred,
         peer_cred: SocketCred,
-    ) -> (Connected, Connected) {
-        let (this_writer, peer_reader) = RingBuffer::new(UNIX_STREAM_DEFAULT_BUF_SIZE).split();
-        let (peer_writer, this_reader) = RingBuffer::new(UNIX_STREAM_DEFAULT_BUF_SIZE).split();
+    ) -> Result<(Connected, Connected)> {
+        let (this_writer, peer_reader) = byte_ring(UNIX_STREAM_DEFAULT_BUF_SIZE)?;
+        let (peer_writer, this_reader) = byte_ring(UNIX_STREAM_DEFAULT_BUF_SIZE)?;
 
         let this_inner = Inner {
             addr: Once::new(),
@@ -71,7 +71,7 @@ impl Connected {
             peer_inner.addr.call_once(|| peer_addr.clone().into());
         }
 
-        let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner);
+        let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner)?;
 
         let this = Connected {
             addr,
@@ -82,7 +82,7 @@ impl Connected {
             inner: peer_inner,
         };
 
-        (this, peer)
+        Ok((this, peer))
     }
 
     pub(super) fn addr(&self) -> Option<&UnixSocketAddrBound> {
@@ -143,7 +143,7 @@ impl Connected {
             let read_len = self.inner.read_with(|| {
                 let head = reader.head();
                 let copy_range = head..head + Wrapping(no_aux_len);
-                reader.ring_buffer().pick_fallible(copy_range, writer)
+                reader.pick_fallible(copy_range, writer)
             })?;
             if behavior.will_consume_data() {
                 reader.commit_read(read_len);
@@ -206,7 +206,7 @@ impl Connected {
             let read_res = if !is_empty && (aux_len > 0 || aux_front.is_none()) {
                 self.inner.read_with(|| {
                     let copy_range = read_start..read_start + Wrapping(aux_len);
-                    reader.ring_buffer().pick_fallible(copy_range, writer)
+                    reader.pick_fallible(copy_range, writer)
                 })
             } else {
                 Ok(0)
@@ -423,8 +423,8 @@ struct Inner {
     addr: Once<UnixSocketAddr>,
     state: EndpointState,
     // Lock order: `reader` -> `all_aux` & `all_aux` -> `writer`
-    reader: Mutex<RbConsumer<u8>>,
-    writer: Mutex<RbProducer<u8>>,
+    reader: Mutex<ByteConsumer>,
+    writer: Mutex<ByteProducer>,
     all_aux: Mutex<VecDeque<RangedAuxiliaryData>>,
     has_aux: AtomicBool,
     is_pass_cred: AtomicBool,

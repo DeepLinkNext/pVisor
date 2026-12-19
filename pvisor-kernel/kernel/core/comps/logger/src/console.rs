@@ -1,34 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! `print` and `println` macros
-//!
-//! FIXME: It will print to all `virtio-console` devices, which is not a good choice.
-//!
 
 use alloc::{collections::btree_map::BTreeMap, fmt, string::String, sync::Arc};
 use core::fmt::Write;
 
 use aster_console::AnyConsoleDevice;
-use ostd::sync::{LocalIrqDisabled, SpinLockGuard};
+use ostd::log::Level;
 
 /// Prints the formatted arguments to the standard output.
 pub fn _print(args: fmt::Arguments) {
-    // We must call `all_devices_lock` instead of `all_devices` here, as `all_devices` invokes the
-    // `clone` method of `String` and `Arc`, which may lead to a deadlock when there is low memory
-    // in the heap. (The heap allocator will log a message when memory is low.)
-    //
-    // Also, holding the lock will prevent the logs from interleaving.
+    print_to(args, None);
+}
+
+pub(super) fn print_log(level: Level, args: fmt::Arguments) {
+    let target = if level <= Level::Error {
+        None
+    } else {
+        aster_console::system_console_name()
+    };
+    print_to(args, target);
+}
+
+fn print_to(args: fmt::Arguments, target: Option<&str>) {
+    // Serialize complete records without allocating in low-memory diagnostics.
     let devices = aster_console::all_devices_lock();
 
-    struct Printer<'a>(
-        SpinLockGuard<'a, BTreeMap<String, Arc<dyn AnyConsoleDevice>>, LocalIrqDisabled>,
-    );
+    struct Printer<'a> {
+        devices: &'a BTreeMap<String, Arc<dyn AnyConsoleDevice>>,
+        selected: Option<&'a Arc<dyn AnyConsoleDevice>>,
+    }
+
     impl Write for Printer<'_> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
-            if self.0.is_empty() {
+            if let Some(console) = self.selected {
+                console.send(s.as_bytes());
+            } else if self.devices.is_empty() {
                 ostd::early_print!("{}", s);
             } else {
-                for console in self.0.values() {
+                for console in self.devices.values() {
                     console.send(s.as_bytes());
                 }
             }
@@ -36,7 +46,12 @@ pub fn _print(args: fmt::Arguments) {
         }
     }
 
-    Printer(devices).write_fmt(args).unwrap();
+    Printer {
+        devices: &devices,
+        selected: target.and_then(|name| devices.get(name)),
+    }
+    .write_fmt(args)
+    .unwrap();
 }
 
 /// Copied from Rust std: <https://github.com/rust-lang/rust/blob/master/library/std/src/macros.rs>

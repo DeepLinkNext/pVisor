@@ -190,9 +190,15 @@ impl VmmHandle {
                     None => None,
                 };
                 if faults.is_some() {
-                    locked
+                    if !locked
                         .pause_for_ram_maintenance()
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())?
+                    {
+                        if std::env::var_os("PVISOR_EXPERIMENTAL_MEMORY_METRICS").is_some() {
+                            eprintln!("pvisor-cold-quiesce cancelled_before_commit=1");
+                        }
+                        return Ok(None);
+                    }
                 } else {
                     locked.pause().map_err(|error| error.to_string())?;
                 }
@@ -203,7 +209,7 @@ impl VmmHandle {
                     .as_ref()
                     .is_some_and(|faults| faults.snapshot() != generation)
                 {
-                    if let Err(error) = locked.resume() {
+                    if let Err(error) = locked.resume_after_ram_maintenance() {
                         locked.fail_control();
                         return Err(error.to_string());
                     }
@@ -220,7 +226,7 @@ impl VmmHandle {
             Ok(true) => {}
             Ok(false) => {
                 let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
-                if let Err(error) = locked.resume() {
+                if let Err(error) = locked.resume_after_ram_maintenance() {
                     locked.fail_control();
                     return Err(error.to_string());
                 }
@@ -239,7 +245,7 @@ impl VmmHandle {
         let resume_started = std::time::Instant::now();
         let result = result.and_then(|value| {
             locked
-                .resume()
+                .resume_after_ram_maintenance()
                 .map(|_| value)
                 .map_err(|error| error.to_string())
         });
@@ -315,8 +321,14 @@ impl VmmHandle {
             .lock()
             .map_err(|_| "VM transition lock poisoned")?;
         let vmm = self.vmm.upgrade().ok_or("VMM has stopped")?;
-        if self.cold_pager_started.load(std::sync::atomic::Ordering::Acquire)
-            && !vmm.lock().map_err(|_| "VMM lock poisoned")?.has_branch_ram() {
+        if self
+            .cold_pager_started
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !vmm
+                .lock()
+                .map_err(|_| "VMM lock poisoned")?
+                .has_branch_ram()
+        {
             return Err("whole-VM offload is incompatible with the experimental cold pager".into());
         }
         let gate = {

@@ -126,7 +126,16 @@ def pipeline(root, binary):
     )
     tree = root / "context/tree"
     (tree / "readonly").mkdir()
-    for cpus, action in [(1, "release"), (4, "fail"), (1, "transfer"), (4, "stop")]:
+    for cpus, action in [
+        (1, "release"),
+        (4, "fail"),
+        (1, "transfer"),
+        (4, "stop"),
+        (2, "kill"),
+        (2, "late"),
+        (2, "budget"),
+        (2, "tail"),
+    ]:
         stage, control = root / f"stage-{action}", root / f"control-{action}"
         stage.mkdir()
         control.mkdir()
@@ -140,6 +149,7 @@ def pipeline(root, binary):
             PVISOR_REQUIRE_ROOT_WAL="1",
             PVISOR_VM_FS_WORKERS="2",
             TEST_WAL_APPEND_FAULT=str(fault),
+            TEST_WAL_STAGE=str(stage),
         )
         args = [
             binary,
@@ -164,8 +174,8 @@ def pipeline(root, binary):
             ) as proc,
         ):
 
-            def wait_for(ready):
-                deadline = time.monotonic() + 10
+            def wait_for(ready, timeout=10):
+                deadline = time.monotonic() + timeout
                 while not ready():
                     assert proc.poll() is None, output.read_text()
                     if time.monotonic() >= deadline:
@@ -173,14 +183,38 @@ def pipeline(root, binary):
                     time.sleep(0.005)
 
             try:
-                wait_for((stage / "entered").exists)
+                entered = stage / "entered"
+                wait_for(lambda: entered.exists() and entered.stat().st_size == 1)
+                print(f"{action} barrier: {entered.read_text()}")
                 assert (upper / "wal-barrier").read_bytes() == b"source"
                 assert (upper / ".wh.rename-source").is_file()
+                if action == "tail":
+                    (stage / "release").touch()
+                    wait_for(lambda: "WAL_TAIL_READY" in output.read_text())
+                    assert (upper / "tail").stat().st_size == 2 << 20
+                    fault.touch()
+                    (control / "go").touch()
+                    wait_for(lambda: "WAL_TAIL_FAILED" in output.read_text())
+                    assert (upper / "tail").stat().st_size == 2 << 20
+                    fault.unlink()
+                    (control / "retry").touch()
+                    assert proc.wait(timeout=30) == 0, output.read_text()
+                    assert "WAL_PIPELINE_OK" in output.read_text()
+                    assert (upper / "tail").read_bytes() == b"\x01" * (2 << 20) + b"last"
+                    continue
                 if action == "transfer":
                     fault.touch()
                 (control / "go").touch()
                 marker = "WAL_BACKPRESSURE" if action == "transfer" else "WAL_STAGED"
-                wait_for(lambda: marker in output.read_text())
+                if action in ("kill", "late"):
+                    wait_for(
+                        lambda: "WAL_RESUME" in output.read_text(),
+                        40 if action == "late" else 5,
+                    )
+                    assert not (upper / "later").exists()
+                else:
+                    wait_for(lambda: marker in output.read_text(), 20 if action == "budget" else 10)
+                assert not (upper / "budget").exists()
                 assert not (upper / "append").exists()
                 assert not (upper / "private-0").exists()
                 assert not (upper / "backpressure").exists()
@@ -195,13 +229,21 @@ def pipeline(root, binary):
                     continue
                 if action == "transfer":
                     fault.unlink()
-                (stage / ("fail" if action == "fail" else "release")).touch()
+                (stage / ("fail" if action in ("fail", "kill") else "release")).touch()
                 assert proc.wait(timeout=30) == 0, output.read_text()
             finally:
                 if proc.poll() is None:
                     (stage / "release").touch()
                     proc.kill()
         assert "WAL_PIPELINE_OK" in output.read_text()
+        if action in ("kill", "late"):
+            assert (upper / "later").read_bytes() == b"next"
+            assert (upper / "wal-barrier").read_bytes() == b"source"
+            print(f"resumed WAL after {action}")
+            continue
+        if action == "budget":
+            assert (upper / "budget").read_bytes() == b"\x5a" * 65536
+            continue
         if action == "transfer":
             accepted = int(output.read_text().split("WAL_BACKPRESSURE ")[1].split()[0])
             assert (upper / "backpressure").read_bytes() == b"\x5a" * accepted
@@ -270,6 +312,9 @@ def docker(root, binary):
         return result.stdout
 
     env = docker_env(root)
+    with (root / "context/tree/copy-interrupt").open("wb") as stream:
+        for index in range(48):
+            stream.write(bytes([index]) * (1 << 20))
     cli("build", "--network", "none", "-t", "wal:local", "context")
     output = cli(
         "run",
@@ -299,8 +344,106 @@ def docker(root, binary):
         "run", "--name", "identity", "--network", "none", "wal:local", "wal-identity"
     )
     assert "IDENTITY_OK" in cli("start", "-a", "identity")
+    # The first MiB above the x86 MMIO gap occupies the legacy WAL address.
+    for ram in (3328, 3329, 4096, 6144):
+        name = f"layout-{ram}"
+        output = cli(
+            "run",
+            "--name",
+            name,
+            "--cpus",
+            "1",
+            "--memory",
+            f"{ram}m",
+            "--network",
+            "none",
+            "wal:local",
+            "wal-layout",
+            PVISOR_FS_PROFILE="1",
+            PVISOR_REQUIRE_ROOT_WAL="1",
+        )
+        assert "LAYOUT_COMMIT_OK" in output, ram
+        wal_measurements(output)
+        assert "LAYOUT_RESTART_OK" in cli("start", "-a", name), ram
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
+    scratch = root / "memory"
+    scratch.mkdir()
+    assert "MEMORY_BATCHES_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "2",
+        "--memory",
+        "256m",
+        "--network",
+        "none",
+        "-v",
+        f"{scratch}:/work:rw",
+        "wal:local",
+        "memory-batches",
+    )
+    assert (scratch / "mapped").read_bytes() == b"i" * 4097 + bytes(8 * 1024 * 1024 - 4097)
+    with (scratch / "stream").open("wb") as stream:
+        for index in range(160):
+            stream.write(bytes([index]) * (1 << 20))
+    assert "MOUNTED_CACHE_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "2",
+        "--memory",
+        "128m",
+        "--network",
+        "none",
+        "-v",
+        f"{scratch}:/work:rw",
+        "wal:local",
+        "mounted-cache",
+    )
+    with (scratch / "stream").open("rb") as stream:
+        for index in range(160):
+            block = bytearray([index]) * (1 << 20)
+            if index == 0:
+                block[4096] = 0x59
+            assert stream.read(len(block)) == block
+        assert not stream.read(1)
+    assert "INTERRUPT_COPY_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "2",
+        "--memory",
+        "256m",
+        "--network",
+        "none",
+        "wal:local",
+        "interrupt-copy",
+    )
+    assert "PIPE_PRESSURE_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "2",
+        "--memory",
+        "128m",
+        "--network",
+        "none",
+        "wal:local",
+        "pipe-pressure",
+    )
+    assert "MEMORY_PRESSURE_OK" in cli(
+        "run",
+        "--rm",
+        "--cpus",
+        "2",
+        "--memory",
+        "128m",
+        "--network",
+        "none",
+        "wal:local",
+        "memory-pressure",
+    )
     quota = cli(
         "run",
         "--rm",

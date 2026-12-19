@@ -67,12 +67,21 @@ impl Default for Pollee {
 impl Pollee {
     /// Creates a new pollee.
     pub(crate) fn new() -> Self {
-        let inner = PolleeInner {
+        Self {
+            inner: Arc::new(Self::empty_inner()),
+        }
+    }
+
+    pub(crate) fn try_new() -> Result<Self> {
+        Ok(Self {
+            inner: Arc::try_new(Self::empty_inner()).map_err(|_| Errno::ENOMEM)?,
+        })
+    }
+
+    fn empty_inner() -> PolleeInner {
+        PolleeInner {
             subject: SyncSubject::new(),
             state: AtomicIsize::new(INV_STATE),
-        };
-        Self {
-            inner: Arc::new(inner),
         }
     }
 

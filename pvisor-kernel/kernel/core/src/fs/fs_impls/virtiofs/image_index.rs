@@ -4,6 +4,7 @@
 
 use core::{ops::Range, time::Duration};
 
+use super::clean_pages::CleanPages;
 use crate::{
     fs::{
         file::{InodeMode, InodeType},
@@ -23,7 +24,7 @@ use ostd::{
 pub(super) const TAG: &str = "pvisor-root-lower";
 pub(super) const OBJECT_READ_HANDLE: u64 = u64::MAX;
 
-const GPA: usize = (1 << 32) + (2 << 20);
+const IMAGE_INDEX_OFFSET: usize = 2 << 20;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_BYTES: usize = 64;
 const DIRENT_BYTES: usize = 12;
@@ -41,7 +42,7 @@ pub(super) struct ImageIndex {
     strings: usize,
     len: usize,
     frames: RwMutex<FrameCache>,
-    clean: Mutex<ImagePages>,
+    clean: CleanPages<(Weak<Vmo>, CachedImagePage)>,
 }
 
 type FrameKey = (usize, usize, usize);
@@ -65,37 +66,6 @@ impl FrameCache {
 pub(super) struct CachedImagePage {
     pub(super) index: usize,
     pub(super) paddr: usize,
-}
-
-struct ImagePages {
-    budget: usize,
-    free_reserve: usize,
-    pages: VecDeque<(Weak<Vmo>, CachedImagePage)>,
-}
-
-impl ImagePages {
-    fn reclaim_count(&self, count: usize) -> usize {
-        let deficit = self
-            .free_reserve
-            .saturating_sub(osdk_frame_allocator::load_total_free_size());
-        let target = (self.pages.len() + count)
-            .saturating_sub(deficit.div_ceil(PAGE_SIZE))
-            .clamp(count, self.budget.max(count));
-        (self.pages.len() + count).saturating_sub(target)
-    }
-
-    fn take_reclaim_candidates(
-        &mut self,
-        count: usize,
-        candidates: &mut VecDeque<(Weak<Vmo>, CachedImagePage)>,
-    ) {
-        for _ in 0..self.reclaim_count(count) {
-            let Some(page) = self.pages.pop_front() else {
-                break;
-            };
-            candidates.push_back(page);
-        }
-    }
 }
 
 pub(super) struct PackedDescriptor {
@@ -275,7 +245,8 @@ impl ImageIndex {
         if !(PAGE_SIZE..=MAX_BYTES).contains(&len) || !len.is_multiple_of(PAGE_SIZE) {
             return_errno!(Errno::EINVAL);
         }
-        let memory = IoMem::acquire_with_cache_policy(GPA..GPA + len, CachePolicy::Writeback)?;
+        let range = crate::device::wal_window_range(IMAGE_INDEX_OFFSET, len)?;
+        let memory = IoMem::acquire_with_cache_policy(range, CachePolicy::Writeback)?;
         let mut header = [0u8; 16];
         memory.read_bytes(0, &mut header)?;
         if &header[..8] != b"PVIMETA1" {
@@ -302,12 +273,7 @@ impl ImageIndex {
                 loading: HashMap::new(),
                 input: Vec::new(),
             }),
-            clean: Mutex::new(ImagePages {
-                // Leave room for application memory and contiguous kernel allocations.
-                budget: crate::vm::mem_total() / 8 / PAGE_SIZE,
-                free_reserve: crate::vm::mem_total() / 16,
-                pages: VecDeque::new(),
-            }),
+            clean: CleanPages::new(),
         };
         if image.record(1)?.type_()? != InodeType::Dir {
             return_errno!(Errno::EIO);
@@ -366,45 +332,11 @@ impl ImageIndex {
         &self,
         pages: impl ExactSizeIterator<Item = (Weak<Vmo>, CachedImagePage)>,
     ) -> Result<()> {
-        let count = pages.len();
-        let mut new_pages = VecDeque::new();
-        new_pages.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
-        new_pages.extend(pages);
-
-        let mut candidates = VecDeque::new();
-        let mut busy = VecDeque::new();
-        {
-            let mut clean = self.clean.lock();
-            let reclaim_count = clean.reclaim_count(count);
-            candidates
-                .try_reserve(reclaim_count)
-                .map_err(|_| Errno::ENOMEM)?;
-            busy.try_reserve(reclaim_count).map_err(|_| Errno::ENOMEM)?;
-            clean.take_reclaim_candidates(count, &mut candidates);
-        }
-
-        for (owner, page) in candidates {
-            if owner
+        self.clean.remember(pages, |(owner, page)| {
+            owner
                 .upgrade()
-                .is_some_and(|vmo| !vmo.reclaim_immutable_page(page.index, page.paddr))
-            {
-                busy.push_back((owner, page));
-            }
-        }
-
-        let mut clean = self.clean.lock();
-        clean
-            .pages
-            .try_reserve(busy.len())
-            .map_err(|_| Errno::ENOMEM)?;
-        clean.pages.extend(busy);
-        clean
-            .pages
-            .try_reserve(new_pages.len())
-            .map_err(|_| Errno::ENOMEM)?;
-        // A busy page stays tracked; later admissions retry it after the fault completes.
-        clean.pages.extend(new_pages);
-        Ok(())
+                .is_none_or(|vmo| vmo.reclaim_immutable_page(page.index, page.paddr))
+        })
     }
 
     pub(super) fn packed_file(

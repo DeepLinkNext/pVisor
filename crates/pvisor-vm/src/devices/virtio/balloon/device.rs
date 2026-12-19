@@ -54,6 +54,8 @@ pub struct Balloon {
     pending_report: Option<(u16, std::sync::Arc<super::super::memory_gate::FreeReport>)>,
     #[cfg(target_os = "linux")]
     native_windows: Option<Vec<(vm_memory::GuestAddress, usize)>>,
+    #[cfg(target_os = "linux")]
+    source_ram: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl Balloon {
@@ -70,6 +72,8 @@ impl Balloon {
             pending_report: None,
             #[cfg(target_os = "linux")]
             native_windows: None,
+            #[cfg(target_os = "linux")]
+            source_ram: None,
         })
     }
 
@@ -77,8 +81,10 @@ impl Balloon {
     pub(crate) fn with_native_ram_policy(
         mut self,
         windows: Vec<(vm_memory::GuestAddress, usize)>,
+        source: Option<std::sync::Arc<std::fs::File>>,
     ) -> Self {
         self.native_windows = Some(windows);
+        self.source_ram = source.filter(|file| super::linux_report::unsealed_ram(file));
         self
     }
 
@@ -139,7 +145,7 @@ impl Balloon {
             if discard_allowed {
                 #[cfg(target_os = "linux")]
                 if let Some(windows) = &self.native_windows {
-                    super::linux_report::discard(mem, windows, head);
+                    super::linux_report::discard(mem, windows, self.source_ram.as_deref(), head);
                 } else {
                     discard_legacy_report(mem, head);
                 }
