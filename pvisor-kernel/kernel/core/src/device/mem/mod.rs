@@ -51,6 +51,25 @@ use crate::{
     prelude::*,
 };
 
+pub(crate) fn wal_window_range(offset: usize, len: usize) -> Result<core::ops::Range<usize>> {
+    const DEFAULT_BASE: usize = 1 << 32;
+    let base = ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .find_map(|arg| arg.strip_prefix("pvisor_wal_base="))
+        .map(str::parse::<usize>)
+        .transpose()
+        .map_err(|_| Errno::EINVAL)?
+        .unwrap_or(DEFAULT_BASE);
+    if base < DEFAULT_BASE || !base.is_multiple_of(PAGE_SIZE) {
+        return_errno!(Errno::EINVAL);
+    }
+    let start = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+    let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
+    Ok(start..end)
+}
+
 pub(super) fn init_in_first_kthread() {
     MEM_MAJOR.call_once(|| char::acquire_major(MajorId::new(1)).unwrap());
     MEM_CLASS.call_once(|| class::register(MemClass).unwrap());

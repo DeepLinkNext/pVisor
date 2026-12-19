@@ -284,9 +284,13 @@ impl IdentityPolicy {
 
     /// Returns the real id of one real object inside this mount.
     pub(super) fn real_id_of(&self, real: &RealObject) -> ObjectRealId {
+        self.layer_id(real.layer_index(), real.real_inode().ino())
+    }
+
+    pub(super) fn layer_id(&self, layer_index: usize, real_ino: u64) -> ObjectRealId {
         ObjectRealId {
-            fsid: self.layer(real.layer_index()).fsid,
-            real_ino: real.real_inode().ino(),
+            fsid: self.layer(layer_index).fsid,
+            real_ino,
         }
     }
 

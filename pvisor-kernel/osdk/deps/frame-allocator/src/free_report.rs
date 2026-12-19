@@ -45,7 +45,7 @@ static PENDING: SpinLock<Pending, LocalIrqDisabled> = SpinLock::new(Pending {
 ///
 /// `notify` runs on the frame-free path with IRQs disabled and possibly with the
 /// heap locked. It must only queue deferred work, not wake tasks or use the heap.
-/// Use a bounded backlog for bursty frees in live-fork guests. Only one
+/// Use a bounded backlog for bursty frees in root WAL guests. Only one
 /// descriptor chain is in flight at a time.
 pub fn enable(notify: Notifier, backlog: bool) {
     let mut queue = PENDING.lock();

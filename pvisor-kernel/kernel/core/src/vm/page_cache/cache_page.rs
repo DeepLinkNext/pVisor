@@ -154,6 +154,7 @@ pub(crate) trait CachePageExt: Sized {
 
     /// Allocates a new cache page which content and state are uninitialized.
     fn alloc_uninit() -> Result<CachePage> {
+        crate::vm::check_page_headroom()?;
         let meta = CachePageMeta::default();
         let page = FrameAllocOptions::new()
             .zeroed(false)
@@ -163,6 +164,7 @@ pub(crate) trait CachePageExt: Sized {
 
     /// Allocates a new zeroed cache page with the up-to-date state.
     fn alloc_zero() -> Result<CachePage> {
+        crate::vm::check_page_headroom()?;
         let meta = CachePageMeta {
             state: AtomicPageState::new(PageState::UpToDate),
             ..Default::default()

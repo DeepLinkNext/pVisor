@@ -45,3 +45,15 @@ pub(crate) fn mem_total() -> usize {
 pub(crate) fn mem_slab() -> usize {
     osdk_heap_allocator::load_total_slab_size()
 }
+
+// Keep headroom for signal delivery, page-table teardown and deferred frees
+// when user memory fills the guest. The SMP counter is an estimate.
+pub(crate) fn check_page_headroom() -> crate::prelude::Result<()> {
+    use crate::prelude::{Errno, Error, PAGE_SIZE};
+    const CAP: usize = 8 << 20;
+    let free = osdk_frame_allocator::load_total_free_size();
+    if free < CAP + PAGE_SIZE && free < mem_total() / 64 + PAGE_SIZE {
+        return Err(Error::new(Errno::ENOMEM));
+    }
+    Ok(())
+}

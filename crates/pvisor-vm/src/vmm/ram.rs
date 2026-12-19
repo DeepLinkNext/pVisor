@@ -9,9 +9,19 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMem
 
 pub use crate::api::RamReclaim;
 
-pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 20));
+pub(crate) const DEFAULT_WAL_GPA: u64 = 1 << 32;
+pub(crate) const IMAGE_INDEX_OFFSET: u64 = 2 << 20;
 
-pub(super) const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
+pub(crate) fn wal_gpa(info: &crate::arch::ArchMemoryInfo) -> u64 {
+    // Root WAL excludes DAX, so the first shared window is available.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        info.shm_start_addr
+    } else {
+        DEFAULT_WAL_GPA
+    }
+}
+
+const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
 pub(crate) const WAL_HEADER_SIZE: usize = 4096;
 pub(crate) const WAL_MAPPED_PAYLOAD: usize = 1024 * 1024;
@@ -25,8 +35,8 @@ pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", targe
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn root_wal_window() -> std::io::Result<File> {
-    use nix::fcntl::{FcntlArg, SealFlag, fcntl};
-    use nix::sys::memfd::{MFdFlags, memfd_create};
+    use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+    use nix::sys::memfd::{memfd_create, MFdFlags};
 
     let writer = File::from(memfd_create(
         c"pvisor-wal",
@@ -50,7 +60,7 @@ pub(crate) fn root_wal_window() -> std::io::Result<File> {
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+        use nix::fcntl::{fcntl, FcntlArg, SealFlag};
 
         let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
@@ -75,15 +85,16 @@ pub(crate) fn map_direct_ring(
     memory: GuestMemoryMmap,
     file: Arc<File>,
 ) -> std::io::Result<GuestMemoryMmap> {
-    map_diagnostic_window(memory, file, DIRECT_RING_SIZE)
+    map_shared_window(memory, file, DIRECT_RING_GPA, DIRECT_RING_SIZE)
 }
 
-pub(crate) fn map_diagnostic_window(
+pub(crate) fn map_shared_window(
     memory: GuestMemoryMmap,
     file: Arc<File>,
+    address: GuestAddress,
     size: usize,
 ) -> std::io::Result<GuestMemoryMmap> {
-    use vm_memory::{GuestRegionMmap, mmap::MmapRegionBuilder};
+    use vm_memory::{mmap::MmapRegionBuilder, GuestRegionMmap};
 
     let region = MmapRegionBuilder::new(size)
         .with_file_offset(FileOffset::from_arc(file, 0))
@@ -91,8 +102,8 @@ pub(crate) fn map_diagnostic_window(
         .with_mmap_flags(libc::MAP_SHARED)
         .build()
         .map_err(std::io::Error::other)?;
-    let region = GuestRegionMmap::new(region, DIRECT_RING_GPA)
-        .ok_or_else(|| std::io::Error::other("invalid direct ring address"))?;
+    let region = GuestRegionMmap::new(region, address)
+        .ok_or_else(|| std::io::Error::other("invalid shared window address"))?;
     memory
         .insert_region(Arc::new(region))
         .map_err(std::io::Error::other)
@@ -198,7 +209,7 @@ pub(crate) use native_thp::map as map_native_thp;
 ))]
 mod native_thp {
     use super::{GuestAddress, GuestMemoryMmap};
-    use vm_memory::{GuestMemoryRegion, GuestRegionMmap, mmap::MmapRegion};
+    use vm_memory::{mmap::MmapRegion, GuestMemoryRegion, GuestRegionMmap};
 
     const PMD_SIZE: usize = 2 << 20;
 

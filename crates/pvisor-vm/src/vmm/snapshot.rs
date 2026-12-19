@@ -142,7 +142,7 @@ impl Vmm {
                 if self.has_root_wal {
                     let (ordinary, _) = memory
                         .remove_region(
-                            super::ram::DIRECT_RING_GPA,
+                            GuestAddress(super::ram::wal_gpa(&self.arch_memory_info)),
                             super::ram::WAL_WINDOW_SIZE as u64,
                         )
                         .map_err(|e| format!("missing WAL window: {e:?}"))?;

@@ -185,7 +185,10 @@ impl UnixStreamSocket {
         })
     }
 
-    pub(crate) fn new_pair(is_nonblocking: bool, socket_type: SockType) -> (Arc<Self>, Arc<Self>) {
+    pub(crate) fn new_pair(
+        is_nonblocking: bool,
+        socket_type: SockType,
+    ) -> Result<(Arc<Self>, Arc<Self>)> {
         debug_assert!(
             socket_type == SockType::SOCK_STREAM || socket_type == SockType::SOCK_SEQPACKET
         );
@@ -199,11 +202,11 @@ impl UnixStreamSocket {
             EndpointState::default(),
             cred.dup().restrict(),
             cred.restrict(),
-        );
-        (
+        )?;
+        Ok((
             Self::new_connected(conn_a, OptionSet::new(), is_nonblocking, socket_type),
             Self::new_connected(conn_b, OptionSet::new(), is_nonblocking, socket_type),
-        )
+        ))
     }
 
     pub(super) fn new_connected(

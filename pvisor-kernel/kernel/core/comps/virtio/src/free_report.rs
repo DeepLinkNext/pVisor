@@ -22,8 +22,8 @@ const BATCH: usize = 8;
 const REPORT_QUEUE: u16 = 4;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("pvisor_free_page_reporting", ENABLED);
-static WAL_FORK: AtomicBool = AtomicBool::new(false);
-aster_cmdline::define_flag_param!("pvisor_wal_fork", WAL_FORK);
+static WAL_WINDOW: AtomicBool = AtomicBool::new(false);
+aster_cmdline::define_flag_param!("pvisor_wal_window", WAL_WINDOW);
 static DEVICE: Once<Mutex<(DeviceTransport, VirtQueue)>> = Once::new();
 static REPORT_READY: WaitQueue = WaitQueue::new();
 static REPORT_WAKE: Once<Arc<Taskless>> = Once::new();
@@ -45,7 +45,7 @@ pub(super) fn init(mut transport: DeviceTransport, selected: u64) -> Result<(), 
     }
     let queue = VirtQueue::new(
         REPORT_QUEUE,
-        if WAL_FORK.load(Ordering::Relaxed) {
+        if WAL_WINDOW.load(Ordering::Relaxed) {
             BATCH as u16
         } else {
             1
@@ -89,7 +89,7 @@ pub fn run_free_page_reporting(mut next: impl FnMut(&WaitQueue, usize) -> Option
             #[cfg(target_arch = "x86_64")]
             ostd::smp::kick_local(_guard);
         },
-        WAL_FORK.load(Ordering::Relaxed),
+        WAL_WINDOW.load(Ordering::Relaxed),
     );
     loop {
         let Some(first) = next(&REPORT_READY, 0) else {

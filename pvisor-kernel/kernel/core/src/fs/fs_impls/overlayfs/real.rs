@@ -33,10 +33,24 @@ use crate::{
         },
     },
     prelude::*,
+    process::{posix_thread::AsPosixThread, signal::HandlePendingSignal},
 };
 
 /// The layer index every upper real object carries: layer 0 is reserved for the upper.
 const UPPER_LAYER_INDEX: usize = 0;
+
+// Keep the common 64 KiB transfer, but do not require a high-order
+// allocation to promote a small file or to make progress under fragmentation.
+fn copy_buffer_size(size: usize, mut reserve: impl FnMut(usize) -> bool) -> Result<usize> {
+    let mut chunk = size.min(64 * 1024);
+    while chunk != 0 && !reserve(chunk) {
+        if chunk <= PAGE_SIZE {
+            return_errno!(Errno::ENOMEM);
+        }
+        chunk = (chunk / 2).max(PAGE_SIZE);
+    }
+    Ok(chunk)
+}
 
 /// One underlying filesystem entry as seen from one layer: its layer index and dentry.
 #[derive(Debug)]
@@ -109,14 +123,25 @@ impl RealObject {
 
     /// Copies the lower file into the workdir temp before it is published.
     pub(super) fn copy_data_to(&self, temp_dentry: &Dentry) -> Result<()> {
-        const COPY_CHUNK_SIZE: usize = 64 * 1024;
         let source = self.real_inode();
         let target = temp_dentry.inode();
         let size = source.size();
         let mut offset = 0;
-        let mut buffer = vec![0u8; COPY_CHUNK_SIZE];
-        while offset < size {
-            let chunk = min(COPY_CHUNK_SIZE, size - offset);
+        let mut buffer = Vec::new();
+        let capacity = copy_buffer_size(size, |len| buffer.try_reserve_exact(len).is_ok())?;
+        buffer.resize(capacity, 0u8);
+        let task = ostd::task::Task::current();
+        let thread = task.as_ref().and_then(|t| t.as_posix_thread());
+        loop {
+            // WorkdirTemp still owns the unpublished file. Abort between
+            // transfers, never halfway through a write or publication.
+            if thread.is_some_and(|t| t.has_pending_sigkill()) {
+                return_errno!(Errno::EINTR);
+            }
+            if offset == size {
+                break;
+            }
+            let chunk = min(buffer.len(), size - offset);
             let mut writer = VmWriter::from(&mut buffer[..chunk]).to_fallible();
             let read_len = source.read_at(offset, &mut writer, StatusFlags::empty())?;
             if read_len == 0 {
@@ -189,4 +214,34 @@ pub(super) fn read_child_names(real_dir: &Arc<dyn Inode>) -> Result<Vec<String>>
     real_dir.read_all_dirents(&mut names)?;
     names.retain(|name| !path::is_dot_or_dotdot(name));
     Ok(names)
+}
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use ostd::prelude::ktest;
+
+    #[ktest]
+    fn copy_up_buffer_handles_empty_small_and_fragmented_files() {
+        assert_eq!(copy_buffer_size(0, |_| unreachable!()).unwrap(), 0);
+        assert_eq!(copy_buffer_size(23, |_| true).unwrap(), 23);
+        assert_eq!(copy_buffer_size(1 << 20, |_| true).unwrap(), 64 << 10);
+        let mut attempts = Vec::new();
+        let len = copy_buffer_size(1 << 20, |n| {
+            attempts.push(n);
+            n <= PAGE_SIZE
+        })
+        .unwrap();
+        assert_eq!(len, PAGE_SIZE);
+        assert_eq!(*attempts.last().unwrap(), PAGE_SIZE);
+        assert!(attempts.windows(2).all(|p| p[0] > p[1]));
+        assert_eq!(
+            copy_buffer_size(PAGE_SIZE + 1, |n| n == PAGE_SIZE).unwrap(),
+            PAGE_SIZE
+        );
+        assert_eq!(
+            copy_buffer_size(1 << 20, |_| false).unwrap_err().error(),
+            Errno::ENOMEM
+        );
+    }
 }

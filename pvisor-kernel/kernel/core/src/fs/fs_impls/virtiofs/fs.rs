@@ -12,6 +12,7 @@ use aster_virtio::device::filesystem::device::{self, AttrVersion, FileSystemDevi
 use device_id::DeviceId;
 
 use super::{
+    clean_pages::CleanPages,
     data_object::LowerObjects,
     dir_index::DirIndex,
     image_index::{self, ImageIndex},
@@ -82,6 +83,37 @@ impl FsType for VirtioFsType {
     }
 }
 
+/// Release clean frames even when the faulting task no longer reads the
+/// filesystem. Never hold the mount registry or the WAL stage during unmap.
+pub(crate) fn reclaim_for_fault() {
+    let mounts = VIRTIOFS_TYPE.cache.try_live::<16>();
+    // Skip stale entries, but bound the work if every page is busy.
+    for _ in 0..16 {
+        for mount in mounts.iter().flatten() {
+            let Some(fs) = mount.downcast_ref::<VirtioFs>() else {
+                continue;
+            };
+            if let Some(image) = fs.image() {
+                let _ = image.remember_pages(core::iter::empty());
+            } else {
+                let _ = fs
+                    .clean
+                    .remember(core::iter::empty(), VirtioFsInode::reclaim_read_page);
+            }
+            let idle = fs
+                .wal
+                .get()
+                .and_then(|wal| wal.stage.try_lock().map(|stage| stage.idle_pages.clone()));
+            if let Some(cache) = idle {
+                cache.reclaim_for_fault();
+            }
+        }
+        if crate::vm::check_page_headroom().is_ok() {
+            break;
+        }
+    }
+}
+
 /// A mounted virtio-fs filesystem.
 pub(super) struct VirtioFs {
     sb: SuperBlock,
@@ -92,6 +124,7 @@ pub(super) struct VirtioFs {
     session: Arc<FuseSession>,
     dir_index: DirIndex,
     inode_cache: InodeCache,
+    pub(super) clean: CleanPages<(Weak<VirtioFsInode>, usize, usize)>,
     lower_objects: spin::Once<Mutex<LowerObjects>>,
     wal: spin::Once<WalMount>,
     pending_forgets: Mutex<PendingForgets>,
@@ -187,6 +220,7 @@ impl VirtioFs {
                 dir_index: DirIndex::new(session.clone()),
                 session,
                 inode_cache,
+                clean: CleanPages::new(),
                 lower_objects: spin::Once::new(),
                 wal: spin::Once::new(),
                 pending_forgets: Mutex::new(PendingForgets::default()),

@@ -616,14 +616,17 @@ fn clone_child_process(
     };
 
     clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
-    clone_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
+    let pidfd = reserve_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
 
     if let Some(sig) = clone_args.exit_signal {
         child.set_exit_signal(sig);
     };
 
     // Sets parent process and group for child process.
-    set_parent_and_group(clone_flags, process, &child);
+    set_parent_and_group(clone_flags, process, &child)?;
+    if let Some((reserved, entry)) = pidfd {
+        reserved.install([entry]);
+    }
 
     Ok(child)
 }
@@ -756,14 +759,14 @@ fn clone_sighand(
     }
 }
 
-fn clone_pidfd(
+fn reserve_pidfd(
     ctx: &Context,
     child: &Arc<Process>,
     clone_flags: CloneFlags,
     pidfd_addr: Option<Vaddr>,
-) -> Result<()> {
+) -> Result<Option<(FdReservation<1>, FileTableEntry)>> {
     if !clone_flags.contains(CloneFlags::CLONE_PIDFD) {
-        return Ok(());
+        return Ok(None);
     }
 
     let pidfd_addr = pidfd_addr.unwrap();
@@ -776,8 +779,7 @@ fn clone_pidfd(
     let [fd] = reserved.fds();
     ctx.user_space()
         .write_val(pidfd_addr, &RawFileDesc::from(fd))?;
-    reserved.install([entry]);
-    Ok(())
+    Ok(Some((reserved, entry)))
 }
 
 fn clone_user_ns(
@@ -833,7 +835,11 @@ fn create_child_process(
     Ok(child_proc)
 }
 
-fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {
+fn set_parent_and_group(
+    clone_flags: CloneFlags,
+    parent: &Arc<Process>,
+    child: &Arc<Process>,
+) -> Result<()> {
     loop {
         let real_parent = clone_parent(clone_flags, parent);
 
@@ -867,6 +873,11 @@ fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &
             let process_group = process_group_mut.as_ref().unwrap();
             let mut process_group_inner = process_group.lock();
 
+            // Either the broadcast sees this child, or it already killed the caller.
+            if parent.killed_by_broadcast.load(Ordering::Acquire) {
+                return_errno_with_message!(Errno::EAGAIN, "fork raced with a fatal broadcast");
+            }
+
             // Put the child process in the parent's process group
             process_group_inner.insert_process(child);
             process_group.clone()
@@ -879,7 +890,7 @@ fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &
         // Put the child process in the global table
         pid_table.insert_process(child.pid(), child);
 
-        return;
+        return Ok(());
     }
 }
 

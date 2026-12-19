@@ -49,6 +49,7 @@ impl ListenStream {
                 tcp_listener,
                 direct,
             }),
+            Err((bound_port, ListenError::NoBuffers)) => Err((bound_port, Errno::ENOBUFS.into())),
             Err((bound_port, ListenError::AddressInUse)) => Err((
                 bound_port,
                 Error::with_message(Errno::EADDRINUSE, "listener key conflicts"),

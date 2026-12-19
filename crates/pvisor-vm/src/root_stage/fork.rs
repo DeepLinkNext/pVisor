@@ -201,14 +201,14 @@ impl RootStage {
     }
 
     pub(crate) fn restore_spool(&self, window: &Arc<File>, expected: [u8; 32]) -> io::Result<u64> {
-        self.restore_spool_with_barrier(window, expected, sync_volume)
+        self.restore_spool_with_barrier(window, expected, Barrier::finish)
     }
 
     pub(super) fn restore_spool_with_barrier(
         &self,
         window: &Arc<File>,
         expected: [u8; 32],
-        barrier: impl FnOnce(&File) -> io::Result<()>,
+        barrier: impl FnOnce(&Barrier) -> io::Result<()>,
     ) -> io::Result<u64> {
         let file = open_history(self.fork_root()?)?;
         let header = self.header(window)?;

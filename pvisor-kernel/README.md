@@ -100,7 +100,7 @@ On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers
 newly coalesced, aligned 2 MiB blocks when at least 8 MiB appears free.
-Ordinary boots reserve one block at a time. With `pvisor_wal_fork=1`
+Boots without a WAL window reserve one block at a time. With `pvisor_wal_window=1`
 the allocator can hold up to 24 reservations, including producers and
 all blocks in the one in-flight chain. Each additional immediate offer
 charges 2 MiB per reservation against one twelfth of the current free
@@ -115,7 +115,7 @@ duplicate references, so this threshold estimates pressure rather than
 unique resident bytes. The extra reports stop below the threshold.
 The TLB flush order and RCU grace-period requirements are unchanged.
 
-WAL fork boots remember possible 256 KiB blocks in a fixed 4,096-slot
+Both independent and fork-enabled root WAL boots remember possible 256 KiB blocks in a fixed 4,096-slot
 table. At the start of each timed wait the reporter selects 5 ms if it
 finds at least 16 occupied slots, otherwise 200 ms. Hints estimate the
 backlog and may include partially free blocks. After a quiet interval
@@ -748,8 +748,12 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the stage and reservation locks.
 
-Each sync seals a complete frame prefix. A single background worker stages
-segments in order; a sync caller publishes only after its prefix has arrived.
+Each sync seals a complete frame prefix. When the queue is idle, the caller
+stages its own final segment (at most 64 KiB) before publication. It uses the
+same bounded DMA wait as the transfer worker. A fatal signal may have to wait
+for this transfer to finish or time out. The background worker owns backlogs,
+concurrent suffixes and retries. Only one transfer runs at a time and a sync
+caller publishes only after its prefix has arrived.
 Only one caller can advance the shared cursor and wait for the host barrier at
 a time. Later transfers neither move that cursor nor acknowledge a sync.
 WAL `SYNCFS` uses request lane 0, separate from root `WAL_APPEND` and `WAL_READ`
@@ -763,8 +767,14 @@ caller receives its barrier error; another waiter can retry. A failed
 transfer affects only prefixes beyond the staged end. A failed write sync does
 not roll back staged bytes. A failed final sync fails container completion.
 Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
-worker. An unconfirmed transport request instead stalls the generation; its
-DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
+worker. If a SYNCFS caller times out or receives SIGKILL, the journal retains
+the submitted barrier and its fixed cursor. A later sync waits for the same
+reply before advancing the cursor. No credit is granted on timeout or failure.
+An unconfirmed append keeps the immutable front segment charged and its
+request pinned. A later sync resumes the same wait before any suffix transfer.
+A read DMA timeout still stalls the generation. SIGKILL interrupts the
+wait without freeing queue-owned buffers. An outstanding release hint blocks
+further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
 WAL ABI 7 reserves window bytes 16 through 47 for a private restore seed
 and moves the root mask length to byte 48. On x86-64 WAL fork boots,
@@ -779,7 +789,9 @@ An incompatible embedded bundle uses the ordinary root rather than attempting
 WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
 back when the WAL root is unavailable.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
-payload. Up to 256 MiB of frames, including metadata, may be outstanding
+payload. If a transfer buffer cannot grow, the guest can seal its existing
+bytes and start a smaller segment after reserving the complete next frame.
+Up to 256 MiB of frames, including metadata, may be outstanding
 after the last successful host barrier. A complete data or metadata frame starts background
 writeback once 128 MiB is outstanding and no earlier checkpoint is pending.
 When the next frame would exceed the limit, writers wait for any pending
@@ -787,9 +799,14 @@ checkpoint. If that prefix was insufficient, they synchronously checkpoint
 the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
-Data writes up to 256 KiB wait for transient WAL space before taking the
-stage lock. Reserving space does not add bytes to a checkpoint. Larger
-writes still wait for space under the stage lock to keep syscall ordering.
+Data writes up to 256 KiB check the framed write budget and wait for transient
+queue space before taking the stage lock. Waiting for the exclusive writer
+slot uses the same SIGKILL-interruptible wait as queue admission. Dropping
+the reservation wakes contenders even if all bytes were used. Only queue
+space is reserved.
+Each frame rechecks the outstanding budget under the lock because other
+producers can consume credit in between. Larger writes still wait for space
+under the stage lock to keep syscall ordering.
 
 After a further 64 MiB of successful checkpoints the guest scans complete
 64 KiB spool blocks. It pins both ends of each file edit before append and
@@ -802,8 +819,49 @@ length continues to grow. Use allocated blocks for its physical footprint.
 `PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
 bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
-A stalled WAL transport fails the generation with `ETIMEDOUT` rather than
-retrying requests with outstanding DMA.
+A stalled append returns `ETIMEDOUT` without advancing the staged end. A slow
+barrier retains its request until the completion is known.
+
+Pipes and Unix stream and sequenced-packet sockets use individual pages for
+each 64 KiB ring. Admission checks preserve the kernel page reserve. Pipe
+handles are reserved before publishing readers or writers. Pipes keep the
+4 KiB atomic write limit. Page-cache
+invalidation and writeback keep range-wide mapping synchronization and
+store page lists in blocks of up to 64 entries. RCU queues preserve the
+grace-period boundary and FIFO order with up to 128 callbacks per block.
+TLB flushes retain frames in batches of at most 128 references. Remote
+queues share the batches until their flush and RCU grace period complete.
+Total memory still depends on the number of pages and pending callbacks.
+Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
+file size. If that allocation fails, it retries with smaller chunks down
+to one page. Empty files skip the allocation. If no suitable buffer fits,
+copy-up returns `ENOMEM` before publishing the temporary file.
+Wait queues hold weak waker references in FIFO order. Expired registrations
+can release the waiting task before a later wake. Each enqueue removes up
+to eight expired entries from the head.
+Timer queues use a tree keyed by deadline and callback identity. Cancelling
+or replacing a timer removes its queued entry immediately.
+TCP retains 128 KiB per direction. If either buffer cannot be allocated,
+connect and listen return `ENOBUFS`. An incoming handshake leaves the
+listener available for retransmission when no replacement buffers fit.
+
+Demand allocation for anonymous, copy-on-write and cache pages leaves
+an estimated 1/64 of usable RAM, capped at 8 MiB, for kernel work such as
+signal delivery and teardown. Concurrent allocations can still exhaust
+this reserve. Under pressure, a user-mode page fault that returns
+`ENOMEM` can retry once after waiting up to 20 ms for teardown outside
+the VMAR locks. Kernel copies skip this wait. Persistent failures can
+still terminate the faulting process.
+
+The lower image and ordinary virtio-fs mounts track read pages in separate
+per-mount queues. Each targets one eighth of usable guest RAM and starts
+trimming earlier when free memory falls below one sixteenth. Each admission
+examines at most the incoming page count plus 32 candidates, in batches of
+up to 32. The queues store references in 128-entry blocks. Reclaim checks
+that the frame still matches the slot. Busy pages rotate to the tail and
+may temporarily exceed the target. Dirty pages and pages undergoing
+writeback on writable mounts are skipped. The root WAL clean-page budget
+and writeback protocol are independent.
 
 Task stacks are contiguous in virtual memory, with unmapped guard pages. Their
 backing frames can be discontiguous. If a child stack cannot be allocated,
@@ -890,6 +948,13 @@ When both the thread and process pending queues are empty, the return path
 skips locking the process signal dispositions. It still converts internal
 restart errors and restores temporary signal masks. A nonempty queue uses
 the normal locked selection path, even if its signals are masked or ignored.
+Process-group and all-process SIGKILL broadcasts exclude concurrent forks
+from escaping the signal. A caller already targeted by the broadcast fails
+child publication with EAGAIN, returning any reserved pidfd slot. Build
+[the race probe](tests/kill_fork.c) with `cc -O2 -static` and run it in a
+two-vCPU guest with a PID 1 reaper. Each of the 100 trials requires pipe
+EOF after the first group kill, before reaping the leader.
+
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
 interrupted versus restarted pipe reads, and concurrent process- and
 thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).

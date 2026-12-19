@@ -56,6 +56,16 @@ Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
 `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` 可关闭。Linux 固件不收到该启动参数，
 沿用原接收路径。
 
+On Linux x86_64/KVM, the root WAL uses the first shared-memory address
+above guest RAM. It stays at 4 GiB when RAM fits below the MMIO gap.
+For larger guests the VMM passes the relocated byte address in
+`pvisor_wal_base`. The read-only image index, when present, follows at a
+2 MiB offset and remains outside virtio DMA memory. Branch capture excludes
+the WAL window at its actual guest address. Restore maps the private WAL
+window at the same address calculated from the restored memory layout.
+Both independent and fork-enabled native WAL guests use bounded free-page
+reporting. Only eligible fork parents release holes in the shared RAM file.
+
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
@@ -134,7 +144,7 @@ between private inodes to avoid repeated whole-file copies on ext4.
 Ordinary WAL publications without a restore checkpoint keep independent
 replicas.
 
-The default Linux root WAL barrier uses `syncfs` on the host filesystem.
+Fork-enabled Linux roots default to `syncfs` on the host filesystem.
 On a shared volume it can wait for unrelated writes. To test a narrower
 barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
 a fork-enabled VM. This experiment targets ext4. XFS keeps the
@@ -186,6 +196,23 @@ The root mask length moves to offset 48, leaving 4040 bytes for masks.
 Host and embedded kernel must use the same ABI.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.
+For independent roots on Linux EXT, XFS, Btrfs and tmpfs, the host syncs the private upper's
+regular files and directories bottom-up before exchange, then syncs the
+moved upper and both exchange parents. Batches hold up to 256 pending descriptors.
+Groups of at least four regular files first request writeback. At most 16 fsync
+calls run concurrently per publication, with a join between directory levels.
+Every file requires an explicit fsync before its parent and the exchange.
+A failed pre-exchange sync leaves the prior upper in place. A post-exchange retry reuses pinned directories.
+On ext4 with a verified internal journal, ordered data, barriers and no fast
+commit, symlinks shorter than 60 bytes with zero allocated blocks use the
+journal. A temporary sibling directory is created and removed and the source
+parent fsynced before exchange, committing metadata after the last link edit.
+Links are never followed. All other symlinks, unknown filesystems, permission
+failures opening entries, unknown types and trees deeper than 64 levels use
+the volume barrier.
+Other platforms keep the volume barrier. SYNCFS and WAL requests participate
+in the same delayed queue rescue as FSYNC on multiqueue devices.
+
 Private data frames are validated in sequence and remain available for guest
 refaults without becoming host names.
 
@@ -681,6 +708,26 @@ mise run test -- pvisor-vm -- \
 身份不是 PFN，也不是宿主净物理内存测量；不由此承诺节省比例。真实 Linux
 容器与压缩池组合的验收入口见 daemon README。
 
+### Linux x86_64 共享页池的映射与扫描限制
+
+共享页扫描器在 vCPU 屏障外读取进程的映射数量。每次固定地址替换最多
+额外产生两个映射区，按这个上界扣减预算。预留约四分之一的
+`vm.max_map_count` 给空闲页报告和其他映射。剩余预算不足一批或计数
+不可用时，暂缓新扫描。两次重新计数至少相隔 15 秒。这个预算只约束
+扫描器，其他线程的映射和必要的空闲页转换仍可能消耗余量。
+
+扫描器优先读取当前 cgroup 的内存 PSI，不可用时尝试主机 PSI。相隔至少
+100 ms 的两次观测中，若 `full` 停顿占比达 10%，或扫描唤醒延迟或单批
+耗时达到 250 ms，推迟可选扫描 1 秒。已经发布但未提交的引用照常
+释放。即使扫描暂停，仍处理 Guest 空闲页报告并定期检查共享池。
+开启内存指标时，`pvisor-shared-defer` 区分 `pressure` 和 `map_budget`。
+
+冷页维护注册后，暂停前先通过本轮独立通道等待所有 vCPU 就绪。3 秒内未到齐
+则取消本轮，保留待处理的空闲页报告，已到达和迟到的 vCPU 都继续运行。
+全部就绪后才提交暂停并尝试关闭设备访问。提交后恢复使用 30 秒的整组
+确认期限。通道断开、提交后超时或确认不匹配仍会终止失败的控制路径。
+普通控制操作继续使用 3 秒。共享池的协议期限保持不变。
+
 ### Apple Silicon 运行期物理页合并（实验）
 
 `ColdRamOptions { page_granular: true, share_resident: true, .. }` 选择 HVF
@@ -822,7 +869,9 @@ daemon sealed store 的编码、IPC 和描述符校验在 pVisor 中；本 crate
 
 共享模式将 balloon free-page reporting 交给 pager：每个设备最多保留一条
 未确认的 descriptor chain，仅暂存 guest 地址/长度与完成状态，不保留 device
-lease。guest 在 used-ring 确认前不能复用报告页。worker 在 CPU 停驻和设备排空
+lease。guest 在 used-ring 确认前不能复用报告页。Linux x86_64 共享池收到报告时
+会唤醒等待中的 pager，提前处理报告不会重置下一次共享扫描的截止时间。
+worker 在 CPU 停驻和设备排空
 窗口校验完整 RAM 范围（含对齐、溢出、区域间隙及固件/设备排除），替换为稀疏
 私有匿名零页；旧池引用在窗口外释放，然后通知队列 owner 发布 used ring。
 不能直接对私有文件页使用 MADV_DONTNEED，否则 backing 字节可能再次出现。

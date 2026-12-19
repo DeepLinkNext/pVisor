@@ -19,14 +19,14 @@ use crate::{
     process::{
         posix_thread::AsPosixThread,
         signal::{
-            PollHandle, Pollable,
+            PollHandle, Pollable, Pollee,
             constants::SIGPIPE,
             signals::user::{UserSignal, UserSignalKind},
         },
     },
     util::{
         ioctl::RawIoctl,
-        ring_buffer::{ConsumerU8Ext, ProducerU8Ext, RbConsumer, RbProducer, RingBuffer},
+        ring_buffer::{ByteConsumer, ByteProducer, byte_ring},
     },
 };
 
@@ -40,10 +40,6 @@ pub(in crate::fs) struct PipeHandle {
 }
 
 impl PipeHandle {
-    fn new(inner: Arc<PipeObj>, access_mode: AccessMode) -> Box<Self> {
-        Box::new(Self { inner, access_mode })
-    }
-
     fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
         // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
         debug_assert!(self.access_mode.is_readable());
@@ -225,8 +221,11 @@ impl Pipe {
     ) -> Result<Box<dyn PerOpenFileOps>> {
         check_status_flags(status_flags)?;
 
+        // Reserve before publishing a reader or writer to a waiting peer.
+        let slot = Box::<PipeHandle>::try_new_uninit().map_err(|_| Errno::ENOMEM)?;
+        let make_handle = |inner| Box::write(slot, PipeHandle { inner, access_mode });
         let mut pipe = self.pipe.lock();
-        let pipe_obj = pipe.get_or_create_pipe_obj();
+        let pipe_obj = pipe.get_or_create_pipe_obj()?;
 
         let handle = match access_mode {
             AccessMode::O_RDONLY => {
@@ -239,7 +238,7 @@ impl Pipe {
                 }
 
                 let has_writer = pipe_obj.num_writer.load(Ordering::Relaxed) > 0;
-                let handle = PipeHandle::new(pipe_obj, access_mode);
+                let handle = make_handle(pipe_obj);
 
                 // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/pipe.c#L1166-L1175>
                 if is_named_pipe && !status_flags.contains(StatusFlags::O_NONBLOCK) && !has_writer {
@@ -262,7 +261,7 @@ impl Pipe {
                 }
 
                 let has_reader = pipe_obj.num_reader.load(Ordering::Relaxed) > 0;
-                let handle = PipeHandle::new(pipe_obj, access_mode);
+                let handle = make_handle(pipe_obj);
 
                 // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/pipe.c#L1184-L1195>
                 if is_named_pipe && !has_reader {
@@ -290,7 +289,7 @@ impl Pipe {
                     pipe_obj.writer.activate();
                 }
 
-                PipeHandle::new(pipe_obj, access_mode)
+                make_handle(pipe_obj)
             }
         };
 
@@ -324,14 +323,15 @@ struct PipeObj {
 }
 
 impl PipeObj {
-    fn new() -> Arc<Self> {
-        let (reader, writer) = new_pair();
-        Arc::new(Self {
+    fn new() -> Result<Arc<Self>> {
+        let (reader, writer) = new_pair()?;
+        Arc::try_new(Self {
             reader,
             writer,
             num_reader: AtomicUsize::new(0),
             num_writer: AtomicUsize::new(0),
         })
+        .map_err(|_| Error::new(Errno::ENOMEM))
     }
 }
 
@@ -346,15 +346,15 @@ struct PipeInner {
 }
 
 impl PipeInner {
-    fn get_or_create_pipe_obj(&mut self) -> Arc<PipeObj> {
+    fn get_or_create_pipe_obj(&mut self) -> Result<Arc<PipeObj>> {
         if let Some(pipe_obj) = self.pipe_obj.upgrade() {
-            return pipe_obj;
+            return Ok(pipe_obj);
         }
 
-        let pipe_obj = PipeObj::new();
+        let pipe_obj = PipeObj::new()?;
         self.pipe_obj = Arc::downgrade(&pipe_obj);
 
-        pipe_obj
+        Ok(pipe_obj)
     }
 }
 
@@ -376,28 +376,24 @@ const PIPE_BUF: usize = 4096;
 #[cfg(ktest)]
 const PIPE_BUF: usize = 2;
 
-fn new_pair() -> (PipeReader, PipeWriter) {
-    new_pair_with_capacity(DEFAULT_PIPE_BUF_SIZE)
-}
+fn new_pair() -> Result<(PipeReader, PipeWriter)> {
+    let (producer, consumer) = byte_ring(DEFAULT_PIPE_BUF_SIZE)?;
+    let state = || Pollee::try_new().map(|pollee| EndpointState::new(pollee, false));
+    let (producer_state, consumer_state) = Endpoint::new_pair(state()?, state()?)?;
 
-fn new_pair_with_capacity(capacity: usize) -> (PipeReader, PipeWriter) {
-    let (producer, consumer) = RingBuffer::new(capacity).split();
-    let (producer_state, consumer_state) =
-        Endpoint::new_pair(EndpointState::default(), EndpointState::default());
-
-    (
+    Ok((
         PipeReader::new(consumer, consumer_state),
         PipeWriter::new(producer, producer_state),
-    )
+    ))
 }
 
 struct PipeReader {
-    consumer: Mutex<RbConsumer<u8>>,
+    consumer: Mutex<ByteConsumer>,
     state: Endpoint<EndpointState>,
 }
 
 impl PipeReader {
-    fn new(consumer: RbConsumer<u8>, state: Endpoint<EndpointState>) -> Self {
+    fn new(consumer: ByteConsumer, state: Endpoint<EndpointState>) -> Self {
         Self {
             consumer: Mutex::new(consumer),
             state,
@@ -450,12 +446,12 @@ impl Pollable for PipeReader {
 }
 
 struct PipeWriter {
-    producer: Mutex<RbProducer<u8>>,
+    producer: Mutex<ByteProducer>,
     state: Endpoint<EndpointState>,
 }
 
 impl PipeWriter {
-    fn new(producer: RbProducer<u8>, state: Endpoint<EndpointState>) -> Self {
+    fn new(producer: ByteProducer, state: Endpoint<EndpointState>) -> Self {
         Self {
             producer: Mutex::new(producer),
             state,

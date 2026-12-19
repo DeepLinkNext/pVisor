@@ -12,7 +12,7 @@ use core::{
 use ostd::sync::WaitQueue;
 
 use aster_fuse::FuseError;
-use aster_virtio::device::filesystem::device::{FuseSession, WalWait};
+use aster_virtio::device::filesystem::device::{FuseSession, WalAppend, WalSync, WalWait};
 
 use super::wal_namespace::{
     CHUNK_BYTES, ROOT_WAL_MAX_BYTES, WAL_BLOCK, WAL_RELEASE, wire::MAX_FRAME,
@@ -20,7 +20,7 @@ use super::wal_namespace::{
 use crate::{
     prelude::*,
     thread::work_queue::{self, WorkPriority},
-    time::{clocks::MonotonicClock, wait::WaitTimeout},
+    time::clocks::MonotonicClock,
 };
 
 const MAPPED_BYTES: usize = 1 << 20;
@@ -60,9 +60,17 @@ struct Stream {
     // Keep the in-flight segment charged and readable until transfer completes.
     pending: VecDeque<Arc<Vec<u8>>>,
     tail: Vec<u8>,
-    reserved: QueueSpace,
+    // Retain at most one write burst of completed transfers.
+    spare: [Vec<u8>; MAX_RESERVED_WRITE / TRANSFER],
+    reserved: Option<QueueSpace>,
     transferring: bool,
     publishing: bool,
+    // A caller may time out or be killed while the host still owns the barrier.
+    pending_sync: Option<WalSync>,
+    // Bound to the immutable front segment until its exact reply arrives.
+    pending_append: Option<WalAppend>,
+    // Do not queue another reclaim hint while an earlier one is unresolved.
+    pending_release: Option<WalAppend>,
     // A submit racing an in-flight failure requests another attempt.
     submissions: usize,
     transfer_error: Option<Error>,
@@ -72,6 +80,13 @@ struct Stream {
 struct QueueSpace {
     bytes: usize,
     segments: usize,
+}
+
+#[derive(Clone, Copy)]
+enum QueueRequest {
+    Reserve(QueueSpace),
+    Append,
+    UseReservation,
 }
 
 impl QueueSpace {
@@ -159,8 +174,60 @@ impl Stream {
 
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
-        self.end - self.released + self.reserved.bytes + space.bytes <= BUFFER_BYTES
-            && segments + self.reserved.segments + space.segments <= MAX_SEGMENTS
+        let reserved = self.reserved.unwrap_or_default();
+        self.end - self.released + reserved.bytes + space.bytes <= BUFFER_BYTES
+            && segments + reserved.segments + space.segments <= MAX_SEGMENTS
+    }
+
+    fn recycle(&mut self, bytes: Arc<Vec<u8>>) {
+        if bytes.capacity() == TRANSFER
+            && let Some(slot) = self.spare.iter_mut().find(|v| v.capacity() == 0)
+            && let Ok(mut buf) = Arc::try_unwrap(bytes)
+        {
+            buf.clear();
+            *slot = buf;
+        }
+    }
+
+    // Reserve before changing the accepted prefix. Even if a 64 KiB
+    // transfer cannot grow, the next frame can fit in a fresh segment.
+    fn buffer_frame(
+        &mut self,
+        frame: &[u8],
+        reserve: impl Fn(&mut Vec<u8>, usize) -> Result<()>,
+    ) -> Result<bool> {
+        let split = frame.len().min(TRANSFER - self.tail.len());
+        let (prefix, suffix) = frame.split_at(split);
+        let mut prepare = |buf: &mut Vec<u8>, additional: usize| {
+            let len = buf.len() + additional;
+            if len > buf.capacity()
+                && len >= CHUNK_BYTES
+                && let Some(slot) = self.spare.iter_mut().find(|v| v.capacity() >= len)
+            {
+                slot.extend_from_slice(buf);
+                *buf = core::mem::take(slot);
+                return Ok(());
+            }
+            reserve(buf, additional)
+        };
+        let mut next = Vec::new();
+        prepare(&mut next, suffix.len())?;
+        if let Err(err) = prepare(&mut self.tail, prefix.len()) {
+            if self.tail.is_empty() {
+                return Err(err);
+            }
+            prepare(&mut next, frame.len())?;
+            next.extend_from_slice(frame);
+        } else {
+            self.tail.extend_from_slice(prefix);
+            if suffix.is_empty() {
+                return Ok(false);
+            }
+            next.extend_from_slice(suffix);
+        }
+        self.seal();
+        self.tail = next;
+        Ok(true)
     }
 
     fn seal(&mut self) {
@@ -168,6 +235,17 @@ impl Stream {
             self.pending
                 .push_back(Arc::new(core::mem::take(&mut self.tail)));
         }
+    }
+
+    // Claim only the tail sealed by this sync. A worker already staging
+    // earlier data keeps exclusive ownership of the queue.
+    fn seal_for_sync(&mut self) -> bool {
+        let inline = !self.transferring && self.pending.is_empty() && !self.tail.is_empty();
+        self.seal();
+        if inline {
+            self.transferring = true;
+        }
+        inline
     }
 
     fn publication_ready(&self, end: usize) -> Option<Result<()>> {
@@ -185,7 +263,6 @@ impl Stream {
 pub(super) struct Journal {
     session: Arc<FuseSession>,
     stream: Mutex<Stream>,
-    write_reservation: Mutex<()>,
     progress: WaitQueue,
     stalled: AtomicBool,
 }
@@ -195,7 +272,6 @@ impl Journal {
         Self {
             session,
             stream: Mutex::new(Stream::default()),
-            write_reservation: Mutex::new(()),
             progress: WaitQueue::new(),
             stalled: AtomicBool::new(false),
         }
@@ -218,30 +294,16 @@ impl Journal {
         let Some(space) = QueueSpace::for_write(bytes) else {
             return Ok(None);
         };
-        let exclusive = self.write_reservation.lock();
-        let mut s = self.wait_for(|| {
-            let s = self.stream.lock();
-            if s.has_space(space) {
-                Some(Ok(s))
-            } else {
-                s.transfer_error.map(Err)
-            }
-        })?;
-        s.reserved = space;
-        Ok(Some(WriteReservation {
-            journal: self,
-            _exclusive: exclusive,
-        }))
+        // A slow checkpoint must not block unrelated lookups behind the
+        // stage lock. Other producers can still consume WAL budget before
+        // append, so each frame rechecks admission under that lock.
+        let mut s = self.acquire_frame(space.bytes, QueueRequest::Reserve(space))?;
+        s.reserved = Some(space);
+        Ok(Some(WriteReservation { journal: self }))
     }
 
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
-        let mut s = self.acquire_frame(
-            frame.len(),
-            QueueSpace {
-                bytes: frame.len(),
-                segments: 1,
-            },
-        )?;
+        let mut s = self.acquire_frame(frame.len(), QueueRequest::Append)?;
         self.append_locked(&mut s, frame)
     }
 
@@ -250,10 +312,18 @@ impl Journal {
     fn acquire_frame(
         self: &Arc<Self>,
         bytes: usize,
-        space: QueueSpace,
+        request: QueueRequest,
     ) -> Result<MutexGuard<'_, Stream>> {
         let ready = || {
             let s = self.stream.lock();
+            // Wait for ownership on the same killable queue as the byte budget.
+            // A staged append must never wait for another writer to take the stage.
+            let space = match request {
+                QueueRequest::Reserve(_) if s.reserved.is_some() => return None,
+                QueueRequest::Reserve(space) => space,
+                QueueRequest::Append => QueueSpace { bytes, segments: 1 },
+                QueueRequest::UseReservation => QueueSpace::default(),
+            };
             if let Err(err) = s.admission(bytes)? {
                 if s.transfer_error.is_some() || err.error() != Errno::ENOSPC {
                     return Some(Err(s.transfer_error.unwrap_or(err)));
@@ -285,17 +355,7 @@ impl Journal {
         }
         let end = s.end + frame.len();
 
-        // Bound contiguous allocations to one transfer. A frame can span
-        // transfers, but reserve both pieces before changing the stream.
-        let (prefix, suffix) = frame.split_at(frame.len().min(TRANSFER - s.tail.len()));
-        let mut next = Vec::new();
-        reserve_transfer(&mut next, suffix.len())?;
-        reserve_transfer(&mut s.tail, prefix.len())?;
-        s.tail.extend_from_slice(prefix);
-        if !suffix.is_empty() {
-            next.extend_from_slice(suffix);
-            s.seal();
-            s.tail = next;
+        if s.buffer_frame(frame, reserve_transfer)? {
             self.start(s);
         }
         s.end = end;
@@ -308,11 +368,16 @@ impl Journal {
     pub(super) fn sync(self: &Arc<Self>) -> Result<()> {
         let mut s = self.stream.lock();
         let end = s.end;
-        s.seal();
+        let inline = s.seal_for_sync();
         s.submissions = s.submissions.wrapping_add(1);
         s.transfer_error = None;
-        self.start(&mut s);
+        if !inline {
+            self.start(&mut s);
+        }
         drop(s);
+        if inline {
+            self.run(Some(end));
+        }
 
         // The caller owns the barrier, leaving the work queue free to stage
         // later segments even on a single vCPU. Only one cursor may be in flight.
@@ -357,10 +422,10 @@ impl Journal {
         if let Some(result) = ready() {
             return result;
         }
-        match self.progress.wait_until_or_timeout(ready, &STALL_TIMEOUT) {
+        match self.progress.pause_killable(ready, STALL_TIMEOUT) {
             Ok(result) => result,
-            // A queued caller owns no DMA. Only wal_io can declare the transport stalled.
-            Err(_) => Err(Errno::ETIMEDOUT.into()),
+            Err(error) if error.error() == Errno::ETIME => Err(Errno::ETIMEDOUT.into()),
+            Err(error) => Err(error),
         }
     }
 
@@ -369,27 +434,28 @@ impl Journal {
         self.progress.wake_all();
     }
 
-    fn wal_io<T>(
-        &self,
-        io: impl FnOnce(&WalWait<'_>) -> core::result::Result<T, FuseError>,
-    ) -> Result<T> {
-        if self.stalled.load(Ordering::Acquire) {
-            return Err(Errno::ETIMEDOUT.into());
-        }
-        let monotonic = MonotonicClock::get();
-        let deadline = monotonic.read_time() + STALL_TIMEOUT;
+    fn bounded_io<T>(io: impl FnOnce(&WalWait<'_>) -> Result<T>) -> Result<T> {
+        let clock = MonotonicClock::get();
+        let deadline = clock.read_time() + STALL_TIMEOUT;
+        let interrupted = core::cell::Cell::new(false);
         let wait = |queue: &WaitQueue, ready: &mut dyn FnMut() -> bool| {
-            let remaining = deadline.saturating_sub(monotonic.read_time());
-            queue
-                .wait_until_or_timeout(|| ready().then_some(()), &remaining)
-                .is_ok()
+            let remaining = deadline.saturating_sub(clock.read_time());
+            if remaining.is_zero() {
+                return ready();
+            }
+            match queue.pause_killable(|| ready().then_some(()), remaining) {
+                Ok(()) => true,
+                Err(error) => {
+                    interrupted.set(error.error() == Errno::EINTR);
+                    false
+                }
+            }
         };
         match io(&wait) {
-            Err(FuseError::TimedOut) => {
-                self.mark_stalled();
-                Err(Errno::ETIMEDOUT.into())
+            Err(error) if interrupted.get() && error.error() == Errno::ETIMEDOUT => {
+                Err(Errno::EINTR.into())
             }
-            result => result.map_err(Error::from),
+            result => result,
         }
     }
 
@@ -403,10 +469,10 @@ impl Journal {
         }
         s.transferring = true;
         let journal = self.clone();
-        work_queue::submit_work_func(move || journal.run(), WorkPriority::Normal);
+        work_queue::submit_work_func(move || journal.run(None), WorkPriority::Normal);
     }
 
-    fn run(self: &Arc<Self>) {
+    fn run(self: &Arc<Self>, sync_end: Option<usize>) {
         loop {
             let (offset, bytes, submission) = {
                 let mut s = self.stream.lock();
@@ -426,6 +492,7 @@ impl Journal {
                 Ok(()) => {
                     s.pending.pop_front();
                     s.released = offset + bytes.len();
+                    s.recycle(bytes);
                     if s.pressure == Some(s.released) {
                         s.pressure = None;
                         if !s.publishing && s.released > s.acknowledged {
@@ -443,8 +510,19 @@ impl Journal {
                         }
                     }
                 }
+                // A killed inline caller leaves its segment for the worker.
+                Err(err) if sync_end.is_some() && err.error() == Errno::EINTR => {}
                 Err(err) if s.submissions == submission => s.transfer_error = Some(err),
                 Err(_) => {}
+            }
+            if let Some(end) = sync_end {
+                debug_assert!(s.released <= end);
+                // Leave concurrent suffixes and raced retries to the worker.
+                s.transferring = false;
+                self.start(&mut s);
+                drop(s);
+                self.progress.wake_all();
+                return;
             }
             drop(s);
             self.progress.wake_all();
@@ -455,6 +533,13 @@ impl Journal {
         let mut s = self.stream.lock();
         if end - s.scanned < RECLAIM_INTERVAL {
             return;
+        }
+        if let Some(request) = s.pending_release.take() {
+            let poll = |_: &WaitQueue, ready: &mut dyn FnMut() -> bool| ready();
+            if matches!(request.wait(&poll), Err(FuseError::TimedOut)) {
+                s.pending_release = Some(request);
+                return;
+            }
         }
         s.track_complete_blocks(end);
         let mut first = MAPPED_BYTES / WAL_BLOCK;
@@ -470,11 +555,18 @@ impl Journal {
                 return;
             }
             drop(s);
-            // Keep unacknowledged hints in the tree for the next scan.
-            if self
-                .wal_io(|wait| self.session.wal_append(WAL_RELEASE, &batch[..len], wait))
-                .is_err()
-            {
+            // Dead block IDs are never reused. Keep unacknowledged hints for retry.
+            let release = Self::bounded_io(|wait| {
+                let request = self
+                    .session
+                    .start_wal_append(WAL_RELEASE, &batch[..len], wait)?;
+                let result = request.wait(wait);
+                if matches!(result, Err(FuseError::TimedOut)) {
+                    self.stream.lock().pending_release = Some(request);
+                }
+                result.map_err(Error::from)
+            });
+            if release.is_err() {
                 return;
             }
             s = self.stream.lock();
@@ -486,7 +578,31 @@ impl Journal {
     }
 
     fn publish(&self, previous: usize, end: usize) -> Result<()> {
-        // A lost reply can retry the same cursor without restaging its bytes.
+        Self::bounded_io(|wait| self.publish_with(previous, end, wait))
+    }
+
+    fn publish_with(&self, previous: usize, end: usize, wait: &WalWait<'_>) -> Result<()> {
+        let complete = |request: WalSync| {
+            let result = request.wait(wait);
+            if matches!(result, Err(FuseError::TimedOut)) {
+                self.stream.lock().pending_sync = Some(request);
+            }
+            result.map_err(Error::from)
+        };
+
+        // The host reads the shared cursor during dispatch. Resolve any previous
+        // request before changing it, even when the old caller no longer exists.
+        let pending = self.stream.lock().pending_sync.take();
+        if let Some(request) = pending {
+            complete(request)?;
+            if end == previous {
+                return Ok(());
+            }
+        }
+        // A data transfer may have stalled while the prior barrier was pending.
+        if self.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
         if end > previous {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             crate::device::publish_wal_cursor(previous, end)?;
@@ -494,7 +610,7 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
             self.stream.lock().published = end;
         }
-        self.wal_io(|wait| self.session.wal_sync(wait))
+        complete(self.session.start_wal_sync(wait)?)
     }
 
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {
@@ -506,9 +622,21 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
         }
         if mapped < bytes.len() {
-            self.wal_io(|wait| {
-                self.session
-                    .wal_append((offset + mapped) as u64, &bytes[mapped..], wait)
+            Self::bounded_io(|wait| {
+                let pending = self.stream.lock().pending_append.take();
+                let request = match pending {
+                    Some(request) => request,
+                    None => self.session.start_wal_append(
+                        (offset + mapped) as u64,
+                        &bytes[mapped..],
+                        wait,
+                    )?,
+                };
+                let result = request.wait(wait);
+                if matches!(result, Err(FuseError::TimedOut)) {
+                    self.stream.lock().pending_append = Some(request);
+                }
+                result.map_err(Error::from)
             })?;
         }
         Ok(())
@@ -557,40 +685,47 @@ impl Journal {
             return Ok(());
         }
         let mut pos = offset + mapped;
-        self.wal_io(|wait| {
+        if self.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
+        let result = Self::bounded_io(|wait| {
             for chunk in dst[mapped..stored].chunks_mut(TRANSFER) {
                 self.session.wal_read(pos as u64, chunk, wait)?;
                 pos += chunk.len();
             }
             Ok(())
-        })
+        });
+        if matches!(&result, Err(e) if e.error() == Errno::ETIMEDOUT) {
+            self.mark_stalled();
+        }
+        result
     }
 }
 
 pub(super) struct WriteReservation<'a> {
     journal: &'a Arc<Journal>,
-    _exclusive: MutexGuard<'a, ()>,
 }
 
 impl WriteReservation<'_> {
     pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
         let mut s = self
             .journal
-            .acquire_frame(frame.len(), QueueSpace::default())?;
-        debug_assert!(s.reserved.segments > 0 && frame.len() <= s.reserved.bytes);
+            .acquire_frame(frame.len(), QueueRequest::UseReservation)?;
+        let mut remaining = s.reserved.unwrap();
+        debug_assert!(remaining.segments > 0 && frame.len() <= remaining.bytes);
         self.journal.append_locked(&mut s, frame)?;
-        s.reserved.bytes -= frame.len();
-        s.reserved.segments -= 1;
+        remaining.bytes -= frame.len();
+        remaining.segments -= 1;
+        s.reserved = Some(remaining);
         Ok(())
     }
 }
 
 impl Drop for WriteReservation<'_> {
     fn drop(&mut self) {
-        let unused = core::mem::take(&mut self.journal.stream.lock().reserved);
-        if unused.bytes != 0 || unused.segments != 0 {
-            self.journal.progress.wake_all();
-        }
+        // A fully consumed reservation still owns the writer slot.
+        self.journal.stream.lock().reserved = None;
+        self.journal.progress.wake_all();
     }
 }
 
@@ -628,6 +763,23 @@ mod reservation_tests {
             s.dead_blocks(first + 2).collect::<Vec<_>>(),
             vec![first + 3]
         );
+    }
+
+    #[ktest]
+    fn only_an_idle_sync_claims_a_single_tail() {
+        let mut s = Stream::default();
+        assert!(!s.seal_for_sync());
+        s.tail.push(1);
+        assert!(s.seal_for_sync());
+        assert!(s.transferring);
+        s.tail.push(2);
+        assert!(!s.seal_for_sync());
+        s.transferring = false;
+        s.tail.push(3);
+        assert!(!s.seal_for_sync());
+        assert_eq!(s.pending.len(), 3);
+        assert_eq!(s.acknowledged, 0);
+        assert_eq!(s.released, 0);
     }
 
     #[ktest]
@@ -690,16 +842,73 @@ mod reservation_tests {
     }
 
     #[ktest]
+    fn failed_tail_growth_preserves_frames_and_queue_credit() {
+        for len in [TRANSFER / 2, TRANSFER - 2] {
+            let mut s = Stream {
+                tail: vec![1; len],
+                ..Default::default()
+            };
+            let frame = [2; 8];
+            let limited = |v: &mut Vec<u8>, n: usize| {
+                if v.len() + n > 4 {
+                    return_errno!(Errno::ENOMEM);
+                }
+                reserve_transfer(v, n)
+            };
+            assert!(s.buffer_frame(&frame, limited).is_err());
+            assert!(s.pending.is_empty());
+            assert_eq!(s.tail.len(), len);
+            assert!(
+                s.buffer_frame(&frame, |v, n| {
+                    if v.len() + n > TRANSFER / 2 {
+                        return_errno!(Errno::ENOMEM);
+                    }
+                    reserve_transfer(v, n)
+                })
+                .unwrap()
+            );
+            assert_eq!(s.pending.len(), 1);
+            assert_eq!(s.pending[0].len(), len);
+            assert!(s.pending[0].iter().all(|&x| x == 1));
+            assert_eq!(s.tail.as_slice(), &frame);
+        }
+    }
+
+    #[ktest]
+    fn recycled_transfer_preserves_prefix_without_allocating_large_buffers() {
+        let mut s = Stream {
+            tail: vec![1; 8],
+            ..Default::default()
+        };
+        let bytes = Arc::new(vec![3; TRANSFER]);
+        s.recycle(bytes.clone());
+        assert!(s.spare.iter().all(|v| v.capacity() == 0));
+        s.recycle(bytes);
+        let frame = vec![2; CHUNK_BYTES];
+        let small_only = |buf: &mut Vec<u8>, n: usize| {
+            if buf.len() + n > 4096 {
+                return_errno!(Errno::ENOMEM);
+            }
+            reserve_transfer(buf, n)
+        };
+        assert!(!s.buffer_frame(&frame, small_only).unwrap());
+        assert_eq!(&s.tail[..8], &[1; 8]);
+        assert_eq!(&s.tail[8..], frame.as_slice());
+        assert!(s.pending.is_empty());
+    }
+
+    #[ktest]
     fn sealing_a_tail_cannot_consume_reserved_space() {
+        let reserved = QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap();
         let mut s = Stream {
             end: MAPPED_BYTES,
             tail: vec![0; TRANSFER],
-            reserved: QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap(),
+            reserved: Some(reserved),
             ..Default::default()
         };
         let fits = QueueSpace {
-            bytes: BUFFER_BYTES - s.end - s.reserved.bytes,
-            segments: MAX_SEGMENTS - s.reserved.segments - 1,
+            bytes: BUFFER_BYTES - s.end - reserved.bytes,
+            segments: MAX_SEGMENTS - reserved.segments - 1,
         };
         let too_many = QueueSpace {
             segments: fits.segments + 1,

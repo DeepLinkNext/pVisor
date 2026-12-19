@@ -339,6 +339,8 @@ pub enum Request {
     /// Attach framed input to the main process; explicit EOF closes its stdin.
     Input {},
     /// Signal the main workload's process group; does not signal host processes.
+    /// After PID 1 has reaped all children, SIGKILL may return a `Value` of
+    /// `"workload_reaped"`. This is not an exit or writeback receipt.
     Stop {
         /// Linux signal number, from 1 through 64.
         signal: i32,

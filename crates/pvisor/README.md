@@ -147,6 +147,10 @@ Linux guest signal.
 Compose service `stop_signal` overrides are validated before storage and retained
 in the admitted container configuration, without rewriting image metadata. All container stop
 paths use that override unless a caller explicitly supplies another signal.
+For a nonzero stop timeout, PID 1 can acknowledge that all children were
+reaped when the host escalates to SIGKILL. Only this reply allows up to 60 s
+for final writeback before forced VM teardown. It does not confirm VM exit or
+override the authenticated exit status. Zero-timeout removal keeps its short grace.
 Empty/null Compose values inherit the image default rather than the image
 parser's legacy empty-spelling SIGTERM fallback.
 Docker-style workloads use the generic guest's pipe/PTY output adapter rather

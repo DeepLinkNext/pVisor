@@ -7,7 +7,7 @@
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::ArchMemoryInfo;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use libc::{c_int, c_void, siginfo_t};
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
@@ -19,7 +19,7 @@ use std::os::unix::io::RawFd;
 #[cfg(target_arch = "x86_64")]
 use std::env;
 use std::result;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{fence, Ordering};
 use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
@@ -36,9 +36,9 @@ use super::tee::inteltdx::{Error as TdxError, IntelTdx};
 use kbs_types::Tee;
 
 #[cfg(target_arch = "x86_64")]
-use crate::cpuid::{VmSpec, c3, filter_cpuid, t2};
+use crate::cpuid::{c3, filter_cpuid, t2, VmSpec};
 use crate::utils::eventfd::EventFd;
-use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
+use crate::utils::signal::{register_signal_handler, sigrtmin, Killable};
 use crate::utils::sm::StateMachine;
 #[cfg(feature = "tee")]
 use crate::utils::worker_message::{MemoryProperties, WorkerMessage};
@@ -47,19 +47,19 @@ use crate::vmm::resources::TeeConfig;
 use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::{
-    CpuId, KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_MAX_CPUID_ENTRIES, MsrList, Msrs, Xsave, kvm_clock_data, kvm_debugregs, kvm_irqchip,
-    kvm_lapic_state, kvm_mp_state, kvm_pit_state2, kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs,
-    kvm_xsave,
+    kvm_clock_data, kvm_debugregs, kvm_irqchip, kvm_lapic_state, kvm_mp_state, kvm_pit_state2,
+    kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave, CpuId, MsrList, Msrs, Xsave,
+    KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+    KVM_MAX_CPUID_ENTRIES,
 };
 use kvm_bindings::{
-    KVM_API_VERSION, KVM_MEM_GUEST_MEMFD, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN,
     kvm_create_guest_memfd, kvm_userspace_memory_region, kvm_userspace_memory_region2,
+    KVM_API_VERSION, KVM_MEM_GUEST_MEMFD, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN,
 };
 #[cfg(feature = "tee")]
-use kvm_bindings::{KVM_CAP_EXIT_HYPERCALL, KVM_MEMORY_EXIT_FLAG_PRIVATE, kvm_enable_cap};
+use kvm_bindings::{kvm_enable_cap, KVM_CAP_EXIT_HYPERCALL, KVM_MEMORY_EXIT_FLAG_PRIVATE};
 #[cfg(not(target_arch = "riscv64"))]
-use kvm_bindings::{KVM_MEMORY_ATTRIBUTE_PRIVATE, kvm_memory_attributes};
+use kvm_bindings::{kvm_memory_attributes, KVM_MEMORY_ATTRIBUTE_PRIVATE};
 use kvm_ioctls::{Cap::*, *};
 use vm_memory::{
     Address, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
@@ -1917,6 +1917,16 @@ impl Vcpu {
             Ok(VcpuEvent::Capture(reply)) => {
                 let _ = reply.send(Err("CPU capture requires a paused vCPU".into()));
             }
+            #[cfg(target_arch = "x86_64")]
+            Ok(VcpuEvent::PrepareRam { ready, commit }) => {
+                // Before commit, cancellation disconnects both private channels.
+                // Never send a speculative Paused reply to ordinary controls.
+                let arrived = ready.send(()).is_ok();
+                drop(ready);
+                if arrived && commit.recv().is_ok() {
+                    state = StateMachine::next(Self::paused);
+                }
+            }
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
                 // Nothing special to do.
@@ -2104,6 +2114,12 @@ impl CpuSnapshot {
 #[derive(Debug)]
 /// List of events that the Vcpu can receive.
 pub enum VcpuEvent {
+    /// Park for this RAM transaction only. Commit enters the normal paused state.
+    #[cfg(target_arch = "x86_64")]
+    PrepareRam {
+        ready: Sender<()>,
+        commit: Receiver<()>,
+    },
     /// Pause the Vcpu.
     Pause,
     #[cfg(target_arch = "x86_64")]
@@ -2212,9 +2228,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::devices::legacy::KvmIoapic;
     #[cfg(target_arch = "aarch64")]
-    use crate::vmm::builder::Payload;
-    #[cfg(target_arch = "aarch64")]
     use crate::vmm::builder::create_guest_memory;
+    #[cfg(target_arch = "aarch64")]
+    use crate::vmm::builder::Payload;
     #[cfg(target_arch = "aarch64")]
     use crate::vmm::resources::VmResources;
 
@@ -2346,9 +2362,17 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn check_idle_owner_drop(claimed: bool, dual: bool) {
+    fn idle_handles(
+        claimed: bool,
+        dual: bool,
+    ) -> (
+        Vm,
+        GuestMemoryMmap,
+        Arc<crate::guest_idle::IdleGate>,
+        Vec<VcpuHandle>,
+    ) {
         Vcpu::register_kick_signal_handler();
-        let (vm, vcpu, _memory) = setup_vcpu(0x1000);
+        let (vm, vcpu, memory) = setup_vcpu(0x1000);
         let idle = Arc::new(crate::guest_idle::IdleGate::default());
         idle.configure_cpus(if dual { 2 } else { 1 });
         idle.enable(true);
@@ -2394,6 +2418,46 @@ mod tests {
             );
             handles.push(handle);
         }
+        (vm, memory, idle, handles)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[rstest::rstest]
+    #[case::first_late(0)]
+    #[case::second_late(1)]
+    fn ram_pause_cancellation_isolated_from_late_cpu(#[case] late: usize) {
+        use crate::vmm::prepare_ram_pause;
+        use crossbeam_channel::bounded;
+        let (_vm, _memory, _idle, handles) = idle_handles(false, true);
+        let limit = Duration::from_secs(2);
+        let (ready, arrived) = bounded(1);
+        let (blocked, commit) = bounded(1);
+        handles[late]
+            .send_event(VcpuEvent::PrepareRam { ready, commit })
+            .unwrap();
+        arrived.recv_timeout(limit).unwrap();
+        let cancelled = prepare_ram_pause(&handles, Duration::from_millis(20));
+        drop(blocked);
+        assert!(!cancelled.unwrap());
+        assert!(prepare_ram_pause(&handles, limit).unwrap());
+        for handle in &handles {
+            assert!(handle.response_receiver().is_empty());
+            handle.send_event(VcpuEvent::Resume).unwrap();
+            assert_eq!(
+                handle.response_receiver().recv_timeout(limit),
+                Ok(VcpuResponse::Resumed)
+            );
+            handle.send_event(VcpuEvent::Pause).unwrap();
+            assert_eq!(
+                handle.response_receiver().recv_timeout(limit),
+                Ok(VcpuResponse::Paused)
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_idle_owner_drop(claimed: bool, dual: bool) {
+        let (_vm, _memory, idle, handles) = idle_handles(claimed, dual);
         let (done, finished) = std::sync::mpsc::channel();
         let owner = thread::spawn(move || {
             // Sequential destruction must release every CPU, not wait for a
@@ -2675,24 +2739,21 @@ mod tests {
             nested_enabled: false,
         };
 
-        assert!(
-            vcpu.configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
-                .is_ok()
-        );
+        assert!(vcpu
+            .configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
+            .is_ok());
 
         // Test configure while using the T2 template.
         vcpu_config.cpu_template = Some(CpuFeaturesTemplate::T2);
-        assert!(
-            vcpu.configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
-                .is_ok()
-        );
+        assert!(vcpu
+            .configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
+            .is_ok());
 
         // Test configure while using the C3 template.
         vcpu_config.cpu_template = Some(CpuFeaturesTemplate::C3);
-        assert!(
-            vcpu.configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
-                .is_ok()
-        );
+        assert!(vcpu
+            .configure_x86_64(&vm_mem, GuestAddress(0), &vcpu_config, true)
+            .is_ok());
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2713,10 +2774,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            vcpu.configure_aarch64(vm.fd(), &arch_memory_info, GuestAddress(0))
-                .is_ok()
-        );
+        assert!(vcpu
+            .configure_aarch64(vm.fd(), &arch_memory_info, GuestAddress(0))
+            .is_ok());
 
         // Try it for when vcpu id is NOT 0.
         let mut vcpu = Vcpu::new_aarch64(
@@ -2726,10 +2786,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            vcpu.configure_aarch64(vm.fd(), &arch_memory_info, GuestAddress(0))
-                .is_ok()
-        );
+        assert!(vcpu
+            .configure_aarch64(vm.fd(), &arch_memory_info, GuestAddress(0))
+            .is_ok());
     }
 
     #[test]

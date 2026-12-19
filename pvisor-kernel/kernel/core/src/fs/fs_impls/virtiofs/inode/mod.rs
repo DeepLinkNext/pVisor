@@ -657,6 +657,25 @@ impl Inode for VirtioFsInode {
         }
     }
 
+    fn immutable_child_metadata(&self, name: &str) -> Result<Option<Metadata>> {
+        let fs = self.fs_ref();
+        let Some(image) = fs.image() else {
+            return Ok(None);
+        };
+        if fs.wal_stage().is_some() {
+            return Ok(None);
+        }
+        let Some(id) = image.lookup(self.ino(), name)? else {
+            return Ok(None);
+        };
+        let metadata = image.metadata(id, fs.container_device_id())?;
+        if metadata.type_ == InodeType::File {
+            // Match the validation performed by a full image lookup.
+            image.packed_descriptor(id)?;
+        }
+        Ok(Some(metadata))
+    }
+
     fn lookup_observed(&self, name: &str) -> Result<LookupObservation> {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage() {

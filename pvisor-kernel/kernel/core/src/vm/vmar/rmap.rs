@@ -118,14 +118,9 @@ impl Rmap {
                             .and_then(|offset| frame.paddr().checked_add(offset)),
                         _ => None,
                     };
+                    // Buffered reads need not fault in a PTE. A private mapping
+                    // may also have replaced this frame with its own COW copy.
                     if actual != Some(expected) {
-                        ostd::warn!(
-                            "skip page-cache unmap: offset={:#x} range={:#x?} actual={:?} expected={:#x}",
-                            vmo_range.start,
-                            mapped_range,
-                            actual,
-                            expected,
-                        );
                         continue;
                     }
                 }

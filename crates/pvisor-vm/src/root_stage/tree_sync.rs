@@ -156,7 +156,7 @@ mod tests {
 
     #[rstest::rstest]
     fn failed_exchange_sync_retries_the_volume_without_republishing() -> io::Result<()> {
-        let (_temp, mut root, mut writer) = super::super::tests::fixture()?;
+        let (_temp, mut root, mut writer) = super::super::tests::root_fixture(true)?;
         root.tree_sync = true;
         writer
             .commit(Operation::Create {
@@ -173,12 +173,17 @@ mod tests {
         let parent = File::open(root.target.parent().unwrap())?;
         let mut last = root.cursor.lock().unwrap();
         let error = root
-            .publish(&mut last, &window, end, |slot| {
-                assert_eq!(slot.is_some(), supported(&parent)?);
+            .publish(&mut last, &window, end, |prepared| {
+                assert_eq!(
+                    matches!(prepared, Barrier::ForkTree { .. }),
+                    supported(&parent)?
+                );
                 let fail = |_: &File| Err(io::Error::from_raw_os_error(libc::EIO));
-                match slot {
-                    Some(slot) => finish(&slot, &parent, fail),
-                    None => fail(&parent),
+                match prepared {
+                    Barrier::ForkTree { slot, target } => finish(slot, target, fail),
+                    Barrier::Volume(target) => fail(target),
+                    #[cfg(target_os = "linux")]
+                    Barrier::Tree { .. } => panic!("fork used ordinary barrier"),
                 }
             })
             .unwrap_err();
@@ -188,7 +193,8 @@ mod tests {
         drop(last);
         let inode = root.target.join("new").metadata()?.ino();
         let mut retried = false;
-        root.commit_batch_with_barrier(&window, end as u64, |_| {
+        root.commit_batch_with_barrier(&window, end as u64, |retry| {
+            assert!(matches!(retry, Barrier::Volume(_)));
             retried = true;
             Ok(())
         })?;

@@ -29,9 +29,8 @@ static WAL_WINDOW: Once<Mutex<IoMem>> = Once::new();
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn init_wal_window() -> Result<()> {
-    const GPA: usize = 1 << 32;
     let memory = IoMem::acquire_with_cache_policy(
-        GPA..GPA + PAGE_SIZE + WAL_CAPACITY,
+        super::wal_window_range(0, PAGE_SIZE + WAL_CAPACITY)?,
         CachePolicy::Writeback,
     )?;
     let expected: u64 = include_str!("../../fs/fs_impls/virtiofs/wal_abi_version")

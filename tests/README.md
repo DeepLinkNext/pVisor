@@ -265,10 +265,15 @@ The Linux x86_64 WAL pipeline regression uses a dynamically linked
 `vm_api_case` with the native kernel bundle and the same static guest probe
 as the chaos runner. Run `python3 tests/hardware/root_stage.py pipeline
 target/debug/examples/vm_api_case target/root-stage-probe`. The runner compiles
-a test-only `LD_PRELOAD` shim to hold the first marked `syncfs` after exchange.
+a test-only `LD_PRELOAD` shim to hold the first marked directory or volume barrier after exchange.
 It checks that two writers exceed the transient queue while that barrier is
 blocked, then checks the old prefix, ordered appends, transfer and barrier
-errors, retry, and VMM termination. This does not simulate storage power loss.
+errors, retry, and VMM termination. With the outstanding budget exhausted,
+an unrelated metadata read must complete and a second writer blocked on
+WAL admission must exit on SIGKILL before the host releases the barrier.
+A failed transfer of a short final segment must preserve the published file
+until a successful retry appends the exact suffix once.
+This does not simulate storage power loss.
 
 The root WAL live fork regression uses Linux x86_64 KVM, a native-enabled
 CLI and a static musl guest. From the repository root run
@@ -280,6 +285,10 @@ for cpus in 1 2; do
   python3 tests/hardware/root_wal_fork.py target/debug/pvisor target/root-wal-fork-probe --cpus "$cpus"
 done
 ```
+
+To exercise the relocated WAL window during capture and restore, add
+`--memory 8g --cpus 2 --children 2` to the runner. The default is 384 MiB.
+On ext4, repeat with `PVISOR_WAL_SYNC=tree` to cover incremental sync.
 
 Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
 open file. The default `--sync-case pending` closes a new file without

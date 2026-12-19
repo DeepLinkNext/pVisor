@@ -23,7 +23,8 @@ use crate::{
 pub(crate) fn new_file_pair(
     status_flags: StatusFlags,
 ) -> Result<(Arc<InodeHandle>, Arc<InodeHandle>)> {
-    let pipe_inode = Arc::new(AnonPipeInode::new());
+    crate::vm::check_page_headroom()?;
+    let pipe_inode = Arc::try_new(AnonPipeInode::new()).map_err(|_| Errno::ENOMEM)?;
     let path = PipeFs::new_path(pipe_inode);
 
     // Remove `O_DIRECT` for the reader, which conforms to the Linux behavior:
@@ -36,7 +37,10 @@ pub(crate) fn new_file_pair(
     let writer =
         InodeHandle::new_unchecked_access(path, AccessMode::O_WRONLY, writer_status_flags)?;
 
-    Ok((Arc::new(reader), Arc::new(writer)))
+    Ok((
+        Arc::try_new(reader).map_err(|_| Errno::ENOMEM)?,
+        Arc::try_new(writer).map_err(|_| Errno::ENOMEM)?,
+    ))
 }
 
 /// An anonymous pipe inode.

@@ -2,11 +2,13 @@
 
 //! Virtio-fs filesystem support backed by FUSE requests.
 
+mod clean_pages;
 mod data_object;
 mod dir;
 mod dir_index;
 mod file;
 mod fs;
+pub(crate) use fs::reclaim_for_fault;
 mod image_index;
 mod inode;
 mod open_handle;

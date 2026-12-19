@@ -165,7 +165,7 @@ def verify_copy_up(root, size, count, strategy):
     return len(unique) * 4096
 
 
-def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pending"):
+def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pending", memory="384m"):
     tree = root / "context/tree"
     for sub in ("dev", "proc", "sys", "etc", "run", "tmp"):
         (tree / sub).mkdir(parents=True)
@@ -216,7 +216,7 @@ def exercise(root, binary, probe, cpus, count, expect_copy_up, sync_case="pendin
             "--cpus",
             str(cpus),
             "--memory",
-            "384m",
+            memory,
             "fork:local",
         )
         wait(name, "ready")
@@ -391,6 +391,7 @@ if __name__ == "__main__":
         choices=("reflink", "copy"),
         help="check physical extent sharing on 4 KiB XFS or ext4",
     )
+    parser.add_argument("--memory", choices=("384m", "8g"), default="384m")
     args = parser.parse_args()
     for path in (args.binary, args.probe):
         if not path.is_file() or not os.access(path, os.X_OK):
@@ -404,5 +405,6 @@ if __name__ == "__main__":
             args.children,
             args.expect_copy_up,
             args.sync_case,
+            args.memory,
         )
     print(f"PASS root WAL fork, {args.cpus} vCPU, {args.children} children")

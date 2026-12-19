@@ -3,14 +3,17 @@
 #[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
 mod model;
 include!("root_stage/replay.rs");
+#[path = "root_stage/barrier.rs"]
+mod barrier;
 #[path = "root_stage/batch.rs"]
 mod batch;
+use barrier::Barrier;
 #[path = "root_stage/tree_sync.rs"]
 mod tree_sync;
 use batch::{Replica, Versions};
 use std::{
     os::fd::AsRawFd,
-    sync::{Arc, mpsc},
+    sync::{mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -49,6 +52,7 @@ fn read_staged_wal(file: &File, base: u64, offset: u64, bytes: &mut [u8]) -> io:
 
 #[derive(Default)]
 struct Publication {
+    pending: Option<Barrier>,
     end: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
@@ -209,14 +213,14 @@ impl RootStage {
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
-        self.commit_batch_with_barrier(window, staged_end, sync_volume)
+        self.commit_batch_with_barrier(window, staged_end, Barrier::finish)
     }
 
     fn commit_batch_with_barrier(
         &self,
         window: &Arc<File>,
         staged_end: u64,
-        barrier: impl FnOnce(&File) -> io::Result<()>,
+        barrier: impl FnOnce(&Barrier) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end)?;
@@ -226,19 +230,15 @@ impl RootStage {
         if self.synced() == end as u64 {
             return Ok(());
         }
-        // The parent survives the exchange and any permission changes on the upper.
-        let parent = self
-            .target
-            .parent()
-            .ok_or_else(|| invalid("root WAL target has no parent"))?;
-        let volume = File::open(parent)?;
         if last.end != end {
-            self.publish(&mut last, window, end, |slot| match slot {
-                Some(slot) => tree_sync::finish(&slot, &volume, File::sync_all),
-                None => barrier(&volume),
-            })?;
+            self.publish(&mut last, window, end, barrier)?;
         } else {
-            barrier(&volume)?;
+            barrier(
+                last.pending
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing WAL barrier"))?,
+            )?;
+            last.pending = None;
         }
         self.synced
             .store(end as u64, std::sync::atomic::Ordering::Release);
@@ -322,7 +322,7 @@ impl RootStage {
         last: &mut Publication,
         window: &Arc<File>,
         end: usize,
-        barrier: impl FnOnce(Option<File>) -> io::Result<()>,
+        barrier: impl FnOnce(&Barrier) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
@@ -359,20 +359,18 @@ impl RootStage {
             .and_then(|()| {
                 let detached = candidate.shared_objects() < shared;
                 let links = candidate.pin_versions(ids);
-                // A checkpoint-only restore inherits the source cursor. Failed
-                // publications must retry with the full volume barrier.
-                let slot = if self.tree_sync
-                    && self.synced() == accepted_end as u64
-                    && !(last.active.is_none() && checkpoint.is_some_and(|c| c.end() == end))
-                {
-                    tree_sync::prepare(&mut candidate)?
-                } else {
-                    None
-                };
+                let checkpoint_only =
+                    last.active.is_none() && checkpoint.is_some_and(|c| c.end() == end);
+                let prepared = Barrier::prepare(
+                    self,
+                    &mut candidate,
+                    self.synced() == accepted_end as u64 && !checkpoint_only,
+                )?;
                 exchange(&candidate.upper(), &self.target)?;
-                Ok((detached, links, slot))
+                Ok((detached, links, prepared))
             });
-        let (detached, links, slot) = result.inspect_err(|_| mapped.truncate(old_len))?;
+        let (detached, links, prepared) = result.inspect_err(|_| mapped.truncate(old_len))?;
+        last.pending = None;
         last.end = end;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
@@ -411,14 +409,18 @@ impl RootStage {
         // A volume-wide sync can pick up a second whole-file copy. Keep
         // the spare out of that barrier when checkpoint pins were dropped.
         // Even on sync failure the exchanged tree remains the accepted one.
-        if detached || slot.is_some() {
-            let result = barrier(slot);
+        let result = if detached || matches!(prepared, Barrier::ForkTree { .. }) {
+            let result = barrier(&prepared);
             start_refresh();
             result
         } else {
             start_refresh();
-            barrier(None)
+            barrier(&prepared)
+        };
+        if result.is_err() {
+            last.pending = Some(prepared.for_retry());
         }
+        result
     }
 }
 
@@ -510,7 +512,9 @@ mod tests {
         root_fixture(false)
     }
 
-    fn root_fixture(fork: bool) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
+    pub(super) fn root_fixture(
+        fork: bool,
+    ) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
         // Match the VM builder when TMPDIR contains a symlink.
         let root = temp.path().canonicalize()?;
@@ -689,11 +693,9 @@ mod tests {
         check_prefix(cut);
         append(&mut bytes, 512);
         let staged = write(&private, &bytes)?;
-        assert!(
-            child
-                .commit_batch_with_barrier(&private, staged, |_| Err(io::Error::other("barrier")))
-                .is_err()
-        );
+        assert!(child
+            .commit_batch_with_barrier(&private, staged, |_| Err(io::Error::other("barrier")))
+            .is_err());
         assert_eq!(child.synced(), cut as u64);
         child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
         check_prefix(bytes.len());
@@ -813,13 +815,11 @@ mod tests {
         window.write_all_at(&end.to_le_bytes(), 0)?;
         let staged = WAL_MAPPED_PAYLOAD as u64;
         assert!(parent.freeze_spool(&window, staged).is_err());
-        assert!(
-            parent
-                .commit_batch_with_barrier(&window, staged, |_| Err(io::Error::other(
-                    "injected barrier failure"
-                )))
-                .is_err()
-        );
+        assert!(parent
+            .commit_batch_with_barrier(&window, staged, |_| Err(io::Error::other(
+                "injected barrier failure"
+            )))
+            .is_err());
         assert_eq!(parent.synced(), 0);
         assert!(parent.freeze_spool(&window, staged).is_err());
         assert!(!root.join("window").exists());
@@ -1358,10 +1358,9 @@ mod tests {
         });
         let id = (WAL_MAPPED_PAYLOAD / model::WAL_BLOCK) as u64;
         let hint = id.to_le_bytes();
-        assert!(
-            root.commit_batch_with_barrier(&window, first, |_| Err(io::Error::other("barrier")))
-                .is_err()
-        );
+        assert!(root
+            .commit_batch_with_barrier(&window, first, |_| Err(io::Error::other("barrier")))
+            .is_err());
         assert_eq!(root.synced(), 0);
         assert!(root.reclaim(&window, &hint).is_err());
         let mut data = vec![0; model::WAL_BLOCK];
