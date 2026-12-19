@@ -768,7 +768,7 @@ impl Proxy for TsiStreamProxy {
         push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
     }
 
-    fn shutdown(&mut self, pkt: &VsockPacket) {
+    fn shutdown(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
         let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
         let send_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
 
@@ -783,6 +783,7 @@ impl Proxy for TsiStreamProxy {
         if let Err(e) = shutdown(self.fd.as_raw_fd(), how) {
             warn!("error sending shutdown to socket: {e}");
         }
+        ProxyUpdate::default()
     }
 
     fn release(&mut self) -> ProxyUpdate {

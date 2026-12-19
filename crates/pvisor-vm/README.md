@@ -2211,6 +2211,10 @@ tombstones, but release their host socket immediately after removing its polling
 registration. Descriptor-number reuse cannot delete another connection's poll
 entry. Late credits/responses cannot reactivate a retired socket. Half-close
 still retains the socket until terminal release, so pending responses can drain.
+For host-initiated connections, host EOF can remove the last polling interest.
+Once the guest has shut down both directions and the write queue is empty,
+the proxy sends RST and retires without waiting for another poll event or
+the guest's close timer.
 High request churn therefore does not retain one open fd per completed request
 for the tombstone interval; process descriptor limits are unchanged.
 
