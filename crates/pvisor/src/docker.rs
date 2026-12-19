@@ -1714,27 +1714,32 @@ impl Store {
                     .context("stop timeout exceeds monotonic clock range")?,
             )
         };
-        let instance = {
+        let (instance, discard) = {
             let _guard = self.lock()?;
             let Some(instance) = select()? else {
                 return Ok(None);
             };
-            if self.active(&instance)? {
-                // Commit suppression under the same catalog lock as restart
-                // admission. A stop during backoff must not launch a successor.
-                crate::util::write_private_json(
-                    &self.directory(&instance.id).join("stop-request.json"),
-                    &instance.generation,
-                )?;
+            if !self.active(&instance)? {
+                return Ok(Some(instance));
             }
-            instance
+            // A disposable child cannot restart. Publish the force request at
+            // admission, without a second catalog round trip or a final guest sync.
+            let discard =
+                matches!(intent, StopIntent::Remove) && self.disposable_wal_child(&instance);
+            let marker = if discard {
+                "force-stop.json"
+            } else {
+                "stop-request.json"
+            };
+            crate::util::write_private_json(
+                &self.directory(&instance.id).join(marker),
+                &instance.generation,
+            )?;
+            (instance, discard)
         };
         if !self.active(&instance)? {
             return Ok(Some(instance));
         }
-        // A forced removal of an isolated WAL child discards its private root.
-        // Do not start a final guest sync that can outlive the killed vCPUs.
-        let discard = matches!(intent, StopIntent::Remove) && self.disposable_wal_child(&instance);
         if !discard {
             let request = Request::Stop {
                 signal: parsed_signal
@@ -1773,9 +1778,7 @@ impl Store {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-        }
-        {
-            // Auto-removal uses the same lock; never publish into a removed instance.
+            // Auto-removal uses the same lock. Revalidate after guest shutdown.
             let _guard = self.lock()?;
             if !self.generation_active(&instance)? {
                 return Ok(Some(instance));
@@ -2096,6 +2099,32 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const CLEANUP_SLOTS: usize = 4;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn cleanup_slot(&self, slot: usize) -> anyhow::Result<File> {
+        lease_file(&self.root.join(format!("retire-{slot}.lock")))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn wait_for_cleanup_slot(&self, id: &str) -> anyhow::Result<File> {
+        // Spread waiters across the slots when all are busy. Hold no catalog lock here.
+        let preferred = usize::from_str_radix(id.get(..2).context("invalid retirement ID")?, 16)?
+            % Self::CLEANUP_SLOTS;
+        for offset in 0..Self::CLEANUP_SLOTS {
+            let slot = self.cleanup_slot((preferred + offset) % Self::CLEANUP_SLOTS)?;
+            match FileExt::try_lock_exclusive(&slot) {
+                Ok(()) => return Ok(slot),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let slot = self.cleanup_slot(preferred)?;
+        FileExt::lock_exclusive(&slot)?;
+        Ok(slot)
+    }
+
     fn reap_retired(
         &self,
         directory: &Path,
@@ -2122,10 +2151,7 @@ impl Store {
                     // this private tree remains, fenced by the directory lease.
                     let _cleanup = if let Some(catalog) = _catalog {
                         drop(catalog);
-                        // Serialize bulk unlinks per store without delaying owner receipts.
-                        let queue = File::open(self.retired_root())?;
-                        FileExt::lock_exclusive(&queue)?;
-                        Some(queue)
+                        Some(self.wait_for_cleanup_slot(id)?)
                     } else {
                         None
                     };
@@ -5368,8 +5394,13 @@ mod tests {
         let (_temporary, store, _) = fixture();
         let instance = store.create(request()).unwrap();
         private_directory(&store.retired_root()).unwrap();
-        let queue = File::open(store.retired_root()).unwrap();
-        queue.try_lock_exclusive().unwrap();
+        let queue: Vec<_> = (0..Store::CLEANUP_SLOTS)
+            .map(|_| store.wait_for_cleanup_slot(&instance.id).unwrap())
+            .collect();
+        for i in 0..Store::CLEANUP_SLOTS {
+            let error = FileExt::try_lock_exclusive(&store.cleanup_slot(i).unwrap()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
         let observer = File::open(store.root.join("catalog.lock")).unwrap();
         let retired = store.retired_directory(&instance.id);
         let remover = store.clone();

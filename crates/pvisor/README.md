@@ -1812,7 +1812,8 @@ cannot recreate a lock while the owner is deleting its directory. Anonymous
 volume retention considers other containers, excluding the instance being removed.
 
 On Linux x86-64, explicit removal by full ID reads the selected Session directly.
-After reaping a forcibly terminated, isolated one-shot WAL fork child, the
+For an isolated one-shot WAL fork child, forced removal records the exact
+generation's force request at admission. After reaping the child, the
 owner can publish its exit without waiting for unrelated catalog work. It
 revalidates its exclusive lease, running generation, owner epoch and released
 VMM lease. Removal still waits for the owner to finish and release its lease.
@@ -1820,7 +1821,7 @@ After stop, removal checks the same ID and generation again. For ordinary
 non-Compose removal, the catalog protects rename, directory synchronization
 and shared image reclamation. A lease on the retired directory fences concurrent
 cleanup of the same ID. Private tree deletion then runs outside the catalog,
-serialized per store to bound concurrent filesystem work. A failed deletion can
+with up to four explicit removers per store doing bulk unlinks. A failed deletion can
 be retried with `pvisor rm --retired ID` after the original remover exits.
 
 Published TCP relays cancel the guest tunnel on client reset or failed input
