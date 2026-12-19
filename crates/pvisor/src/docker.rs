@@ -2615,7 +2615,7 @@ fn owner(store: &Store, mut instance: Instance) -> anyhow::Result<()> {
             "stale owner admission"
         );
     }
-    lifecycle::supervise(store, &mut instance)?;
+    lifecycle::supervise(store, &mut instance, &lock)?;
     drop(lock);
     // Detached owners have no frontend to reap them; the OS adopts them.
     std::process::exit(0)
@@ -2631,10 +2631,15 @@ fn generation_stderr(path: &Path, offset: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Result<Duration> {
+fn run_owner_generation(
+    store: &Store,
+    instance: &mut Instance,
+    owner: &File,
+) -> anyhow::Result<Duration> {
     let directory = store.directory(&instance.id);
     let mut stages = Vec::new();
     let mut spawned = false;
+    let mut reaped_owner = None;
     let mut running_since = None;
     let result = (|| -> anyhow::Result<i32> {
         stages = staging::prepare(store, instance)?;
@@ -2753,6 +2758,7 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
             {
                 child.kill()?;
                 let _ = child.wait()?;
+                reaped_owner = Some(owner);
                 return Ok(137);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2762,7 +2768,7 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
             std::thread::sleep(readiness_interval(restoring, started.elapsed()));
         }
     })();
-    settle_owner_generation(store, instance, &mut stages, result, spawned)?;
+    settle_owner_generation(store, instance, &mut stages, result, spawned, reaped_owner)?;
     Ok(running_since.map(|time| time.elapsed()).unwrap_or_default())
 }
 
@@ -2772,6 +2778,7 @@ fn settle_owner_generation(
     stages: &mut [staging::Stage],
     result: anyhow::Result<i32>,
     spawned: bool,
+    reaped_owner: Option<&File>,
 ) -> anyhow::Result<()> {
     // The native runner exits the process; Rust Drop is not its cleanup receipt.
     // Reap first, then retire only this generation's host control endpoint.
@@ -2811,7 +2818,27 @@ fn settle_owner_generation(
             (125, Some(format!("{error:#}")))
         }
     };
-    let _guard = store.lock()?;
+    // A reaped one-shot child cannot restart, change its binding or be removed
+    // while its owner holds the inherited lease. Its exit touches only its own files.
+    let _guard = if let Some(owner) = reaped_owner.filter(|_| store.disposable_wal_child(instance))
+    {
+        let dir = store.directory(&instance.id);
+        validate_owner_lease(owner, &dir.join("owner.lock"))?;
+        let current = store
+            .read_session::<CachedImage>(&instance.id)?
+            .context("missing fork Session")?;
+        ensure!(
+            !instance.generation.is_empty()
+                && current.active_execution() == instance.generation
+                && current.owner_epoch() == instance.owner_epoch
+                && current.state() == crate::SessionState::Running
+                && !lease_active(&dir.join("vm.lock"))?,
+            "fork owner no longer owns the reaped generation"
+        );
+        None
+    } else {
+        Some(store.lock()?)
+    };
     finish_instance(store, instance, code, error)?;
     let _ = fs::remove_file(socket(instance)?);
     if instance.config.branchable {
@@ -2824,8 +2851,8 @@ fn settle_owner_generation(
     Ok(())
 }
 
-// Caller holds the catalog lock. This receipt describes the instance only;
-// stopped Session authorization still requires each stage's own sealed receipt.
+// Caller holds the catalog or a validated one-shot owner lease.
+// Stopped Session authorization still requires each stage's own sealed receipt.
 fn finish_instance(
     store: &Store,
     instance: &mut Instance,
@@ -3855,7 +3882,9 @@ mod tests {
             if partial {
                 // Scope capture fails after the owner created the stage and lease.
                 fs::remove_dir(source.path()).unwrap();
-                run_owner_generation(&store, &mut instance).unwrap();
+                let owner =
+                    acquire_lease(&store.directory(&instance.id).join("owner.lock")).unwrap();
+                run_owner_generation(&store, &mut instance, &owner).unwrap();
                 fs::create_dir(source.path()).unwrap();
             } else {
                 // Same finalization used when the parent cannot self-exec.
@@ -3894,6 +3923,7 @@ mod tests {
             &mut stages,
             Err(anyhow::anyhow!("bind failed")),
             false,
+            None,
         )
         .unwrap();
         drop(stages);
@@ -3914,6 +3944,7 @@ mod tests {
             &mut [],
             Err(anyhow::anyhow!("prepare failed")),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
@@ -3932,7 +3963,7 @@ mod tests {
             .unwrap();
         // Force completion publication failure without a VMM or target writes.
         fs::create_dir(stage.join("run-bundle.json")).unwrap();
-        settle_owner_generation(&store, &mut instance, &mut stages, Ok(0), true).unwrap();
+        settle_owner_generation(&store, &mut instance, &mut stages, Ok(0), true, None).unwrap();
         drop(stages);
         assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
         assert_eq!(instance.exit_code, Some(125));
@@ -5472,6 +5503,55 @@ mod tests {
         child.config.network = false;
         fs::remove_file(wal.join("window")).unwrap();
         assert!(!store.disposable_wal_child(&child));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn docker_force_remove_reaped_child_finishes_while_catalog_is_busy() {
+        let (_tmp, store, _) = fixture();
+        let mut child = store.create(request()).unwrap();
+        child.config.branchable = true;
+        child.config.network = false;
+        child.generation = uuid();
+        child.owner_epoch = child.generation.clone();
+        child.state = "running".into();
+        let dir = store.directory(&child.id);
+        let owner = acquire_lease(&dir.join("owner.lock")).unwrap();
+        store.save(&child).unwrap();
+        fs::create_dir_all(dir.join("work/branch-wal")).unwrap();
+        for file in [
+            "fork.json",
+            "work/branch-wal/checkpoint",
+            "work/branch-wal/window",
+        ] {
+            fs::write(dir.join(file), []).unwrap();
+        }
+        let settle = |instance: &mut Instance, lease: &File| {
+            settle_owner_generation(&store, instance, &mut [], Ok(137), true, Some(lease))
+        };
+        let vm = acquire_lease(&dir.join("vm.lock")).unwrap();
+        assert!(settle(&mut child, &owner).is_err());
+        drop(vm);
+        let foreign = tempfile::tempfile().unwrap();
+        assert!(settle(&mut child, &foreign).is_err());
+        let mut stale = child.clone();
+        stale.owner_epoch = uuid();
+        assert!(settle(&mut stale, &owner).is_err());
+        stale = child.clone();
+        stale.generation = uuid();
+        assert!(settle(&mut stale, &owner).is_err());
+        assert!(!store.has_completed(&child).unwrap());
+        let catalog = store.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || tx.send(settle(&mut child.clone(), &owner)).unwrap());
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(catalog);
+            result.unwrap().unwrap();
+        });
+        let finished = store.all().unwrap().pop().unwrap();
+        assert_eq!(finished.state, "exited");
+        assert_eq!(store.completion(&finished).unwrap().unwrap().code, 137);
     }
 
     #[test]

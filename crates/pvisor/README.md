@@ -1771,7 +1771,7 @@ but can leave unreferenced pool objects for the next sweep.
 Each launch self-executes a detached owner and a separate native VMM. Embedding
 applications using `docker::Store::start` must dispatch
 `docker::internal_if_requested` at process entry, before threads or normal CLI
-parsing. Lifecycle mutations use the catalog lock, and both owner and VMM hold
+parsing. Lifecycle mutations normally use the catalog lock. Owner and VMM hold
 independent lifetime leases. A private inherited pipe terminates the VMM when
 its owner dies. Stop escalation goes through the current owner and generation;
 lookup and force-stop publication share the removal lock, with no lock held
@@ -1812,6 +1812,10 @@ cannot recreate a lock while the owner is deleting its directory. Anonymous
 volume retention considers other containers, excluding the instance being removed.
 
 On Linux x86-64, explicit removal by full ID reads the selected Session directly.
+After reaping a forcibly terminated, isolated one-shot WAL fork child, the
+owner can publish its exit without waiting for unrelated catalog work. It
+revalidates its exclusive lease, running generation, owner epoch and released
+VMM lease. Removal still waits for the owner to finish and release its lease.
 After stop, removal checks the same ID and generation again. For ordinary
 non-Compose removal, the catalog protects rename, directory synchronization
 and shared image reclamation. A lease on the retired directory fences concurrent
