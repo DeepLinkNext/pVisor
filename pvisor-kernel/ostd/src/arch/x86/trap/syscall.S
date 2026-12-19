@@ -32,6 +32,9 @@ syscall_return: # (regs: &mut RawUserContext) -> u64
 
     push rdi                # keep rsp 16 bytes align
     mov gs:4, rsp           # store kernel rsp -> TSS.sp0
+    # Keep the stack copy for interrupts. SYSCALL can load the context
+    # directly from the unused ring-2 stack slot, without chasing sp0.
+    mov gs:20, rdi          # RawUserContext -> TSS.sp2
     mov rsp, rdi            # set rsp -> UserContext
 
     # restore user gsbase
@@ -109,8 +112,7 @@ syscall_entry:
 
     swapgs                  # swap in kernel gs
     mov gs:12, rsp          # store user rsp -> scratch at TSS.sp1
-    mov rsp, gs:4           # load kernel rsp <- TSS.sp0
-    pop rsp                 # load rsp <- UserContext
+    mov rsp, gs:20          # load rsp <- UserContext
     add rsp, 19*8           # rsp -> error code of UserContext
 
     push 0x100              # push trap_num

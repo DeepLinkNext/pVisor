@@ -202,6 +202,11 @@ overloaded peer. Neither path automatically moves RT or kernel threads.
 Policy changes update queue membership and weight under the owning queue
 lock; only the previous CPU's switch completion releases a running task
 for migration. Equal virtual runtimes are ordered by enqueue ticket.
+A fair task that voluntarily yields with a queued peer gives up any lead
+over the first peer. A local wake can request a reschedule for a sibling
+thread of equal non-idle weight if it is not ahead in virtual runtime and
+no other non-idle contender is queued. Selection still uses the runqueue;
+this does not transfer the caller's remaining time slice.
 Remote affinity callers join the target thread's current handoff and are
 woken after the destination is committed or the task has gone to sleep.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
@@ -505,7 +510,12 @@ for both pthreads and forked children.
 Build `tests/sync_priority.c` with the same flags. Run it with one and four
 vCPUs under a 15 s host timeout; expect `SYNC_PRIORITY_OK` and exit zero.
 It checks wake-free futex requeue, bitset filtering, cancellation by timeout
-and signal, signed wake operations, and per-thread nice inheritance. It also
+and signal, signed wake operations, and per-thread nice inheritance. One thread
+alternates untimed waits between addresses, interleaves expired and mismatched
+waits, then waits again after signal cancellation. Untimed waits reuse one
+registration per task only when no previous wake still owns it; timer callbacks
+use separate registrations. Two threads pinned to one CPU check that voluntary
+yields make progress without spinning for whole time slices. The probe also
 distinguishes `SCHED_OTHER` at nice 19 from the fixed-weight `SCHED_IDLE`.
 
 ### Multi-vCPU idle tickless
@@ -572,7 +582,10 @@ is still the same on return, the guest
 accumulates user cycles without converting them to nanoseconds. Otherwise
 it deducts the reported scheduling delay from that run. A switch or clock
 read publishes user time and charges the remainder of total execution
-time to the kernel. If all CPU timer queues are empty, switch-in skips
+time to the kernel. Both charges use the same cgroup hierarchy snapshot.
+Single-CPU interval updates exclude other writers with the existing IRQ
+guard; concurrent periodic ticks use atomic saturating updates.
+If all CPU timer queues are empty, switch-in skips
 the deadline scan. Wall timers, CPU timers and preemption can reuse an
 earlier APIC interrupt while busy. An earlier request still advances the
 hardware deadline immediately. Idle entry recomputes the next required wakeup.
@@ -1013,7 +1026,10 @@ EOF after the first group kill, before reaping the leader.
 
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
 interrupted versus restarted pipe reads, and concurrent process- and
-thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
+thread-directed delivery. On x86_64 it also checks `PTRACE_SYSCALL` entry
+and exit stops, the original syscall number and the returned PID. The task
+checks for tracing on both sides of the syscall, including after blocking.
+See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance
 

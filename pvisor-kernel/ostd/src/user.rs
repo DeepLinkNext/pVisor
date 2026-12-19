@@ -88,6 +88,7 @@ impl UserMode {
     /// and updating the user-mode CPU context,
     /// this method can be invoked again to go back to the user space.
     #[track_caller]
+    #[inline(always)]
     pub fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
         crate::task::atomic_mode::might_sleep();
         #[cfg(target_arch = "x86_64")]

@@ -50,12 +50,18 @@ impl RcuMonitor {
         self.state.disable_irq().lock().halted.remove(cpu);
     }
 
+    #[inline]
     pub(super) unsafe fn finish_grace_period(&self) {
         let active = self.active.load(Acquire);
         if (active == 0 || REPORTED.load() == active) && !self.draining.load(Acquire) {
             return;
         }
+        self.report_and_drain();
+    }
 
+    // Keep the callback batch off the stack on ordinary returns to userspace.
+    #[inline(never)]
+    fn report_and_drain(&self) {
         let mut state = self.state.disable_irq().lock();
         let cpu = state.as_atomic_mode_guard().current_cpu();
         let mut wake = None;

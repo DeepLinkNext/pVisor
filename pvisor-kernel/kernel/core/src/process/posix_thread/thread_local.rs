@@ -287,6 +287,7 @@ impl SuppUserContext {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
         self.fpu.before_user_exec(guard);
         #[cfg(target_arch = "x86_64")]

@@ -102,17 +102,19 @@ impl PosixThread {
 
     /// Stops this thread at a syscall-stop if requested by the tracer.
     ///
-    /// Returns a [`PtraceStopResult`] indicating why this ptrace-stop ended.
-    pub(crate) fn ptrace_may_stop_on_syscall(
+    /// Returns true only if a SIGKILL interrupted the stop.
+    #[inline(always)]
+    pub(crate) fn syscall_stop_interrupted(
         &self,
         ctx: &Context,
         user_ctx: &mut UserContext,
-    ) -> PtraceStopResult {
-        if let Some(status) = self.tracee_status.get() {
-            status.ptrace_may_stop_on_syscall(ctx, user_ctx)
-        } else {
-            PtraceStopResult::NotTraced(None)
-        }
+    ) -> bool {
+        self.tracee_status.get().is_some_and(|status| {
+            matches!(
+                status.ptrace_may_stop_on_syscall(ctx, user_ctx),
+                PtraceStopResult::Interrupted
+            )
+        })
     }
 
     /// Returns whether a clone-family ptrace event would be required for `clone_args`.
@@ -445,6 +447,7 @@ impl TraceeStatus {
         );
     }
 
+    #[inline(never)]
     fn ptrace_may_stop_on_syscall(
         &self,
         ctx: &Context,

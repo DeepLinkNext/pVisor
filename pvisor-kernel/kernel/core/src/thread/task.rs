@@ -15,7 +15,7 @@ use crate::{
     cpu::LinuxAbi,
     prelude::*,
     process::{
-        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
+        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal},
         signal::{HandlePendingSignal, PauseReason, handle_pending_signal},
     },
     syscall::handle_syscall,
@@ -87,11 +87,11 @@ pub(crate) fn user_task_options(
                     ctx.thread_local
                         .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
 
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
-                    if !matches!(res, PtraceStopResult::Interrupted) {
+                    if !ctx.posix_thread.syscall_stop_interrupted(&ctx, user_ctx) {
                         handle_syscall(&ctx, user_ctx);
 
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
+                        // A tracer can attach while the syscall is blocked.
+                        ctx.posix_thread.syscall_stop_interrupted(&ctx, user_ctx);
                     }
                 }
                 ReturnReason::KernelEvent => {
