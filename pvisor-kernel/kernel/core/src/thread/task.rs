@@ -55,8 +55,11 @@ pub(crate) fn user_task_options(
             let _ = current_userspace!().write_val(child_tid_ptr, &current_posix_thread.tid());
         }
 
+        // A cached waker owns the task, so keep it on the entry stack, not in Task.
+        let futex_wait = Default::default();
         let ctx = Context {
             process: current_process,
+            futex_wait: &futex_wait,
             thread_local: current_thread_local,
             posix_thread: current_posix_thread,
             thread: current_thread.as_ref(),

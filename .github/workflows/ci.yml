@@ -483,6 +483,8 @@ jobs:
           for source, cpus, args, marker in (
               ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
               ("set_tid_address", "2", [], b"SET_TID_ADDRESS_OK"),
+              ("sync_priority", "1", [], b"SYNC_PRIORITY_OK"),
+              ("sync_priority", "4", [], b"SYNC_PRIORITY_OK"),
               ("clone3_contract", "2", [], b"CLONE3_CONTRACT_OK"),
               ("fd_publication", "2", [], b"FD_PUBLICATION_OK"),
               ("fork_cow", "4", [], b"FORK_COW_OK"),

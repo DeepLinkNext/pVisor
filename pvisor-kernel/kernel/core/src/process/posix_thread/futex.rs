@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use int_to_c_enum::TryFromInt;
 use ostd::{
@@ -11,7 +14,6 @@ use smallvec::SmallVec;
 use spin::Once;
 
 use crate::{
-    context::current_userspace,
     prelude::*,
     process::VmarSnapshot,
     time::wait::ManagedTimeout,
@@ -80,11 +82,11 @@ pub(crate) fn futex_wait_bitset(
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, bitset, &user_space, visibility)?;
     let (index, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let (waiter, waker) = Waiter::new_pair();
-    let registration = Arc::new(Registration {
-        bucket: AtomicUsize::new(index),
-        waker,
-    });
+    let (waiter, registration) = if timeout.is_none() {
+        ctx.futex_wait.prepare(index)
+    } else {
+        Registration::new_pair(index)
+    };
 
     let (mut futex_bucket, val) = loop {
         // Lock the futex bucket first to avoid race conditions.
@@ -112,6 +114,10 @@ pub(crate) fn futex_wait_bitset(
     };
 
     if val != futex_val.cast_unsigned() {
+        drop(futex_bucket);
+        if timeout.is_none() {
+            ctx.futex_wait.0.set(Some((waiter, registration)));
+        }
         return_errno_with_message!(
             Errno::EAGAIN,
             "the futex word does not contain the expected value"
@@ -126,7 +132,20 @@ pub(crate) fn futex_wait_bitset(
     // Release the lock.
     drop(futex_bucket);
 
-    let result = waiter.pause_timeout(&timeout.into());
+    let result = if let Some(timeout) = timeout {
+        // Timer callbacks may retain the waker after cancellation. Never cache timed waits.
+        waiter.pause_timeout(&timeout.into())
+    } else {
+        // A signal or a previous notification is not proof of a claim on this wait.
+        let result = waiter.pause_until(|| {
+            (registration.bucket.load(Ordering::Acquire) == Registration::CLAIMED).then_some(())
+        });
+        if result.is_ok() {
+            ctx.futex_wait.0.set(Some((waiter, registration)));
+            return Ok(());
+        }
+        result
+    };
 
     // Removal under the current bucket lock decides the wake vs cancellation race.
     if !registration.cancel() {
@@ -146,8 +165,15 @@ pub(crate) fn futex_wake(
     futex_addr: Vaddr,
     max_count: usize,
     visibility: FutexVisibility,
+    user_space: &CurrentUserSpace<'_>,
 ) -> Result<usize> {
-    futex_wake_bitset(futex_addr, max_count, FUTEX_BITSET_MATCH_ANY, visibility)
+    futex_wake_bitset(
+        futex_addr,
+        max_count,
+        FUTEX_BITSET_MATCH_ANY,
+        visibility,
+        user_space,
+    )
 }
 
 pub(crate) fn futex_wake_bitset(
@@ -155,6 +181,7 @@ pub(crate) fn futex_wake_bitset(
     max_count: usize,
     bitset: FutexBitSet,
     visibility: FutexVisibility,
+    user_space: &CurrentUserSpace<'_>,
 ) -> Result<usize> {
     debug!(
         "futex_wake_bitset: addr = {:#x}, max_count = {}, bitset = {:#x}",
@@ -165,8 +192,16 @@ pub(crate) fn futex_wake_bitset(
         return_errno_with_message!(Errno::EINVAL, "at least one bit should be set");
     }
 
-    let futex_key = FutexKey::new(futex_addr, bitset, &current_userspace!(), visibility)?;
+    let futex_key = FutexKey::new(futex_addr, bitset, user_space, visibility)?;
     let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
+    if max_count == 1 {
+        let claimed = futex_bucket_ref.lock().claim_one(&futex_key);
+        if let Some(registration) = claimed {
+            registration.waker.wake_up();
+            return Ok(1);
+        }
+        return Ok(0);
+    }
     let mut wakes = WakeList::default();
     futex_bucket_ref
         .lock()
@@ -478,13 +513,18 @@ struct FutexBucket {
 }
 
 impl FutexBucket {
+    fn claim_one(&mut self, key: &FutexKey) -> Option<Arc<Registration>> {
+        let i = self.items.iter().position(|item| item.key.match_up(key))?;
+        Some(self.items.remove(i).unwrap().registration.claim())
+    }
+
     fn claim(&mut self, key: &FutexKey, mut count: usize, wakes: &mut WakeList) {
         if count == 0 {
             return;
         }
         if count == 1 {
-            if let Some(i) = self.items.iter().position(|item| item.key.match_up(key)) {
-                wakes.push(self.items.remove(i).unwrap().registration);
+            if let Some(claimed) = self.claim_one(key) {
+                wakes.0.push(claimed);
             }
             return;
         }
@@ -493,7 +533,7 @@ impl FutexBucket {
                 return true;
             }
             count -= 1;
-            wakes.push(item.registration.clone());
+            wakes.0.push(item.registration.clone().claim());
             false
         });
     }
@@ -510,8 +550,42 @@ struct Registration {
     waker: Arc<Waker>,
 }
 
+/// One reusable wait per user task. No futex address or mapping survives the call.
+#[derive(Default)]
+pub(crate) struct FutexWaitCache(Cell<Option<(Waiter, Arc<Registration>)>>);
+
+impl FutexWaitCache {
+    fn prepare(&self, index: usize) -> (Waiter, Arc<Registration>) {
+        // Claim precedes delivery outside the bucket lock. An in-flight wake still
+        // owns a registration and must never target the next generation.
+        if let Some((waiter, mut registration)) = self.0.take()
+            && let Some(slot) = Arc::get_mut(&mut registration)
+        {
+            *slot.bucket.get_mut() = index;
+            return (waiter, registration);
+        }
+        Registration::new_pair(index)
+    }
+}
+
 impl Registration {
     const CLAIMED: usize = usize::MAX;
+
+    fn claim(self: Arc<Self>) -> Arc<Self> {
+        self.bucket.store(Self::CLAIMED, Ordering::Release);
+        self
+    }
+
+    fn new_pair(index: usize) -> (Waiter, Arc<Self>) {
+        let (waiter, waker) = Waiter::new_pair();
+        (
+            waiter,
+            Arc::new(Self {
+                bucket: AtomicUsize::new(index),
+                waker,
+            }),
+        )
+    }
 
     fn cancel(self: &Arc<Self>) -> bool {
         loop {
@@ -539,13 +613,6 @@ impl Registration {
 struct WakeList(SmallVec<[Arc<Registration>; 2]>);
 
 impl WakeList {
-    fn push(&mut self, registration: Arc<Registration>) {
-        registration
-            .bucket
-            .store(Registration::CLAIMED, Ordering::Release);
-        self.0.push(registration);
-    }
-
     fn deliver(self) -> usize {
         let count = self.0.len();
         for registration in self.0 {

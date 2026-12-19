@@ -19,6 +19,44 @@
 static int words[4];
 static atomic_int entering;
 
+static atomic_int token;
+
+static void *yield_peer(void *unused) {
+    (void)unused;
+    for (int i = 1; i <= 128; i++) {
+        while (atomic_load(&token) != 2 * i - 1)
+            assert(sched_yield() == 0);
+        atomic_store(&token, 2 * i);
+        assert(sched_yield() == 0);
+    }
+    return NULL;
+}
+
+static void check_voluntary_yield(void) {
+    cpu_set_t saved, one;
+    assert(sched_getaffinity(0, sizeof(saved), &saved) == 0);
+    CPU_ZERO(&one);
+    int cpu = sched_getcpu();
+    assert(cpu >= 0 && cpu < CPU_SETSIZE);
+    CPU_SET(cpu, &one);
+    assert(sched_setaffinity(0, sizeof(one), &one) == 0);
+    pthread_t peer;
+    assert(pthread_create(&peer, NULL, yield_peer, NULL) == 0);
+    unsigned calls = 0;
+    for (int i = 1; i <= 128; i++) {
+        atomic_store(&token, 2 * i - 1);
+        while (atomic_load(&token) != 2 * i) {
+            assert(sched_yield() == 0);
+            if (i > 1)
+                ++calls;
+        }
+    }
+    assert(pthread_join(peer, NULL) == 0);
+    // Bound work rather than wall time: a guest may be descheduled by its host.
+    assert(calls < 128 * 16);
+    assert(sched_setaffinity(0, sizeof(saved), &saved) == 0);
+}
+
 static long futex(int *addr, int op, int val, long arg, int *other, unsigned bits) {
     return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, arg, other, bits);
 }
@@ -98,6 +136,48 @@ static void check_mixed(void) {
     assert(pthread_join(b, &result) == 0 && !result);
 }
 
+// Reuse one thread across claims, address changes, rejected waits and cancellation.
+static void *repeat_wait(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 128; ++i) {
+        int *addr = words + (i & 1);
+        assert(futex(addr, FUTEX_WAIT_BITSET, 0, 0, NULL, 1) == 0);
+        if (i % 16 == 15) {
+            struct timespec zero = {0};
+            assert(futex(addr, FUTEX_WAIT, 0, (long)&zero, NULL, 0) == -1);
+            assert(errno == ETIMEDOUT);
+            assert(futex(addr, FUTEX_WAIT, 1, 0, NULL, 0) == -1 && errno == EAGAIN);
+        }
+    }
+    assert(futex(words, FUTEX_WAIT, 0, 0, NULL, 0) == -1 && errno == EINTR);
+    assert(futex(words + 1, FUTEX_WAIT, 0, 0, NULL, 0) == 0);
+    return NULL;
+}
+
+static void check_repeat_wait(void) {
+    pthread_t waiter;
+    assert(pthread_create(&waiter, NULL, repeat_wait, NULL) == 0);
+    for (int i = 0; i < 130; ++i) {
+        long moved;
+        do {
+            moved = futex(words + (i & 1), FUTEX_REQUEUE, 0, 1, words + 2, 0);
+            assert(moved >= 0);
+            if (!moved)
+                sched_yield();
+        } while (!moved);
+        assert(moved == 1);
+        if (i == 128) {
+            assert(pthread_kill(waiter, SIGUSR1) == 0);
+        } else {
+            if (i < 128)
+                assert(futex(words + 2, FUTEX_WAKE_BITSET, 1, 0, NULL, 2) == 0);
+            assert(futex(words + 2, FUTEX_WAKE, 1, 0, NULL, 0) == 1);
+        }
+    }
+    assert(pthread_join(waiter, NULL) == 0);
+    assert(futex(words + 2, FUTEX_WAKE, 1, 0, NULL, 0) == 0);
+}
+
 struct scheduling {
     uint32_t size, policy;
     uint64_t flags;
@@ -158,6 +238,8 @@ int main(void) {
     check_requeue(EINTR);
     check_mixed();
     check_wake_op();
+    check_repeat_wait();
+    check_voluntary_yield();
     check_priority();
     puts("SYNC_PRIORITY_OK");
 }

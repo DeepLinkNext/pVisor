@@ -21,6 +21,7 @@ use crate::{
 };
 
 const WEIGHT_0: u64 = 1024;
+const IDLE_WEIGHT: u64 = 3;
 
 pub(crate) const fn nice_to_weight(nice: Nice) -> u64 {
     // Calculated by the formula below:
@@ -52,6 +53,9 @@ pub(crate) const fn nice_to_weight(nice: Nice) -> u64 {
                 }
             };
 
+            // Wake preemption compares weights instead of locking both policies.
+            assert!(ret[index] > IDLE_WEIGHT);
+            assert!(index == 0 || ret[index - 1] > ret[index]);
             index += 1;
             nice += 1;
         }
@@ -105,7 +109,7 @@ impl FairAttr {
     fn policy_weight(policy: SchedPolicy) -> u64 {
         match policy {
             // Linux WEIGHT_IDLEPRIO: changing nice must not boost SCHED_IDLE.
-            SchedPolicy::UserIdle(_) => 3,
+            SchedPolicy::UserIdle(_) => IDLE_WEIGHT,
             _ => nice_to_weight(policy.nice()),
         }
     }
@@ -131,6 +135,17 @@ impl FairAttr {
 
     fn weight(&self) -> u64 {
         self.weight.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn preempts(&self, current: &Self) -> bool {
+        self.weight() > current.weight()
+    }
+
+    pub(super) fn eligible_for_handoff(&self, current: &Self) -> bool {
+        let weight = self.weight();
+        weight != IDLE_WEIGHT
+            && weight == current.weight()
+            && self.vruntime.load(Ordering::Relaxed) <= current.vruntime.load(Ordering::Relaxed)
     }
 }
 
@@ -301,14 +316,18 @@ impl SchedClassRq for FairClassRq {
             UpdateFlags::Tick | UpdateFlags::Yield | UpdateFlags::Wait => {
                 let weight = attr.fair.weight();
                 let vruntime = attr.fair.update_vruntime(rt.delta, weight);
-                let leftmost = self.entities.first_key_value();
-                self.min_vruntime = match leftmost {
-                    Some((&(leftmost, _), _)) => vruntime.min(leftmost),
-                    None => vruntime,
-                };
-                if leftmost.is_none() {
+                let Some((&(leftmost, _), _)) = self.entities.first_key_value() else {
+                    self.min_vruntime = vruntime;
                     return false;
+                };
+                if flags == UpdateFlags::Yield {
+                    // Requeue behind the first peer, not ahead of it: a newly
+                    // spawned peer could otherwise be preempted before user return.
+                    attr.fair.vruntime.fetch_max(leftmost, Ordering::Relaxed);
+                    self.min_vruntime = leftmost;
+                    return true;
                 }
+                self.min_vruntime = vruntime.min(leftmost);
 
                 matches!(flags, UpdateFlags::Wait)
                     || rt.period_delta > self.time_slice(self.period(), weight)
@@ -325,6 +344,54 @@ mod tests {
 
     use super::*;
     use crate::thread::kernel_thread::ThreadOptions;
+
+    #[ktest]
+    fn fair_wakeup_matches_policy_order_including_user_idle() {
+        let policies = || {
+            (NiceValue::MIN.get()..=NiceValue::MAX.get()).flat_map(|value| {
+                let nice = Nice::try_from(value).unwrap();
+                [SchedPolicy::Fair(nice), SchedPolicy::UserIdle(nice)]
+            })
+        };
+        for incoming in policies() {
+            for running in policies() {
+                assert_eq!(
+                    FairAttr::new(incoming).preempts(&FairAttr::new(running)),
+                    incoming.preempts(running)
+                );
+            }
+        }
+    }
+
+    #[ktest]
+    fn handoff_requires_equal_non_idle_weight_and_no_runtime_debt() {
+        let peer = FairAttr::new(SchedPolicy::default());
+        let running = FairAttr::new(SchedPolicy::default());
+        assert!(peer.eligible_for_handoff(&running));
+        peer.vruntime.store(1, Ordering::Relaxed);
+        assert!(!peer.eligible_for_handoff(&running));
+        running.vruntime.store(2, Ordering::Relaxed);
+        assert!(peer.eligible_for_handoff(&running));
+        peer.update(SchedPolicy::Fair(Nice::MAX));
+        assert!(!peer.eligible_for_handoff(&running));
+        peer.update(SchedPolicy::UserIdle(Nice::MIN));
+        running.update(SchedPolicy::UserIdle(Nice::MAX));
+        assert!(!peer.eligible_for_handoff(&running));
+    }
+
+    #[ktest]
+    fn yield_does_not_leave_a_spawned_peer_behind() {
+        let mut rq = FairClassRq::new(CpuId::bsp());
+        let running = SchedAttr::new(SchedPolicy::default());
+        let rt = CurrentRuntime::new();
+        assert!(!rq.update_current(&rt, &running, UpdateFlags::Yield));
+        rq.enqueue(ThreadOptions::new(|| {}).build(), Some(EnqueueFlags::Spawn));
+        let (&(first, _), _) = rq.entities.first_key_value().unwrap();
+        assert!(!rq.update_current(&rt, &running, UpdateFlags::Tick));
+        assert!(rq.update_current(&rt, &running, UpdateFlags::Yield));
+        assert_eq!(running.fair.vruntime.load(Ordering::Relaxed), first);
+        assert_eq!(rq.min_vruntime, first);
+    }
 
     #[ktest]
     fn remove_equal_vruntime_without_disturbing_peers() {

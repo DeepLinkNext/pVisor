@@ -14,7 +14,7 @@ use crate::{
     prelude::*,
     process::{
         Process, VmarSnapshot,
-        posix_thread::{PosixThread, ThreadLocal},
+        posix_thread::{PosixThread, ThreadLocal, futex::FutexWaitCache},
     },
     thread::Thread,
     vm::vmar::{VMAR_CAP_ADDR, VMAR_LOWEST_ADDR, Vmar, VmarHandle},
@@ -25,6 +25,7 @@ use crate::{
 pub struct Context<'a> {
     pub process: Arc<Process>,
     pub(crate) thread_local: &'a ThreadLocal,
+    pub(crate) futex_wait: &'a FutexWaitCache,
     pub posix_thread: &'a PosixThread,
     pub(crate) thread: &'a Thread,
     pub task: &'a Task,

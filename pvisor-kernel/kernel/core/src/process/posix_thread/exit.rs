@@ -9,7 +9,6 @@ use super::{
     robust_list::wake_robust_futex,
 };
 use crate::{
-    context::current_userspace,
     prelude::*,
     process::{
         TermStatus,
@@ -149,10 +148,11 @@ fn wake_clear_ctid(thread_local: &ThreadLocal) {
         return;
     }
 
-    let _ = current_userspace!()
+    let user_space = CurrentUserSpace::new(thread_local);
+    let _ = user_space
         .write_val(clear_ctid, &0u32)
         .inspect_err(|err| debug!("exit: cannot clear the child TID: {:?}", err));
-    let _ = futex_wake(clear_ctid, 1, FutexVisibility::Shared)
+    let _ = futex_wake(clear_ctid, 1, FutexVisibility::Shared, &user_space)
         .inspect_err(|err| debug!("exit: cannot wake the futex on the child TID: {:?}", err));
 
     thread_local.clear_child_tid().set(0);

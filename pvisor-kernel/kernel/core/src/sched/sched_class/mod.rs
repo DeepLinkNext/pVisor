@@ -346,15 +346,19 @@ impl Scheduler for ClassScheduler {
         let mut rq = self.rqs[cpu.as_usize()].lock();
         task.cpu().set_anyway(cpu);
 
-        // Preempt if the new task has a higher priority.
+        // Placement pins the incoming policy; the runqueue lock pins the current
+        // task's class and weight. Inactive nice changes cannot affect either.
+        let kind = attr.policy_kind();
         let should_preempt = rq
             .current
             .as_ref()
             .is_none_or(|((_, rq_current_thread), _)| {
-                thread
-                    .sched_attr()
-                    .policy()
-                    .preempts(rq_current_thread.sched_attr().policy())
+                let current = rq_current_thread.sched_attr();
+                if kind == SchedPolicyKind::Fair && current.policy_kind() == SchedPolicyKind::Fair {
+                    attr.fair.preempts(&current.fair)
+                } else {
+                    attr.policy().preempts(current.policy())
+                }
             });
 
         thread.sched_attr().set_last_cpu(cpu);
@@ -362,7 +366,7 @@ impl Scheduler for ClassScheduler {
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled()
             && rq.fair.is_empty()
-            && thread.sched_attr().policy_kind() == SchedPolicyKind::Fair
+            && kind == SchedPolicyKind::Fair
             && rq.current.as_ref().is_some_and(|((_, current), _)| {
                 current.sched_attr().policy_kind() == SchedPolicyKind::Fair
             })
@@ -373,7 +377,16 @@ impl Scheduler for ClassScheduler {
         if let Some(lag) = lag {
             rq.fair.restore_lag(attr, lag);
         }
-        rq.enqueue_entity((task, thread.clone()), Some(flags));
+        // Only the first local contender can request an equal-priority handoff.
+        // Leave selection to the normal scheduler, including any intervening wake.
+        let should_preempt = should_preempt
+            || (flags == EnqueueFlags::Wake
+                && kind == SchedPolicyKind::Fair
+                && lag.is_none()
+                && cpu == CpuId::current_racy()
+                && attr.dispatch.load(Ordering::Acquire) == OFF_CPU
+                && rq.can_handoff_to(&thread));
+        rq.enqueue_task(task, kind, Some(flags));
         self.publish_load(cpu, &rq);
 
         #[cfg(target_arch = "x86_64")]
@@ -693,6 +706,22 @@ mod placement_tests {
 }
 
 impl PerCpuClassRqSet {
+    fn can_handoff_to(&self, peer: &Thread) -> bool {
+        if !self.fair.is_empty() || !self.real_time.is_empty() || !self.stop.is_empty() {
+            return false;
+        }
+        let Some(((_, current), _)) = &self.current else {
+            return false;
+        };
+        let attr = current.sched_attr();
+        attr.policy_kind() == SchedPolicyKind::Fair
+            && peer.sched_attr().fair.eligible_for_handoff(&attr.fair)
+            && peer
+                .as_posix_thread()
+                .zip(current.as_posix_thread())
+                .is_some_and(|(a, b)| a.weak_process().ptr_eq(b.weak_process()))
+    }
+
     fn remove(&mut self, attr: &SchedAttr) -> Option<SchedEntity> {
         let task = match attr.policy_kind() {
             SchedPolicyKind::Fair => self.fair.remove(attr),
@@ -742,7 +771,16 @@ impl PerCpuClassRqSet {
     }
 
     fn enqueue_entity(&mut self, (task, thread): SchedEntity, flags: Option<EnqueueFlags>) {
-        match thread.sched_attr().policy_kind() {
+        self.enqueue_task(task, thread.sched_attr().policy_kind(), flags);
+    }
+
+    fn enqueue_task(
+        &mut self,
+        task: Arc<Task>,
+        kind: SchedPolicyKind,
+        flags: Option<EnqueueFlags>,
+    ) {
+        match kind {
             SchedPolicyKind::Stop => self.stop.enqueue(task, flags),
             SchedPolicyKind::RealTime => self.real_time.enqueue(task, flags),
             SchedPolicyKind::Fair => self.fair.enqueue(task, flags),

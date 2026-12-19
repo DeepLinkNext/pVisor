@@ -96,11 +96,17 @@ pub(super) fn sys_futex(
         }
         FutexOp::FUTEX_WAKE => {
             let max_count = futex_val_to_max_count(futex_val);
-            futex_wake(futex_addr as _, max_count, visibility)
+            futex_wake(futex_addr as _, max_count, visibility, &ctx.user_space())
         }
         FutexOp::FUTEX_WAKE_BITSET => {
             let max_count = futex_val_to_max_count(futex_val);
-            futex_wake_bitset(futex_addr as _, max_count, bitset as _, visibility)
+            futex_wake_bitset(
+                futex_addr as _,
+                max_count,
+                bitset as _,
+                visibility,
+                &ctx.user_space(),
+            )
         }
         FutexOp::FUTEX_REQUEUE => {
             // Unlike WAKE, REQUEUE permits moving waiters without waking any.
