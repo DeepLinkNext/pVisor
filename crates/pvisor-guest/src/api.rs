@@ -258,11 +258,19 @@ pub struct SidecarProcess {
     pub log: PathBuf,
 }
 
+/// First byte the guest port relay writes on each accepted bridge connection
+/// after its guest loopback TCP connection succeeds and before forwarding
+/// application bytes. The host relay consumes this byte to distinguish a
+/// ready guest listener from a connection accepted before guest boot.
+pub const BRIDGE_READY_BYTE: u8 = 1;
+
 /// Relay one host connection end to end: listen on the guest AF_VSOCK
 /// `vsock_port` (the host executor tunnels a unix socket into it) and
 /// forward every accepted connection to guest `127.0.0.1:tcp_port`, where
-/// the bridged service listens. The relay is advisory: a failed listener or
-/// connection is reported on the console and never affects the workload.
+/// the bridged service listens. Each accepted connection waits up to five
+/// seconds for that guest listener to come up, then writes
+/// [`BRIDGE_READY_BYTE`] before relaying data; the relay stays advisory and
+/// never affects the workload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortBridge {
@@ -388,7 +396,8 @@ pub enum Request {
     /// Report guest TCP listeners reachable through `Connect`: unique ports
     /// bound to wildcard or loopback addresses (other local addresses cannot
     /// be dialed through the 127.0.0.1 relay). Reply is `Value` carrying a
-    /// sorted port array. Observation only; no guest state changes.
+    /// sorted port array. Observation only; no guest state changes. Repeated
+    /// `Listeners` requests may reuse the same control connection.
     Listeners {},
     /// Cooperatively inspect or trim a registered child's allocator.
     /// Requires ProcessConfig::allocator_reclaim at launch. Only host-CID peers

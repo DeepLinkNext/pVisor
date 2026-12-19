@@ -1087,6 +1087,7 @@ pub(crate) fn vm_ram_dedup_enabled(annotations: &HashMap<String, String>) -> boo
 }
 
 /// Build the same launch contract used by pVisor's VM executor.
+#[cfg(any(feature = "vm", test))]
 pub(crate) fn validate_vm_process(
     process: &oci_spec::runtime::Process,
     _exec: bool,
@@ -1584,9 +1585,7 @@ pub(crate) fn build_plan(
     let disposition = ExecutionDisposition::resolve(spec)?;
     validate_spec_constraints(spec, disposition)?;
     let process = spec.process().as_ref().ok_or(PlanError::MissingProcess)?;
-    if disposition.has_guest_contract() {
-        validate_vm_process(process, false)?;
-    }
+    // process_plan_from applies the VM/host process constraints before parsing.
     let process_plan = process_plan_from(process, disposition.has_guest_contract())?;
 
     // `plan_vm_shape` (the only mutator) is vm-gated.

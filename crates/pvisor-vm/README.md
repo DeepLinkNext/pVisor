@@ -425,6 +425,11 @@ mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=r
   crates/pvisor-vm/src/probes/whp_guest.rs -o whp-guest
 ```
 
+`VmConfiguration::on_exit` 注册正常 guest 退出前的单次回调。回调在设备退出
+observer 之后、runner 以 workload 退出码结束进程之前，在 VMM 事件循环线程执行；
+调用方必须保证它及时返回且不回调 VM，panic 会被记录并隔离。建立失败或异常终止
+不会执行回调；重复注册返回 `AlreadyExists` 且保留首个回调。
+
 ## 必须遵守的 API 边界
 
 1. **唯一对外入口是 `pvisor_vm::api`。** `lib.rs` 只公开 `api`；其他模块属于私有实现，不允许其他 crate 直接访问，也不通过另一个公开模块绕过这个边界。
@@ -1725,8 +1730,10 @@ INTERRUPT 当前不执行实际取消，独立队列不表示阻塞 syscall 可�
 2 ms 是耗时启发式，不证明宿主线程处于内核阻塞状态。
 
 只有一个已初始化的普通队列时，控制线程只等待 stop。存在多个普通队列时，
-首个重操作通知控制线程，后续通知合并；每 2 ms 检查仍在执行的重操作和
-真实 ring backlog，重操作清空后恢复无限期等待。有积压才唤醒一个已初始化
+首个重操作通知控制线程，后续通知合并。控制线程每 2 ms 检查仍在执行
+的重操作和真实 ring backlog。每次重操作开始时将检查窗口延长至该次开始后
+192 ms，使用单调时钟计时。到期时若仍有重操作则继续检查，否则恢复无限期等待。
+普通元数据操作不会启动或延长窗口。有积压才唤醒一个已初始化
 的空闲 thief，不消费或转发普通 kick。队列线程空闲时无限期等待。认领时在
 ring 锁内重新检查当前执行时长，拒绝过期救援提示。认领和 used-ring
 发布使用队列短锁，I/O 在锁外执行；已执行请求不迁移，完成回写原队列。
@@ -2381,6 +2388,10 @@ tombstones, but release their host socket immediately after removing its polling
 registration. Descriptor-number reuse cannot delete another connection's poll
 entry. Late credits/responses cannot reactivate a retired socket. Half-close
 still retains the socket until terminal release, so pending responses can drain.
+For host-initiated connections, host EOF can remove the last polling interest.
+Once the guest has shut down both directions and the write queue is empty,
+the proxy sends RST and retires without waiting for another poll event or
+the guest's close timer.
 High request churn therefore does not retain one open fd per completed request
 for the tombstone interval; process descriptor limits are unchanged.
 

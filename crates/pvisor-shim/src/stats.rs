@@ -1,6 +1,5 @@
 //! cgroup v2 metrics for the containerd task and sandbox stats RPCs.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -32,17 +31,19 @@ pub(crate) fn collect(dir: &Path) -> Result<Metrics> {
         recognised = true;
     }
 
-    if let Some(cpu) = read_kv_file(dir, "cpu.stat")? {
-        let mut stat = CPUStat::new();
-        stat.usage_usec = cpu.get("usage_usec").copied().unwrap_or(0);
-        stat.user_usec = cpu.get("user_usec").copied().unwrap_or(0);
-        stat.system_usec = cpu.get("system_usec").copied().unwrap_or(0);
-        stat.nr_periods = cpu.get("nr_periods").copied().unwrap_or(0);
-        stat.nr_throttled = cpu.get("nr_throttled").copied().unwrap_or(0);
-        stat.throttled_usec = cpu.get("throttled_usec").copied().unwrap_or(0);
-        stat.nr_bursts = cpu.get("nr_bursts").copied().unwrap_or(0);
-        stat.burst_usec = cpu.get("burst_usec").copied().unwrap_or(0);
-        metrics.cpu = MessageField::some(stat);
+    let mut cpu = CPUStat::new();
+    if read_kv_file(dir, "cpu.stat", |key, value| match key {
+        "usage_usec" => cpu.usage_usec = value,
+        "user_usec" => cpu.user_usec = value,
+        "system_usec" => cpu.system_usec = value,
+        "nr_periods" => cpu.nr_periods = value,
+        "nr_throttled" => cpu.nr_throttled = value,
+        "throttled_usec" => cpu.throttled_usec = value,
+        "nr_bursts" => cpu.nr_bursts = value,
+        "burst_usec" => cpu.burst_usec = value,
+        _ => {}
+    })? {
+        metrics.cpu = MessageField::some(cpu);
         recognised = true;
     }
 
@@ -52,36 +53,37 @@ pub(crate) fn collect(dir: &Path) -> Result<Metrics> {
     let swap_limit = read_limit(dir, "memory.swap.max")?;
     let max_usage = read_limit(dir, "memory.peak")?;
     let swap_max_usage = read_limit(dir, "memory.swap.peak")?;
-    let memory_stat = read_kv_file(dir, "memory.stat")?;
+    let mut memory_stat = MemoryStat::new();
+    let memory_stat_present = read_kv_file(dir, "memory.stat", |key, value| {
+        update_memory_stat(&mut memory_stat, key, value);
+    })?;
     if usage.is_some()
         || limit.is_some()
         || swap_usage.is_some()
         || swap_limit.is_some()
-        || memory_stat.is_some()
+        || memory_stat_present
     {
-        let mut stat = MemoryStat::new();
-        stat.usage = usage.unwrap_or(0);
-        stat.usage_limit = limit.unwrap_or(0);
-        stat.swap_usage = swap_usage.unwrap_or(0);
-        stat.swap_limit = swap_limit.unwrap_or(0);
-        stat.max_usage = max_usage.unwrap_or(0);
-        stat.swap_max_usage = swap_max_usage.unwrap_or(0);
-        if let Some(values) = memory_stat.as_ref() {
-            fill_memory_stat(&mut stat, values);
-        }
-        metrics.memory = MessageField::some(stat);
+        memory_stat.usage = usage.unwrap_or(0);
+        memory_stat.usage_limit = limit.unwrap_or(0);
+        memory_stat.swap_usage = swap_usage.unwrap_or(0);
+        memory_stat.swap_limit = swap_limit.unwrap_or(0);
+        memory_stat.max_usage = max_usage.unwrap_or(0);
+        memory_stat.swap_max_usage = swap_max_usage.unwrap_or(0);
+        metrics.memory = MessageField::some(memory_stat);
         recognised = true;
     }
 
-    if let Some(events) = read_kv_file(dir, "memory.events")? {
-        let mut stat = MemoryEvents::new();
-        stat.low = events.get("low").copied().unwrap_or(0);
-        stat.high = events.get("high").copied().unwrap_or(0);
-        stat.max = events.get("max").copied().unwrap_or(0);
-        stat.oom = events.get("oom").copied().unwrap_or(0);
-        stat.oom_kill = events.get("oom_kill").copied().unwrap_or(0);
-        stat.oom_group_kill = events.get("oom_group_kill").copied().unwrap_or(0);
-        metrics.memory_events = MessageField::some(stat);
+    let mut events = MemoryEvents::new();
+    if read_kv_file(dir, "memory.events", |key, value| match key {
+        "low" => events.low = value,
+        "high" => events.high = value,
+        "max" => events.max = value,
+        "oom" => events.oom = value,
+        "oom_kill" => events.oom_kill = value,
+        "oom_group_kill" => events.oom_group_kill = value,
+        _ => {}
+    })? {
+        metrics.memory_events = MessageField::some(events);
         recognised = true;
     }
 
@@ -103,39 +105,41 @@ pub(crate) fn encode(metrics: &Metrics) -> Result<Any> {
     Ok(any)
 }
 
-fn fill_memory_stat(stat: &mut MemoryStat, values: &HashMap<String, u64>) {
-    let get = |name: &str| values.get(name).copied().unwrap_or(0);
-    stat.anon = get("anon");
-    stat.file = get("file");
-    stat.kernel_stack = get("kernel_stack");
-    stat.slab = get("slab");
-    stat.sock = get("sock");
-    stat.shmem = get("shmem");
-    stat.file_mapped = get("file_mapped");
-    stat.file_dirty = get("file_dirty");
-    stat.file_writeback = get("file_writeback");
-    stat.anon_thp = get("anon_thp");
-    stat.inactive_anon = get("inactive_anon");
-    stat.active_anon = get("active_anon");
-    stat.inactive_file = get("inactive_file");
-    stat.active_file = get("active_file");
-    stat.unevictable = get("unevictable");
-    stat.slab_reclaimable = get("slab_reclaimable");
-    stat.slab_unreclaimable = get("slab_unreclaimable");
-    stat.pgfault = get("pgfault");
-    stat.pgmajfault = get("pgmajfault");
-    stat.workingset_refault = get("workingset_refault");
-    stat.workingset_activate = get("workingset_activate");
-    stat.workingset_nodereclaim = get("workingset_nodereclaim");
-    stat.pgrefill = get("pgrefill");
-    stat.pgscan = get("pgscan");
-    stat.pgsteal = get("pgsteal");
-    stat.pgactivate = get("pgactivate");
-    stat.pgdeactivate = get("pgdeactivate");
-    stat.pglazyfree = get("pglazyfree");
-    stat.pglazyfreed = get("pglazyfreed");
-    stat.thp_fault_alloc = get("thp_fault_alloc");
-    stat.thp_collapse_alloc = get("thp_collapse_alloc");
+fn update_memory_stat(stat: &mut MemoryStat, key: &str, value: u64) {
+    match key {
+        "anon" => stat.anon = value,
+        "file" => stat.file = value,
+        "kernel_stack" => stat.kernel_stack = value,
+        "slab" => stat.slab = value,
+        "sock" => stat.sock = value,
+        "shmem" => stat.shmem = value,
+        "file_mapped" => stat.file_mapped = value,
+        "file_dirty" => stat.file_dirty = value,
+        "file_writeback" => stat.file_writeback = value,
+        "anon_thp" => stat.anon_thp = value,
+        "inactive_anon" => stat.inactive_anon = value,
+        "active_anon" => stat.active_anon = value,
+        "inactive_file" => stat.inactive_file = value,
+        "active_file" => stat.active_file = value,
+        "unevictable" => stat.unevictable = value,
+        "slab_reclaimable" => stat.slab_reclaimable = value,
+        "slab_unreclaimable" => stat.slab_unreclaimable = value,
+        "pgfault" => stat.pgfault = value,
+        "pgmajfault" => stat.pgmajfault = value,
+        "workingset_refault" => stat.workingset_refault = value,
+        "workingset_activate" => stat.workingset_activate = value,
+        "workingset_nodereclaim" => stat.workingset_nodereclaim = value,
+        "pgrefill" => stat.pgrefill = value,
+        "pgscan" => stat.pgscan = value,
+        "pgsteal" => stat.pgsteal = value,
+        "pgactivate" => stat.pgactivate = value,
+        "pgdeactivate" => stat.pgdeactivate = value,
+        "pglazyfree" => stat.pglazyfree = value,
+        "pglazyfreed" => stat.pglazyfreed = value,
+        "thp_fault_alloc" => stat.thp_fault_alloc = value,
+        "thp_collapse_alloc" => stat.thp_collapse_alloc = value,
+        _ => {}
+    }
 }
 
 /// Read one scalar cgroup file. `max` is the kernel's unlimited sentinel and
@@ -155,22 +159,21 @@ fn parse_limit(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-fn read_kv_file(dir: &Path, name: &str) -> Result<Option<HashMap<String, u64>>> {
+fn read_kv_file(dir: &Path, name: &str, mut visit: impl FnMut(&str, u64)) -> Result<bool> {
     match fs::read_to_string(dir.join(name)) {
-        Ok(contents) => Ok(Some(parse_kv(&contents))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(contents) => {
+            for line in contents.lines() {
+                if let Some((key, value)) = line.split_once(' ')
+                    && let Ok(value) = value.trim().parse::<u64>()
+                {
+                    visit(key, value);
+                }
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("read {}", dir.join(name).display())),
     }
-}
-
-fn parse_kv(contents: &str) -> HashMap<String, u64> {
-    contents
-        .lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            Some((key.to_string(), value.trim().parse().ok()?))
-        })
-        .collect()
 }
 
 #[cfg(test)]

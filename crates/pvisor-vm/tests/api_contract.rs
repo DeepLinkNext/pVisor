@@ -524,3 +524,15 @@ fn compact_ram_zero_extents_preserve_topology_and_private_writes() {
         assert!(restore.map_ram(&ranges).is_err());
     }
 }
+
+#[test]
+fn exit_callback_registration_is_single_and_does_not_replace() {
+    use std::io::ErrorKind;
+
+    let mut builder = VmBuilder::new(1, 128).unwrap();
+    builder.on_exit(Box::new(|| {})).unwrap();
+    assert_eq!(
+        builder.on_exit(Box::new(|| {})).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+}

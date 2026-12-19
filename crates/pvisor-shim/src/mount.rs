@@ -124,6 +124,53 @@ mod linux {
         .context("mark mount tree private")
     }
 
+    /// Detach host-wide per-Pod netns bind mounts inherited by a private mount
+    /// namespace, keeping the runner's own network namespace path when set.
+    /// Retaining the inherited entries makes mount memory grow with Pod count
+    /// times the current mount table size.
+    #[cfg(feature = "vm")]
+    pub(crate) fn detach_inherited_netns_mounts(keep: Option<&Path>) -> usize {
+        let keep = keep.and_then(|path| fs::canonicalize(path).ok());
+        let keep_in_netns = keep.as_deref().is_some_and(|path| {
+            path.starts_with("/run/netns/") || path.starts_with("/var/run/netns/")
+        });
+        let mut detached = 0;
+        // Mounts can be stacked under the /run/netns bind mount; detach the
+        // directory mount and child entries until the namespace is clean.
+        for _ in 0..8 {
+            let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+                break;
+            };
+            let mut progress = 0;
+            for line in mountinfo.lines() {
+                let Some(mountpoint) = line.split_whitespace().nth(4) else {
+                    continue;
+                };
+                let directory_mount = mountpoint == "/run/netns" || mountpoint == "/var/run/netns";
+                let child_mount = mountpoint.starts_with("/run/netns/")
+                    || mountpoint.starts_with("/var/run/netns/");
+                if !directory_mount && !child_mount {
+                    continue;
+                }
+                if directory_mount && keep_in_netns {
+                    continue;
+                }
+                let path = Path::new(mountpoint);
+                if keep.as_deref().is_some_and(|keep| keep == path) {
+                    continue;
+                }
+                if unsafe { libc::umount2(cstr(path).as_ptr(), libc::MNT_DETACH) } == 0 {
+                    progress += 1;
+                }
+            }
+            detached += progress;
+            if progress == 0 {
+                break;
+            }
+        }
+        detached
+    }
+
     fn apply_one(mount_plan: &MountPlan, rootfs: &Path) -> Result<()> {
         let target = rootfs.join(mount_plan.destination.strip_prefix("/")?);
         let parsed = super::parse_mount_options(&mount_plan.options);
@@ -468,13 +515,13 @@ mod linux {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "vm"))]
-pub(crate) use linux::bind_file;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     apply_masked_paths, apply_mounts, apply_readonly_paths, apply_sysctls,
     ensure_minimal_dev_nodes, make_mounts_private, mount_proc, pivot_root, remount_root_readonly,
 };
+#[cfg(all(target_os = "linux", feature = "vm"))]
+pub(crate) use linux::{bind_file, detach_inherited_netns_mounts};
 
 #[cfg(test)]
 mod tests {

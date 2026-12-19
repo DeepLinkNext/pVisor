@@ -1473,6 +1473,17 @@ The merged root and upper remain writable. Prefix FUSE views, temporary build
 trees and ordinary Image Pack projections are not treated as physically immutable.
 Keep the private Docker store out of out-of-band writers for the VM lifetime.
 
+Live fork writes and syncs each child's temporary starting record before
+taking the catalog lock. Under the lock it rechecks the parent generation,
+state and child names, publishes each record without replacing an existing
+record, and syncs the child directories.
+
+During live fork restore, the owner checks guest readiness and the caller
+probes the generation's ready marker every 2 ms for the first 160 ms of
+their respective waits, then every 20 ms. The caller rechecks the full
+record and completion receipt when it sees the marker or after 20 ms.
+The startup deadline is unchanged.
+
 By default, each OCI start waits up to 30 seconds for its generation to become
 ready. For a same-host rollout, set `PVISOR_OCI_START_DEADLINE_NS` to an
 absolute host `CLOCK_MONOTONIC` timestamp in nanoseconds. Compute it once at

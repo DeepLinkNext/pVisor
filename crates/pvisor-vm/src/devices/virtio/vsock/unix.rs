@@ -47,6 +47,7 @@ pub struct UnixProxy {
     rx_cnt: Wrapping<u32>,
     pending_tx: VecDeque<u8>,
     finish_write: bool,
+    guest_read_closed: bool,
     peer_eof: bool,
     awaiting_direct_ack: bool,
     direct_control_only: bool,
@@ -127,6 +128,7 @@ impl UnixProxy {
             rx_cnt: Wrapping(0),
             pending_tx: VecDeque::new(),
             finish_write: false,
+            guest_read_closed: false,
             peer_eof: false,
             awaiting_direct_ack: local_port == defs::DIRECT_INET_PORT,
             direct_control_only: local_port == defs::DIRECT_INET_PORT && direct_ring_configured(),
@@ -171,6 +173,7 @@ impl UnixProxy {
             path: Default::default(),
             pending_tx: VecDeque::new(),
             finish_write: false,
+            guest_read_closed: false,
             peer_eof: false,
             awaiting_direct_ack: false,
             direct_control_only: peer_port == defs::DIRECT_INET_PORT && direct_ring_configured(),
@@ -230,6 +233,45 @@ impl UnixProxy {
             push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
             update.signal_queue = true;
         }
+    }
+
+    fn shutdown_flags(&mut self, flags: u32) -> ProxyUpdate {
+        if self.fd.is_none() {
+            return ProxyUpdate::default();
+        }
+        let recv_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+        let send_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+
+        if recv_off && !self.guest_read_closed {
+            self.guest_read_closed = true;
+            if let Err(e) = shutdown(self.as_raw_fd(), Shutdown::Read) {
+                warn!("error shutting down socket read: {e}");
+            }
+        }
+        if send_off && !self.finish_write {
+            self.finish_write = true;
+            if self.pending_tx.is_empty() {
+                if let Err(e) = shutdown(self.as_raw_fd(), Shutdown::Write) {
+                    warn!("error shutting down socket write: {e}");
+                }
+            }
+        }
+        self.finish_reverse_close().unwrap_or_default()
+    }
+
+    // After host EOF there may be no remaining epoll interest. A guest
+    // closing both halves still needs a reset, even without another HUP.
+    fn finish_reverse_close(&mut self) -> Option<ProxyUpdate> {
+        if self.path.as_os_str().is_empty()
+            && self.peer_eof
+            && self.guest_read_closed
+            && self.finish_write
+            && self.pending_tx.is_empty()
+            && self.fd.is_some()
+        {
+            return Some(self.reset_connection());
+        }
+        None
     }
 
     fn reset_connection(&mut self) -> ProxyUpdate {
@@ -612,26 +654,8 @@ impl Proxy for UnixProxy {
         todo!();
     }
 
-    fn shutdown(&mut self, pkt: &VsockPacket) {
-        if self.fd.is_none() {
-            return;
-        }
-        let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
-        let send_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
-
-        if recv_off {
-            if let Err(e) = shutdown(self.as_raw_fd(), Shutdown::Read) {
-                warn!("error shutting down socket read: {e}");
-            }
-        }
-        if send_off && !self.finish_write {
-            self.finish_write = true;
-            if self.pending_tx.is_empty() {
-                if let Err(e) = shutdown(self.as_raw_fd(), Shutdown::Write) {
-                    warn!("error shutting down socket write: {e}");
-                }
-            }
-        }
+    fn shutdown(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
+        self.shutdown_flags(pkt.flags())
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -755,6 +779,9 @@ impl Proxy for UnixProxy {
             }
         }
 
+        if let Some(closed) = self.finish_reverse_close() {
+            return closed;
+        }
         let interest = self.io_interest();
         if previous_interest != interest {
             update.polling = Some((self.id, self.as_raw_fd(), interest));
@@ -904,6 +931,48 @@ mod tests {
         let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
         proxy.status = ProxyStatus::Connected;
         proxy
+    }
+
+    #[rstest::rstest]
+    #[case::receive_first(uapi::VSOCK_FLAGS_SHUTDOWN_RCV)]
+    #[case::send_first(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)]
+    fn reverse_eof_needs_both_shutdown_halves(#[case] first: u32) {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let mut proxy = connected_proxy(host);
+        proxy.peer_eof = true;
+        assert!(proxy.io_interest().is_empty());
+        let both = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+        assert!(!proxy.shutdown_flags(first).signal_queue);
+        assert!(proxy.fd.is_some());
+        let closed = proxy.shutdown_flags(both ^ first);
+        assert!(closed.signal_queue);
+        assert!(matches!(closed.remove_proxy, ProxyRemoval::Deferred));
+        assert!(closed.retired_fd.is_some());
+        assert!(matches!(
+            proxy.rxq.lock().unwrap().pop(),
+            Some(MuxerRx::Reset { .. })
+        ));
+        assert!(!proxy.shutdown_flags(both).signal_queue);
+        assert!(proxy.rxq.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn reverse_shutdown_drains_pending_reply_before_reset() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut proxy = connected_proxy(host);
+        proxy.peer_eof = true;
+        proxy.pending_tx.extend(b"ready");
+        let both = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+        assert!(!proxy.shutdown_flags(both).signal_queue);
+        assert!(proxy.io_interest().contains(EventSet::OUT));
+        let closed = proxy.process_event(EventSet::OUT);
+        assert!(matches!(closed.remove_proxy, ProxyRemoval::Deferred));
+        assert!(proxy.fd.is_none());
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"ready");
     }
 
     #[rstest::rstest]

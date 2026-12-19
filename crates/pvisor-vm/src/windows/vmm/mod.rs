@@ -225,6 +225,7 @@ pub struct Vmm {
     vcpus_handles: Vec<VcpuHandle>,
     exit_evt: EventFd,
     exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
+    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     exit_code: Arc<AtomicI32>,
 
     // Guest VM devices.
@@ -461,11 +462,20 @@ impl Vmm {
         }
     }
 
+    pub(crate) fn set_exit_hook(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) {
+        self.exit_hook = Some(hook);
+    }
+
     /// Invokes exit observers and terminates the process.
     pub fn stop(&mut self, exit_code: i32) {
         info!("Vmm is stopping.");
 
         self.notify_exit_observers(exit_code);
+        if let Some(hook) = self.exit_hook.take() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+                error!("VM exit callback panicked");
+            }
+        }
 
         // Exit from Firecracker using the provided exit code. Safe because we're terminating
         // the process anyway.

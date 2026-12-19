@@ -178,7 +178,10 @@ absolute log path, NUL-free words, valid environment names) runs with the
 whole launch contract before any side effect. Consumers that omit the field
 keep their existing behavior; JSON serialization omits it when absent.
 `GuestConfig.bridges` optionally adds AF_VSOCK-to-guest-TCP relays (advisory:
-a failed listener is reported and never affects the workload), and
+each accepted connection retries the guest loopback connect for up to five
+seconds while an in-guest service starts, writes `BRIDGE_READY_BYTE` after
+the listener accepts, and only then relays data; a failed listener is reported
+and never affects the workload), and
 `GuestConfig.shares` lists extra virtio-fs mounts (read-only shares are
 host-enforced read-only passthrough — the host may keep updating the
 directory and guests observe those updates, unlike the physically immutable
@@ -283,7 +286,9 @@ frames support ping, main stdin attachment, process-group signals, exec,
 TCP tunnels to guest loopback services and `Listeners` observation, which
 reports the sorted unique TCP ports currently listening on wildcard or
 loopback addresses — the binds a `Connect` relay can dial — so a host
-supervisor can expose services without guest-side configuration. Exec inherits launch environment and
+supervisor can expose services without guest-side configuration. A control
+connection may repeat `Listeners` requests on the same stream; other request
+types are one-shot per connection. Exec inherits launch environment and
 working directory unless overridden, keeps stdout/stderr separate without a
 PTY, and reports 126/127 for execution errors. TTY mode combines output on the
 PTY and supports initial dimensions; tracked native execs support live resizing through the PID-fenced registry.

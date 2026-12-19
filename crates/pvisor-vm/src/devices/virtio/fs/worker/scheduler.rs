@@ -7,6 +7,7 @@ use std::sync::{Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const STEAL_DELAY: Duration = Duration::from_millis(2);
+const RESCUE_WINDOW: Duration = Duration::from_millis(192);
 
 struct Wake(EventFd);
 
@@ -61,7 +62,8 @@ struct Lane {
 #[derive(Default)]
 struct Rescue {
     wake: Wake,
-    armed: AtomicBool,
+    // Microseconds on the lane start clock. Zero means the next start must signal.
+    deadline: AtomicU64,
 }
 
 impl Rescue {
@@ -69,10 +71,28 @@ impl Rescue {
         (queues[REQ_INDEX..].iter().filter(|q| q.ready).count() > 1).then(Self::default)
     }
 
-    fn arm(&self) {
-        if !self.armed.swap(true, Ordering::AcqRel) {
+    fn arm(&self, started: u64) {
+        let until = started.saturating_add(RESCUE_WINDOW.as_micros() as u64);
+        if self.deadline.fetch_max(until, Ordering::AcqRel) == 0 {
             self.wake.signal();
         }
+    }
+
+    fn timeout(&self, now: u64, active: impl Fn() -> bool) -> i32 {
+        let deadline = self.deadline.load(Ordering::Acquire);
+        if now >= deadline && !active() {
+            // A newer deadline keeps polling alive. Starts after the clear signal the fd.
+            // Recheck for a delayed publisher whose timestamp did not advance the deadline.
+            if self
+                .deadline
+                .compare_exchange(deadline, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && !active()
+            {
+                return -1;
+            }
+        }
+        STEAL_DELAY.as_millis() as i32
     }
 }
 
@@ -113,23 +133,15 @@ impl InlineDispatch {
 }
 
 impl Runtime {
-    fn rescue_timeout(&self) -> i32 {
+    fn rescue_timeout(&self, now: u64) -> i32 {
         let Some(rescue) = &self.rescue else {
             return -1;
         };
-        let active = || {
+        rescue.timeout(now, || {
             self.lanes[REQ_INDEX..]
                 .iter()
                 .any(|lane| lane.started.load(Ordering::Acquire) != 0)
-        };
-        if !active() {
-            // Acquire starts coalesced before disarming; later starts signal the fd.
-            rescue.armed.swap(false, Ordering::AcqRel);
-            if !active() {
-                return -1;
-            }
-        }
-        STEAL_DELAY.as_millis() as i32
+        })
     }
 
     fn wake_thieves(&self, victim: usize) {
@@ -255,7 +267,7 @@ impl Runtime {
             drop(ring);
             if candidate {
                 if let Some(rescue) = &self.rescue {
-                    rescue.arm();
+                    rescue.arm(started);
                 }
             }
             return Some(Request {
@@ -572,7 +584,8 @@ pub(super) fn serve(
             }
             break;
         }
-        timeout = runtime.rescue_timeout();
+        let now = runtime.epoch.elapsed().as_micros() as u64 + 1;
+        timeout = runtime.rescue_timeout(now);
         if timeout < 0 {
             continue;
         }
@@ -584,7 +597,6 @@ pub(super) fn serve(
         {
             continue;
         }
-        let now = runtime.epoch.elapsed().as_micros() as u64 + 1;
         for (index, lane) in runtime.lanes.iter().enumerate().skip(REQ_INDEX) {
             let started = lane.started.load(Ordering::Acquire);
             if started != 0
@@ -984,23 +996,75 @@ mod tests {
             mem.clone(),
             vec![high.create_queue(), first.create_queue(), other],
         );
-        assert_eq!(rt.rescue_timeout(), -1);
+        assert_eq!(rt.rescue_timeout(0), -1);
         let request = rt.next(1, &mut 0).unwrap();
-        assert_eq!(rt.rescue_timeout(), if expected { 2 } else { -1 });
+        let started = rt.lanes[1].started.load(Ordering::Acquire);
+        let expires = started + RESCUE_WINDOW.as_micros() as u64;
+        assert_eq!(rt.rescue_timeout(started), if expected { 2 } else { -1 });
+        assert_eq!(rt.rescue_timeout(expires), if expected { 2 } else { -1 });
         if let Some(rescue) = &rt.rescue {
             assert_eq!(rescue.wake.0.read().is_ok(), expected);
             if expected {
-                rescue.arm();
+                rescue.arm(started);
                 assert!(rescue.wake.0.read().is_err());
             }
         }
         rt.lanes[1].started.store(0, Ordering::Release);
         rt.publish(request, 16);
-        assert_eq!(rt.rescue_timeout(), -1);
+        assert_eq!(rt.rescue_timeout(expires), -1);
         if let Some(rescue) = &rt.rescue {
-            rescue.arm();
+            rescue.arm(expires);
             assert!(rescue.wake.0.read().is_ok());
         }
+    }
+
+    #[rstest::rstest]
+    #[case::before(-1, 2)]
+    #[case::exact(0, -1)]
+    #[case::late(500_000, -1)]
+    fn rescue_window_uses_latest_start(#[case] offset: i64, #[case] expected: i32) {
+        let rescue = Rescue::default();
+        rescue.arm(1);
+        assert!(rescue.wake.0.read().is_ok());
+        rescue.arm(2001);
+        rescue.arm(1001);
+        assert!(rescue.wake.0.read().is_err());
+        let deadline = 2001 + RESCUE_WINDOW.as_micros() as u64;
+        assert_eq!(
+            rescue.timeout(deadline.checked_add_signed(offset).unwrap(), || false),
+            expected
+        );
+        rescue.arm(deadline + 1);
+        assert_eq!(rescue.wake.0.read().is_ok(), expected == -1);
+    }
+
+    #[rstest::rstest]
+    #[case::new_deadline(true)]
+    #[case::delayed_start(false)]
+    fn rescue_start_during_disarm(#[case] newer: bool) {
+        let rescue = Rescue::default();
+        let active = AtomicBool::new(false);
+        let expires = 2 + RESCUE_WINDOW.as_micros() as u64;
+        rescue.arm(2);
+        assert!(rescue.wake.0.read().is_ok());
+        let first = AtomicBool::new(true);
+        let timeout = rescue.timeout(expires, || {
+            let busy = active.load(Ordering::Acquire);
+            if first.swap(false, Ordering::Relaxed) {
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        active.store(true, Ordering::Release);
+                        rescue.arm(if newer { expires } else { 1 });
+                    });
+                });
+            }
+            busy
+        });
+        assert_eq!(timeout, 2);
+        assert!(rescue.wake.0.read().is_err());
+        assert_eq!(rescue.timeout(expires * 2, || false), -1);
+        rescue.arm(expires * 2);
+        assert!(rescue.wake.0.read().is_ok());
     }
 
     #[rstest::rstest]

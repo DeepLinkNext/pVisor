@@ -45,6 +45,7 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     idle_offload_minimum: std::time::Duration,
     guest_cmdline: Option<KernelCmdlineConfig>,
     vsock_ports: HashMap<u32, (PathBuf, bool)>,
+    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     backend: PhantomData<B>,
 }
 impl<B: Backend> Builder<B> {
@@ -75,6 +76,7 @@ impl<B: Backend> Builder<B> {
             idle_offload_minimum: std::time::Duration::from_secs(1),
             guest_cmdline: None,
             vsock_ports: HashMap::new(),
+            exit_hook: None,
             backend: PhantomData,
         })
     }
@@ -275,6 +277,20 @@ impl<B: Backend> Builder<B> {
                 },
             ),
         );
+        Ok(())
+    }
+
+    pub(crate) fn on_exit(
+        &mut self,
+        hook: Box<dyn FnOnce() + Send + 'static>,
+    ) -> io::Result<()> {
+        if self.exit_hook.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exit callback already registered",
+            ));
+        }
+        self.exit_hook = Some(hook);
         Ok(())
     }
     /// Explicit zero-feature vsock: no implicit host-network TSI fallback.
@@ -894,6 +910,11 @@ impl<B: Backend> Builder<B> {
         let vm = B::build(&self.resources, &mut events, None, sender).map_err(|e| {
             io::Error::other(format!("build {} {} VM: {e:?}", B::NAME, B::Arch::NAME))
         })?;
+        if let Some(hook) = self.exit_hook.take() {
+            vm.lock()
+                .map_err(|_| io::Error::other("VMM lock poisoned"))?
+                .set_exit_hook(hook);
+        }
         startup = startup.next("vm.ready_callback");
         let idle = vm.lock().unwrap().device_memory_gate().idle.clone();
         if self.guest_idle {

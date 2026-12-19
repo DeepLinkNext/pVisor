@@ -35,6 +35,7 @@ pub(crate) fn boot_vm(
     plan: &ContainerPlan,
     network: Option<std::os::unix::net::UnixStream>,
     stdio: Option<(i32, i32, i32)>,
+    on_exit: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> Result<i32> {
     let config = plan.vm_config();
 
@@ -265,6 +266,9 @@ pub(crate) fn boot_vm(
         // the runner's process stderr then stays free for VMM diagnostics
         // (the io.pvisor.vm.log file) without capturing workload stderr.
         vm.task_stdio(stdin, stdout, stderr)?;
+    }
+    if let Some(hook) = on_exit {
+        vm.on_exit(hook)?;
     }
     // KSM advice registers mergeable RAM; the shim does not configure the host scanner.
     // Advice failure is non-fatal.

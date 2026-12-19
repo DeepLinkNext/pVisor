@@ -126,6 +126,9 @@ impl VmConfiguration for VmBuilder {
     fn task_stdio(&mut self, stdin: i32, stdout: i32, stderr: i32) -> io::Result<()> {
         Err(unsupported("task_stdio"))
     }
+    fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+        self.inner.on_exit(hook)
+    }
     fn network_with_options(
         &mut self,
         stream: impl Into<NetworkStream>,
