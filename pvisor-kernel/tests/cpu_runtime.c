@@ -192,8 +192,11 @@ static uint64_t proc_cpu_ticks(void) {
 
 static uint64_t cgroup_cpu_usec(void) {
     FILE *stat = fopen("/sys/fs/cgroup/cpu.stat", "r");
-    uint64_t usage;
-    assert(stat && fscanf(stat, "usage_usec %" SCNu64, &usage) == 1 && fclose(stat) == 0);
+    uint64_t usage, user, system;
+    assert(stat && fscanf(stat, "usage_usec %" SCNu64 " user_usec %" SCNu64
+                          " system_usec %" SCNu64, &usage, &user, &system) == 3);
+    assert(fclose(stat) == 0);
+    assert(usage == user + system);
     return usage;
 }
 

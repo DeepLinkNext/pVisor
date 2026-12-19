@@ -13,7 +13,7 @@ use ostd::{
 
 use super::{TimerManager, clocks::ProfClock, cpu_time_stats::CpuTimeStatsManager};
 use crate::{
-    fs::cgroupfs::{CpuStatKind, charge_cpu_time},
+    fs::cgroupfs::charge_cpu_time,
     process::{Process, posix_thread::AsPosixThread},
     thread::AsThread,
 };
@@ -77,21 +77,16 @@ fn publish(task: &Task, irq: &DisabledLocalIrqGuard) -> Option<bool> {
     if let Some(thread) = task.as_posix_thread() {
         let counter = |clock: &ProfClock| {
             if user != 0 {
-                clock.user_clock().add_nanos(user);
+                clock.user_clock().add_runtime(user, irq);
             }
             if kernel != 0 {
-                clock.kernel_clock().add_nanos(kernel);
+                clock.kernel_clock().add_runtime(kernel, irq);
             }
         };
         counter(thread.prof_clock());
         if let Some(process) = thread.weak_process().upgrade() {
             counter(process.prof_clock());
-            if user != 0 {
-                charge_cpu_time(&process, CpuStatKind::User, user);
-            }
-            if kernel != 0 {
-                charge_cpu_time(&process, CpuStatKind::System, kernel);
-            }
+            charge_cpu_time(&process, user, kernel);
         }
     }
     Some(has_timers)
