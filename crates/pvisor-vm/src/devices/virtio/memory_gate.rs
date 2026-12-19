@@ -230,6 +230,12 @@ impl MemoryGate {
     /// While draining, nested accesses must remain possible. Once idle, all new
     /// access blocks until resume. A busy device causes timeout, not unsafe offload.
     pub fn close(&self, timeout: Duration) -> Result<(), &'static str> {
+        self.drain(timeout)?
+            .then_some(())
+            .ok_or("device RAM access did not drain")
+    }
+    /// False means outstanding leases only. The gate remains closed until resume.
+    pub(crate) fn drain(&self, timeout: Duration) -> Result<bool, &'static str> {
         let deadline = Instant::now() + timeout;
         let mut state = self
             .state
@@ -245,10 +251,10 @@ impl MemoryGate {
             state = next;
             state.drain_waiters -= 1;
             if timed.timed_out() && state.active != 0 {
-                return Err("device RAM access did not drain");
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
     pub fn open(&self) {
         let mut state = self.state.lock().unwrap();
@@ -603,6 +609,20 @@ mod tests {
             "completed racing faults invalidate preflight"
         );
     }
+    #[test]
+    fn busy_drain_can_reopen_without_revoking_the_outstanding_lease() {
+        let gate = Arc::new(MemoryGate::default());
+        let held = gate.enter();
+        assert!(!gate.drain(Duration::ZERO).unwrap());
+        assert!(gate.state.lock().unwrap().closed);
+        gate.open();
+        drop(gate.enter());
+        assert!(!gate.try_close().unwrap());
+        drop(held);
+        assert!(gate.drain(Duration::ZERO).unwrap());
+        assert!(gate.is_idle_closed());
+    }
+
     #[test]
     fn optional_close_skips_live_views_and_does_not_close_the_gate() {
         let gate = Arc::new(MemoryGate::default());

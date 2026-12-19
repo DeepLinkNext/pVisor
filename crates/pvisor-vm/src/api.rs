@@ -214,7 +214,7 @@ pub trait VmConfiguration: Sized {
     /// Copy and validate a trusted kernel payload and guest load/entry addresses.
     /// Successful replacement retains its own bytes; invalid geometry preserves the prior kernel.
     fn embedded_kernel(&mut self, bytes: &[u8], guest_addr: u64, entry_addr: u64)
-    -> io::Result<()>;
+        -> io::Result<()>;
     /// Opt in to the versioned guest idle handoff. Requires a fresh Linux/KVM
     /// x86-64 VM with matching patched Linux firmware (one or two vCPUs) or an
     /// embedded Rust native kernel (one vCPU). Other targets,
@@ -544,15 +544,26 @@ pub trait VmControl: Send + Sync {
     fn offload_ram(&self) -> Result<RamReclaim, String>;
 }
 
-/// Offload for owners that can skip a fragmented branch and select another VM.
+/// Acknowledged state after a conditional offload.
+#[derive(Clone, Copy, Debug)]
+pub enum OffloadOutcome {
+    /// Reclaim succeeded. Keep the VM paused until explicit resume.
+    Offloaded(RamReclaim),
+    /// The private delta would exceed the mapping or padding limit.
+    BranchDeltaBudget,
+    /// A device retained a RAM lease through the preflight deadline.
+    DeviceBusy,
+}
+
+/// Offload for owners that can skip a busy or fragmented VM.
 /// This extension leaves the unconditional `VmControl` contract unchanged.
 pub trait VmOffload: VmControl {
     /// Requires a running VM outside guest-idle control. Serializes pause,
-    /// device drain and reclaim. Some means offloaded and paused until resume.
-    /// None means only the branch delta budget was exceeded before writeback
-    /// and the VM has resumed. Errors, including unsupported platforms and
+    /// device drain and reclaim. Both refusal variants guarantee no writeback
+    /// or remap was started and all vCPUs acknowledged resume. Do not issue
+    /// another resume for them. Errors, including unsupported platforms and
     /// failed resume, provide no permission to retry or resume the runner.
-    fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String>;
+    fn try_offload_ram(&self) -> Result<OffloadOutcome, String>;
 }
 
 /// Explicit, optional RAM deduplication; independent of `VmControl` mocks.

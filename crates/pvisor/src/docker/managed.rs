@@ -11,7 +11,7 @@ use pvisor_core::{
     host_protocol::HostVmCommand,
     operation::{VmMemory, VmState},
 };
-use pvisor_vm::api::VmOffload;
+use pvisor_vm::api::{OffloadOutcome, VmOffload};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -77,6 +77,8 @@ pub struct Request {
 pub enum OffloadRefusal {
     /// The private delta would exceed the allowed mapping or padding budget.
     BranchDeltaBudget,
+    /// A device still held guest memory before writeback.
+    DeviceBusy,
 }
 
 /// Acknowledged native state. Resume acknowledgement is not guest HTTP readiness;
@@ -228,12 +230,17 @@ impl Control {
                     "offload requires Running"
                 );
                 self.vm.try_offload_ram().map(|outcome| match outcome {
-                    None => Status {
+                    OffloadOutcome::DeviceBusy => Status {
+                        state: VmState::Running,
+                        memory: None,
+                        offload_refusal: Some(OffloadRefusal::DeviceBusy),
+                    },
+                    OffloadOutcome::BranchDeltaBudget => Status {
                         state: VmState::Running,
                         memory: None,
                         offload_refusal: Some(OffloadRefusal::BranchDeltaBudget),
                     },
-                    Some(report) => Status {
+                    OffloadOutcome::Offloaded(report) => Status {
                         state: VmState::Offloaded,
                         offload_refusal: None,
                         memory: Some(VmMemory {
@@ -384,14 +391,18 @@ mod tests {
         calls: AtomicUsize,
         fail: AtomicBool,
         refuse: AtomicBool,
+        busy: AtomicBool,
     }
     impl VmOffload for Mock {
-        fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String> {
+        fn try_offload_ram(&self) -> Result<OffloadOutcome, String> {
+            if self.busy.swap(false, Ordering::SeqCst) {
+                return Ok(OffloadOutcome::DeviceBusy);
+            }
             if self.refuse.swap(false, Ordering::SeqCst) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                return Ok(None);
+                return Ok(OffloadOutcome::BranchDeltaBudget);
             }
-            self.offload_ram().map(Some)
+            self.offload_ram().map(OffloadOutcome::Offloaded)
         }
     }
     impl VmControl for Mock {
@@ -478,6 +489,22 @@ mod tests {
         assert!(c.apply(&r).is_err());
         assert_eq!(vm.calls.load(Ordering::SeqCst), 2);
     }
+    #[test]
+    fn busy_device_leaves_running_vm_eligible_for_later_offload() {
+        let (mut c, vm) = control();
+        vm.busy.store(true, Ordering::SeqCst);
+        let r = request(&c, HostVmCommand::Offload { file: None });
+        assert_eq!(
+            serde_json::to_value(c.apply(&r).unwrap()).unwrap(),
+            serde_json::json!({"state":"running","memory":null,"offload_refusal":"device_busy"})
+        );
+        assert_eq!(vm.calls.load(Ordering::SeqCst), 0);
+        let status = request(&c, HostVmCommand::Status);
+        assert_eq!(c.apply(&status).unwrap().offload_refusal, None);
+        let retry = request(&c, HostVmCommand::Offload { file: None });
+        assert_eq!(c.apply(&retry).unwrap().state, VmState::Offloaded);
+    }
+
     #[test]
     fn refused_offload_is_a_running_one_shot_acknowledgement() {
         let (mut c, vm) = control();

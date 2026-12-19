@@ -304,7 +304,7 @@ fn check_budget(root: &Path, budget: u64) -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum ControlAck {
     Completed,
-    BranchDeltaBudget,
+    Refused,
 }
 
 impl Bound {
@@ -358,16 +358,14 @@ impl Bound {
                 pvisor::docker::managed::exchange(&path, device, inode, &target, command)
             })
             .await??;
-            if let Some(pvisor::docker::managed::OffloadRefusal::BranchDeltaBudget) =
-                status.offload_refusal
-            {
+            if status.offload_refusal.is_some() {
                 ensure!(
                     expected == pvisor_core::operation::VmState::Offloaded
                         && status.state == pvisor_core::operation::VmState::Running
                         && status.memory.is_none(),
                     "inconsistent branch offload refusal"
                 );
-                return Ok(ControlAck::BranchDeltaBudget);
+                return Ok(ControlAck::Refused);
             }
             ensure!(
                 status.state == expected,
@@ -624,9 +622,9 @@ pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
                         let result = bound.control(command).await;
                         let mut state = owner.lock().await;
                         match (action, result) {
-                            (Action::Offload(id), Ok(ControlAck::BranchDeltaBudget)) => state.policy.refuse_offload(id),
+                            (Action::Offload(id), Ok(ControlAck::Refused)) => state.policy.refuse_offload(id),
                             (action, Ok(ControlAck::Completed)) => state.policy.finish(action, Ok(())),
-                            (action, Ok(ControlAck::BranchDeltaBudget)) => state.policy.finish(action, Err(anyhow::anyhow!("unexpected resume refusal"))),
+                            (action, Ok(ControlAck::Refused)) => state.policy.finish(action, Err(anyhow::anyhow!("unexpected resume refusal"))),
                             (action, Err(error)) => state.policy.finish(action, Err(error)),
                         }
                         let _ = state.save();
@@ -1057,9 +1055,19 @@ mod tests {
             socket_ino: socket.ino(),
         };
         let server = tokio::spawn(async move {
+            use pvisor::docker::managed::OffloadRefusal;
+            let mut refusals = [
+                OffloadRefusal::BranchDeltaBudget,
+                OffloadRefusal::DeviceBusy,
+            ]
+            .into_iter();
             for (expected, state) in [
                 (
                     HostVmCommand::Status,
+                    pvisor_core::operation::VmState::Running,
+                ),
+                (
+                    HostVmCommand::Offload { file: None },
                     pvisor_core::operation::VmState::Running,
                 ),
                 (
@@ -1099,9 +1107,7 @@ mod tests {
                             memory,
                             offload_refusal: (matches!(expected, HostVmCommand::Offload { .. })
                                 && state == pvisor_core::operation::VmState::Running)
-                                .then_some(
-                                    pvisor::docker::managed::OffloadRefusal::BranchDeltaBudget,
-                                ),
+                                .then(|| refusals.next().unwrap()),
                         }),
                     },
                 )
@@ -1110,13 +1116,15 @@ mod tests {
             }
         });
         bound.control(HostVmCommand::Status).await.unwrap();
-        assert_eq!(
-            bound
-                .control(HostVmCommand::Offload { file: None })
-                .await
-                .unwrap(),
-            ControlAck::BranchDeltaBudget,
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                bound
+                    .control(HostVmCommand::Offload { file: None })
+                    .await
+                    .unwrap(),
+                ControlAck::Refused,
+            );
+        }
         bound
             .control(HostVmCommand::Offload { file: None })
             .await

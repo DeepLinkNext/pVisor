@@ -2882,5 +2882,8 @@ host memory. The private delta lasts for the running Session.
 If a branch exceeds the delta mapping or padding budget before writeback,
 manual offload reports an error after the child resumes. Do not send a resume
 for this refusal. Managed offload returns `state=running`, no memory report
-and `offload_refusal=branch_delta_budget` for that request only. An uncertain
-transition or a failed resume still requires teardown.
+and `offload_refusal=branch_delta_budget` for that request only. Devices that
+retain guest RAM past the 100 ms preflight budget cause the same running
+acknowledgement with `offload_refusal=device_busy`. Manual offload reports
+the busy device and leaves the child running. An uncertain transition or a
+failed resume still requires teardown.

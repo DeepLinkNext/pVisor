@@ -629,7 +629,7 @@ impl Drop for NewDirectory {
 
 /// Serve control on the child generation's host-only socket.
 pub(super) fn serve_memory(listener: UnixListener, handle: VmmHandle) -> io::Result<()> {
-    use pvisor_vm::api::{VmControl, VmOffload};
+    use pvisor_vm::api::{OffloadOutcome, VmControl, VmOffload};
     std::thread::Builder::new()
         .name("fork-memory".into())
         .spawn(move || {
@@ -651,19 +651,28 @@ pub(super) fn serve_memory(listener: UnixListener, handle: VmmHandle) -> io::Res
                     continue;
                 }
                 let result = match op[0] {
-                    b'O' if !offloaded => match handle.try_offload_ram() {
-                        Ok(Some(_)) => {
-                            offloaded = true;
-                            Ok(())
+                    b'O' if !offloaded => {
+                        let refusal = match handle.try_offload_ram() {
+                            Ok(OffloadOutcome::Offloaded(_)) => {
+                                offloaded = true;
+                                Ok(None)
+                            }
+                            Ok(OffloadOutcome::DeviceBusy) => Ok(Some("device busy")),
+                            Ok(OffloadOutcome::BranchDeltaBudget) => {
+                                Ok(Some("branch delta budget exceeded"))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match refusal {
+                            Ok(Some(message)) => {
+                                let reply: Result<(), String> =
+                                    Err(format!("{message}; child remains running"));
+                                let _ = serde_json::to_writer(&mut stream, &reply);
+                                continue;
+                            }
+                            other => other.map(|_| ()),
                         }
-                        Ok(None) => {
-                            let refusal: Result<(), String> =
-                                Err("branch delta budget exceeded; child remains running".into());
-                            let _ = serde_json::to_writer(&mut stream, &refusal);
-                            continue;
-                        }
-                        Err(error) => Err(error),
-                    },
+                    }
                     b'R' if offloaded => handle.resume().map(|_| {
                         offloaded = false;
                     }),

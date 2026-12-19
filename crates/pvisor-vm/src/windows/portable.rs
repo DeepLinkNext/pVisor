@@ -431,7 +431,7 @@ impl RuntimeSupport for VmPlatform {
     }
 }
 impl VmOffload for VmmHandle {
-    fn try_offload_ram(&self) -> Result<Option<RamReclaim>, String> {
+    fn try_offload_ram(&self) -> Result<OffloadOutcome, String> {
         Err(unsupported("RAM offload").to_string())
     }
 }
