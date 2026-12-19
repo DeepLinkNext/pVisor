@@ -254,6 +254,21 @@ and a previously accepted, unchanged stable tag run.
 
 ## Specialized workflows
 
+The daily [Nightly Build](../.github/workflows/nightly.yml) runs RNGK chaos
+alongside Terminal-Bench using one SHA-checked Linux runtime. The runner
+mixes the WAL pipeline, Docker and executor checkpoint/restart, seeded
+publication outages, the 4,096-file Zstd pressure check and SMP probes
+across 1/2/4/8 vCPUs and 128/256 MiB.
+It stops launching cases after 30 minutes by default (manual dispatch on
+`main`: 1–300 minutes). In-flight cases have their own deadlines. Each run
+retains the case sequence, seed and latest log per probe; the first error
+fails the job. To replay with the extracted Linux KVM artifact:
+
+```sh
+python3 tests/hardware/rngk_nightly.py --bin /path/to/bin \
+  --output target/nightly-fresh --minutes 30 --seed 275
+```
+
 Keep resource budgets, fault oracles and cleanup instructions beside each driver:
 
 - [Docker CLI contracts and container chaos](podman/README.md)

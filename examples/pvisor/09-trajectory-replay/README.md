@@ -46,9 +46,12 @@ task CPU and RAM settings. It does not include other leaderboard submissions.
 The [nightly workflow](../../../.github/workflows/nightly.yml) runs ten shards
 daily at 03:00 UTC and on manual dispatch from `main`. Each trial is assigned by
 `SHA-256("130:" + trial ID) % 10`; the fixed seed balances recorded wait time.
-Replay does not gate PR CI or nightly publishing.
-If any shard fails, the workflow opens an issue with a link to the run and
-artifacts, or comments on the existing open issue.
+The ten Linux firmware shards and an additional RNGK `--pilot` use the same
+Linux build as [nightly RNGK chaos](../../../tests/README.md#specialized-workflows).
+They do not wait for macOS or distribution verification. Publication still
+requires the full distribution checks. Replay does not gate PR CI or publishing.
+If the shared build, replay or chaos fails, the workflow opens or updates a
+KVM regression issue with the job results and a link to the run and artifacts.
 
 Within each shard, trials run sequentially in fresh offline VMs. `--pilot`
 selects three short trials, and `--trial TRIAL_ID` reruns an individual failure.
