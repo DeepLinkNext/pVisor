@@ -464,6 +464,34 @@ pub(super) fn reap_projections(store: &Store, plan: Vec<ProjectionRemoval>) -> a
     Ok(())
 }
 
+struct StartingRecord {
+    dir: PathBuf,
+    file: tempfile::NamedTempFile,
+}
+
+impl StartingRecord {
+    fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Self> {
+        let dir = store.directory(&instance.id);
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        let session = store.session_record(instance)?;
+        file.write_all(&session.record_bytes()?)?;
+        file.as_file().sync_all()?;
+        Ok(Self { dir, file })
+    }
+
+    // The caller holds the catalog lock from revalidation through directory sync.
+    fn publish(self) -> anyhow::Result<()> {
+        ensure!(
+            !self.dir.join("instance.json").try_exists()?,
+            "legacy container record is not writable"
+        );
+        self.file
+            .persist_noclobber(self.dir.join(crate::runtime::session_execution::STATE))?;
+        Persistence::sync_directory(&self.dir)?;
+        Ok(())
+    }
+}
+
 struct NewDirectory(Option<PathBuf>);
 impl NewDirectory {
     fn create(path: PathBuf) -> io::Result<Self> {
@@ -699,6 +727,23 @@ impl Store {
             .iter()
             .map(|child| acquire_lease(&self.directory(&child.id).join("owner.lock")))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Keep the new records invisible while their data is flushed. Only
+        // final publication needs the catalog's name and generation fence.
+        let records = std::thread::scope(|scope| {
+            let workers: Vec<_> = children
+                .iter()
+                .map(|child| scope.spawn(|| StartingRecord::prepare(self, child)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Session preparation panicked"))?
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
+        deadline.check()?;
         {
             let _guard = self.lock_for_start(deadline)?;
             let current = self.resolve(&source.id)?;
@@ -715,9 +760,9 @@ impl Store {
             );
             deadline.check()?;
             std::thread::scope(|scope| {
-                let writes: Vec<_> = children
-                    .iter()
-                    .map(|c| scope.spawn(|| self.save(c)))
+                let writes: Vec<_> = records
+                    .into_iter()
+                    .map(|record| scope.spawn(move || record.publish()))
                     .collect();
                 for w in writes {
                     w.join()
@@ -779,6 +824,36 @@ use std::os::unix::fs::DirBuilderExt;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn starting_record_is_private_until_publication() -> anyhow::Result<()> {
+        let (_tmp, store, _) = super::super::tests::fixture();
+        let mut instance = store.create(super::super::tests::request())?;
+        instance.id = format!("{}{}", uuid(), uuid());
+        instance.name = "fork-record".into();
+        instance.generation = uuid();
+        instance.owner_epoch = instance.generation.clone();
+        instance.state = "starting".into();
+        let dir = NewDirectory::create(store.directory(&instance.id))?;
+        let state = dir.path().join(crate::runtime::session_execution::STATE);
+        let abandoned = StartingRecord::prepare(&store, &instance)?;
+        let path = abandoned.file.path().to_owned();
+        assert!(!state.exists());
+        assert!(!store.all()?.iter().any(|v| v.id == instance.id));
+        drop(abandoned);
+        assert!(!path.exists());
+        let first = StartingRecord::prepare(&store, &instance)?;
+        let stale = StartingRecord::prepare(&store, &instance)?;
+        let _guard = store.lock()?;
+        first.publish()?;
+        let inode = state.metadata()?.ino();
+        assert!(stale.publish().is_err());
+        assert_eq!(state.metadata()?.ino(), inode);
+        let saved = store.load_instance::<CachedImage>(&instance.id)?.unwrap();
+        assert_eq!(saved.generation, instance.generation);
+        assert_eq!(saved.state, "starting");
+        Ok(())
+    }
 
     #[test]
     fn projection_removal_survives_reopen_and_rejects_a_replaced_owner() {
