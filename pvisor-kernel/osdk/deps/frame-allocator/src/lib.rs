@@ -22,10 +22,8 @@
 //! [`GlobalFrameAllocator`]: ostd::mm::frame::GlobalFrameAllocator
 //! [`global_frame_allocator`]: ostd::global_frame_allocator
 
-// The heap allocator usually depends on frame allocation. If we depend on heap
-// allocation then there will be a cyclic dependency. We only use the heap in
-// unit tests.
-#[cfg(ktest)]
+// Only the reporting worker allocates its bitmap after heap initialization.
+// Frame allocation and deallocation must remain heap-free.
 extern crate alloc;
 
 use core::alloc::Layout;

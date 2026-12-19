@@ -2,8 +2,9 @@
 
 //! Bounded ownership transfer of free buddy blocks to a page reporter.
 
+use alloc::vec::Vec;
 use core::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -46,13 +47,18 @@ static PENDING: SpinLock<Pending, LocalIrqDisabled> = SpinLock::new(Pending {
 /// `notify` runs on the frame-free path with IRQs disabled and possibly with the
 /// heap locked. It must only queue deferred work, not wake tasks or use the heap.
 /// Use a bounded backlog for bursty frees in root WAL guests. Only one
-/// descriptor chain is in flight at a time.
+/// descriptor chain is in flight at a time. The worker must have access to
+/// the boot map and heap. A bitmap allocation failure disables idle scans.
 pub fn enable(notify: Notifier, backlog: bool) {
+    // Allocate once in worker context, before taking any allocator or queue lock.
+    let bitmap = backlog.then(allocate_hints);
     let mut queue = PENDING.lock();
     assert!(queue.notify.is_none());
     queue.notify = Some(notify);
     queue.limit = if backlog { CAPACITY } else { 1 };
-    IDLE_ENABLED.store(backlog, Ordering::Release);
+    if let Some(bitmap) = bitmap {
+        HINTS.call_once(|| bitmap);
+    }
 }
 
 pub(super) fn try_reserve() -> bool {
@@ -75,10 +81,9 @@ pub(super) fn try_reserve() -> bool {
 pub(super) fn publish(guard: &irq::DisabledLocalIrqGuard, address: Paddr) {
     TOTAL_FREE_SIZE.sub(guard.current_cpu(), REPORT_BYTES);
     let mut queue = PENDING.lock();
-    if queue.limit == CAPACITY {
-        for addr in (address..address + REPORT_BYTES).step_by(IDLE_BYTES) {
-            let _ = hint(addr).compare_exchange(addr, EMPTY, Ordering::Relaxed, Ordering::Relaxed);
-        }
+    let (index, mask) = region_mask(address, REPORT_BYTES);
+    if let Some(word) = hints().get(index) {
+        word.fetch_and(!mask, Ordering::Relaxed);
     }
     let tail = (queue.head + queue.len) % CAPACITY;
     queue.blocks[tail] = address;
@@ -132,35 +137,51 @@ pub(super) const IDLE_ORDER: BuddyOrder = 6;
 const IDLE_BYTES: usize = 4096 << IDLE_ORDER;
 pub(super) const FINE_ORDER: BuddyOrder = 4;
 const FINE_BYTES: usize = 4096 << FINE_ORDER;
-const FINE_BLOCKS: usize = (32 << 20) / FINE_BYTES;
 const HALF_ORDER: BuddyOrder = FINE_ORDER - 1;
 const HALF_BYTES: usize = FINE_BYTES / 2;
+const WORD_BITS: usize = usize::BITS as usize;
+const BURST: usize = (4 << 20) / IDLE_BYTES;
+const SLICE_BYTES: usize = 40 << 20;
 const HALF_BLOCKS: usize = (4 << 20) / HALF_BYTES;
-const HALF_ATTEMPTS: usize = 2 * HALF_BLOCKS;
-const EMPTY: usize = usize::MAX;
-// One slot per 256 KiB for the first GiB. Larger guests may alias slots.
-const SLOTS: usize = 4096;
-const BLOCKS_PER_SLICE: usize = (40 << 20) / IDLE_BYTES;
-const MAX_SLICES: usize = 4;
-static IDLE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
-// Collisions lose opportunities only. A hint never confers ownership.
-static HINTS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(EMPTY) }; SLOTS];
+static HINTS: spin::Once<Vec<AtomicUsize>> = spin::Once::new();
 
-fn hint(addr: Paddr) -> &'static AtomicUsize {
-    &HINTS[addr / IDLE_BYTES % SLOTS]
+fn allocate_hints() -> Vec<AtomicUsize> {
+    let end = ostd::boot::boot_info()
+        .memory_regions
+        .iter()
+        .filter(|region| region.typ().is_physical())
+        .map(|region| region.end())
+        .max()
+        .unwrap_or(0);
+    let words = end.div_ceil(IDLE_BYTES * WORD_BITS);
+    let mut hints = Vec::new();
+    if hints.try_reserve_exact(words).is_ok() {
+        hints.resize_with(words, || AtomicUsize::new(0));
+    }
+    hints
+}
+
+fn hints() -> &'static [AtomicUsize] {
+    HINTS.get().map_or(&[], Vec::as_slice)
+}
+
+// A naturally aligned buddy spans at most eight regions in one bitmap word.
+fn region_mask(addr: Paddr, bytes: usize) -> (usize, usize) {
+    let region = addr / IDLE_BYTES;
+    let count = bytes.clamp(IDLE_BYTES, REPORT_BYTES) / IDLE_BYTES;
+    (
+        region / WORD_BITS,
+        ((1 << count) - 1) << (region % WORD_BITS),
+    )
 }
 
 pub(super) fn remember(addr: Paddr, order: BuddyOrder) {
-    if !IDLE_ENABLED.load(Ordering::Acquire) {
-        return;
+    let (index, mask) = region_mask(addr, super::chunk::size_of_order(order));
+    if let Some(word) = hints().get(index) {
+        word.fetch_or(mask, Ordering::Relaxed);
+        note_candidate();
     }
-    let base = addr & !(IDLE_BYTES - 1);
-    let bytes = super::chunk::size_of_order(order).min(REPORT_BYTES);
-    for address in (base..base + bytes).step_by(IDLE_BYTES) {
-        hint(address).store(address, Ordering::Relaxed);
-    }
-    note_candidate();
 }
 
 fn note_candidate() {
@@ -185,80 +206,111 @@ pub fn idle_activity() -> usize {
     ACTIVITY.load(Ordering::Acquire)
 }
 
-/// Quiet interval for the reporting worker when a sweep or follow-up is pending.
-/// The hint count is approximate. Recheck activity and idleness after the wait.
+/// Quiet interval before starting or resuming a slice. The worker rechecks
+/// activity and idleness after the wait. Counting bits never consumes hints.
 pub fn quiet_interval() -> Duration {
-    interval_for_hints(&HINTS)
-}
-
-fn interval_for_hints(hints: &[AtomicUsize]) -> Duration {
-    // Count distinct candidate regions, not frees of the same hot pages.
-    const BURST: usize = (4 << 20) / IDLE_BYTES;
-    let mut pending = hints
-        .iter()
-        .filter(|slot| slot.load(Ordering::Relaxed) != EMPTY);
-    if pending.nth(BURST - 1).is_some() {
+    if super::load_total_free_size() >= 4 * REPORT_BYTES && has_burst(hints()) {
         Duration::from_millis(5)
     } else {
         Duration::from_millis(200)
     }
 }
 
-/// Single-consumer cursor. Each generation scans the table in
-/// bounded slices, then revisits failed hints once at finer granularity.
+fn has_burst(words: &[AtomicUsize]) -> bool {
+    let mut count = 0;
+    for word in words {
+        count += word.load(Ordering::Relaxed).count_ones() as usize;
+        if count >= BURST {
+            return true;
+        }
+    }
+    false
+}
+
+// Advance past the selected bit even when a producer immediately sets it again.
+// Only immediate reservations can concurrently clear a bit.
+fn take_region(words: &[AtomicUsize], cursor: &mut usize) -> Option<Paddr> {
+    let end = words.len() * WORD_BITS;
+    if end == 0 {
+        return None;
+    }
+    let mut remaining = end;
+    while remaining != 0 {
+        let word = &words[*cursor / WORD_BITS];
+        let offset = *cursor % WORD_BITS;
+        let span = remaining.min(WORD_BITS - offset);
+        let bits = word.load(Ordering::Relaxed) >> offset;
+        let skip = (bits.trailing_zeros() as usize).min(span);
+        let step = (skip + 1).min(span);
+        let region = *cursor + skip;
+        remaining -= step;
+        *cursor = (*cursor + step) % end;
+        if skip < span {
+            let mask = 1 << (offset + skip);
+            if word.fetch_and(!mask, Ordering::Relaxed) & mask != 0 {
+                return Some(region * IDLE_BYTES);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Budget {
+    bytes: usize,
+    attempts: usize,
+    half_attempts: usize,
+    halves: usize,
+}
+
+impl Budget {
+    fn new(burst: bool) -> Self {
+        let halves = if burst { HALF_BLOCKS } else { HALF_BLOCKS / 4 };
+        Self {
+            bytes: if burst {
+                SLICE_BYTES
+            } else {
+                BURST * IDLE_BYTES
+            },
+            attempts: if burst { 1024 } else { 256 },
+            half_attempts: 2 * halves,
+            halves,
+        }
+    }
+
+    fn admit(&mut self, order: BuddyOrder) -> bool {
+        if self.attempts == 0 || super::chunk::size_of_order(order) > self.bytes {
+            return false;
+        }
+        if order == HALF_ORDER {
+            if self.half_attempts == 0 || self.halves == 0 {
+                return false;
+            }
+            self.half_attempts -= 1;
+        }
+        self.attempts -= 1;
+        true
+    }
+}
+
+/// The sole consumer keeps a cursor and at most one unfinished region.
+/// Neither the bitmap nor the cursor grants ownership of guest memory.
 #[derive(Default)]
 pub struct IdleSweep {
     cursor: usize,
-    remaining: usize,
-    budget: usize,
-    extra: usize,
-    deferred: bool,
-    fine: bool,
-    fine_cursor: usize,
-    next_piece: Option<Paddr>,
-    halves: HalfBudget,
-}
-
-// Keep half-block work local to one fine pass. Failed pool lookups also
-// cost time, so bound attempts independently of successful reservations.
-#[derive(Default)]
-struct HalfBudget {
-    next: Option<Paddr>,
-    attempts: usize,
-    reserved: usize,
-}
-
-impl HalfBudget {
-    fn split(&mut self, addr: Paddr) {
-        debug_assert_eq!(addr % FINE_BYTES, 0);
-        self.next = Some(addr);
-    }
-
-    fn take(&mut self) -> Option<Paddr> {
-        let addr = self.next.take()?;
-        if self.attempts == HALF_ATTEMPTS || self.reserved == HALF_BLOCKS {
-            return None;
-        }
-        self.attempts += 1;
-        if addr % FINE_BYTES == 0 {
-            self.next = Some(addr + HALF_BYTES);
-        }
-        Some(addr)
-    }
+    piece: Option<(Paddr, BuddyOrder)>,
+    budget: Budget,
+    running: bool,
 }
 
 impl IdleSweep {
-    fn can_resume(&self) -> bool {
-        self.remaining != 0 && self.budget == 0 && self.extra != 0
-    }
-
-    /// Finish the coarse scan before scheduling one optional fine pass.
+    /// A paused piece needs another quiet interval even without new frees.
     pub fn needs_follow_up(&self) -> bool {
-        !self.fine
-            && (self.can_resume() || (self.deferred && (self.remaining == 0 || self.budget == 0)))
+        !self.running && self.piece.is_some()
     }
 
-    /// Called after a quiet interval. New activity supersedes a continuation.
+    /// Start a bounded slice after an uninterrupted quiet interval.
+    /// New activity never discards an unfinished piece.
     pub fn begin(&mut self, observed: usize) -> bool {
         if (observed == 0 && !self.needs_follow_up())
             || ACTIVITY
@@ -267,123 +319,76 @@ impl IdleSweep {
         {
             return false;
         }
-        if observed != 0 {
-            *self = Self {
-                cursor: self.cursor,
-                fine_cursor: self.cursor,
-                remaining: SLOTS,
-                extra: MAX_SLICES - 1,
-                ..Default::default()
-            };
-        } else if self.can_resume() {
-            self.extra -= 1;
-        } else {
-            // Only revisit slots already checked at 256 KiB. Keep the main
-            // cursor at the first unvisited slot for the next generation.
-            self.fine = true;
-            self.remaining = SLOTS - self.remaining;
-            self.budget = FINE_BLOCKS;
-            return true;
-        }
-        self.budget = BLOCKS_PER_SLICE;
+        self.budget = Budget::new(has_burst(hints()));
+        self.running = true;
         true
     }
 
-    fn candidate(&mut self) -> Option<Paddr> {
-        if let Some(addr) = self.next_piece {
-            let next = addr + FINE_BYTES;
-            self.next_piece = (next % IDLE_BYTES != 0).then_some(next);
-            return Some(addr);
-        }
-        let cursor = if self.fine {
-            &mut self.fine_cursor
-        } else {
-            &mut self.cursor
-        };
-        while self.remaining != 0 {
-            let slot = &HINTS[*cursor];
-            *cursor = (*cursor + 1) % SLOTS;
-            self.remaining -= 1;
-            if slot.load(Ordering::Relaxed) == EMPTY {
-                continue;
+    fn advance(&mut self, addr: Paddr, order: BuddyOrder, claimed: bool) {
+        let bytes = super::chunk::size_of_order(order);
+        if claimed {
+            self.budget.bytes -= bytes;
+            if order == HALF_ORDER {
+                self.budget.halves -= 1;
             }
-            let addr = slot.swap(EMPTY, Ordering::Relaxed);
-            if addr != EMPTY {
-                if self.fine {
-                    self.next_piece = Some(addr + FINE_BYTES);
+        }
+        self.piece = match (order, claimed) {
+            (IDLE_ORDER, false) => Some((addr, FINE_ORDER)),
+            (FINE_ORDER, false) => Some((addr, HALF_ORDER)),
+            _ => {
+                let next = addr + bytes;
+                if next % IDLE_BYTES == 0 {
+                    None
+                } else if next % FINE_BYTES == 0 {
+                    Some((next, FINE_ORDER))
+                } else {
+                    Some((next, HALF_ORDER))
                 }
-                return Some(addr);
             }
-        }
-        None
-    }
-
-    fn stop(&mut self) {
-        *self = Self {
-            cursor: self.cursor,
-            ..Default::default()
         };
     }
 
     /// The sole worker owns all `held` earlier tokens in this chain. The idle
     /// predicate may yield and must run outside allocator locks.
     pub fn next_block(&mut self, idle: impl Fn() -> bool, held: usize) -> Option<ReservedBlock> {
-        while self.budget != 0 {
-            let (addr, order, bytes) = if let Some(addr) = self.halves.take() {
-                (addr, HALF_ORDER, HALF_BYTES)
-            } else if self.fine {
-                (self.candidate()?, FINE_ORDER, FINE_BYTES)
-            } else {
-                (self.candidate()?, IDLE_ORDER, IDLE_BYTES)
+        while self.running {
+            let Some((addr, order)) = self
+                .piece
+                .or_else(|| take_region(hints(), &mut self.cursor).map(|addr| (addr, IDLE_ORDER)))
+            else {
+                self.running = false;
+                break;
             };
-            if idle_activity() != 0 || !idle() {
-                self.stop();
+            self.piece = Some((addr, order));
+            if !self.budget.admit(order) || idle_activity() != 0 || !idle() {
+                self.running = false;
                 break;
             }
+            let bytes = super::chunk::size_of_order(order);
             let guard = irq::disable_local();
             {
                 let mut queue = PENDING.lock();
                 let free = super::load_total_free_size();
-                // Fine chains can mix 64 and 32 KiB. Charge held tokens at
-                // the larger size so a smaller tail cannot bypass the cap.
-                let held_bytes = held * bytes.max(FINE_BYTES);
-                // Any other reservation belongs to an immediate producer.
+                // A chain can now contain all three idle sizes.
                 if queue.reserved != held
                     || held >= queue.limit
                     || free < 4 * REPORT_BYTES
-                    || held_bytes + bytes > free / 12
+                    || held * IDLE_BYTES + bytes > free / 12
                 {
-                    self.stop();
+                    self.running = false;
                     break;
                 }
                 queue.reserved += 1;
             }
             // Never acquire a pool while holding the report queue lock.
-            if pools::claim_idle(addr, order)
-                || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr, order))
-            {
+            let claimed = pools::claim_idle(addr, order)
+                || (ostd::cpu::num_cpus() > 1 && pools::claim_split(addr, order));
+            self.advance(addr, order, claimed);
+            if claimed {
                 TOTAL_FREE_SIZE.sub(guard.current_cpu(), bytes);
-                if order == HALF_ORDER {
-                    self.halves.reserved += 1;
-                } else {
-                    self.budget -= 1;
-                }
                 return Some(ReservedBlock(addr, bytes));
             }
             PENDING.lock().reserved -= 1;
-            // Only split a failed 64 KiB candidate. Each half must pass
-            // the normal idle, pressure and ownership checks on its own.
-            if order == FINE_ORDER {
-                self.halves.split(addr);
-            }
-            // Never overwrite a newer hint or generate another wakeup.
-            if !self.fine
-                && hint(addr)
-                    .compare_exchange(EMPTY, addr, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                self.deferred = true;
-            }
         }
         None
     }
@@ -395,106 +400,162 @@ mod test {
     use ostd::prelude::ktest;
 
     #[ktest]
-    fn quiet_interval_tracks_distinct_hints_without_consuming_them() {
-        let hints = [const { AtomicUsize::new(EMPTY) }; 32];
-        let interval = || interval_for_hints(&hints).as_millis();
-        assert_eq!(interval(), 200);
+    fn regions_a_gib_apart_and_word_boundaries_are_distinct() {
+        let words = [const { AtomicUsize::new(0) }; 66];
+        let addresses = [
+            0,
+            (WORD_BITS - 1) * IDLE_BYTES,
+            WORD_BITS * IDLE_BYTES,
+            1 << 30,
+        ];
+        for addr in addresses {
+            let (index, mask) = region_mask(addr, HALF_BYTES);
+            words[index].fetch_or(mask, Ordering::Relaxed);
+        }
+        let mut cursor = 0;
+        for addr in addresses {
+            assert_eq!(take_region(&words, &mut cursor), Some(addr));
+        }
+        assert_eq!(take_region(&words, &mut cursor), None);
+        assert_eq!(take_region(&[], &mut cursor), None);
+    }
+
+    #[ktest]
+    fn immediate_report_clears_only_its_eight_regions() {
+        let words = [AtomicUsize::new(usize::MAX)];
+        let (index, mask) = region_mask((WORD_BITS - 8) * IDLE_BYTES, REPORT_BYTES);
+        words[index].fetch_and(!mask, Ordering::Relaxed);
+        assert_eq!(words[0].load(Ordering::Relaxed), usize::MAX >> 8);
+    }
+
+    #[ktest]
+    fn cursor_wraps_without_losing_a_repeated_hint() {
+        let words = [AtomicUsize::new(3)];
+        let mut cursor = 0;
+        assert_eq!(take_region(&words, &mut cursor), Some(0));
+        words[0].fetch_or(1, Ordering::Relaxed);
+        assert_eq!(take_region(&words, &mut cursor), Some(IDLE_BYTES));
+        assert_eq!(take_region(&words, &mut cursor), Some(0));
+        assert_eq!(take_region(&words, &mut cursor), None);
+    }
+
+    #[ktest]
+    fn burst_counts_distinct_regions_without_consuming_them() {
+        let words = [
+            AtomicUsize::new((1 << (BURST - 1)) - 1),
+            AtomicUsize::new(0),
+        ];
         for _ in 0..64 {
-            hints[0].store(0, Ordering::Relaxed);
+            words[0].fetch_or(1, Ordering::Relaxed);
         }
-        for i in 1..15 {
-            hints[i * 2].store(i * 2 * IDLE_BYTES, Ordering::Relaxed);
-        }
-        assert_eq!(interval(), 200);
-        hints[31].store(31 * IDLE_BYTES, Ordering::Relaxed);
-        assert_eq!(interval(), 5);
-        assert_eq!(interval(), 5);
-        hints[0].store(EMPTY, Ordering::Relaxed);
-        assert_eq!(interval(), 200);
+        assert!(!has_burst(&words));
+        words[1].store(1, Ordering::Relaxed);
+        assert!(has_burst(&words));
+        assert!(has_burst(&words));
+        let mut cursor = 0;
+        assert_eq!(take_region(&words, &mut cursor), Some(0));
+        assert!(!has_burst(&words));
     }
 
     #[ktest]
-    fn idle_continuations_preserve_cursor_and_stop_at_cap() {
+    fn coarse_slice_stops_at_the_selected_byte_cap() {
         let mut sweep = IdleSweep::default();
-        assert!(!sweep.begin(0));
-        sweep.remaining = SLOTS;
-        sweep.extra = MAX_SLICES - 1;
-        for slice in 1..MAX_SLICES {
-            // Model a full slice without modifying live allocator state.
-            sweep.remaining -= BLOCKS_PER_SLICE;
-            sweep.cursor += BLOCKS_PER_SLICE;
-            sweep.budget = 0;
-            assert!(sweep.begin(0));
-            assert_eq!(sweep.budget * IDLE_BYTES, 40 << 20);
-            assert_eq!(sweep.cursor, slice * BLOCKS_PER_SLICE);
-            assert_eq!(sweep.remaining, SLOTS - sweep.cursor);
-            assert!(!sweep.needs_follow_up());
+        for burst in [false, true] {
+            sweep.budget = Budget::new(burst);
+            let blocks = if burst { 160 } else { 16 };
+            for i in 0..blocks {
+                assert!(sweep.budget.admit(IDLE_ORDER));
+                sweep.advance(i * IDLE_BYTES, IDLE_ORDER, true);
+                assert!(sweep.piece.is_none());
+            }
+            assert!(!sweep.budget.admit(IDLE_ORDER));
+            assert_eq!(sweep.budget.bytes, 0);
         }
-        sweep.budget = 0;
-        assert!(!sweep.begin(0));
     }
 
     #[ktest]
-    fn idle_table_end_never_schedules_an_extra_slice() {
+    fn fine_pass_visits_each_half_once_and_then_finishes() {
         let mut sweep = IdleSweep {
-            extra: MAX_SLICES - 1,
+            budget: Budget::new(true),
             ..Default::default()
         };
+        sweep.advance(0, IDLE_ORDER, false);
+        for i in 0..4 {
+            let addr = i * FINE_BYTES;
+            assert_eq!(sweep.piece, Some((addr, FINE_ORDER)));
+            sweep.advance(addr, FINE_ORDER, false);
+            for half in [addr, addr + HALF_BYTES] {
+                assert_eq!(sweep.piece, Some((half, HALF_ORDER)));
+                assert!(sweep.budget.admit(HALF_ORDER));
+                sweep.advance(half, HALF_ORDER, false);
+            }
+        }
+        assert!(sweep.piece.is_none());
         assert!(!sweep.needs_follow_up());
-        assert!(!sweep.begin(0));
+        assert_eq!(sweep.budget.bytes, SLICE_BYTES);
     }
 
     #[ktest]
-    fn half_blocks_are_aligned_and_bounded_even_on_misses() {
-        let mut halves = HalfBudget::default();
-        for i in 0..HALF_ATTEMPTS / 2 {
-            let base = i * FINE_BYTES;
-            halves.split(base);
-            assert_eq!(halves.take(), Some(base));
-            assert_eq!(halves.take(), Some(base + HALF_BYTES));
-            assert_eq!(halves.take(), None);
-        }
-        halves.split(0);
-        assert_eq!(halves.take(), None);
-    }
-
-    #[ktest]
-    fn half_block_cap_stops_mid_pair_and_interruptions_clear_the_tail() {
-        let mut sweep = IdleSweep::default();
-        sweep.halves.reserved = HALF_BLOCKS - 1;
-        sweep.halves.split(0);
-        assert_eq!(sweep.halves.take(), Some(0));
-        sweep.halves.reserved += 1;
-        assert_eq!(sweep.halves.take(), None);
-        assert_eq!(sweep.halves.reserved * HALF_BYTES, 4 << 20);
-        sweep.halves.split(FINE_BYTES);
-        sweep.stop();
-        assert_eq!(sweep.halves.take(), None);
-        assert_eq!(sweep.halves.attempts, 0);
-        assert_eq!(sweep.halves.reserved, 0);
-    }
-
-    #[ktest]
-    fn fine_pass_only_revisits_the_coarse_prefix_once() {
+    fn half_cap_preserves_second_half_across_a_quiet_interval() {
         let mut sweep = IdleSweep {
-            cursor: 2,
-            fine_cursor: SLOTS - 1,
-            remaining: SLOTS - 3,
-            deferred: true,
+            budget: Budget::new(true),
             ..Default::default()
         };
+        sweep.budget.halves = 1;
+        assert!(sweep.budget.admit(HALF_ORDER));
+        sweep.advance(0, HALF_ORDER, true);
+        assert!(!sweep.budget.admit(HALF_ORDER));
+        assert!(sweep.needs_follow_up());
         assert!(sweep.begin(0));
-        assert!(sweep.fine);
-        assert_eq!(sweep.remaining, 3);
-        assert_eq!(sweep.budget * FINE_BYTES, 32 << 20);
-        sweep.next_piece = Some(IDLE_BYTES + FINE_BYTES);
-        for i in 1..4 {
-            assert_eq!(sweep.candidate(), Some(IDLE_BYTES + i * FINE_BYTES));
+        assert_eq!(sweep.piece, Some((HALF_BYTES, HALF_ORDER)));
+        assert!(sweep.budget.admit(HALF_ORDER));
+        sweep.advance(HALF_BYTES, HALF_ORDER, true);
+        assert_eq!(sweep.piece, Some((FINE_BYTES, FINE_ORDER)));
+    }
+
+    #[ktest]
+    fn interruption_preserves_a_partial_region_without_a_reservation() {
+        let mut sweep = IdleSweep {
+            cursor: 1,
+            piece: Some((HALF_BYTES, HALF_ORDER)),
+            budget: Budget::new(false),
+            running: true,
+        };
+        assert!(sweep.next_block(|| false, 0).is_none());
+        assert!(sweep.needs_follow_up());
+        assert_eq!(sweep.piece, Some((HALF_BYTES, HALF_ORDER)));
+        assert_eq!(sweep.cursor, 1);
+        assert!(sweep.next_block(|| true, 0).is_none());
+    }
+
+    #[ktest]
+    fn mixed_claims_charge_actual_bytes_and_skip_claimed_pieces() {
+        let mut sweep = IdleSweep {
+            budget: Budget::new(false),
+            ..Default::default()
+        };
+        let before = sweep.budget.bytes;
+        sweep.advance(0, IDLE_ORDER, false);
+        sweep.advance(0, FINE_ORDER, true);
+        assert_eq!(sweep.piece, Some((FINE_BYTES, FINE_ORDER)));
+        sweep.advance(FINE_BYTES, FINE_ORDER, false);
+        sweep.advance(FINE_BYTES, HALF_ORDER, true);
+        sweep.advance(FINE_BYTES + HALF_BYTES, HALF_ORDER, false);
+        assert_eq!(sweep.piece, Some((2 * FINE_BYTES, FINE_ORDER)));
+        assert_eq!(sweep.budget.bytes, before - FINE_BYTES - HALF_BYTES);
+    }
+
+    #[ktest]
+    fn misses_and_successes_are_bounded_separately() {
+        let mut budget = Budget::new(true);
+        for _ in 0..2 * HALF_BLOCKS {
+            assert!(budget.admit(HALF_ORDER));
         }
-        assert!(sweep.next_piece.is_none());
-        assert_eq!(sweep.cursor, 2);
-        sweep.budget = 0;
-        assert!(!sweep.needs_follow_up());
-        assert!(!sweep.begin(0));
+        assert!(!budget.admit(HALF_ORDER));
+        assert_eq!(budget.halves, HALF_BLOCKS);
+        assert_eq!(budget.bytes, SLICE_BYTES);
+        assert!(budget.admit(FINE_ORDER));
+        budget.attempts = 0;
+        assert!(!budget.admit(IDLE_ORDER));
     }
 }

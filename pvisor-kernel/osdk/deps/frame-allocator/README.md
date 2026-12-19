@@ -22,38 +22,39 @@ the owning pool locks transfers ownership. The sole reporting worker
 releases the report queue lock before touching pools. It checks individual
 local pools and then the global pool for intact blocks.
 
-Local merges of 16 to 128 KiB also supply hints in the same 4,096-slot
-table. If no single pool holds the block on SMP, the worker tries two
-local locks in CPU order without waiting.
-It first verifies a gapless sequence of free buddy heads in those pools,
-then removes them while still holding both locks. Failed validation
-leaves both lists unchanged. No global drain or heap allocation is needed.
-A completed reservation returns as one block through the normal deallocation path,
-credits its actual size and bypasses hint generation.
+Local merges of 16 to 128 KiB also supply hints. If no single pool
+holds the block on SMP, the worker tries two local locks in CPU order
+without waiting. It verifies a gapless sequence of free buddy heads
+before removing any of them. A completed reservation returns through
+the normal deallocation path and bypasses hint generation.
 
-Before each timed wait the worker looks for 16 occupied hint slots.
-These cover 4 MiB of candidate address space, including fragments.
-Finding that many shortens the quiet interval from 200 ms to 5 ms.
-The read-only scan leaves hints and the sweep cursor unchanged.
-Only the worker estimates the backlog, so freeing a block requires
-no extra accounting.
+The WAL reporting worker allocates a bitmap once after heap initialization,
+before taking the queue lock. One bit represents each 256 KiB region up to
+the highest physical end address in the boot map. A failed allocation leaves
+only immediate reporting enabled. Freeing a buddy atomically marks up to
+eight adjacent bits without allocating. An immediate 2 MiB reservation
+clears its eight bits. The consumer clears one bit as it starts a region,
+so later frees can mark that region for another visit.
 
-Each coarse slice admits up to 160 successful reservations of 256 KiB.
-If the budget runs out, the worker can resume the unvisited suffix after
-another quiet interval, up to three times. The worker puts failed hints
-back only in empty slots. After the coarse slices and another quiet
-interval, it revisits the scanned prefix at most once and reserves up to
-512 aligned 64 KiB blocks. Only a failed 64 KiB reservation can yield
-two 32 KiB candidates. The same fine pass tries at most 256 halves and
-reserves at most 128 (4 MiB), independently of the 64 KiB budget.
-Each half gets a fresh ownership check. Neither half creates a new hint,
-and stopping a pass discards its pending half. This pass does not advance
-the coarse cursor or request an additional quiet interval.
+The worker selects a slice budget at each quiet interval. Pending bits
+estimate demand and can include partially free regions. Below 8 MiB free
+the interval is always 200 ms and no reservation is allowed.
 
-Every piece is validated and returned independently. Mixed chains count
-each earlier fine reservation as 64 KiB for the free-space limit. The
-allocator debits and credits only the actual size. Any unrelated
-reservation gives immediate reports priority.
+| Pending bits | Quiet interval | Total bytes | Total attempts | 32 KiB attempts | 32 KiB successes |
+|---|---|---|---|---|---|
+| 0–15 | 200 ms | 4 MiB | 256 | 64 | 32 |
+| 16 or more | 5 ms | 40 MiB | 1,024 | 256 | 128 |
+
+All sizes share the total limits. A failed 256 KiB claim leads to four
+64 KiB attempts. Each failed quarter can be tried as two 32 KiB halves.
+The cursor remembers the next untried piece across budget limits, new
+activity and pauses for runnable work or immediate reservations. A failed
+half is consumed. A fresh hint is required to revisit a finished region.
+No new release is required to resume unfinished work.
+
+Each piece needs a fresh ownership check. A mixed chain charges earlier
+reservations at 256 KiB each against the free-space limit. Actual bytes
+are debited at reservation and credited only after device completion.
 
 This crate is part of the [Asterinas](https://github.com/asterinas/asterinas)
 project.

@@ -115,29 +115,25 @@ duplicate references, so this threshold estimates pressure rather than
 unique resident bytes. The extra reports stop below the threshold.
 The TLB flush order and RCU grace-period requirements are unchanged.
 
-Both independent and fork-enabled root WAL boots remember possible 256 KiB blocks in a fixed 4,096-slot
-table. At the start of each timed wait the reporter selects 5 ms if it
-finds at least 16 occupied slots, otherwise 200 ms. Hints estimate the
-backlog and may include partially free blocks. After a quiet interval
-with no change in pending buddy activity, the reporter checks that no
-other non-idle task is runnable. Intact and
-split blocks share a budget of 160 blocks (40 MiB) per slice. If that
-budget runs out with slots still unvisited, the worker waits for another
-quiet interval and resumes at the next slot. The 256 KiB scan visits
-the table once at most, in up to four slices (160 MiB).
+Both independent and fork-enabled root WAL boots record candidates in
+a bitmap indexed by guest physical address, one bit per 256 KiB. The
+reporting worker allocates it once from the boot memory map. A 10 GiB
+address span uses 5 KiB, including holes. If allocation fails, immediate
+reporting remains available.
 
-If whole blocks could not be reserved, one more quiet interval allows
-a single 64 KiB pass over failed hints in the visited portion. Each
-quarter needs a separate ownership check. This adds at most 512 blocks
-(32 MiB) per generation. If a 64 KiB reservation fails, the same pass
-can try its two aligned 32 KiB halves independently. Per generation,
-at most 256 half-block attempts can reserve up to 128 blocks (4 MiB).
-A failed half is skipped. Smaller blocks do not consume the 64 KiB
-budget or schedule an extra wake. New candidates, runnable work,
-memory pressure or an immediate reservation can interrupt either scan.
-Without pending work the reporter sleeps without a timer.
+With at least 16 pending regions the worker waits for 5 ms of quiet and
+admits up to 40 MiB per slice. Smaller backlogs use 200 ms and 4 MiB.
+Below 8 MiB free the worker waits 200 ms before rechecking pressure.
+Each failed 256 KiB reservation can be tried in 64 KiB quarters, each
+failed quarter in 32 KiB halves. Attempts and successful reservations
+are bounded as described in the [frame allocator](osdk/deps/frame-allocator/README.md).
 
-Hints may collide or become stale. The reporter first tries to reserve
+Budget exhaustion, new activity, runnable work, pressure or an immediate
+reservation pauses the scan. The next quiet interval resumes at the
+unfinished piece, even if no new hints arrive. The worker sleeps
+without a timer once the backlog drains.
+
+Hints can become stale. The reporter first tries to reserve
 the entire aligned block from one pool. On SMP it can also try two
 CPU-local locks without waiting. It skips busy pairs, gaps and blocks
 requiring more than two pools. Up to eight reserved idle blocks share a

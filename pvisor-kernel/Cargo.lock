@@ -1064,6 +1064,7 @@ version = "0.19.0"
 dependencies = [
  "ostd",
  "paste",
+ "spin",
 ]
 
 [[package]]
