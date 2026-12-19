@@ -7,11 +7,37 @@ use crate::prelude::*;
 
 static RNG: Once<SpinLock<StdRng>> = Once::new();
 
-/// Fill `dest` with random bytes.
-///
-/// It's cryptographically secure, as documented in [`rand::rngs::StdRng`].
+#[cfg(target_arch = "x86_64")]
+static FORK_SEED: Once<ostd::io::IoMem> = Once::new();
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn install_fork_seed(slot: ostd::io::IoMem) {
+    FORK_SEED.call_once(|| slot);
+}
+
+/// Fill `dst` from the current VM's generator.
 pub(crate) fn getrandom(dst: &mut [u8]) {
-    RNG.get().unwrap().lock().fill_bytes(dst);
+    let mut rng = RNG.get().unwrap().lock();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(slot) = FORK_SEED.get() {
+        use ostd::mm::VmIoOnce;
+        use sha2::{Digest, Sha256};
+
+        // The host only writes while CPUs are stopped. Serialize consumption
+        // with output so no other CPU can use the inherited stream first.
+        if slot.read_once::<u64>(0).unwrap() != 0 {
+            let mut prior = [0u8; 32];
+            rng.fill_bytes(&mut prior);
+            let mut hash = Sha256::new_with_prefix(b"pvisor-live-fork-rng-v1");
+            hash.update(prior);
+            for offset in (0..32).step_by(8) {
+                hash.update(slot.read_once::<u64>(offset).unwrap().to_le_bytes());
+                slot.write_once(offset, &0u64).unwrap();
+            }
+            *rng = StdRng::from_seed(hash.finalize().into());
+        }
+    }
+    rng.fill_bytes(dst);
 }
 
 pub(crate) fn init() {

@@ -11,7 +11,7 @@ pub use crate::api::RamReclaim;
 
 pub(crate) const IMAGE_INDEX_GPA: GuestAddress = GuestAddress((1 << 32) + (2 << 20));
 
-const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
+pub(super) const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
 const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
 pub(crate) const WAL_HEADER_SIZE: usize = 4096;
 pub(crate) const WAL_MAPPED_PAYLOAD: usize = 1024 * 1024;

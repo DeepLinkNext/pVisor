@@ -11,6 +11,7 @@ impl Replica {
         let mut dirs: Vec<_> = self.stage.tree.directories.iter().collect();
         dirs.sort_by_key(|(_, path)| path.components().count());
         let mut files = BTreeMap::new();
+        let shared: BTreeSet<_> = self.shared.values().map(|pin| pin.key).collect();
         let mut modes = Vec::new();
         let result = (|| {
             for (&id, path) in dirs {
@@ -57,7 +58,9 @@ impl Replica {
                         restore_times(&src, &dest, &info)?;
                     } else if info.is_file() {
                         let key = (info.dev(), info.ino());
-                        if let Some(first) = files.get(&key) {
+                        if shared.contains(&key) {
+                            fs::hard_link(&src, &dest)?;
+                        } else if let Some(first) = files.get(&key) {
                             fs::hard_link(first, dest)?;
                         } else {
                             copy_file(&src, &dest, info.permissions())?;
@@ -84,6 +87,8 @@ impl Replica {
         }
         result.and(restore)?;
         Ok(Self {
+            dirty_dirs: None,
+            shared: self.shared.clone(),
             scratch,
             stage,
             end: self.end,

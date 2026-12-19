@@ -1091,6 +1091,8 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
             all(target_os = "linux", target_arch = "x86_64")
         ))]
         snapshot_devices_frozen: false,
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        has_root_wal: vm_resources.root_wal.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         raw_kernel_mapping: match &payload {
             #[cfg(not(feature = "tee"))]
@@ -1150,6 +1152,22 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         vm_resources
             .rust_native_kernel
             .then(|| _shm_manager.regions()),
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(all(target_arch = "x86_64", not(feature = "aws-nitro")))]
+            if vm_resources.rust_native_kernel
+                && vm_resources.snapshot_profile
+                && vm_resources.root_wal.is_some()
+                && vm_resources.machine_restore.is_none()
+                && std::env::var("PVISOR_DIAG_WAL_RECLAIM").as_deref() != Ok("off")
+            {
+                vm_resources.ram_backing.clone()
+            } else {
+                None
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "aws-nitro"))))]
+            None
+        },
     )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
@@ -1821,6 +1839,17 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         let memory = restore
             .map_ram(&arch_mem_regions)
             .map_err(StartMicrovmError::GuestMemoryMmap)?;
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        let memory = if let Some(wal) = &vm_resources.root_wal {
+            crate::vmm::ram::map_diagnostic_window(
+                memory,
+                wal.window.clone(),
+                crate::vmm::ram::WAL_WINDOW_SIZE,
+            )
+            .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?
+        } else {
+            memory
+        };
         return Ok((
             memory,
             arch_mem_info,
@@ -2316,6 +2345,14 @@ fn attach_fs_devices(
     if !resources.rust_native_kernel || resources.vm_config().vcpu_count != Some(1) {
         profile.queue_handoff = crate::env::fs::QueueHandoff::Off;
     }
+    // Branch restore cannot carry host-local cache entries across runners.
+    if resources.rust_native_kernel && resources.snapshot_profile {
+        profile.lower_data_cache = false;
+        profile.logical_data_cache = false;
+        profile.logical_directory_cache = false;
+        profile.negative_entry_cache = false;
+        profile.readonly_flush_elision = false;
+    }
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {
         let fs = Arc::new(Mutex::new(
@@ -2698,13 +2735,14 @@ fn attach_balloon_device(
     event_manager: &mut EventManager,
     intc: IrqChip,
     _native_windows: Option<Vec<(GuestAddress, usize)>>,
+    #[cfg(target_os = "linux")] source: Option<Arc<std::fs::File>>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let balloon = crate::devices::virtio::Balloon::new().unwrap();
     #[cfg(target_os = "linux")]
     let balloon = match _native_windows {
-        Some(windows) => balloon.with_native_ram_policy(windows),
+        Some(windows) => balloon.with_native_ram_policy(windows, source),
         None => balloon,
     };
     let balloon = Arc::new(Mutex::new(balloon));

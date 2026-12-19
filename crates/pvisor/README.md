@@ -1498,6 +1498,50 @@ ready after the caller times out. With `PVISOR_STARTUP_TIMING=1`, a wait that
 continues past 30 seconds emits `oci.start.wait.30s`. The wait, guest Ping
 response, ready publication and caller observation carry the same generation ID.
 
+For live forks, issue new work only after child readiness. The Linux guest
+supervisor mixes fresh host randomness into the kernel and requests an
+immediate reseed before reporting the child ready. This requires a writable
+urandom device and support for RNDRESEEDCRNG. Linux tasks can run during
+resume before this handshake. Both guest kernels inherit any application
+PRNG state, buffered random bytes and already issued IDs in RAM. Quiesce
+the workload before capture and refresh such application state per child.
+
+### Experimental Rust root WAL live fork
+
+Use a CLI built with a compatible native kernel on Linux x86-64 KVM.
+Keep both settings for the parent and the branch command. Use an isolated
+image with no external mounts. Flush application buffers and pause writers
+until branching completes. The source supervisor calls syncfs on the root
+before capture. A sync error or missing acknowledgement fails the branch.
+This publishes pending guest filesystem writes to the host upper. It cannot
+flush userspace buffers or serialize concurrent application writes.
+
+```sh
+export PVISOR_GUEST_KERNEL=rust-native PVISOR_REQUIRE_ROOT_WAL=1
+pvisor run -d --branchable --network none --cpus 1 --memory 384m --name source IMAGE COMMAND
+# Wait for the application's readiness signal.
+pvisor container branch source --names child1 child2
+```
+
+The parent and children use one or two vCPUs each. Ordinary child RAM uses
+the same sealed backing as Linux live fork. The source and its children read
+one shared, read-only WAL history. Each VM retains its own mapped window and
+appends new data privately. A later fork from the same source creates a new
+history and leaves existing children on their original history.
+
+Capture requires a synced WAL with no history reclamation. If the host has
+already reclaimed WAL blocks, start a fresh source. Children share one
+read-only filesystem checkpoint per capture. Each child builds a private
+directory tree and replays only later changes. Nonempty tracked regular
+files share checkpoint inodes until a data or metadata change. Linux then
+tries a native reflink into a private ordinary file. On filesystems without
+clone support, budget for a whole-file sparse copy in each replica,
+including the refresh spare. Capture and verification still read the data.
+Keep the store private and on one filesystem that supports hard links.
+Use running container `cp` to change a shared file. Stopped `cp` refuses
+writes to pinned files.
+Nested branches, managed children, offload and durable snapshots are unsupported.
+
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
 skips background Image Pack publication. Each instance and its forks pin the
@@ -2520,6 +2564,12 @@ checkpoint、持久化计时和 frontend/owner 关联日志默认关闭；设置
 失败记录保留实际尝试的阶段，不代表回滚；同步顺序和错误语义不变。
 `pid` 标识进程，`tid` 在 Linux/macOS 上标识宿主线程，其他平台为 `0`；
 记录不包含目标路径或序列化内容。关闭时回执发布不生成这些记录或额外的序列化计时。
+
+开启计时后，`oci-fork.client.request.begin` 和 `oci-fork.source.request.received`
+记录分支请求的发送和接收。Rust WAL 路径的 `oci-fork.source.sync.begin`、
+`sync.sent` 和 `sync.ready` 分别标记开始连接、写完请求和收到成功回复。
+`oci-fork.source.capture.begin` 到 `oci-fork.source.quiesced` 包含通道排空和冻结，
+随后到 `oci-fork.source.ram.captured` 包含 CPU、设备和内存捕获。
 
 普通 host 执行另外标记 `process.spawn_begin` / `process.spawn_ready`，供分析器截断启动窗口。
 这些标记说明宿主已创建进程，不证明应用或 VM guest 就绪。不同进程、不同 profiler 的相对

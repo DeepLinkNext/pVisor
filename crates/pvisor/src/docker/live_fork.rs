@@ -95,6 +95,8 @@ pub(super) fn inherited_ram(directory: &Path) -> anyhow::Result<Option<File>> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ForkState {
+    #[serde(default)]
+    root_wal: bool,
     machine: MachineSnapshot,
     frozen_root: PathBuf,
     extents: Vec<RamRestoreExtent>,
@@ -153,7 +155,17 @@ impl ForkState {
             self.ram_identity == (stat.dev(), stat.ino()),
             "foreign RAM handle"
         );
-        rebind(&mut self.machine, &self.frozen_root, dir, &self.image)?;
+        ensure!(
+            self.root_wal == rust_native(),
+            "fork guest kernel selection changed"
+        );
+        rebind(
+            &mut self.machine,
+            &self.frozen_root,
+            dir,
+            &self.image,
+            self.root_wal,
+        )?;
         self.machine
             .rebind_vsock_listener(control::CONTROL_PORT, &self.source_control, control)?;
         Ok(MachineRestore {
@@ -162,6 +174,24 @@ impl ForkState {
             ram_extents: self.extents,
         })
     }
+}
+
+pub(super) fn reseed_linux(store: &Store, instance: &Instance) -> anyhow::Result<()> {
+    if rust_native() {
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let mut guest = store.connect(instance)?;
+    guest.write_frame(&Request::ReseedLinux {})?;
+    guest.write_frame(&seed)?;
+    seed.fill(0);
+    let reply: Reply = guest.read_frame().context("reseed Linux fork child")?;
+    ensure!(
+        matches!(reply, Reply::Ready),
+        "Linux fork reseed failed: {reply:?}"
+    );
+    Ok(())
 }
 
 pub(super) struct RunningRecord(std::thread::JoinHandle<anyhow::Result<tempfile::NamedTempFile>>);
@@ -195,7 +225,12 @@ impl RunningRecord {
     }
 }
 
+fn rust_native() -> bool {
+    std::env::var_os("PVISOR_GUEST_KERNEL").is_some_and(|v| v == "rust-native")
+}
+
 pub(super) struct Source {
+    root_wal: bool,
     listener: UnixListener,
     store_root: PathBuf,
     dir: PathBuf,
@@ -221,6 +256,7 @@ impl Source {
         let dir = store.directory(&instance.id);
         register_image(&dir, &retained)?;
         Ok(Self {
+            root_wal: rust_native(),
             listener,
             store_root: store.root.clone(),
             dir,
@@ -256,24 +292,41 @@ impl Source {
                             stage.canonicalize()? == stage && stage.is_dir(),
                             "invalid staging directory"
                         );
+                        crate::util::startup_mark("oci-fork.source.request.received");
+                        if self.root_wal {
+                            crate::util::startup_mark("oci-fork.source.sync.begin");
+                            let mut guest = UnixStream::connect(&self.control)?;
+                            guest.set_write_timeout(Some(Duration::from_secs(5)))?;
+                            guest.set_read_timeout(Some(Duration::from_secs(30)))?;
+                            guest.write_frame(&Request::SyncRoot {})?;
+                            crate::util::startup_mark("oci-fork.source.sync.sent");
+                            let reply: Reply =
+                                guest.read_frame().context("sync root before fork")?;
+                            ensure!(
+                                matches!(reply, Reply::Ready),
+                                "guest root sync failed: {reply:?}"
+                            );
+                            crate::util::startup_mark("oci-fork.source.sync.ready");
+                        }
                         crate::util::startup_mark("oci-fork.source.capture.begin");
                         let ram = memory_file()?;
                         let (machine, extents, upper, work) = handle
                             .with_snapshot_quiesced(Duration::from_secs(30), |frozen| {
                                 let op = (|| -> anyhow::Result<_> {
+                                    crate::util::startup_mark("oci-fork.source.quiesced");
                                     let (mut state, extents) = frozen
                                         .capture_branch_state(&ram)
                                         .map_err(anyhow::Error::msg)?;
                                     crate::util::startup_mark("oci-fork.source.ram.captured");
-                                    let upper = copy_live_tree(
-                                        &self.dir.join("upper"),
-                                        &stage.join("upper"),
+                                    let (upper, work) =
+                                        copy_fork_trees(&self.dir, &stage, self.root_wal)?;
+                                    rebind(
+                                        &mut state,
+                                        &self.dir,
+                                        &stage,
+                                        &self.retained,
+                                        self.root_wal,
                                     )?;
-                                    let work = copy_live_tree(
-                                        &self.dir.join("work"),
-                                        &stage.join("work"),
-                                    )?;
-                                    rebind(&mut state, &self.dir, &stage, &self.retained)?;
                                     Ok((state, extents.unwrap_or_default(), upper, work))
                                 })();
                                 op.map_err(|e| format!("{e:#}"))
@@ -287,6 +340,7 @@ impl Source {
                         );
                         let m = ram.metadata()?;
                         let saved = ForkState {
+                            root_wal: self.root_wal,
                             machine,
                             frozen_root: stage.clone(),
                             extents,
@@ -322,12 +376,72 @@ impl Source {
     }
 }
 
+fn copy_fork_trees(
+    dir: &Path,
+    stage: &Path,
+    root_wal: bool,
+) -> anyhow::Result<(TreeInventory, TreeInventory)> {
+    let upper = stage.join("upper");
+    let work = stage.join("work");
+    if !root_wal {
+        return Ok((
+            copy_live_tree(&dir.join("upper"), &upper)?,
+            copy_live_tree(&dir.join("work"), &work)?,
+        ));
+    }
+    // Restoring the checkpoint publishes the upper. Scratch replicas stay with the source.
+    fs::create_dir(&upper)?;
+    fs::create_dir(&work)?;
+    // Keep the immutable history outside the per-child tree inventory.
+    fs::rename(
+        dir.join("work/branch-wal/window"),
+        stage.join("wal-history"),
+    )?;
+    fs::rename(
+        dir.join("work/branch-wal/checkpoint"),
+        stage.join("wal-checkpoint"),
+    )?;
+    fs::rename(
+        dir.join("work/branch-wal/objects"),
+        stage.join("wal-objects"),
+    )?;
+    copy_live_tree(&dir.join("work/branch-wal"), &work.join("branch-wal"))?;
+    Ok((
+        crate::environment_snapshot::inventory(&upper)?,
+        crate::environment_snapshot::inventory(&work)?,
+    ))
+}
+
 fn rebind(
     state: &mut MachineSnapshot,
     old: &Path,
     new: &Path,
     image: &ForkLower,
+    root_wal: bool,
 ) -> anyhow::Result<()> {
+    if root_wal {
+        let source = old.join("work/branch-wal");
+        let destination = new.join("work/branch-wal");
+        ensure!(
+            state.rebind_filesystem_copy(
+                "pvisor-wal-stage",
+                &source.join("wal"),
+                &destination.join("wal")
+            )? == 1,
+            "missing WAL stage"
+        );
+        let copies =
+            ["lower-upper", "lower-work"].map(|part| (source.join(part), destination.join(part)));
+        ensure!(
+            state.rebind_filesystem_stage(
+                "pvisor-root-lower",
+                &copies,
+                &[image.root().to_owned()]
+            )? == 1,
+            "missing WAL lower"
+        );
+        return Ok(());
+    }
     let copies = ["upper", "work"].map(|part| (old.join(part), new.join(part)));
     ensure!(
         state.rebind_filesystem_stage("/dev/root", &copies, &[image.root().to_owned()])? == 1,
@@ -661,6 +775,10 @@ impl Store {
                     == names.len(),
             "invalid or duplicate child names"
         );
+        ensure!(
+            !rust_native() || (!offload && placements.is_empty() && pool.is_none()),
+            "root WAL live fork does not support offload or managed children"
+        );
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;
@@ -677,6 +795,7 @@ impl Store {
         );
         let mut stream = UnixStream::connect(socket(&source)?.with_extension("fork"))?;
         stream.set_read_timeout(Some(deadline.limit(Duration::from_secs(120))?))?;
+        crate::util::startup_mark("oci-fork.client.request.begin");
         stream.write_all(id.as_bytes())?;
         let mut ok = [0];
         stream.read_exact(&mut ok)?;
@@ -689,6 +808,10 @@ impl Store {
         crate::util::startup_mark("oci-fork.client.capture.received");
         let ram = File::from(crate::ram_backing::ipc::receive_fork_fd(&mut stream)?);
         let saved = load(stage.path())?.context("missing captured machine")?;
+        ensure!(
+            saved.root_wal == rust_native(),
+            "fork guest kernel selection changed"
+        );
         let mut children = Vec::new();
         let mut staged = Vec::new();
         for name in names {
@@ -711,6 +834,29 @@ impl Store {
                     &copy_live_tree(&stage.path().join(part), &dir.join(part))? == inventory,
                     "fork filesystem changed"
                 );
+            }
+            if saved.root_wal {
+                fs::hard_link(
+                    stage.path().join("wal-history"),
+                    dir.join("work/branch-wal/window"),
+                )?;
+                fs::hard_link(
+                    stage.path().join("wal-checkpoint"),
+                    dir.join("work/branch-wal/checkpoint"),
+                )?;
+                // Keep one pin per child so the source, staging directory and
+                // any sibling can disappear independently.
+                let objects = dir.join("work/branch-wal/objects");
+                fs::create_dir(&objects)?;
+                for entry in fs::read_dir(stage.path().join("wal-objects"))? {
+                    let entry = entry?;
+                    ensure!(
+                        entry.file_type()?.is_file()
+                            && entry.file_name().to_string_lossy().parse::<u64>().is_ok(),
+                        "invalid WAL checkpoint object"
+                    );
+                    fs::hard_link(entry.path(), objects.join(entry.file_name()))?;
+                }
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
             if !placements.is_empty() {

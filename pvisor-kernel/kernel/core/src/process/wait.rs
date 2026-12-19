@@ -34,6 +34,7 @@ bitflags! {
 impl WaitOptions {
     pub(crate) fn check(&self) -> Result<()> {
         let supported_args = WaitOptions::WNOHANG
+            | WaitOptions::WEXITED
             | WaitOptions::WSTOPPED
             | WaitOptions::WCONTINUED
             | WaitOptions::WNOWAIT;
@@ -216,6 +217,9 @@ fn try_wait_tracees(
         //
         // Reference: <https://man7.org/linux/man-pages/man2/ptrace.2.html>
         if thread.is_exited() {
+            if !wait_options.contains(WaitOptions::WEXITED) {
+                continue;
+            }
             // Lock order: tracer.tracees -> tracee_process.tasks
             if Arc::ptr_eq(&process.main_thread(), thread) && !process.status().is_zombie() {
                 // Delay reporting `TraceeExit` for a process's main-thread tracee until the
@@ -308,6 +312,9 @@ fn try_wait_children(
         }
 
         if child.status().is_zombie() {
+            if !wait_options.contains(WaitOptions::WEXITED) {
+                continue;
+            }
             let child = child.clone();
             if !wait_options.contains(WaitOptions::WNOWAIT) {
                 reap_zombie_child(

@@ -85,14 +85,67 @@ and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
 cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
 
+The guest returns `ENOSYS` for libc's `rseq` registration probe without a
+warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
+`CLONE_PIDFD`. That combination and any `clone3` request with
+`CLONE_DETACHED` fail with `EINVAL`. `waitid` reports exits only with
+`WEXITED` and preserves them for a later wait when given `WNOWAIT`.
+`wait4` always waits for exits and rejects both explicit flags.
+
+Build [the syscall probe](tests/syscall_compat.c) with
+`cc -static -O2 -Wall -Wextra -Werror` and run it in a Rust guest.
+Expect `SYSCALL_COMPAT_OK` and exit status 0.
+
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
 disable it. The allocator offers
 newly coalesced, aligned 2 MiB blocks when at least 8 MiB appears free.
-At most one block is reserved until the host returns the descriptor. A
-simultaneous free while that slot is occupied is not retried, and small
-free blocks are not reported. Returned blocks are not offered again by
-the return operation. There is no periodic scan or balloon inflation.
+Ordinary boots reserve one block at a time. With `pvisor_wal_fork=1`
+the allocator can hold up to 24 reservations, including producers and
+all blocks in the one in-flight chain. Each additional immediate offer
+charges 2 MiB per reservation against one twelfth of the current free
+estimate. A full queue skips new offers. Returning a completed block
+does not enqueue it again.
+
+On x86_64 WAL fork boots with multiple CPUs, the kernel tracks frame
+references held by pending TLB reclamation callbacks. At 1,024 references
+(4 MiB at 4 KiB per page), each CPU entering user mode reports a quiescent
+state after the normal atomic-context check. Remote flushes can hold
+duplicate references, so this threshold estimates pressure rather than
+unique resident bytes. The extra reports stop below the threshold.
+The TLB flush order and RCU grace-period requirements are unchanged.
+
+WAL fork boots remember possible 256 KiB blocks in a fixed 4,096-slot
+table. At the start of each timed wait the reporter selects 5 ms if it
+finds at least 16 occupied slots, otherwise 200 ms. Hints estimate the
+backlog and may include partially free blocks. After a quiet interval
+with no change in pending buddy activity, the reporter checks that no
+other non-idle task is runnable. Intact and
+split blocks share a budget of 160 blocks (40 MiB) per slice. If that
+budget runs out with slots still unvisited, the worker waits for another
+quiet interval and resumes at the next slot. The 256 KiB scan visits
+the table once at most, in up to four slices (160 MiB).
+
+If whole blocks could not be reserved, one more quiet interval allows
+a single 64 KiB pass over failed hints in the visited portion. Each
+quarter needs a separate ownership check. This adds at most 512 blocks
+(32 MiB) per generation. If a 64 KiB reservation fails, the same pass
+can try its two aligned 32 KiB halves independently. Per generation,
+at most 256 half-block attempts can reserve up to 128 blocks (4 MiB).
+A failed half is skipped. Smaller blocks do not consume the 64 KiB
+budget or schedule an extra wake. New candidates, runnable work,
+memory pressure or an immediate reservation can interrupt either scan.
+Without pending work the reporter sleeps without a timer.
+
+Hints may collide or become stale. The reporter first tries to reserve
+the entire aligned block from one pool. On SMP it can also try two
+CPU-local locks without waiting. It skips busy pairs, gaps and blocks
+requiring more than two pools. Up to eight reserved idle blocks share a
+single virtio request. All remain unavailable to the allocator until
+the device returns the chain. Immediate reports still use a single
+2 MiB descriptor and a separate byte budget. The existing freeze protocol
+covers both kinds of requests. Reported bytes need not equal host PSS
+savings.
 The allocator defers the reporter wake to a softirq: waking a task can use
 the heap, including when the freed frame came from a heap slab.
 Linux firmware does not receive this setting.
@@ -125,7 +178,10 @@ The combined product firmware receipt retains both payloads' source identities.
 `--firmware` cannot override the Rust native payload; it is rejected for this
 selection instead of loading a file or falling back to Linux.
 
-The profile requires a fresh VM without EFI, TEE, snapshots or restore.
+The profile excludes EFI, TEE and durable snapshots. Linux x86_64 KVM also
+supports [experimental OCI live fork](../crates/pvisor/README.md#experimental-rust-root-wal-live-fork)
+with a synchronized WAL root and one or two vCPUs. The checkpoint encoding
+is host-only. The guest keeps its existing WAL offsets and wire format.
 Linux x86_64/KVM accepts **1–64 vCPUs**, with at least **16 MiB**
 or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 1–10 vCPUs, 17 MiB for 11, 24 MiB for 16, 48 MiB for 32 and 96 MiB for 64.
@@ -150,10 +206,19 @@ Captured task streams use raw virtio-serial character devices, separate from
 the primary TTY. PID 1 discovers their names under `/sys/class/virtio-ports`.
 Control sends poll the completion cursor and only synchronize with the device
 when consuming a completion.
+The separate AF_VSOCK stream transport returns `EPIPE` without raising
+`SIGPIPE`. It accepts `MSG_NOSIGNAL` on sends without logging a warning for
+each supervisor reply. Other unsupported send flags still trigger a warning.
 The default console is `hvc0`; `console=ttyS0` selects a serial console when
 available. `/dev/console`, `/dev/tty` and PTYs remain available. Graphical VTs,
 framebuffer devices and evdev are not built. An unsupported or unavailable
 console fails initialization.
+
+After the system console is registered, warnings and less severe log records
+go only to that device. Earlier records, errors and more severe messages
+still reach all registered consoles, with early output as the fallback
+when none are registered. The default warning threshold is unchanged.
+
 The guest supervisor can configure the virtio Ethernet device's IPv4 address,
 netmask and on-link default gateway through socket ioctls. These operations
 require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
@@ -701,8 +766,12 @@ Queue or checkpoint wait timeouts return `ETIMEDOUT` without cancelling the
 worker. An unconfirmed transport request instead stalls the generation; its
 DMA buffers cannot be reused. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 6 adds block release hints to ABI 5, retaining timestamps, symlink ownership and compound
-rename-with-whiteout frames. The VMM supplies the launch epoch on WAL boots.
+WAL ABI 7 reserves window bytes 16 through 47 for a private restore seed
+and moves the root mask length to byte 48. On x86-64 WAL fork boots,
+the first random request after restore consumes and clears this seed
+under the kernel generator lock. It mixes the seed with prior generator
+output before serving the request. This does not alter userspace state
+inherited in RAM. ABI 7 retains the block release hints from ABI 6. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
