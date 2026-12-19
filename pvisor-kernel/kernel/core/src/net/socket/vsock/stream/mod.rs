@@ -393,8 +393,9 @@ impl Socket for VsockStreamSocket {
         message_header: MessageHeader,
         flags: SendFlags,
     ) -> Result<usize> {
-        // TODO: Deal with flags
-        if !flags.is_all_supported() {
+        // This transport already returns EPIPE without raising SIGPIPE.
+        // Rust sends MSG_NOSIGNAL on each UnixStream write.
+        if !(flags - SendFlags::MSG_NOSIGNAL).is_all_supported() {
             warn!("unsupported flags: {:?}", flags);
         }
 

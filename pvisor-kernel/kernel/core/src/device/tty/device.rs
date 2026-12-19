@@ -37,7 +37,7 @@ impl Device for TtyDevice {
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
         // Reference: <https://elixir.bootlin.com/linux/v6.18/source/drivers/tty/tty_io.c#L3511>.
-        Some(DevtmpfsNodeMeta::with_mode("tty", mkmod!(a+rw)).unwrap())
+        Some(DevtmpfsNodeMeta::with_mode("tty", mkmod!(a + rw)).unwrap())
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
@@ -81,19 +81,27 @@ pub(super) fn init_in_first_process() -> Result<()> {
         .get()
         .and_then(|consoles| consoles.first())
         .map_or("hvc0", String::as_str);
-    let inner: Arc<dyn Device> = match name {
-        "hvc0" => hvc0_device().cloned().ok_or(Error::with_message(
-            Errno::ENODEV,
-            "virtio console is unavailable",
-        ))?,
-        "ttyS0" => serial0_device().cloned().ok_or(Error::with_message(
-            Errno::ENODEV,
-            "serial console is unavailable",
-        ))?,
+    let (inner, console): (Arc<dyn Device>, _) = match name {
+        "hvc0" => (
+            hvc0_device().cloned().ok_or(Error::with_message(
+                Errno::ENODEV,
+                "virtio console is unavailable",
+            ))?,
+            aster_virtio::device::console::DEVICE_NAME,
+        ),
+        "ttyS0" => (
+            serial0_device().cloned().ok_or(Error::with_message(
+                Errno::ENODEV,
+                "serial console is unavailable",
+            ))?,
+            aster_console::UART_CONSOLE_NAME,
+        ),
         _ => return_errno_with_message!(Errno::ENODEV, "unsupported system console"),
     };
     char::register(Arc::new(TtyDevice))?;
-    char::register(Arc::new(SystemConsole { inner }))
+    char::register(Arc::new(SystemConsole { inner }))?;
+    aster_console::set_system_console(console);
+    Ok(())
 }
 
 static CONSOLES: Once<Vec<String>> = Once::new();

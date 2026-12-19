@@ -60,15 +60,143 @@ On Linux x86_64/KVM, the root WAL uses the first shared-memory address
 above guest RAM. It stays at 4 GiB when RAM fits below the MMIO gap.
 For larger guests the VMM passes the relocated byte address in
 `pvisor_wal_base`. The read-only image index, when present, follows at a
-2 MiB offset and remains outside virtio DMA memory.
+2 MiB offset and remains outside virtio DMA memory. Branch capture excludes
+the WAL window at its actual guest address. Restore maps the private WAL
+window at the same address calculated from the restored memory layout.
+Both independent and fork-enabled native WAL guests use bounded free-page
+reporting. Only eligible fork parents release holes in the shared RAM file.
 
 Rust native rootfs WAL 的共享窗口承载前 1 MiB 日志数据。后续日志写入整个宿主映射之后的
 宿主专用追加区；HVF 的 16 KiB 对齐填充不属于日志，也不计入提交游标。
 
-Root WAL ABI 6 uses boot-local, monotonically increasing logical offsets.
+On Linux x86-64 KVM, the Rust native snapshot profile requires
+`PVISOR_REQUIRE_ROOT_WAL=1`, one or two vCPUs and live-fork RAM backing
+or a matching child restore. Ineligible roots fail startup. The profile
+disables lower and logical data caches, logical directory and negative
+entry caches, and read-only flush elision.
+
+A fresh Rust WAL fork source can release reported free pages from its
+unsealed, unlinked RAM memfd. The balloon worker checks the exact backing
+file and shared writable mapping, excludes device windows and punches only
+the reported page-aligned range at its backing offset. The RAM file keeps
+its size. The worker holds the device lease through completion, so snapshot
+capture waits for the operation and the guest cannot reuse pages early.
+A failed punch is logged and the report is acknowledged. Private restores,
+WAL windows and other files cannot be punched. Set
+`PVISOR_DIAG_WAL_RECLAIM=off` before starting a source to disable this
+optimization without changing guest free-page reporting.
+
+A compatible guest with one stable, unmasked image lower can use the
+same read-only image index as a fresh WAL VM. Each runner opens the
+pinned revision and maps the cached index outside guest RAM and virtio
+DMA, with read-only guest access. The host object reader stays local to
+each runner. The fork digest binds the mapped length and the entire index
+file, including its host-only revision and object table. Each runner hashes
+the file once during setup. A restore with a different index or a change
+in index availability fails before guest execution. Roots without a
+representable index keep the virtio-fs lower path.
+
+During live fork, the frozen server checks the published, accepted and
+synced offsets and rejects staged tails or a prior reclaim checkpoint.
+The runner hard-links the following read-only files into each child's
+`work/branch-wal`. The snapshot binds the history and checkpoint index
+with SHA-256. The index in turn authenticates each shared file.
+
+- `window` holds the session IDs, mapped window and spool tail. The source
+  switches reads before punching holes in its private tail. Guests can still
+  refault data, including that of unlinked open files.
+- `checkpoint` captures the synchronized spare's namespace IDs, links,
+  sequence, xattrs and overlay markers. Its binary index is limited to
+  64 MiB. Empty files, virtual nodes and untracked entries are materialized
+  privately. Any inline extents precede the index.
+- `objects/<id>` holds one sparse, mode-0400 file per tracked nonempty
+  regular object. A child pins these inodes independently of its parent
+  and siblings. The format is private to live forks using the same build.
+
+Restore verifies the files and cursor before publishing a private directory
+tree with hard links to immutable objects. A fresh live restore whose
+verified checkpoint covers the entire published cursor inherits the
+source's synced offset without another volume-wide sync. This does not
+make the child's private namespace crash-durable. Later WAL publications
+still require their own successful barrier to advance the synced offset.
+
+Link, unlink and rename update the private namespace. Before writing, truncating or changing file metadata,
+the unpublished replica creates a private inode, restores attributes and
+relinks all current aliases together. Linux tries FICLONE at this point so
+unchanged extents stay shared. Unsupported ioctls, incompatible geometry
+and cross-device clone failures fall back to copying data extents without
+rehashing the verified object. Dense files still need a full copy on
+filesystems without clone support. A failed copy aborts the candidate before
+exchange.
+
+In a restored VM, the candidate pins the first data copy of a checkpoint
+file and newly created nonempty regular files before exchange. The spare
+consumes every frame and replays namespace operations, but replaces writes
+and truncates for pinned files with links to the completed versions. A
+temporary link keeps each source available without reopening the published
+tree. Unreadable files, unavailable links and rebuilt candidates behind
+the accepted cursor use normal replay.
+
+These links are local to the VM. A later mutation detaches all aliases in
+the candidate before changing bytes or metadata. Once the retired replica
+owns the last links, it can update in place. Further writes alternate
+between private inodes to avoid repeated whole-file copies on ext4.
+Ordinary WAL publications without a restore checkpoint keep independent
+replicas.
+
+Fork-enabled Linux roots default to `syncfs` on the host filesystem.
+On a shared volume it can wait for unrelated writes. To test a narrower
+barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
+a fork-enabled VM. This experiment targets ext4. XFS keeps the
+volume barrier. Each replica first scans its entire upper. Later
+publications include directories changed during spare refresh and
+foreground replay. Before exchange the host fsyncs regular files directly
+in these directories and then the directories, deepest first. After
+exchange it fsyncs both parent directories.
+Private overlay work stays outside the published tree. Moving a subtree
+into the upper adds all its directories to the next flush.
+
+Unsupported filesystems, symlinks, special files, inaccessible entries
+and scans exceeding 4096 directories or 4096 entries use the volume
+barrier. File or directory sync errors fail the request. A pre-exchange
+failure discards the candidate. After exchange, a retry uses the volume
+barrier before advancing the synced cursor. The opt-in mode does not
+provide crash recovery for live snapshots or cover unrelated host writes.
+
+When a batch releases a pin or uses a tree barrier, the spare starts
+refreshing after the barrier attempt. The next publication still waits for
+its spare. A failed post-exchange sync leaves the published cursor ahead
+of the synced cursor and can be retried without another exchange.
+Recovery replicas retain links to unchanged objects.
+The second private tree is deferred until a mutation or reclaim
+needs it. Replacement replicas also start at the checkpoint cursor.
+Only later frames enter the WAL decoder. With `PVISOR_STARTUP_PROFILE=1`,
+`root_wal.restore_replay` reports the bytes read by the replay loop during
+restore. It excludes digest verification and checkpoint file copies.
+
+Each VM keeps the ABI header and 1 MiB mapped payload in its own memfd.
+When a verified restore checkpoint covers the entire payload, every replica
+starts replay at or beyond its end. The host retains a SHA-256 digest of
+the payload for capture-time integrity checks and skips the separate
+publication copy. Ordinary sources and shorter checkpoints keep the byte
+copy, even if later appends fill the window. The digest is local to the
+restored process and does not change the checkpoint format.
+The remainder of the memfd is sparse up to the inherited end. Append offsets stay
+monotonic. Refaults and replay can read across the shared/private boundary.
+Reclaim hints never punch the shared file, whose lifetime follows its links
+and open descriptors. Each new capture streams the full history again.
+The digest detects mismatched copies within a trusted local store.
+This path does not provide durable recovery or application quiescence.
+
+Root WAL ABI 7 uses boot-local, monotonically increasing logical offsets.
+Bytes 16 through 47 of the window hold a private restore seed. Capture
+zeros this slot in the shared history. After validating the checkpoint,
+each restore fills the private slot from the host OS before running vCPUs.
+The root mask length moves to offset 48, leaving 4040 bytes for masks.
+Host and embedded kernel must use the same ABI.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.
-On Linux EXT, XFS, Btrfs and tmpfs, the host syncs the private upper's
+For independent roots on Linux EXT, XFS, Btrfs and tmpfs, the host syncs the private upper's
 regular files and directories bottom-up before exchange, then syncs the
 moved upper and both exchange parents. Batches hold up to 256 pending descriptors.
 Groups of at least four regular files first request writeback. At most 16 fsync
@@ -97,7 +225,9 @@ If an exchange fails, a new spare can be built from the private checkpoint
 and the remaining suffix. This adds up to one full private tree during normal
 operation. This is session-local recovery. A crashed VM cannot resume from it.
 
-Replay buffers contiguous writes by object within a private batch. A link or
+Within a private batch, replay coalesces up to 64 KiB of contiguous writes
+per object. The host flushes the pending bytes before appending a record
+that would exceed this limit or start at a different offset. A link or
 rename preserves the pending bytes. Removing the last name discards them;
 resize and explicit timestamps flush that object first. Eviction and batch
 completion flush surviving data before exchange. This does not remove bytes
@@ -573,6 +703,26 @@ mise run test -- pvisor-vm -- \
 身份不是 PFN，也不是宿主净物理内存测量；不由此承诺节省比例。真实 Linux
 容器与压缩池组合的验收入口见 daemon README。
 
+### Linux x86_64 共享页池的映射与扫描限制
+
+共享页扫描器在 vCPU 屏障外读取进程的映射数量。每次固定地址替换最多
+额外产生两个映射区，按这个上界扣减预算。预留约四分之一的
+`vm.max_map_count` 给空闲页报告和其他映射。剩余预算不足一批或计数
+不可用时，暂缓新扫描。两次重新计数至少相隔 15 秒。这个预算只约束
+扫描器，其他线程的映射和必要的空闲页转换仍可能消耗余量。
+
+扫描器优先读取当前 cgroup 的内存 PSI，不可用时尝试主机 PSI。相隔至少
+100 ms 的两次观测中，若 `full` 停顿占比达 10%，或扫描唤醒延迟或单批
+耗时达到 250 ms，推迟可选扫描 1 秒。已经发布但未提交的引用照常
+释放。即使扫描暂停，仍处理 Guest 空闲页报告并定期检查共享池。
+开启内存指标时，`pvisor-shared-defer` 区分 `pressure` 和 `map_budget`。
+
+冷页维护注册后，暂停前先通过本轮独立通道等待所有 vCPU 就绪。3 秒内未到齐
+则取消本轮，保留待处理的空闲页报告，已到达和迟到的 vCPU 都继续运行。
+全部就绪后才提交暂停并尝试关闭设备访问。提交后恢复使用 30 秒的整组
+确认期限。通道断开、提交后超时或确认不匹配仍会终止失败的控制路径。
+普通控制操作继续使用 3 秒。共享池的协议期限保持不变。
+
 ### Apple Silicon 运行期物理页合并（实验）
 
 `ColdRamOptions { page_granular: true, share_resident: true, .. }` 选择 HVF
@@ -714,7 +864,9 @@ daemon sealed store 的编码、IPC 和描述符校验在 pVisor 中；本 crate
 
 共享模式将 balloon free-page reporting 交给 pager：每个设备最多保留一条
 未确认的 descriptor chain，仅暂存 guest 地址/长度与完成状态，不保留 device
-lease。guest 在 used-ring 确认前不能复用报告页。worker 在 CPU 停驻和设备排空
+lease。guest 在 used-ring 确认前不能复用报告页。Linux x86_64 共享池收到报告时
+会唤醒等待中的 pager，提前处理报告不会重置下一次共享扫描的截止时间。
+worker 在 CPU 停驻和设备排空
 窗口校验完整 RAM 范围（含对齐、溢出、区域间隙及固件/设备排除），替换为稀疏
 私有匿名零页；旧池引用在窗口外释放，然后通知队列 owner 发布 used ring。
 不能直接对私有文件页使用 MADV_DONTNEED，否则 backing 字节可能再次出现。

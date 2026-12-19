@@ -11,7 +11,10 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
     },
     sync::{
         Arc, Mutex,
@@ -98,6 +101,32 @@ fn consume_input(stream: &mut UnixStream, output: &mut impl Write) -> io::Result
     }
 }
 
+fn fork_reply(stream: &mut UnixStream, result: io::Result<()>) -> io::Result<()> {
+    let reply = match result {
+        Ok(()) => Reply::Ready,
+        Err(err) => Reply::Error {
+            message: err.to_string(),
+        },
+    };
+    GuestFrameWrite::write_frame(stream, &reply)
+}
+
+fn reseed_linux(mut seed: [u8; 32]) -> io::Result<()> {
+    let mut random = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/dev/urandom")?;
+    let meta = random.metadata()?;
+    if !meta.file_type().is_char_device() || meta.rdev() != libc::makedev(1, 9) {
+        return Err(io::Error::other("expected Linux urandom device"));
+    }
+    random.write_all(&seed)?;
+    seed.fill(0);
+    // Linux _IO('R', 0x07) mixes the pool immediately without crediting entropy.
+    const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+    check(unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG as _, 0) })
+}
+
 fn serve(
     mut stream: UnixStream,
     config: &GuestConfig,
@@ -124,8 +153,21 @@ fn serve(
     } else {
         request
     };
-    stream.set_read_timeout(None)?;
+    if !matches!(request, Request::ReseedLinux {}) {
+        stream.set_read_timeout(None)?;
+    }
     match request {
+        Request::ReseedLinux {} => {
+            let seed: [u8; 32] = GuestFrameRead::read_frame(&mut stream)?;
+            fork_reply(&mut stream, reseed_linux(seed))
+        }
+        Request::SyncRoot {} => {
+            let root = std::fs::File::open("/")?;
+            fork_reply(
+                &mut stream,
+                check(unsafe { libc::syncfs(root.as_raw_fd()) }),
+            )
+        }
         Request::Ping {} => GuestFrameWrite::write_frame(&mut stream, &Reply::Ready),
         Request::Info {} => GuestFrameWrite::write_frame(
             &mut stream,

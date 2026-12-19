@@ -27,6 +27,8 @@ pub enum FsSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wal_digest: Option<[u8; 32]>,
     pub(crate) options: u64,
     pub(crate) next_inode: u64,
     pub(crate) fs: FsSnapshot,

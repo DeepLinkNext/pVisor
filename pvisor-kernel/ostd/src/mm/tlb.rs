@@ -270,6 +270,91 @@ const FLUSH_ALL_PAGES_THRESHOLD: usize = 32;
 const FRAMES_PER_BATCH: usize = 128;
 type FrameBatch = Arc<Vec<Frame<dyn AnyFrameMeta>>>;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod backlog {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    // A remote flush can retain another reference to the same frame.
+    const THRESHOLD: usize = (4 << 20) / PAGE_SIZE;
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+    fn enabled(cmdline: &str, cpus: usize) -> bool {
+        cpus > 1
+            && cmdline
+                .split_ascii_whitespace()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "pvisor_wal_fork=1")
+    }
+
+    pub(crate) fn init(cmdline: &str, cpus: usize) {
+        ENABLED.store(enabled(cmdline, cpus), Relaxed);
+    }
+
+    fn under_pressure(references: usize) -> bool {
+        references >= THRESHOLD
+    }
+
+    pub(crate) fn needs_progress() -> bool {
+        // This estimate only schedules a quiescent point. RCU owns reclamation.
+        under_pressure(PENDING.load(Relaxed))
+    }
+
+    pub(super) fn references(frames: &LinkedList<FrameBatch>) -> usize {
+        frames.iter().map(|batch| batch.len()).sum()
+    }
+
+    struct DeferredFrames {
+        _frames: LinkedList<FrameBatch>,
+        references: usize,
+    }
+
+    impl Drop for DeferredFrames {
+        fn drop(&mut self) {
+            // Stop charging the batch as the callback starts, before releasing its frames.
+            PENDING.fetch_sub(self.references, Relaxed);
+        }
+    }
+
+    pub(super) fn defer(frames: LinkedList<FrameBatch>) {
+        if ENABLED.load(Relaxed) {
+            let references = references(&frames);
+            PENDING.fetch_add(references, Relaxed);
+            drop(RcuDrop::new(DeferredFrames {
+                _frames: frames,
+                references,
+            }));
+        } else {
+            drop(RcuDrop::new(frames));
+        }
+    }
+
+    #[cfg(ktest)]
+    mod test {
+        use super::*;
+        use crate::prelude::ktest;
+
+        #[ktest]
+        fn four_mib_of_frame_references_triggers_progress() {
+            assert!(!under_pressure(0));
+            assert!(!under_pressure(1023));
+            assert!(under_pressure(1024));
+            assert!(under_pressure(1025));
+        }
+
+        #[ktest]
+        fn only_smp_wal_fork_boots_track_frames() {
+            assert!(!enabled("pvisor_wal_fork=1", 1));
+            assert!(!enabled("pvisor_wal_fork=0", 2));
+            assert!(!enabled("name=pvisor_wal_fork=1", 2));
+            assert!(!enabled("-- pvisor_wal_fork=1", 2));
+            assert!(enabled("quiet pvisor_wal_fork=1 -- init", 2));
+        }
+    }
+}
+
 struct OpsStack {
     /// From 0 to `num_ops`, the array entry must be initialized.
     ops: [MaybeUninit<TlbFlushOp>; FLUSH_ALL_PAGES_THRESHOLD],
@@ -382,9 +467,18 @@ impl OpsStack {
     fn clear_without_flush(&mut self) {
         self.num_pages_to_flush = 0;
         self.num_ops = 0;
-        if !self.frame_keeper.is_empty() {
-            let _ = RcuDrop::new(core::mem::take(&mut self.frame_keeper));
+        self.defer_frames();
+    }
+
+    fn defer_frames(&mut self) {
+        if self.frame_keeper.is_empty() {
+            return;
         }
+        let frames = core::mem::take(&mut self.frame_keeper);
+        #[cfg(target_arch = "x86_64")]
+        backlog::defer(frames);
+        #[cfg(not(target_arch = "x86_64"))]
+        drop(RcuDrop::new(frames));
     }
 
     fn ops_iter(&self) -> impl Iterator<Item = &TlbFlushOp> {
@@ -397,9 +491,7 @@ impl OpsStack {
 
 impl Drop for OpsStack {
     fn drop(&mut self) {
-        if !self.frame_keeper.is_empty() {
-            let _ = RcuDrop::new(core::mem::take(&mut self.frame_keeper));
-        }
+        self.defer_frames();
     }
 }
 
@@ -424,6 +516,11 @@ mod test {
             assert!(Arc::ptr_eq(a, b));
             assert!(a.capacity() <= FRAMES_PER_BATCH);
         }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            backlog::references(&remote.frame_keeper),
+            2 * FRAMES_PER_BATCH + 1
+        );
         local.clear_without_flush();
         assert_eq!(
             remote.frame_keeper.iter().map(|v| v.len()).sum::<usize>(),

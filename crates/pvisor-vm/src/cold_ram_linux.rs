@@ -10,8 +10,8 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -302,6 +302,130 @@ fn file_hint_setting(value: Option<std::ffi::OsString>) -> io::Result<bool> {
         )),
     }
 }
+// MAP_FIXED can split one VMA into three. Count actual VMAs again only
+// after spending the conservative allowance, outside of CPU/device barriers.
+#[derive(Default)]
+struct MappingBudget {
+    replacements: usize,
+    retry_at: Option<Instant>,
+}
+
+impl MappingBudget {
+    const BATCH: usize = scan::BATCH_BYTES / 4096;
+
+    fn charge(&mut self, replacements: usize) {
+        self.replacements = self.replacements.saturating_sub(replacements);
+    }
+
+    fn admit(&mut self, now: Instant, measure: impl FnOnce() -> Option<(usize, usize)>) -> bool {
+        if self.replacements >= Self::BATCH {
+            return true;
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        // Reserve a quarter for free reports, other threads and mapping churn.
+        self.replacements = measure().map_or(0, |(limit, used)| {
+            (limit - limit / 4).saturating_sub(used) / 2
+        });
+        // Avoid repeated full maps walks near the watermark.
+        self.retry_at = Some(now + Duration::from_secs(15));
+        self.replacements >= Self::BATCH
+    }
+
+    fn measure() -> Option<(usize, usize)> {
+        use std::io::Read;
+        let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let mut maps = std::fs::File::open("/proc/self/maps").ok()?;
+        let mut buffer = [0u8; 16384];
+        let mut count = 0;
+        loop {
+            let n = maps.read(&mut buffer).ok()?;
+            if n == 0 {
+                return (count > 0).then_some((limit, count));
+            }
+            count += buffer[..n].iter().filter(|&&byte| byte == b'\n').count();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScanPressure {
+    psi: Option<std::fs::File>,
+    last: Option<(Instant, u64)>,
+    defer_until: Option<Instant>,
+}
+
+impl ScanPressure {
+    fn open() -> Self {
+        let psi = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|groups| {
+                let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+                if path.split('/').any(|part| part == "..") || path.starts_with('/') {
+                    return None;
+                }
+                std::fs::File::open(
+                    std::path::Path::new("/sys/fs/cgroup")
+                        .join(path)
+                        .join("memory.pressure"),
+                )
+                .ok()
+            });
+        Self {
+            psi: psi.or_else(|| std::fs::File::open("/proc/pressure/memory").ok()),
+            ..Self::default()
+        }
+    }
+
+    fn full_us(file: &std::fs::File) -> Option<u64> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 512];
+        let n = file.read_at(&mut bytes, 0).ok()?;
+        let full = std::str::from_utf8(&bytes[..n])
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("full "))?;
+        full.split_ascii_whitespace()
+            .find_map(|s| s.strip_prefix("total="))?
+            .parse()
+            .ok()
+    }
+
+    fn busy(&mut self, started: Instant) -> bool {
+        let now = Instant::now();
+        let stalled = now.saturating_duration_since(started) >= scan::REJECT_RETRY;
+        let sample_due = self
+            .last
+            .is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_millis(100));
+        let full = if sample_due {
+            self.psi.as_ref().and_then(Self::full_us)
+        } else {
+            None
+        };
+        self.observe(now, stalled, full)
+    }
+
+    fn observe(&mut self, now: Instant, stalled: bool, full: Option<u64>) -> bool {
+        let pressure = full.is_some_and(|total| {
+            self.last
+                .replace((now, total))
+                .is_some_and(|(at, previous)| {
+                    let elapsed = now.duration_since(at).as_micros();
+                    elapsed > 0 && u128::from(total.saturating_sub(previous)) * 10 >= elapsed
+                })
+        });
+        if pressure || stalled {
+            self.defer_until = Some(now + Duration::from_secs(1));
+        }
+        self.defer_until.is_some_and(|until| now < until)
+    }
+}
+
 struct Pager<S: ColdRamStore> {
     // Pins every pointer, even while VM/device owners are shutting down.
     memory: GuestMemoryMmap,
@@ -1022,10 +1146,7 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
     if options.share_resident && !options.page_granular {
         return Err(io::Error::other("shared RAM requires 4 KiB pages"));
     }
-    if cfg!(any(
-        feature = "tee",
-        feature = "aws-nitro"
-    )) {
+    if cfg!(any(feature = "tee", feature = "aws-nitro")) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Linux cold RAM unavailable with unguarded devices or confidential RAM",
@@ -1053,7 +1174,9 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             .map_err(|_| io::Error::other("VMM lock poisoned"))?;
         let branch = locked.has_branch_ram();
         if branch && !options.share_resident {
-            return Err(io::Error::other("cold pager cannot replace branch delta mappings"));
+            return Err(io::Error::other(
+                "cold pager cannot replace branch delta mappings",
+            ));
         }
         if (locked.has_compact_restore_ram() && !branch)
             || (locked.is_paused() && !locked.fresh_boot_parked())
@@ -1067,8 +1190,23 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
         let memory = locked.guest_memory().clone();
         let kernel = locked.raw_kernel_mapping();
         let mappings = if branch {
-            memory.iter().filter(|region| region.start_addr().0.checked_add(region.len()).is_some_and(|end| end <= locked.ram_device_window_start())).map(|region| Range { start: region.as_ptr() as u64, len: region.len() }).collect()
-        } else { ranges_excluding_kernel(&memory, locked.ram_device_window_start(), kernel)? };
+            memory
+                .iter()
+                .filter(|region| {
+                    region
+                        .start_addr()
+                        .0
+                        .checked_add(region.len())
+                        .is_some_and(|end| end <= locked.ram_device_window_start())
+                })
+                .map(|region| Range {
+                    start: region.as_ptr() as u64,
+                    len: region.len(),
+                })
+                .collect()
+        } else {
+            ranges_excluding_kernel(&memory, locked.ram_device_window_start(), kernel)?
+        };
         handle
             .cold_pager_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1094,45 +1232,51 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             None
         };
         let faults = Arc::new(crate::devices::virtio::memory_gate::ColdFaultActivity::default());
-        let register = || handle.ram_registration_quiesced(|vmm| {
-                // Disable the other destructive RAM owner before registration.
-                // A closed idle gate guarantees every old balloon lease drained.
-                vmm.device_memory_gate()
-                    .install_cold_faults(faults.clone())?;
-                if let Some(reports) = &free_reports {
+        let register = || {
+            handle
+                .ram_registration_quiesced(|vmm| {
+                    // Disable the other destructive RAM owner before registration.
+                    // A closed idle gate guarantees every old balloon lease drained.
                     vmm.device_memory_gate()
-                        .install_free_reports(reports.clone())?;
-                }
-                if let Some(hints) = &read_hints {
-                    vmm.device_memory_gate().install_read_hints(hints.clone())?;
-                }
-                if let Some(uffd) = &uffd {
-                    for mapping in &mappings {
-                        // Existing bytes remain mapped; untouched/previously ballooned
-                        // holes remain zero. No new destructive owner can create holes
-                        // after the fault gate is installed. Missing faults without a
-                        // cold object are therefore safe lazy-zero allocations.
-                        uffd.register(*mapping).map_err(|error| error.to_string())?;
+                        .install_cold_faults(faults.clone())?;
+                    if let Some(reports) = &free_reports {
+                        vmm.device_memory_gate()
+                            .install_free_reports(reports.clone())?;
                     }
-                }
-                let mut pages = host_sorted_pages(
-                    &mappings,
-                    Instant::now() + Duration::from_secs(1),
-                    block_bytes,
-                );
-                if !options.share_resident {
-                    pages.enable_checksums();
-                }
-                Ok(pages)
-            })
-            .map_err(io::Error::other);
+                    if let Some(hints) = &read_hints {
+                        vmm.device_memory_gate().install_read_hints(hints.clone())?;
+                    }
+                    if let Some(uffd) = &uffd {
+                        for mapping in &mappings {
+                            // Existing bytes remain mapped; untouched/previously ballooned
+                            // holes remain zero. No new destructive owner can create holes
+                            // after the fault gate is installed. Missing faults without a
+                            // cold object are therefore safe lazy-zero allocations.
+                            uffd.register(*mapping).map_err(|error| error.to_string())?;
+                        }
+                    }
+                    let mut pages = host_sorted_pages(
+                        &mappings,
+                        Instant::now() + Duration::from_secs(1),
+                        block_bytes,
+                    );
+                    if !options.share_resident {
+                        pages.enable_checksums();
+                    }
+                    Ok(pages)
+                })
+                .map_err(io::Error::other)
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
         let pages = loop {
             if let Some(pages) = register()? {
                 break pages;
             }
             if !branch || Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM busy during cold RAM registration"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "VM busy during cold RAM registration",
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -1247,12 +1391,23 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
     let worker = std::thread::Builder::new().name("pvisor-cold-pager".into()).spawn(move || {
         let pool = worker_pager.lock().unwrap().store.clone();
         let mut cadence = branch.then(BranchScanCadence::default);
+        let mut scan_deadline = None;
+        let mut budget = MappingBudget::default();
+        let mut pressure = options.share_resident.then(ScanPressure::open);
+        let mut last_health = Instant::now();
         loop {
-            // A full adaptive scan round always yields, even when every region
-            // is productive. Empty/sparse rounds cannot spin at the 1 ms pace.
-            let delay = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned"))
-                .shared_scan.as_ref().map_or(scan::REJECT_RETRY, scan::Scanner::delay);
-            std::thread::sleep(delay);
+            // Early reports neither trigger extra scans nor postpone a due scan.
+            let scan_at = *scan_deadline.get_or_insert_with(|| {
+                let delay = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned"))
+                    .shared_scan.as_ref().map_or(scan::REJECT_RETRY, scan::Scanner::delay);
+                Instant::now() + delay
+            });
+            let remaining = scan_at.saturating_duration_since(Instant::now());
+            if let Some(reports) = &free_reports {
+                reports.wait_for_report(remaining);
+            } else {
+                std::thread::sleep(remaining);
+            }
             // Empty scans still need to observe VM teardown without a barrier.
             if handle.vmm.upgrade().is_none() {
                 break;
@@ -1265,22 +1420,51 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                     });
                     match freed {
                         Ok(Some(objects)) => {
+                            budget.charge(report.ranges.len());
                             for object in objects {
                                 pool.lock().unwrap_or_else(|_| fatal("store poisoned"))
                                     .release(object).unwrap_or_else(|error| fatal(error));
                             }
                             reports.complete(&report).unwrap_or_else(|error| fatal(error));
                         }
-                        Ok(None) => continue,
+                        Ok(None) => {
+                            // A paused VM or a busy device gate still owns the pages.
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
                         Err(error) if error == "VMM has stopped" => break,
                         Err(error) => fatal(error),
                     }
                 }
             }
+            if Instant::now() < scan_at {
+                continue;
+            }
+            scan_deadline = None;
             if cadence.as_mut().is_some_and(|policy| !policy.begin(Instant::now())) {
                 continue;
             }
+            let busy = pressure.as_mut().is_some_and(|p| p.busy(scan_at));
+            if busy || (options.share_resident && !budget.admit(Instant::now(), MappingBudget::measure)) {
+                if last_health.elapsed() >= Duration::from_secs(5) {
+                    pool.lock().unwrap_or_else(|_| fatal("store poisoned")).stats().unwrap_or_else(|error| fatal(error));
+                    last_health = Instant::now();
+                }
+                if options.metrics {
+                    eprintln!("pvisor-shared-defer reason={}", if busy { "pressure" } else { "map_budget" });
+                }
+                scan_deadline = Some(Instant::now() + scan::REJECT_RETRY);
+                continue;
+            }
+            let started = Instant::now();
             let mut candidates = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).candidates();
+            if options.share_resident {
+                candidates.truncate(budget.replacements);
+                if pressure.as_mut().is_some_and(|p| p.busy(started)) {
+                    scan_deadline = Some(Instant::now() + scan::REJECT_RETRY);
+                    continue;
+                }
+            }
             let sampled = quiesce_nonempty(&mut candidates, |candidates| handle.ram_quiesced(|vmm| {
                 let mut pager = worker_pager.lock().map_err(|_| "pager poisoned")?;
                 if branch {
@@ -1312,6 +1496,9 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             let mut objects = Vec::new();
             let mut put_rejections = 0;
             for snapshot in &batch.0 {
+                if pressure.as_mut().is_some_and(|p| p.busy(started)) {
+                    break;
+                }
                 // Neither VMM/barrier nor pager state is held during publication.
                 let object = publish_snapshot(&worker_pager, &pool, snapshot)
                     .unwrap_or_else(|error| fatal(error));
@@ -1322,21 +1509,30 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                 }
             }
             worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).put_rejections += put_rejections;
-            let committed = quiesce_nonempty(&mut objects, |objects| handle.ram_quiesced(|vmm| {
-                let mut pager = worker_pager.lock().map_err(|_| "pager poisoned")?;
-                let discarded_before = pager.discarded;
-                for (snapshot, object) in objects {
-                    if branch && !vmm.branch_share_candidate(pager.pages.range(snapshot.index).start).map_err(|e| e.to_string())? {
-                        continue;
-                    }
-                    // Successful publication still needs the live-byte recheck
-                    // under the second barrier before destructive discard.
-                    if let Some(published) = object.take() {
-                        *object = pager.commit(snapshot, published).map_err(|error| error.to_string())?;
-                    }
+            let defer = pressure.as_mut().is_some_and(|p| p.busy(started));
+            let committed = quiesce_nonempty(&mut objects, |objects| {
+                // Skipped publications still own their pins until the release loop below.
+                if defer {
+                    return Ok(None);
                 }
-                Ok(pager.discarded > discarded_before)
-            }));
+                handle.ram_quiesced(|vmm| {
+                    let mut pager = worker_pager.lock().map_err(|_| "pager poisoned")?;
+                    let discarded_before = pager.discarded;
+                    for (snapshot, object) in objects {
+                        if branch && !vmm.branch_share_candidate(pager.pages.range(snapshot.index).start).map_err(|e| e.to_string())? {
+                            continue;
+                        }
+                        // Successful publication still needs the live-byte recheck
+                        // under the second barrier before destructive discard.
+                        if let Some(published) = object.take() {
+                            *object = pager.commit(snapshot, published).map_err(|error| error.to_string())?;
+                        }
+                    }
+                    let discarded = pager.discarded - discarded_before;
+                    budget.charge((discarded / 4096) as usize);
+                    Ok(discarded > 0)
+                })
+            });
             for object in objects.into_iter().filter_map(|(_, object)| object) {
                 pool.lock().unwrap_or_else(|_| fatal("store poisoned")).release(object).unwrap_or_else(|error| fatal(error));
             }
@@ -1348,6 +1544,10 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                 },
                 Err(error) if error == "VMM has stopped" => break,
                 Err(error) => fatal(error),
+            }
+            if defer {
+                scan_deadline = Some(Instant::now() + scan::REJECT_RETRY);
+                continue;
             }
             if options.metrics {
                 // Pool RPCs never run with the pager or VM barrier held. Pool
@@ -1389,6 +1589,44 @@ mod tests {
     use crate::api::ColdRamPoolStats;
     use std::io::{Read, Write};
     use vm_memory::{Bytes, GuestAddress};
+
+    #[rstest::rstest]
+    #[case::exact_batch(4096, 2560, true)]
+    #[case::one_short(4096, 2561, false)]
+    #[case::already_full(4096, 4097, false)]
+    #[case::tiny_limit(128, 1, false)]
+    fn shared_mapping_headroom(#[case] limit: usize, #[case] used: usize, #[case] admitted: bool) {
+        let start = Instant::now();
+        let mut budget = MappingBudget::default();
+        assert_eq!(budget.admit(start, || Some((limit, used))), admitted);
+        budget.charge(1);
+        assert!(!budget.admit(start, || panic!("recount during cooldown")));
+        assert!(!budget.admit(start + Duration::from_secs(16), || None));
+        assert!(budget.admit(start + Duration::from_secs(32), || Some((4096, 24))));
+        assert!(budget.admit(start + Duration::from_secs(33), || panic!("unspent budget")));
+        budget.charge(usize::MAX);
+        assert!(!budget.admit(start + Duration::from_secs(34), || panic!(
+            "free reports charged"
+        )));
+    }
+
+    #[rstest::rstest]
+    #[case::normal(19999, false, false)]
+    #[case::pressure(20000, false, true)]
+    #[case::reset(0, false, false)]
+    #[case::worker_stall(10000, true, true)]
+    fn shared_pressure_recovery(#[case] total: u64, #[case] stall: bool, #[case] defer: bool) {
+        let start = Instant::now();
+        let mut pressure = ScanPressure::default();
+        assert!(!pressure.observe(start, false, Some(10000)));
+        let now = start + Duration::from_millis(100);
+        assert_eq!(pressure.observe(now, stall, Some(total)), defer);
+        assert_eq!(
+            pressure.observe(now + Duration::from_millis(500), false, None),
+            defer
+        );
+        assert!(!pressure.observe(now + Duration::from_secs(1), false, Some(total)));
+    }
 
     #[test]
     fn branch_scan_empty_floor_clears_on_sampling() {
@@ -1591,7 +1829,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "tee"))]
     fn shared_balloon_waits_for_remap_and_release_before_guest_reuse() {
-        use crate::devices::virtio::memory_gate::{ColdFaultActivity, SharedFreeReports, register};
+        use crate::devices::virtio::memory_gate::{register, ColdFaultActivity, SharedFreeReports};
         let mut pager = shared_pager_with_size(3 * BLOCK);
         // The reported range has both still-shared and privately written COW pages.
         for index in BLOCK / 4096..2 * BLOCK / 4096 {
@@ -1666,11 +1904,9 @@ mod tests {
             memory.read_obj::<u8>(GuestAddress(BLOCK as u64)).unwrap(),
             0xab
         );
-        assert!(
-            pager.pages[BLOCK / 4096..2 * BLOCK / 4096]
-                .iter()
-                .all(|page| page.cold.is_none())
-        );
+        assert!(pager.pages[BLOCK / 4096..2 * BLOCK / 4096]
+            .iter()
+            .all(|page| page.cold.is_none()));
     }
     #[test]
     fn shared_free_reports_reject_unaligned_outside_and_excluded_ram() {
@@ -1678,18 +1914,16 @@ mod tests {
         let start = pager.pages.range(0).start;
         // Simulate a raw firmware/device exclusion at the second page.
         pager.pages = host_sorted_pages(&[Range { start, len: 4096 }], Instant::now(), 4096);
-        assert!(
-            pager
-                .release_free_pages(&[
-                    (1, 4096),
-                    (0, 4097),
-                    (8192, 4096),
-                    (0, 8192),
-                    (u64::MAX - 4095, 8192)
-                ])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pager
+            .release_free_pages(&[
+                (1, 4096),
+                (0, 4097),
+                (8192, 4096),
+                (0, 8192),
+                (u64::MAX - 4095, 8192)
+            ])
+            .unwrap()
+            .is_empty());
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
         assert_eq!(
             pager.memory.read_obj::<u8>(GuestAddress(4096)).unwrap(),
@@ -1767,13 +2001,11 @@ mod tests {
         assert_eq!(bits[0] & 1, 1);
         assert_eq!(bits[1] & 1, 0);
         assert_eq!(bits, [PAGE_PRESENT, 0]);
-        assert!(
-            pager
-                .pages
-                .page_bitmap(pager.pagemap.as_ref(), 0..0)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pager
+            .pages
+            .page_bitmap(pager.pagemap.as_ref(), 0..0)
+            .unwrap()
+            .is_empty());
         assert_eq!(pager.sample().0.len(), 1);
         assert!(!fully_resident(empty).unwrap());
     }
@@ -1940,11 +2172,9 @@ mod tests {
         let store = pager.store.clone();
         store.lock().unwrap().reject_new = true;
         let pager = Mutex::new(pager);
-        assert!(
-            publish_snapshot(&pager, &store, &snapshot)
-                .unwrap()
-                .is_none()
-        );
+        assert!(publish_snapshot(&pager, &store, &snapshot)
+            .unwrap()
+            .is_none());
         assert_eq!(store.lock().unwrap().releases, 1);
         assert_eq!(
             pager
@@ -2116,11 +2346,9 @@ mod tests {
                 std::thread::yield_now();
             }
         });
-        assert!(
-            publish_snapshot(&state, &pool, &batch.0[0])
-                .unwrap()
-                .is_none()
-        );
+        assert!(publish_snapshot(&state, &pool, &batch.0[0])
+            .unwrap()
+            .is_none());
         resolver.join().unwrap();
         let state = state.lock().unwrap();
         assert!(state.pages[0].cold.is_none());
@@ -2279,9 +2507,11 @@ mod tests {
             )
         }
         .unwrap();
-        let writable = GuestMemoryMmap::from_regions(vec![
-            GuestRegionMmap::new(writable_raw, GuestAddress(BLOCK as u64)).unwrap(),
-        ])
+        let writable = GuestMemoryMmap::from_regions(vec![GuestRegionMmap::new(
+            writable_raw,
+            GuestAddress(BLOCK as u64),
+        )
+        .unwrap()])
         .unwrap();
         assert!(ranges_excluding_kernel(&writable, u64::MAX, Some(identity)).is_err());
         let file = Arc::new(tempfile::tempfile().unwrap());
@@ -2335,7 +2565,7 @@ mod tests {
             legacy::DummyIrqChip,
             virtio::{Balloon, DeviceQueue, InterruptTransport, VirtioDevice},
         };
-        use crate::utils::eventfd::{EFD_NONBLOCK, EventFd};
+        use crate::utils::eventfd::{EventFd, EFD_NONBLOCK};
         let report = crate::devices::virtio::VirtQueue::new(GuestAddress(0x1000), memory, 8);
         report.dtable[0].addr.set(BLOCK as u64);
         report.dtable[0].len.set(BLOCK as u32);
@@ -2365,7 +2595,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "tee"))]
     fn ordinary_balloon_discard_is_unchanged_and_cold_policy_acknowledges_without_discard() {
-        use crate::devices::virtio::memory_gate::{ColdFaultActivity, register};
+        use crate::devices::virtio::memory_gate::{register, ColdFaultActivity};
         let pager = pager(2, false);
         let memory = &pager.memory;
         let gate = register(memory);
@@ -2402,7 +2632,7 @@ mod tests {
     #[cfg(not(feature = "tee"))]
     #[ignore = "requires permitted kernel-fault userfaultfd access; real balloon free-page queue"]
     fn actual_balloon_reports_cannot_discard_resident_or_cold_pager_ram() {
-        use crate::devices::virtio::memory_gate::{ColdFaultActivity, register};
+        use crate::devices::virtio::memory_gate::{register, ColdFaultActivity};
         let mut state = pager(2, false);
         let memory = state.memory.clone();
         let gate = register(&memory);
@@ -2442,18 +2672,16 @@ mod tests {
             "resident reporting must not create unowned missing pages"
         );
         let object = state.store.lock().unwrap().put(&expected).unwrap();
-        assert!(
-            state
-                .commit(
-                    &Snapshot {
-                        index: 1,
-                        bytes: expected.clone()
-                    },
-                    object
-                )
-                .unwrap()
-                .is_none()
-        );
+        assert!(state
+            .commit(
+                &Snapshot {
+                    index: 1,
+                    bytes: expected.clone()
+                },
+                object
+            )
+            .unwrap()
+            .is_none());
         let pager = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));
         let resolver = resolver(pager.clone(), stop.clone());

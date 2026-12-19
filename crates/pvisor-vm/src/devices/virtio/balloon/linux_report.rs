@@ -1,4 +1,8 @@
-use std::ops::Range;
+use std::{
+    fs::File,
+    ops::Range,
+    os::unix::{fs::MetadataExt, io::AsRawFd},
+};
 
 use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
 
@@ -12,9 +16,16 @@ struct Span {
     guest: Range<u64>,
 }
 
+// Only the live source owns this backing. Reject named files and sealed snapshots.
+pub(super) fn unsealed_ram(file: &File) -> bool {
+    file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 0)
+        && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) } == 0
+}
+
 fn plan(
     memory: &GuestMemoryMmap,
     windows: &[Window],
+    source: Option<&File>,
     page_size: u64,
     reports: impl IntoIterator<Item = Window>,
 ) -> Vec<Span> {
@@ -37,9 +48,16 @@ fn plan(
         while start < end {
             let Some(region) = memory.find_region(GuestAddress(start)).filter(|region| {
                 region.owned()
-                    && region.file_offset().is_none()
-                    && region.flags() & (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE)
-                        == (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE)
+                    && match region.file_offset() {
+                        None => {
+                            region.flags() & (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE)
+                                == (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE)
+                        }
+                        Some(offset) => {
+                            region.flags() & libc::MAP_SHARED != 0
+                                && source.is_some_and(|file| std::ptr::eq(file, offset.file()))
+                        }
+                    }
                     && region.flags() & libc::MAP_HUGETLB == 0
                     && region.prot() & libc::PROT_WRITE != 0
             }) else {
@@ -76,7 +94,12 @@ fn plan(
     spans
 }
 
-pub(super) fn discard(memory: &GuestMemoryMmap, windows: &[Window], head: DescriptorChain<'_>) {
+pub(super) fn discard(
+    memory: &GuestMemoryMmap,
+    windows: &[Window],
+    source: Option<&File>,
+    head: DescriptorChain<'_>,
+) {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size <= 0 {
         return;
@@ -85,19 +108,49 @@ pub(super) fn discard(memory: &GuestMemoryMmap, windows: &[Window], head: Descri
         .into_iter()
         .filter(|desc| desc.is_write_only())
         .map(|desc| (desc.addr, desc.len as usize));
-    for span in plan(memory, windows, page_size as u64, reports) {
-        let addr = memory
-            .get_host_address(GuestAddress(span.guest.start))
-            .unwrap();
-        let len = (span.guest.end - span.guest.start) as usize;
-        // SAFETY: The span lies entirely within one owned anonymous mapping.
-        // The guest may reuse reported pages only after used-ring publication.
-        if unsafe { libc::madvise(addr.cast(), len, libc::MADV_DONTNEED) } != 0 {
+    for span in plan(memory, windows, source, page_size as u64, reports) {
+        reclaim(memory, span);
+    }
+}
+
+fn reclaim(memory: &GuestMemoryMmap, span: Span) {
+    let len = (span.guest.end - span.guest.start) as usize;
+    if let Some(backing) = memory.find_region(span.region).unwrap().file_offset() {
+        let Some(offset) = backing
+            .start()
+            .checked_add(span.guest.start - span.region.0)
+            .filter(|off| *off <= i64::MAX as u64 - len as u64)
+        else {
+            return;
+        };
+        // Synchronous under the device lease, before used-ring publication.
+        // A failed punch leaves the backing intact. Never fall back to another file.
+        if unsafe {
+            libc::fallocate(
+                backing.file().as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE,
+                offset as i64,
+                len as i64,
+            )
+        } != 0
+        {
             warn!(
-                "balloon: host discard failed: {}",
+                "balloon: source RAM punch failed: {}",
                 std::io::Error::last_os_error()
             );
         }
+        return;
+    }
+    let addr = memory
+        .get_host_address(GuestAddress(span.guest.start))
+        .unwrap();
+    // SAFETY: The span lies entirely within one owned anonymous mapping.
+    // The guest may reuse reported pages only after used-ring publication.
+    if unsafe { libc::madvise(addr.cast(), len, libc::MADV_DONTNEED) } != 0 {
+        warn!(
+            "balloon: host discard failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
@@ -141,6 +194,7 @@ mod tests {
         let spans = plan(
             &memory,
             &[(GuestAddress(0xa000), PAGE)],
+            None,
             PAGE as u64,
             reports.iter().map(|&(base, len)| (GuestAddress(base), len)),
         );
@@ -151,6 +205,62 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[rstest]
+    fn source_report_uses_the_authorized_mapping_offset() {
+        use std::os::fd::FromRawFd;
+        use vm_memory::FileOffset;
+        let fd = unsafe {
+            libc::memfd_create(
+                c"source-test".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        let file = Arc::new(unsafe { File::from_raw_fd(fd) });
+        file.set_len((5 * PAGE) as u64).unwrap();
+        assert!(unsealed_ram(&file));
+        let memory = GuestMemoryMmap::from_ranges_with_files(&[(
+            GuestAddress(0),
+            3 * PAGE,
+            Some(FileOffset::from_arc(file.clone(), PAGE as u64)),
+        )])
+        .unwrap();
+        memory
+            .write_slice(&[17; 3 * PAGE], GuestAddress(0))
+            .unwrap();
+        let report = [(GuestAddress(PAGE as u64), PAGE)];
+        let private = vm_memory::mmap::MmapRegionBuilder::new(3 * PAGE)
+            .with_file_offset(FileOffset::from_arc(file.clone(), PAGE as u64))
+            .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+            .with_mmap_flags(libc::MAP_PRIVATE)
+            .build()
+            .unwrap();
+        let private = vm_memory::GuestRegionMmap::new(private, GuestAddress(0)).unwrap();
+        let private = GuestMemoryMmap::from_regions(vec![private]).unwrap();
+        assert!(plan(&private, &[], Some(&file), PAGE as u64, report).is_empty());
+        let other = file.try_clone().unwrap();
+        for source in [None, Some(&other)] {
+            assert!(plan(&memory, &[], source, PAGE as u64, report).is_empty());
+        }
+        assert!(plan(&memory, &report, Some(&file), PAGE as u64, report).is_empty());
+        let mut spans = plan(&memory, &[], Some(&file), PAGE as u64, report);
+        assert_eq!(spans.len(), 1);
+        let allocated = file.metadata().unwrap().blocks();
+        reclaim(&memory, spans.pop().unwrap());
+        assert!(file.metadata().unwrap().blocks() < allocated);
+        let mut bytes = [0; 3 * PAGE];
+        memory.read_slice(&mut bytes, GuestAddress(0)).unwrap();
+        assert_eq!(&bytes[..PAGE], &[17; PAGE]);
+        assert_eq!(&bytes[PAGE..2 * PAGE], &[0; PAGE]);
+        assert_eq!(&bytes[2 * PAGE..], &[17; PAGE]);
+        assert_eq!(file.metadata().unwrap().len(), (5 * PAGE) as u64);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) },
+            0
+        );
+        assert!(!unsealed_ram(&file));
     }
 
     #[test]
@@ -180,7 +290,7 @@ mod tests {
         }
         let mut balloon = Balloon::new()
             .unwrap()
-            .with_native_ram_policy(vec![(GuestAddress((7 * PAGE) as u64), PAGE)]);
+            .with_native_ram_policy(vec![(GuestAddress((7 * PAGE) as u64), PAGE)], None);
         let queues = (0..balloon.queue_config().len())
             .map(|index| {
                 DeviceQueue::new(

@@ -1,8 +1,14 @@
 //! Synchronize a private root before exchange and pin the exchange directories for retries.
-use super::{File, Path, invalid, io, sync_volume};
+use super::{invalid, io, sync_volume, tree_sync, File, Replica, RootStage};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 pub(super) enum Barrier {
     Volume(File),
+    ForkTree {
+        slot: File,
+        target: File,
+    },
     #[cfg(target_os = "linux")]
     Tree {
         upper: File,
@@ -12,18 +18,31 @@ pub(super) enum Barrier {
 }
 
 impl Barrier {
-    pub(super) fn prepare(upper: &Path, target: &Path) -> io::Result<Self> {
-        let parent = target
+    pub(super) fn prepare(
+        root: &RootStage,
+        replica: &mut Replica,
+        incremental: bool,
+    ) -> io::Result<Self> {
+        let parent = root
+            .target
             .parent()
             .ok_or_else(|| invalid("missing WAL target parent"))?;
         let target = File::open(parent)?;
+        if root.template.fork_root.is_some() {
+            if root.tree_sync && incremental {
+                if let Some(slot) = tree_sync::prepare(replica)? {
+                    return Ok(Self::ForkTree { slot, target });
+                }
+            }
+            return Ok(Self::Volume(target));
+        }
         #[cfg(target_os = "linux")]
         {
             use nix::sys::statfs::fstatfs;
             // EXT, XFS, Btrfs and tmpfs support directory fsync.
             let magic = fstatfs(&target)?.filesystem_type().0 as u64;
             if matches!(magic, 0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994) {
-                if let Some((upper, source)) = linux::prepare(upper, magic == 0xef53)? {
+                if let Some((upper, source)) = linux::prepare(&replica.upper(), magic == 0xef53)? {
                     return Ok(Self::Tree {
                         upper,
                         source,
@@ -32,14 +51,22 @@ impl Barrier {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = upper;
         Ok(Self::Volume(target))
+    }
+
+    pub(super) fn for_retry(self) -> Self {
+        // The fork spare can refresh after a failed sync. Its dirty set no
+        // longer describes the accepted publication, so retry the whole volume.
+        match self {
+            Self::ForkTree { target, .. } => Self::Volume(target),
+            other => other,
+        }
     }
 
     pub(super) fn finish(&self) -> io::Result<()> {
         match self {
             Self::Volume(target) => sync_volume(target),
+            Self::ForkTree { slot, target } => tree_sync::finish(slot, target, File::sync_all),
             #[cfg(target_os = "linux")]
             Self::Tree {
                 upper,
@@ -60,8 +87,8 @@ mod linux {
     use super::*;
     use nix::{
         dir::{Dir, Type},
-        fcntl::{AtFlags, OFlag, openat},
-        sys::stat::{Mode, fstatat},
+        fcntl::{openat, AtFlags, OFlag},
+        sys::stat::{fstatat, Mode},
     };
     use std::{
         fs::OpenOptions,
@@ -272,7 +299,7 @@ mod linux {
         use super::*;
         use std::{
             fs,
-            os::unix::fs::{MetadataExt, symlink},
+            os::unix::fs::{symlink, MetadataExt},
             sync::Mutex,
         };
 

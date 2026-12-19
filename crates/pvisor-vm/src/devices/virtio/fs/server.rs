@@ -185,7 +185,7 @@ impl WalSpool {
         {
             return Err(einval());
         }
-        crate::root_stage::read_staged_wal(&self.file, offset, bytes)
+        self.stage.read_wal(&self.file, offset, bytes)
     }
 }
 
@@ -293,11 +293,6 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     pub fn capture_state(&self, next_inode: u64) -> io::Result<super::snapshot::ServerSnapshot> {
-        if self.wal_spool.is_some() {
-            return Err(io::Error::other(
-                "a checkpoint workspace owns a live WAL spool",
-            ));
-        }
         let guest_exit = self.guest_exit.lock().unwrap().clone();
         if matches!(guest_exit, super::guest_exit::GuestExit::Submitted) {
             return Err(io::Error::new(
@@ -317,7 +312,16 @@ impl<F: FileSystem + Sync> Server<F> {
         fs.validate_writeback(
             FsOptions::from_bits_truncate(options).contains(FsOptions::WRITEBACK_CACHE),
         )?;
+        let wal_digest = self
+            .wal_spool
+            .as_ref()
+            .map(|spool| {
+                let staged = *spool.end.lock().unwrap();
+                spool.stage.freeze_spool(&spool.file, staged)
+            })
+            .transpose()?;
         Ok(super::snapshot::ServerSnapshot {
+            wal_digest,
             options,
             next_inode,
             fs,
@@ -356,6 +360,14 @@ impl<F: FileSystem + Sync> Server<F> {
             FsOptions::from_bits_truncate(state.options).contains(FsOptions::WRITEBACK_CACHE),
         )?;
         self.fs.restore_state(&state.fs)?;
+        match (&self.wal_spool, state.wal_digest) {
+            (Some(spool), Some(digest)) => {
+                let staged = spool.stage.restore_spool(&spool.file, digest)?;
+                *spool.end.lock().unwrap() = staged;
+            }
+            (None, None) => {}
+            _ => return Err(super::snapshot::invalid("missing WAL fork state")),
+        }
         *self.guest_exit.lock().unwrap() = state.guest_exit.clone();
         self.options.store(state.options, Ordering::Relaxed);
         Ok(())
@@ -4188,7 +4200,7 @@ mod wal_spool_tests {
     fn spool(file: File) -> io::Result<WalSpool> {
         let scratch = tempfile::tempdir()?;
         let target = scratch.path().join("upper");
-        let stage = crate::root_stage::RootStage::new(scratch, target, 1, 1, None);
+        let stage = crate::root_stage::RootStage::new(scratch, target, 1, 1, None, None);
         Ok(WalSpool::new(Arc::new(file), Arc::new(stage)))
     }
 

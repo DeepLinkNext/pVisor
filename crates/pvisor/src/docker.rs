@@ -2591,6 +2591,10 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                 && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
             {
                 crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if prepared_running.is_some() {
+                    live_fork::reseed_linux(store, instance)?;
+                }
                 instance.state = "running".into();
                 running_since = Some(Instant::now());
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2933,10 +2937,9 @@ fn run_vm<Backing>(
     };
     // Pins must outlive the VMM and its filesystem workers.
     let mut file_shares = Vec::new();
+    // Let the builder select the default kernel after it sees the restore
+    // layout. Even probing embedded_kernel() unpacks and retains the image.
     let mut vm = VmBuilder::new(instance.config.cpus, instance.config.memory_mib)?;
-    if VmPlatform::embedded_kernel().is_none() {
-        vm.set_firmware_path(VmPlatform::resolve_firmware_path(None)?)?;
-    }
     if let Some(directory) = &instance.config.shared_kernel_base {
         vm.shared_kernel_base(directory.clone())?;
     }

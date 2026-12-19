@@ -16,6 +16,8 @@ mod pvisor_ioctl;
 mod wal_file;
 #[allow(dead_code)] // The decoder and producer-only API are exercised by host probes.
 mod wal_namespace;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use wal_namespace::{FORK_SEED_OFFSET, ROOT_MASK_OFFSET};
 mod wal_stage;
 mod wal_stream;
 

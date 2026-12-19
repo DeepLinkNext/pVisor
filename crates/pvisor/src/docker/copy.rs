@@ -346,6 +346,7 @@ impl Tree for Guest<'_> {
 }
 
 struct Offline {
+    wal_objects: PathBuf,
     core: OverlayCore,
     _image: ImageRoot,
 }
@@ -371,9 +372,28 @@ impl Offline {
         )?;
         Ok(Self {
             core,
+            wal_objects: directory.join("work/branch-wal/objects"),
             _image: image,
         })
     }
+    // Stopped cp bypasses WAL replay. Never truncate or change xattrs on
+    // a checkpoint inode, even when the caller can override host mode bits.
+    fn writable_upper(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let upper = self.core.copy_up(path)?;
+        let m = upper.symlink_metadata()?;
+        if m.is_file() && m.nlink() > 1 && self.wal_objects.try_exists()? {
+            for entry in fs::read_dir(&self.wal_objects)? {
+                let pin = entry?.metadata()?;
+                ensure!(
+                    (m.dev(), m.ino()) != (pin.dev(), pin.ino()),
+                    "use running cp to modify a shared WAL checkpoint file"
+                );
+            }
+        }
+        Ok(upper)
+    }
+
     fn check(&self, path: &Path) -> anyhow::Result<()> {
         for parent in path.ancestors().skip(1) {
             ensure!(
@@ -452,7 +472,7 @@ impl Tree for Offline {
     fn write(&self, path: &Path, input: &mut File, mode: u32) -> anyhow::Result<()> {
         self.check(path)?;
         let mut file = if self.stat(path)?.is_some() {
-            let upper = self.core.copy_up(path)?;
+            let upper = self.writable_upper(path)?;
             OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -476,7 +496,7 @@ impl Tree for Offline {
         Ok(())
     }
     fn chmod(&self, path: &Path, mode: u32) -> anyhow::Result<()> {
-        let upper = self.core.copy_up(path)?;
+        let upper = self.writable_upper(path)?;
         sys::set_xattr(
             &upper,
             OsStr::new("user.containers.override_stat"),

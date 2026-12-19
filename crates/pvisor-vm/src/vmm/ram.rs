@@ -35,8 +35,8 @@ pub(crate) const WAL_WINDOW_SIZE: usize = if cfg!(all(target_os = "macos", targe
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn root_wal_window() -> std::io::Result<File> {
-    use nix::fcntl::{FcntlArg, SealFlag, fcntl};
-    use nix::sys::memfd::{MFdFlags, memfd_create};
+    use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+    use nix::sys::memfd::{memfd_create, MFdFlags};
 
     let writer = File::from(memfd_create(
         c"pvisor-wal",
@@ -60,7 +60,7 @@ pub(crate) fn root_wal_window() -> std::io::Result<File> {
 pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use nix::fcntl::{FcntlArg, SealFlag, fcntl};
+        use nix::fcntl::{fcntl, FcntlArg, SealFlag};
 
         let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
@@ -94,7 +94,7 @@ pub(crate) fn map_shared_window(
     address: GuestAddress,
     size: usize,
 ) -> std::io::Result<GuestMemoryMmap> {
-    use vm_memory::{GuestRegionMmap, mmap::MmapRegionBuilder};
+    use vm_memory::{mmap::MmapRegionBuilder, GuestRegionMmap};
 
     let region = MmapRegionBuilder::new(size)
         .with_file_offset(FileOffset::from_arc(file, 0))
@@ -209,7 +209,7 @@ pub(crate) use native_thp::map as map_native_thp;
 ))]
 mod native_thp {
     use super::{GuestAddress, GuestMemoryMmap};
-    use vm_memory::{GuestMemoryRegion, GuestRegionMmap, mmap::MmapRegion};
+    use vm_memory::{mmap::MmapRegion, GuestMemoryRegion, GuestRegionMmap};
 
     const PMD_SIZE: usize = 2 << 20;
 

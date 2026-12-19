@@ -135,7 +135,23 @@ impl Vmm {
         &self,
         file: &File,
     ) -> Result<(MachineSnapshot, Option<Vec<crate::api::RamRestoreExtent>>), String> {
-        self.capture_with_ram(file, |memory| ram::capture_branch_ram(memory, file), false)
+        self.capture_with_ram(
+            file,
+            |memory| {
+                #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+                if self.has_root_wal {
+                    let (ordinary, _) = memory
+                        .remove_region(
+                            GuestAddress(super::ram::wal_gpa(&self.arch_memory_info)),
+                            super::ram::WAL_WINDOW_SIZE as u64,
+                        )
+                        .map_err(|e| format!("missing WAL window: {e:?}"))?;
+                    return ram::capture_branch_ram(&ordinary, file);
+                }
+                ram::capture_branch_ram(memory, file)
+            },
+            false,
+        )
     }
 
     fn capture_with_ram<T>(
@@ -147,6 +163,10 @@ impl Vmm {
         self.require_ram_quiesced()?;
         if !self.snapshot_devices_frozen {
             return Err("full machine freeze required".into());
+        }
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if durable && self.has_root_wal {
+            return Err("root WAL only supports live fork".into());
         }
         if file.metadata().map_err(|e| e.to_string())?.len() != 0 {
             return Err("RAM snapshot destination must be empty".into());

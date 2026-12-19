@@ -20,6 +20,7 @@ test_utils = []
 
 [dependencies]
 anyhow.workspace = true
+bincode = { version = "=2.0.1", features = ["serde"] }
 tracing.workspace = true
 tempfile = "3"
 bitfield = { version = "0.19.4", optional = true }

@@ -3,15 +3,17 @@
 #[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
 mod model;
 include!("root_stage/replay.rs");
-#[path = "root_stage/batch.rs"]
-mod batch;
-use batch::Replica;
 #[path = "root_stage/barrier.rs"]
 mod barrier;
+#[path = "root_stage/batch.rs"]
+mod batch;
 use barrier::Barrier;
+#[path = "root_stage/tree_sync.rs"]
+mod tree_sync;
+use batch::{Replica, Versions};
 use std::{
     os::fd::AsRawFd,
-    sync::{Arc, mpsc},
+    sync::{mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -34,26 +36,26 @@ pub(crate) fn wal_spool_offset(offset: u64) -> u64 {
     WAL_WINDOW_SIZE as u64 + (offset - WAL_MAPPED_PAYLOAD as u64)
 }
 
-pub(crate) fn read_staged_wal(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+fn read_staged_wal(file: &File, base: u64, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
     let mapped = (WAL_MAPPED_PAYLOAD as u64)
         .saturating_sub(offset)
         .min(bytes.len() as u64) as usize;
     let (prefix, tail) = bytes.split_at_mut(mapped);
     if !prefix.is_empty() {
-        file.read_exact_at(prefix, WAL_HEADER_SIZE as u64 + offset)?;
+        file.read_exact_at(prefix, base + WAL_HEADER_SIZE as u64 + offset)?;
     }
     if !tail.is_empty() {
-        file.read_exact_at(tail, wal_spool_offset(offset + mapped as u64))?;
+        file.read_exact_at(tail, base + wal_spool_offset(offset + mapped as u64))?;
     }
     Ok(())
 }
 
 #[derive(Default)]
 struct Publication {
+    pending: Option<Barrier>,
     end: usize,
     mapped: Arc<Vec<u8>>,
     active: Option<Replica>,
-    pending: Option<Barrier>,
     ready: Option<Replica>,
     recovery: Option<Replica>,
     refresh: Option<mpsc::Receiver<io::Result<Replica>>>,
@@ -101,6 +103,10 @@ impl Publication {
 }
 
 struct ReplicaTemplate {
+    fork_root: Option<PathBuf>,
+    history: std::sync::RwLock<Option<fork::History>>,
+    checkpoint: std::sync::OnceLock<batch::Checkpoint>,
+    replay_bytes: std::sync::atomic::AtomicUsize,
     scratch: tempfile::TempDir,
     mask: Option<String>,
     baseline: u64,
@@ -108,12 +114,18 @@ struct ReplicaTemplate {
 }
 
 pub(crate) struct RootStage {
+    tree_sync: bool,
+    image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
     // WAL_APPEND must be able to check its budget while SYNCFS holds cursor.
     synced: std::sync::atomic::AtomicU64,
     cursor: std::sync::Mutex<Publication>,
 }
+
+#[path = "root_stage/fork.rs"]
+mod fork;
+pub(crate) use fork::load_fork_window;
 
 impl RootStage {
     pub(crate) fn new(
@@ -122,9 +134,18 @@ impl RootStage {
         baseline: u64,
         generation: u64,
         mask: Option<String>,
+        fork_root: Option<PathBuf>,
     ) -> Self {
         Self {
+            tree_sync: cfg!(target_os = "linux")
+                && fork_root.is_some()
+                && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
+            image_digest: None,
             template: Arc::new(ReplicaTemplate {
+                fork_root,
+                history: Default::default(),
+                checkpoint: Default::default(),
+                replay_bytes: Default::default(),
                 scratch,
                 mask,
                 baseline,
@@ -210,14 +231,15 @@ impl RootStage {
             return Ok(());
         }
         if last.end != end {
-            self.publish(&mut last, window, end)?;
+            self.publish(&mut last, window, end, barrier)?;
+        } else {
+            barrier(
+                last.pending
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing WAL barrier"))?,
+            )?;
+            last.pending = None;
         }
-        barrier(
-            last.pending
-                .as_ref()
-                .ok_or_else(|| invalid("missing WAL barrier"))?,
-        )?;
-        last.pending = None;
         self.synced
             .store(end as u64, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -233,9 +255,18 @@ impl RootStage {
         if last.recovery.as_ref().is_none_or(|base| base.end < through) {
             // The refresh worker may still be reading the prefix. Its completed
             // spare also protects the previous checkpoint while advancing it.
-            let spare = last
-                .wait_for_spare(REFRESH_TIMEOUT)?
-                .ok_or_else(|| invalid("missing WAL spare"))?;
+            let spare = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+                Some(spare) => spare,
+                None if self
+                    .template
+                    .checkpoint
+                    .get()
+                    .is_some_and(|c| c.end() == through) =>
+                {
+                    Replica::new(&self.template)?
+                }
+                None => return Err(invalid("missing WAL spare")),
+            };
             if spare.end != through {
                 return Err(invalid("stale WAL spare"));
             }
@@ -244,7 +275,14 @@ impl RootStage {
                 None => Replica::new(&self.template),
             }
             .and_then(|mut base| {
-                base.apply_batch(through, through, &last.mapped, window)?;
+                base.apply_batch(
+                    through,
+                    through,
+                    &last.mapped,
+                    window,
+                    &self.template,
+                    Versions::None,
+                )?;
                 Ok(base)
             });
             match updated {
@@ -259,15 +297,33 @@ impl RootStage {
             }
         }
         let mut released = 0;
+        let shared = self
+            .template
+            .history
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |h| h.end);
         for range in ranges {
-            let len = range.end - range.start;
-            punch(window, wal_spool_offset(range.start), len)?;
+            // The shared prefix stays pinned until the last branch drops it.
+            let start = range.start.max(shared);
+            if start >= range.end {
+                continue;
+            }
+            let len = range.end - start;
+            punch(window, wal_spool_offset(start), len)?;
             released += len;
         }
         Ok(released)
     }
 
-    fn publish(&self, last: &mut Publication, window: &Arc<File>, end: usize) -> io::Result<()> {
+    fn publish(
+        &self,
+        last: &mut Publication,
+        window: &Arc<File>,
+        end: usize,
+        barrier: impl FnOnce(&Barrier) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
             None => match &last.recovery {
@@ -275,35 +331,58 @@ impl RootStage {
                 None => Replica::new(&self.template)?,
             },
         };
-        // Freeze accepted mapped bytes. The tail beyond the mapping is an immutable host spool.
+        // All replicas start at the checkpoint cursor. A fully covered window
+        // is behind every replay, including refresh and recovery.
+        let checkpoint = self.template.checkpoint.get();
+        let size = if checkpoint.is_some_and(|c| c.mapped_digest.is_some()) {
+            0
+        } else {
+            end.min(WAL_MAPPED_PAYLOAD)
+        };
         let accepted_end = last.end;
         let mapped = Arc::make_mut(&mut last.mapped);
+        let shared = candidate.shared_objects();
+        let mut ids = BTreeSet::new();
+        let versions =
+            if checkpoint.is_some() && candidate.end == accepted_end && last.active.is_some() {
+                Versions::Capture(&mut ids)
+            } else {
+                Versions::None
+            };
         let old_len = mapped.len();
-        let size = end.min(WAL_MAPPED_PAYLOAD);
         mapped.resize(size, 0);
         let result = window
             .read_exact_at(&mut mapped[old_len..], (WAL_HEADER_SIZE + old_len) as u64)
-            .and_then(|()| candidate.apply_batch(end, accepted_end, mapped, window))
             .and_then(|()| {
-                let upper = candidate.upper();
-                let barrier = Barrier::prepare(&upper, &self.target)?;
-                exchange(&upper, &self.target)?;
-                Ok(barrier)
+                candidate.apply_batch(end, accepted_end, mapped, window, &self.template, versions)
+            })
+            .and_then(|()| {
+                let detached = candidate.shared_objects() < shared;
+                let links = candidate.pin_versions(ids);
+                let checkpoint_only =
+                    last.active.is_none() && checkpoint.is_some_and(|c| c.end() == end);
+                let prepared = Barrier::prepare(
+                    self,
+                    &mut candidate,
+                    self.synced() == accepted_end as u64 && !checkpoint_only,
+                )?;
+                exchange(&candidate.upper(), &self.target)?;
+                Ok((detached, links, prepared))
             });
-        match result {
-            Ok(barrier) => last.pending = Some(barrier),
-            Err(err) => {
-                mapped.truncate(old_len);
-                return Err(err);
-            }
-        }
+        let (detached, links, prepared) = result.inspect_err(|_| mapped.truncate(old_len))?;
+        last.pending = None;
         last.end = end;
         let retired_slot = candidate.upper();
         let retired = last.active.replace(candidate);
+        // The verified live checkpoint inherits the source's synced cursor.
+        // Its initial private namespace contains no new guest frames.
+        if retired.is_none() && accepted_end == 0 && checkpoint.is_some_and(|c| c.end() == end) {
+            return Ok(());
+        }
         let template = Arc::clone(&self.template);
         let mapped = Arc::clone(&last.mapped);
         let window = Arc::clone(window);
-        let refresh = spawn_refresh(move || {
+        let refresh = move || {
             let mut spare = match retired {
                 Some(spare) => {
                     exchange(&retired_slot, &spare.upper())?;
@@ -311,16 +390,37 @@ impl RootStage {
                 }
                 None => Replica::new(&template)?,
             };
-            spare.apply_batch(end, end, &mapped, &window)?;
+            spare.apply_batch(
+                end,
+                end,
+                &mapped,
+                &window,
+                &template,
+                Versions::Refresh(&links),
+            )?;
             Ok(spare)
-        });
-        match refresh {
+        };
+        let start_refresh = || match spawn_refresh(refresh) {
             Ok(worker) => last.refresh = Some(worker),
             Err(err) => {
-                log::warn!("root WAL committed; could not start private replica refresh: {err}")
+                log::warn!("root WAL published; could not start private replica refresh: {err}")
             }
+        };
+        // A volume-wide sync can pick up a second whole-file copy. Keep
+        // the spare out of that barrier when checkpoint pins were dropped.
+        // Even on sync failure the exchanged tree remains the accepted one.
+        let result = if detached || matches!(prepared, Barrier::ForkTree { .. }) {
+            let result = barrier(&prepared);
+            start_refresh();
+            result
+        } else {
+            start_refresh();
+            barrier(&prepared)
+        };
+        if result.is_err() {
+            last.pending = Some(prepared.for_retry());
         }
-        Ok(())
+        result
     }
 }
 
@@ -409,15 +509,24 @@ mod tests {
     }
 
     pub(super) fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
+        root_fixture(false)
+    }
+
+    pub(super) fn root_fixture(
+        fork: bool,
+    ) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
-        let scratch = tempfile::tempdir_in(temp.path())?;
+        // Match the VM builder when TMPDIR contains a symlink.
+        let root = temp.path().canonicalize()?;
+        let scratch = tempfile::tempdir_in(&root)?;
         let base = scratch.path().join("wal");
         for name in ["upper", "work"] {
             fs::create_dir_all(base.join(name))?;
         }
-        let target = temp.path().join("upper");
+        let target = root.join("upper");
         fs::create_dir(&target)?;
-        let root = RootStage::new(scratch, target.clone(), 1, 2, None);
+        let fork_root = fork.then(|| scratch.path().to_owned());
+        let root = RootStage::new(scratch, target.clone(), 1, 2, None, fork_root);
         let view = Namespace::new(
             1,
             2,
@@ -428,6 +537,487 @@ mod tests {
         .unwrap();
         let writer = model::wire::Writer::new(view, 64 * 1024);
         Ok((temp, root, writer))
+    }
+
+    #[rstest::rstest]
+    fn fork_checks_cursor_abi_and_size_before_writing() -> io::Result<()> {
+        let (_temp, stage, _) = root_fixture(true)?;
+        let file = tempfile::tempfile()?;
+        file.set_len(WAL_WINDOW_SIZE as u64)?;
+        let mapped = WAL_MAPPED_PAYLOAD as u64;
+        assert!(stage.freeze_spool(&file, mapped).is_err());
+        file.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        assert!(stage.freeze_spool(&file, mapped - 1).is_err());
+        file.set_len(wal_spool_offset(mapped + 1))?;
+        assert!(stage.freeze_spool(&file, mapped + 1).is_err());
+        file.set_len(WAL_WINDOW_SIZE as u64)?;
+        let digest = stage.freeze_spool(&file, mapped)?;
+        assert_eq!(stage.freeze_spool(&file, mapped)?, digest);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::same(Some(4), b"viewdata", Some(4), true)]
+    #[case::guest_bytes(Some(4), b"VIEWdata", Some(4), false)]
+    #[case::host_table(Some(4), b"viewDATA", Some(4), false)]
+    #[case::boundary(Some(4), b"viewdata", Some(5), false)]
+    #[case::missing(Some(4), b"viewdata", None, false)]
+    #[case::unexpected(None, b"viewdata", Some(4), false)]
+    fn fork_binds_image_and_object_table(
+        #[case] source: Option<usize>,
+        #[case] bytes: &[u8],
+        #[case] restored: Option<usize>,
+        #[case] valid: bool,
+    ) -> io::Result<()> {
+        let (src, mut parent, _) = root_fixture(true)?;
+        let (dst, mut child, _) = root_fixture(true)?;
+        let bind = |stage: &mut RootStage, dir: &Path, bytes: &[u8], len| {
+            let path = dir.join("index");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, Permissions::from_mode(0o400))?;
+            stage.bind_image_index(&File::open(path)?, len)
+        };
+        if let Some(len) = source {
+            bind(&mut parent, src.path(), b"viewdata", len)?;
+        }
+        if let Some(len) = restored {
+            bind(&mut child, dst.path(), bytes, len)?;
+        }
+        let file = tempfile::tempfile()?;
+        file.set_len(WAL_WINDOW_SIZE as u64)?;
+        file.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let staged = WAL_MAPPED_PAYLOAD as u64;
+        let digest = parent.freeze_spool(&file, staged)?;
+        let root = child.template.scratch.path();
+        for name in ["window", "checkpoint"] {
+            fs::hard_link(parent.template.scratch.path().join(name), root.join(name))?;
+        }
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(root, &private)?;
+        let result = child.restore_spool(&private, digest);
+        if valid {
+            assert_eq!(result?, staged);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "WAL checkpoint binding mismatch"
+            );
+            assert!(child.template.checkpoint.get().is_none());
+            assert!(fs::read_dir(&child.target)?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn fork_rejects_writable_or_invalid_image_range() -> io::Result<()> {
+        let (temp, mut stage, _) = root_fixture(true)?;
+        let path = temp.path().join("index");
+        fs::write(&path, b"view")?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        let file = File::open(&path)?;
+        assert!(stage.bind_image_index(&file, 4).is_err());
+        fs::set_permissions(path, Permissions::from_mode(0o400))?;
+        assert!(stage.bind_image_index(&file, 0).is_err());
+        assert!(stage.bind_image_index(&file, 5).is_err());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::short(WAL_MAPPED_PAYLOAD - 1)]
+    #[case::exact(WAL_MAPPED_PAYLOAD)]
+    #[case::tail(WAL_MAPPED_PAYLOAD + 1)]
+    fn checkpoint_coverage_controls_prefix_retention(#[case] cut: usize) -> io::Result<()> {
+        let (_temp, parent, mut writer) = root_fixture(true)?;
+        let mut bytes = Vec::new();
+        let mut append = |bytes: &mut Vec<u8>, size| {
+            writer
+                .commit_stream(
+                    Operation::PrivateData {
+                        data: vec![42; size],
+                    },
+                    |frame| {
+                        bytes.extend_from_slice(frame);
+                        Ok::<(), model::wire::WireError>(())
+                    },
+                )
+                .unwrap();
+        };
+        append(&mut bytes, model::CHUNK_BYTES);
+        let overhead = bytes.len() - model::CHUNK_BYTES;
+        while cut - bytes.len() > model::CHUNK_BYTES + overhead {
+            append(&mut bytes, model::CHUNK_BYTES);
+        }
+        let remaining = cut - bytes.len() - overhead;
+        append(&mut bytes, remaining);
+        assert_eq!(bytes.len(), cut);
+        let write = |file: &File, bytes: &[u8]| -> io::Result<u64> {
+            let mapped = bytes.len().min(WAL_MAPPED_PAYLOAD);
+            file.write_all_at(&bytes[..mapped], WAL_HEADER_SIZE as u64)?;
+            file.write_all_at(&bytes[mapped..], WAL_WINDOW_SIZE as u64)?;
+            file.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)?;
+            Ok(bytes.len().max(WAL_MAPPED_PAYLOAD) as u64)
+        };
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let staged = write(&window, &bytes)?;
+        parent.commit_batch_with_barrier(&window, staged, |_| Ok(()))?;
+        let digest = parent.freeze_spool(&window, staged)?;
+        assert_eq!(
+            parent.cursor.lock().unwrap().mapped.len(),
+            cut.min(WAL_MAPPED_PAYLOAD)
+        );
+
+        let (_dest, child, _) = root_fixture(true)?;
+        let dst = child.template.scratch.path();
+        for name in ["window", "checkpoint"] {
+            fs::hard_link(parent.template.scratch.path().join(name), dst.join(name))?;
+        }
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(dst, &private)?;
+        child.restore_spool_with_barrier(&private, digest, |_| {
+            panic!("verified checkpoint repeated the source volume barrier")
+        })?;
+        assert_eq!(child.synced(), cut as u64);
+        let mut seed = [0; model::FORK_SEED_BYTES];
+        private.read_exact_at(&mut seed, model::FORK_SEED_OFFSET as u64)?;
+        assert_ne!(seed[..8], [0; 8]);
+        let check_prefix = |end: usize| {
+            let last = child.cursor.lock().unwrap();
+            if cut >= WAL_MAPPED_PAYLOAD {
+                assert_eq!(last.mapped.capacity(), 0);
+            } else {
+                assert_eq!(last.mapped.len(), end.min(WAL_MAPPED_PAYLOAD));
+            }
+        };
+        check_prefix(cut);
+        append(&mut bytes, 512);
+        let staged = write(&private, &bytes)?;
+        assert!(child
+            .commit_batch_with_barrier(&private, staged, |_| Err(io::Error::other("barrier")))
+            .is_err());
+        assert_eq!(child.synced(), cut as u64);
+        child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
+        check_prefix(bytes.len());
+        let offset = (WAL_HEADER_SIZE + WAL_MAPPED_PAYLOAD - 1) as u64;
+        private.write_all_at(&[bytes[WAL_MAPPED_PAYLOAD - 1] ^ 1], offset)?;
+        let err = child.freeze_spool(&private, staged).unwrap_err();
+        assert_eq!(err.to_string(), "accepted WAL prefix changed");
+        private.write_all_at(&[bytes[WAL_MAPPED_PAYLOAD - 1]], offset)?;
+        child.freeze_spool(&private, staged)?;
+        // A second capture before the guest consumes the seed must redact it.
+        let next = tempfile::tempfile()?;
+        load_fork_window(dst, &next)?;
+        next.read_exact_at(&mut seed, model::FORK_SEED_OFFSET as u64)?;
+        assert_eq!(seed, [0; model::FORK_SEED_BYTES]);
+        check_prefix(bytes.len());
+        child.cleanup();
+        parent.cleanup();
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn shared_tail_survives_rotation_and_reads_cross_the_private_boundary() -> io::Result<()> {
+        let (_temp, source, mut writer) = root_fixture(true)?;
+        let dir = source.template.scratch.path();
+        let window = Arc::new(tempfile::tempfile()?);
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let mut history = Vec::new();
+        for value in 0..80 {
+            writer
+                .commit_stream(
+                    Operation::PrivateData {
+                        data: vec![value; model::CHUNK_BYTES],
+                    },
+                    |frame| {
+                        history.extend_from_slice(frame);
+                        Ok::<(), model::wire::WireError>(())
+                    },
+                )
+                .unwrap();
+        }
+        let split = history.len() as u64;
+        window.write_all_at(&history[..WAL_MAPPED_PAYLOAD], WAL_HEADER_SIZE as u64)?;
+        window.write_all_at(&history[WAL_MAPPED_PAYLOAD..], WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&split.to_le_bytes(), 0)?;
+        source.commit_batch_with_barrier(&window, split, |_| Ok(()))?;
+        let digest = source.freeze_spool(&window, split)?;
+        let (_temp2, child, _) = root_fixture(true)?;
+        let child_dir = child.template.scratch.path();
+        fs::hard_link(dir.join("checkpoint"), child_dir.join("checkpoint"))?;
+        let path = child_dir.join("window");
+        let private = Arc::new(tempfile::tempfile()?);
+        fs::copy(dir.join("window"), &path)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .write_all_at(b"bad", WAL_WINDOW_SIZE as u64 + 32)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o400))?;
+        load_fork_window(child_dir, &private)?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert_eq!(child.synced(), 0);
+        fs::remove_file(&path)?;
+        fs::hard_link(dir.join("window"), &path)?;
+        load_fork_window(child_dir, &private)?;
+        child.restore_spool(&private, digest)?;
+        writer
+            .commit_stream(
+                Operation::PrivateData {
+                    data: vec![97; 512],
+                },
+                |frame| {
+                    history.extend_from_slice(frame);
+                    Ok::<(), model::wire::WireError>(())
+                },
+            )
+            .unwrap();
+        let end = history.len() as u64;
+        window.write_all_at(&history[split as usize..], wal_spool_offset(split))?;
+        window.write_all_at(&end.to_le_bytes(), 0)?;
+        source.commit_batch_with_barrier(&window, end, |_| Ok(()))?;
+        let mut read = vec![0; history.len()];
+        source.read_wal(&window, 0, &mut read)?;
+        assert_eq!(read, history);
+        assert_ne!(source.freeze_spool(&window, end)?, digest);
+        assert_ne!(path.metadata()?.ino(), dir.join("window").metadata()?.ino());
+        fs::remove_file(path)?;
+        read.fill(0);
+        child.read_wal(&private, 0, &mut read[..split as usize])?;
+        assert_eq!(&read[..split as usize], &history[..split as usize]);
+        let id = (WAL_MAPPED_PAYLOAD / model::WAL_BLOCK) as u64;
+        assert_eq!(child.reclaim(&private, &id.to_le_bytes())?, 0);
+        read.fill(0);
+        source.read_wal(&window, 0, &mut read)?;
+        assert_eq!(read, history);
+        child.cleanup();
+        source.cleanup();
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn fork_restores_only_a_verified_checkpoint_and_preserves_the_parent() -> io::Result<()> {
+        let (_source, parent, mut writer) = root_fixture(true)?;
+        let root = parent.template.scratch.path().to_owned();
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"seed".to_vec(),
+                mode: 0o644,
+                owner: None,
+            })
+            .unwrap();
+        let end = writer.bytes().len() as u64;
+        window.write_all_at(writer.bytes(), WAL_HEADER_SIZE as u64)?;
+        window.write_all_at(&end.to_le_bytes(), 0)?;
+        let staged = WAL_MAPPED_PAYLOAD as u64;
+        assert!(parent.freeze_spool(&window, staged).is_err());
+        assert!(parent
+            .commit_batch_with_barrier(&window, staged, |_| Err(io::Error::other(
+                "injected barrier failure"
+            )))
+            .is_err());
+        assert_eq!(parent.synced(), 0);
+        assert!(parent.freeze_spool(&window, staged).is_err());
+        assert!(!root.join("window").exists());
+        parent.commit_batch_with_barrier(&window, staged, |_| Ok(()))?;
+        let digest = parent.freeze_spool(&window, staged)?;
+        assert!(parent.target.join("seed").exists());
+        let (_dest, child, _) = root_fixture(true)?;
+        fs::hard_link(
+            root.join("window"),
+            child.template.scratch.path().join("window"),
+        )?;
+        fs::hard_link(
+            root.join("checkpoint"),
+            child.template.scratch.path().join("checkpoint"),
+        )?;
+        let private = Arc::new(tempfile::tempfile()?);
+        assert_eq!(load_fork_window(&root, &private)?, parent.session_ids());
+        private.write_all_at(b"!", WAL_HEADER_SIZE as u64)?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert_eq!(child.synced(), 0);
+        assert!(!child.target.join("seed").exists());
+        load_fork_window(&root, &private)?;
+        assert_eq!(child.restore_spool(&private, digest)?, staged);
+        assert_eq!(child.synced(), end);
+        assert!(child.target.join("seed").exists());
+        fs::write(child.target.join("seed"), b"child")?;
+        assert!(fs::read(parent.target.join("seed"))?.is_empty());
+        assert_eq!(parent.freeze_spool(&window, staged)?, digest);
+        child.cleanup();
+        parent.cleanup();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    fn checkpoint_restores_namespace_and_only_replays_new_frames() -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (_temp, source, mut writer) = root_fixture(true)?;
+        let window = Arc::new(tempfile::tempfile()?);
+        window.set_len(WAL_WINDOW_SIZE as u64)?;
+        window.write_all_at(&wal_abi_version().to_le_bytes(), 8)?;
+        let Outcome::Created(object) = writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"data".to_vec(),
+                mode: 0o640,
+                owner: Some((42, 43)),
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        for op in [
+            Operation::Link {
+                directory: 2,
+                name: b"alias".to_vec(),
+                object,
+            },
+            Operation::Symlink {
+                directory: 2,
+                name: b"sym".to_vec(),
+                target: "alias".into(),
+                owner: (44, 45),
+            },
+            Operation::Whiteout {
+                directory: 2,
+                name: b"removed".to_vec(),
+            },
+            Operation::Mkdir {
+                directory: 2,
+                name: b"nested".to_vec(),
+                mode: 0o700,
+                owner: None,
+            },
+            Operation::Write {
+                object,
+                offset: 2 << 20,
+                data: b"seed".to_vec(),
+            },
+            Operation::SetTimes {
+                object,
+                atime: Duration::new(100, 123),
+                mtime: Duration::new(101, 456),
+            },
+        ] {
+            writer.commit(op).unwrap();
+        }
+        let write = |file: &File, bytes: &[u8]| -> io::Result<()> {
+            file.write_all_at(bytes, WAL_HEADER_SIZE as u64)?;
+            file.write_all_at(&(bytes.len() as u64).to_le_bytes(), 0)
+        };
+        let staged = WAL_MAPPED_PAYLOAD as u64;
+        let cut = writer.bytes().len();
+        write(&window, writer.bytes())?;
+        source.commit_batch_with_barrier(&window, staged, |_| Ok(()))?;
+        let digest = source.freeze_spool(&window, staged)?;
+        let (_temp2, child, _) = root_fixture(true)?;
+        let src = source.template.scratch.path();
+        let dst = child.template.scratch.path();
+        let cp = dst.join("checkpoint");
+        fs::hard_link(src.join("window"), dst.join("window"))?;
+        let private = Arc::new(tempfile::tempfile()?);
+        load_fork_window(dst, &private)?;
+        fs::write(&cp, b"corrupted checkpoint")?;
+        fs::set_permissions(&cp, Permissions::from_mode(0o400))?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert!(child.target.read_dir()?.next().is_none());
+        assert!(child.template.checkpoint.get().is_none());
+        fs::remove_file(&cp)?;
+        fs::hard_link(src.join("checkpoint"), &cp)?;
+        let pins = dst.join("objects");
+        fs::create_dir(&pins)?;
+        let original = src.join("objects").join(object.to_string());
+        let pin = pins.join(object.to_string());
+        assert!(child.restore_spool(&private, digest).is_err());
+        fs::copy(&original, &pin)?;
+        fs::set_permissions(&pin, Permissions::from_mode(0o600))?;
+        OpenOptions::new()
+            .write(true)
+            .open(&pin)?
+            .write_all_at(b"bad", 0)?;
+        if let Some(owner) = guest_stat::read(&original)? {
+            guest_stat::write(&pin, &owner)?;
+        }
+        let m = original.metadata()?;
+        set_times(
+            &pin,
+            [libc::timespec {
+                tv_sec: m.mtime() as _,
+                tv_nsec: m.mtime_nsec() as _,
+            }; 2],
+        )?;
+        fs::set_permissions(&pin, Permissions::from_mode(0o400))?;
+        assert!(child.restore_spool(&private, digest).is_err());
+        assert!(child.template.checkpoint.get().is_none());
+        fs::remove_file(&pin)?;
+        fs::hard_link(&original, &pin)?;
+        child.restore_spool(&private, digest)?;
+        assert_eq!(child.template.replay_bytes.load(Ordering::Relaxed), 0);
+        let path = child.target.join("data");
+        let meta = path.metadata()?;
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (101, 456));
+        assert_eq!(meta.ino(), child.target.join("alias").metadata()?.ino());
+        assert_eq!(meta.ino(), pin.metadata()?.ino());
+        assert_eq!(meta.mode() & 0o222, 0);
+        let replica = Replica::new(&child.template)?;
+        let backup = replica.fork(&child.template)?;
+        assert_eq!(backup.upper().join("data").metadata()?.ino(), meta.ino());
+        assert_ne!(meta.ino(), source.target.join("data").metadata()?.ino());
+        assert!(child.target.join(".wh.removed").is_file());
+        assert_eq!(fs::read_link(child.target.join("sym"))?, Path::new("alias"));
+        assert!(child.target.join("nested").is_dir());
+        assert_eq!(fs::read(&path)?[2 << 20..], *b"seed");
+        // A missing spare must also start at the checkpoint cursor.
+        for byte in *b"xy" {
+            writer
+                .commit(Operation::Write {
+                    object,
+                    offset: 0,
+                    data: vec![byte],
+                })
+                .unwrap();
+            write(&private, writer.bytes())?;
+            if byte == b'x' {
+                let synced = child.synced();
+                let failed = child.commit_batch_with_barrier(&private, staged, |_| {
+                    Err(io::Error::other("failed after copy-up"))
+                });
+                assert_eq!(failed.unwrap_err().to_string(), "failed after copy-up");
+                assert_eq!(child.synced(), synced);
+                assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
+            }
+            child.commit_batch_with_barrier(&private, staged, |_| Ok(()))?;
+            assert_eq!(fs::read(child.target.join("alias"))?[0], byte);
+            assert_ne!(path.metadata()?.ino(), meta.ino());
+            assert_eq!(
+                path.metadata()?.ino(),
+                child.target.join("alias").metadata()?.ino()
+            );
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o640);
+            assert_eq!(fs::read(&pin)?[0], 0);
+            assert!(path.metadata()?.blocks() * 512 < 1 << 20);
+            assert_eq!(fs::read(source.target.join("alias"))?[0], 0);
+            let mut state = child.cursor.lock().unwrap();
+            let spare = state.wait_for_spare(REFRESH_TIMEOUT)?.unwrap();
+            let other = spare.upper().join("alias");
+            assert_eq!(fs::read(&other)?[0], byte);
+            if byte == b'x' {
+                assert_eq!(path.metadata()?.ino(), other.metadata()?.ino());
+                assert_eq!(path.metadata()?.nlink(), 4);
+            }
+        }
+        assert!(
+            child.template.replay_bytes.load(Ordering::Relaxed) <= 4 * (writer.bytes().len() - cut)
+        );
+        child.cleanup();
+        source.cleanup();
+        Ok(())
     }
 
     #[rstest::rstest]
@@ -476,6 +1066,60 @@ mod tests {
         let attrs = root.target.join("new").metadata()?;
         assert_eq!((attrs.atime(), attrs.atime_nsec()), (123, 456));
         assert_eq!((attrs.mtime(), attrs.mtime_nsec()), (789, 123));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn tree_sync_tracks_moved_subtrees_across_spare_refresh() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let apply = |replica: &mut Replica, bytes: &[u8]| {
+            replica.advance(bytes.len(), replica.end, Versions::None, |buf, pos| {
+                buf.copy_from_slice(&bytes[pos..pos + buf.len()]);
+                Ok(())
+            })
+        };
+        let mkdir = |directory, name: &[u8]| Operation::Mkdir {
+            directory,
+            name: name.to_vec(),
+            mode: 0o755,
+            owner: None,
+        };
+        writer.commit(mkdir(3, b"pending")).unwrap();
+        writer.commit(mkdir(4, b"nested")).unwrap();
+        writer
+            .commit(Operation::Whiteout {
+                directory: 3,
+                name: b"temp".to_vec(),
+            })
+            .unwrap();
+        apply(&mut replica, writer.bytes())?;
+        assert_eq!(
+            replica.sync_dirs().cloned().collect::<Vec<_>>(),
+            [replica.upper()]
+        );
+        replica.dirty_dirs = Some(BTreeSet::new());
+        writer
+            .commit(Operation::Rename {
+                from_directory: 3,
+                from: b"pending".to_vec(),
+                to_directory: 2,
+                to: b"visible".to_vec(),
+                replace: false,
+                whiteout: None,
+            })
+            .unwrap();
+        apply(&mut replica, writer.bytes())?;
+        writer.commit(mkdir(2, b"other")).unwrap();
+        apply(&mut replica, writer.bytes())?;
+        let dirs = replica.sync_dirs().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(
+            dirs,
+            ["", "visible", "visible/nested", "other"]
+                .map(|p| replica.upper().join(p))
+                .into_iter()
+                .collect()
+        );
         Ok(())
     }
 
@@ -714,10 +1358,9 @@ mod tests {
         });
         let id = (WAL_MAPPED_PAYLOAD / model::WAL_BLOCK) as u64;
         let hint = id.to_le_bytes();
-        assert!(
-            root.commit_batch_with_barrier(&window, first, |_| Err(io::Error::other("barrier")))
-                .is_err()
-        );
+        assert!(root
+            .commit_batch_with_barrier(&window, first, |_| Err(io::Error::other("barrier")))
+            .is_err());
         assert_eq!(root.synced(), 0);
         assert!(root.reclaim(&window, &hint).is_err());
         let mut data = vec![0; model::WAL_BLOCK];
@@ -1156,7 +1799,7 @@ mod tests {
                 .unwrap();
             let bytes = writer.bytes();
             let mut read = 0;
-            replica.advance(bytes.len(), 0, |buf, offset| {
+            replica.advance(bytes.len(), 0, Versions::None, |buf, offset| {
                 assert_eq!(offset, start + read);
                 buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
                 read += buf.len();

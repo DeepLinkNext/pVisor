@@ -381,6 +381,11 @@ enum SyscallReturn {
     NoReturn,
 }
 
+// libc probes rseq on thread startup and falls back when registration is unavailable.
+fn sys_rseq(_ctx: &Context) -> Result<SyscallReturn> {
+    return_errno_with_message!(Errno::ENOSYS, "restartable sequences are unavailable");
+}
+
 // Single caller on the per-syscall path.
 #[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {

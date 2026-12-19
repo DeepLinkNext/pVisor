@@ -275,6 +275,60 @@ A failed transfer of a short final segment must preserve the published file
 until a successful retry appends the exact suffix once.
 This does not simulate storage power loss.
 
+The root WAL live fork regression uses Linux x86_64 KVM, a native-enabled
+CLI and a static musl guest. From the repository root run
+
+```bash
+rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld \
+  -O tests/root_wal_fork_guest.rs -o target/root-wal-fork-probe
+for cpus in 1 2; do
+  python3 tests/hardware/root_wal_fork.py target/debug/pvisor target/root-wal-fork-probe --cpus "$cpus"
+done
+```
+
+To exercise the relocated WAL window during capture and restore, add
+`--memory 8g --cpus 2 --children 2` to the runner. The default is 384 MiB.
+On ext4, repeat with `PVISOR_WAL_SYNC=tree` to cover incremental sync.
+
+Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
+open file. The default `--sync-case pending` closes a new file without
+syncing it. Use `--sync-case clean` to sync it first, or `--sync-case tmpfs`
+to also create and delete a temporary file in the guest's `/dev/shm`.
+The probe checks host visibility before capture and records the source
+sync interval and total branch time separately. Set `PVISOR_WAL_SYNC=tree`
+on the host to exercise the optional root WAL barrier on ext4. XFS uses
+the volume barrier.
+
+For workloads that respect `TMPDIR`, use `pvisor exec -e TMPDIR=/dev/shm parent ...`
+to keep disposable scratch files out of the root WAL. This consumes guest
+memory. Live files may be included in a RAM snapshot. Keep persistent
+outputs and executables on a suitable filesystem, since this tmpfs is
+mounted with `noexec`. Explicit paths under `/tmp` are unaffected.
+
+When branch returns, the host must see the new file in every upper.
+After source removal, each child must return a distinct 32-byte urandom
+draw. The probe checks the source and four children for read-only descriptors
+to one history inode, forks the source again and removes it. The guest
+verifies inherited heap bytes, descriptor offsets, detached data and
+independent 2 MiB appends. The runner checks private WAL blocks, shared
+RAM identity, one shared checkpoint inode, and unchanged history and
+checkpoint digests. It checks that the source and children map the same
+read-only image index and that each child can first read an image file
+after source removal. Startup profiles must show one kernel unpack in the
+cold source. Restored children must report zero WAL replay bytes and skip
+both kernel unpacking and kernel owner copies, including on the second
+fork. The 24 MiB file starts on one shared read-only inode and splits
+one child at a time on first write. An untouched 256 KiB file stays shared
+through writes and sibling removal. Stopped cp must refuse overwriting
+a pinned file and still allow reading it. Use `--children 2` on smaller hosts.
+
+For physical sharing checks, set `TMPDIR` to a private directory on the
+filesystem under test and add `--expect-copy-up reflink` on reflink-enabled
+XFS or `--expect-copy-up copy` on ext4. These opt-in Linux x86-64 checks
+use FIEMAP on uncompressed files with 4 KiB blocks. They compare the
+checkpoint and published seed data after every child writes one byte.
+Distinct inodes and allocated block counts alone cannot establish sharing.
+
 The RNGK root WAL chaos runner uses the same native CLI and static guest probe
 as the [root-stage KVM job](../.github/workflows/root-stage.yml):
 
