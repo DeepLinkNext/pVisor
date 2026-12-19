@@ -233,7 +233,10 @@ resize and explicit timestamps flush that object first. Eviction and batch
 completion flush surviving data before exchange. This does not remove bytes
 from the guest's journal or change previously published checkpoints. A regular
 write or resize without a materialized path rejects the batch and retains the
-previous publication.
+previous publication. If the upper is already absent when a new prefix is
+submitted, publication returns `ENOENT` before consuming the spare replica.
+Retry after restoring the upper can still apply just the missing suffix.
+The atomic exchange remains authoritative if the upper disappears during replay.
 
 ## 设备支持范围
 
@@ -1771,13 +1774,15 @@ Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在�
 见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
 [Rust native 工程对照](../../benchmark/evidence/native-guest-file-io.md)。
 
-**单 vCPU split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
+**按队列进行 split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
 符合条件的连接使用强制有界轮询；`auto` 显式选择自适应策略，`0` 关闭。
 Linux x86_64/KVM 的可写、非托管、非 DAX
 passthrough `/dev/root` 在启用 read-to-ack、可用并行度大于一且初始 CPU
 亲和掩码包含至少两个可识别的不同物理核心时才提供私有 bit 20（auto）或 21（强制）。仅允许同核的
 SMT 线程或无法确认核心分组时，保留普通通知；宿主不预留核心或跟踪后续绑核。
-Rust native 单 vCPU 在现代 `pVis` MMIO 上选择；两端还须选 bit 22 和
+Rust native 单核和多核均可在现代 `pVis` MMIO 上选择；多核快照配置和 Linux
+固件保持原有通知路径。轮询仅限当前普通队列没有其他在途请求时，提交、轮询和
+重新启用中断由同一队列锁保护，其他队列可继续并发。两端还须选 bit 22 和
 `VERSION_1`，不选 `EVENT_IDX`。不协商所提供 bit 的 guest 保留普通通知路径。
 `auto` 在空闲后的首个请求走原路径（包括已协商的内联 metadata）。同队列上相邻的
 `LOOKUP`、`GETATTR` 或 `WRITE` 提交间隔不超过 100 µs，且没有其他在途请求时，

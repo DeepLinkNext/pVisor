@@ -13,10 +13,10 @@ use ostd::{
         PAGE_SIZE,
         heap::{GlobalHeapAllocator, HeapSlot, SlabSlotList, SlotInfo},
     },
-    sync::{LocalIrqDisabled, SpinLock},
+    sync::SpinLock,
 };
 
-use crate::slab_cache::SlabCache;
+use crate::slab_cache::{ClassPool, SlabCache};
 
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -97,128 +97,89 @@ pub const fn type_from_layout(layout: Layout) -> Option<SlotInfo> {
     None
 }
 
-struct Heap {
-    slab8: SlabCache<8>,
-    slab16: SlabCache<16>,
-    slab32: SlabCache<32>,
-    slab64: SlabCache<64>,
-    slab128: SlabCache<128>,
-    slab256: SlabCache<256>,
-    slab512: SlabCache<512>,
-    slab1024: SlabCache<1024>,
-    slab2048: SlabCache<2048>,
-}
-
-impl Heap {
-    const fn new() -> Self {
-        Self {
-            slab8: SlabCache::new(),
-            slab16: SlabCache::new(),
-            slab32: SlabCache::new(),
-            slab64: SlabCache::new(),
-            slab128: SlabCache::new(),
-            slab256: SlabCache::new(),
-            slab512: SlabCache::new(),
-            slab1024: SlabCache::new(),
-            slab2048: SlabCache::new(),
-        }
-    }
-
-    fn alloc(&mut self, class: CommonSizeClass) -> Result<HeapSlot, AllocError> {
-        match class {
-            CommonSizeClass::Bytes8 => self.slab8.alloc(),
-            CommonSizeClass::Bytes16 => self.slab16.alloc(),
-            CommonSizeClass::Bytes32 => self.slab32.alloc(),
-            CommonSizeClass::Bytes64 => self.slab64.alloc(),
-            CommonSizeClass::Bytes128 => self.slab128.alloc(),
-            CommonSizeClass::Bytes256 => self.slab256.alloc(),
-            CommonSizeClass::Bytes512 => self.slab512.alloc(),
-            CommonSizeClass::Bytes1024 => self.slab1024.alloc(),
-            CommonSizeClass::Bytes2048 => self.slab2048.alloc(),
-        }
-    }
-
-    fn dealloc(&mut self, slot: HeapSlot, class: CommonSizeClass) -> Result<(), AllocError> {
-        match class {
-            CommonSizeClass::Bytes8 => self.slab8.dealloc(slot),
-            CommonSizeClass::Bytes16 => self.slab16.dealloc(slot),
-            CommonSizeClass::Bytes32 => self.slab32.dealloc(slot),
-            CommonSizeClass::Bytes64 => self.slab64.dealloc(slot),
-            CommonSizeClass::Bytes128 => self.slab128.dealloc(slot),
-            CommonSizeClass::Bytes256 => self.slab256.dealloc(slot),
-            CommonSizeClass::Bytes512 => self.slab512.dealloc(slot),
-            CommonSizeClass::Bytes1024 => self.slab1024.dealloc(slot),
-            CommonSizeClass::Bytes2048 => self.slab2048.dealloc(slot),
-        }
-    }
-}
-
-static GLOBAL_POOL: SpinLock<Heap, LocalIrqDisabled> = SpinLock::new(Heap::new());
-
-/// The maximum size in bytes of the object cache of each slot size class.
-const OBJ_CACHE_MAX_SIZE: usize = 8 * PAGE_SIZE;
-/// The expected size in bytes of the object cache of each slot size class.
-///
-/// If the cache exceeds the maximum size or is empty, it will be adjusted to
-/// this size.
-const OBJ_CACHE_EXPECTED_SIZE: usize = 2 * PAGE_SIZE;
+static SLAB8: ClassPool<8> = SpinLock::new(SlabCache::new());
+static SLAB16: ClassPool<16> = SpinLock::new(SlabCache::new());
+static SLAB32: ClassPool<32> = SpinLock::new(SlabCache::new());
+static SLAB64: ClassPool<64> = SpinLock::new(SlabCache::new());
+static SLAB128: ClassPool<128> = SpinLock::new(SlabCache::new());
+static SLAB256: ClassPool<256> = SpinLock::new(SlabCache::new());
+static SLAB512: ClassPool<512> = SpinLock::new(SlabCache::new());
+static SLAB1024: ClassPool<1024> = SpinLock::new(SlabCache::new());
+static SLAB2048: ClassPool<2048> = SpinLock::new(SlabCache::new());
 
 struct ObjectCache<const SLOT_SIZE: usize> {
     list: SlabSlotList<SLOT_SIZE>,
-    list_size: usize,
+    count: usize,
 }
 
 impl<const SLOT_SIZE: usize> ObjectCache<SLOT_SIZE> {
+    // Bound work under the class lock by both slot count and bytes.
+    const BATCH: usize = {
+        let slots = 2 * PAGE_SIZE / SLOT_SIZE;
+        if slots > 64 { 64 } else { slots }
+    };
+
     const fn new() -> Self {
         Self {
             list: SlabSlotList::new(),
-            list_size: 0,
+            count: 0,
         }
     }
 
-    fn alloc(&mut self) -> Result<HeapSlot, AllocError> {
+    fn alloc(&mut self, pool: &ClassPool<SLOT_SIZE>) -> Result<HeapSlot, AllocError> {
         if let Some(slot) = self.list.pop() {
-            self.list_size -= SLOT_SIZE;
+            self.count -= 1;
             return Ok(slot);
         }
 
-        let size_class = CommonSizeClass::from_size(SLOT_SIZE).unwrap();
-        let mut global_pool = GLOBAL_POOL.lock();
-        for _ in 0..OBJ_CACHE_EXPECTED_SIZE / SLOT_SIZE {
-            if let Ok(slot) = global_pool.alloc(size_class) {
-                self.list.push(slot);
-                self.list_size += SLOT_SIZE;
-            } else {
+        let (requested, mut pool) = SlabCache::alloc(pool)?;
+        for _ in 1..Self::BATCH {
+            let Some(slot) = pool.alloc_cached() else {
                 break;
-            }
+            };
+            self.list.push(slot);
+            self.count += 1;
         }
-
-        if let Ok(new_slot) = global_pool.alloc(size_class) {
-            Ok(new_slot)
-        } else if let Some(popped) = self.list.pop() {
-            self.list_size -= SLOT_SIZE;
-            Ok(popped)
-        } else {
-            Err(AllocError)
-        }
+        Ok(requested)
     }
 
-    fn dealloc(&mut self, slot: HeapSlot, class: CommonSizeClass) -> Result<(), AllocError> {
-        if self.list_size + SLOT_SIZE < OBJ_CACHE_MAX_SIZE {
+    fn dealloc(&mut self, slot: HeapSlot, pool: &ClassPool<SLOT_SIZE>) -> Result<(), AllocError> {
+        if self.count < 2 * Self::BATCH - 1 {
             self.list.push(slot);
-            self.list_size += SLOT_SIZE;
+            self.count += 1;
             return Ok(());
         }
 
-        let mut global_pool = GLOBAL_POOL.lock();
-        global_pool.dealloc(slot, class)?;
-        for _ in 0..(self.list_size - OBJ_CACHE_EXPECTED_SIZE) / SLOT_SIZE {
-            let slot = self.list.pop().expect("The cache size should be ample");
-            global_pool.dealloc(slot, class)?;
-            self.list_size -= SLOT_SIZE;
+        let mut pool = pool.lock();
+        pool.dealloc(slot)?;
+        for _ in 1..Self::BATCH {
+            let slot = self.list.pop().unwrap();
+            self.count -= 1;
+            pool.dealloc(slot)?;
         }
 
         Ok(())
+    }
+}
+
+#[cfg(ktest)]
+#[ostd::prelude::ktest]
+fn bounded_object_cache_transfers() {
+    let pool = ClassPool::<8>::new(SlabCache::new());
+    let mut local = ObjectCache::<8>::new();
+    let mut slots = alloc::vec::Vec::with_capacity(192);
+    for _ in 0..192 {
+        slots.push(local.alloc(&pool).unwrap());
+        assert!(local.count < 64);
+    }
+    assert_eq!(local.count, 0);
+    for slot in slots {
+        local.dealloc(slot, &pool).unwrap();
+        assert!(local.count < 128);
+    }
+    assert_eq!(local.count, 64);
+    while let Some(slot) = local.list.pop() {
+        pool.lock().dealloc(slot).unwrap();
     }
 }
 
@@ -251,29 +212,29 @@ impl LocalCache {
 
     fn alloc(&mut self, class: CommonSizeClass) -> Result<HeapSlot, AllocError> {
         match class {
-            CommonSizeClass::Bytes8 => self.cache8.alloc(),
-            CommonSizeClass::Bytes16 => self.cache16.alloc(),
-            CommonSizeClass::Bytes32 => self.cache32.alloc(),
-            CommonSizeClass::Bytes64 => self.cache64.alloc(),
-            CommonSizeClass::Bytes128 => self.cache128.alloc(),
-            CommonSizeClass::Bytes256 => self.cache256.alloc(),
-            CommonSizeClass::Bytes512 => self.cache512.alloc(),
-            CommonSizeClass::Bytes1024 => self.cache1024.alloc(),
-            CommonSizeClass::Bytes2048 => self.cache2048.alloc(),
+            CommonSizeClass::Bytes8 => self.cache8.alloc(&SLAB8),
+            CommonSizeClass::Bytes16 => self.cache16.alloc(&SLAB16),
+            CommonSizeClass::Bytes32 => self.cache32.alloc(&SLAB32),
+            CommonSizeClass::Bytes64 => self.cache64.alloc(&SLAB64),
+            CommonSizeClass::Bytes128 => self.cache128.alloc(&SLAB128),
+            CommonSizeClass::Bytes256 => self.cache256.alloc(&SLAB256),
+            CommonSizeClass::Bytes512 => self.cache512.alloc(&SLAB512),
+            CommonSizeClass::Bytes1024 => self.cache1024.alloc(&SLAB1024),
+            CommonSizeClass::Bytes2048 => self.cache2048.alloc(&SLAB2048),
         }
     }
 
     fn dealloc(&mut self, slot: HeapSlot, class: CommonSizeClass) -> Result<(), AllocError> {
         match class {
-            CommonSizeClass::Bytes8 => self.cache8.dealloc(slot, class),
-            CommonSizeClass::Bytes16 => self.cache16.dealloc(slot, class),
-            CommonSizeClass::Bytes32 => self.cache32.dealloc(slot, class),
-            CommonSizeClass::Bytes64 => self.cache64.dealloc(slot, class),
-            CommonSizeClass::Bytes128 => self.cache128.dealloc(slot, class),
-            CommonSizeClass::Bytes256 => self.cache256.dealloc(slot, class),
-            CommonSizeClass::Bytes512 => self.cache512.dealloc(slot, class),
-            CommonSizeClass::Bytes1024 => self.cache1024.dealloc(slot, class),
-            CommonSizeClass::Bytes2048 => self.cache2048.dealloc(slot, class),
+            CommonSizeClass::Bytes8 => self.cache8.dealloc(slot, &SLAB8),
+            CommonSizeClass::Bytes16 => self.cache16.dealloc(slot, &SLAB16),
+            CommonSizeClass::Bytes32 => self.cache32.dealloc(slot, &SLAB32),
+            CommonSizeClass::Bytes64 => self.cache64.dealloc(slot, &SLAB64),
+            CommonSizeClass::Bytes128 => self.cache128.dealloc(slot, &SLAB128),
+            CommonSizeClass::Bytes256 => self.cache256.dealloc(slot, &SLAB256),
+            CommonSizeClass::Bytes512 => self.cache512.dealloc(slot, &SLAB512),
+            CommonSizeClass::Bytes1024 => self.cache1024.dealloc(slot, &SLAB1024),
+            CommonSizeClass::Bytes2048 => self.cache2048.dealloc(slot, &SLAB2048),
         }
     }
 }

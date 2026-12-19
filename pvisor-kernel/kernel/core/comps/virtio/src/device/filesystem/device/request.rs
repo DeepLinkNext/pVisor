@@ -232,6 +232,39 @@ mod tests {
     }
 
     #[ktest]
+    fn immutable_read_rejects_short_success_without_changing_ordinary_reads() {
+        use aster_fuse::{
+            FuseFileHandle, FuseOperation,
+            ops::read::{ReadOperation, ReadReq},
+        };
+
+        let req = ReadReq::new(FuseFileHandle::new(1), 0, 4096, 0);
+        let classify = |op: ReadOperation, payload: u32| {
+            let mut header = [0u8; 16];
+            header[..4].copy_from_slice(&(16 + payload).to_ne_bytes());
+            header[8..].copy_from_slice(&17u64.to_ne_bytes());
+            FuseRequest::classify_reply(
+                FuseUnique::new(17),
+                op.reply_expectation(),
+                16 + payload as usize,
+                &mut VmReader::from(&header[..]),
+            )
+        };
+        assert_eq!(
+            classify(ReadOperation::new(req), 17),
+            FuseCompletion::Complete(17)
+        );
+        assert_eq!(
+            classify(ReadOperation::exact(req), 17),
+            FuseCompletion::MalformedResponse
+        );
+        assert_eq!(
+            classify(ReadOperation::exact(req), 4096),
+            FuseCompletion::Complete(4096)
+        );
+    }
+
+    #[ktest]
     fn packed_write_reply_preserves_host_result() {
         assert_eq!(write_ack(24, 0, 17, 4096, 24), FuseCompletion::Complete(8));
         for written in [0, 1, 4095] {

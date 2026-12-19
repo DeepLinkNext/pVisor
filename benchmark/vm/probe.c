@@ -4,8 +4,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/futex.h>
 #include <linux/magic.h>
+#include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +18,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -91,6 +95,116 @@ static void pin_cpu(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0);
+}
+
+static uint64_t fork_wait(void) {
+    uint64_t start = now();
+    for (int i = 0; i < 128; ++i) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child)
+            _exit(42);
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    }
+    return now() - start;
+}
+
+static atomic_int turn;
+
+static void await_turn(int me) {
+    while (atomic_load(&turn) != me) {
+        long rc = syscall(SYS_futex, &turn, FUTEX_WAIT_PRIVATE, 1 - me, NULL, NULL, 0);
+        CHECK(rc == 0 || (rc == -1 && errno == EAGAIN));
+    }
+}
+
+static void handoff(int me) {
+    await_turn(me);
+    atomic_store(&turn, 1 - me);
+    CHECK(syscall(SYS_futex, &turn, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) >= 0);
+}
+
+enum { FUTEX_ROUNDS = 4096 };
+
+static void *futex_peer(void *arg) {
+    int cpu = *(int *)arg;
+    pin_cpu(cpu);
+    CHECK(sched_getcpu() == cpu);
+    for (int i = 0; i <= FUTEX_ROUNDS; ++i)
+        handoff(1);
+    return NULL;
+}
+
+static uint64_t futex_roundtrip(void) {
+    int cpu = sched_getcpu();
+    CHECK(cpu >= 0 && cpu < CPU_SETSIZE);
+    pin_cpu(cpu);
+    pthread_t peer;
+    CHECK(pthread_create(&peer, NULL, futex_peer, &cpu) == 0);
+    handoff(0);
+    // Start after the first reply, and stop after the last, before joining.
+    await_turn(0);
+    uint64_t start = now();
+    for (int i = 0; i < FUTEX_ROUNDS; ++i)
+        handoff(0);
+    await_turn(0);
+    uint64_t elapsed = now() - start;
+    CHECK(pthread_join(peer, NULL) == 0 && sched_getcpu() == cpu);
+    return elapsed;
+}
+
+static uint64_t timer_arm_cancel(void) {
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    CHECK(fd >= 0);
+    struct itimerspec armed = {.it_value.tv_sec = 60}, zero = {0}, old;
+    uint64_t start = now();
+    for (int i = 0; i < 8192; ++i) {
+        CHECK(timerfd_settime(fd, 0, &armed, &old) == 0);
+        CHECK(old.it_value.tv_sec == 0 && old.it_value.tv_nsec == 0);
+        CHECK(timerfd_settime(fd, 0, &zero, &old) == 0);
+        CHECK(old.it_value.tv_sec > 0);
+    }
+    uint64_t elapsed = now() - start;
+    CHECK(close(fd) == 0);
+    return elapsed;
+}
+
+static uint64_t fd_dup_close(void) {
+    int pipefd[2], fds[256];
+    CHECK(pipe(pipefd) == 0);
+    for (int i = 0; i < 256; ++i)
+        CHECK((fds[i] = dup(pipefd[0])) >= 0);
+    int slot = fds[254];
+    uint64_t start = now();
+    for (int i = 0; i < 32768; ++i) {
+        CHECK(close(slot) == 0);
+        CHECK(dup(pipefd[0]) == slot);
+    }
+    uint64_t elapsed = now() - start;
+    char token;
+    CHECK(write(pipefd[1], "x", 1) == 1 && read(slot, &token, 1) == 1 && token == 'x');
+    for (int i = 0; i < 256; ++i)
+        CHECK(close(fds[i]) == 0);
+    CHECK(close(pipefd[0]) == 0 && close(pipefd[1]) == 0);
+    return elapsed;
+}
+
+static uint64_t memory_discard(void) {
+    const size_t size = 16 * 1024 * 1024;
+    unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    memset(p, 0xa5, size);
+    uint64_t start = now();
+    for (size_t off = 0; off < size; off += 65536)
+        CHECK(madvise(p + off, 65536, MADV_DONTNEED) == 0);
+    uint64_t elapsed = now() - start;
+    for (size_t i = 0; i < size; ++i)
+        CHECK(p[i] == 0);
+    CHECK(munmap(p, size) == 0);
+    return elapsed;
 }
 
 static int pipe_wake_cross_vcpu_once(uint64_t *elapsed) {
@@ -429,6 +543,16 @@ int main(int argc, char **argv) {
         ns = cpu();
     } else if (!strcmp(metric, "syscall-getpid")) {
         ns = syscall_getpid();
+    } else if (!strcmp(metric, "process-fork-wait")) {
+        ns = fork_wait();
+    } else if (!strcmp(metric, "sync-futex-roundtrip")) {
+        ns = futex_roundtrip();
+    } else if (!strcmp(metric, "timer-arm-cancel")) {
+        ns = timer_arm_cancel();
+    } else if (!strcmp(metric, "fd-dup-close")) {
+        ns = fd_dup_close();
+    } else if (!strcmp(metric, "memory-discard")) {
+        ns = memory_discard();
     } else if (!strcmp(metric, "ipc-pipe-roundtrip")) {
         ns = pipe_roundtrip();
     } else if (!strcmp(metric, "ipc-wake-cross-vcpu")) {

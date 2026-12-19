@@ -13,6 +13,29 @@ def dependencies(job):
 
 
 class CiWorkflowTests(unittest.TestCase):
+    def test_nightly_linux_replays_and_chaos_do_not_wait_for_macos(self):
+        root_stage = (ROOT / ".github/workflows/root-stage.yml").read_text()
+        self.assertNotIn("root_stage.py chaos", root_stage)
+        self.assertIn("root_stage.py pipeline", root_stage)
+        workflow = yaml.safe_load((ROOT / ".github/workflows/nightly.yml").read_text())
+        self.assertEqual(workflow[True]["schedule"], [{"cron": "0 3 * * *"}])
+        jobs = workflow["jobs"]
+        self.assertEqual(dependencies(jobs["regression-runtime"]), set())
+        for job in ("trajectory-replay", "rngk-chaos"):
+            self.assertEqual(dependencies(jobs[job]), {"regression-runtime"})
+            self.assertIn(
+                "./.github/actions/nightly-kvm", [s.get("uses") for s in jobs[job]["steps"]]
+            )
+        self.assertEqual(
+            jobs["trajectory-replay"]["strategy"]["matrix"]["shard"],
+            [*range(10), "rngk-pilot"],
+        )
+        self.assertEqual(dependencies(jobs["publish"]), {"meta", "verify"})
+        self.assertEqual(
+            dependencies(jobs["report-trajectory-failure"]),
+            {"regression-runtime", "trajectory-replay", "rngk-chaos"},
+        )
+
     def test_build_only_candidates_cannot_publish_or_restore_channels(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
         select = next(step for step in jobs["validate"]["steps"] if step.get("id") == "mode")
@@ -52,6 +75,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(dependencies(jobs["repository-checks"]), set())
         self.assertEqual(dependencies(jobs["build"]), set())
         self.assertEqual(dependencies(jobs["vm-guest"]), {"build"})
+        self.assertEqual(
+            set(jobs["vm-guest"]["strategy"]["matrix"]["kind"]), {"guest", "io", "startup"}
+        )
+        self.assertFalse(jobs["vm-guest"]["strategy"]["fail-fast"])
+        self.assertLessEqual(jobs["vm-guest"]["timeout-minutes"], 30)
         self.assertEqual(dependencies(jobs["compare"]), {"build", "vm-guest"})
         self.assertEqual(dependencies(jobs["product-tests"]), {"vm-guest", "compare"})
         self.assertEqual(jobs["product-tests"]["if"], "${{ !cancelled() }}")

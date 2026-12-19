@@ -178,8 +178,13 @@ impl<R: UserReg> CpuSync<R> {
     /// This hook method ensures that
     /// the canonical value of the register `R` is loaded to the CPU hardware
     /// and the canonical value location is marked `OnCpu`.
+    #[inline(always)]
     pub(super) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
-        if self.location.get() == CanonicalValueLocation::InMemory {
+        let location = self.location.get();
+        if location == CanonicalValueLocation::OnCpu {
+            return;
+        }
+        if location == CanonicalValueLocation::InMemory {
             self.reg.borrow().restore_to_cpu_with_irq_disabled(guard);
         }
         self.location.set(CanonicalValueLocation::OnCpu);

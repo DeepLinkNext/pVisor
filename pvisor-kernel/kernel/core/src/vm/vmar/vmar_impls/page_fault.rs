@@ -7,7 +7,12 @@ use crate::{prelude::*, vm::perms::VmPerms};
 
 impl Vmar {
     pub(crate) fn handle_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {
-        let inner = self.inner.read();
+        let inner = if page_fault_info.kernel_access {
+            // A user copy (e.g. /proc/self/maps) may already hold a VMAR read guard.
+            self.inner.read_recursive()
+        } else {
+            self.inner.read()
+        };
 
         let address = page_fault_info.address;
         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {
@@ -43,6 +48,7 @@ pub(crate) struct PageFaultInfo {
     /// Whether this page fault is forced (e.g., manually triggered by `ptrace`).
     /// A forced page fault may bypass some permission checks.
     is_forced: bool,
+    kernel_access: bool,
 }
 
 impl PageFaultInfo {
@@ -56,7 +62,13 @@ impl PageFaultInfo {
             address,
             required_perms,
             is_forced: false,
+            kernel_access: false,
         }
+    }
+
+    pub(crate) fn for_kernel_access(mut self) -> Self {
+        self.kernel_access = true;
+        self
     }
 
     /// Returns whether this page fault is forced.

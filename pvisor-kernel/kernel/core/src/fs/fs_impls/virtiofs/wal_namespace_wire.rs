@@ -12,6 +12,7 @@ const FOOTER: usize = 16;
 pub const PRIVATE_DATA_PAYLOAD_OFFSET: usize = HEADER + 1;
 pub const WRITE_PAYLOAD_OFFSET: usize = PRIVATE_DATA_PAYLOAD_OFFSET + 8 + 8;
 const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
+const WRITE: u8 = 4;
 pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -146,6 +147,29 @@ fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
+}
+
+/// Replace only an entire, still-private WRITE frame. Identity, sequence,
+/// length and namespace effect remain unchanged.
+pub(in super::super) fn replace_write(
+    frame: &mut [u8],
+    object: u64,
+    offset: u64,
+    data: &[u8],
+) -> bool {
+    if data.is_empty()
+        || data.len() > CHUNK_BYTES
+        || frame.len() != DATA_OVERHEAD + data.len()
+        || frame[HEADER] != WRITE
+        || frame[HEADER + 1..HEADER + 9] != object.to_le_bytes()
+        || frame[HEADER + 9..WRITE_PAYLOAD_OFFSET] != offset.to_le_bytes()
+    {
+        return false;
+    }
+    let (body, footer) = frame.split_at_mut(frame.len() - FOOTER);
+    body[WRITE_PAYLOAD_OFFSET..].copy_from_slice(data);
+    footer[SEAL.len()..].copy_from_slice(&checksum(body).to_le_bytes());
+    true
 }
 
 fn put_key(bytes: &mut Vec<u8>, directory: u64, name: &[u8]) -> Result<(), WireError> {
@@ -317,7 +341,7 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             },
             Outcome::Data,
         ) => {
-            bytes.push(4);
+            bytes.push(WRITE);
             bytes.extend(object.to_le_bytes());
             bytes.extend(offset.to_le_bytes());
             bytes.extend_from_slice(data);
@@ -575,7 +599,7 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
                 Outcome::Renamed { object, replaced },
             )
         }
-        4 => {
+        WRITE => {
             let object = word(&mut data)?;
             let offset = word(&mut data)?;
             let payload = core::mem::take(&mut data).to_vec();
@@ -718,6 +742,34 @@ mod tests {
         assert_eq!(host.lookup(1, b"source"), Ok(Some(21)));
         assert_eq!(host.lookup(2, b"target"), Ok(Some(10)));
         assert_eq!(host.next_object(), 22);
+    }
+
+    #[test]
+    fn private_tail_overwrite_retains_sequence_and_replays_latest_bytes() {
+        let mut view = baseline();
+        view.admit_baseline_writes([10]);
+        let mut writer = Writer::new(view, 2 * MAX_FRAME);
+        let write = |value| Operation::Write {
+            object: 10,
+            offset: 17,
+            data: vec![value; 4096],
+        };
+        writer.commit(write(1)).unwrap();
+        let mut frame = writer.bytes().to_vec();
+        let replacement = [2; 4096];
+        assert!(!replace_write(&mut frame, 20, 17, &replacement));
+        assert!(!replace_write(&mut frame, 10, 18, &replacement));
+        assert!(!replace_write(&mut frame, 10, 17, &replacement[..4095]));
+        assert_eq!(frame, writer.bytes());
+        assert!(replace_write(&mut frame, 10, 17, &replacement));
+        let mut host = baseline();
+        host.admit_baseline_writes([10]);
+        replay_prefix(&mut host, &frame, &mut 0).unwrap();
+        assert_eq!(host.records()[0].operation(), &write(2));
+        let mut expected = Writer::new(host, MAX_FRAME);
+        expected.commit(write(3)).unwrap();
+        writer.commit(write(3)).unwrap();
+        assert_eq!(&writer.bytes()[frame.len()..], expected.bytes());
     }
 
     #[test]

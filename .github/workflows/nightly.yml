@@ -5,6 +5,11 @@ on:
     # 03:00 UTC daily
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      chaos_minutes:
+        description: RNGK stress budget in minutes (1–300)
+        type: number
+        default: 30
 
 permissions:
   contents: read
@@ -44,44 +49,68 @@ jobs:
       artifact_prefix: nightly
       local_version: ${{ needs.meta.outputs.local_version }}
 
+  regression-runtime:
+    name: Build shared Linux KVM regression runtime
+    if: github.repository == 'DeepLinkNext/pVisor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        with:
+          native-firmware: "true"
+          static-musl: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-regression-linux
+      - name: Build both guest kernels and checked probes at this SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          native="$(mise run kernel -- build --prepare-toolchain)"
+          mise run build -- release product
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --release --locked \
+            -p pvisor-vm --example vm_api_case -p pvisor --example vm_root_stage --target-dir target
+          mkdir -p "$RUNNER_TEMP/runtime/bin"
+          cp target/release/{pvisor,pvisor-replay,pvisor-daemon,libkrunfw.SOURCE} \
+            target/release/examples/{vm_api_case,vm_root_stage} "$native/kernel.json" "$RUNNER_TEMP/runtime/bin/"
+          rustup target add x86_64-unknown-linux-musl
+          rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
+            tests/root_stage_guest.rs -o "$RUNNER_TEMP/runtime/bin/root-stage"
+          rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
+            benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/runtime/bin/probe"
+          for probe in affinity rcu_idle fork_cow sync_priority maps_fault fd_publication signal_return; do
+            cc -static -O2 -pthread -Wall -Wextra -Werror "pvisor-kernel/tests/$probe.c" \
+              -o "$RUNNER_TEMP/runtime/bin/$probe"
+          done
+          cd "$RUNNER_TEMP/runtime"
+          echo "$GITHUB_SHA" > revision
+          sha256sum bin/* revision > SHA256SUMS
+          tar -czf ../runtime.tar.gz bin revision SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux-kvm
+          path: ${{ runner.temp }}/runtime.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   trajectory-replay:
     name: Terminal-Bench tool-call replay / Linux KVM / shard ${{ matrix.shard }}
-    needs: [meta, verify]
-    runs-on: ubuntu-latest
+    needs: regression-runtime
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 10
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, rngk-pilot]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: nightly-native
-          path: ${{ runner.temp }}/trajectory-dist
-      - name: Prepare rootless pVisor and KVM
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-        shell: bash
-        run: |
-          archive="pvisor-$VERSION-linux-x86_64.tar.gz"
-          cd "$RUNNER_TEMP/trajectory-dist"
-          grep -F "  $archive" SHA256SUMS | sha256sum --check
-          mkdir "$RUNNER_TEMP/trajectory-runtime"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/trajectory-runtime"
-          test -x "$RUNNER_TEMP/trajectory-runtime/bin/pvisor"
-          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
-            sudo sysctl -w kernel.unprivileged_userns_clone=1
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          unshare --user --map-root-user --mount --net /bin/true
-          sudo chown "$(id -u):$(id -g)" /dev/kvm
-          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+      - uses: ./.github/actions/nightly-kvm
       - name: Authenticate image pulls when Docker Hub credentials are configured
         env:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
@@ -99,13 +128,15 @@ jobs:
       - name: Replay every trajectory in the shard
         env:
           PVISOR_BIN: ${{ runner.temp }}/trajectory-runtime/bin/pvisor
-          PVISOR_GUEST_KERNEL: linux
+          PVISOR_GUEST_KERNEL: ${{ matrix.shard == 'rngk-pilot' && 'rust-native' || 'linux' }}
           WORK_ROOT: ${{ runner.temp }}/trajectory-replay
           SHARD: ${{ matrix.shard }}
         shell: bash
         run: |
           mkdir -p "$WORK_ROOT"
-          python3 examples/pvisor/09-trajectory-replay/corpus.py --shard "$SHARD" 2>&1 | tee "$WORK_ROOT/runner.log"
+          args=(--shard "$SHARD")
+          if [[ "$SHARD" == rngk-pilot ]]; then args=(--pilot); fi
+          python3 examples/pvisor/09-trajectory-replay/corpus.py "${args[@]}" 2>&1 | tee "$WORK_ROOT/runner.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -117,10 +148,34 @@ jobs:
             ${{ runner.temp }}/trajectory-replay/**/container.json
           if-no-files-found: warn
 
+  rngk-chaos:
+    name: RNGK chaos / Linux KVM
+    needs: regression-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nightly-kvm
+      - name: Exercise SMP, WAL outages and restart
+        env:
+          MINUTES: ${{ github.event_name == 'schedule' && 30 || inputs.chaos_minutes }}
+        run: |
+          python3 tests/hardware/rngk_nightly.py --bin "$RUNNER_TEMP/trajectory-runtime/bin" \
+            --output "$RUNNER_TEMP/chaos" --minutes "$MINUTES" --seed "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rngk-chaos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chaos/
+          retention-days: 14
+          if-no-files-found: error
+
   report-trajectory-failure:
-    name: Report nightly trajectory regression
-    needs: trajectory-replay
-    if: ${{ !cancelled() && needs.trajectory-replay.result == 'failure' }}
+    name: Report nightly KVM regression
+    needs: [regression-runtime, trajectory-replay, rngk-chaos]
+    if: ${{ !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -129,12 +184,15 @@ jobs:
       - name: Open or update the regression issue
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ needs.regression-runtime.result }}
+          REPLAY: ${{ needs.trajectory-replay.result }}
+          CHAOS: ${{ needs.rngk-chaos.result }}
         shell: bash
         run: |
-          title="Nightly Terminal-Bench trajectory replay failed"
+          title="Nightly KVM regression failed"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
-          body=$(printf 'Terminal-Bench trajectory replay failed on [%s](%s).\n\n[Workflow run and shard artifacts](%s)' "$GITHUB_SHA" "$commit_url" "$run_url")
+          body=$(printf 'Linux runtime: %s; Terminal-Bench: %s; RNGK chaos: %s on [%s](%s).\n\n[Workflow run and artifacts](%s)' "$BUILD" "$REPLAY" "$CHAOS" "$GITHUB_SHA" "$commit_url" "$run_url")
           issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" |
             jq -s -r --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first | .number // empty')
           if [[ -n "$issue" ]]; then

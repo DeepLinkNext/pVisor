@@ -6,7 +6,7 @@ use core::{
     ops::{Deref, DerefMut},
     sync::atomic::{
         AtomicUsize,
-        Ordering::{AcqRel, Acquire, Relaxed, Release},
+        Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -55,7 +55,7 @@ use super::WaitQueue;
 /// ```
 /// use ostd::sync::RwMutex;
 ///
-/// let mutex = RwMutex::new(5)
+/// let mutex = RwMutex::new(5);
 ///
 /// // many read mutexes can be held at once
 /// {
@@ -72,7 +72,7 @@ use super::WaitQueue;
 ///     // read mutexes are dropped at this point
 ///
 ///     // An upread mutex can only be upgraded successfully after all the
-///     // read mutexes are released, otherwise it will spin-wait.
+///     // read mutexes are released, otherwise it will sleep.
 ///     let mut w1 = r3.upgrade();
 ///     *w1 += 1;
 ///     assert_eq!(*w1, 6);
@@ -90,7 +90,8 @@ pub struct RwMutex<T: ?Sized> {
     /// - **Bit 63:** Writer mutex.
     /// - **Bit 62:** Upgradeable reader mutex.
     /// - **Bit 61:** Indicates if an upgradeable reader is being upgraded.
-    /// - **Bits 60-0:** Reader mutex count.
+    /// - **Bits 60-32:** Waiting writers.
+    /// - **Bits 31-0:** Reader count.
     lock: AtomicUsize,
     /// Threads that fail to acquire the mutex will sleep on this waitqueue.
     queue: WaitQueue,
@@ -102,10 +103,9 @@ const WRITER: usize = 1 << (usize::BITS - 1);
 const UPGRADEABLE_READER: usize = 1 << (usize::BITS - 2);
 const BEING_UPGRADED: usize = 1 << (usize::BITS - 3);
 
-/// This bit is reserved as an overflow sentinel.
-/// For more details, see comments on the `MAX_READER` constant
-/// in the [`super::rwlock`] module.
-const MAX_READER: usize = 1 << (usize::BITS - 4);
+const WAITING: usize = 1 << 32;
+const READERS: usize = WAITING - 1;
+const WRITERS: usize = BEING_UPGRADED - WAITING;
 
 impl<T> RwMutex<T> {
     /// Creates a new read-write mutex with an initial value.
@@ -121,31 +121,51 @@ impl<T> RwMutex<T> {
 impl<T: ?Sized> RwMutex<T> {
     /// Acquires a read mutex and sleep until it can be acquired.
     ///
-    /// The calling thread will sleep until there are no writers or upgrading
-    /// upreaders present. The implementation of [`WaitQueue`] guarantees the
-    /// order in which other concurrent readers or writers waiting simultaneously
-    /// will acquire the mutex.
+    /// Pending writers and upgrades block new readers. Do not recursively
+    /// acquire this lock: a writer may be waiting for your existing guard.
     #[track_caller]
     pub fn read(&self) -> RwMutexReadGuard<'_, T> {
         self.queue.wait_until(|| self.try_read())
     }
 
+    /// Acquires a read guard when the caller may already hold a read guard.
+    ///
+    /// May join active readers despite a waiting writer. Use only for
+    /// reentrant paths, since repeated use can starve writers. Still sleeps
+    /// for an active writer or upgrade. Recursive callers must exclude upgrades
+    /// on this lock or they can deadlock with an upgrader.
+    #[track_caller]
+    pub fn read_recursive(&self) -> RwMutexReadGuard<'_, T> {
+        self.queue.wait_until(|| self.try_read_inner(true))
+    }
+
     /// Acquires a write mutex and sleep until it can be acquired.
     ///
-    /// The calling thread will sleep until there are no writers, upreaders,
-    /// or readers present. The implementation of [`WaitQueue`] guarantees the
-    /// order in which other concurrent readers or writers waiting simultaneously
-    /// will acquire the mutex.
+    /// Waiting writers take precedence over new readers, but are not FIFO.
     #[track_caller]
     pub fn write(&self) -> RwMutexWriteGuard<'_, T> {
-        self.queue.wait_until(|| self.try_write())
+        if let Some(guard) = self.try_write() {
+            return guard;
+        }
+        self.lock
+            .try_update(Relaxed, Relaxed, |s| {
+                (s & WRITERS != WRITERS).then(|| s + WAITING)
+            })
+            .expect("too many waiting writers");
+        self.queue.wait_until(|| {
+            self.lock
+                .try_update(Acquire, Relaxed, |s| {
+                    (s & !WRITERS == 0).then(|| (s - WAITING) | WRITER)
+                })
+                .ok()
+                .map(|_| RwMutexWriteGuard { inner: self })
+        })
     }
 
     /// Acquires a upread mutex and sleep until it can be acquired.
     ///
-    /// The calling thread will sleep until there are no writers or upreaders present.
-    /// The implementation of [`WaitQueue`] guarantees the order in which other concurrent
-    /// readers or writers waiting simultaneously will acquire the mutex.
+    /// Active or waiting writers and existing upreaders block acquisition.
+    /// Do not call while holding a read guard on the same lock.
     ///
     /// Upreader will not block new readers until it tries to upgrade. Upreader
     /// and reader do not differ before invoking the upgrade method. However,
@@ -160,13 +180,20 @@ impl<T: ?Sized> RwMutex<T> {
     ///
     /// This function will never sleep and will return immediately.
     pub fn try_read(&self) -> Option<RwMutexReadGuard<'_, T>> {
-        let lock = self.lock.fetch_add(READER, Acquire);
-        if lock & (WRITER | BEING_UPGRADED | MAX_READER) == 0 {
-            Some(RwMutexReadGuard { inner: self })
-        } else {
-            self.lock.fetch_sub(READER, Release);
-            None
-        }
+        self.try_read_inner(false)
+    }
+
+    fn try_read_inner(&self, recursive: bool) -> Option<RwMutexReadGuard<'_, T>> {
+        self.lock
+            .try_update(Acquire, Relaxed, |s| {
+                let joining = recursive && s & READERS != 0;
+                (s & (WRITER | BEING_UPGRADED) == 0
+                    && (s & WRITERS == 0 || joining)
+                    && s & READERS != READERS)
+                    .then(|| s + READER)
+            })
+            .ok()?;
+        Some(RwMutexReadGuard { inner: self })
     }
 
     /// Attempts to acquire a write mutex.
@@ -188,13 +215,12 @@ impl<T: ?Sized> RwMutex<T> {
     ///
     /// This function will never sleep and will return immediately.
     pub fn try_upread(&self) -> Option<RwMutexUpgradeableGuard<'_, T>> {
-        let lock = self.lock.fetch_or(UPGRADEABLE_READER, Acquire) & (WRITER | UPGRADEABLE_READER);
-        if lock == 0 {
-            return Some(RwMutexUpgradeableGuard { inner: self });
-        } else if lock == WRITER {
-            self.lock.fetch_sub(UPGRADEABLE_READER, Release);
-        }
-        None
+        self.lock
+            .try_update(Acquire, Relaxed, |s| {
+                (s & !READERS == 0).then_some(s | UPGRADEABLE_READER)
+            })
+            .ok()?;
+        Some(RwMutexUpgradeableGuard { inner: self })
     }
 
     /// Returns a mutable reference to the underlying data.
@@ -242,9 +268,11 @@ impl<T: ?Sized> Deref for RwMutexReadGuard<'_, T> {
 
 impl<T: ?Sized> Drop for RwMutexReadGuard<'_, T> {
     fn drop(&mut self) {
-        // When there are no readers, wake up a waiting writer.
-        if self.inner.lock.fetch_sub(READER, Release) == READER {
-            self.inner.queue.wake_one();
+        let old = self.inner.lock.fetch_sub(READER, Release);
+        // A shared queue can have an ineligible reader at its head.
+        if old & READERS == READERS || (old & READERS == 1 && old & (BEING_UPGRADED | WRITERS) != 0)
+        {
+            self.inner.queue.wake_all();
         }
     }
 }
@@ -266,29 +294,12 @@ impl<'a, T: ?Sized> RwMutexWriteGuard<'a, T> {
     /// Atomically downgrades a write guard to an upgradeable reader guard.
     ///
     /// This method always succeeds because the lock is exclusively held by the writer.
-    pub fn downgrade(mut self) -> RwMutexUpgradeableGuard<'a, T> {
-        loop {
-            self = match self.try_downgrade() {
-                Ok(guard) => return guard,
-                Err(e) => e,
-            };
-        }
-    }
-
-    /// This is not exposed as a public method to prevent intermediate lock states from affecting the
-    /// downgrade process.
-    fn try_downgrade(self) -> Result<RwMutexUpgradeableGuard<'a, T>, Self> {
+    pub fn downgrade(self) -> RwMutexUpgradeableGuard<'a, T> {
         let inner = self.inner;
-        let res = self
-            .inner
-            .lock
-            .compare_exchange(WRITER, UPGRADEABLE_READER, AcqRel, Relaxed);
-        if res.is_ok() {
-            drop(self);
-            Ok(RwMutexUpgradeableGuard { inner })
-        } else {
-            Err(self)
-        }
+        inner.lock.fetch_xor(WRITER | UPGRADEABLE_READER, Release);
+        core::mem::forget(self);
+        inner.queue.wake_all();
+        RwMutexUpgradeableGuard { inner }
     }
 }
 
@@ -312,10 +323,6 @@ impl<T: ?Sized> Drop for RwMutexWriteGuard<'_, T> {
     fn drop(&mut self) {
         self.inner.lock.fetch_and(!WRITER, Release);
 
-        // When the current writer releases, wake up all the sleeping threads.
-        // All awakened threads may include readers and writers.
-        // Thanks to the `wait_until` method, either all readers
-        // continue to execute or one writer continues to execute.
         self.inner.queue.wake_all();
     }
 }
@@ -338,42 +345,21 @@ impl<'a, T: ?Sized> RwMutexUpgradeableGuard<'a, T> {
     /// After calling this method, subsequent readers will be blocked
     /// while previous readers remain unaffected.
     ///
-    /// The calling thread will not sleep, but spin to wait for the existing
-    /// reader to be released. There are two main reasons.
-    /// - First, it needs to sleep in an extra waiting queue and needs extra
-    ///   wake-up logic and overhead.
-    /// - Second, upgrading method usually requires a high response time
-    ///   (because the mutex is being used now).
-    pub fn upgrade(mut self) -> RwMutexWriteGuard<'a, T> {
-        self.inner.lock.fetch_or(BEING_UPGRADED, Acquire);
-        loop {
-            self = match self.try_upgrade() {
-                Ok(guard) => return guard,
-                Err(e) => e,
-            };
-        }
-    }
-
-    /// Attempts to upgrade this upread guard to a write guard atomically.
-    ///
-    /// This function will return immediately.
-    ///
-    /// This function is not exposed publicly because the `BEING_UPGRADED` bit
-    /// is set only in [`Self::upgrade`].
-    fn try_upgrade(self) -> Result<RwMutexWriteGuard<'a, T>, Self> {
-        let res = self.inner.lock.compare_exchange(
-            UPGRADEABLE_READER | BEING_UPGRADED,
-            WRITER | UPGRADEABLE_READER,
-            AcqRel,
-            Relaxed,
-        );
-        if res.is_ok() {
-            let inner = self.inner;
-            drop(self);
-            Ok(RwMutexWriteGuard { inner })
-        } else {
-            Err(self)
-        }
+    /// Sleeps until existing readers release their guards. The upgrade
+    /// retains priority over writers waiting for this upreader.
+    pub fn upgrade(self) -> RwMutexWriteGuard<'a, T> {
+        let inner = self.inner;
+        inner.lock.fetch_or(BEING_UPGRADED, Relaxed);
+        inner.queue.wait_until(|| {
+            inner
+                .lock
+                .try_update(Acquire, Relaxed, |s| {
+                    (s & READERS == 0).then_some((s & WRITERS) | WRITER)
+                })
+                .ok()
+        });
+        core::mem::forget(self);
+        RwMutexWriteGuard { inner }
     }
 }
 
@@ -388,15 +374,43 @@ impl<T: ?Sized> Deref for RwMutexUpgradeableGuard<'_, T> {
 
 impl<T: ?Sized> Drop for RwMutexUpgradeableGuard<'_, T> {
     fn drop(&mut self) {
-        let res = self.inner.lock.fetch_sub(UPGRADEABLE_READER, Release);
-        if res == UPGRADEABLE_READER {
-            self.inner.queue.wake_all();
-        }
+        self.inner.lock.fetch_sub(UPGRADEABLE_READER, Release);
+        self.inner.queue.wake_all();
     }
 }
 
 impl<T: ?Sized + fmt::Debug> fmt::Debug for RwMutexUpgradeableGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::{prelude::ktest, sync::Waiter};
+
+    #[ktest]
+    fn failed_read_and_upgrade_transitions() {
+        let lock = RwMutex::new(0);
+        let writer = lock.write();
+        assert!(lock.try_read().is_none());
+        assert!(lock.try_upread().is_none());
+        assert_eq!(lock.lock.load(Relaxed), WRITER);
+        let up = writer.downgrade();
+        let reader = lock.read();
+        let (waiter, mut registration) = Waiter::new_registered();
+        registration.enqueue(&lock.queue);
+        drop(up);
+        assert!(!waiter.waker().wake_up());
+        let up = lock.try_upread().unwrap();
+        lock.lock.fetch_add(WAITING, Relaxed);
+        assert!(lock.try_read().is_none());
+        drop(lock.read_recursive());
+        drop(reader);
+        let writer = up.upgrade();
+        assert_eq!(lock.lock.load(Relaxed), WRITER | WAITING);
+        drop(writer.downgrade());
+        assert_eq!(lock.lock.load(Relaxed), WAITING);
     }
 }

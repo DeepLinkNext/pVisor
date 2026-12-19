@@ -84,12 +84,12 @@ pub(crate) fn wal_header_bytes(offset: usize) -> Result<Vec<u8>> {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn read_wal_bytes(offset: usize, bytes: &mut [u8]) -> Result<()> {
-    if bytes.len() > WAL_CAPACITY.saturating_sub(offset) {
+pub(crate) fn read_wal_bytes(offset: usize, dst: VmWriter<'_, ostd::mm::Infallible>) -> Result<()> {
+    if dst.avail() > WAL_CAPACITY.saturating_sub(offset) {
         return_errno!(Errno::EINVAL);
     }
     let memory = WAL_WINDOW.get().ok_or(Errno::ENODEV)?.lock();
-    memory.read_bytes(PAGE_SIZE + offset, bytes)?;
+    memory.read(PAGE_SIZE + offset, &mut dst.to_fallible())?;
     Ok(())
 }
 

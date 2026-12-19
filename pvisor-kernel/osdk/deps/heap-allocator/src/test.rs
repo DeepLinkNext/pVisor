@@ -9,7 +9,7 @@ use ostd::{
     prelude::ktest,
 };
 
-use crate::slab_cache::SlabCache;
+use crate::slab_cache::{ClassPool, SlabCache};
 
 /// Allocating enough slots forces new slabs, increasing the counter by at
 /// least one page each, and freeing them releases some slabs back.
@@ -18,10 +18,10 @@ fn slab_counter_tracks_slab_pages() {
     const NR_SLABS: usize = 20;
     let before = crate::load_total_slab_size();
 
-    let mut cache = SlabCache::<8>::new();
+    let cache = ClassPool::<8>::new(SlabCache::new());
     let mut slots: Vec<HeapSlot> = Vec::with_capacity(NR_SLABS * (PAGE_SIZE / 8));
     for _ in 0..NR_SLABS * (PAGE_SIZE / 8) {
-        slots.push(cache.alloc().unwrap());
+        slots.push(SlabCache::alloc(&cache).unwrap().0);
     }
 
     let after_alloc = crate::load_total_slab_size();
@@ -32,7 +32,7 @@ fn slab_counter_tracks_slab_pages() {
     );
 
     for slot in slots {
-        cache.dealloc(slot).unwrap();
+        cache.lock().dealloc(slot).unwrap();
     }
 
     let after_free = crate::load_total_slab_size();

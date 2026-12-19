@@ -33,17 +33,25 @@ use core::sync::atomic::Ordering;
 ///
 /// This function will panic if it is executed in atomic mode.
 #[track_caller]
+#[inline]
 pub fn might_sleep() {
     let preempt_count = super::preempt::cpu_local::get_guard_count();
     let is_local_irq_enabled = crate::arch::irq::is_local_enabled();
     if (preempt_count != 0 || !is_local_irq_enabled)
         && !crate::IN_BOOTSTRAP_CONTEXT.load(Ordering::Relaxed)
     {
-        panic!(
-            "This function might break atomic mode (preempt_count = {}, is_local_irq_enabled = {})",
-            preempt_count, is_local_irq_enabled
-        );
+        atomic_sleep_violation(preempt_count, is_local_irq_enabled);
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn atomic_sleep_violation(preempt_count: u32, is_local_irq_enabled: bool) -> ! {
+    panic!(
+        "This function might break atomic mode (preempt_count = {}, is_local_irq_enabled = {})",
+        preempt_count, is_local_irq_enabled
+    );
 }
 
 /// A marker trait for guard types that enforce the atomic mode.

@@ -88,12 +88,16 @@ impl UserMode {
     /// and updating the user-mode CPU context,
     /// this method can be invoked again to go back to the user space.
     #[track_caller]
+    #[inline(always)]
     pub fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
         crate::task::atomic_mode::might_sleep();
         #[cfg(target_arch = "x86_64")]
-        if crate::mm::tlb::backlog::needs_progress() {
-            // SAFETY: User tasks run after bootstrap. As on a task switch, might_sleep
-            // excludes preemption and IRQ guards, including RCU read-side guards.
+        let report = crate::mm::tlb::backlog::needs_progress();
+        #[cfg(not(target_arch = "x86_64"))]
+        let report = true;
+        // A syscall loop can retire pages indefinitely without switching tasks.
+        if report && !crate::IN_BOOTSTRAP_CONTEXT.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: Outside bootstrap, might_sleep excludes atomic-mode readers.
             unsafe { crate::sync::finish_grace_period() };
         }
         self.context.execute(hooks)

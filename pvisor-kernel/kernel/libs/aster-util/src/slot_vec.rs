@@ -12,6 +12,8 @@ pub struct SlotVec<T> {
     // The number of occupied slots.
     // The i-th slot is occupied if `self.slots[i].is_some()`.
     num_occupied: usize,
+    // All slots below this index are occupied. Advance lazily on allocation.
+    free_start: usize,
 }
 
 impl<T> SlotVec<T> {
@@ -20,6 +22,7 @@ impl<T> SlotVec<T> {
         Self {
             slots: Vec::new(),
             num_occupied: 0,
+            free_start: 0,
         }
     }
 
@@ -27,6 +30,7 @@ impl<T> SlotVec<T> {
         Self {
             slots: Vec::with_capacity(capacity),
             num_occupied: 0,
+            free_start: 0,
         }
     }
 
@@ -59,52 +63,79 @@ impl<T> SlotVec<T> {
         self.slots.get_mut(idx)?.as_mut()
     }
 
-    /// Put an item into the vector.
-    /// It may be put into any existing empty slots or the back of the vector.
-    ///
-    /// Return the index of the inserted item.
+    /// Insert at the lowest free index.
     pub fn put(&mut self, entry: T) -> usize {
-        let idx = if self.num_occupied == self.slots.len() {
-            self.slots.push(Some(entry));
-            self.slots.len() - 1
-        } else {
-            let idx = self.slots.iter().position(|x| x.is_none()).unwrap();
-            self.slots[idx] = Some(entry);
-            idx
-        };
-        self.num_occupied += 1;
-        idx
+        self.put_in(0..usize::MAX, entry).unwrap()
+    }
+
+    /// Insert at the lowest free index in `range`, or return `None` if full.
+    pub fn put_in(&mut self, range: core::ops::Range<usize>, entry: T) -> Option<usize> {
+        let mut idx = range.start.max(self.free_start);
+        while idx < range.end && self.get(idx).is_some() {
+            idx += 1;
+        }
+        if range.start <= self.free_start {
+            self.free_start = idx;
+        }
+        if idx >= range.end {
+            return None;
+        }
+        self.put_at(idx, entry);
+        Some(idx)
     }
 
     /// Put and return the item at position `idx`.
     ///
     /// Return `None` if the item is not exist.
     pub fn put_at(&mut self, idx: usize, item: T) -> Option<T> {
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, Default::default);
+        if idx == self.slots.len() {
+            self.slots.push(Some(item));
+        } else {
+            if idx > self.slots.len() {
+                self.slots.resize_with(idx + 1, Default::default);
+            }
+            if let Some(previous) = self.slots[idx].replace(item) {
+                return Some(previous);
+            }
         }
-        let mut sub_item = Some(item);
-        core::mem::swap(&mut sub_item, &mut self.slots[idx]);
-        if sub_item.is_none() {
-            self.num_occupied += 1;
+        self.num_occupied += 1;
+        if self.num_occupied == self.slots.len() {
+            self.free_start = self.slots.len();
+        } else if idx == self.free_start {
+            self.free_start += 1;
         }
-        sub_item
+        None
     }
 
     /// Remove and return the item at position `idx`.
     ///
     /// Return `None` if `idx` is out of bounds or the item has been removed.
     pub fn remove(&mut self, idx: usize) -> Option<T> {
-        if idx >= self.slots.len() {
-            return None;
+        let item = self.slots.get_mut(idx)?.take()?;
+        self.num_occupied -= 1;
+        self.free_start = self.free_start.min(idx);
+        Some(item)
+    }
+
+    /// Discard trailing holes without moving occupied slots. Fixed-size device
+    /// queues can keep their preallocated storage by using `remove` alone.
+    pub fn trim_tail(&mut self) {
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
         }
-        let mut del_item = None;
-        core::mem::swap(&mut del_item, &mut self.slots[idx]);
-        if del_item.is_some() {
-            debug_assert!(self.num_occupied > 0);
-            self.num_occupied -= 1;
+        self.free_start = self.free_start.min(self.slots.len());
+        let capacity = self.slots.capacity();
+        if capacity >= 256 && self.slots.len() <= capacity / 4 {
+            // Closing a file must still succeed if a smaller buffer cannot be allocated.
+            let mut smaller = Vec::new();
+            if smaller
+                .try_reserve_exact((self.slots.len() * 2).max(64))
+                .is_ok()
+            {
+                smaller.append(&mut self.slots);
+                self.slots = smaller;
+            }
         }
-        del_item
     }
 
     /// Create an iterator which gives both of the index and the item.
@@ -131,5 +162,35 @@ impl<T> SlotVec<T> {
 impl Default for SlotVec<()> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn bounded_insert_and_tail_reclamation() {
+        let mut slots = SlotVec::new();
+        for i in 0..128 {
+            assert_eq!(slots.put(i), i);
+        }
+        assert_eq!(slots.remove(3), Some(3));
+        assert_eq!(slots.remove(100), Some(100));
+        assert_eq!(slots.put_in(4..100, 0), None);
+        assert_eq!(slots.put_in(4..101, 7), Some(100));
+        assert_eq!(slots.put_at(100, 8), Some(7));
+        assert_eq!(slots.put(9), 3);
+        assert_eq!(slots.put_in(4096..4097, 12), Some(4096));
+        assert_eq!(slots.put(10), 128);
+        assert_eq!(slots.remove(4096), Some(12));
+        assert_eq!(slots.slots_len(), 4097);
+        slots.trim_tail();
+        assert_eq!(slots.slots_len(), 129);
+        assert!(slots.slots.capacity() < 4096);
+        assert_eq!(slots.get(100), Some(&8));
+        assert_eq!(slots.put(11), 129);
     }
 }

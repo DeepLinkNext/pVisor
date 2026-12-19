@@ -119,19 +119,16 @@ impl FuseWaiter {
     /// spinlock, IRQ-disabled guard, or any other lock that cannot be held
     /// across sleep.
     pub(super) fn wait(&self) -> FuseCompletion {
-        // FIXME: There is no timeout logic. If the host virtio-fs server stalls,
-        // the guest driver task will block indefinitely. Adding timeout support
-        // is non-trivial: simply dropping the in-flight request is not safe,
-        // because the host may still hold descriptors pointing to the guest's
-        // DMA buffers. A proper timeout path would require restoring the
-        // virtqueue state, which in turn likely necessitates a full device reset.
-        self.wait_queue.wait_until(|| {
-            let status = *self.status.lock();
-            status.has_completed()
-        })
+        self.wait_with(&super::wait_for_request)
+            .unwrap_or_else(|_| {
+                // Direct page DMA may still be live. Returning would let callers
+                // unlock and reuse those pages without a device reset.
+                ostd::error!("virtio-fs completion deadline expired with outstanding DMA");
+                ostd::power::poweroff(ostd::power::ExitCode::Failure)
+            })
     }
 
-    pub(super) fn wait_wal(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
+    pub(super) fn wait_with(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
         let mut completed = None;
         let ready = &mut || {
             completed = self.status.lock().has_completed();
@@ -183,6 +180,17 @@ mod test {
     use ostd::prelude::ktest;
 
     use super::*;
+
+    #[ktest]
+    fn timeout_does_not_consume_a_late_completion() {
+        let waiter = FuseWaiter::new(ReplyBufs::new(None));
+        assert!(matches!(
+            waiter.wait_with(&|_, ready| ready()),
+            Err(FuseError::TimedOut)
+        ));
+        waiter.wake_completed(FuseCompletion::Complete(7));
+        assert_eq!(waiter.wait(), FuseCompletion::Complete(7));
+    }
 
     #[ktest]
     fn short_write_is_not_completed_io() {

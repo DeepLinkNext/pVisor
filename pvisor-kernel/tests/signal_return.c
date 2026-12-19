@@ -8,7 +8,11 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#ifdef __x86_64__
+#include <sys/user.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -150,6 +154,39 @@ static void check_concurrent_delivery(void)
     close(ack[1]);
 }
 
+#ifdef __x86_64__
+static void check_syscall_stops(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        assert(raise(SIGSTOP) == 0);
+        _exit(syscall(SYS_getpid) > 0 ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, PTRACE_O_TRACESYSGOOD) == 0);
+    int stops = 0;
+    // libc may restore the signal mask before the explicit syscall.
+    for (int i = 0; i < 12 && stops < 2; ++i) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, NULL) == 0);
+        assert(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+        assert(WSTOPSIG(status) == (SIGTRAP | 0x80));
+        struct user_regs_struct regs;
+        assert(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0);
+        if (regs.orig_rax == SYS_getpid) {
+            if (stops == 1)
+                assert(regs.rax == (unsigned long)child);
+            ++stops;
+        }
+    }
+    assert(stops == 2);
+    assert(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 int main(void)
 {
     sigemptyset(&usr1);
@@ -160,6 +197,9 @@ int main(void)
     check_interrupted_read(0);
     check_interrupted_read(SA_RESTART);
     check_concurrent_delivery();
+#ifdef __x86_64__
+    check_syscall_stops();
+#endif
     puts("SIGNAL_RETURN_OK");
     return 0;
 }

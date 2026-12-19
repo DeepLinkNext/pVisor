@@ -123,6 +123,7 @@ bitflags! {
 pub struct ReadOperation {
     opcode: FuseOpcode,
     read_req: ReadReq,
+    expectation: ReplyExpectation,
 }
 
 impl ReadOperation {
@@ -130,6 +131,16 @@ impl ReadOperation {
         Self {
             opcode: FuseOpcode::Read,
             read_req,
+            expectation: ReplyExpectation::variable_payload(read_req.size() as usize),
+        }
+    }
+
+    /// The immutable object's known EOF makes a short reply an I/O error.
+    pub fn exact(read_req: ReadReq) -> Self {
+        Self {
+            opcode: FuseOpcode::Read,
+            read_req,
+            expectation: ReplyExpectation::payload(read_req.size() as usize),
         }
     }
 
@@ -137,7 +148,7 @@ impl ReadOperation {
     pub fn wal(req: ReadReq) -> Self {
         Self {
             opcode: FuseOpcode::WalRead,
-            read_req: req,
+            ..Self::new(req)
         }
     }
 }
@@ -160,7 +171,7 @@ impl FuseOperation for ReadOperation {
     }
 
     fn reply_expectation(&self) -> ReplyExpectation {
-        ReplyExpectation::variable_payload(self.read_req.size() as usize)
+        self.expectation
     }
 
     fn parse_reply(

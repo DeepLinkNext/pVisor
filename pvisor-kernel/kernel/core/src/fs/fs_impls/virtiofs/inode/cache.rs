@@ -14,17 +14,33 @@ use crate::{fs::vfs::inode::Metadata, prelude::*};
 pub(in virtiofs) struct InodeCache {
     // A large image walk must not require a contiguous table during growth.
     inodes: RwMutex<BTreeMap<FuseNodeId, Weak<VirtioFsInode>>>,
+    // A live mapping can dirty a page again without another inode operation.
+    writeback: Mutex<BTreeMap<usize, Weak<VirtioFsInode>>>,
 }
 
 impl InodeCache {
     pub(in virtiofs) fn new(root: &Arc<VirtioFsInode>) -> Self {
         let inodes = RwMutex::new(BTreeMap::from_iter([(root.nodeid(), Arc::downgrade(root))]));
-        Self { inodes }
+        Self {
+            inodes,
+            writeback: Mutex::new(BTreeMap::new()),
+        }
     }
 
-    /// Pins the live inodes without retaining the cache lock during writeback.
-    pub(in virtiofs) fn live_inodes(&self) -> Result<Vec<Arc<VirtioFsInode>>> {
-        let inodes = self.inodes.read();
+    pub(super) fn track_writeback(&self, inode: &Weak<VirtioFsInode>) {
+        // An old open inode can outlive reuse of its FUSE node ID.
+        self.writeback
+            .lock()
+            .insert(inode.as_ptr() as usize, inode.clone());
+    }
+
+    pub(super) fn untrack_writeback(&self, inode: &Weak<VirtioFsInode>) {
+        self.writeback.lock().remove(&(inode.as_ptr() as usize));
+    }
+
+    /// Pin only writeback-capable inodes, releasing the index before any inode lock or I/O.
+    pub(in virtiofs) fn writeback_inodes(&self) -> Result<Vec<Arc<VirtioFsInode>>> {
+        let inodes = self.writeback.lock();
         let mut live = Vec::new();
         live.try_reserve_exact(inodes.len())
             .map_err(|_| Errno::ENOMEM)?;

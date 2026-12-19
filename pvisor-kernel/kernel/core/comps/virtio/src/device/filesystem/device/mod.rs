@@ -24,7 +24,7 @@ use ostd::{
         dma::{FromDevice, ToDevice},
         io::util::HasVmReaderWriter,
     },
-    sync::{LocalIrqDisabled, SpinLock},
+    sync::{LocalIrqDisabled, SpinLock, WaitQueue},
 };
 use queue::FsRequestQueue;
 use request::{FuseRequest, IndexChange, IndexEpoch, RequestBufs};
@@ -35,6 +35,22 @@ pub use self::session::{AttrVersion, FuseSession, WalAppend, WalSync, WalWait};
 use super::config::FileSystemFeatures;
 
 static REQUEST_CREDENTIALS: Once<fn() -> (u32, u32, u32)> = Once::new();
+
+type RequestWait = fn(&WaitQueue, &mut dyn FnMut() -> bool) -> bool;
+static REQUEST_WAIT: Once<RequestWait> = Once::new();
+
+/// Installs the kernel's bounded wait before mounting any filesystem.
+/// False means the predicate was still false at the deadline.
+pub fn set_request_wait(wait: RequestWait) {
+    REQUEST_WAIT.call_once(|| wait);
+}
+
+fn wait_for_request(queue: &WaitQueue, ready: &mut dyn FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    REQUEST_WAIT.get().is_some_and(|wait| wait(queue, ready))
+}
 
 /// Installs the kernel credential provider before mounting any virtio-fs filesystem.
 /// Threadless requests use PID 0 and must never impersonate a userspace process.

@@ -414,6 +414,25 @@ impl PageCache {
         vmo.flush_dirty_pages(&range)
     }
 
+    /// Invalidate a private read-cache page without retiring its XArray slot.
+    /// The caller excludes buffered readers and keeps the frame reclaimable.
+    pub(crate) fn invalidate_private_page(&mut self, index: usize) -> bool {
+        let Some(vmo) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        if vmo.backend.is_none() {
+            return false;
+        }
+        let pages = vmo.pages.lock();
+        let Some(page) = pages.load(index as u64) else {
+            return true;
+        };
+        let Some(locked) = page.try_lock_guard() else {
+            return false;
+        };
+        locked.try_reset_clean()
+    }
+
     /// Evicts clean pages within the specified range from the page cache.
     ///
     /// Only pages in the `UpToDate` state are removed. Dirty and uninitialized
@@ -470,6 +489,12 @@ impl VmIo for PageCache {
 /// makes the requested page usable by readers; a successful write makes the
 /// page's current contents durable in the backend.
 pub(crate) trait PageCacheBackend: Sync + Send {
+    /// Preferred bounded window for buffered reads, in pages. Faults and writes
+    /// use their own limits.
+    fn read_batch_pages(&self) -> usize {
+        Vmo::PAGE_BATCH_CAPACITY
+    }
+
     /// Reads a page from the backend asynchronously.
     ///
     /// The caller may try to pass an index that exceeds the size of the
@@ -553,7 +578,13 @@ impl Iterator for PageRun<'_> {
         self.start_idx += 1;
         Some(page)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pages.size_hint()
+    }
 }
+
+impl ExactSizeIterator for PageRun<'_> {}
 
 impl<'a> PageRun<'a> {
     pub(super) fn new<I>(start_idx: usize, pages: &'a mut I) -> Self
@@ -567,11 +598,6 @@ impl<'a> PageRun<'a> {
     /// Returns the first logical page index in the run.
     pub(crate) fn start_idx(&self) -> usize {
         self.start_idx
-    }
-
-    /// Returns the number of pages in the run.
-    pub(crate) fn len(&self) -> usize {
-        self.pages.len()
     }
 
     /// Returns the ordered pages paired with their logical indices.

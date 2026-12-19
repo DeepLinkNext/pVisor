@@ -13,7 +13,7 @@ use ostd::{arch::trap::TrapFrame, debug, info};
 
 use super::{
     DEFAULT_QUEUE_SIZE, FileSystemDevice, HIPRIO_QUEUE_INDEX,
-    queue::{FsRequestQueue, MAX_DMA_BUFS_PER_REQUEST, SubmitMode},
+    queue::{FsRequestQueue, Inline, MAX_DMA_BUFS_PER_REQUEST, SubmitMode},
     register_device,
 };
 use crate::{
@@ -69,36 +69,36 @@ impl FileSystemDevice {
             return Err(VirtioDeviceError::UnsupportedConfig);
         }
 
-        let inline_offered = negotiated_features.contains(FileSystemFeatures::PVISOR_INLINE_METADATA);
+        let inline_offered =
+            negotiated_features.contains(FileSystemFeatures::PVISOR_INLINE_METADATA);
         let inline_metadata =
             inline_offered && (request_queue_count == 1 || ostd::cpu::num_cpus() == 1);
         let inline_getattr =
             inline_offered && selected & crate::transport::FS_SMP_INLINE_GETATTR != 0;
         let inline_lookup =
             inline_getattr && selected & crate::transport::FS_SMP_INLINE_LOOKUP != 0;
+        let inline = if inline_getattr && !inline_lookup {
+            Inline::Getattr
+        } else if inline_metadata || inline_lookup {
+            Inline::Metadata
+        } else {
+            Inline::Off
+        };
         let mode = if selected & crate::transport::FS_AUTO_HANDOFF != 0 {
             SubmitMode::Auto {
-                inline_metadata,
+                inline,
                 // Compare in TSC ticks; no clock conversion on the submit path.
                 gap_ticks: ostd::arch::tsc_freq() / 10_000,
             }
         } else if selected & crate::transport::FS_QUEUE_HANDOFF != 0 {
             SubmitMode::Handoff
-        } else if inline_getattr {
-            if inline_lookup {
-                SubmitMode::InlineMetadata
-            } else {
-                SubmitMode::InlineGetattr
-            }
-        } else if inline_metadata {
-            SubmitMode::InlineMetadata
         } else {
-            SubmitMode::Interrupt
+            SubmitMode::Interrupt(inline)
         };
         let device = {
             let hiprio_queue = FsRequestQueue::new(
                 Self::new_queue(HIPRIO_QUEUE_INDEX, device_transport.as_mut())?,
-                SubmitMode::Interrupt,
+                SubmitMode::Interrupt(Inline::Off),
             );
 
             let mut request_queues = Vec::with_capacity(request_queue_count);

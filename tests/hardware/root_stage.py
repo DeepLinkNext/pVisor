@@ -174,27 +174,30 @@ def pipeline(root, binary):
             ) as proc,
         ):
 
-            def wait_for(ready, timeout=10):
+            def wait_for(phase, ready, timeout=10):
                 deadline = time.monotonic() + timeout
                 while not ready():
                     assert proc.poll() is None, output.read_text()
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"WAL pipeline stalled: {output.read_text()}")
+                        raise TimeoutError(
+                            f"WAL pipeline stalled: {action}, {cpus} vCPU, waiting for {phase}, "
+                            f"published={(upper / 'wal-barrier').exists()}: {output.read_text()}"
+                        )
                     time.sleep(0.005)
 
             try:
                 entered = stage / "entered"
-                wait_for(lambda: entered.exists() and entered.stat().st_size == 1)
+                wait_for("syncfs barrier", lambda: entered.exists() and entered.stat().st_size == 1)
                 print(f"{action} barrier: {entered.read_text()}")
                 assert (upper / "wal-barrier").read_bytes() == b"source"
                 assert (upper / ".wh.rename-source").is_file()
                 if action == "tail":
                     (stage / "release").touch()
-                    wait_for(lambda: "WAL_TAIL_READY" in output.read_text())
+                    wait_for("WAL_TAIL_READY", lambda: "WAL_TAIL_READY" in output.read_text())
                     assert (upper / "tail").stat().st_size == 2 << 20
                     fault.touch()
                     (control / "go").touch()
-                    wait_for(lambda: "WAL_TAIL_FAILED" in output.read_text())
+                    wait_for("WAL_TAIL_FAILED", lambda: "WAL_TAIL_FAILED" in output.read_text())
                     assert (upper / "tail").stat().st_size == 2 << 20
                     fault.unlink()
                     (control / "retry").touch()
@@ -208,12 +211,17 @@ def pipeline(root, binary):
                 marker = "WAL_BACKPRESSURE" if action == "transfer" else "WAL_STAGED"
                 if action in ("kill", "late"):
                     wait_for(
+                        "WAL_RESUME",
                         lambda: "WAL_RESUME" in output.read_text(),
                         40 if action == "late" else 5,
                     )
                     assert not (upper / "later").exists()
                 else:
-                    wait_for(lambda: marker in output.read_text(), 20 if action == "budget" else 10)
+                    wait_for(
+                        marker,
+                        lambda: marker in output.read_text(),
+                        20 if action == "budget" else 10,
+                    )
                 assert not (upper / "budget").exists()
                 assert not (upper / "append").exists()
                 assert not (upper / "private-0").exists()
@@ -303,13 +311,13 @@ def docker(root, binary):
             env=dict(env, **overrides),
             cwd=root,
             timeout=90,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            # Guest stdout can split a multi-write profile record on stderr.
+            capture_output=True,
             text=True,
         )
-        print(result.stdout, flush=True)
+        print(result.stdout, result.stderr, sep="\n", flush=True)
         result.check_returncode()
-        return result.stdout
+        return result
 
     env = docker_env(root)
     with (root / "context/tree/copy-interrupt").open("wb") as stream:
@@ -330,20 +338,19 @@ def docker(root, binary):
         f"{root}/repo:/work:stage",
         "wal:local",
     )
-    assert "CHECKPOINT_OK" in output
+    assert "CHECKPOINT_OK" in output.stdout
     (instance,) = (root / "store/instances").iterdir()
     (volume,) = instance.glob("stages/*/*/upper")
     verify(root, instance / "upper", volume)
     wait_for_teardown(instance)
     cli("drop", "verify", "--mount", "/work")
     (root / "repo/restart").touch()
-    assert "RESTART_OK" in cli("start", "-a", "verify")
+    assert "RESTART_OK" in cli("start", "-a", "verify").stdout
     assert (root / "repo/source").read_bytes() == b"original"
     assert not (root / "repo/volume-only").exists()
-    assert "IDENTITY_OK" in cli(
-        "run", "--name", "identity", "--network", "none", "wal:local", "wal-identity"
-    )
-    assert "IDENTITY_OK" in cli("start", "-a", "identity")
+    identity = cli("run", "--name", "identity", "--network", "none", "wal:local", "wal-identity")
+    assert "IDENTITY_OK" in identity.stdout
+    assert "IDENTITY_OK" in cli("start", "-a", "identity").stdout
     # The first MiB above the x86 MMIO gap occupies the legacy WAL address.
     for ram in (3328, 3329, 4096, 6144):
         name = f"layout-{ram}"
@@ -362,44 +369,50 @@ def docker(root, binary):
             PVISOR_FS_PROFILE="1",
             PVISOR_REQUIRE_ROOT_WAL="1",
         )
-        assert "LAYOUT_COMMIT_OK" in output, ram
-        wal_measurements(output)
-        assert "LAYOUT_RESTART_OK" in cli("start", "-a", name), ram
+        assert "LAYOUT_COMMIT_OK" in output.stdout, ram
+        wal_measurements(output.stderr)
+        assert "LAYOUT_RESTART_OK" in cli("start", "-a", name).stdout, ram
     for recover in (False, True):
         async_writeback(root, binary, env, recover)
     scratch = root / "memory"
     scratch.mkdir()
-    assert "MEMORY_BATCHES_OK" in cli(
-        "run",
-        "--rm",
-        "--cpus",
-        "2",
-        "--memory",
-        "256m",
-        "--network",
-        "none",
-        "-v",
-        f"{scratch}:/work:rw",
-        "wal:local",
-        "memory-batches",
+    assert (
+        "MEMORY_BATCHES_OK"
+        in cli(
+            "run",
+            "--rm",
+            "--cpus",
+            "2",
+            "--memory",
+            "256m",
+            "--network",
+            "none",
+            "-v",
+            f"{scratch}:/work:rw",
+            "wal:local",
+            "memory-batches",
+        ).stdout
     )
     assert (scratch / "mapped").read_bytes() == b"i" * 4097 + bytes(8 * 1024 * 1024 - 4097)
     with (scratch / "stream").open("wb") as stream:
         for index in range(160):
             stream.write(bytes([index]) * (1 << 20))
-    assert "MOUNTED_CACHE_OK" in cli(
-        "run",
-        "--rm",
-        "--cpus",
-        "2",
-        "--memory",
-        "128m",
-        "--network",
-        "none",
-        "-v",
-        f"{scratch}:/work:rw",
-        "wal:local",
-        "mounted-cache",
+    assert (
+        "MOUNTED_CACHE_OK"
+        in cli(
+            "run",
+            "--rm",
+            "--cpus",
+            "2",
+            "--memory",
+            "128m",
+            "--network",
+            "none",
+            "-v",
+            f"{scratch}:/work:rw",
+            "wal:local",
+            "mounted-cache",
+        ).stdout
     )
     with (scratch / "stream").open("rb") as stream:
         for index in range(160):
@@ -408,41 +421,50 @@ def docker(root, binary):
                 block[4096] = 0x59
             assert stream.read(len(block)) == block
         assert not stream.read(1)
-    assert "INTERRUPT_COPY_OK" in cli(
-        "run",
-        "--rm",
-        "--cpus",
-        "2",
-        "--memory",
-        "256m",
-        "--network",
-        "none",
-        "wal:local",
-        "interrupt-copy",
+    assert (
+        "INTERRUPT_COPY_OK"
+        in cli(
+            "run",
+            "--rm",
+            "--cpus",
+            "2",
+            "--memory",
+            "256m",
+            "--network",
+            "none",
+            "wal:local",
+            "interrupt-copy",
+        ).stdout
     )
-    assert "PIPE_PRESSURE_OK" in cli(
-        "run",
-        "--rm",
-        "--cpus",
-        "2",
-        "--memory",
-        "128m",
-        "--network",
-        "none",
-        "wal:local",
-        "pipe-pressure",
+    assert (
+        "PIPE_PRESSURE_OK"
+        in cli(
+            "run",
+            "--rm",
+            "--cpus",
+            "2",
+            "--memory",
+            "128m",
+            "--network",
+            "none",
+            "wal:local",
+            "pipe-pressure",
+        ).stdout
     )
-    assert "MEMORY_PRESSURE_OK" in cli(
-        "run",
-        "--rm",
-        "--cpus",
-        "2",
-        "--memory",
-        "128m",
-        "--network",
-        "none",
-        "wal:local",
-        "memory-pressure",
+    assert (
+        "MEMORY_PRESSURE_OK"
+        in cli(
+            "run",
+            "--rm",
+            "--cpus",
+            "2",
+            "--memory",
+            "128m",
+            "--network",
+            "none",
+            "wal:local",
+            "memory-pressure",
+        ).stdout
     )
     quota = cli(
         "run",
@@ -457,8 +479,8 @@ def docker(root, binary):
         "wal-quota",
         PVISOR_FS_PROFILE="1",
     )
-    assert "WAL_QUOTA_OK" in quota
-    stats = wal_measurements(quota)
+    assert "WAL_QUOTA_OK" in quota.stdout
+    stats = wal_measurements(quota.stderr)
     released = max(m.get("wal_released_bytes", {}).get("units", 0) for m in stats)
     assert released > 256 * 1024 * 1024, f"only released {released} WAL bytes"
     assert all("wal_release_errors" not in m for m in stats)
@@ -476,8 +498,8 @@ def docker(root, binary):
             f"wal-cache-{mib}m",
             PVISOR_FS_PROFILE="1",
         )
-        assert f"WAL_CACHE_OK {mib}" in output
-        wal_profiles = wal_measurements(output)
+        assert f"WAL_CACHE_OK {mib}" in output.stdout
+        wal_profiles = wal_measurements(output.stderr)
         reads = max(m.get("WAL_READ", {}).get("calls", 0) for m in wal_profiles)
         size = max(m.get("wal_read_bytes", {}).get("units", 0) for m in wal_profiles)
         print(f"{ram} MiB VM, {mib} MiB WAL cache probe: {reads} log reads, {size} bytes")

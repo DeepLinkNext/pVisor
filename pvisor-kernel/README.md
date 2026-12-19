@@ -84,6 +84,11 @@ and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 `pipe2`, `socketpair` and `CLONE_PIDFD` reserve descriptor numbers during
 user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
 cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
+`dup` and `F_DUPFD` reuse the lowest available slot in their allowed range.
+Closing the highest descriptor or rolling back a reservation trims trailing
+holes; large tables shrink opportunistically below one-quarter occupancy
+of the allocated span. `tests/fd_publication.c` checks sparse duplication,
+descriptor limits and failed publication.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
 warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
@@ -188,13 +193,31 @@ or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 These are launch limits, not a guarantee that an arbitrary workload fits.
 The MADT lists each configured vCPU; the kernel reports the scheduling CPU
 through both `getcpu(2)` and the Linux vDSO.
-New processes and threads inherit the creator's CPU affinity mask for initial
-placement. Changing an existing task's mask does not migrate it.
+New processes and threads inherit the creator's CPU affinity mask. A mask
+change moves an excluded queued task, redirects a sleeper's next wake,
+or forces a running task through a context switch before migration.
+Normal user threads can wake on an allowed idle CPU when the previous CPU
+is busy. On entry to idle a CPU can pull one eligible fair task from an
+overloaded peer. Neither path automatically moves RT or kernel threads.
+Policy changes update queue membership and weight under the owning queue
+lock; only the previous CPU's switch completion releases a running task
+for migration. Equal virtual runtimes are ordered by enqueue ticket.
+A fair task that voluntarily yields with a queued peer gives up any lead
+over the first peer. A local wake can request a reschedule for a sibling
+thread of equal non-idle weight if it is not ahead in virtual runtime and
+no other non-idle contender is queued. Selection still uses the runqueue;
+this does not transfer the caller's remaining time slice.
+Remote affinity callers join the target thread's current handoff and are
+woken after the destination is committed or the task has gone to sleep.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
 In x2APIC mode an IPI is one ICR write, without error-status or delivery
 polling.
+Remote calls notify on an empty-to-nonempty queue transition. Each interrupt
+detaches up to 16 callbacks, executes them outside the queue lock and publishes
+each FIFO completion before running the next callback. Waiters track their
+last ticket per CPU. Remote rescheduling uses a separate coalesced flag.
 Linux aarch64/KVM and macOS aarch64/HVF still require one vCPU and at least 256 MiB.
 ARM64 uses the existing RAM base `0x80000000`, an Image/header entry at
 `0x80200000`, FDT in `x0`, GICv3, the architectural timer and PSCI.
@@ -285,8 +308,12 @@ or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
 Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
-On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
-defaults to `auto`. A request after an idle gap still uses inline metadata
+On eligible mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF` defaults
+to `1` (bounded polling) on both single-vCPU and SMP boots. SMP snapshot
+profiles retain ordinary notifications. The queue lock serializes admission,
+polling and interrupt rearming. A busy queue, hiprio request or `FSYNC` keeps
+the interrupt path. The host must have at least two distinct physical cores
+available. With `auto`, a request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
 the same queue can instead poll the used ring briefly; repeated misses back
 off. The poll samples only the used cursor. The guest rearms interrupts before
@@ -295,6 +322,19 @@ still complete inline if no worker has claimed it. `0` disables handoff; `1`
 forces the bounded polling policy, not hardware eligibility. Neither mode
 buffers writes across syscalls. See the
 [transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
+
+When descriptors run out, submitters queue in FIFO order. A completion
+wakes only the head if its full descriptor chain fits. Submission or a
+WAL admission timeout hands remaining space to the next waiter. A small
+request can therefore wait behind a larger one that needs more descriptors.
+
+Ordinary FUSE descriptor admission and completion waits each have a
+120-second deadline. An admission timeout removes the unsubmitted waiter
+and reports `ETIMEDOUT`. A completion timeout invokes guest failure
+poweroff: the device may still own DMA into locked pages, and the driver
+has no reset acknowledgement. This is not a retry or a final filesystem
+sync. These deadlines cover guest waits, not time spent inside a synchronous
+Host MMIO handler. WAL transport uses its own deadline and generation rules.
 
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM
 offers private virtio-fs feature bit 22 under the MMIO vendor ID `pVis`
@@ -406,6 +446,11 @@ one FUSE request. A fallback open uses the ordinary inode path, not previously
 retained immutable pages. The option does not change shared-directory TTLs,
 write acknowledgement, stage recording, or who may apply changes.
 
+Buffered reads of an immutable object can submit two 62-page requests
+before waiting for the batch, subject to descriptor availability. The
+object's fixed EOF bounds the last request. A short success is an I/O
+error, not a zero-filled hole. Ordinary files retain variable-length reads.
+
 After the last open or mapping closes, each mount may retain up to 1024
 objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
 Empty caches and objects larger than the budget in resident bytes are not
@@ -419,14 +464,14 @@ data policy. Plain mutable passthrough and unqualified bind mounts are unchanged
 Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
-competition. Only the first item queued behind an empty work queue notifies;
-it wakes an idle worker on the submitting CPU, which needs no IPI and does
-not preempt the submitter. A busy local worker drains the item when its
-current item returns, and the pool monitor is woken to watch for a stall.
-A CPU without a worker wakes an idle remote worker, or else the monitor.
-The monitor creates a missing worker
-immediately, then adds one only after 100 ms without a completed item while
-work remains queued.
+competition. Work queues wake local workers first, then eligible idle peers.
+Unrestricted normal work requests parallel execution up to the pool CPU count.
+High-priority signal bursts notify one worker and request a stall check rather
+than waking a worker on every CPU for the same receiver.
+The monitor starts missing workers according to queued demand and checks
+for stalls every 100 ms while work remains. Each activated CPU retains one
+worker per pool without an idle timer. Extra workers retire after one second
+of inactivity if no eligible work remains.
 The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
@@ -453,11 +498,29 @@ and futex timeouts. It checks that idle hardware interrupts and busy timer
 softirqs decrease without removing the busy-time tick. The final 256 samples
 measure wake lateness relative to a 200 µs timerfd deadline, not throughput.
 
+Timer queues remove cancelled callbacks by heap index, including timers
+behind an earlier live deadline. Run `wall_deadline.c` with `cancel-churn`
+and a 15 s timeout to check repeated replacement, close and cancellation of
+one of two equal deadlines. Expect `TIMER_CANCEL_OK` and exit zero.
+
 To check preemption without voluntary yields and alarm delivery through
 the worker pool, also build `tests/deadline_scheduler.c` with
 `cc -static -pthread -O2 -Wall -Wextra -Werror`. Run the resulting probe with
 no arguments and the same VM settings as the `deadline` arm.
 Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
+This probe also checks FIFO/RR inheritance and `SCHED_RESET_ON_FORK`
+for both pthreads and forked children.
+
+Build `tests/sync_priority.c` with the same flags. Run it with one and four
+vCPUs under a 15 s host timeout; expect `SYNC_PRIORITY_OK` and exit zero.
+It checks wake-free futex requeue, bitset filtering, cancellation by timeout
+and signal, signed wake operations, and per-thread nice inheritance. One thread
+alternates untimed waits between addresses, interleaves expired and mismatched
+waits, then waits again after signal cancellation. Untimed waits reuse one
+registration per task only when no previous wake still owns it; timer callbacks
+use separate registrations. Two threads pinned to one CPU check that voluntary
+yields make progress without spinning for whole time slices. The probe also
+distinguishes `SCHED_OTHER` at nice 19 from the fixed-weight `SCHED_IDLE`.
 
 ### Multi-vCPU idle tickless
 
@@ -523,7 +586,10 @@ is still the same on return, the guest
 accumulates user cycles without converting them to nanoseconds. Otherwise
 it deducts the reported scheduling delay from that run. A switch or clock
 read publishes user time and charges the remainder of total execution
-time to the kernel. If all CPU timer queues are empty, switch-in skips
+time to the kernel. Both charges use the same cgroup hierarchy snapshot.
+Single-CPU interval updates exclude other writers with the existing IRQ
+guard; concurrent periodic ticks use atomic saturating updates.
+If all CPU timer queues are empty, switch-in skips
 the deadline scan. Wall timers, CPU timers and preemption can reuse an
 earlier APIC interrupt while busy. An earlier request still advances the
 hardware deadline immediately. Idle entry recomputes the next required wakeup.
@@ -715,9 +781,12 @@ restoring the host write limit, and the host contents before closing the
 dirty mapping.
 
 On virtio-fs, buffered reads alone use a private clean page cache. A write
-evicts overlapping pages under the inode lock and sends only the caller's
+invalidates overlapping pages under the inode lock and sends only the caller's
 bytes on its own file handle. It returns the host's accepted count or error;
-subsequent buffered reads refill evicted pages from the server. `fsync` does
+subsequent buffered reads refill invalidated pages from the server. For a
+write within one page, an exclusively owned clean cache can keep the frame
+uninitialized instead of retiring the slot through RCU. The frame remains
+eligible for reclaim. `fsync` does
 not scan this clean cache, but still sends and waits for the server `FSYNC`.
 Handing out the cache VMO (including for `mmap`) switches the inode to its
 mapped write-through and flush path under the same lock. This transition is
@@ -741,12 +810,15 @@ On ordinary virtio-fs mounts, `syncfs` flushes exposed page caches before
 sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
 keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
 host acknowledgement.
+The mount indexes an inode when its cache VMO first escapes and keeps it
+eligible until inode destruction. A clean pass cannot retire the entry:
+an existing shared mapping may dirty it again without calling `write`.
 
 On an RNGK WAL root, `fsync` and `fdatasync` on WAL-backed files and directories
 wait for the ordered prefix and the host backing-filesystem barrier. A lower-only
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
-writes wait for the same barrier after releasing the stage and reservation locks.
+writes wait for the same barrier after releasing the file lock and queue credit.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
@@ -799,14 +871,19 @@ checkpoint. If that prefix was insufficient, they synchronously checkpoint
 the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
-Data writes up to 256 KiB check the framed write budget and wait for transient
-queue space before taking the stage lock. Waiting for the exclusive writer
-slot uses the same SIGKILL-interruptible wait as queue admission. Dropping
-the reservation wakes contenders even if all bytes were used. Only queue
-space is reserved.
-Each frame rechecks the outstanding budget under the lock because other
-producers can consume credit in between. Larger writes still wait for space
-under the stage lock to keep syscall ordering.
+
+Data writes reserve transient WAL space in batches of at most 256 KiB.
+Concurrent reservations leave room for an unsealed tail and a metadata
+frame. Credits do not move the checkpoint cursor. The file's page lock
+serializes reads, writes and truncation across batches. User copy, page
+preparation and cache installation run outside the stage lock; link state
+is rechecked under that lock before each frame. Metadata queries and
+checkpoints can observe completed prefixes. Synchronous writes issue one
+barrier after the last accepted batch.
+Consecutive exact overwrites of the same named object, offset and length reuse the last
+WRITE frame only while it is entirely inside the private, unsealed tail.
+Sealing, transfer splits and intervening records prevent reuse. Published
+and staged segments remain immutable, including data for private refaults.
 
 After a further 64 MiB of successful checkpoints the guest scans complete
 64 KiB spool blocks. It pins both ends of each file edit before append and
@@ -828,7 +905,7 @@ handles are reserved before publishing readers or writers. Pipes keep the
 4 KiB atomic write limit. Page-cache
 invalidation and writeback keep range-wide mapping synchronization and
 store page lists in blocks of up to 64 entries. RCU queues preserve the
-grace-period boundary and FIFO order with up to 128 callbacks per block.
+grace-period boundary and dequeue callbacks in FIFO order.
 TLB flushes retain frames in batches of at most 128 references. Remote
 queues share the batches until their flush and RCU grace period complete.
 Total memory still depends on the number of pages and pending callbacks.
@@ -836,9 +913,8 @@ Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
 copy-up returns `ENOMEM` before publishing the temporary file.
-Wait queues hold weak waker references in FIFO order. Expired registrations
-can release the waiting task before a later wake. Each enqueue removes up
-to eight expired entries from the head.
+Wait queues track FIFO registrations by slot and ticket. Dropping a
+registration removes its unconsumed entry without waiting for a wake.
 Timer queues use a tree keyed by deadline and callback identity. Cancelling
 or replacing a timer removes its queued entry immediately.
 TCP retains 128 KiB per direction. If either buffer cannot be allocated,
@@ -957,7 +1033,10 @@ EOF after the first group kill, before reaping the leader.
 
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
 interrupted versus restarted pipe reads, and concurrent process- and
-thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
+thread-directed delivery. On x86_64 it also checks `PTRACE_SYSCALL` entry
+and exit stops, the original syscall number and the returned PID. The task
+checks for tracing on both sides of the syscall, including after blocking.
+See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance
 
@@ -1070,14 +1149,24 @@ on hosts with fewer physical CPUs.
 
 `tests/affinity.c` checks that `fork` and `pthread_create` inherit a singleton
 CPU mask, run on that CPU, and keep the inherited mask after the creator
-changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
+changes its own. It also checks self-migration, repeated remote mask
+changes, empty-mask rejection, and waking a fair peer on an idle CPU.
+Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
 
-The Linux/KVM probes `tests/fork_cow.c` and `tests/rcu_idle.c` check
-parent/child private writes with active sibling threads and anonymous memory
+The Linux/KVM probe `tests/fork_cow.c` needs at least three vCPUs. It checks
+parent/child private writes with active sibling threads, remote visibility
+after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
+discard across a hole. `tests/rcu_idle.c` checks anonymous memory
 reclamation while another vCPU stays idle. A new RCU grace period wakes
 halted x86 vCPUs to report from task context, not from the interrupt handler.
+Each CPU reports once per generation. Task switches, idle transitions and
+eligible returns to user mode drain at most 32 callbacks each. This allows
+a syscall loop to release evicted pages without waiting for another runnable
+task. A CPU cannot halt while ready callbacks remain.
+`tests/maps_fault.c` reads `/proc/self/maps` into untouched buffers while
+another thread changes mappings. Expect `MAPS_FAULT_OK` on one or more vCPUs.
 
 On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
 and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the

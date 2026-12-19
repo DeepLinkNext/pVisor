@@ -9,6 +9,7 @@ use ostd::{
     sync::{Waiter, Waker},
     task::Task,
 };
+use smallvec::SmallVec;
 
 use crate::{
     events::{IoEvents, Observer, SyncSubject},
@@ -170,7 +171,14 @@ impl Pollee {
             .subject
             .register_observer(poller.observer.clone(), mask);
 
-        poller.pollees.push(Arc::downgrade(&self.inner));
+        // EPOLL_CTL_MOD updates the filter but needs no second teardown entry.
+        if poller
+            .pollees
+            .last()
+            .is_none_or(|last| last.as_ptr() != Arc::as_ptr(&self.inner))
+        {
+            poller.pollees.push(Arc::downgrade(&self.inner));
+        }
     }
 
     /// Notifies pollers of some events.
@@ -208,8 +216,8 @@ impl Pollee {
 pub struct PollHandle {
     // The event observer.
     observer: Weak<dyn Observer<IoEvents>>,
-    // The associated pollees.
-    pollees: Vec<Weak<PolleeInner>>,
+    // Blocking I/O normally registers just one endpoint.
+    pollees: SmallVec<[Weak<PolleeInner>; 1]>,
 }
 
 impl PollHandle {
@@ -221,7 +229,7 @@ impl PollHandle {
     pub(crate) fn new(observer: Weak<dyn Observer<IoEvents>>) -> Self {
         Self {
             observer,
-            pollees: Vec::new(),
+            pollees: SmallVec::new(),
         }
     }
 
@@ -229,14 +237,11 @@ impl PollHandle {
     ///
     /// The observer will be unregistered and will no longer receive events.
     pub(crate) fn reset(&mut self) {
-        let observer = &self.observer;
-
-        self.pollees
-            .iter()
-            .filter_map(Weak::upgrade)
-            .for_each(|pollee| {
-                pollee.subject.unregister_observer(observer);
-            });
+        for weak in self.pollees.drain(..) {
+            if let Some(pollee) = weak.upgrade() {
+                pollee.subject.unregister_observer(&self.observer);
+            }
+        }
     }
 }
 
@@ -405,6 +410,26 @@ mod test {
     use ostd::prelude::*;
 
     use super::*;
+
+    #[ktest]
+    fn reset_releases_all_registrations_before_reuse() {
+        let a = Pollee::new();
+        let b = Pollee::new();
+        let mut poller = Poller::new(None);
+        let handle = poller.as_handle_mut();
+        a.register_poller(handle, IoEvents::IN);
+        a.register_poller(handle, IoEvents::OUT);
+        assert_eq!(handle.pollees.len(), 1);
+        assert!(!handle.pollees.spilled());
+        b.register_poller(handle, IoEvents::OUT);
+        handle.reset();
+        assert!(handle.pollees.is_empty());
+        assert_eq!(Arc::weak_count(&a.inner), 0);
+        assert_eq!(Arc::weak_count(&b.inner), 0);
+        a.register_poller(handle, IoEvents::IN);
+        drop(poller);
+        assert_eq!(Arc::weak_count(&a.inner), 0);
+    }
 
     #[ktest]
     fn notify_before() {

@@ -37,15 +37,16 @@ use crate::{
 
 static PRE_SCHEDULE_HANDLER: Once<fn(&DisabledLocalIrqGuard)> = Once::new();
 
-static POST_SCHEDULE_HANDLER: Once<fn()> = Once::new();
+static POST_SCHEDULE_HANDLER: Once<fn(Option<&Task>)> = Once::new();
 
 /// Injects a handler to be executed before scheduling.
 pub fn inject_pre_schedule_handler(handler: fn(&DisabledLocalIrqGuard)) {
     PRE_SCHEDULE_HANDLER.call_once(|| handler);
 }
 
-/// Injects a handler to be executed after scheduling.
-pub fn inject_post_schedule_handler(handler: fn()) {
+/// Runs with interrupts disabled after the previous context is saved and
+/// released. The first switch on a CPU has no previous task.
+pub fn inject_post_schedule_handler(handler: fn(Option<&Task>)) {
     POST_SCHEDULE_HANDLER.call_once(|| handler);
 }
 

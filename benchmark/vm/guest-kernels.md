@@ -19,7 +19,7 @@ mkdir -p benchmark/vm/.data
 batch="$(mktemp -d "$PWD/benchmark/vm/.data/guest-kernels.XXXXXX")"
 export PVISOR_BENCH_GUEST="$batch/probe"
 export PVISOR_BENCH_STARTUP_GUEST="$batch/startup-probe"
-cc -O2 -static -Wall -Wextra -Werror benchmark/vm/probe.c -o "$PVISOR_BENCH_GUEST"
+cc -O2 -static -pthread -Wall -Wextra -Werror benchmark/vm/probe.c -o "$PVISOR_BENCH_GUEST"
 cc -O2 -static -Wall -Wextra -Werror benchmark/vm/startup_probe.c -o "$PVISOR_BENCH_STARTUP_GUEST"
 export PVISOR_BENCH_LINUX_FW=/prepared/libkrunfw.so.5
 export PVISOR_BENCH_FIRECRACKER=/prepared/firecracker

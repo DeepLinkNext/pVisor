@@ -73,31 +73,38 @@ impl Vmar {
         let mut rss_delta = RssDelta::new(self);
 
         let mut last_mapping_end = range.start;
-        for vm_mapping in inner.vm_mappings.find(&range) {
+        let mut mappings = inner.vm_mappings.find(&range).peekable();
+        while let Some(vm_mapping) = mappings.next() {
             if !vm_mapping.can_expand() {
                 return_errno_with_message!(Errno::EINVAL, "device mappings cannot be discarded");
             }
 
-            // The range may contain pages that are not mapped. According to Linux behavior, this
-            // is not a fault. However, an `ENOMEM` should be reported at the end.
-            if last_mapping_end >= vm_mapping.map_to_addr() {
-                last_mapping_end = vm_mapping.map_end();
+            let rss_type = vm_mapping.rss_type();
+            let mut span = get_intersected_range(&range, &vm_mapping.range());
+            // One cursor, shootdown and RSS delta for adjacent compatible VMAs.
+            // Bound additional page-table lock coverage when joining small VMAs.
+            const MAX_JOINED_BYTES: usize = 2 * 1024 * 1024;
+            while let Some(next) = mappings.peek() {
+                if next.map_to_addr() != span.end
+                    || !next.can_expand()
+                    || next.rss_type() != rss_type
+                    || next.map_end().min(range.end) - span.start > MAX_JOINED_BYTES
+                {
+                    break;
+                }
+                span.end = next.map_end().min(range.end);
+                mappings.next();
             }
-
-            let vm_mapping_range = vm_mapping.range();
-            let intersected_range = get_intersected_range(&range, &vm_mapping_range);
+            // A hole stops the covered prefix, but later mappings are still discarded.
+            if last_mapping_end == span.start {
+                last_mapping_end = span.end;
+            }
 
             let preempt_guard = disable_preempt();
             let vm_space = self.vm_space();
-            let mut cursor = vm_space
-                .cursor_mut(&preempt_guard, &intersected_range)
-                .unwrap();
-
-            rss_delta.add(
-                vm_mapping.rss_type(),
-                -(cursor.unmap(intersected_range.len()) as isize),
-            );
-            cursor.flusher().dispatch_tlb_flush();
+            let mut cursor = vm_space.cursor_mut(&preempt_guard, &span).unwrap();
+            // unmap dispatches before returning. Keep the cursor locked through sync.
+            rss_delta.add(rss_type, -(cursor.unmap(span.len()) as isize));
             cursor.flusher().sync_tlb_flush();
         }
 

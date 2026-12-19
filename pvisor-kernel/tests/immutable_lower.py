@@ -44,6 +44,8 @@ def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=Fals
             for name in ("large0", "large1"):
                 with (lower / name).open("wb") as f:
                     f.truncate(5 << 20)
+        if mode == "pipeline":
+            (lower / "pipeline").write_bytes(bytes(i % 251 for i in range(124 * 4096 + 17)))
         if mode.startswith("sparse"):
             with (lower / "sparse").open("wb") as f:
                 f.truncate(32 << 20)
@@ -195,6 +197,9 @@ def main():
     if three["READ"] != once["READ"] or three["OPEN"] - once["OPEN"] != 2:
         raise RuntimeError(f"sparse file was charged for untouched holes: {once}, {three}")
     run(binary, guest, output, "check")
+    pipeline = run(binary, guest, output, "pipeline")
+    if pipeline["READ"] != 3:
+        raise RuntimeError(f"expected two 62-page reads and one EOF read: {pipeline}")
     print("PASS: immutable data reopen, fallback, eviction, mmap/copy-up and selective apply/drop")
     for mode in (
         "disk-warm-read",

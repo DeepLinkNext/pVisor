@@ -6,7 +6,7 @@
 //! to a virtqueue, tracks in-flight requests, and completes replies outside the
 //! IRQ-disabled queue lock.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::mem;
 
 use aster_fuse::{FuseError, FuseOpcode};
@@ -31,16 +31,18 @@ use crate::queue::VirtQueue;
 /// queue.
 pub(crate) const MAX_DMA_BUFS_PER_REQUEST: usize = 64;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
+pub(super) enum Inline {
+    Off,
+    Getattr,
+    Metadata,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum SubmitMode {
-    Interrupt,
-    InlineGetattr,
-    InlineMetadata,
+    Interrupt(Inline),
     Handoff,
-    Auto {
-        inline_metadata: bool,
-        gap_ticks: u64,
-    },
+    Auto { inline: Inline, gap_ticks: u64 },
 }
 
 #[derive(Default)]
@@ -78,16 +80,67 @@ impl Burst {
 /// A virtio-fs request queue and its in-flight request state.
 pub(super) struct FsRequestQueue {
     inner: SpinLock<FsRequestQueueInner, LocalIrqDisabled>,
-    wait_queue: WaitQueue,
     taskless: Once<Arc<Taskless>>,
     mode: SubmitMode,
 }
 
 struct FsRequestQueueInner {
     queue: VirtQueue,
+    admission: DescriptorWaiters,
     in_flight_requests: SlotVec<FuseRequest>,
     pending_completions: Vec<CompletedFuseRequest>,
+    spare_completions: Vec<CompletedFuseRequest>,
     burst: Burst,
+}
+
+struct DescriptorWait {
+    needed: usize,
+    queue: WaitQueue,
+}
+
+#[derive(Default)]
+struct DescriptorWaiters {
+    pending: VecDeque<Arc<DescriptorWait>>,
+}
+
+impl DescriptorWaiters {
+    fn enqueue(&mut self, waiter: &Arc<DescriptorWait>) {
+        self.pending.push_back(waiter.clone());
+    }
+
+    // Keep the head in place until it submits. New arrivals cannot steal its
+    // descriptors between dropping the IRQ lock and delivering the wake.
+    fn next(&self, available: usize) -> Option<Arc<DescriptorWait>> {
+        self.pending
+            .front()
+            .filter(|w| w.needed <= available)
+            .cloned()
+    }
+
+    fn admit(
+        &mut self,
+        available: usize,
+        needed: usize,
+        waiter: Option<&Arc<DescriptorWait>>,
+    ) -> bool {
+        if needed > available {
+            return false;
+        }
+        match (self.pending.front(), waiter) {
+            (None, None) => true,
+            (Some(head), Some(waiter)) if Arc::ptr_eq(head, waiter) => {
+                self.pending.pop_front();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cancel(&mut self, waiter: &Arc<DescriptorWait>) {
+        if let Some(index) = self.pending.iter().position(|w| Arc::ptr_eq(w, waiter)) {
+            self.pending.remove(index);
+        }
+    }
 }
 
 struct CompletedFuseRequest {
@@ -101,11 +154,12 @@ impl FsRequestQueue {
         Arc::new(Self {
             inner: SpinLock::new(FsRequestQueueInner {
                 queue,
+                admission: DescriptorWaiters::default(),
                 in_flight_requests: SlotVec::new(),
                 pending_completions: Vec::new(),
+                spare_completions: Vec::new(),
                 burst: Burst::default(),
             }),
-            wait_queue: WaitQueue::new(),
             taskless: Once::new(),
             mode,
         })
@@ -121,13 +175,20 @@ impl FsRequestQueue {
                     return;
                 };
 
-                let completions = {
+                let mut completions = {
                     let mut inner = queue.inner.lock();
-                    mem::take(&mut inner.pending_completions)
+                    if inner.pending_completions.is_empty() {
+                        return;
+                    }
+                    let spare = mem::take(&mut inner.spare_completions);
+                    mem::replace(&mut inner.pending_completions, spare)
                 };
-                for completion in completions {
+                for completion in completions.drain(..) {
                     completion.request.finish_reply(completion.reply_len);
                 }
+                // A Taskless never runs concurrently with itself. IRQs may have
+                // populated the new pending batch while callbacks were running.
+                queue.inner.lock().spare_completions = completions;
             })
         });
     }
@@ -146,9 +207,10 @@ impl FsRequestQueue {
         let mut request = Some(request);
 
         let mut completed = None;
-        let mut submit = || {
+        let mut submit = |waiter: Option<&Arc<DescriptorWait>>| {
             let mut inner = self.inner.lock();
-            if num_dma_bufs > inner.queue.available_desc() {
+            let available = inner.queue.available_desc();
+            if !inner.admission.admit(available, num_dma_bufs, waiter) {
                 return false;
             }
 
@@ -158,25 +220,26 @@ impl FsRequestQueue {
                 FuseOpcode::Lookup | FuseOpcode::Getattr | FuseOpcode::CheckMountpoint
             );
             let eligible = alone && (metadata || opcode == FuseOpcode::Write);
-            let (inline_metadata, poll) = match self.mode {
-                SubmitMode::Interrupt => (false, false),
-                SubmitMode::InlineGetattr => (opcode == FuseOpcode::Getattr, false),
-                SubmitMode::InlineMetadata => (true, false),
-                SubmitMode::Handoff => (false, eligible),
-                SubmitMode::Auto {
-                    inline_metadata,
-                    gap_ticks,
-                } => {
+            let (inline, poll) = match self.mode {
+                SubmitMode::Interrupt(inline) => (inline, false),
+                SubmitMode::Handoff => (Inline::Off, eligible),
+                SubmitMode::Auto { inline, gap_ticks } => {
                     let poll = if eligible {
                         inner.burst.should_poll(ostd::arch::read_tsc(), gap_ticks)
                     } else {
                         inner.burst = Burst::default();
                         false
                     };
-                    (inline_metadata && !poll, poll)
+                    (inline, poll)
                 }
             };
-            let inline = alone && inline_metadata && metadata && !deferred;
+            let can_inline = alone
+                && !deferred
+                && match inline {
+                    Inline::Off => false,
+                    Inline::Getattr => opcode == FuseOpcode::Getattr,
+                    Inline::Metadata => metadata,
+                };
             if poll {
                 inner.queue.disable_callback();
             }
@@ -201,7 +264,7 @@ impl FsRequestQueue {
             };
             inner.in_flight_requests.put_at(token as usize, request);
 
-            if !(inline && inner.queue.notify_inline_metadata()) {
+            if poll || !can_inline || !inner.queue.notify_inline_metadata() {
                 if inner.queue.should_notify() {
                     inner.queue.notify();
                 }
@@ -224,21 +287,12 @@ impl FsRequestQueue {
                 inner.queue.enable_callback();
             }
             let mut used = inner.queue.pop_used().ok();
-            if poll
-                && let SubmitMode::Auto {
-                    inline_metadata, ..
-                } = self.mode
-            {
+            if poll && matches!(self.mode, SubmitMode::Auto { .. }) {
                 inner.burst.record(used.is_some());
                 // An unclaimed metadata request can complete on this vCPU even
                 // if the worker was descheduled. A worker-owned request keeps
                 // its normal completion path with interrupts already armed.
-                if used.is_none()
-                    && inline_metadata
-                    && metadata
-                    && !deferred
-                    && inner.queue.notify_inline_metadata()
-                {
+                if used.is_none() && can_inline && inner.queue.notify_inline_metadata() {
                     used = inner.queue.pop_used().ok();
                 }
             }
@@ -251,16 +305,34 @@ impl FsRequestQueue {
             });
             true
         };
-        if let Some(wait) = wait {
-            if !wait(&self.wait_queue, &mut submit) {
+        if !submit(None) {
+            let waiter = Arc::new(DescriptorWait {
+                needed: num_dma_bufs,
+                queue: WaitQueue::new(),
+            });
+            self.inner.lock().admission.enqueue(&waiter);
+            // Recheck after registration: descriptors can arrive before sleep.
+            let mut ready = || submit(Some(&waiter));
+            let submitted = if let Some(wait) = wait {
+                wait(&waiter.queue, &mut ready)
+            } else {
+                super::wait_for_request(&waiter.queue, &mut ready)
+            };
+            let mut inner = self.inner.lock();
+            if !submitted {
+                inner.admission.cancel(&waiter);
+            }
+            let next = inner.admission.next(inner.queue.available_desc());
+            drop(inner);
+            if let Some(next) = next {
+                next.queue.wake_one();
+            }
+            if !submitted {
                 return Err(FuseError::TimedOut);
             }
-        } else {
-            self.wait_queue.wait_until(|| submit().then_some(()));
         }
 
         if let Some(completed) = completed {
-            self.wait_queue.wake_all();
             if deferred {
                 // In task context, releasing the BH guard dispatches pending softirqs.
                 // The Taskless callback must not depend on a future hardware IRQ.
@@ -286,10 +358,14 @@ impl FsRequestQueue {
                 .pending_completions
                 .push(CompletedFuseRequest { request, reply_len });
         }
+        let next = if has_freed_descs {
+            inner.admission.next(inner.queue.available_desc())
+        } else {
+            None
+        };
         drop(inner);
-
-        if has_freed_descs {
-            self.wait_queue.wake_all();
+        if let Some(next) = next {
+            next.queue.wake_one();
         }
     }
 
@@ -301,8 +377,33 @@ impl FsRequestQueue {
 
 #[cfg(ktest)]
 mod tests {
-    use super::Burst;
+    use super::{Arc, Burst, DescriptorWait, DescriptorWaiters, WaitQueue};
     use ostd::prelude::ktest;
+
+    #[ktest]
+    fn descriptor_handoff_respects_size_order_and_cancellation() {
+        let mut waiting = DescriptorWaiters::default();
+        let request = |needed| {
+            Arc::new(DescriptorWait {
+                needed,
+                queue: WaitQueue::new(),
+            })
+        };
+        let large = request(64);
+        let small = request(2);
+        assert!(!waiting.admit(63, 64, None));
+        waiting.enqueue(&large);
+        waiting.enqueue(&small);
+        assert!(waiting.next(63).is_none());
+        assert!(!waiting.admit(64, 2, None));
+        assert!(!waiting.admit(64, 2, Some(&small)));
+        assert!(Arc::ptr_eq(&waiting.next(64).unwrap(), &large));
+        waiting.cancel(&large);
+        assert!(Arc::ptr_eq(&waiting.next(2).unwrap(), &small));
+        assert!(waiting.admit(2, 2, Some(&small)));
+        assert!(waiting.next(64).is_none());
+        assert!(waiting.admit(2, 2, None));
+    }
 
     #[ktest]
     fn auto_starts_cold_and_backs_off_after_two_misses() {

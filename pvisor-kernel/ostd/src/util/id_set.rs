@@ -227,6 +227,9 @@ impl<I: Id> IdSet<I> {
     /// Returns true if the set is full.
     pub fn is_full(&self) -> bool {
         let num_ids = I::cardinality() as usize;
+        if let [bits] = self.bits.as_slice() {
+            return bits.count_ones() as usize == num_ids;
+        }
         self.bits.iter().enumerate().all(|(idx, part)| {
             if idx == self.bits.len() - 1 && !num_ids.is_multiple_of(BITS_PER_PART) {
                 *part == (1 << (num_ids % BITS_PER_PART)) - 1
@@ -252,7 +255,18 @@ impl<I: Id> IdSet<I> {
     /// The iteration is guaranteed to be in ascending order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = I> + '_ {
-        self.iter_in(..)
+        self.bits.iter().enumerate().flat_map(|(index, &word)| {
+            let mut remaining = word;
+            core::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let id = index * BITS_PER_PART + remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                // SAFETY: The set only stores valid IDs, including in its final word.
+                Some(unsafe { I::new_unchecked(id as u32) })
+            })
+        })
     }
 
     /// Iterates over the IDs in the set within the specified range.

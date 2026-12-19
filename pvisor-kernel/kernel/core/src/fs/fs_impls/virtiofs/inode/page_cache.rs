@@ -285,9 +285,24 @@ impl VirtioFsInode {
         let Some(inner) = inode.inner.try_read() else {
             return false;
         };
-        inner
-            .page_cache()
-            .is_none_or(|cache| cache.as_vmo().reclaim_file_page(*idx, Some(*paddr)))
+        let Some(cache) = &inner.page_cache else {
+            return true;
+        };
+        if cache.pages.as_vmo().reclaim_file_page(*idx, Some(*paddr)) {
+            return true;
+        }
+        // An invalidated slot can still be waiting for a refill. Exclude readers
+        // before removing it, and recheck exposure across the lock transition.
+        if cache.exposed {
+            return false;
+        }
+        drop(inner);
+        let Some(inner) = inode.inner.try_write() else {
+            return false;
+        };
+        inner.page_cache.as_ref().is_none_or(|cache| {
+            !cache.exposed && cache.pages.as_vmo().reclaim_immutable_page(*idx, *paddr)
+        })
     }
 
     fn remember_read_pages<'a>(
@@ -486,6 +501,33 @@ fn submit_read_chunk(
         .read_async(nodeid, read_req, data_bufs, Some(Box::new(complete_fn)))
         .map_err(Error::from)
         .map(|waiter| io_batch.push(waiter))
+}
+
+pub(in crate::fs::fs_impls::virtiofs) fn submit_lower_read(
+    session: &FuseSession,
+    handle: Arc<VirtioFsOpenHandle>,
+    offset: usize,
+    len: usize,
+    pages: impl ExactSizeIterator<Item = LockedCachePage>,
+    io_batch: &mut IoBatch,
+) -> Result<()> {
+    let mut chunk = ReadChunk::with_capacity(pages.len());
+    for page in pages {
+        chunk.push(page)?;
+    }
+    let ReadChunk { pages, data_bufs } = chunk;
+    let req = ReadReq::new(handle.fh(), offset as u64, len as u32, handle.file_flags());
+    let waiter = session.read_exact_async(
+        handle.nodeid(),
+        req,
+        data_bufs,
+        Box::new(move |status| {
+            complete_read_pages(status, len, pages);
+            drop(handle);
+        }),
+    )?;
+    io_batch.push(waiter);
+    Ok(())
 }
 
 fn submit_write_chunk(

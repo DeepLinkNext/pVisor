@@ -4,14 +4,18 @@ use core::{
     cell::UnsafeCell,
     fmt,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use super::WaitQueue;
 
+const UNLOCKED: u8 = 0;
+const LOCKED: u8 = 1;
+const CONTENDED: u8 = 2;
+
 /// A mutex with waitqueue.
 pub struct Mutex<T: ?Sized> {
-    lock: AtomicBool,
+    lock: AtomicU8,
     queue: WaitQueue,
     val: UnsafeCell<T>,
 }
@@ -20,7 +24,7 @@ impl<T> Mutex<T> {
     /// Creates a new mutex.
     pub const fn new(val: T) -> Self {
         Self {
-            lock: AtomicBool::new(false),
+            lock: AtomicU8::new(UNLOCKED),
             queue: WaitQueue::new(),
             val: UnsafeCell::new(val),
         }
@@ -33,7 +37,16 @@ impl<T: ?Sized> Mutex<T> {
     /// This method runs in a block way until the mutex can be acquired.
     #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        self.queue.wait_until(|| self.try_lock())
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
+        // Recheck after enqueue. Either observe the unlock or mark the
+        // current owner for wakeup. Slow owners pass the wakeup on.
+        self.queue.wait_until(|| {
+            (self.lock.swap(CONTENDED, Ordering::AcqRel) == UNLOCKED)
+                // SAFETY: The swap acquired exclusive ownership.
+                .then(|| unsafe { MutexGuard::new(self) })
+        })
     }
 
     /// Tries to acquire the mutex immediately.
@@ -59,22 +72,15 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// The caller must ensure that it has acquired the lock.
     unsafe fn unlock(&self) {
-        // SAFETY: The safety is upheld by the caller.
-        unsafe { self.release_lock() };
-        self.queue.wake_one();
+        if self.lock.swap(UNLOCKED, Ordering::AcqRel) == CONTENDED {
+            self.queue.wake_one();
+        }
     }
 
     fn acquire_lock(&self) -> bool {
         self.lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-    }
-
-    /// # Safety
-    ///
-    /// The caller must ensure that it has acquired the lock.
-    unsafe fn release_lock(&self) {
-        self.lock.store(false, Ordering::Release);
     }
 }
 
@@ -152,15 +158,15 @@ mod test {
     #[ktest]
     fn try_lock_does_not_unlock() {
         let lock = Mutex::new(0);
-        assert!(!lock.lock.load(Ordering::Relaxed));
+        assert_eq!(lock.lock.load(Ordering::Relaxed), UNLOCKED);
 
         // A successful lock
         let guard1 = lock.lock();
-        assert!(lock.lock.load(Ordering::Relaxed));
+        assert_eq!(lock.lock.load(Ordering::Relaxed), LOCKED);
 
         // A failed `try_lock` won't drop the lock
         assert!(lock.try_lock().is_none());
-        assert!(lock.lock.load(Ordering::Relaxed));
+        assert_eq!(lock.lock.load(Ordering::Relaxed), LOCKED);
 
         // Ensure the lock is held until here
         drop(guard1);

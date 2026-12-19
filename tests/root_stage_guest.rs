@@ -26,22 +26,22 @@ const SYNC_FLAGS: [i32; 2] = [0o4010000, 0o10000]; // Linux O_SYNC, O_DSYNC
 
 mod root_wal_chaos_guest;
 
-fn assert_fault_bytes() -> io::Result<()> {
-    let bytes = fs::read("/fault-write")?;
-    assert_eq!(bytes.len(), FAULT_PREFIX + 1);
-    assert!(bytes[..FAULT_PREFIX].iter().all(|&byte| byte == 0x53));
-    assert_eq!(bytes[FAULT_PREFIX], b'!');
+fn assert_fault_bytes(path: &str, prefix_len: usize) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    assert_eq!(bytes.len(), prefix_len + 1);
+    assert!(bytes[..prefix_len].iter().all(|&byte| byte == 0x53));
+    assert_eq!(bytes[prefix_len], b'!');
     Ok(())
 }
 
-fn write_across_fault() -> io::Result<()> {
+fn write_across_fault(path: &str, prefix_len: usize) -> io::Result<()> {
     const PAGE: usize = 4096;
     const PROT_NONE: i32 = 0;
     const PROT_READ_WRITE: i32 = 3;
     const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
     const EFAULT: i32 = 14;
-    let mut file = fs::File::create("/fault-write")?;
-    let len = FAULT_PREFIX + PAGE;
+    let mut file = fs::File::create(path)?;
+    let len = prefix_len + PAGE;
     // SAFETY: Request a new private anonymous mapping owned by this probe.
     let addr = unsafe {
         mmap(
@@ -60,8 +60,8 @@ fn write_across_fault() -> io::Result<()> {
     );
     // SAFETY: Initialize the mapped prefix before protecting the last page.
     let guard = unsafe {
-        addr.write_bytes(0x53, FAULT_PREFIX);
-        addr.add(FAULT_PREFIX)
+        addr.write_bytes(0x53, prefix_len);
+        addr.add(prefix_len)
     };
     // SAFETY: The guard is a page-aligned subrange of our mapping.
     assert_eq!(unsafe { mprotect(guard.cast(), PAGE, PROT_NONE) }, 0);
@@ -75,11 +75,34 @@ fn write_across_fault() -> io::Result<()> {
     };
     // SAFETY: Release exactly the range returned by mmap.
     assert_eq!(unsafe { munmap(addr.cast(), len) }, 0);
-    assert_eq!(prefix, FAULT_PREFIX as isize);
+    assert_eq!(prefix, prefix_len as isize);
     assert_eq!(rejected, -1);
     assert_eq!(error.raw_os_error(), Some(EFAULT));
     file.write_all(b"!")?;
-    assert_fault_bytes()
+    assert_fault_bytes(path, prefix_len)
+}
+
+fn check_batched_append() -> io::Result<()> {
+    const PATH: &str = "/batched-append";
+    const LEN: usize = 1024 * 1024 + 1;
+    fs::File::create_new(PATH)?;
+    let writers = [0x31, 0x52].map(|value| {
+        thread::spawn(move || -> io::Result<()> {
+            let mut file = fs::OpenOptions::new().append(true).open(PATH)?;
+            assert_eq!(file.write(&vec![value; LEN])?, LEN);
+            Ok(())
+        })
+    });
+    for writer in writers {
+        writer.join().unwrap()?;
+    }
+    let bytes = fs::read(PATH)?;
+    assert_eq!(bytes.len(), 2 * LEN);
+    let (first, second) = bytes.split_at(LEN);
+    assert!(matches!((first[0], second[0]), (0x31, 0x52) | (0x52, 0x31)));
+    assert!(first.iter().all(|&b| b == first[0]));
+    assert!(second.iter().all(|&b| b == second[0]));
+    fs::remove_file(PATH)
 }
 
 fn commit(root: &fs::File) -> io::Result<()> {
@@ -169,6 +192,7 @@ fn wait_for(path: &str) -> io::Result<()> {
 }
 
 fn wal_pipeline(action: &str) -> io::Result<()> {
+    eprintln!("WAL_PIPELINE_START {action}");
     fs::rename("/rename-source", "/wal-barrier")?;
     if action == "kill" || action == "late" {
         let start = Instant::now();
@@ -218,7 +242,13 @@ fn wal_pipeline(action: &str) -> io::Result<()> {
     if action == "budget" {
         return wal_budget();
     }
-    let first = thread::spawn(|| fs::File::open("/wal-barrier")?.sync_all());
+    let first = thread::spawn(|| {
+        let file = fs::File::open("/wal-barrier")?;
+        eprintln!("WAL_SYNC_START");
+        let result = file.sync_all();
+        eprintln!("WAL_SYNC_DONE {result:?}");
+        result
+    });
     wait_for("/readonly/go")?;
     if action == "transfer" {
         let mut file = fs::File::create_new("/backpressure")?;
@@ -1131,7 +1161,7 @@ fn main() -> io::Result<()> {
         assert_eq!(fs::read("/batch-alias")?, b"third");
         assert!(!Path::new("/batch-data").try_exists()?);
         assert_eq!(fs::read("/large-write")?, vec![0x73; 1024 * 1024]);
-        assert_fault_bytes()?;
+        assert_fault_bytes("/fault-write", FAULT_PREFIX)?;
         println!("RESTART_OK");
         return Ok(());
     }
@@ -1177,7 +1207,10 @@ fn main() -> io::Result<()> {
     let data = vec![0x73; 1024 * 1024];
     assert_eq!(fs::File::create("/large-write")?.write(&data)?, data.len());
     assert_eq!(fs::read("/large-write")?, data);
-    write_across_fault()?;
+    write_across_fault("/fault-write", FAULT_PREFIX)?;
+    write_across_fault("/batch-fault", 256 * 1024 + FAULT_PREFIX)?;
+    fs::remove_file("/batch-fault")?;
+    check_batched_append()?;
     detached_file(&root, 640)?;
     detached_directory(&root)?;
     commit(&root)?;

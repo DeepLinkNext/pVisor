@@ -188,11 +188,35 @@ static void expect_linux_transport(const char *expected)
     globfree(&paths);
 }
 
-static void parallel_reads(void)
+static void check_overwrites(int id)
+{
+    char path[32];
+    snprintf(path, sizeof(path), "/writer-%d", id);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0);
+    unsigned char expected[4096] = {0}, actual[4096];
+    assert(write(fd, expected, sizeof(expected)) == sizeof(expected));
+    for (size_t i = 0; i < sizeof(expected); i += 16) {
+        assert(pread(fd, actual, sizeof(actual), 0) == sizeof(actual));
+        assert(!memcmp(actual, expected, sizeof(actual)));
+        memset(expected + i, id + 1, 16);
+        assert(pwrite(fd, expected + i, 16, i) == 16);
+    }
+    assert(fsync(fd) == 0);
+    assert(pread(fd, actual, sizeof(actual), 0) == sizeof(actual));
+    assert(!memcmp(actual, expected, sizeof(actual)));
+    assert(close(fd) == 0);
+}
+
+static void parallel_io(int overwrite)
 {
     enum { READERS = 4 };
     int start[2];
     pid_t readers[READERS];
+    if (overwrite && sysconf(_SC_NPROCESSORS_ONLN) == 1) {
+        check_overwrites(0);
+        return;
+    }
     assert(sysconf(_SC_NPROCESSORS_ONLN) == READERS);
     assert(pipe(start) == 0);
     for (int i = 0; i < READERS; i++) {
@@ -205,11 +229,16 @@ static void parallel_reads(void)
         CPU_SET(i, &cpus);
         assert(sched_setaffinity(0, sizeof(cpus), &cpus) == 0);
         assert(close(start[1]) == 0);
+        char signal;
+        if (overwrite) {
+            assert(read(start[0], &signal, 1) == 1);
+            check_overwrites(i);
+            _exit(0);
+        }
         char path[32], value[2] = {(char)('0' + i), '\0'};
         snprintf(path, sizeof(path), "/reader-%d", i);
         int own = open(path, O_RDONLY), shared = open("/subject", O_RDONLY);
         assert(own >= 0 && shared >= 0);
-        char signal;
         assert(read(start[0], &signal, 1) == 1);
         for (int j = 0; j < 128; j++) {
             expect_read(own, 0, value);
@@ -325,6 +354,10 @@ static int wal_scan(unsigned count)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--handoff")) {
+        parallel_io(1);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--wal-scan") == 0)
         return wal_scan(strtoul(argv[2], NULL, 10));
     if (argc == 3 && strcmp(argv[1], "--open-metadata") == 0)
@@ -342,7 +375,7 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[2], "--parallel") == 0) {
         if (strcmp(argv[1], "native"))
             expect_linux_transport(argv[1]);
-        parallel_reads();
+        parallel_io(0);
     } else if (argc == 2) {
         expect_linux_transport(argv[1]);
     }

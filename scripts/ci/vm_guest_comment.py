@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 BACKENDS = ("linux", "rust-native", "firecracker")
 MAX_REPORT = 64 * 1024
+TIER_SIZE = {"core": 11, "io": 11, "all": 22}
 
 
 def number(value):
@@ -25,6 +26,8 @@ def number(value):
 def render(report, *, startup=False):
     """Only metric slugs and formatted numbers from the artifact enter Markdown."""
     table = {}
+    candidates = {}
+    domains = {}
     failures = 0
     confirmed = 0
     for row in report["rows"]:
@@ -34,6 +37,11 @@ def render(report, *, startup=False):
         if not backend or not re.fullmatch(r"[a-z0-9-]{1,64}", metric):
             raise ValueError("unknown backend or invalid metric")
         cells = table.setdefault(metric, {})
+        domain = row.get("domain", "")
+        if not isinstance(domain, str) or not re.fullmatch("[a-z]{0,20}", domain):
+            raise ValueError("invalid workload domain")
+        if domains.setdefault(metric, domain) != domain:
+            raise ValueError("inconsistent workload domain")
         passed = row["passed"]
         reference = backend == "firecracker"
         valid_decision = passed is None if reference else type(passed) is bool
@@ -48,6 +56,7 @@ def render(report, *, startup=False):
         )
         if min(base, candidate) <= 0:
             raise ValueError("nonpositive median")
+        candidates.setdefault(metric, {})[backend] = candidate
         cell = f"{base / 1e6:.3f} → {candidate / 1e6:.3f} ({change:+.2f}%)"
         cells[backend] = f"**{cell} ❌**" if failed else cell
         failures += failed
@@ -60,12 +69,22 @@ def render(report, *, startup=False):
     else:
         original = {name for name in table if not name.endswith("-4vcpu")}
         counts = report.get("guest_vcpu_counts")
+        tier = report.get("guest_tier")
+        if tier is not None and (tier not in TIER_SIZE or counts != [1, 2, 4]):
+            raise ValueError("unexpected VM guest tier")
         expected = original
         if counts == [1, 2, 4]:
             expected = original | {f"{name}-4vcpu" for name in original}
         complete = (
             ("guest_vcpu_counts" not in report or counts == [1, 2, 4])
-            and len(original) == 17
+            and len(original) == TIER_SIZE.get(tier, 17)
+            and (
+                tier not in ("core", "io")
+                or all(
+                    metric.startswith(("disk-", "tmpfs-", "fs-")) == (tier == "io")
+                    for metric in original
+                )
+            )
             and table.keys() == expected
             and all(cells.keys() == set(BACKENDS) for cells in table.values())
         )
@@ -102,6 +121,34 @@ def render(report, *, startup=False):
         if confirmed
         else ""
     )
+    extra = ""
+    if tier:
+        label = {"core": "Kernel mechanisms", "io": "Storage and VFS", "all": "Full matrix"}[tier]
+        note += f" **{label}** · {len(original)} workloads × 2 CPU configurations."
+        extra = " | RNGK/FW | RNGK/FC"
+
+    def row_text(metric, cells):
+        row = f"| `{metric}` | " + " | ".join(cells[b] for b in BACKENDS)
+        if tier:
+            ns = candidates[metric]
+            for reference in ("linux", "firecracker"):
+                ratio = number(ns["rust-native"] / ns[reference])
+                row += f" | {ratio:.3g}×"
+        return row + " |"
+
+    header = [
+        f"| Workload | pVisor + Linux FW | pVisor + RNGK | Firecracker{extra} |",
+        "|---|---:|---:|---:|" + ("---:|---:|" if tier else ""),
+    ]
+    sections = []
+    for domain in sorted(set(domains.values())):
+        if domain:
+            sections.extend([f"### {domain}", ""])
+        sections.extend(header)
+        for metric in sorted(table, key=lambda name: (name.removesuffix("-4vcpu"), name)):
+            if domains[metric] == domain:
+                sections.append(row_text(metric, table[metric]))
+        sections.append("")
     return "\n".join(
         [
             f"**{'PASS' if gate_passed else 'FAIL'}** · {failures}/{2 * len(table)} pVisor cells "
@@ -109,14 +156,15 @@ def render(report, *, startup=False):
             "",
             "Baseline → candidate (change), Criterion median **ms/workload**; lower is better. "
             "Firecracker is a reference, not a gate."
-            + (" Rows with `-4vcpu` use four guest vCPUs." if counts == [1, 2, 4] else ""),
-            "",
-            "| Workload | pVisor + Linux FW | pVisor + Rust native | Firecracker |",
-            "|---|---:|---:|---:|",
-            *(
-                f"| `{metric}` | " + " | ".join(cells[b] for b in BACKENDS) + " |"
-                for metric, cells in table.items()
+            + (" Rows with `-4vcpu` use four guest vCPUs." if counts == [1, 2, 4] else "")
+            + (
+                " Candidate time ratios are diagnostic only; below 1× means lower RNGK time. "
+                "File paths differ (virtio-fs vs ext4/virtio-blk)."
+                if tier
+                else ""
             ),
+            "",
+            *sections,
         ]
     )
 
@@ -182,7 +230,12 @@ def comparison(repo, run, kind):
             or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
         ):
             raise ValueError("unexpected PR artifact member")
-        return render(json.loads(archive.read(member)), startup=kind == "startup")
+        report = json.loads(archive.read(member))
+        if kind == "io" and report.get("guest_tier") != "io":
+            raise ValueError("wrong I/O artifact")
+        if kind == "guest" and report.get("guest_tier") not in (None, "core"):
+            raise ValueError("wrong kernel artifact")
+        return render(report, startup=kind == "startup")
 
 
 def prepare(event, env):
@@ -200,7 +253,7 @@ def prepare(event, env):
     if not pr:
         return {}
     outputs = {"pr": str(pr)}
-    for kind in ("guest", "startup"):
+    for kind in ("guest", "startup", "io"):
         try:
             table = comparison(repo, run, kind)
         except (

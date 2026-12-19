@@ -10,7 +10,7 @@ use crate::{
     prelude::*,
     process::pid_table,
     sched::{LinuxSchedPolicy, Nice, RealTimePolicy, SchedAttr, SchedPolicy},
-    thread::Tid,
+    thread::{Thread, Tid},
     util::CopyCompat,
 };
 
@@ -59,7 +59,9 @@ impl TryFrom<SchedPolicy> for LinuxSchedAttr {
                 ..Default::default()
             },
 
-            SchedPolicy::RealTime { rt_prio, rt_policy } => LinuxSchedAttr {
+            SchedPolicy::RealTime {
+                rt_prio, rt_policy, ..
+            } => LinuxSchedAttr {
                 sched_policy: match rt_policy {
                     RealTimePolicy::Fifo => LinuxSchedPolicy::Fifo,
                     RealTimePolicy::RoundRobin { .. } => LinuxSchedPolicy::RoundRobin,
@@ -68,11 +70,9 @@ impl TryFrom<SchedPolicy> for LinuxSchedAttr {
                 ..Default::default()
             },
 
-            // The SCHED_IDLE policy is mapped to the highest nice value of
-            // `SchedPolicy::Fair` instead of `SchedPolicy::Idle`. Tasks of the
-            // latter policy are invisible to the user API.
-            SchedPolicy::Fair(Nice::MAX) => LinuxSchedAttr {
+            SchedPolicy::UserIdle(nice) => LinuxSchedAttr {
                 sched_policy: LinuxSchedPolicy::Idle as u32,
+                sched_nice: nice.value().get().into(),
                 ..Default::default()
             },
 
@@ -98,6 +98,7 @@ impl TryFrom<LinuxSchedAttr> for SchedPolicy {
 
         Ok(match linux_policy {
             LinuxSchedPolicy::Fifo | LinuxSchedPolicy::RoundRobin => SchedPolicy::RealTime {
+                nice: Nice::default(),
                 rt_prio: static_to_rt(value.sched_priority)?,
                 rt_policy: match linux_policy {
                     LinuxSchedPolicy::Fifo => RealTimePolicy::Fifo,
@@ -112,17 +113,10 @@ impl TryFrom<LinuxSchedAttr> for SchedPolicy {
                 return_errno_with_message!(Errno::EINVAL, "invalid scheduling priority")
             }
 
-            LinuxSchedPolicy::Normal => SchedPolicy::Fair(Nice::new(
-                i8::try_from(value.sched_nice)
-                    .ok()
-                    .and_then(|n| n.try_into().ok())
-                    .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid nice number"))?,
-            )),
-
-            // The SCHED_IDLE policy is mapped to the highest nice value of
-            // `SchedPolicy::Fair` instead of `SchedPolicy::Idle`. Tasks of the
-            // latter policy are invisible to the user API.
-            LinuxSchedPolicy::Idle => SchedPolicy::Fair(Nice::MAX),
+            LinuxSchedPolicy::Normal => {
+                SchedPolicy::Fair(Nice::try_from(value.sched_nice.clamp(-20, 19) as i8).unwrap())
+            }
+            LinuxSchedPolicy::Idle => SchedPolicy::UserIdle(Nice::default()),
 
             LinuxSchedPolicy::Batch
             | LinuxSchedPolicy::Iso
@@ -164,8 +158,6 @@ pub(super) fn read_linux_sched_attr_from_user(
     // If `attr.size` is modified concurrently, we should use the original size.
     attr.size = user_size;
 
-    // TODO: Check whether `sched_flags` is valid.
-
     Ok(attr)
 }
 
@@ -199,18 +191,26 @@ pub(super) fn access_sched_attr_with<T>(
     ctx: &Context,
     f: impl FnOnce(&SchedAttr) -> Result<T>,
 ) -> Result<T> {
+    access_sched_thread(tid, ctx, |thread| f(thread.sched_attr()))
+}
+
+pub(super) fn access_sched_thread<T>(
+    tid: Tid,
+    ctx: &Context,
+    f: impl FnOnce(&Thread) -> Result<T>,
+) -> Result<T> {
     if tid.cast_signed() < 0 {
         return_errno_with_message!(Errno::EINVAL, "all negative TIDs are not valid");
     }
 
     if tid == 0 {
-        return f(ctx.thread.sched_attr());
+        return f(ctx.thread);
     }
 
     let Some(thread) = pid_table::pid_table_mut().get_thread(tid) else {
         return_errno_with_message!(Errno::ESRCH, "the target thread does not exist");
     };
-    f(thread.sched_attr())
+    f(&thread)
 }
 
 pub(super) fn sys_sched_getattr(
@@ -228,10 +228,11 @@ pub(super) fn sys_sched_getattr(
         return_errno_with_message!(Errno::EINVAL, "invalid flags");
     }
 
-    let policy = access_sched_attr_with(tid, ctx, |attr| Ok(attr.policy()))?;
-    let attr: LinuxSchedAttr = policy
+    let (policy, reset) = access_sched_attr_with(tid, ctx, |attr| Ok(attr.user_policy()))?;
+    let mut attr: LinuxSchedAttr = policy
         .try_into()
         .expect("all user-visible scheduling attributes should be valid");
+    attr.sched_flags = u64::from(reset);
     write_linux_sched_attr_to_user(attr, addr, user_size, ctx)?;
 
     Ok(SyscallReturn::Return(0))

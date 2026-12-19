@@ -42,6 +42,7 @@ async def check_mapped(process, subject):
         (b"short\n", b"a" * SHORT_LIMIT + b"0" * (MAP_LEN - SHORT_LIMIT)),
         (b"retried\n", b"a" * MAP_LEN),
         (b"synced\n", b"b" * MAP_LEN),
+        (b"redirtied\n", b"b" * 4096 + b"c" * 4096),
     ):
         actual = await process.stdout.readline()
         if actual != step:

@@ -138,7 +138,7 @@ pub(super) unsafe fn after_switching_to() {
     };
 
     if let Some(handler) = POST_SCHEDULE_HANDLER.get() {
-        handler();
+        handler(prev.as_deref());
     }
 
     // See `switch_to_task`, where we forgot an IRQ guard.

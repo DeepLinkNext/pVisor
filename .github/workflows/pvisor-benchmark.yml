@@ -305,9 +305,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [guest, startup]
+        kind: [guest, io, startup]
     env:
       KIND: ${{ matrix.kind }}
+      SUITE: ${{ matrix.kind == 'startup' && 'startup' || 'guest' }}
     steps:
       - name: Require both revision builds
         run: test '${{ needs.build.result }}' = success
@@ -341,7 +342,10 @@ jobs:
           chmod +x firecracker
           probe=probe.c
           if [[ "$KIND" == startup ]]; then probe=startup_probe.c; fi
-          cc -O2 -static -Wall -Wextra -Werror "$GITHUB_WORKSPACE/benchmark/vm/$probe" -o probe
+          cc -O2 -static -pthread -Wall -Wextra -Werror "$GITHUB_WORKSPACE/benchmark/vm/$probe" -o probe
+          if [[ "$SUITE" == guest ]]; then
+            echo "PVISOR_BENCH_GUEST_TIER=${{ matrix.kind == 'guest' && 'core' || 'io' }}" >> "$GITHUB_ENV"
+          fi
       - name: Prepare shared Ubuntu template and startup harness
         if: matrix.kind == 'startup'
         shell: bash
@@ -383,9 +387,9 @@ jobs:
             mkdir -p "$data/builds/$cohort"
             cp "$src/source.sha" "$src/vm/SHA256SUMS" "$src/vm/libkrunfw.SOURCE" "$src/vm/vm_api_case.rs" "$data/builds/$cohort/"
             export PVISOR_BENCH_LINUX_FW="$src/vm/libkrunfw.so.5"
-            args=("vm/$KIND" --binary "$src/vm/vm_api_case" --output "$data/$cohort"
+            args=("vm/$SUITE" --binary "$src/vm/vm_api_case" --output "$data/$cohort"
                   --criterion-output "$data/criterion" -- --save-baseline "$cohort")
-            if [[ "$KIND" == guest ]]; then
+            if [[ "$SUITE" == guest ]]; then
               mise run benchmark -- "${args[@]}"
             else
               cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')"
@@ -399,19 +403,20 @@ jobs:
             fi
           done
           status=0
-          mise run benchmark-compare -- "$data/criterion" --suite "vm-$KIND" \
+          mise run benchmark-compare -- "$data/criterion" --suite "vm-$SUITE" \
             --output "$data/comparison" || status=$?
           echo "$status" > "$data/compare.status"
           # A failed sequential comparison is confirmed by paired replay below.
           exit 0
       - name: Diagnose guest variance on the measurement host
-        if: ${{ !cancelled() && matrix.kind == 'guest' }}
+        if: ${{ !cancelled() && matrix.kind != 'startup' }}
         timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
-          data="$RUNNER_TEMP/.data/vm-guest"
+          data="$RUNNER_TEMP/.data/vm-$KIND"
           [[ -f "$data/comparison/comparison.json" ]] || exit 0
+          if [[ "$(cat "$data/compare.status")" == 0 ]]; then exit 0; fi
           export PVISOR_BENCH_REVISION_BUILDS="$RUNNER_TEMP/builds"
           export PVISOR_BENCH_GUEST="$RUNNER_TEMP/probe"
           export PVISOR_BENCH_HANDOFF_PROBE="$RUNNER_TEMP/handoff-probe"
@@ -419,8 +424,8 @@ jobs:
           export PVISOR_BENCH_FIRECRACKER="$RUNNER_TEMP/firecracker"
           export PVISOR_BENCH_FC_KERNEL="$RUNNER_TEMP/vmlinux"
           mise run benchmark -- vm/guest --diagnose "$data"
-          cat "$data/handoff/summary.md" >> "$GITHUB_STEP_SUMMARY"
           if [[ -f "$data/paired-read-handoff/summary.md" ]]; then
+            cat "$data/handoff/summary.md" >> "$GITHUB_STEP_SUMMARY"
             printf '\n' >> "$GITHUB_STEP_SUMMARY"
             cat "$data/paired-read-handoff/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -430,12 +435,12 @@ jobs:
         run: |
           set -euo pipefail
           data="$RUNNER_TEMP/.data/vm-$KIND"
-          python3 -I scripts/ci/vm_guest_gate.py --kind "$KIND" \
+          python3 -I scripts/ci/vm_guest_gate.py --kind "$SUITE" \
             --status-file "$data/compare.status" \
             --comparison "$data/comparison/comparison.json" \
             --paired "$data/paired-diagnostic" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ -f "$data/comparison/comparison.json" ]]; then
-            python3 -I scripts/ci/vm_guest_comment.py "--$KIND-summary" "$data/comparison/comparison.json" >> "$GITHUB_STEP_SUMMARY"
+            python3 -I scripts/ci/vm_guest_comment.py "--$SUITE-summary" "$data/comparison/comparison.json" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Retain compact comparison for the PR conversation
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
