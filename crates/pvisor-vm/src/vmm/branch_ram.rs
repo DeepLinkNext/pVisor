@@ -115,6 +115,8 @@ mod tests {
                 .unwrap();
             let expected = bytes(memory);
             let first = unsafe { owner.offload() }.unwrap();
+            assert_eq!(first.resident_before, 16384);
+            assert_eq!(first.resident_after, Some(0));
             assert_eq!(first.newly_private_bytes, 4096);
             assert_eq!(first.retained_base_bytes, 12288);
             assert_eq!(bytes(memory), expected);
@@ -168,7 +170,13 @@ mod tests {
         assert!(!first.1.private_candidate(host as u64).unwrap());
         assert_eq!(bytes(&first.0)[0], 0x37);
         for (memory, owner) in siblings {
-            assert_eq!(unsafe { owner.offload() }.unwrap().newly_private_bytes, 0);
+            let mut page = [0];
+            memory.read_slice(&mut page, GuestAddress(0)).unwrap();
+            assert_eq!(page, [0x91]);
+            let report = unsafe { owner.offload() }.unwrap();
+            assert!(report.resident_before >= 4096);
+            assert_eq!(report.resident_after, Some(0));
+            assert_eq!(report.newly_private_bytes, 0);
             assert_eq!(&bytes(memory)[..4096], &[0x91; 4096]);
         }
     }
@@ -340,6 +348,8 @@ pub(super) struct BranchRam {
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct Report {
     pub logical_bytes: u64,
+    pub resident_before: u64,
+    pub resident_after: Option<u64>,
     pub newly_private_bytes: u64,
     pub private_backing_bytes: u64,
     pub retained_base_bytes: u64,
@@ -508,8 +518,10 @@ impl BranchRam {
         result.map_err(|e| format!("branch offload: {e}"))
     }
 
-    unsafe fn offload_inner(&mut self) -> io::Result<Report> {
-        let mut added = BTreeSet::new();
+    // The restore region's FileOffset does not track MAP_FIXED replacements.
+    // Count present PTEs in the validated branch ranges, including shared pages.
+    fn scan_pages(&self, mut visit: impl FnMut(u64, u64)) -> io::Result<u64> {
+        let mut resident = 0;
         let mut entries = [0u8; 8 * 1024];
         for range in &self.ranges {
             for begin in (0..range.length).step_by(self.page * 1024) {
@@ -521,12 +533,23 @@ impl BranchRam {
                 for n in 0..count {
                     let offset = range.offset + (begin + n * self.page) as u64;
                     let entry = u64::from_ne_bytes(entries[n * 8..n * 8 + 8].try_into().unwrap());
-                    if !self.private.contains(&offset) && needs_save(entry) {
-                        added.insert(offset);
+                    if entry & PRESENT != 0 {
+                        resident += self.page as u64;
                     }
+                    visit(offset, entry);
                 }
             }
         }
+        Ok(resident)
+    }
+
+    unsafe fn offload_inner(&mut self) -> io::Result<Report> {
+        let mut added = BTreeSet::new();
+        let resident_before = self.scan_pages(|offset, entry| {
+            if !self.private.contains(&offset) && needs_save(entry) {
+                added.insert(offset);
+            }
+        })?;
         let mut next = self.private.union(&added).copied().collect::<BTreeSet<_>>();
         let (private_runs, padding) = self.compact_delta_runs(&mut next, &mut added, MAX_DELTA_RUNS)?;
         // Stage every new COW page before changing any mapping. Zero writes are
@@ -587,6 +610,8 @@ impl BranchRam {
         let private_backing_bytes = self.private.len() as u64 * self.page as u64;
         Ok(Report {
             logical_bytes,
+            resident_before,
+            resident_after: self.scan_pages(|_, _| {}).ok(),
             newly_private_bytes: added.len() as u64 * self.page as u64,
             private_backing_bytes,
             retained_base_bytes: logical_bytes - private_backing_bytes,

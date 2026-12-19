@@ -552,8 +552,19 @@ impl Vmm {
             return Err(Error::VcpuControl("VM has no file-backed RAM".into()));
         }
         self.pause()?;
-        let before = ram::residency(&self.guest_memory);
         self.control_failed = true;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(branch) = &mut self.branch_ram {
+            // CPUs are parked, device writers drained, and the gate stays closed until resume.
+            let report = unsafe { branch.offload() }.map_err(Error::VcpuControl)?;
+            self.control_failed = false;
+            return Ok(ram::RamReclaim {
+                backed_bytes: report.logical_bytes,
+                resident_before_bytes: Some(report.resident_before),
+                resident_after_bytes: report.resident_after,
+            });
+        }
+        let before = ram::residency(&self.guest_memory);
         #[cfg(target_os = "macos")]
         if !self.ram_unmapped {
             // HVF must release its GPA mappings before host pages can be reclaimed.
@@ -569,16 +580,6 @@ impl Vmm {
             }
             self.ram_unmapped = true;
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let backed_bytes = if let Some(branch) = &mut self.branch_ram {
-            // CPUs are parked, device writers drained, and the gate stays closed until resume.
-            unsafe { branch.offload() }
-                .map_err(Error::VcpuControl)?
-                .logical_bytes
-        } else {
-            ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let backed_bytes = ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?;
         let after = ram::residency(&self.guest_memory);
         self.control_failed = false;
