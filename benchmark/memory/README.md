@@ -1,6 +1,6 @@
 # Memory experiments
 
-The four active engineering experiments use
+The active engineering experiments use
 [Rust/Criterion](../criterion/src/memory/mod.rs). Read [the registry](../REGISTRY.md)
 and [shared entry guide](../README.md). Command duration is not a substitute for
 phase memory accounting.
@@ -45,12 +45,68 @@ Neither guest capacity nor whole-command duration represents this quantity.
 | `scanner_compare` | three patterns × off/KSM/adaptive SDK groups | `PATTERN/REFERENCE/CANDIDATE/PHASE/charged` or `pss` |
 | `pool_compare` | three patterns × seven product arms | `PATTERN/REFERENCE/CANDIDATE/PHASE/charged` or `pss` |
 | `library_compare` | seven shared-random library variants | `random-shared/REFERENCE/CANDIDATE/PHASE/charged` or `pss` |
+| `uksm_cow` | four live container groups per kernel | `KERNEL/REFERENCE/CANDIDATE/PHASE/charged` or `pss` |
 
-Selectors have five slash-separated fields. Pool/library phases include
+Selectors have five slash-separated fields. Pool/library/UKSM phases include
 `idle-0/1/2/5/10/20/40/60`, `readback`, `cow-25`, `cow-100` and
 `post-write-1/2/5/10/20/30`; choose one complete phase name.
 Scanner uses `ready`, `cow25`, `cow100`. Reference and candidate must differ;
 configuration is validated before VM launch.
+
+## UKSM + CoW
+
+Does a physical pool save additional memory after live fork? This opt-in
+experiment is separate from the three-backend `all` and `memory` suites.
+UKSM here means pVisor's adaptive userspace physical pool, not a host kernel
+patch. No Firecracker, Docker daemon or global KSM changes are needed.
+
+Use Linux x86-64 KVM, a delegated systemd user manager, CPUs 0–3, readable
+KSM counters and the `x86_64-unknown-linux-musl` Rust target. Supply a prepared
+`pvisor` and its sibling `pvisor-daemon`. Dynamic Linux builds also need
+`libkrunfw.so.5` beside the CLI or `PVISOR_BENCH_LINUX_FW` pointing to that
+file. RNGK requires an embedded native kernel **and** managed root-WAL fork
+support (#281). Unsupported operations fail the batch; there is no fallback.
+
+```sh
+export PVISOR_BENCH_BINARY=/prepared/pvisor
+PVISOR_GUEST_KERNEL=linux mise run microbench -- uksm-cow --quick
+PVISOR_GUEST_KERNEL=rust-native mise run microbench -- uksm-cow --quick
+```
+
+`--quick` is one complete randomized correctness preflight, not a shorter
+scan or a performance distribution. Allow about ten minutes on an idle host.
+Omit `--quick` for Criterion sampling (many complete matrices). The task
+prints a new private evidence directory under `/var/tmp` or `PVISOR_MEMORY_ROOT`
+(choose a short absolute real-disk path). It copies the binaries and builds
+the static Rust guest. Run the two profiles separately, not concurrently.
+
+Each arm runs four 256 MiB, one-vCPU guests within a four-core, 2 GiB,
+zero-swap service including owners and pool. `fresh` and `fresh-uksm` boot
+independently. `cow` and `cow-uksm` restore four managed children, remove
+the source, and never request offload. Every guest initializes half of a
+64 MiB deterministic payload before the fork boundary and half afterwards.
+After 60 seconds, guests verify the original bytes and overwrite 25% then
+100% of **both halves** with instance-specific data. After 30 more seconds
+each guest rechecks its bytes and must exit successfully.
+
+The default metric is `linux/cow/cow-uksm/idle-60/charged` (replace `linux`
+with `rust-native` for RNGK). Positive means fewer charged bytes with the
+pool. To select another comparison, copy the generated config, change the
+metric and use:
+
+```sh
+PVISOR_MEMORY_CONFIG=/absolute/config.json mise run benchmark -- memory/uksm_cow --output /short/new-run
+```
+
+Inspect `run/round-*/result.json` and `samples.json` for the paired result
+and arm identities. Each round's `curves.csv` records elapsed nanoseconds
+since all-ready, charged and proportional bytes and cumulative group CPU
+microseconds since the first idle snapshot. Divide CPU deltas by elapsed
+microseconds to plot mean cores. The backing audit checks a common fork
+inode and counts cross-VM pool slots at 60 s, including zero. Per-arm
+`monitor.jsonl` and `pss.jsonl` retain cgroup and process curves. CPU usage
+includes all group work, not just the scanner. PSS, charged bytes and mapped
+pool bytes are different quantities. Fixed windows do not prove convergence.
 
 ## Prepared inputs
 

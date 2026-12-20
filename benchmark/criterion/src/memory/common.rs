@@ -47,10 +47,18 @@ fn validate_config(cfg: &Config) -> Result<()> {
             parts.len() == 5,
             "metric must be PATTERN/REFERENCE/CANDIDATE/PHASE/charged|pss"
         );
-        ensure!(
-            ["repeated", "random-shared", "random-unique"].contains(&parts[0]),
-            "unknown content pattern"
-        );
+        let fork = cfg.experiment == "uksm_cow";
+        if fork {
+            ensure!(
+                matches!(parts[0], "linux" | "rust-native"),
+                "expected linux or rust-native"
+            );
+        } else {
+            ensure!(
+                ["repeated", "random-shared", "random-unique"].contains(&parts[0]),
+                "unknown content pattern"
+            );
+        }
         ensure!(
             ["charged", "pss"].contains(&parts[4]),
             "memory statistics must use observed bytes"
@@ -67,10 +75,12 @@ fn validate_config(cfg: &Config) -> Result<()> {
             );
         } else {
             ensure!(
-                cfg.docker_inputs.is_some(),
+                fork || cfg.docker_inputs.is_some(),
                 "full pool/library matrix requires docker_inputs"
             );
-            let arms = if cfg.experiment == "library_compare" {
+            let arms = if fork {
+                &UKSM_ARMS[..]
+            } else if cfg.experiment == "library_compare" {
                 &[
                     "firecracker-block",
                     "docker-rootless-library",
@@ -95,29 +105,7 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 arms.contains(&parts[1]) && arms.contains(&parts[2]),
                 "unknown pool/library arm"
             );
-            ensure!(
-                [
-                    "idle-0",
-                    "idle-1",
-                    "idle-2",
-                    "idle-5",
-                    "idle-10",
-                    "idle-20",
-                    "idle-40",
-                    "idle-60",
-                    "readback",
-                    "cow-25",
-                    "cow-100",
-                    "post-write-1",
-                    "post-write-2",
-                    "post-write-5",
-                    "post-write-10",
-                    "post-write-20",
-                    "post-write-30"
-                ]
-                .contains(&parts[3]),
-                "unknown curve phase"
-            );
+            ensure!(CURVE_PHASES.contains(&parts[3]), "unknown curve phase");
             ensure!(
                 cfg.experiment != "library_compare" || parts[0] == "random-shared",
                 "library cohort is shared-random only"
@@ -127,6 +115,27 @@ fn validate_config(cfg: &Config) -> Result<()> {
     }
     Ok(())
 }
+
+pub const UKSM_ARMS: [&str; 4] = ["fresh", "fresh-uksm", "cow", "cow-uksm"];
+pub const CURVE_PHASES: [&str; 17] = [
+    "idle-0",
+    "idle-1",
+    "idle-2",
+    "idle-5",
+    "idle-10",
+    "idle-20",
+    "idle-40",
+    "idle-60",
+    "readback",
+    "cow-25",
+    "cow-100",
+    "post-write-1",
+    "post-write-2",
+    "post-write-5",
+    "post-write-10",
+    "post-write-20",
+    "post-write-30",
+];
 
 pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
     Ok(serde_json::from_reader(
@@ -255,6 +264,7 @@ fn harness_inventory() -> Result<BTreeMap<String, Value>> {
     let mut out = inventory(&crate_root.join("src/memory"))?;
     for name in [
         "native_worker.rs",
+        "uksm_cow_guest.rs",
         "pool_vm.rs",
         "allocator_reclaim_vm.rs",
         "docker_init.rs",
@@ -270,6 +280,7 @@ impl Run {
             [
                 "allocator_reclaim",
                 "scanner_compare",
+                "uksm_cow",
                 "pool_compare",
                 "library_compare"
             ]
@@ -414,6 +425,24 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uksm_cow_requires_one_kernel_two_distinct_arms_and_a_phase() {
+        let mut cfg: Config = serde_json::from_value(json!({
+            "experiment":"uksm_cow","inputs":"inputs","output":"output",
+            "metric":"rust-native/cow/cow-uksm/idle-60/charged"
+        }))
+        .unwrap();
+        validate_config(&cfg).unwrap();
+        for metric in [
+            "linux/cow/cow/idle-60/charged",
+            "linux/ksm/cow/idle-60/charged",
+            "other/cow/cow-uksm/idle-60/charged",
+            "linux/fresh/fresh-uksm/peak/pss",
+        ] {
+            cfg.metric = metric.into();
+            assert!(validate_config(&cfg).is_err(), "{metric}");
+        }
+    }
     #[test]
     fn shuffle_is_reproducible_and_complete() {
         let mut a = (0..21).collect::<Vec<_>>();

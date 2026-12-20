@@ -1,0 +1,6 @@
+{
+  "engine": "criterion",
+  "entry": "memory/uksm_cow.json",
+  "implementation": "../criterion/src/memory/mod.rs",
+  "config_env": "PVISOR_MEMORY_CONFIG"
+}

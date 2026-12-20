@@ -12,7 +12,41 @@ build() {
 }
 if [[ "$selector" == list ]]; then
   build
-  exec "$runner" vm/guest-kernels --micro list
+  "$runner" vm/guest-kernels --micro list
+  echo 'uksm-cow    Four-VM adaptive physical sharing and live fork (separate memory matrix)'
+  exit
+fi
+if [[ "$selector" == uksm-cow ]]; then
+  kernel=${PVISOR_GUEST_KERNEL:-linux}
+  case "$kernel" in
+    linux|rust-native) ;;
+    *) echo 'expected PVISOR_GUEST_KERNEL=linux or rust-native' >&2; exit 2 ;;
+  esac
+  product=${PVISOR_BENCH_BINARY:-"$CARGO_TARGET_DIR/release/pvisor"}
+  daemon=$(dirname "$product")/pvisor-daemon
+  for path in "$product" "$daemon"; do
+    [[ -x "$path" && -f "$path" ]] || { echo "Missing executable: $path" >&2; exit 1; }
+  done
+  cargo build --release --locked --manifest-path benchmark/criterion/Cargo.toml \
+    --bin pvisor-benchmarks --bin pvisor-memory-worker
+  batch=$(mktemp -d "${PVISOR_MEMORY_ROOT:-/var/tmp}/uksm.XXXXXX")
+  echo "Evidence: $batch"
+  mkdir "$batch/inputs"
+  cp "$product" "$batch/inputs/pvisor"
+  cp "$daemon" "$batch/inputs/pvisor-daemon"
+  fw=${PVISOR_BENCH_LINUX_FW:-"$(dirname "$product")/libkrunfw.so.5"}
+  if [[ "$kernel" == linux && ( -f "$fw" || -n ${PVISOR_BENCH_LINUX_FW:-} ) ]]; then
+    cp "$fw" "$batch/inputs/libkrunfw.so.5"
+  fi
+  rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
+    benchmark/memory/uksm_cow_guest.rs -o "$batch/inputs/guest"
+  export PVISOR_MEMORY_CONFIG="$batch/config.json"
+  preflight=false
+  if (( ${#quick[@]} )); then preflight=true; fi
+  jq -n --arg inputs "$batch/inputs" --arg output "$batch/run" \
+    --arg metric "$kernel/cow/cow-uksm/idle-60/charged" --argjson preflight "$preflight" \
+    '{experiment:"uksm_cow", $inputs, $output, $metric, $preflight}' > "$PVISOR_MEMORY_CONFIG"
+  exec "$runner" memory/uksm_cow --output "$batch/run" --criterion-output "$batch/criterion"
 fi
 vm=${PVISOR_BENCH_BINARY:-"$CARGO_TARGET_DIR/release/examples/vm_api_case"}
 for path in "$vm" "${PVISOR_BENCH_LINUX_FW:?set PVISOR_BENCH_LINUX_FW}" \

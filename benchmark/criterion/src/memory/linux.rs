@@ -1,4 +1,6 @@
 //! Linux full-product phase accounting and fresh-process lifecycle.
+#[path = "uksm_cow.rs"]
+mod uksm_cow;
 use super::common::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -799,7 +801,42 @@ pub fn worker_main() -> Result<()> {
     let cfg: Value = read_json(Path::new(&file))?;
     internal(&cfg)
 }
+fn start_pool(root: &Path, daemon: &Path, mode: &str) -> Result<(OwnedChild, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = root.join("pool");
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    save(
+        &directory.join("config.json"),
+        &json!({"mode":mode,"max_bytes":536870912,"max_objects":32768,
+            "max_connections":32,"max_references":32768}),
+    )?;
+    let log = File::create(root.join("pool.log"))?;
+    let child = OwnedChild::spawn(
+        Command::new(daemon)
+            .arg("memory-pool")
+            .arg("--directory")
+            .arg(&directory)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log),
+    )?;
+    let path = directory.join("pool.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        ensure!(
+            child.running()? && Instant::now() < deadline,
+            "pool readiness deadline"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok((child, path))
+}
+
 fn internal(cfg: &Value) -> Result<()> {
+    if cfg["experiment"] == "uksm_cow" {
+        return uksm_cow::worker(cfg);
+    }
     if cfg["experiment"] == "scanner_compare" {
         return scanner_internal(cfg);
     }
@@ -826,34 +863,11 @@ fn internal(cfg: &Value) -> Result<()> {
         let mut pool = None;
         let mut socket = None;
         if ["pvisor-physical", "pvisor-compressed"].contains(&arm) {
-            let directory = root.join("pool");
-            fs::create_dir(&directory)?;
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-            save(
-                &directory.join("config.json"),
-                &json!({"mode":arm.trim_start_matches("pvisor-"),
-                "max_bytes":536870912,"max_objects":32768,"max_connections":32,"max_references":32768}),
+            let (child, path) = start_pool(
+                root,
+                &input.join("daemon"),
+                arm.trim_start_matches("pvisor-"),
             )?;
-            let log = File::create(root.join("pool.log"))?;
-            let mut child = OwnedChild::spawn(
-                Command::new(input.join("daemon"))
-                    .arg("memory-pool")
-                    .arg("--directory")
-                    .arg(&directory)
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone()?)
-                    .stderr(log),
-            )?;
-            let path = directory.join("pool.sock");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !path.exists() {
-                ensure!(
-                    child.running()? && Instant::now() < deadline,
-                    "pool readiness deadline"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
             socket = Some(path);
             pool = Some(child);
         }
@@ -2176,18 +2190,11 @@ fn validate_worker(raw: &Value, cfg: &Value) -> Result<()> {
         "worker failed/condition mismatch"
     );
     let phases = raw["phases"].as_array().context("phases missing")?;
-    let wanted = [0, 1, 2, 5, 10, 20, 40, 60]
-        .map(|n| format!("idle-{n}"))
-        .into_iter()
-        .chain(["readback".into(), "cow-25".into(), "cow-100".into()])
-        .chain([1, 2, 5, 10, 20, 30].map(|n| format!("post-write-{n}")))
-        .collect::<Vec<_>>();
     ensure!(
         phases
             .iter()
-            .map(|p| p["name"].as_str().unwrap_or("").to_string())
-            .collect::<Vec<_>>()
-            == wanted,
+            .map(|p| p["name"].as_str().unwrap_or(""))
+            .eq(CURVE_PHASES),
         "missing/reordered memory phases"
     );
     ensure!(
@@ -2244,7 +2251,9 @@ fn validate_worker(raw: &Value, cfg: &Value) -> Result<()> {
         ensure!(current >= cpu && time >= clock, "nonmonotonic counters");
         cpu = current;
         clock = time;
-        default_ksm(&p["ksm"])?;
+        if cfg["experiment"] != "uksm_cow" {
+            default_ksm(&p["ksm"])?;
+        }
         stable(&raw["kernel_before"], &p["ksm"])?;
         let processes = p["processes"]
             .as_array()
@@ -2281,7 +2290,7 @@ fn validate_worker(raw: &Value, cfg: &Value) -> Result<()> {
                 .filter_map(|l| l.strip_prefix("0::"))
                 .any(|path| {
                     path == group
-                        || (cfg["arm"] == "docker-rootless"
+                        || ((cfg["arm"] == "docker-rootless" || cfg["experiment"] == "uksm_cow")
                             && path.starts_with(&format!("{group}/")))
                 });
             ensure!(placed, "process escaped accounting group");
@@ -2313,6 +2322,9 @@ fn validate_worker(raw: &Value, cfg: &Value) -> Result<()> {
                 );
             }
         }
+    }
+    if cfg["experiment"] == "uksm_cow" {
+        return uksm_cow::validate(raw, cfg);
     }
     let checks = raw["checks"].as_array().context("checks missing")?;
     let mut expected = BTreeMap::new();
@@ -2628,6 +2640,9 @@ fn execution(mut cfg: Value) -> Result<Value> {
         "--collect".into(),
         format!("--unit={service}"),
     ];
+    if cfg["experiment"] == "uksm_cow" {
+        args.extend(["-p".into(), "Delegate=yes".into()]);
+    }
     if arm == "docker-rootless" {
         args.extend([
             format!("--slice={unit}"),
@@ -2807,6 +2822,9 @@ fn execution(mut cfg: Value) -> Result<Value> {
     Ok(raw)
 }
 pub fn round(cfg: &Config, root: &Path, index: u64) -> Result<f64> {
+    if cfg.experiment == "uksm_cow" {
+        return uksm_cow::round(cfg, root, index);
+    }
     default_ksm(&state()?)?;
     if cfg.experiment == "scanner_compare" {
         return scanner_round(cfg, root, index);
@@ -2859,10 +2877,14 @@ pub fn round(cfg: &Config, root: &Path, index: u64) -> Result<f64> {
         rows.push(json!({"arm":variant,"pattern":pattern,"raw":raw}));
         save(&root.join("samples.json"), &rows)?;
     }
+    curve_metric(&rows, &cfg.metric)
+}
+
+fn curve_metric(rows: &[Value], metric: &str) -> Result<f64> {
     // Explicit metric chooses condition/phase, no synthetic sum across content
     // patterns and no substitution of guest capacity or command elapsed time.
     // Format: PATTERN/REFERENCE/CANDIDATE/PHASE/charged|pss
-    let parts = cfg.metric.split('/').collect::<Vec<_>>();
+    let parts = metric.split('/').collect::<Vec<_>>();
     ensure!(
         parts.len() == 5,
         "metric must be PATTERN/REFERENCE/CANDIDATE/PHASE/charged|pss"

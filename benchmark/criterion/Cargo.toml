@@ -88,6 +88,10 @@ required-features = ["vm-probes"]
 name = "observer-contracts"
 path = "src/observer_contract_tests.rs"
 
+[[test]]
+name = "uksm-cow-guest"
+path = "../memory/uksm_cow_guest.rs"
+
 # Product probes share the product's reviewed hyper extension.
 [patch.crates-io]
 fuser = { path = "../../vendor/fuser" }

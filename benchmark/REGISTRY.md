@@ -1071,6 +1071,13 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **文件读取驱动共享库：** `benchmark/memory/library_compare.py` 独立批次使用同源 Python userspace 和实际 `dlopen` 的 64 MiB 唯一随机页 `.so`。七个条件为原版 Firecracker virtio-blk、独立 rootless Docker、pVisor 普通 rootfs off/KSM、同二进制物理池文件 READ 提示关闭/开启、显式不可变 DAX 参考。后者不是自动 rootfs 共享。沿用四 VM、资源/干扰/58 项完整性门禁与 60 秒闲置、30 秒写后窗口，正式至少五轮预定随机顺序；不与静态 worker 矩阵合并。空闲计时后由组外观察者核对库页的完整字节、backing inode/offset 及前后 present-file PTE，仅描述观察到的跨 VM 同槽共享，不以此代替完整组净内存。记录 userspace 文件清单及 ext4 字节、源库前后摘要、实际 DAX 属性和全局 ksmd；物理池未共享目标页是有效的零收益，不按速度剔除。额外观察阶段单列，不计入首次读回和 60 秒 CPU。普通 mutable lower 的 READ 仅提供候选顺序，不提供不可变性或合并授权。
 - **历史入口：** `memory_scale.py` 调用 SDK `vm_memory_scale` example；实验方案见 `benchmark/pvisor/MEMORY_SCALE_PLAN.md`。Firecracker 工程对照入口 `firecracker_ksm.py`，报告见 `benchmark/pvisor/FIRECRACKER_KSM_REPORT.md`。
 
+### B-UKSM-COW：共享基线之后的物理页去重 {#b-uksm-cow}
+
+- **角色：** engineering A/B；[memory/uksm_cow.json](memory/uksm_cow.json)。
+- **Motivation：** 已用 CoW fork 共享初始内存的 VM，是否值得再去重独立生成的相同内容？
+- **想要的结论：** 同一 guest profile 内报告配对的整组计费或 PSS 字节差，另存 CPU 曲线和写后反弹。固定等待窗口不代表收敛。
+- **实验设计：** Linux x86_64 KVM，每轮随机排列独立启动、独立启动加物理池、托管 fork、托管 fork 加物理池。四台 1 vCPU/256 MiB，整组四核、2 GiB、零 swap。64 MiB 相同数据一半在 fork 前生成，一半在父 VM 退出后生成；等待 60 秒，再分两段累计改写 25% 和 100%，30 秒后复核。按实例逐页验证，包含池服务和所有子进程，保留外部观察、环境和清理证据。Linux FW 与 RNGK 分批，禁止跨批拼接或推导生产密度。UKSM 指 pVisor 自适应物理池，不修改宿主 KSM。预检只验证一个矩阵，正式使用 Criterion Flat。
+
 ### B-MEMORY-DIAG：去重登记、COW 与文件回收的机制验证 {#b-memory-diag}
 
 - **角色：** diagnostic；结果不进入用户 benchmark 正文。
