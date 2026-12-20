@@ -425,9 +425,11 @@ jobs:
           export PVISOR_BENCH_FC_KERNEL="$RUNNER_TEMP/vmlinux"
           mise run benchmark -- vm/guest --diagnose "$data"
           if [[ -f "$data/paired-read-handoff/summary.md" ]]; then
-            cat "$data/handoff/summary.md" >> "$GITHUB_STEP_SUMMARY"
-            printf '\n' >> "$GITHUB_STEP_SUMMARY"
-            cat "$data/paired-read-handoff/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            {
+              cat "$data/handoff/summary.md"
+              printf '\n'
+              cat "$data/paired-read-handoff/summary.md"
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Enforce the gate after paired confirmation
         if: ${{ !cancelled() }}
