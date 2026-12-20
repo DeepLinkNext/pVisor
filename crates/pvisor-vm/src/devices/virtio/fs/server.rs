@@ -3286,7 +3286,7 @@ mod guest_cache_tests {
 
     #[rstest::rstest]
     #[case::legacy(false, Opcode::Unlink, b"file\0", 0, 1)]
-    #[case::not_negotiated(false, Opcode::UnlinkNlink, b"file\0", -libc::ENOSYS, 0)]
+    #[case::not_negotiated(false, Opcode::UnlinkNlink, b"file\0", -bindings::LINUX_ENOSYS, 0)]
     #[case::invalid_name(true, Opcode::UnlinkNlink, b"dir/file\0", -libc::EINVAL, 0)]
     #[case::observation_failed(true, Opcode::UnlinkNlink, b"file\0", 0, 1)]
     fn unlink_wire(
