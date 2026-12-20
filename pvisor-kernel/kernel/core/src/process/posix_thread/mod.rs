@@ -264,7 +264,15 @@ impl PosixThread {
     /// Therefore, unless the caller can ensure that there are no permission issues,
     /// this method should be used to enqueue kernel signals or fault signals.
     pub(crate) fn enqueue_signal(&self, signal: Box<dyn Signal>) {
-        self.sig_queues.enqueue(signal);
+        let cancel = signal.num().cancelled_signals();
+        if cancel.is_empty() {
+            self.sig_queues.enqueue(signal);
+        } else if let Some(process) = self.weak_process().upgrade()
+            && process.enqueue_job_control_signal(&self.sig_queues, signal, cancel)
+        {
+            process.wake_signalled_threads();
+            return;
+        }
         self.wake_signalled_waker();
     }
 

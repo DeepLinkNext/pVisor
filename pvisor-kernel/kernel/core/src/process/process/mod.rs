@@ -14,6 +14,7 @@ use super::{
     process_vm::ProcessVmarGuard,
     rlimit::ResourceLimits,
     signal::{
+        constants::SIGCONT,
         sig_disposition::SigDispositions,
         sig_num::{AtomicSigNum, SigNum},
         signals::Signal,
@@ -635,8 +636,47 @@ impl Process {
             return;
         }
 
-        self.sig_queues.enqueue(signal);
+        let cancel = signal.num().cancelled_signals();
+        if cancel.is_empty() {
+            self.sig_queues.enqueue(signal);
+        } else {
+            self.enqueue_job_control_signal(&self.sig_queues, signal, cancel);
+        }
+        self.wake_signalled_threads();
+    }
 
+    /// Returns whether a thread-directed signal must also wake the rest of the process.
+    pub(super) fn enqueue_job_control_signal(
+        &self,
+        target: &SigQueues,
+        signal: Box<dyn Signal>,
+        cancel: &[SigNum],
+    ) -> bool {
+        // Serialize opposite sends across the shared queue and all thread queues.
+        let tasks = self.tasks.lock();
+        self.sig_queues.discard_standard(cancel);
+        for task in tasks.as_slice() {
+            task.as_posix_thread()
+                .unwrap()
+                .sig_queues()
+                .discard_standard(cancel);
+        }
+
+        // SIGCONT resumes at generation, even when blocked or ignored.
+        let signum = signal.num();
+        let notify = target.push(signal);
+        let resumed = signum == SIGCONT && self.status.stop_status().resume();
+        drop(tasks);
+        if notify {
+            target.notify_signalfd();
+        }
+        if resumed {
+            self.wake_up_parent();
+        }
+        resumed
+    }
+
+    pub(super) fn wake_signalled_threads(&self) {
         for task in self.tasks.lock().as_slice() {
             let posix_thread = task.as_posix_thread().unwrap();
             // FIXME: This behavior differs a bit from Linux.
@@ -688,21 +728,6 @@ impl Process {
         }
     }
 
-    /// Resumes the stopped process.
-    pub(crate) fn resume(&self) {
-        if self.status.stop_status().resume() {
-            self.wake_up_parent();
-
-            // Note that the resume function is called by the thread which deals with SIGCONT,
-            // since SIGCONT is handled by any thread in this process, we need to wake
-            // up other stopped threads in the same process.
-            for task in self.tasks.lock().as_slice() {
-                let posix_thread = task.as_posix_thread().unwrap();
-                posix_thread.wake_signalled_waker();
-            }
-        }
-    }
-
     /// Returns whether the process is stopped.
     pub(crate) fn is_stopped(&self) -> bool {
         self.status.stop_status().is_stopped()
@@ -715,8 +740,9 @@ impl Process {
 
     fn wake_up_parent(&self) {
         let parent_guard = self.parent.lock();
-        let parent = parent_guard.process().upgrade().unwrap();
-        parent.children_wait_queue.wake_all();
+        if let Some(parent) = parent_guard.process().upgrade() {
+            parent.children_wait_queue.wake_all();
+        }
     }
 
     // ******************* Subreaper ********************

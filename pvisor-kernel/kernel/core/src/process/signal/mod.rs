@@ -220,9 +220,8 @@ fn handle_pending_signal_slow(user_ctx: &mut UserContext, ctx: &Context) {
                     // The signal terminates the current process. Therefore, we should exit here.
                     do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
                 }
-                SigDefaultAction::Ign => {}
+                SigDefaultAction::Ign | SigDefaultAction::Cont => {}
                 SigDefaultAction::Stop => ctx.process.stop(sig_num),
-                SigDefaultAction::Cont => ctx.process.resume(),
             }
         }
     }
@@ -293,8 +292,15 @@ fn dequeue_pending_signal(ctx: &Context) -> Option<(DequeuedSignal, SigAction)> 
 /// This is intentionally consistent with Linux's behaviors.
 fn requeue_signal(ctx: &Context, signal: DequeuedSignal) {
     match signal {
-        DequeuedSignal::FromProcess(signal) => ctx.process.enqueue_signal(signal),
-        DequeuedSignal::FromThread(signal) => ctx.posix_thread.enqueue_signal(signal),
+        // Requeueing must not repeat the generation-time effect of SIGCONT.
+        DequeuedSignal::FromProcess(signal) => {
+            ctx.process.sig_queues().enqueue(signal);
+            ctx.process.wake_signalled_threads();
+        }
+        DequeuedSignal::FromThread(signal) => {
+            ctx.posix_thread.sig_queues().enqueue(signal);
+            ctx.posix_thread.wake_signalled_waker();
+        }
     }
 }
 

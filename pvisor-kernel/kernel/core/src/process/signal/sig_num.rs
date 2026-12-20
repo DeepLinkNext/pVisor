@@ -44,6 +44,14 @@ impl SigNum {
         self.sig_num >= MIN_RT_SIG_NUM
     }
 
+    pub(in crate::process) fn cancelled_signals(self) -> &'static [SigNum] {
+        match self {
+            SIGCONT => &[SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU],
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => &[SIGCONT],
+            _ => &[],
+        }
+    }
+
     pub(crate) const fn sig_name(&self) -> &'static str {
         match *self {
             SIGHUP => "SIGHUP",
