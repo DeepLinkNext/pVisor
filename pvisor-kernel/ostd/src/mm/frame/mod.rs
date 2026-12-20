@@ -256,8 +256,12 @@ impl<M: AnyFrameMeta + ?Sized> Clone for Frame<M> {
     }
 }
 
-impl<M: AnyFrameMeta + ?Sized> Drop for Frame<M> {
-    fn drop(&mut self) {
+impl<M: AnyFrameMeta + ?Sized> Frame<M> {
+    /// Returns the page to be deallocated only after the last metadata drop.
+    ///
+    /// # Safety
+    /// The handle must never be accessed or dropped again.
+    unsafe fn release(&mut self) -> Option<Paddr> {
         let last_ref_cnt = self.slot().ref_count.fetch_sub(1, Ordering::Release);
         debug_assert!(last_ref_cnt != 0 && last_ref_cnt != REF_COUNT_UNUSED);
 
@@ -269,7 +273,44 @@ impl<M: AnyFrameMeta + ?Sized> Drop for Frame<M> {
             // SAFETY: This is the last reference and is about to be dropped.
             unsafe { self.slot().drop_last_in_place() };
 
-            allocator::get_global_frame_allocator().dealloc(self.paddr(), PAGE_SIZE);
+            Some(self.paddr())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn release_batch(frames: impl Iterator<Item = Self>) {
+        let allocator = allocator::get_global_frame_allocator();
+        let mut start = 0;
+        let mut size = 0;
+        for frame in frames {
+            // SAFETY: The iterator transfers ownership and suppresses Drop here.
+            let Some(addr) = (unsafe { ManuallyDrop::new(frame).release() }) else {
+                continue;
+            };
+            // Per-CPU caches commonly return consecutive pages in reverse order.
+            if size != 0 && addr + PAGE_SIZE == start {
+                start = addr;
+            } else if size == 0 || start + size != addr {
+                if size != 0 {
+                    allocator.dealloc(start, size);
+                }
+                start = addr;
+                size = 0;
+            }
+            size += PAGE_SIZE;
+        }
+        if size != 0 {
+            allocator.dealloc(start, size);
+        }
+    }
+}
+
+impl<M: AnyFrameMeta + ?Sized> Drop for Frame<M> {
+    fn drop(&mut self) {
+        // SAFETY: The handle is being destroyed.
+        if let Some(addr) = unsafe { self.release() } {
+            allocator::get_global_frame_allocator().dealloc(addr, PAGE_SIZE);
         }
     }
 }

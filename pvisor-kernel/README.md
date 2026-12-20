@@ -1118,8 +1118,10 @@ handles are reserved before publishing readers or writers. Pipes keep the
 invalidation and writeback keep range-wide mapping synchronization and
 store page lists in blocks of up to 64 entries. RCU queues preserve the
 grace-period boundary and dequeue callbacks in FIFO order.
-TLB flushes retain frames in batches of at most 128 references. Remote
-queues share the batches until their flush and RCU grace period complete.
+TLB flushes collect up to 128 references in a private batch before sharing
+it with remote queues. After all flushes and RCU grace periods complete,
+each frame still drops its own metadata on its last reference. Adjacent
+released pages return to the allocator in one contiguous range.
 Total memory still depends on the number of pages and pending callbacks.
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
@@ -1400,7 +1402,10 @@ The Linux/KVM probe `tests/fork_cow.c` needs at least three vCPUs. It checks
 parent/child private writes with active sibling threads, remote visibility
 after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
 discard across a hole. `tests/rcu_idle.c` checks anonymous memory
-reclamation while another vCPU stays idle. A new RCU grace period wakes
+reclamation while another vCPU stays idle. Its single-vCPU `discard` mode
+checks reclamation across repeated 64 KiB `MADV_DONTNEED` calls without
+an intervening sleep or yield and verifies zero-fill on reuse.
+A new RCU grace period wakes
 halted x86 vCPUs to report from task context, not from the interrupt handler.
 Each CPU reports once per generation. Task switches, idle transitions and
 eligible returns to user mode drain at most 32 callbacks each. This allows

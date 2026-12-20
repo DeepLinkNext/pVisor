@@ -81,6 +81,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
     ///
     /// The method panics if the level of the new child does not match the
     /// current node.
+    #[inline(always)]
     pub(in crate::mm) fn replace(&mut self, new_child: PteState<C>) -> PteState<C> {
         match &new_child {
             PteState::PageTable(node) => {
@@ -97,6 +98,9 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
         //  - The level matches the current node.
         let old_child = unsafe { PteState::from_pte(self.pte, self.node.level()) };
 
+        if old_child.is_absent() && new_child.is_absent() {
+            return old_child;
+        }
         if old_child.is_absent() && !new_child.is_absent() {
             *self.node.nr_children_mut() += 1;
         } else if !old_child.is_absent() && new_child.is_absent() {

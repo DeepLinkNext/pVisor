@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -46,9 +47,36 @@ static void *check_reclaim(void *unused) {
     return NULL;
 }
 
-int main(void) {
+static void check_discard(void) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const size_t length = 16 * 1024 * 1024;
+    const long before = free_kib();
+    volatile char *pages = mmap(NULL, length, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(pages != MAP_FAILED);
+    for (size_t off = 0; off < length; off += page)
+        pages[off] = 42;
+    assert(free_kib() <= before - 14 * 1024);
+    // No sleep or yield between small discards and the reclamation check.
+    for (size_t off = 0; off < length; off += 16 * page)
+        assert(madvise((void *)(pages + off), 16 * page, MADV_DONTNEED) == 0);
+    // The balloon can hold one 2 MiB block until the host acknowledges it.
+    assert(free_kib() >= before - 4 * 1024);
+    for (size_t off = 0; off < length; off += page)
+        assert(pages[off] == 0);
+    assert(munmap((void *)pages, length) == 0);
+}
+
+int main(int argc, char **argv) {
     cpu_set_t affinity;
-    assert(sched_getaffinity(0, sizeof(affinity), &affinity) == 0 && CPU_COUNT(&affinity) >= 2);
+    assert(sched_getaffinity(0, sizeof(affinity), &affinity) == 0);
+    if (argc == 2 && !strcmp(argv[1], "discard")) {
+        assert(CPU_COUNT(&affinity) == 1);
+        check_discard();
+        puts("RCU_DISCARD_OK");
+        return 0;
+    }
+    assert(argc == 1 && CPU_COUNT(&affinity) >= 2);
     int cpu = sched_getcpu();
     assert(cpu >= 0);
     CPU_ZERO(&affinity);

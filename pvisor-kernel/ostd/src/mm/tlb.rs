@@ -73,6 +73,11 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
         self.ops_stack.push(op, Some(drop_after_flush));
     }
 
+    /// Size the first private batch for this range, not the entire address space.
+    pub(super) fn reserve_frames(&mut self, pages: usize) {
+        self.ops_stack.tail.0.reserve(pages.min(FRAMES_PER_BATCH));
+    }
+
     /// Dispatches all the pending TLB flush requests.
     ///
     /// All previous pending requests issued by [`Self::issue_tlb_flush`] or
@@ -98,7 +103,10 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
             need_flush_on_self = true;
         }
 
-        if let Some(ipi_sender) = self.ipi_sender {
+        if let Some(ipi_sender) = self.ipi_sender
+            && !target_cpus.is_empty()
+        {
+            self.ops_stack.seal_tail();
             for cpu in target_cpus.iter() {
                 let mut flush_ops = FLUSH_OPS.get_on_cpu(cpu).lock();
                 flush_ops.push_from(&self.ops_stack);
@@ -268,7 +276,16 @@ const FLUSH_ALL_PAGES_THRESHOLD: usize = 32;
 
 // Keep each allocation within a small slab even when unmapping a large region.
 const FRAMES_PER_BATCH: usize = 128;
-type FrameBatch = Arc<Vec<Frame<dyn AnyFrameMeta>>>;
+type FrameBatch = Arc<RetiredFrames>;
+
+#[derive(Default)]
+struct RetiredFrames(Vec<Frame<dyn AnyFrameMeta>>);
+
+impl Drop for RetiredFrames {
+    fn drop(&mut self) {
+        Frame::release_batch(self.0.drain(..));
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod backlog {
@@ -303,11 +320,12 @@ pub(crate) mod backlog {
     }
 
     pub(super) fn references(frames: &LinkedList<FrameBatch>) -> usize {
-        frames.iter().map(|batch| batch.len()).sum()
+        frames.iter().map(|batch| batch.0.len()).sum()
     }
 
     struct DeferredFrames {
         _frames: LinkedList<FrameBatch>,
+        _tail: RetiredFrames,
         references: usize,
     }
 
@@ -318,16 +336,17 @@ pub(crate) mod backlog {
         }
     }
 
-    pub(super) fn defer(frames: LinkedList<FrameBatch>) {
+    pub(super) fn defer(frames: LinkedList<FrameBatch>, tail: RetiredFrames) {
         if ENABLED.load(Relaxed) {
-            let references = references(&frames);
+            let references = references(&frames) + tail.0.len();
             PENDING.fetch_add(references, Relaxed);
             drop(RcuDrop::new(DeferredFrames {
                 _frames: frames,
+                _tail: tail,
                 references,
             }));
         } else {
-            drop(RcuDrop::new(frames));
+            drop(RcuDrop::new((frames, tail)));
         }
     }
 
@@ -369,6 +388,8 @@ struct OpsStack {
     /// The elements cannot be modified after being pushed. And they must be
     /// dropped after the RCU grace period and the TLB flushes.
     frame_keeper: LinkedList<FrameBatch>,
+    // Only sealed batches are shared with remote CPUs.
+    tail: RetiredFrames,
 }
 
 impl OpsStack {
@@ -378,6 +399,7 @@ impl OpsStack {
             num_ops: 0,
             num_pages_to_flush: 0,
             frame_keeper: LinkedList::new(),
+            tail: RetiredFrames(Vec::new()),
         }
     }
 
@@ -389,27 +411,17 @@ impl OpsStack {
         self.num_pages_to_flush == u32::MAX
     }
 
+    #[inline]
     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<RcuDrop<Frame<dyn AnyFrameMeta>>>) {
         if let Some(frame) = drop_after_flush {
-            // Remote queues share sealed batches. Only append to a private tail.
-            let tail = match self.frame_keeper.back_mut().and_then(Arc::get_mut) {
-                Some(tail) if tail.len() < FRAMES_PER_BATCH => tail,
-                _ => {
-                    let capacity = if self.frame_keeper.is_empty() {
-                        4
-                    } else {
-                        FRAMES_PER_BATCH
-                    };
-                    self.frame_keeper
-                        .push_back(Arc::new(Vec::with_capacity(capacity)));
-                    Arc::get_mut(self.frame_keeper.back_mut().unwrap()).unwrap()
-                }
-            };
-            tail.reserve(1);
+            if self.tail.0.len() == FRAMES_PER_BATCH {
+                self.seal_tail();
+            }
+            self.tail.0.reserve(1);
             // SAFETY: By pushing into the `frame_keeper`, the frame will be
             // dropped after the RCU grace period.
             let (frame, panic_guard) = unsafe { RcuDrop::into_inner(frame) };
-            tail.push(frame);
+            self.tail.0.push(frame);
             panic_guard.forget();
         }
 
@@ -430,7 +442,15 @@ impl OpsStack {
         self.num_pages_to_flush += op_num_pages;
     }
 
+    fn seal_tail(&mut self) {
+        if !self.tail.0.is_empty() {
+            self.frame_keeper
+                .push_back(Arc::new(core::mem::take(&mut self.tail)));
+        }
+    }
+
     fn push_from(&mut self, other: &OpsStack) {
+        debug_assert!(other.tail.0.is_empty());
         self.frame_keeper.extend(other.frame_keeper.iter().cloned());
 
         if self.need_flush_all() {
@@ -471,14 +491,15 @@ impl OpsStack {
     }
 
     fn defer_frames(&mut self) {
-        if self.frame_keeper.is_empty() {
+        if self.frame_keeper.is_empty() && self.tail.0.is_empty() {
             return;
         }
         let frames = core::mem::take(&mut self.frame_keeper);
+        let tail = core::mem::take(&mut self.tail);
         #[cfg(target_arch = "x86_64")]
-        backlog::defer(frames);
+        backlog::defer(frames, tail);
         #[cfg(not(target_arch = "x86_64"))]
-        drop(RcuDrop::new(frames));
+        drop(RcuDrop::new((frames, tail)));
     }
 
     fn ops_iter(&self) -> impl Iterator<Item = &TlbFlushOp> {
@@ -509,12 +530,14 @@ mod test {
             let pending = Frame::rcu_from_unsized(RcuDrop::new(frame.clone()));
             local.push(TlbFlushOp::for_single(0), Some(pending));
         }
+        assert_eq!(local.tail.0.len(), 1);
+        local.seal_tail();
         remote.push_from(&local);
         assert!(local.need_flush_all() && remote.need_flush_all());
         assert_eq!(remote.frame_keeper.len(), 3);
         for (a, b) in local.frame_keeper.iter().zip(&remote.frame_keeper) {
             assert!(Arc::ptr_eq(a, b));
-            assert!(a.capacity() <= FRAMES_PER_BATCH);
+            assert!(a.0.capacity() <= FRAMES_PER_BATCH);
         }
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
@@ -523,7 +546,7 @@ mod test {
         );
         local.clear_without_flush();
         assert_eq!(
-            remote.frame_keeper.iter().map(|v| v.len()).sum::<usize>(),
+            remote.frame_keeper.iter().map(|v| v.0.len()).sum::<usize>(),
             2 * FRAMES_PER_BATCH + 1
         );
         remote.clear_without_flush();

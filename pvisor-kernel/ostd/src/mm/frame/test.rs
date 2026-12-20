@@ -69,6 +69,23 @@ mod frame {
     }
 
     #[ktest]
+    fn batch_release_preserves_live_pages_between_runs() {
+        let mut pages = FrameAllocOptions::new()
+            .alloc_segment_with(9, |_| MockFrameMeta { value: 42 })
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let middle = pages[4].clone();
+        pages[5..].reverse();
+        pages.push(middle.clone());
+        Frame::release_batch(pages.into_iter());
+        assert_eq!(middle.reference_count(), 1);
+        assert_eq!(middle.meta().value, 42);
+        let replacement = FrameAllocOptions::new().alloc_segment(4).unwrap();
+        assert!(!replacement.paddr_range().contains(&middle.paddr()));
+    }
+
+    #[ktest]
     fn frame_to_uframe() {
         let frame = FrameAllocOptions::new()
             .alloc_frame_with(MockUFrameMeta { value: 42 })
