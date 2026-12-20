@@ -19,6 +19,7 @@ use super::ExportTable;
 use super::defs::REQ_INDEX;
 #[cfg(test)]
 use super::overlay::Config as OverlayConfig;
+use super::overlay::{DirectorySource, LowerData};
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
 use super::worker::{FsWorker, OverlayRole};
@@ -63,6 +64,7 @@ fn missing_test_features(model: crate::env::fs::TestDevice) -> u64 {
         TestDevice::NoDirEof => IMAGE_DIR_EOF_FEATURE,
         TestDevice::NoReadIndex => READ_INDEX_FEATURE,
         TestDevice::NoPrivateData => PRIVATE_DATA_FEATURE,
+        TestDevice::NoDataObjects => DATA_OBJECT_FEATURE,
     }
 }
 
@@ -217,8 +219,27 @@ impl Fs {
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        if let Some(OverlaySource::Config(cfg)) = &device_config.overlay {
+            let dax = device_config.shm_size.is_some();
+            let cache = cfg.cache_plan(&profile, dax);
+            if profile.guest_cache && !profile.host_writeback && !dax {
+                let read_index = match cache.directory {
+                    DirectorySource::Live => false,
+                    DirectorySource::Immutable => true,
+                    DirectorySource::RequireLeases => {
+                        !profile.native() || cfg.stable_namespace_available()
+                    }
+                };
+                if read_index {
+                    avail_features |= READ_INDEX_FEATURE;
+                }
+                if profile.native() && cache.lower != LowerData::Disabled {
+                    avail_features |= DATA_OBJECT_FEATURE;
+                }
+            }
+        }
         if cfg!(target_os = "linux")
-            && profile.rust_native_guest
+            && profile.native()
             && device_config.shared_dir.is_some()
             && device_config.overlay.is_none()
             && device_config.shm_size.is_none()
@@ -313,7 +334,7 @@ impl Fs {
         let allow_idmap = matches!(device_config.semantics, PermissionSemantics::LinuxComplete);
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let inline_platform = profile.rust_native_guest
+        let inline_platform = profile.native()
             && device_config.fs_id == "/dev/root"
             && device_config.metadata_ttl.is_zero()
             && device_config.shared_dir.as_deref().is_some_and(|path| {
@@ -391,6 +412,8 @@ impl Fs {
                 | HANDOFF_FEATURES
                 | SMP_INLINE_FEATURES
                 | PASSTHROUGH_FEATURES
+                | READ_INDEX_FEATURE
+                | DATA_OBJECT_FEATURE
                 | NEGATIVE_ENTRY_FEATURE
                 | CHECK_MOUNTPOINT_FEATURE
                 | IMAGE_DIR_EOF_FEATURE
@@ -404,7 +427,8 @@ impl Fs {
 
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
         self.shm_region = Some(shm_region);
-        self.avail_features &= !(HANDOFF_FEATURES | PASSTHROUGH_FEATURES);
+        self.avail_features &=
+            !(HANDOFF_FEATURES | PASSTHROUGH_FEATURES | READ_INDEX_FEATURE | DATA_OBJECT_FEATURE);
     }
     pub(crate) fn set_managed(&mut self, managed: bool) {
         if let Some(cfg) = self.passthrough_cfg.as_mut() {
@@ -561,35 +585,10 @@ impl VirtioDevice for Fs {
                 .passthrough_cfg
                 .as_ref()
                 .is_some_and(|cfg| !cfg.managed);
-        // FUSE bit 41 also means io_uring. This bit advertises the protocol;
-        // the server checks directory eligibility before serving READINDEX.
-        let read_index = self.profile.guest_cache
-            && !self.profile.host_writeback
-            && self.overlay_cfg.as_ref().is_some_and(|overlay| {
-                self.profile.logical_directory_cache
-                    || matches!(
-                        overlay,
-                        OverlaySource::Config(cfg)
-                            if !cfg.lower_mutability.is_empty()
-                                && cfg.lower_mutability.iter().all(|m| {
-                                    *m == pvisor_overlay_core::LayerMutability::Immutable
-                                })
-                    )
-            })
-            && self.shm_region.is_none();
-        // This advertises the OPEN wire format, not stability of the merged namespace.
-        // OverlayFs qualifies the selected layer, descriptor and session separately.
-        let data_objects = cfg!(target_os = "linux")
-            && self.profile.rust_native_guest
-            && (self.profile.lower_data_cache || self.profile.logical_data_cache)
-            && self.profile.guest_cache
-            && !self.profile.host_writeback
-            && self.overlay_cfg.is_some()
-            && self.shm_region.is_none();
         // Only immutable_filesystem creates a read-only passthrough window.
         // Synthetic entries can have independent authorization and lifetimes.
         let immutable_lazy_open = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && self.profile.rust_native_guest
+            && self.profile.native()
             && self.profile.guest_cache
             && self.read_only
             && self.allow_idmap
@@ -603,8 +602,6 @@ impl VirtioDevice for Fs {
             self.avail_features & !SMP_INLINE_FEATURES
         };
         let features = offered
-            | if read_index { READ_INDEX_FEATURE } else { 0 }
-            | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
             | if immutable_lazy_open {
                 IMMUTABLE_LAZY_OPEN_FEATURE
             } else {
@@ -881,45 +878,58 @@ mod tests {
         #[case] offered: bool,
     ) {
         use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
-        let profile = crate::env::fs::FsProfile::parse(|key| {
-            settings
-                .iter()
-                .find_map(|(name, value)| (*name == key).then(|| (*value).into()))
-        })
-        .unwrap();
+        let profile = |native| {
+            crate::env::fs::FsProfile::parse_for_guest(native, |key| {
+                settings
+                    .iter()
+                    .find_map(|(name, value)| (*name == key).then(|| (*value).into()))
+            })
+            .unwrap()
+        };
         let semantics = PermissionSemantics::LinuxComplete;
-        let fs = Fs::new_with_profile(
-            &crate::vmm::vmm_config::fs::FsDeviceConfig {
-                fs_id: "/dev/root".into(),
-                semantics,
-                shared_dir: overlay.is_none().then(|| "/shared".into()),
-                shm_size: None,
-                read_only: false,
-                managed: false,
-                keep_file_pages: false,
-                metadata_ttl: Duration::ZERO,
-                virtual_entries: vec![],
-                overlay: overlay.map(|immutable| {
-                    OverlaySource::Config(Box::new(OverlayConfig {
-                        lower_dirs: vec!["/lower".into()],
-                        lower_mutability: vec![if immutable { Immutable } else { Mutable }],
-                        upper_dir: "/upper".into(),
-                        work_dir: None,
-                        preimage_dir: None,
-                        apply_target: None,
-                        baseline_lower: None,
-                        baseline_content_index: None,
-                        excluded_paths: vec![],
-                        access_policy: Default::default(),
-                        semantics,
-                    }))
-                }),
-            },
-            Arc::new(AtomicI32::new(0)),
-            Arc::new(profile),
-        )
-        .unwrap();
+        let cfg = crate::vmm::vmm_config::fs::FsDeviceConfig {
+            fs_id: "/dev/root".into(),
+            semantics,
+            shared_dir: overlay.is_none().then(|| "/shared".into()),
+            shm_size: None,
+            read_only: false,
+            managed: false,
+            keep_file_pages: false,
+            metadata_ttl: Duration::ZERO,
+            virtual_entries: vec![],
+            overlay: overlay.map(|immutable| {
+                OverlaySource::Config(Box::new(OverlayConfig {
+                    lower_dirs: vec!["/lower".into()],
+                    lower_mutability: vec![if immutable { Immutable } else { Mutable }],
+                    upper_dir: "/upper".into(),
+                    work_dir: None,
+                    preimage_dir: None,
+                    apply_target: None,
+                    baseline_lower: None,
+                    baseline_content_index: None,
+                    excluded_paths: vec![],
+                    access_policy: Default::default(),
+                    semantics,
+                }))
+            }),
+        };
+        let device = |profile| {
+            Fs::new_with_profile(&cfg, Arc::new(AtomicI32::new(0)), Arc::new(profile)).unwrap()
+        };
+        let fs = device(profile(false));
         assert_eq!(fs.avail_features() & READ_INDEX_FEATURE != 0, offered);
+        // A mutable lower with no registered lease cannot import a directory
+        // even if the firmware diagnostic selector was explicitly enabled.
+        let mut native = device(profile(true));
+        let expected = offered && overlay == Some(true);
+        assert_eq!(native.avail_features() & READ_INDEX_FEATURE != 0, expected);
+        let snapshot = device(profile(true).for_session(true, Some(1)));
+        assert_eq!(snapshot.avail_features() & DATA_OBJECT_FEATURE, 0);
+        native.restore_transport(1, 0).unwrap();
+        assert_eq!(
+            native.avail_features() & (READ_INDEX_FEATURE | DATA_OBJECT_FEATURE),
+            0
+        );
     }
 
     #[test]

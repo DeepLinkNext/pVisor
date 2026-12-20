@@ -150,6 +150,134 @@ pub struct Config {
     pub semantics: passthrough::PermissionSemantics,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LowerData {
+    Disabled,
+    Physical,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectorySource {
+    Live,
+    Immutable,
+    RequireLeases,
+}
+
+// Transport offers describe what the server can try, not authorization to
+// serve a cached name or byte. The owner still verifies leases and each OPEN.
+pub(super) struct OverlayCache {
+    pub directory: DirectorySource,
+    pub names: bool,
+    pub lower: LowerData,
+    pub root_data: bool,
+    pub readonly_flush: bool,
+    pub negative_entries: bool,
+}
+
+impl Config {
+    fn unjournaled(&self) -> bool {
+        self.preimage_dir.is_none() && self.apply_target.is_none() && self.baseline_lower.is_none()
+    }
+
+    // Probe only during device construction. At activation the filesystem
+    // must still acquire and retain the leases before serving any directory.
+    pub(super) fn stable_namespace_available(&self) -> bool {
+        !self.lower_dirs.is_empty()
+            && self.lower_dirs.len() == self.lower_mutability.len()
+            && self
+                .lower_dirs
+                .iter()
+                .zip(&self.lower_mutability)
+                .all(|(root, kind)| {
+                    *kind == pvisor_overlay_core::LayerMutability::Immutable
+                        || backend::stable_namespace(Path::new(root))
+                            .is_ok_and(|lease| lease.is_some())
+                })
+    }
+
+    fn physical_lowers_immutable(&self) -> bool {
+        !self.lower_dirs.is_empty()
+            && self.lower_mutability.len() == self.lower_dirs.len()
+            && self
+                .lower_mutability
+                .iter()
+                .all(|m| *m == pvisor_overlay_core::LayerMutability::Immutable)
+    }
+
+    pub(super) fn cache_plan(
+        &self,
+        profile: &crate::env::fs::FsProfile,
+        dax: bool,
+    ) -> OverlayCache {
+        use crate::env::fs::CachePolicy;
+        let immutable = self.physical_lowers_immutable();
+        let directory = if immutable {
+            DirectorySource::Immutable
+        } else {
+            DirectorySource::Live
+        };
+        match profile.cache {
+            CachePolicy::Firmware {
+                root_data,
+                physical_data,
+                logical_data,
+                directory_names,
+                logical_directory,
+                readonly_flush,
+            } => OverlayCache {
+                directory: if logical_directory {
+                    DirectorySource::RequireLeases
+                } else {
+                    directory
+                },
+                names: directory_names && immutable,
+                lower: if logical_data {
+                    LowerData::Verified
+                } else if physical_data {
+                    LowerData::Physical
+                } else {
+                    LowerData::Disabled
+                },
+                root_data,
+                readonly_flush,
+                negative_entries: profile.negative_entry_cache,
+            },
+            CachePolicy::Native | CachePolicy::NativeSnapshot => {
+                let fresh = profile.cache == CachePolicy::Native;
+                let eligible = cfg!(target_os = "linux")
+                    && fresh
+                    && profile.guest_cache
+                    && !dax
+                    && !profile.host_writeback
+                    && profile.writeback.as_deref().is_none_or(|v| v == "0")
+                    && self.semantics == passthrough::PermissionSemantics::LinuxComplete;
+                let lease_directory = eligible
+                    && !immutable
+                    && !self.lower_mutability.is_empty()
+                    && self.lower_mutability.len() == self.lower_dirs.len()
+                    && self.unjournaled();
+                OverlayCache {
+                    directory: if lease_directory {
+                        DirectorySource::RequireLeases
+                    } else {
+                        directory
+                    },
+                    names: eligible && immutable,
+                    lower: if eligible {
+                        LowerData::Verified
+                    } else {
+                        LowerData::Disabled
+                    },
+                    root_data: true,
+                    readonly_flush: false,
+                    negative_entries: fresh && profile.negative_entry_cache,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     any(target_os = "macos", target_os = "linux"),
@@ -2744,7 +2872,8 @@ impl OverlayFs {
     pub(super) fn configure_directory_names_cache(&mut self, requested: bool) {
         // Unlike a read-only mount, this promise includes physical ancestors
         // and aliases. Mutable/lazy projections never qualify.
-        self.directory_names_cache_enabled = requested && self.physical_lowers_immutable();
+        self.directory_names_cache_enabled =
+            requested && self.snapshot_config.physical_lowers_immutable();
         self.profile.add(
             "directory_names_cache_enabled",
             u64::from(self.directory_names_cache_enabled),
@@ -2771,10 +2900,7 @@ impl OverlayFs {
         let mut leases = HashMap::new();
         // Local OPEN must not bypass a live target's first-read observation.
         // First version covers image/rootfs views with no apply journal only.
-        let mut eligible = requested
-            && self.snapshot_config.preimage_dir.is_none()
-            && self.snapshot_config.apply_target.is_none()
-            && self.snapshot_config.baseline_lower.is_none();
+        let mut eligible = requested && self.snapshot_config.unjournaled();
         if eligible {
             for (index, root) in self.roots.iter().skip(1).enumerate() {
                 if self.snapshot_config.lower_mutability.get(index)
@@ -2803,15 +2929,6 @@ impl OverlayFs {
             u64::from(self.logical_directory_cache_enabled),
         );
         Ok(())
-    }
-
-    fn physical_lowers_immutable(&self) -> bool {
-        !self.snapshot_config.lower_mutability.is_empty()
-            && self
-                .snapshot_config
-                .lower_mutability
-                .iter()
-                .all(|m| *m == pvisor_overlay_core::LayerMutability::Immutable)
     }
 
     pub(super) fn configure_logical_data_cache(&mut self, requested: bool, per_layer: bool) {
@@ -3867,7 +3984,7 @@ impl FileSystem for OverlayFs {
     }
 
     fn supports_directory_image(&self) -> bool {
-        self.physical_lowers_immutable() || self.logical_directory_cache_enabled
+        self.snapshot_config.physical_lowers_immutable() || self.logical_directory_cache_enabled
     }
 
     fn capture_state(&self) -> io::Result<super::snapshot::FsSnapshot> {
@@ -8447,6 +8564,49 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::immutable(false, false, None, true)]
+    #[case::snapshot(true, false, None, false)]
+    #[case::dax(false, true, None, false)]
+    #[case::guest_off(false, false, Some((crate::env::fs::GUEST_CACHE, "0")), false)]
+    #[case::host_writeback(false, false, Some((crate::env::fs::HOST_WRITEBACK, "1")), false)]
+    #[case::guest_writeback(false, false, Some((crate::env::fs::WRITEBACK, "1")), false)]
+    fn native_overlay_cache_contract(
+        #[case] snapshot: bool,
+        #[case] dax: bool,
+        #[case] setting: Option<(&str, &str)>,
+        #[case] enabled: bool,
+    ) {
+        use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
+        let profile = crate::env::fs::FsProfile::parse_for_guest(true, |key| {
+            setting
+                .filter(|(name, _)| *name == key)
+                .map(|(_, value)| value.into())
+        })
+        .unwrap()
+        .for_session(snapshot, Some(1));
+        let mut cfg = parent_cache_config(Path::new("/fixture"));
+        cfg.lower_mutability = vec![Immutable];
+        let cache = cfg.cache_plan(&profile, dax);
+        assert_eq!(cache.names, enabled);
+        assert_eq!(cache.lower == LowerData::Verified, enabled);
+        assert!(!cache.negative_entries && !cache.readonly_flush);
+        cfg.lower_dirs.push("/fixture/live".into());
+        assert_eq!(
+            cfg.cache_plan(&profile, dax).directory,
+            DirectorySource::Live
+        );
+        cfg.lower_mutability.push(Mutable);
+        let mixed = cfg.cache_plan(&profile, dax);
+        assert!(!mixed.names);
+        assert_eq!(mixed.directory == DirectorySource::RequireLeases, enabled);
+        cfg.preimage_dir = Some("/fixture/journal".into());
+        let journal = cfg.cache_plan(&profile, dax);
+        assert_eq!(journal.directory, DirectorySource::Live);
+        assert_eq!(journal.lower, mixed.lower);
+    }
+
     #[test]
     fn directory_images_require_every_physical_lower_to_be_immutable() {
         use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
@@ -10300,7 +10460,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("lower")).unwrap();
         let mut fs = parent_cache_fixture(temp.path());
-        if fs.physical_lowers_immutable() {
+        if fs.snapshot_config.physical_lowers_immutable() {
             fs.configure_directory_names_cache(true);
         }
         fs.init(FsOptions::empty()).unwrap();
@@ -13414,6 +13574,15 @@ mod tests {
             }
             config.lower_mutability =
                 vec![pvisor_overlay_core::LayerMutability::Mutable; config.lower_dirs.len()];
+            #[cfg(target_os = "linux")]
+            {
+                let profile = crate::env::fs::FsProfile::parse_for_guest(true, |_| None).unwrap();
+                let plan = config.cache_plan(&profile, false);
+                assert_eq!(plan.directory == DirectorySource::RequireLeases, !per_layer);
+                assert_eq!(plan.lower, LowerData::Verified);
+                assert!(!plan.names);
+                assert_eq!(config.stable_namespace_available(), stable && !per_layer);
+            }
             // The same read-only attachment can serve an external volume or the root image.
             {
                 use crate::devices::virtio::{Fs, VirtioDevice};
@@ -13445,7 +13614,7 @@ mod tests {
             fs.configure_logical_directory_cache(!per_layer, false)
                 .unwrap();
             assert_eq!(fs.supports_directory_image(), stable && !per_layer);
-            assert!(!fs.physical_lowers_immutable());
+            assert!(!fs.snapshot_config.physical_lowers_immutable());
             fs.configure_directory_names_cache(true);
             assert!(
                 !fs.directory_names_cache_enabled,

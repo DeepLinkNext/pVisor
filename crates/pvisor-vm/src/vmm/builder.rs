@@ -2350,22 +2350,9 @@ fn attach_fs_devices(
     if resources.fs.is_empty() {
         return Ok(());
     }
-    let mut profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
-        .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?;
-    // Keep Linux and snapshot transport offers unchanged.
-    if !resources.rust_native_kernel
-        || (resources.snapshot_profile && resources.vm_config().vcpu_count != Some(1))
-    {
-        profile.queue_handoff = crate::env::fs::QueueHandoff::Off;
-    }
-    // Branch restore cannot carry host-local cache entries across runners.
-    if resources.rust_native_kernel && resources.snapshot_profile {
-        profile.lower_data_cache = false;
-        profile.logical_data_cache = false;
-        profile.logical_directory_cache = false;
-        profile.negative_entry_cache = false;
-        profile.readonly_flush_elision = false;
-    }
+    let profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
+        .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?
+        .for_session(resources.snapshot_profile, resources.vm_config().vcpu_count);
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {
         let fs = Arc::new(Mutex::new(

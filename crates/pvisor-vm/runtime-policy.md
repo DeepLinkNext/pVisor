@@ -33,6 +33,33 @@ features. This is not a production override. The hardware tests check actual
 negotiation or request counts; the THP control disables THP only in the
 VM process, not globally. Historical reports describe their original runners.
 
+## Native boot and cache policy
+
+`NativePolicy` resolves timer, syscall and reclaim decisions once before
+root staging. The kernel ABI is unchanged. Replace `PVISOR_DIAG_NATIVE_TICKLESS=0`
+with `PVISOR_DIAG_NATIVE_TIMER=periodic`, wall-only diagnostics with `deadline`,
+and explicit tickless with `auto`. Replace `PVISOR_DIAG_WAL_RECLAIM=off` with
+`PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=anonymous`. The old variables are ignored.
+Unknown timer modes and unknown x86 KVM reporting modes fail startup.
+
+For RNGK, `VM_CACHE_EXPERIMENT` and the `VM_FS_` selectors `LOWER_DATA_CACHE`,
+`LOGICAL_DATA_CACHE`, `DIRECTORY_NAMES_CACHE`, `LOGICAL_DIRECTORY_CACHE` and
+`READONLY_FLUSH_ELISION` (all prefixed `PVISOR_`) are ignored. Linux firmware
+keeps those independent controls for its existing A/B protocols.
+
+| RNGK attachment | Admission and fallback |
+|---|---|
+| Fresh LinuxComplete overlay on Linux | Guest cache, no DAX and no writeback: try a data receipt per OPEN. Only an immutable physical lower or a pinned provider can supply one. A journal still observes OPEN. |
+| All physical lowers immutable | READINDEX under its existing transport conditions. Eligible fresh owners also retain one bounded directory inventory, not attributes or permissions. |
+| Explicit mixed or mutable stack | Logical READINDEX additionally requires no journal, target or baseline and a stable exact-root lease on every non-immutable layer. The device probes at construction; the server must acquire leases again. Otherwise use ordinary lookup. |
+| Native branch snapshot | No logical leases, inventory, data-object sessions or negative replies. Restore cannot invent source offers. |
+| Upper absence or negative lookup | Separate owner promises remain mandatory. Guest cache alone cannot grant either. |
+
+`PVISOR_TEST_FS_DEVICE=no-data-objects` with `test_utils` withholds the
+data-object transport bit; `immutable_lower.py` verifies negotiation and actual
+reopen traffic. `wall_deadline.c`, `vdso_redirect.c` and `free_report.py`
+check guest-visible effects separately from timing.
+
 ## Remaining inputs
 
 Defaults below are for unset variables. Names in each table omit the indicated
@@ -42,16 +69,13 @@ setting as a boolean. See [the filesystem parser](src/env.rs) and
 
 | `PVISOR_` suffix | Default | Scope |
 |---|---|---|
-| `DIAG_NATIVE_TICKLESS` | on | Single vCPU: execution clock; SMP: deadline timers with sampled accounting. |
-| `DIAG_NATIVE_WALL_DEADLINE` | follows tickless | `1` alone selects wall-only. Explicit tickless `1` takes precedence. |
-| `RNGK_VDSO_REDIRECT` | one vCPU only | SMP opt-in keeps full syscall entry. |
-| `DIAG_NATIVE_FREE_PAGE_REPORTING` | on | Guest balloon reports; not a guarantee of host reclamation. |
+| `DIAG_NATIVE_TIMER` | `auto` | Execution clock on one vCPU, deadline with sampled accounting on SMP. `periodic` and `deadline` are controls. |
+| `RNGK_VDSO_REDIRECT` | one vCPU only | `0` opts out. `1` cannot force SMP redirection. |
+| `DIAG_NATIVE_FREE_PAGE_REPORTING` | `1` | `0` disables reports; `anonymous` excludes file-backed WAL reclaim. `1` permits eligible WAL sources, not restored runners. |
 | `MEMORY_FILE_HINTS` | on | Eligible cold RAM pager only. |
-| `DIAG_WAL_RECLAIM` | on | Eligible WAL fork source; `off` disables. |
 | `REQUIRE_ROOT_WAL` | off | Require WAL admission, not a performance hint. |
 | `WAL_SYNC` | volume barrier | `tree` is an experimental narrower sync policy for eligible roots. |
 | `DIAG_NATIVE_DIRECT_INET`, `DIAG_NATIVE_DIRECT_RING` | unset | Private route and shared ring fixtures, not general network acceleration. |
-| `VM_CACHE_EXPERIMENT` | `root-data` | Root data cache; `off` for control. |
 | `VM_GUEST_CACHE` | on | Prerequisite for several device capabilities; not a freshness contract. |
 | `EXPERIMENTAL_IMAGE_ZSTD` | off | Executor: `1` or `pages` selects local image frame generation. |
 | `IMAGE_BLOB_TARGET_MIB` | pool format | Executor: 32 or 64 MiB; must match an initialized pool. |
@@ -63,12 +87,9 @@ setting as a boolean. See [the filesystem parser](src/env.rs) and
 | `QUEUE_HANDOFF` | `1` | Eligible passthrough queues only; `auto` adapts and `0` disables. |
 | `ADAPTIVE_METADATA` | off | LOOKUP routing experiment. |
 | `DIRECTORY_CACHE_CAPACITY` | 256 | 1–4096 entries. |
-| `LOWER_DATA_CACHE` | on for Linux RNGK | Immutable lower eligibility and session checks still apply. |
-| `LOGICAL_DATA_CACHE` | follows lower data cache on Linux RNGK | Qualified logical lower data. |
 | `REUSE_LAZY_NODES`, `STREAM_LAZY_READS`, `DIRECT_LAZY_COPY` | off | [Executor](../pvisor/src/env.rs) direct-image experiments, not virtio-fs transport flags. |
-| `DIRECTORY_NAMES_CACHE`, `LOGICAL_DIRECTORY_CACHE` | off | Separate physical and logical directory experiments. |
 | `NEGATIVE_ENTRY_CACHE`, `EXCLUSIVE_UPPER_ABSENCE_CACHE` | off | Negative lookup and exclusive upper experiments. |
-| `READONLY_FLUSH_ELISION`, `SHARED_OPEN_QUALIFICATION`, `PREPARED_COPY_UP` | off | Descriptor lifetime and copy-up experiments. |
+| `SHARED_OPEN_QUALIFICATION`, `PREPARED_COPY_UP` | off | Descriptor lifetime and copy-up experiments. |
 | `WRITEBACK`, `HOST_WRITEBACK` | off on new sessions | Mutually exclusive write policies. Preserve snapshot negotiation. |
 | `HOST_WRITEBACK_CONFIG` | built-in limits | Strict JSON; only relevant to host buffering. |
 | `OBJECT_READ_BARRIERS` | off | Host writeback read ordering experiment. |

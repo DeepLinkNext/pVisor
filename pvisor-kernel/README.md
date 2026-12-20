@@ -590,9 +590,10 @@ The [directory-cache
 comparison](../benchmark/evidence/native-guest-wide-directory.md) separates
 first traversal from repeated scans of a working set larger than the cache.
 
-On staged OverlayFS with explicitly immutable lowers and a guest-exclusive
-upper, virtio-fs can import positive entries with the Linux firmware's
-`READINDEX` protocol when DAX and host writeback are off.
+With explicitly immutable lowers and a guest-exclusive upper, virtio-fs can
+import positive entries with `READINDEX` when DAX and host writeback are off.
+Fresh Linux-hosted overlays can also qualify through [stable namespace
+leases](../crates/pvisor-vm/runtime-policy.md#native-boot-and-cache-policy).
 Four distinct successful host lookups in a directory
 admit a 16 KiB page. A hit and at least three quarters consumption can admit
 one continuation of up to 512 KiB. Each mount retains at most one such image.
@@ -664,8 +665,8 @@ objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
 Empty caches and objects larger than the budget in resident bytes are not
 retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or
-total VM memory. `PVISOR_VM_FS_LOWER_DATA_CACHE=0` disables the automatic
-data policy. Plain mutable passthrough and unqualified bind mounts are unchanged.
+total VM memory. `PVISOR_VM_GUEST_CACHE=0` disables the guest data protocol.
+Plain mutable passthrough and unqualified bind mounts are unchanged.
 
 ### Wall-clock deadline diagnostic
 
