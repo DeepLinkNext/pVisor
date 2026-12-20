@@ -9,12 +9,8 @@ pub(crate) mod fs {
     use crate::devices::virtio::fs::write_buffer::WriteBufferOptions;
 
     pub(crate) const WORKERS: &str = "PVISOR_VM_FS_WORKERS";
-    pub(crate) const INLINE_METADATA: &str = "PVISOR_VM_FS_INLINE_METADATA";
-    pub(crate) const IRQ_READ_ACK: &str = "PVISOR_VM_FS_IRQ_READ_ACK";
     pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
-    pub(crate) const RNGK_READINDEX: &str = "PVISOR_VM_FS_RNGK_READINDEX";
-    pub(crate) const IMAGE_BATCH_READ: &str = "PVISOR_VM_FS_IMAGE_BATCH_READ";
-    pub(crate) const IMAGE_DIR_EOF: &str = "PVISOR_VM_FS_IMAGE_DIR_EOF";
+    pub(crate) const ADAPTIVE_METADATA: &str = "PVISOR_VM_FS_ADAPTIVE_METADATA";
     pub(crate) const CACHE_EXPERIMENT: &str = "PVISOR_VM_CACHE_EXPERIMENT";
     pub(crate) const GUEST_CACHE: &str = "PVISOR_VM_GUEST_CACHE";
     pub(crate) const HOST_WRITEBACK: &str = "PVISOR_VM_FS_HOST_WRITEBACK";
@@ -56,36 +52,72 @@ pub(crate) mod fs {
         }
     }
 
+    #[cfg(feature = "test_utils")]
+    #[derive(Clone, Copy)]
+    pub(crate) enum TestDevice {
+        Current,
+        StandardIrq,
+        WorkerOnly,
+        NoBatch,
+        NoDirEof,
+        NoReadIndex,
+        NoPrivateData,
+        NoDataObjects,
+    }
+
+    // Firmware experiments have their own frozen A/B protocols. RNGK derives
+    // the corresponding choices from the attachment instead.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CachePolicy {
+        Native,
+        NativeSnapshot,
+        Firmware {
+            root_data: bool,
+            physical_data: bool,
+            logical_data: bool,
+            directory_names: bool,
+            logical_directory: bool,
+            readonly_flush: bool,
+        },
+    }
+
     /// Captured once before publishing any device. Shared-open errors are deferred
     /// until overlay construction; other backends do not consume that setting.
     pub(crate) struct FsProfile {
-        pub(crate) rust_native_guest: bool,
+        #[cfg(feature = "test_utils")]
+        pub(crate) test_device: TestDevice,
+        pub(crate) cache: CachePolicy,
+        pub(crate) trace_root: bool,
         pub(crate) workers: usize,
-        pub(crate) inline_metadata: bool,
-        pub(crate) irq_read_ack: bool,
         pub(crate) queue_handoff: QueueHandoff,
-        pub(crate) rngk_readindex: bool,
-        pub(crate) image_batch_read: bool,
-        pub(crate) image_dir_eof: bool,
-        pub(crate) root_data_cache: bool,
+        pub(crate) adaptive_metadata: bool,
         pub(crate) guest_cache: bool,
         pub(crate) host_writeback: bool,
         pub(crate) host_writeback_config: HostWritebackConfig,
         pub(crate) directory_cache_capacity: usize,
         pub(crate) exclusive_upper_absence_cache: bool,
-        pub(crate) readonly_flush_elision: bool,
-        pub(crate) lower_data_cache: bool,
         pub(crate) negative_entry_cache: bool,
-        pub(crate) directory_names_cache: bool,
         pub(crate) prepared_copy_up: bool,
         pub(crate) object_read_barriers: bool,
-        pub(crate) logical_directory_cache: bool,
-        pub(crate) logical_data_cache: bool,
         pub(crate) writeback: Option<String>,
         pub(crate) shared_open: io::Result<bool>,
     }
 
     impl FsProfile {
+        pub(crate) fn native(&self) -> bool {
+            !matches!(self.cache, CachePolicy::Firmware { .. })
+        }
+
+        pub(crate) fn for_session(mut self, snapshot: bool, vcpus: Option<u8>) -> Self {
+            if !self.native() || (snapshot && vcpus != Some(1)) {
+                self.queue_handoff = QueueHandoff::Off;
+            }
+            if snapshot && self.native() {
+                self.cache = CachePolicy::NativeSnapshot;
+            }
+            self
+        }
+
         pub(crate) fn from_env(rust_native_guest: bool) -> io::Result<Self> {
             Self::parse_for_guest(rust_native_guest, |key| std::env::var_os(key))
         }
@@ -106,36 +138,73 @@ pub(crate) mod fs {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|v| (1..=8).contains(v))
                 .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get().min(4)));
-            let cache_setting = get(CACHE_EXPERIMENT)
-                .map(|v| {
-                    v.into_string().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("{CACHE_EXPERIMENT} must be UTF-8"),
-                        )
+            let cache = if rust_native_guest {
+                CachePolicy::Native
+            } else {
+                let root = get(CACHE_EXPERIMENT)
+                    .map(|v| {
+                        v.into_string().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("{CACHE_EXPERIMENT} must be UTF-8"),
+                            )
+                        })
                     })
-                })
-                .transpose()?;
-            let native_data_default = rust_native_guest && cfg!(target_os = "linux");
-            let lower_data_cache = boolean(
-                get(LOWER_DATA_CACHE).as_deref(),
-                LOWER_DATA_CACHE,
-                native_data_default,
-            )?;
+                    .transpose()?;
+                CachePolicy::Firmware {
+                    root_data: root_data_cache_enabled("/dev/root", root.as_deref())?,
+                    physical_data: boolean(
+                        get(LOWER_DATA_CACHE).as_deref(),
+                        LOWER_DATA_CACHE,
+                        false,
+                    )?,
+                    logical_data: boolean(
+                        get(LOGICAL_DATA_CACHE).as_deref(),
+                        LOGICAL_DATA_CACHE,
+                        false,
+                    )?,
+                    directory_names: directory_names_cache_enabled(
+                        get(DIRECTORY_NAMES_CACHE).as_deref(),
+                    )?,
+                    logical_directory: logical_directory_cache_enabled(
+                        get(LOGICAL_DIRECTORY_CACHE).as_deref(),
+                    )?,
+                    readonly_flush: readonly_flush_elision_enabled(
+                        get(READONLY_FLUSH_ELISION).as_deref(),
+                    )?,
+                }
+            };
             Ok(Self {
-                rust_native_guest,
+                #[cfg(feature = "test_utils")]
+                test_device: match get("PVISOR_TEST_FS_DEVICE")
+                    .as_deref()
+                    .map(OsStrExt::as_bytes)
+                {
+                    None => TestDevice::Current,
+                    Some(b"standard-irq") => TestDevice::StandardIrq,
+                    Some(b"worker-only") => TestDevice::WorkerOnly,
+                    Some(b"no-batch") => TestDevice::NoBatch,
+                    Some(b"no-dir-eof") => TestDevice::NoDirEof,
+                    Some(b"no-readindex") => TestDevice::NoReadIndex,
+                    Some(b"no-private-data") => TestDevice::NoPrivateData,
+                    Some(b"no-data-objects") => TestDevice::NoDataObjects,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown PVISOR_TEST_FS_DEVICE",
+                        ));
+                    }
+                },
+                cache,
+                trace_root: rust_native_guest
+                    && get("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1"),
                 workers,
-                inline_metadata: boolean(get(INLINE_METADATA).as_deref(), INLINE_METADATA, true)?,
-                irq_read_ack: boolean(get(IRQ_READ_ACK).as_deref(), IRQ_READ_ACK, true)?,
                 queue_handoff: QueueHandoff::parse(get(QUEUE_HANDOFF).as_deref())?,
-                rngk_readindex: boolean(get(RNGK_READINDEX).as_deref(), RNGK_READINDEX, true)?,
-                image_batch_read: boolean(
-                    get(IMAGE_BATCH_READ).as_deref(),
-                    IMAGE_BATCH_READ,
-                    true,
+                adaptive_metadata: boolean(
+                    get(ADAPTIVE_METADATA).as_deref(),
+                    ADAPTIVE_METADATA,
+                    false,
                 )?,
-                image_dir_eof: boolean(get(IMAGE_DIR_EOF).as_deref(), IMAGE_DIR_EOF, true)?,
-                root_data_cache: root_data_cache_enabled("/dev/root", cache_setting.as_deref())?,
                 guest_cache: guest_cache_enabled(get(GUEST_CACHE).as_deref())?,
                 host_writeback: host_writeback_enabled(get(HOST_WRITEBACK).as_deref())?,
                 host_writeback_config: host_writeback_config(
@@ -147,27 +216,12 @@ pub(crate) mod fs {
                 exclusive_upper_absence_cache: exclusive_upper_absence_cache_enabled(
                     get(EXCLUSIVE_UPPER_ABSENCE_CACHE).as_deref(),
                 )?,
-                readonly_flush_elision: readonly_flush_elision_enabled(
-                    get(READONLY_FLUSH_ELISION).as_deref(),
-                )?,
-                lower_data_cache,
                 negative_entry_cache: negative_entry_cache_enabled(
                     get(NEGATIVE_ENTRY_CACHE).as_deref(),
-                )?,
-                directory_names_cache: directory_names_cache_enabled(
-                    get(DIRECTORY_NAMES_CACHE).as_deref(),
                 )?,
                 prepared_copy_up: prepared_copy_up_enabled(get(PREPARED_COPY_UP).as_deref())?,
                 object_read_barriers: object_read_barriers_enabled(
                     get(OBJECT_READ_BARRIERS).as_deref(),
-                )?,
-                logical_directory_cache: logical_directory_cache_enabled(
-                    get(LOGICAL_DIRECTORY_CACHE).as_deref(),
-                )?,
-                logical_data_cache: boolean(
-                    get(LOGICAL_DATA_CACHE).as_deref(),
-                    LOGICAL_DATA_CACHE,
-                    native_data_default && lower_data_cache,
                 )?,
                 // Preserve env::var(...).ok(): non-Unicode is unset, all other
                 // strings (including empty/invalid) remain the explicit third state.
@@ -327,5 +381,60 @@ pub(crate) mod fs {
                     ),
                 )
             })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[rstest::rstest]
+        #[case::fresh(false, 4, CachePolicy::Native, QueueHandoff::Forced)]
+        #[case::single_snapshot(true, 1, CachePolicy::NativeSnapshot, QueueHandoff::Forced)]
+        #[case::smp_snapshot(true, 2, CachePolicy::NativeSnapshot, QueueHandoff::Off)]
+        fn native_cache_selection_is_not_a_flag_matrix(
+            #[case] snapshot: bool,
+            #[case] cpus: u8,
+            #[case] cache: CachePolicy,
+            #[case] handoff: QueueHandoff,
+        ) {
+            let profile = FsProfile::parse_for_guest(true, |key| {
+                assert!(!matches!(
+                    key,
+                    CACHE_EXPERIMENT
+                        | LOWER_DATA_CACHE
+                        | LOGICAL_DATA_CACHE
+                        | DIRECTORY_NAMES_CACHE
+                        | LOGICAL_DIRECTORY_CACHE
+                        | READONLY_FLUSH_ELISION
+                ));
+                None
+            })
+            .unwrap()
+            .for_session(snapshot, Some(cpus));
+            assert_eq!(profile.cache, cache);
+            assert_eq!(profile.queue_handoff, handoff);
+            assert!(!profile.negative_entry_cache && !profile.exclusive_upper_absence_cache);
+        }
+
+        #[rstest::rstest]
+        #[case::linux(false)]
+        #[case::native(true)]
+        fn negotiated_features_are_not_environment_inputs(#[case] native: bool) {
+            let retired = [
+                "PVISOR_VM_FS_INLINE_METADATA",
+                "PVISOR_VM_FS_IRQ_READ_ACK",
+                "PVISOR_VM_FS_PRIVATE_DATA",
+                "PVISOR_VM_FS_RNGK_READINDEX",
+                "PVISOR_VM_FS_IMAGE_BATCH_READ",
+                "PVISOR_VM_FS_IMAGE_DIR_EOF",
+            ];
+            FsProfile::parse_for_guest(native, |key| {
+                assert!(!retired.contains(&key), "unexpected selector: {key}");
+                #[cfg(not(feature = "test_utils"))]
+                assert_ne!(key, "PVISOR_TEST_FS_DEVICE");
+                None
+            })
+            .unwrap();
+        }
     }
 }

@@ -21,7 +21,7 @@ use crate::{
         posix_thread::{ThreadName, thread_local::SuppUserContext},
         signal::{sig_mask::AtomicSigMask, sig_queues::SigQueues},
     },
-    sched::{Nice, SchedPolicy},
+    sched::SchedPolicy,
     thread::{Thread, Tid, task},
     time::{TimerManager, clocks::ProfClock},
     vm::vmar::VmarHandle,
@@ -74,7 +74,7 @@ impl PosixThreadBuilder {
             sig_mask: AtomicSigMask::new_empty(),
             sig_queues: SigQueues::new(),
             cpu_affinity: None,
-            sched_policy: SchedPolicy::Fair(Nice::default()),
+            sched_policy: SchedPolicy::default(),
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
@@ -109,6 +109,11 @@ impl PosixThreadBuilder {
 
     pub(crate) fn sig_mask(mut self, sig_mask: AtomicSigMask) -> Self {
         self.sig_mask = sig_mask;
+        self
+    }
+
+    pub(crate) fn sched_policy(mut self, policy: SchedPolicy) -> Self {
+        self.sched_policy = policy;
         self
     }
 

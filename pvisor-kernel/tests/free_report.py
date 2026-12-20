@@ -1,6 +1,7 @@
 """Exercise the Rust native balloon report on Linux x86_64/KVM."""
 
 import argparse
+import ctypes
 import os
 import selectors
 import shutil
@@ -19,17 +20,23 @@ def read_memory(pid):
     return fields
 
 
+def disable_thp():
+    # PR_SET_THP_DISABLE applies only to the child and survives exec.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    if prctl(41, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE")
+
+
 def run(runner, guest, cpus, thp, reporting):
-    env = dict(
-        os.environ,
-        PVISOR_GUEST_KERNEL="rust-native",
-        PVISOR_DIAG_NATIVE_THP=str(thp),
-    )
+    env = dict(os.environ, PVISOR_GUEST_KERNEL="rust-native")
     env.pop("PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING", None)
     if not reporting:
         env["PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING"] = "0"
     with tempfile.TemporaryDirectory(prefix="pvisor-free-report-") as directory:
         root = Path(directory)
+        (root / "etc").mkdir()
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
         shutil.copy2(guest, root / "probe")
         cmd = [
             runner,
@@ -46,7 +53,12 @@ def run(runner, guest, cpus, thp, reporting):
         with (
             (root / "runner.log").open("w+b") as log,
             subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                env=env,
+                preexec_fn=None if thp else disable_thp,
             ) as proc,
         ):
             samples = {}
@@ -67,7 +79,10 @@ def run(runner, guest, cpus, thp, reporting):
                             raise RuntimeError(f"expected {marker!r}, got {line!r}")
                         if marker == b"RELEASED\n":
                             time.sleep(0.3)
-                        samples[marker.strip().decode()] = read_memory(proc.pid)
+                        sample = read_memory(proc.pid)
+                        if not thp and sample["AnonHugePages"]:
+                            raise RuntimeError("THP-disabled control has anonymous huge pages")
+                        samples[marker.strip().decode()] = sample
                         proc.stdin.write(b"!")
                         proc.stdin.flush()
                 if (code := proc.wait(timeout=10)) != 0:

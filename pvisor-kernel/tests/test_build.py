@@ -119,6 +119,7 @@ class SourceTests(unittest.TestCase):
                     lock.parent.mkdir(parents=True, exist_ok=True)
                     lock.write_text("fixture dependency lock")
 
+            redirect = resources.enter_context(mock.patch.object(build, "build_redirect"))
             commands = resources.enter_context(
                 mock.patch.object(build.subprocess, "run", side_effect=run)
             )
@@ -145,6 +146,8 @@ class SourceTests(unittest.TestCase):
                 json.loads((directory / "kernel.json").read_text())["root_stage_wal"], 42
             )
             self.assertEqual(commands.call_count, 3)
+            redirect.assert_called_once()
+            self.assertEqual(redirect.call_args.args[1]["RUSTC"], str(nightly_bin / "rustc"))
 
     def test_sources_are_local_and_driver_profile_is_trimmed(self):
         for name in ("kernel", "ostd", "osdk", "vdso"):
@@ -188,6 +191,7 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(all("target" not in path.relative_to(build.HERE).parts for path in files))
         self.assertIn(build.HERE / "kernel/core/src/fs/fs_impls/virtiofs/pvisor_ioctl.rs", files)
         self.assertIn(build.HERE / "vdso/vdso_x86_64.so", files)
+        self.assertIn(build.HERE / "vdso/redirect_x86.rs", files)
         self.assertIn(build.HERE / "vdso/vdso_aarch64.so", files)
         self.assertIn(build.HERE / "ostd/src/arch/arm/boot/bsp_boot.S", files)
         self.assertIn(build.HERE / "kernel/core/src/arch/arm/signal.rs", files)

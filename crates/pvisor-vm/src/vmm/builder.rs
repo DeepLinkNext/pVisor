@@ -1172,7 +1172,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
                 && vm_resources.snapshot_profile
                 && vm_resources.root_wal.is_some()
                 && vm_resources.machine_restore.is_none()
-                && std::env::var("PVISOR_DIAG_WAL_RECLAIM").as_deref() != Ok("off")
+                && vm_resources.reclaim == crate::vmm::resources::ReclaimPolicy::AllowWalSource
             {
                 vm_resources.ram_backing.clone()
             } else {
@@ -1921,11 +1921,7 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
             target_arch = "x86_64",
             not(any(feature = "tee", feature = "aws-nitro"))
         ))]
-        let thp_memory = if vm_resources.rust_native_kernel
-            && firmware_data.is_none()
-            && std::env::var_os("PVISOR_DIAG_NATIVE_THP").as_deref()
-                != Some(std::ffi::OsStr::new("0"))
-        {
+        let thp_memory = if vm_resources.rust_native_kernel && firmware_data.is_none() {
             let memory = crate::vmm::ram::map_native_thp(&arch_mem_regions, &shared);
             if memory.is_none() {
                 debug!("native THP: using ordinary RAM layout");
@@ -2354,20 +2350,9 @@ fn attach_fs_devices(
     if resources.fs.is_empty() {
         return Ok(());
     }
-    let mut profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
-        .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?;
-    // Do not change the transport offer of Linux guests or their snapshots.
-    if !resources.rust_native_kernel || resources.vm_config().vcpu_count != Some(1) {
-        profile.queue_handoff = crate::env::fs::QueueHandoff::Off;
-    }
-    // Branch restore cannot carry host-local cache entries across runners.
-    if resources.rust_native_kernel && resources.snapshot_profile {
-        profile.lower_data_cache = false;
-        profile.logical_data_cache = false;
-        profile.logical_directory_cache = false;
-        profile.negative_entry_cache = false;
-        profile.readonly_flush_elision = false;
-    }
+    let profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
+        .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?
+        .for_session(resources.snapshot_profile, resources.vm_config().vcpu_count);
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {
         let fs = Arc::new(Mutex::new(
@@ -2451,7 +2436,9 @@ fn attach_fs_devices(
         #[cfg(target_os = "macos")]
         fs.lock().unwrap().set_map_sender(map_sender.clone());
 
-        if std::env::var("PVISOR_FS_PROFILE").as_deref() == Ok("1") {
+        if std::env::var("PVISOR_FS_PROFILE").as_deref() == Ok("1")
+            || (profile.trace_root && config.fs_id == "/dev/root")
+        {
             let filesystem = fs.clone();
             vmm.exit_observers.push(Arc::new(Mutex::new(move || {
                 // stop() uses _exit, so it never drops live filesystem

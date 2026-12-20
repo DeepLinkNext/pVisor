@@ -8,12 +8,51 @@ import tempfile
 from pathlib import Path
 
 import stat_visibility
-from stat_visibility import expect_counter
+from stat_visibility import expect_counter, final_counter
 
 
-def profiled_probe(binary, root, log, *args, stage=None):
+def check_queue_handoff(vm, guest, output):
+    # The host may not have two physical cores. Compare negotiation on the same runner.
+    for mode, policy in ((None, "forced"), ("auto", "auto"), ("0", None)):
+        expected = None
+        for cpus, workers in ((1, 1), (4, 1), (4, 4)):
+            log = output / f"handoff-{mode or 'default'}-{cpus}-{workers}.stderr.log"
+            with tempfile.TemporaryDirectory(dir=output) as directory:
+                root = Path(directory)
+                (root / "etc").mkdir()
+                (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
+                shutil.copy2(guest, root / "probe")
+                settings = {"PVISOR_VM_FS_WORKERS": str(workers)}
+                if mode is not None:
+                    settings["PVISOR_VM_FS_QUEUE_HANDOFF"] = mode
+                result = profiled_probe(vm, root, log, "--handoff", cpus=cpus, settings=settings)
+                result.check_returncode()
+                for i in range(cpus):
+                    assert (root / f"writer-{i}").read_bytes() == bytes([i + 1]) * 4096
+            profile = log.read_text()
+            if cpus == 1 and policy is not None:
+                counter = f"handoff_{policy}_queues"
+                if final_counter(profile, "virtio-fs-dispatch", counter, "units"):
+                    expected = policy
+            for name in ("forced", "auto"):
+                expect_counter(
+                    profile,
+                    "virtio-fs-dispatch",
+                    f"handoff_{name}_queues",
+                    name == expected,
+                    "units",
+                )
+            if expected == "forced" and not any(
+                final_counter(profile, "virtio-fs-dispatch", name, "units")
+                for name in ("handoff_hit", "handoff_miss")
+            ):
+                raise RuntimeError(f"negotiated handoff but no worker polled: {log}")
+
+
+def profiled_probe(binary, root, log, *args, stage=None, cpus=2, settings=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PVISOR_VM_", "PVISOR_FS_"))}
     env.update(PVISOR_GUEST_KERNEL="rust-native", PVISOR_FS_PROFILE="1")
+    env.update(settings or {})
     if stage is not None:
         env["PVISOR_REQUIRE_ROOT_WAL"] = "1"
     command = [
@@ -21,7 +60,7 @@ def profiled_probe(binary, root, log, *args, stage=None):
         "--rootfs",
         root,
         "--cpus",
-        "2",
+        str(cpus),
         "--memory",
         "128",
         "--task-stdio",
@@ -228,8 +267,9 @@ def run_staged(binary, guest, output, enabled, seed=None):
             "PVISOR_FS_PROFILE": "1",
         }
         label = "staged-default" if enabled else "staged-disabled"
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
         if not enabled:
-            env["PVISOR_VM_FS_RNGK_READINDEX"] = "0"
+            env["PVISOR_TEST_FS_DEVICE"] = "no-readindex"
         command = [binary, lower, "-", guest, "rust-readindex"]
         expected = b"RUST_READINDEX_OK\n"
         if seed is not None:
@@ -292,6 +332,7 @@ def main():
         expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", enabled, "units")
         expect_counter(profile, "virtio-fs-protocol", "READINDEX", False)
 
+    check_queue_handoff(vm, stat, output)
     case = args.metadata_case.resolve(strict=True)
     guest = args.metadata_guest.resolve(strict=True)
     run_staged(case, guest, output, enabled=True)

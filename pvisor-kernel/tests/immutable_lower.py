@@ -13,8 +13,8 @@ from pathlib import Path
 from stat_visibility import final_counter
 
 
-def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=False):
-    policy = "auto" if enabled is None else "on" if enabled else "off"
+def run(binary, guest, output, mode, device=None, *, hardlink=False, mixed=False):
+    policy = "no-readindex" if mixed else device or "auto"
     label = f"{mode}-{policy}" + ("-hardlink" if hardlink else "") + ("-mixed" if mixed else "")
     stage_io = mode.startswith("disk-")
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -44,6 +44,8 @@ def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=Fals
             for name in ("large0", "large1"):
                 with (lower / name).open("wb") as f:
                     f.truncate(5 << 20)
+        if mode == "pipeline":
+            (lower / "pipeline").write_bytes(bytes(i % 251 for i in range(124 * 4096 + 17)))
         if mode.startswith("sparse"):
             with (lower / "sparse").open("wb") as f:
                 f.truncate(32 << 20)
@@ -54,10 +56,9 @@ def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=Fals
             PVISOR_GUEST_KERNEL="rust-native",
             PVISOR_FS_PROFILE="1",
         )
-        if enabled is not None:
-            env["PVISOR_VM_FS_LOWER_DATA_CACHE"] = str(int(enabled))
-        if mixed:
-            env["PVISOR_VM_FS_RNGK_READINDEX"] = "0"
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
+        if policy != "auto":
+            env["PVISOR_TEST_FS_DEVICE"] = policy
         log = output / f"{label}.log"
         command = [
             binary,
@@ -103,8 +104,9 @@ def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=Fals
         negotiated = final_counter(
             profile, "virtio-fs-overlay", "lower_data_cache_enabled", "units"
         )
-        expect_grant = enabled is not False and not (hardlink or stage_io or shadow)
-        if bool(negotiated) != (enabled is not False) or bool(grants) != expect_grant:
+        expect_data = policy != "no-data-objects"
+        expect_grant = expect_data and not (hardlink or stage_io or shadow)
+        if bool(negotiated) != expect_data or bool(grants) != expect_grant:
             raise RuntimeError(f"{label}: unexpected negotiation/grants {negotiated}/{grants}")
         if mode == "transition" and (
             grants != 1
@@ -168,14 +170,15 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     binary, guest = (p.resolve(strict=True) for p in (args.binary, args.guest))
-    for enabled, hardlink in ((False, False), (True, False), (None, False), (None, True)):
+    for device, hardlink in (("no-data-objects", False), ("no-readindex", False),
+                             (None, False), (None, True)):
         once, three = (
-            run(binary, guest, output, n, enabled, hardlink=hardlink) for n in ("1", "3")
+            run(binary, guest, output, n, device, hardlink=hardlink) for n in ("1", "3")
         )
         reads = three["READ"] - once["READ"]
         if (
             three["OPEN"] - once["OPEN"] != 2
-            or (reads == 0) != (enabled is not False and not hardlink)
+            or (reads == 0) != (device != "no-data-objects" and not hardlink)
             or reads < 0
         ):
             raise RuntimeError(f"unexpected reopen counters: {once} -> {three}")
@@ -195,6 +198,9 @@ def main():
     if three["READ"] != once["READ"] or three["OPEN"] - once["OPEN"] != 2:
         raise RuntimeError(f"sparse file was charged for untouched holes: {once}, {three}")
     run(binary, guest, output, "check")
+    pipeline = run(binary, guest, output, "pipeline")
+    if pipeline["READ"] != 3:
+        raise RuntimeError(f"expected two 62-page reads and one EOF read: {pipeline}")
     print("PASS: immutable data reopen, fallback, eviction, mmap/copy-up and selective apply/drop")
     for mode in (
         "disk-warm-read",

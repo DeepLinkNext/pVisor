@@ -493,10 +493,12 @@ impl<'a> CursorMut<'a> {
                             mapped_item: MappedItem::TrackedFrame(old_frame),
                             ..
                         } => {
-                            num_unmapped += 1;
-
                             let rcu_frame = RcuDrop::new(old_frame);
                             panic_guard.forget();
+                            if num_unmapped == 0 {
+                                self.flusher.reserve_frames(len / PAGE_SIZE);
+                            }
+                            num_unmapped += 1;
                             let rcu_frame = Frame::rcu_from_unsized(rcu_frame);
                             self.flusher
                                 .issue_tlb_flush_with(TlbFlushOp::for_single(va), rcu_frame);

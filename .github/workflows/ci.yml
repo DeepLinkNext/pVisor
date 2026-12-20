@@ -442,6 +442,7 @@ jobs:
           mise exec -- cargo build --locked -p pvisor-vm --example vm_api_case
           python3 tests/vm_api_contract.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/vm-guest" --firmware "$api_firmware" --output "$RUNNER_TEMP/vm-api-${{ runner.os }}"
           cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/linux-stat"
+          mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case
           python3 pvisor-kernel/tests/stat_visibility.py --binary target/debug/examples/vm_api_case \
             --firmware "$api_firmware" --guest "$RUNNER_TEMP/linux-stat"
 
@@ -483,9 +484,12 @@ jobs:
           for source, cpus, args, marker in (
               ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
               ("set_tid_address", "2", [], b"SET_TID_ADDRESS_OK"),
+              ("sync_priority", "1", [], b"SYNC_PRIORITY_OK"),
+              ("sync_priority", "4", [], b"SYNC_PRIORITY_OK"),
               ("clone3_contract", "2", [], b"CLONE3_CONTRACT_OK"),
               ("fd_publication", "2", [], b"FD_PUBLICATION_OK"),
               ("fork_cow", "4", [], b"FORK_COW_OK"),
+              ("rcu_idle", "1", ["discard"], b"RCU_DISCARD_OK"),
               ("rcu_idle", "2", [], b"RCU_IDLE_OK"),
               ("cpu_runtime", "1", ["ordinary"], b"CPU_RUNTIME_OK"),
               ("tmpfs_copy_cursor", "1", [], b"TMPFS_COPY_CURSOR_OK"),
@@ -506,6 +510,27 @@ jobs:
                   result.check_returncode()
                   assert marker in result.stdout.splitlines()
           PY
+
+      - name: Rust guest syscall gateway and SMP fallback / KVM
+        if: runner.os == 'Linux' && matrix.shard == 'pvisor'
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_RNGK_SYSCALL_PROFILE: "1"
+          PVISOR_RNGK_VDSO_REDIRECT: "1"
+        shell: bash
+        run: |
+          root="$(mktemp -d "$RUNNER_TEMP/gateway.XXXXXX")"
+          mkdir "$root"/{etc,dev,ram,work}
+          printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+          cc -static -O2 -pthread -mno-red-zone -Wall -Wextra -Werror pvisor-kernel/tests/vdso_redirect.c -o "$root/probe"
+          for cpus in 1 4; do
+            mode=gateway
+            if [[ "$cpus" == 4 ]]; then mode=no-gateway; fi
+            log="$RUNNER_TEMP/$mode.log"
+            timeout 30 target/debug/examples/vm_api_case --rootfs "$root" --cpus "$cpus" \
+              --memory 256 --task-stdio -- /probe "$mode" </dev/null >"$log" 2>&1 || { cat "$log"; exit 1; }
+            grep -Fx GATEWAY_OK "$log"
+          done
 
       - name: Rust guest tmpfs sparse reads and concurrent truncate / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
@@ -571,8 +596,9 @@ jobs:
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE: ${{ steps.native-stdio.outputs.bundle }}
         shell: bash
         run: |
-          mise exec -- cargo build --locked -p pvisor-vm --example guest_metadata_case
+          mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case --example guest_metadata_case
           cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/native-stat"
+          python3 pvisor-kernel/tests/cache_routing.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stat"
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             crates/pvisor-vm/src/probes/guest_metadata_guest.rs -o "$RUNNER_TEMP/native-metadata"
           python3 pvisor-kernel/tests/fs_metadata.py \

@@ -10,13 +10,14 @@
 //! waited on when the caller needs completion.
 
 use alloc::{boxed::Box, collections::VecDeque};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use smallvec::SmallVec;
 use spin::Once;
 
 use crate::{
     arch::{irq::HwCpuId, trap::TrapFrame},
-    cpu::{CpuSet, PinCurrentCpu},
+    cpu::{CpuId, CpuSet, PinCurrentCpu},
     cpu_local, irq,
     sync::SpinLock,
     util::id_set::Id,
@@ -70,23 +71,32 @@ pub(crate) fn kick_cpus(targets: &CpuSet) {
 
 /// Pending remote inter-processor calls.
 pub struct PendingIpis {
-    cpus: CpuSet,
+    // Sorted by CPU, with one completion target per CPU.
+    targets: SmallVec<[(CpuId, u64); 4]>,
+}
+
+// Sequence numbers on the same CPU differ by fewer than 2^63 calls.
+fn before(a: u64, b: u64) -> bool {
+    a.wrapping_sub(b).cast_signed() < 0
 }
 
 impl PendingIpis {
     pub(crate) fn new_empty() -> Self {
         Self {
-            cpus: CpuSet::new_empty(),
+            targets: SmallVec::new(),
         }
     }
 
-    fn add(&mut self, cpu_id: crate::cpu::CpuId) {
-        self.cpus.add(cpu_id);
-    }
-
     pub(crate) fn extend(&mut self, other: &Self) {
-        for cpu_id in other.cpus.iter() {
-            self.add(cpu_id);
+        for &(cpu, ticket) in &other.targets {
+            match self
+                .targets
+                .binary_search_by_key(&cpu.as_usize(), |(id, _)| id.as_usize())
+            {
+                Ok(i) if before(self.targets[i].1, ticket) => self.targets[i].1 = ticket,
+                Ok(_) => (),
+                Err(i) => self.targets.insert(i, (cpu, ticket)),
+            }
         }
     }
 
@@ -103,13 +113,9 @@ impl PendingIpis {
             "waiting for remote inter-processor calls with IRQs disabled"
         );
 
-        for cpu_id in self.cpus.iter() {
-            // Wait until there are no pending IPIs on the target CPU.
-            //
-            // Note that if new IPIs arrive to that CPU in the meantime, we
-            // will also wait for them. This is fine because there usually
-            // aren't too many IPIs in common cases.
-            while HAS_PENDING_IPIS.get_on_cpu(cpu_id).load(Ordering::Acquire) {
+        for &(cpu, ticket) in &self.targets {
+            let completed = COMPLETED.get_on_cpu(cpu);
+            while before(completed.load(Ordering::Acquire), ticket) {
                 core::hint::spin_loop();
             }
         }
@@ -144,21 +150,12 @@ impl IpiSender {
                 call_on_self = true;
                 continue;
             }
-            let mut call_queue = CALL_QUEUES.get_on_cpu(cpu_id).lock();
-            call_queue.push_back(call_fn);
-            // Set the pending flag before dropping the lock to avoid races.
-            HAS_PENDING_IPIS
-                .get_on_cpu(cpu_id)
-                .store(true, Ordering::Release);
-            pending_ipis.add(cpu_id);
-        }
-        for cpu_id in targets.iter() {
-            if cpu_id == this_cpu_id {
-                continue;
+            let (ticket, notify) = CALL_QUEUES.get_on_cpu(cpu_id).lock().push(call_fn);
+            if notify {
+                crate::arch::irq::send_ipi(self.hw_cpu_ids[cpu_id.as_usize()], &irq_guard)
+                    .expect("failed to send inter-processor interrupt");
             }
-            let hw_cpu_id = self.hw_cpu_ids[cpu_id.as_usize()];
-            crate::arch::irq::send_ipi(hw_cpu_id, &irq_guard as _)
-                .expect("failed to send inter-processor interrupt");
+            pending_ipis.targets.push((cpu_id, ticket));
         }
         if call_on_self {
             // Execute the function synchronously.
@@ -168,9 +165,41 @@ impl IpiSender {
     }
 }
 
+pub(crate) fn request_reschedule(cpu: CpuId) {
+    let guard = irq::disable_local();
+    if !RESCHEDULE.get_on_cpu(cpu).swap(true, Ordering::Release) {
+        let sender = IPI_SENDER.get().unwrap();
+        crate::arch::irq::send_ipi(sender.hw_cpu_ids[cpu.as_usize()], &guard)
+            .expect("failed to send reschedule interrupt");
+    }
+}
+
+struct CallQueue {
+    calls: VecDeque<fn()>,
+    submitted: u64,
+}
+
+impl CallQueue {
+    const fn new() -> Self {
+        Self {
+            calls: VecDeque::new(),
+            submitted: 0,
+        }
+    }
+
+    fn push(&mut self, call: fn()) -> (u64, bool) {
+        // An empty queue always needs a doorbell, even during a detached batch.
+        let notify = self.calls.is_empty();
+        self.calls.push_back(call);
+        self.submitted = self.submitted.wrapping_add(1);
+        (self.submitted, notify)
+    }
+}
+
 cpu_local! {
-    static CALL_QUEUES: SpinLock<VecDeque<fn()>> = SpinLock::new(VecDeque::new());
-    static HAS_PENDING_IPIS: AtomicBool = AtomicBool::new(false);
+    static CALL_QUEUES: SpinLock<CallQueue> = SpinLock::new(CallQueue::new());
+    static COMPLETED: AtomicU64 = AtomicU64::new(0);
+    static RESCHEDULE: AtomicBool = AtomicBool::new(false);
 }
 
 /// Handles inter-processor calls.
@@ -183,19 +212,32 @@ pub(crate) unsafe fn do_inter_processor_call(_trapframe: &TrapFrame) {
     // No races because we are in IRQs.
     let this_cpu_id = crate::cpu::CpuId::current_racy();
 
-    let mut queue = CALL_QUEUES.get_on_cpu(this_cpu_id).lock();
-    while let Some(call_fn) = queue.pop_front() {
-        crate::debug!(
-            "Performing inter-processor call to {:#?} on CPU {:#?}",
-            call_fn,
-            this_cpu_id,
-        );
-        call_fn();
-    }
-    // Clear the pending flag before dropping the lock to avoid races.
-    HAS_PENDING_IPIS
+    if RESCHEDULE
         .get_on_cpu(this_cpu_id)
-        .store(false, Ordering::Release);
+        .swap(false, Ordering::Acquire)
+    {
+        crate::task::scheduler::request_local_preemption();
+    }
+    let mut batch = SmallVec::<[fn(); 16]>::new();
+    let more = {
+        let mut queue = CALL_QUEUES.get_on_cpu(this_cpu_id).lock();
+        let n = queue.calls.len().min(batch.capacity());
+        batch.extend(queue.calls.drain(..n));
+        !queue.calls.is_empty()
+    };
+    // Only the non-nested local IPI handler publishes completions, in FIFO order.
+    let completed = COMPLETED.get_on_cpu(this_cpu_id);
+    let mut ticket = completed.load(Ordering::Relaxed);
+    for call_fn in batch {
+        call_fn();
+        ticket = ticket.wrapping_add(1);
+        completed.store(ticket, Ordering::Release);
+    }
+    if more {
+        let guard = irq::disable_local();
+        crate::arch::irq::send_ipi(HwCpuId::read_current(&guard), &guard)
+            .expect("failed to continue inter-processor calls");
+    }
 }
 
 pub(super) fn init() {
@@ -219,6 +261,22 @@ mod test {
 
     fn count_ipi_call() {
         IPI_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[ktest]
+    fn coalesced_calls_wrap_and_merge() {
+        let mut queue = super::CallQueue::new();
+        queue.submitted = u64::MAX - 1;
+        assert_eq!(queue.push(count_ipi_call), (u64::MAX, true));
+        assert_eq!(queue.push(count_ipi_call), (0, false));
+        let cpu = cpu::CpuId::bsp();
+        let mut old = super::PendingIpis::new_empty();
+        old.targets.push((cpu, u64::MAX));
+        let mut new = super::PendingIpis::new_empty();
+        new.targets.push((cpu, 0));
+        old.extend(&new);
+        assert_eq!(&old.targets[..], &[(cpu, 0)]);
+        assert!(!super::before(0, u64::MAX));
     }
 
     #[ktest]

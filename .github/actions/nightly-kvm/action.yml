@@ -1,0 +1,27 @@
+name: Prepare nightly Linux KVM runtime
+description: Verify the shared build and prepare KVM and rootless namespaces
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: nightly-linux-kvm
+        path: ${{ runner.temp }}/trajectory-dist
+    - shell: bash
+      run: |
+        set -euo pipefail
+        mkdir "$RUNNER_TEMP/trajectory-runtime"
+        cd "$RUNNER_TEMP/trajectory-runtime"
+        tar -xzf "$RUNNER_TEMP/trajectory-dist/runtime.tar.gz"
+        sha256sum -c SHA256SUMS
+        test "$(cat revision)" = "$GITHUB_SHA"
+        test -x bin/pvisor
+        if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+        fi
+        if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        unshare --user --map-root-user --mount --net /bin/true
+        sudo chown "$(id -u):$(id -g)" /dev/kvm
+        test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm

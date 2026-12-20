@@ -4,12 +4,16 @@
 
 use core::alloc::AllocError;
 
-use ostd::mm::{
-    PAGE_SIZE, Paddr,
-    frame::linked_list::LinkedList,
-    heap::{HeapSlot, Slab, SlabMeta},
+use ostd::{
+    mm::{
+        PAGE_SIZE, Paddr,
+        frame::linked_list::LinkedList,
+        heap::{HeapSlot, Slab, SlabMeta},
+    },
+    sync::{LocalIrqDisabled, SpinLock, SpinLockGuard},
 };
 
+pub(crate) type ClassPool<const SIZE: usize> = SpinLock<SlabCache<SIZE>, LocalIrqDisabled>;
 const EXPECTED_EMPTY_SLABS: usize = 4;
 const MAX_EMPTY_SLABS: usize = 16;
 
@@ -37,11 +41,8 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
         }
     }
 
-    /// Allocates a slot from the cache.
-    ///
-    /// The caller must provide which cache is it because we don't know from
-    /// `&mut self`. The information is used for deallocation.
-    pub(crate) fn alloc(&mut self) -> Result<HeapSlot, AllocError> {
+    /// Optional per-CPU refills must not allocate frames.
+    pub(crate) fn alloc_cached(&mut self) -> Option<HeapSlot> {
         // Try to allocate from the partial slabs first.
         if !self.partial.is_empty() {
             let mut cursor = self.partial.cursor_back_mut();
@@ -50,35 +51,34 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
             if current.nr_allocated() == current.capacity() {
                 self.full.push_front(cursor.take_current().unwrap());
             }
-            return Ok(allocated);
+            return Some(allocated);
         }
 
         // If no partial slab is available, try to get an empty slab.
-        if !self.empty.is_empty() {
-            let mut slab = self.empty.pop_front().unwrap();
-            let allocated = slab.meta_mut().alloc().unwrap();
-            self.add_slab(slab);
-            return Ok(allocated);
+        let mut slab = self.empty.pop_front()?;
+        let allocated = slab.meta_mut().alloc().unwrap();
+        self.add_slab(slab);
+        Some(allocated)
+    }
+
+    /// Keep the guard for a bounded refill, but never hold it across frame
+    /// allocation and initialization of the slab's free list.
+    pub(crate) fn alloc(
+        pool: &ClassPool<SLOT_SIZE>,
+    ) -> Result<(HeapSlot, SpinLockGuard<'_, Self, LocalIrqDisabled>), AllocError> {
+        let mut cache = pool.lock();
+        if let Some(slot) = cache.alloc_cached() {
+            return Ok((slot, cache));
         }
-
-        // If no empty slab is available, allocate new slabs.
-        let Some(mut allocated_empty) = Self::alloc_slab() else {
-            log::error!("Failed to allocate a new slab");
-            return Err(AllocError);
-        };
-        let allocated = allocated_empty.meta_mut().alloc().unwrap();
-        self.add_slab(allocated_empty);
-
-        // Allocate more empty slabs and push them into the cache.
-        for _ in 0..EXPECTED_EMPTY_SLABS {
-            if let Some(allocated_empty) = Self::alloc_slab() {
-                self.empty.push_front(allocated_empty);
-            } else {
-                break;
-            }
+        drop(cache);
+        let fresh = Self::alloc_slab();
+        let mut cache = pool.lock();
+        if let Some(slab) = fresh {
+            cache.add_slab(slab);
         }
-
-        Ok(allocated)
+        // Another CPU may have returned slots even if the allocation failed.
+        let slot = cache.alloc_cached().ok_or(AllocError)?;
+        Ok((slot, cache))
     }
 
     /// Deallocates a slot into the cache.

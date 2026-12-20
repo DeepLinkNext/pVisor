@@ -166,7 +166,8 @@ impl<T: ?Sized, G: SpinGuardian> RwLock<T, G> {
         loop {
             if let Some(writeguard) = self.try_write() {
                 return writeguard;
-            } else {
+            }
+            while self.lock.load(Relaxed) != 0 {
                 core::hint::spin_loop();
             }
         }
@@ -194,16 +195,15 @@ impl<T: ?Sized, G: SpinGuardian> RwLock<T, G> {
 
     /// Attempts to acquire a read lock.
     ///
-    /// This function will never spin-wait and will return immediately.
+    /// Retries concurrent reader-count changes but never waits for a holder to release.
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, G>> {
         let guard = G::read_guard();
-        let lock = self.lock.fetch_add(READER, Acquire);
-        if lock & (WRITER | MAX_READER | BEING_UPGRADED) == 0 {
-            Some(RwLockReadGuard { guard, inner: self })
-        } else {
-            self.lock.fetch_sub(READER, Release);
-            None
-        }
+        self.lock
+            .try_update(Acquire, Relaxed, |s| {
+                (s & (WRITER | MAX_READER | BEING_UPGRADED) == 0).then(|| s + READER)
+            })
+            .ok()?;
+        Some(RwLockReadGuard { guard, inner: self })
     }
 
     /// Attempts to acquire a write lock.
@@ -224,16 +224,15 @@ impl<T: ?Sized, G: SpinGuardian> RwLock<T, G> {
 
     /// Attempts to acquire an upread lock.
     ///
-    /// This function will never spin-wait and will return immediately.
+    /// Retries concurrent reader-count changes but never waits for a holder to release.
     pub fn try_upread(&self) -> Option<RwLockUpgradeableGuard<'_, T, G>> {
         let guard = G::guard();
-        let lock = self.lock.fetch_or(UPGRADEABLE_READER, Acquire) & (WRITER | UPGRADEABLE_READER);
-        if lock == 0 {
-            return Some(RwLockUpgradeableGuard { guard, inner: self });
-        } else if lock == WRITER {
-            self.lock.fetch_sub(UPGRADEABLE_READER, Release);
-        }
-        None
+        self.lock
+            .try_update(Acquire, Relaxed, |s| {
+                (s & (WRITER | UPGRADEABLE_READER) == 0).then_some(s | UPGRADEABLE_READER)
+            })
+            .ok()?;
+        Some(RwLockUpgradeableGuard { guard, inner: self })
     }
 
     /// Returns a mutable reference to the underlying data.
@@ -371,6 +370,9 @@ impl<'a, T: ?Sized, G: SpinGuardian> RwLockUpgradeableGuard<'a, T, G> {
     pub fn upgrade(mut self) -> RwLockWriteGuard<'a, T, G> {
         self.inner.lock.fetch_or(BEING_UPGRADED, Acquire);
         loop {
+            while self.inner.lock.load(Relaxed) != UPGRADEABLE_READER | BEING_UPGRADED {
+                core::hint::spin_loop();
+            }
             self = match self.try_upgrade() {
                 Ok(guard) => return guard,
                 Err(e) => e,

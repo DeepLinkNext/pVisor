@@ -2,7 +2,7 @@
 use alloc::fmt;
 use core::ptr;
 
-use ostd::sync::{WaitQueue, Waiter, Waker};
+use ostd::sync::{WaitQueue, WaitRegistration, Waiter};
 
 use super::{FileLike, InodeHandle};
 use crate::prelude::*;
@@ -108,14 +108,16 @@ impl FlockList {
     /// Attempts to set a lock on the file.
     ///
     /// If no conflicting locks exist, the lock is set and the function returns `Ok(())`.
-    /// If a conflicting lock exists:
-    /// - If waker is not `None`, it is added to the conflicting lock's waitqueue, and the function returns `EAGAIN`.
-    /// - If waker is `None`, the function returns `EAGAIN`.
-    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<&Arc<Waker>>) -> Result<()> {
+    /// On conflict, registers any blocking waiter before returning `EAGAIN`.
+    fn try_set_lock(
+        &self,
+        req_lock: &FlockItem,
+        registration: Option<&mut WaitRegistration<Arc<WaitQueue>>>,
+    ) -> Result<()> {
         let mut list = self.inner.lock();
         if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {
-            if let Some(waker) = waker {
-                conflict_lock.waitqueue.enqueue(waker.clone());
+            if let Some(registration) = registration {
+                registration.enqueue(conflict_lock.waitqueue.clone());
             }
             return_errno_with_message!(Errno::EAGAIN, "the file is locked");
         } else {
@@ -144,9 +146,9 @@ impl FlockList {
         if is_nonblocking {
             self.try_set_lock(&req_lock, None)
         } else {
-            let (waiter, waker) = Waiter::new_pair();
+            let (waiter, mut registration) = Waiter::new_registered();
             waiter.pause_until(|| {
-                let result = self.try_set_lock(&req_lock, Some(&waker));
+                let result = self.try_set_lock(&req_lock, Some(&mut registration));
                 if result.is_err_and(|err| err.error() == Errno::EAGAIN) {
                     None
                 } else {

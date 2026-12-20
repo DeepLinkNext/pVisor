@@ -23,6 +23,29 @@ fn new_backend_page_cache(backend: &Arc<MockPageCacheBackend>, num_pages: usize)
 }
 
 #[ktest]
+fn private_invalidation_refills_without_discarding_dirty_or_shared_data() {
+    let backend = MockPageCacheBackend::new(2);
+    let mut cache = new_backend_page_cache(&backend, 2);
+    let mut byte = [0];
+    cache.read_bytes(0, &mut byte).unwrap();
+    let shared = cache.as_vmo().clone();
+    assert!(!cache.invalidate_private_page(0));
+    drop(shared);
+    assert!(cache.invalidate_private_page(0));
+    assert!(cache.invalidate_private_page(0));
+    assert!(cache.invalidate_private_page(1));
+    assert_eq!(cache.as_vmo().resident_pages_up_to(2), 1);
+    backend.set_persisted_page_bytes(0, &[0x5a; PAGE_SIZE]);
+    cache.read_bytes(0, &mut byte).unwrap();
+    assert_eq!(byte, [0x5a]);
+    assert_eq!(backend.read_count(0), 2);
+    cache.write_bytes(0, &[0x23]).unwrap();
+    assert!(!cache.invalidate_private_page(0));
+    cache.read_bytes(0, &mut byte).unwrap();
+    assert_eq!(byte, [0x23]);
+}
+
+#[ktest]
 fn exact_write_invalidation_discards_only_overlapping_cached_pages_without_io() {
     let backend = MockPageCacheBackend::new(4);
     let cache = new_backend_page_cache(&backend, 4);

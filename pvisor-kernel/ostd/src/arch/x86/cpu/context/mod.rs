@@ -78,6 +78,7 @@ impl Default for UserContext {
                 rflags: USER_MODE_INITIAL_RFLAGS,
                 trap_num: 0,
                 error_code: 0,
+                gateway: Default::default(),
             },
             exception: None,
         }
@@ -368,7 +369,7 @@ impl UserContextApiInternal for UserContext {
 
         // Return when it is syscall or cpu exception type is Fault or Trap.
         loop {
-            let guard = crate::irq::disable_local();
+            let guard = DisabledLocalIrqGuard::for_user_entry();
             if crate::task::Task::need_yield() {
                 drop(guard);
                 crate::task::scheduler::might_preempt();
@@ -379,9 +380,11 @@ impl UserContextApiInternal for UserContext {
                 }
                 continue;
             }
-            let finish = hooks.pre_user_run(&guard);
-            let tsc = self.user_context.run(&guard);
-            finish(crate::user::UserRunEnd { tsc });
+            if crate::arch::trap::syscall::gateway_enabled() {
+                self.user_context.run_interval::<true>(hooks, &guard);
+            } else {
+                self.user_context.run_interval::<false>(hooks, &guard);
+            }
             core::mem::forget(guard);
 
             if self.user_context.trap_num == SYSCALL_TRAPNUM {

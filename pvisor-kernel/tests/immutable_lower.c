@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -119,6 +120,18 @@ int main(int argc, char **argv)
     assert(argc == 2 && !chdir("/workspace"));
     if (!strcmp(argv[1], "check")) {
         check_copyup();
+    } else if (!strcmp(argv[1], "pipeline")) {
+        /* Two full descriptor chains followed by a partial EOF page. */
+        enum { LEN = 124 * 4096 + 17 };
+        static unsigned char bytes[LEN + 1];
+        int fd = open("pipeline", O_RDONLY);
+        assert(fd >= 0);
+        memset(bytes, 0xa5, sizeof(bytes));
+        assert(pread(fd, bytes, sizeof(bytes), 0) == LEN);
+        for (int i = 0; i < LEN; ++i)
+            assert(bytes[i] == i % 251);
+        assert(bytes[LEN] == 0xa5);
+        assert(!close(fd));
     } else if (!strcmp(argv[1], "transition")) {
         mixed_transition();
     } else if (!strcmp(argv[1], "sparse1") || !strcmp(argv[1], "sparse3")) {

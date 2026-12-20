@@ -1,5 +1,6 @@
 """B-FS-ENG paired allocations-pressure and repeated repository scans."""
 
+import argparse
 import csv
 import os
 import random
@@ -9,6 +10,9 @@ import sys
 from pathlib import Path
 from statistics import median
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--verify-pressure-only", action="store_true")
+args = parser.parse_args()
 out = Path(os.environ["SCAN_OUTPUT"])
 temp = Path(os.environ["RUNNER_TEMP"])
 repo = Path(os.environ["SCAN_TREE"])
@@ -76,7 +80,7 @@ def run(output, env, arm, operation, sample):
     return result.stdout.splitlines()
 
 
-def compare(output, env, operation, files, size, passes):
+def verify(output, env, files):
     for arm in arms:
         manifest = run(output, env, arm, "verify", "verify-" + arm)
         assert len(manifest) == 1 and manifest[0].startswith(f"VERIFIED {files} "), manifest
@@ -85,6 +89,9 @@ def compare(output, env, operation, files, size, passes):
         else:
             assert manifest == reference, (reference, manifest)
 
+
+def compare(output, env, operation, files, size, passes):
+    verify(output, env, files)
     samples = {}
     with (output / "scans.tsv").open("w") as stream:
         table = csv.writer(stream, delimiter="\t")
@@ -138,6 +145,11 @@ def check_pressure_mapping():
     ]
     print("\nAll 4,096 pressure files have a Zstd frame descriptor.")
 
+
+if args.verify_pressure_only:
+    verify(pressure_out, pressure_env, 4096)
+    check_pressure_mapping()
+    sys.exit(0)
 
 print("### 256 MiB KVM guest pressure scan and repeated repository scan")
 print("Paired with native Linux ext4 on the same runner, 12 blocks. Guest has one vCPU.")

@@ -46,12 +46,23 @@ pub struct RuntimeSample {
 }
 
 impl RuntimeSample {
+    pub(in crate::arch) fn redirect_version(&self) -> (usize, usize) {
+        // A non-null pointer selects timed entry even without KVM steal reporting.
+        static ZERO: u32 = 0;
+        let ptr = if self.clock.address == 0 {
+            core::ptr::addr_of!(ZERO) as usize
+        } else {
+            self.clock.address + core::mem::offset_of!(StealTime, version)
+        };
+        (ptr, self.version as usize)
+    }
+
     /// Returns cycles to the matching user trap on this CPU if steal was
     /// unchanged. On `None`, use a fresh execution-clock reading instead.
     #[inline]
     pub fn elapsed_cycles(
         &self,
-        end: crate::user::UserRunEnd,
+        end: &crate::user::UserRunEnd,
         _irq: &crate::irq::DisabledLocalIrqGuard,
     ) -> Option<u64> {
         let ptr = self.clock.address as *const StealTime;
@@ -63,7 +74,11 @@ impl RuntimeSample {
                 return None;
             }
         }
-        Some(end.tsc.saturating_sub(self.tsc))
+        Some(
+            end.tsc
+                .saturating_sub(self.tsc)
+                .saturating_sub(end.redirect_cycles),
+        )
     }
 
     /// Returns execution nanoseconds at this sample, excluding reported steal.

@@ -59,7 +59,7 @@ pub struct WalAppend(Arc<FuseWaiter>);
 impl WalAppend {
     /// Resume waiting for the original full-length write acknowledgement.
     pub fn wait(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
-        match self.0.wait_wal(wait)? {
+        match self.0.wait_with(wait)? {
             FuseCompletion::Complete(_) => Ok(()),
             FuseCompletion::RemoteError(e) => Err(FuseError::RemoteError(e)),
             _ => Err(FuseError::MalformedResponse),
@@ -73,7 +73,7 @@ pub struct WalSync(Arc<FuseWaiter>);
 impl WalSync {
     /// A timed-out wait preserves the request and can be resumed without resubmitting.
     pub fn wait(&self, wait: &WalWait<'_>) -> Result<(), FuseError> {
-        let payload = self.0.wait_wal(wait)?.payload_len()?;
+        let payload = self.0.wait_with(wait)?.payload_len()?;
         self.0.parse_reply::<SyncFsOperation>(payload)
     }
 }
@@ -223,6 +223,13 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Allows exclusive CREATE below root without LOOKUP and UNLINK_NLINK.
+    pub fn supports_metadata_ops(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_METADATA_OPS)
+    }
+
     /// Whether root mountpoint identity checks are available.
     pub fn can_check_mountpoint(&self) -> bool {
         self.device
@@ -259,8 +266,27 @@ impl FuseSession {
         if !self.negotiated_flags2.contains(FuseInitFlags2::PVISOR_META) {
             return None;
         }
-        let epoch = self.device.index_epoch.as_ref()?.lock().snapshot()?;
+        let epoch = self.device.mutation_epoch.as_ref()?.lock().snapshot()?;
         Some((epoch, request_credentials()))
+    }
+
+    /// A private attachment has no outside writers. None denies reuse, including
+    /// while a possible data mutation is between submission and completion.
+    pub fn private_data_epoch(&self) -> Option<u64> {
+        if !self
+            .device
+            .features
+            .contains(FileSystemFeatures::PVISOR_PRIVATE_DATA)
+            || !self
+                .negotiated_flags
+                .contains(FuseInitFlags::AUTO_INVAL_DATA)
+            || self
+                .negotiated_flags
+                .contains(FuseInitFlags::WRITEBACK_CACHE)
+        {
+            return None;
+        }
+        self.device.mutation_epoch.as_ref()?.lock().snapshot()
     }
 
     /// Returns the maximum write size accepted by the server.
@@ -333,16 +359,13 @@ impl FuseSession {
     pub fn wal_read(
         &self,
         offset: u64,
-        bytes: &mut [u8],
+        dst: &mut ostd::mm::VmWriter<'_, ostd::mm::Infallible>,
         wait: &WalWait<'_>,
     ) -> Result<(), FuseError> {
-        let buf = self.alloc_read_buf(bytes.len())?;
-        let mut op = ReadOperation::wal(ReadReq::new(
-            FuseFileHandle::new(0),
-            offset,
-            bytes.len() as u32,
-            0,
-        ));
+        let len = dst.avail();
+        let buf = self.alloc_read_buf(len)?;
+        let mut op =
+            ReadOperation::wal(ReadReq::new(FuseFileHandle::new(0), offset, len as u32, 0));
         let waiter = self.device.submit_fuse_op_as(
             FUSE_ROOT_ID,
             &mut op,
@@ -351,12 +374,10 @@ impl FuseSession {
             request_credentials(),
             Some(wait),
         )?;
-        if waiter.wait_wal(wait)?.payload_len()? != bytes.len() {
+        if waiter.wait_with(wait)?.payload_len()? != len {
             return Err(FuseError::MalformedResponse);
         }
-        buf.reader()
-            .unwrap()
-            .read(&mut ostd::mm::VmWriter::from(bytes));
+        buf.reader().unwrap().read(dst);
         Ok(())
     }
 
@@ -423,6 +444,23 @@ impl FuseSession {
             &mut operation,
             Some(FuseDataBuf::Read(data_bufs)),
             complete_fn,
+        )
+    }
+
+    /// Submits a read bounded by a known immutable EOF. Short replies fail
+    /// both the non-sleeping completion callback and the batch waiter.
+    pub fn read_exact_async(
+        &self,
+        nodeid: FuseNodeId,
+        read_request: ReadReq,
+        data_bufs: FuseReplyBufs,
+        complete_fn: FuseCompleteFn,
+    ) -> Result<Arc<FuseWaiter>, FuseError> {
+        self.device.submit_fuse_op(
+            nodeid,
+            &mut ReadOperation::exact(read_request),
+            Some(FuseDataBuf::Read(data_bufs)),
+            Some(complete_fn),
         )
     }
 

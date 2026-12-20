@@ -24,7 +24,7 @@ use super::fuse::{InHeader, Opcode};
 use super::fuse::{InitInCompat, OpenIn, OutHeader, ReadIn};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
-use super::overlay::{Config as OverlayConfig, OverlayFs};
+use super::overlay::{Config as OverlayConfig, DirectorySource, LowerData, OverlayFs};
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
 use super::server::{Server, reply_error};
@@ -41,6 +41,7 @@ use crate::env::fs::{
 use crate::vmm::vmm_config::fs::{DeferredOverlay, OverlaySource};
 
 mod scheduler;
+mod trace;
 
 enum HostReadRequest {
     Read(ReadIn),
@@ -268,6 +269,7 @@ pub(super) use scheduler::InlineDispatch;
 /// Shared execution state, never virtqueue indices. The session guard also
 /// protects INIT/DESTROY against a driver issuing overlapping control requests.
 struct Execution {
+    trace: Option<trace::Trace>,
     mem: GuestMemoryMmap,
     server: FsServer,
     session: RwLock<()>,
@@ -570,27 +572,26 @@ impl Drop for RequestPool {
 }
 
 #[cfg(test)]
-#[test]
-fn logical_data_cache_default_follows_native_data_policy_not_directory_images() {
-    use crate::env::fs::{LOGICAL_DATA_CACHE, LOWER_DATA_CACHE};
-    for rust_guest in [false, true] {
-        let parse = |data: Option<&str>, logical: Option<&str>| {
-            FsProfile::parse_for_guest(rust_guest, |key| match key {
-                LOWER_DATA_CACHE => data.map(Into::into),
-                LOGICAL_DATA_CACHE => logical.map(Into::into),
-                _ => None,
-            })
-            .map(|profile| profile.logical_data_cache)
-        };
-        assert_eq!(
-            parse(None, None).unwrap(),
-            rust_guest && cfg!(target_os = "linux")
-        );
-        assert!(!parse(Some("0"), None).unwrap());
-        assert!(!parse(Some("1"), Some("0")).unwrap());
-        assert!(parse(Some("0"), Some("1")).unwrap());
-        assert!(parse(None, Some("true")).is_err());
-    }
+#[rstest::rstest]
+#[case::default(None, None, false)]
+#[case::disabled(Some("0"), None, false)]
+#[case::physical(Some("1"), Some("0"), false)]
+#[case::logical(Some("0"), Some("1"), true)]
+fn firmware_logical_data_control(
+    #[case] data: Option<&str>,
+    #[case] logical: Option<&str>,
+    #[case] expected: bool,
+) {
+    use crate::env::fs::{CachePolicy, LOGICAL_DATA_CACHE, LOWER_DATA_CACHE};
+    let profile = FsProfile::parse(|key| match key {
+        LOWER_DATA_CACHE => data.map(Into::into),
+        LOGICAL_DATA_CACHE => logical.map(Into::into),
+        _ => None,
+    })
+    .unwrap();
+    assert!(
+        matches!(profile.cache, CachePolicy::Firmware { logical_data, .. } if logical_data == expected)
+    );
 }
 
 #[cfg(test)]
@@ -658,6 +659,7 @@ fn overlay_server(
     shared_memory: bool,
     virtual_entries: Vec<VirtualDirEntry>,
 ) -> io::Result<Box<OverlayServer>> {
+    let cache = config.cache_plan(profile, shared_memory);
     let mut inner = OverlayFs::build_with_profile(config, inode_alloc.clone(), restoring, profile)?;
     inner.configure_host_writeback_options(
         profile.host_writeback,
@@ -665,11 +667,9 @@ fn overlay_server(
         profile.host_writeback_config.options()?,
     )?;
     inner.configure_object_read_barriers(profile.object_read_barriers);
-    inner.configure_immutable_data_cache(
-        profile.root_data_cache && matches!(role, OverlayRole::Root),
-    );
+    inner.configure_immutable_data_cache(cache.root_data && matches!(role, OverlayRole::Root));
     inner.configure_directory_cache_capacity(profile.directory_cache_capacity)?;
-    inner.configure_directory_names_cache(profile.directory_names_cache);
+    inner.configure_directory_names_cache(cache.names);
     match role {
         OverlayRole::MappedImageLower(objects) => inner.set_image_objects(objects),
         OverlayRole::WalImageLower {
@@ -681,24 +681,27 @@ fn overlay_server(
         _ => {}
     }
     inner.configure_prepared_copy_up(profile.prepared_copy_up);
-    inner.configure_logical_directory_cache(profile.logical_directory_cache, restoring)?;
+    inner.configure_logical_directory_cache(
+        cache.directory == DirectorySource::RequireLeases,
+        restoring,
+    )?;
     inner.configure_logical_data_cache(
-        profile.logical_data_cache,
-        profile.rust_native_guest && profile.guest_cache && !shared_memory && !restoring,
+        cache.lower == LowerData::Verified,
+        profile.native() && !restoring,
     );
     inner.configure_exclusive_upper_absence_cache(profile.exclusive_upper_absence_cache)?;
     inner.configure_readonly_flush_elision(
-        profile.readonly_flush_elision,
+        cache.readonly_flush,
         profile.guest_cache,
         shared_memory,
     )?;
     inner.configure_lower_data_cache(
-        profile.lower_data_cache || profile.logical_data_cache,
+        cache.lower != LowerData::Disabled,
         profile.guest_cache,
         shared_memory,
     )?;
     inner.configure_negative_entry_cache(
-        profile.negative_entry_cache,
+        cache.negative_entries,
         profile.guest_cache,
         shared_memory,
         virtual_entries
@@ -725,6 +728,7 @@ pub(super) struct FsWorkerConfig {
     pub shm_region: Option<VirtioShmRegion>,
     pub overlay_role: OverlayRole,
     pub check_mountpoint: bool,
+    pub metadata_ops: bool,
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
     pub overlay_cfg: Option<OverlaySource>,
@@ -751,6 +755,7 @@ impl FsWorker {
             shm_region,
             overlay_role,
             check_mountpoint,
+            metadata_ops,
             negative_entry_ttl,
             passthrough_cfg,
             overlay_cfg,
@@ -842,6 +847,9 @@ impl FsWorker {
                 guest_cache,
             )),
         };
+        if let FsServer::ReadWrite(server) = &mut server {
+            server.metadata_ops = metadata_ops;
+        }
         server.configure_profile_scope(&fs_tag);
         let dispatch_profile = server.dispatch_profile();
         Ok(Self {
@@ -849,6 +857,7 @@ impl FsWorker {
             queue_evts,
             interrupt,
             execution: Arc::new(Execution {
+                trace: (profile.trace_root && fs_tag == "/dev/root").then(trace::Trace::new),
                 mem,
                 allow_idmap,
                 shm_region,
@@ -931,6 +940,9 @@ impl FsWorker {
             self.dispatch_profile.clone(),
             self.inline_dispatch.as_ref(),
         );
+        if let Some(trace) = &self.execution.trace {
+            trace.emit();
+        }
         self.dispatch_profile.emit_checkpoint();
         self
     }
@@ -1119,20 +1131,22 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         let defaults = FsProfile::parse(|_| None).unwrap();
-        assert!(defaults.guest_cache && defaults.root_data_cache);
+        assert!(defaults.guest_cache);
+        assert!(matches!(
+            defaults.cache,
+            env::CachePolicy::Firmware {
+                root_data: true,
+                physical_data: false,
+                logical_data: false,
+                directory_names: false,
+                logical_directory: false,
+                readonly_flush: false,
+            }
+        ));
         assert!(!defaults.host_writeback && !defaults.negative_entry_cache);
-        assert!(defaults.inline_metadata && defaults.rngk_readindex);
         assert_eq!(defaults.queue_handoff, env::QueueHandoff::Forced);
-        let disabled = FsProfile::parse(|key| {
-            matches!(key, env::INLINE_METADATA | env::RNGK_READINDEX).then(|| "0".into())
-        })
-        .unwrap();
-        assert!(!disabled.inline_metadata && !disabled.rngk_readindex);
-        assert!(!defaults.directory_names_cache);
         assert!(!defaults.prepared_copy_up);
         assert!(!defaults.object_read_barriers);
-        assert!(!defaults.logical_directory_cache);
-        assert!(!defaults.logical_data_cache);
         assert_eq!(defaults.writeback, None);
         for value in ["0", "1", "", "false", "arbitrary"] {
             let profile =
@@ -1146,9 +1160,7 @@ mod tests {
         for key in [
             env::CACHE_EXPERIMENT,
             env::GUEST_CACHE,
-            env::INLINE_METADATA,
             env::QUEUE_HANDOFF,
-            env::RNGK_READINDEX,
             env::HOST_WRITEBACK,
             env::HOST_WRITEBACK_CONFIG,
             env::DIRECTORY_CACHE_CAPACITY,
@@ -1192,12 +1204,21 @@ mod tests {
             })
             .unwrap();
             assert!(reads.values().all(|count| *count == 1));
+            let env::CachePolicy::Firmware {
+                directory_names,
+                logical_directory,
+                logical_data,
+                ..
+            } = profile.cache
+            else {
+                panic!("expected firmware cache policy");
+            };
             for enabled in [
-                profile.directory_names_cache,
+                directory_names,
                 profile.prepared_copy_up,
                 profile.object_read_barriers,
-                profile.logical_directory_cache,
-                profile.logical_data_cache,
+                logical_directory,
+                logical_data,
             ] {
                 assert_eq!(enabled, value == "1");
             }
@@ -1234,6 +1255,7 @@ mod tests {
             shm_region: None,
             overlay_role: OverlayRole::Mount,
             check_mountpoint: false,
+            metadata_ops: false,
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,
             overlay_cfg: None,
@@ -1355,30 +1377,33 @@ mod tests {
     }
 
     #[test]
-    fn lower_data_cache_is_automatic_only_for_native_linux_guests() {
+    fn firmware_lower_data_cache_requires_explicit_opt_in() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        for rust_guest in [true, false] {
-            let parse = |setting: Option<&OsStr>| {
-                FsProfile::parse_for_guest(rust_guest, |key| {
-                    setting
-                        .filter(|_| key == env::LOWER_DATA_CACHE)
-                        .map(OsStr::to_owned)
-                })
-                .map(|profile| profile.lower_data_cache)
-            };
+        let parse = |setting: Option<&OsStr>| {
+            FsProfile::parse(|key| {
+                setting
+                    .filter(|_| key == env::LOWER_DATA_CACHE)
+                    .map(OsStr::to_owned)
+            })
+            .map(|profile| {
+                matches!(
+                    profile.cache,
+                    env::CachePolicy::Firmware {
+                        physical_data: true,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(!parse(None).unwrap());
+        assert!(!parse(Some(OsStr::new("0"))).unwrap());
+        assert!(parse(Some(OsStr::new("1"))).unwrap());
+        for value in [b"".as_slice(), b"true", b"2", b" 1", b"1 ", b"\xff"] {
             assert_eq!(
-                parse(None).unwrap(),
-                rust_guest && cfg!(target_os = "linux")
+                parse(Some(OsStr::from_bytes(value))).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
             );
-            assert!(!parse(Some(OsStr::new("0"))).unwrap());
-            assert!(parse(Some(OsStr::new("1"))).unwrap());
-            for value in [b"".as_slice(), b"true", b"2", b" 1", b"1 ", b"\xff"] {
-                assert_eq!(
-                    parse(Some(OsStr::from_bytes(value))).unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-            }
         }
     }
 
@@ -1821,6 +1846,7 @@ mod tests {
         .unwrap();
         let allocator = InodeAllocator::new();
         let execution = Execution {
+            trace: None,
             mem: mem.clone(),
             server: FsServer::Null(Server::new(
                 AugmentFs::new(NullFs, &allocator, vec![]),

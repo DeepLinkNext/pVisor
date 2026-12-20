@@ -179,8 +179,7 @@ cgroup also includes other guest tasks.
 
 Two alternating pairs used the same kernel image (SHA-256
 `8eb485ad49c32f43bdf94825b962d27b908fab44ba79c62cc19be996fba07bbf`).
-The sampled control set `PVISOR_DIAG_NATIVE_TICKLESS=0`. The interval arm
-used the default. Both arms retained the 1 kHz ARM timer.
+Both sampled and interval accounting retained the 1 kHz ARM timer.
 
 | Run | Busy wall (ms) | Process CPU (ms) | getrusage (ms) | /proc/self/stat ticks | Root cpu.stat (µs) |
 | --- | ---: | ---: | ---: | ---: | ---: |

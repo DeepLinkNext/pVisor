@@ -499,8 +499,9 @@ impl DirEntry {
                         ino: child.ino,
                         type_: child.typ,
                         offset: slot + NUM_SPECIAL_ENTRIES,
+                        resume: slot + NUM_SPECIAL_ENTRIES + 1,
                     });
-            visitor.visit_slots(&mut entries, idx)
+            visitor.visit_batch(&mut entries, idx)
         };
 
         let mut iterate_idx = idx;

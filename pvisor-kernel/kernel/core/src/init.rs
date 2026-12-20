@@ -115,6 +115,7 @@ fn bsp_idle_loop() {
 
     // Wait till the init process becomes zombie.
     while !init_process.status().is_zombie() {
+        crate::sched::pull_idle();
         #[cfg(target_arch = "x86_64")]
         crate::time::idle::wait();
         #[cfg(not(target_arch = "x86_64"))]
@@ -135,6 +136,7 @@ fn ap_idle_loop() {
     );
 
     loop {
+        crate::sched::pull_idle();
         #[cfg(target_arch = "x86_64")]
         crate::time::idle::wait();
         #[cfg(not(target_arch = "x86_64"))]
@@ -224,6 +226,8 @@ static INIT_PROCESS: Once<Arc<Process>> = Once::new();
 fn init_in_first_kthread() {
     component::init_all(InitStage::Kthread, component::parse_metadata!()).unwrap();
     crate::thread::init_in_first_kthread();
+    crate::syscall::profile::init();
+    crate::syscall::fs_trace::init();
     #[cfg(target_arch = "x86_64")]
     if aster_virtio::has_free_page_reporter() {
         ThreadOptions::new(crate::time::idle::run_free_page_reporting).spawn();

@@ -40,7 +40,7 @@ pub(super) struct VirtioFsFile {
 
 impl VirtioFsFile {
     pub(super) fn supports_lazy_open(&self) -> bool {
-        matches!(self.cache_policy, CachePolicy::Cached)
+        matches!(self.cache_policy, CachePolicy::Immutable)
             && (self.open_handle.open_flags()
                 - (FuseOpenFlags::FOPEN_KEEP_CACHE | FuseOpenFlags::FOPEN_NOFLUSH))
                 .is_empty()
@@ -71,7 +71,7 @@ impl Drop for VirtioFsFile {
                 return;
             }
             CachePolicy::Direct => return,
-            CachePolicy::Cached => (),
+            CachePolicy::Immutable | CachePolicy::Cached => (),
         }
 
         let fs = self.inode.fs_ref();
@@ -135,10 +135,12 @@ impl FileOps for VirtioFsFile {
             if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
-            let stage = stage.lock();
-            if stage.can_write_baseline(self.inode.ino()) {
-                let (size, pages) = stage.lock_baseline_pages(&self.inode)?;
-                drop(stage);
+            let state = stage.lock();
+            if state.can_write_baseline(self.inode.ino()) {
+                let (_, pages) = state.baseline_pages(&self.inode)?;
+                drop(state);
+                let pages = pages.lock();
+                let size = stage.lock().metadata(self.inode.ino())?.size;
                 return read_segments(writers, |done, writer| {
                     pages.read(size, offset + done, writer)
                 });
@@ -147,6 +149,7 @@ impl FileOps for VirtioFsFile {
         if !status_flags.contains(StatusFlags::O_DIRECT) {
             match &self.cache_policy {
                 CachePolicy::Lower(object) => return object.read_at(offset, writers),
+                CachePolicy::Immutable => return self.inode.read_inode_pages(offset, writers),
                 CachePolicy::Cached => return self.inode.cached_read_at(offset, writers, fh),
                 CachePolicy::Direct => (),
             }
@@ -170,16 +173,14 @@ impl FileOps for VirtioFsFile {
             if status_flags.contains(StatusFlags::O_DIRECT) {
                 return_errno!(Errno::EOPNOTSUPP);
             }
-            let mut reservation = fs.reserve_wal_write(reader.remain())?;
-            let count = stage.lock().write_baseline(
-                &self.inode,
+            let (object, pages) = stage.lock().baseline_pages(&self.inode)?;
+            return fs.write_wal(
+                (self.inode.ino(), object),
+                pages,
                 offset,
-                status_flags.contains(StatusFlags::O_APPEND),
                 reader,
-                reservation.as_mut(),
-            )?;
-            drop(reservation);
-            return fs.finish_wal_write(count, status_flags);
+                status_flags,
+            );
         }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
@@ -216,12 +217,9 @@ impl PerOpenFileOps for VirtioFsFile {
             }
             let stage = stage.lock();
             if stage.can_write_baseline(self.inode.ino()) {
-                return Ok(MappableObject::PrivateFile(
-                    self.inode
-                        .wal_pages(stage.metadata(self.inode.ino())?.size, &stage.idle_pages)?
-                        .lock()
-                        .vmo(),
-                ));
+                let (_, pages) = stage.baseline_pages(&self.inode)?;
+                drop(stage);
+                return Ok(MappableObject::PrivateFile(pages.lock().vmo()));
             }
             drop(stage);
             let vmo = match &self.cache_policy {
@@ -278,9 +276,14 @@ impl PerOpenFileOps for VirtioFsFile {
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(Some(object.size()));
         }
-        // The cached inode size may be stale. Refreshing attributes here keeps
-        // `SEEK_END` consistent with the latest file size on the server.
-        self.inode.revalidate_attr(Some(self.open_handle.fh()))?;
+        if matches!(self.cache_policy, CachePolicy::Immutable) {
+            return Ok(Some(self.inode.size()));
+        }
+        if matches!(self.cache_policy, CachePolicy::Cached) {
+            self.inode.revalidate_data(self.open_handle.fh())?;
+        } else {
+            self.inode.revalidate_attr(Some(self.open_handle.fh()))?;
+        }
 
         Ok(Some(self.inode.size()))
     }
@@ -398,6 +401,8 @@ impl PerOpenFileOps for LazyReadOnlyFile {
 pub(super) enum CachePolicy {
     /// Pages and EOF belong to this OPEN's immutable backing object.
     Lower(Arc<LowerObject>),
+    /// The host guarantees stable file contents and metadata for the entire mount.
+    Immutable,
     /// I/O goes through the page cache.
     Cached,
     /// I/O bypasses the page cache and hits the FUSE server directly, due to

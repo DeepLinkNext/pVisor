@@ -33,6 +33,7 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
     let Some(task) = Task::current() else {
         return;
     };
+    crate::syscall::fs_trace::switched(&task, false);
     crate::time::cpu_runtime::switch_out(&task, irq_guard);
     let Some(thread_local) = task.as_thread_local() else {
         return;
@@ -41,7 +42,7 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
     thread_local.supp_user_context().before_schedule(irq_guard);
 }
 
-fn post_schedule_handler() {
+fn post_schedule_handler(previous: Option<&Task>) {
     // No races because preemption shouldn't happen in pre-/post-schedule handlers.
     CONTEXT_SWITCH_COUNTER
         .get()
@@ -61,6 +62,12 @@ fn post_schedule_handler() {
         vmar.vm_space().activate();
     }
     crate::time::cpu_runtime::switch_in(&task);
+    crate::syscall::fs_trace::switched(&task, true);
+    if ostd::cpu::num_cpus() > 1
+        && let Some(thread) = previous.and_then(AsThread::as_thread)
+    {
+        crate::sched::finish_switch(thread);
+    }
 }
 
 pub(super) fn init() {

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* Hardware probe for host mutations through a virtio-fs root. */
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -8,6 +9,7 @@
 #include <glob.h>
 #include <linux/magic.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,29 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x2000U
+#endif
+
+#ifdef STATX_MNT_ID
+static uint64_t mount_id(const struct statx *st)
+{
+    return st->stx_mnt_id;
+}
+#else
+#define STATX_MNT_ID 0x1000U
+
+static uint64_t mount_id(const struct statx *st)
+{
+    /* Older musl headers reserve the Linux mount ID slot as padding. */
+    enum { MOUNT_ID_OFFSET = 0x90 };
+    uint64_t id;
+    _Static_assert(sizeof(*st) >= MOUNT_ID_OFFSET + sizeof(id), "short statx");
+    memcpy(&id, (const unsigned char *)st + MOUNT_ID_OFFSET, sizeof(id));
+    return id;
+}
+#endif
 
 static void expect_fstatat(int dirfd, const char *path, int flags, off_t size,
                            mode_t mode)
@@ -188,11 +213,35 @@ static void expect_linux_transport(const char *expected)
     globfree(&paths);
 }
 
-static void parallel_reads(void)
+static void check_overwrites(int id)
+{
+    char path[32];
+    snprintf(path, sizeof(path), "/writer-%d", id);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0);
+    unsigned char expected[4096] = {0}, actual[4096];
+    assert(write(fd, expected, sizeof(expected)) == sizeof(expected));
+    for (size_t i = 0; i < sizeof(expected); i += 16) {
+        assert(pread(fd, actual, sizeof(actual), 0) == sizeof(actual));
+        assert(!memcmp(actual, expected, sizeof(actual)));
+        memset(expected + i, id + 1, 16);
+        assert(pwrite(fd, expected + i, 16, i) == 16);
+    }
+    assert(fsync(fd) == 0);
+    assert(pread(fd, actual, sizeof(actual), 0) == sizeof(actual));
+    assert(!memcmp(actual, expected, sizeof(actual)));
+    assert(close(fd) == 0);
+}
+
+static void parallel_io(int overwrite)
 {
     enum { READERS = 4 };
     int start[2];
     pid_t readers[READERS];
+    if (overwrite && sysconf(_SC_NPROCESSORS_ONLN) == 1) {
+        check_overwrites(0);
+        return;
+    }
     assert(sysconf(_SC_NPROCESSORS_ONLN) == READERS);
     assert(pipe(start) == 0);
     for (int i = 0; i < READERS; i++) {
@@ -205,11 +254,16 @@ static void parallel_reads(void)
         CPU_SET(i, &cpus);
         assert(sched_setaffinity(0, sizeof(cpus), &cpus) == 0);
         assert(close(start[1]) == 0);
+        char signal;
+        if (overwrite) {
+            assert(read(start[0], &signal, 1) == 1);
+            check_overwrites(i);
+            _exit(0);
+        }
         char path[32], value[2] = {(char)('0' + i), '\0'};
         snprintf(path, sizeof(path), "/reader-%d", i);
         int own = open(path, O_RDONLY), shared = open("/subject", O_RDONLY);
         assert(own >= 0 && shared >= 0);
-        char signal;
         assert(read(start[0], &signal, 1) == 1);
         for (int j = 0; j < 128; j++) {
             expect_read(own, 0, value);
@@ -272,7 +326,7 @@ static int wide_directory(unsigned count)
     assert(statx(AT_FDCWD, "mount", 0, mask, &by_path) == 0);
     assert(statx(mounted, "", AT_EMPTY_PATH, mask, &by_fd) == 0);
     assert((by_path.stx_mask & STATX_MNT_ID) && (by_path.stx_attributes & STATX_ATTR_MOUNT_ROOT));
-    assert(by_path.stx_mnt_id == by_fd.stx_mnt_id && by_path.stx_ino == by_fd.stx_ino &&
+    assert(mount_id(&by_path) == mount_id(&by_fd) && by_path.stx_ino == by_fd.stx_ino &&
            by_path.stx_dev_minor == by_fd.stx_dev_minor && by_path.stx_dev_major == by_fd.stx_dev_major);
     assert(close(mounted) == 0);
     assert(umount("mount") == 0);
@@ -323,8 +377,87 @@ static int wal_scan(unsigned count)
     return 0;
 }
 
+static int cache_routing(int private)
+{
+    int other = -1;
+    if (private) {
+        other = open("/file-0", O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(other >= 0 && write(other, "old", 3) == 3);
+    }
+    int fd[8];
+    for (int i = 0; i < 8; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "/file-%d", i);
+        fd[i] = open(name, O_RDONLY);
+        assert(fd[i] >= 0);
+    }
+    for (int pass = 0; pass < 16; ++pass) {
+        /* Outlive the private fixture's 1 ms metadata TTL. */
+        assert(usleep(4000) == 0);
+        for (int i = 0; i < 8; ++i) {
+            expect_read(fd[i], 0, "old");
+            assert(lseek(fd[i], 0, SEEK_END) == 3);
+        }
+    }
+    if (private) {
+        expect_read(fd[0], 0, "old");
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child)
+            _exit(pwrite(other, "new", 3, 0) == 3 ? 0 : 1);
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        expect_read(fd[0], 0, "new");
+        assert(pwrite(other, "tail", 4, 3) == 4);
+        assert(lseek(fd[0], 0, SEEK_END) == 7);
+        expect_read(fd[0], 0, "newtail");
+        assert(close(other) == 0);
+    } else {
+        await_host("restore-mtime");
+        expect_read(fd[0], 0, "new");
+        await_host("grow");
+        assert(lseek(fd[0], 0, SEEK_END) == 7);
+        expect_read(fd[0], 0, "newtail");
+        await_host("shrink");
+        assert(lseek(fd[0], 0, SEEK_END) == 2);
+        expect_read(fd[0], 0, "ne");
+        await_host("replace");
+        expect_read(fd[0], 0, "ne");
+        int fresh = open("/file-0", O_RDONLY);
+        assert(fresh >= 0);
+        expect_read(fresh, 0, "replacement");
+        assert(close(fresh) == 0);
+        /* Allocate parent node IDs together, not interleaved with child IDs.
+           A stride of two aliases four queues into just two in the control. */
+        for (int i = 0; i < 8; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dir-%d", i);
+            struct stat st;
+            assert(stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        for (int i = 0; i < 128; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dir-%d/item", i % 8);
+            struct stat st;
+            assert(stat(path, &st) == 0 && st.st_size == i % 8);
+        }
+    }
+    for (int i = 0; i < 8; ++i)
+        assert(close(fd[i]) == 0);
+    puts("CACHE_ROUTING_OK");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--private-cache"))
+        return cache_routing(1);
+    if (argc == 2 && !strcmp(argv[1], "--shared-cache"))
+        return cache_routing(0);
+    if (argc == 2 && !strcmp(argv[1], "--handoff")) {
+        parallel_io(1);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--wal-scan") == 0)
         return wal_scan(strtoul(argv[2], NULL, 10));
     if (argc == 3 && strcmp(argv[1], "--open-metadata") == 0)
@@ -342,7 +475,7 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[2], "--parallel") == 0) {
         if (strcmp(argv[1], "native"))
             expect_linux_transport(argv[1]);
-        parallel_reads();
+        parallel_io(0);
     } else if (argc == 2) {
         expect_linux_transport(argv[1]);
     }
@@ -353,8 +486,11 @@ int main(int argc, char **argv)
     int reader = open("/subject", O_RDONLY);
     int updater = open("/subject", O_RDWR);
     int writer = open("/subject", O_WRONLY);
-    if (reader < 0 || updater < 0 || writer < 0)
+    if (reader < 0 || updater < 0 || writer < 0) {
+        fprintf(stderr, "subject open: reader=%d updater=%d writer=%d errno=%d\n",
+                reader, updater, writer, errno);
         return 21;
+    }
     expect_read(reader, 0, "old");
     expect_read(updater, 1, "ld");
     char byte;

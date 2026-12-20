@@ -80,6 +80,11 @@ fn mapped_writeback(path: &Path) {
     unsafe { addr.write_bytes(b'b', MAP_LEN) };
     assert_eq!(unsafe { syncfs(root.as_raw_fd()) }, 0);
     handshake("synced");
+    // A clean sync pass must not unregister a still-writable mapping.
+    assert_eq!(unsafe { syncfs(root.as_raw_fd()) }, 0);
+    unsafe { addr.add(4096).write_bytes(b'c', 4096) };
+    assert_eq!(unsafe { syncfs(root.as_raw_fd()) }, 0);
+    handshake("redirtied");
     assert_eq!(unsafe { munmap(addr, MAP_LEN) }, 0);
 }
 

@@ -4,14 +4,18 @@
 
 #![warn(unused)]
 
-use alloc::{boxed::Box, sync::Arc};
-use core::{fmt, ops::Bound, sync::atomic::Ordering};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    ops::Bound,
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
+};
 
 use ostd::{
     arch::read_tsc as sched_clock,
     cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus},
     irq::disable_local,
-    sync::{LocalIrqDisabled, SpinLock},
+    sync::{LocalIrqDisabled, SpinLock, SpinLockGuard, Waiter, Waker},
     task::{
         AtomicCpuId, Task,
         scheduler::{
@@ -26,7 +30,10 @@ use super::{
     nice::Nice,
     stats::{SchedulerStats, set_stats_from_scheduler},
 };
-use crate::thread::{AsThread, Thread};
+use crate::{
+    process::posix_thread::AsPosixThread,
+    thread::{AsThread, Thread},
+};
 
 mod policy;
 mod time;
@@ -44,8 +51,10 @@ pub(crate) use self::{
 
 type SchedEntity = (Arc<Task>, Arc<Thread>);
 
+static SCHEDULER: spin::Once<ClassScheduler> = spin::Once::new();
+
 pub(crate) fn init() {
-    let scheduler = Box::leak(Box::new(ClassScheduler::new()));
+    let scheduler = SCHEDULER.call_once(ClassScheduler::new);
 
     // Inject the scheduler into the ostd for actual scheduling work.
     inject_scheduler(scheduler);
@@ -74,8 +83,14 @@ pub(crate) struct ClassScheduler {
     /// preventing potential deadlocks due to the fact that
     /// the runqueues may be accessed in both the task and interrupt context (L1 and L2).
     rqs: Box<[SpinLock<PerCpuClassRqSet, LocalIrqDisabled>]>,
+    // Placement hints only. Queue membership is always decided under the runqueue lock.
+    loads: Box<[CpuLoad]>,
     last_chosen_cpu: AtomicCpuId,
 }
+
+// Independent CPUs publish load changes on the context-switch path.
+#[repr(align(64))]
+struct CpuLoad(AtomicU32);
 
 /// Represents the run queue for each CPU core. It stores a list of run queues for
 /// scheduling classes in its corresponding CPU core. The current task of this CPU
@@ -148,29 +163,53 @@ trait SchedClassRq: Send + fmt::Debug {
 /// scheduling class.
 #[derive(Debug)]
 pub(crate) struct SchedAttr {
+    // Lock order: placement, then one run queue. Never wait for placement under a run queue.
+    placement: SpinLock<Placement, LocalIrqDisabled>,
+    dispatch: AtomicU8,
     policy: SchedPolicyState,
     last_cpu: AtomicCpuId,
     real_time: real_time::RealTimeAttr,
     fair: fair::FairAttr,
 }
 
+#[derive(Default)]
+struct Placement {
+    reset_on_fork: bool,
+    migration_waiters: Vec<Arc<Waker>>,
+}
+
+impl fmt::Debug for Placement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Placement")
+            .field("reset_on_fork", &self.reset_on_fork)
+            .field("migration_waiters", &self.migration_waiters.len())
+            .finish()
+    }
+}
+
+// A task can already be queued while its old CPU still owns the kernel stack.
+const OFF_CPU: u8 = 0;
+const DISPATCHED: u8 = 1;
+const MOVE_AFTER_SWITCH: u8 = 2;
+
 impl SchedAttr {
     /// Constructs a new `SchedAttr` with the given scheduling policy.
     pub(crate) fn new(policy: SchedPolicy) -> Self {
         Self {
+            placement: SpinLock::new(Placement::default()),
+            dispatch: AtomicU8::new(OFF_CPU),
             policy: SchedPolicyState::new(policy),
             last_cpu: AtomicCpuId::default(),
             real_time: {
                 let (prio, policy) = match policy {
-                    SchedPolicy::RealTime { rt_prio, rt_policy } => (rt_prio.get(), rt_policy),
+                    SchedPolicy::RealTime {
+                        rt_prio, rt_policy, ..
+                    } => (rt_prio.get(), rt_policy),
                     _ => (RealTimePriority::MAX.get(), Default::default()),
                 };
                 real_time::RealTimeAttr::new(prio, policy)
             },
-            fair: fair::FairAttr::new(match policy {
-                SchedPolicy::Fair(nice) => nice,
-                _ => Nice::default(),
-            }),
+            fair: fair::FairAttr::new(policy),
         }
     }
 
@@ -187,44 +226,84 @@ impl SchedAttr {
         self.policy_kind() == SchedPolicyKind::Idle
     }
 
-    /// Updates the scheduling policy of the thread.
-    ///
-    /// Specifically for real-time policies, if the new policy doesn't
-    /// specify a base slice factor for RR, the old one will be kept.
-    pub(crate) fn set_policy(&self, policy: SchedPolicy) {
-        self.policy.set(policy, |policy| match policy {
-            SchedPolicy::RealTime { rt_prio, rt_policy } => {
-                self.real_time.update(rt_prio.get(), rt_policy);
+    pub(crate) fn user_policy(&self) -> (SchedPolicy, bool) {
+        let placement = self.placement.lock();
+        (self.policy(), placement.reset_on_fork)
+    }
+
+    pub(crate) fn child_policy(&self) -> SchedPolicy {
+        let (mut policy, reset) = self.user_policy();
+        if reset {
+            if matches!(policy, SchedPolicy::RealTime { .. }) {
+                return SchedPolicy::default();
             }
-            SchedPolicy::Fair(nice) => self.fair.update(nice),
-            _ => {}
-        });
-        self.policy_changed();
+            if policy.nice() < Nice::default() {
+                policy.set_nice(Nice::default());
+            }
+        }
+        policy
     }
 
     pub(crate) fn update_policy<T>(&self, f: impl FnOnce(&mut SchedPolicy) -> T) -> T {
-        let result = self.policy.update(|policy| {
-            let ret = f(policy);
-            match *policy {
-                SchedPolicy::RealTime { rt_prio, rt_policy } => {
-                    self.real_time.update(rt_prio.get(), rt_policy);
-                }
-                SchedPolicy::Fair(nice) => self.fair.update(nice),
-                _ => {}
-            }
-            ret
-        });
-        self.policy_changed();
-        result
+        self.update_user_policy(|policy, _| f(policy))
     }
 
-    fn policy_changed(&self) {
-        #[cfg(target_arch = "x86_64")]
-        if ostd::timer::event_timer_enabled()
-            && let Some(cpu) = self.last_cpu()
-        {
-            refresh_preemption_on(cpu);
+    pub(crate) fn update_user_policy<T>(
+        &self,
+        f: impl FnOnce(&mut SchedPolicy, &mut bool) -> T,
+    ) -> T {
+        let mut placement = self.placement.lock();
+        let old = self.policy();
+        let mut new = old;
+        let result = f(&mut new, &mut placement.reset_on_fork);
+        if new == old {
+            return result;
         }
+        // Inactive nice changes must not move a FIFO/RR task to the back of its queue.
+        if matches!(old, SchedPolicy::RealTime { .. } | SchedPolicy::UserIdle(_)) {
+            let mut renamed = old;
+            renamed.set_nice(new.nice());
+            if renamed == new {
+                self.policy.set(new, |_| {});
+                return result;
+            }
+        }
+        let apply = || {
+            self.policy.set(new, |policy| match policy {
+                SchedPolicy::RealTime {
+                    rt_prio, rt_policy, ..
+                } => {
+                    self.real_time.update(rt_prio.get(), rt_policy);
+                }
+                SchedPolicy::Fair(_) | SchedPolicy::UserIdle(_) => self.fair.update(policy),
+                _ => {}
+            })
+        };
+        let Some(cpu) = self.last_cpu() else {
+            apply();
+            return result;
+        };
+        let scheduler = SCHEDULER.get().unwrap();
+        let mut rq = scheduler.rqs[cpu.as_usize()].lock();
+        let current = rq
+            .current
+            .as_ref()
+            .is_some_and(|((_, thread), _)| core::ptr::eq(thread.sched_attr(), self));
+        if current || (rq.fair.is_empty() && new.kind() == SchedPolicyKind::Fair) {
+            // Charge the elapsed interval at the old weight before changing class.
+            let _ = rq.update_current(UpdateFlags::Tick);
+        }
+        let queued = if current { None } else { rq.remove(self) };
+        apply();
+        if let Some(entity) = queued {
+            rq.enqueue_entity(entity, None);
+        } else if !current {
+            return result;
+        }
+        drop(rq);
+        drop(placement);
+        refresh_preemption_on(cpu);
+        result
     }
 
     pub(crate) fn last_cpu(&self) -> Option<CpuId> {
@@ -236,7 +315,6 @@ impl SchedAttr {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn refresh_preemption_on(cpu: CpuId) {
     use ostd::task::scheduler::check_preemption;
 
@@ -251,31 +329,36 @@ fn refresh_preemption_on(cpu: CpuId) {
 impl Scheduler for ClassScheduler {
     fn enqueue(&self, task: Arc<Task>, flags: EnqueueFlags) -> Option<CpuId> {
         let thread = task.as_thread()?.clone();
-
-        let (still_in_rq, cpu) = {
-            let selected_cpu_id = self.select_cpu(&thread, flags);
-
-            if let Err(task_cpu_id) = task.cpu().set_if_is_none(selected_cpu_id) {
-                debug_assert!(flags != EnqueueFlags::Spawn);
-                (true, task_cpu_id)
-            } else {
-                (false, selected_cpu_id)
+        let attr = thread.sched_attr();
+        let _placement = attr.placement.lock();
+        if let Some(owner) = task.cpu().get() {
+            // Serialize the wake with park_current's check-and-dequeue.
+            let _owner = self.rqs[owner.as_usize()].lock();
+            if task.cpu().get().is_some() {
+                return None;
             }
-        };
-
-        let mut rq = self.rqs[cpu.as_usize()].lock();
-
-        // Note: call set_if_is_none again to prevent a race condition.
-        if still_in_rq && task.cpu().set_if_is_none(cpu).is_err() {
-            return None;
         }
+        let cpu = self.select_cpu(&thread, flags);
+        let lag = attr
+            .last_cpu()
+            .filter(|old| *old != cpu)
+            .map(|old| self.rqs[old.as_usize()].lock().fair.lag(attr));
+        let mut rq = self.rqs[cpu.as_usize()].lock();
+        task.cpu().set_anyway(cpu);
 
-        // Preempt if the new task has a higher priority.
+        // Placement pins the incoming policy; the runqueue lock pins the current
+        // task's class and weight. Inactive nice changes cannot affect either.
+        let kind = attr.policy_kind();
         let should_preempt = rq
             .current
             .as_ref()
             .is_none_or(|((_, rq_current_thread), _)| {
-                thread.sched_attr().policy() < rq_current_thread.sched_attr().policy()
+                let current = rq_current_thread.sched_attr();
+                if kind == SchedPolicyKind::Fair && current.policy_kind() == SchedPolicyKind::Fair {
+                    attr.fair.preempts(&current.fair)
+                } else {
+                    attr.policy().preempts(current.policy())
+                }
             });
 
         thread.sched_attr().set_last_cpu(cpu);
@@ -283,7 +366,7 @@ impl Scheduler for ClassScheduler {
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled()
             && rq.fair.is_empty()
-            && thread.sched_attr().policy_kind() == SchedPolicyKind::Fair
+            && kind == SchedPolicyKind::Fair
             && rq.current.as_ref().is_some_and(|((_, current), _)| {
                 current.sched_attr().policy_kind() == SchedPolicyKind::Fair
             })
@@ -291,7 +374,26 @@ impl Scheduler for ClassScheduler {
             // Update min_vruntime before admitting the first contender.
             let _ = rq.update_current(UpdateFlags::Tick);
         }
-        rq.enqueue_entity((task, thread), Some(flags));
+        if let Some(lag) = lag {
+            rq.fair.restore_lag(attr, lag);
+        }
+        // Only the first local contender can request an equal-priority handoff.
+        // Leave selection to the normal scheduler, including any intervening wake.
+        let should_preempt = should_preempt
+            || (flags == EnqueueFlags::Wake
+                && kind == SchedPolicyKind::Fair
+                && lag.is_none()
+                && cpu == CpuId::current_racy()
+                && attr.dispatch.load(Ordering::Acquire) == OFF_CPU
+                && rq.can_handoff_to(&thread));
+        rq.enqueue_task(task, kind, Some(flags));
+        self.publish_load(cpu, &rq);
+        if crate::syscall::fs_trace::enabled()
+            && flags == EnqueueFlags::Wake
+            && let Some(posix) = thread.as_posix_thread()
+        {
+            crate::syscall::fs_trace::wake(posix.tid(), cpu);
+        }
 
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled() && !should_preempt {
@@ -312,6 +414,7 @@ impl Scheduler for ClassScheduler {
         let guard = disable_local();
         let mut lock = self.rqs[guard.current_cpu().as_usize()].lock();
         f(&mut *lock);
+        self.publish_load(guard.current_cpu(), &lock);
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled() {
             lock.arm_preemption(&guard);
@@ -337,47 +440,93 @@ impl ClassScheduler {
         };
         ClassScheduler {
             rqs: all_cpus().map(class_rq).collect(),
+            loads: all_cpus().map(|_| CpuLoad(AtomicU32::new(0))).collect(),
             last_chosen_cpu: AtomicCpuId::default(),
         }
     }
 
-    // TODO: Implement a better algorithm and replace the current naive implementation.
+    fn publish_load(&self, cpu: CpuId, rq: &PerCpuClassRqSet) {
+        if self.loads.len() == 1 {
+            return;
+        }
+        let PerCpuLoadStats { queue_len, is_idle } = rq.load_stats();
+        let load = queue_len + u32::from(!is_idle);
+        let hint = &self.loads[cpu.as_usize()].0;
+        if hint.load(Ordering::Relaxed) != load {
+            hint.store(load, Ordering::Relaxed);
+        }
+    }
+
     fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
-        if let Some(last_cpu) = thread.sched_attr().last_cpu() {
-            return last_cpu;
+        if self.loads.len() == 1 {
+            return CpuId::bsp();
         }
-        debug_assert!(flags == EnqueueFlags::Spawn);
-
-        let guard = disable_local();
-
-        let mut selected = guard.current_cpu();
-        let mut minimum_load = u32::MAX;
-
-        // Set `selected` as `candidate` if the candidate's load is smaller.
-        let test_candidate = |candidate: CpuId| {
-            let PerCpuLoadStats { queue_len, .. } =
-                self.rqs[candidate.as_usize()].lock().load_stats();
-            let load = queue_len;
-            if load < minimum_load {
-                minimum_load = load;
-                selected = candidate;
+        let attr = thread.sched_attr();
+        if let Some(last) = attr.last_cpu() {
+            debug_assert!(flags == EnqueueFlags::Wake);
+            // A wake racing a context save must stay on the old CPU until finish_switch.
+            if attr.dispatch.load(Ordering::Acquire) != OFF_CPU {
+                return last;
             }
-        };
-
+            if thread
+                .atomic_cpu_affinity()
+                .contains(last, Ordering::Relaxed)
+            {
+                if self.loads[last.as_usize()].0.load(Ordering::Relaxed) == 0
+                    || attr.policy_kind() != SchedPolicyKind::Fair
+                    || thread.as_posix_thread().is_none()
+                {
+                    return last;
+                }
+                let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
+                return Self::cycle_after(last, &affinity)
+                    .find(|cpu| self.loads[cpu.as_usize()].0.load(Ordering::Relaxed) == 0)
+                    .unwrap_or(last);
+            }
+        }
         let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
-        match self.last_chosen_cpu.get() {
-            Some(cpu) => {
-                // Perform a round-robin selection starting after the last chosen CPU.
-                //
-                // It still checks every CPU in the affinity set to find the one with the
-                // minimum load, but avoids selecting the same CPU again in case of a tie.
-                Self::cycle_after(cpu, &affinity).for_each(test_candidate)
-            }
-            None => affinity.iter().for_each(test_candidate),
-        }
+        self.choose_allowed(&affinity)
+    }
 
+    fn choose_allowed(&self, affinity: &CpuSet) -> CpuId {
+        let load = |cpu: CpuId| self.loads[cpu.as_usize()].0.load(Ordering::Relaxed);
+        let selected = match self.last_chosen_cpu.get() {
+            Some(cpu) => least_loaded(Self::cycle_after(cpu, affinity), load),
+            None => least_loaded(affinity.iter(), load),
+        }
+        .unwrap_or_else(|| disable_local().current_cpu());
         self.last_chosen_cpu.set_anyway(selected);
         selected
+    }
+
+    // The caller holds the task's placement lock. The task stays claimed
+    // throughout the transfer, so a concurrent wake cannot enqueue a duplicate.
+    fn move_queued(
+        &self,
+        attr: &SchedAttr,
+        from: CpuId,
+        to: CpuId,
+        mut source: SpinLockGuard<'_, PerCpuClassRqSet, LocalIrqDisabled>,
+    ) -> bool {
+        debug_assert_eq!(attr.dispatch.load(Ordering::Acquire), OFF_CPU);
+        debug_assert_ne!(from, to);
+        let Some(entity) = source.remove(attr) else {
+            return false;
+        };
+        let lag = source.fair.lag(attr);
+        self.publish_load(from, &source);
+        drop(source);
+
+        let mut target = self.rqs[to.as_usize()].lock();
+        if target.fair.is_empty() && attr.policy_kind() == SchedPolicyKind::Fair {
+            let _ = target.update_current(UpdateFlags::Tick);
+        }
+        target.fair.restore_lag(attr, lag);
+        entity.0.cpu().set_anyway(to);
+        attr.set_last_cpu(to);
+        target.enqueue_entity(entity, None);
+        self.publish_load(to, &target);
+        true
     }
 
     /// Returns a cycling iterator over the CPUs in the [`CpuSet`], starting *after*
@@ -394,7 +543,201 @@ impl ClassScheduler {
     }
 }
 
+/// Apply a mask under the same serialization as wakeup and policy changes.
+pub(crate) fn set_affinity(thread: &Thread, affinity: &CpuSet) {
+    let scheduler = SCHEDULER.get().unwrap();
+    let attr = thread.sched_attr();
+    let mut placement = attr.placement.lock();
+    thread
+        .atomic_cpu_affinity()
+        .store(affinity, Ordering::Relaxed);
+    let Some(from) = attr.last_cpu().filter(|cpu| !affinity.contains(*cpu)) else {
+        return;
+    };
+    let source = scheduler.rqs[from.as_usize()].lock();
+    match attr.dispatch.compare_exchange(
+        DISPATCHED,
+        MOVE_AFTER_SWITCH,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Err(OFF_CPU) => {
+            let to = scheduler.choose_allowed(affinity);
+            let moved = scheduler.move_queued(attr, from, to, source);
+            drop(placement);
+            if moved {
+                refresh_preemption_on(from);
+                refresh_preemption_on(to);
+            }
+        }
+        _ => {
+            drop(source);
+            if Thread::current().is_some_and(|current| core::ptr::eq(&*current, thread)) {
+                drop(placement);
+                Thread::yield_now();
+            } else {
+                // Join this handoff before finish_switch can commit the placement.
+                let (waiter, waker) = Waiter::new_pair();
+                placement.migration_waiters.push(waker);
+                drop(placement);
+                refresh_preemption_on(from);
+                waiter.wait();
+            }
+        }
+    }
+}
+
+/// OSTD has released the old context. A sleeping task is placed on its next wake.
+pub(crate) fn finish_switch(thread: &Thread) {
+    let attr = thread.sched_attr();
+    if attr
+        .dispatch
+        .compare_exchange(DISPATCHED, OFF_CPU, Ordering::AcqRel, Ordering::Acquire)
+        != Err(MOVE_AFTER_SWITCH)
+    {
+        return;
+    }
+    let scheduler = SCHEDULER.get().unwrap();
+    let mut placement = attr.placement.lock();
+    attr.dispatch.store(OFF_CPU, Ordering::Release);
+    let from = CpuId::current_racy();
+    let mut target = None;
+    if attr.last_cpu() == Some(from) {
+        let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
+        if !affinity.contains(from) {
+            let to = scheduler.choose_allowed(&affinity);
+            let source = scheduler.rqs[from.as_usize()].lock();
+            if scheduler.move_queued(attr, from, to, source) {
+                target = Some(to);
+            }
+        }
+    }
+    let waiters = core::mem::take(&mut placement.migration_waiters);
+    drop(placement);
+    if let Some(to) = target {
+        refresh_preemption_on(to);
+    }
+    for waker in waiters {
+        waker.wake_up();
+    }
+}
+
+fn can_pull(thread: &Thread, cpu: CpuId) -> bool {
+    let attr = thread.sched_attr();
+    attr.policy_kind() == SchedPolicyKind::Fair
+        && attr.dispatch.load(Ordering::Acquire) == OFF_CPU
+        && thread
+            .atomic_cpu_affinity()
+            .contains(cpu, Ordering::Relaxed)
+        && thread.as_posix_thread().is_some()
+}
+
+/// Pull at most one queued user task before entering idle, without a periodic tick.
+pub(crate) fn pull_idle() {
+    if ostd::cpu::num_cpus() == 1 || Task::need_yield() {
+        return;
+    }
+    let scheduler = SCHEDULER.get().unwrap();
+    let to = CpuId::current_racy();
+    for from in all_cpus() {
+        if from == to || scheduler.loads[from.as_usize()].0.load(Ordering::Relaxed) < 2 {
+            continue;
+        }
+        let Some(source) = scheduler.rqs[from.as_usize()].try_lock() else {
+            continue;
+        };
+        let candidate = source.fair.candidate(to);
+        drop(source);
+        let Some(task) = candidate else { continue };
+        let thread = task.as_thread().unwrap();
+        let attr = thread.sched_attr();
+        let Some(placement) = attr.placement.try_lock() else {
+            continue;
+        };
+        let source = scheduler.rqs[from.as_usize()].lock();
+        if attr.last_cpu() != Some(from)
+            || !can_pull(thread, to)
+            || scheduler.loads[from.as_usize()].0.load(Ordering::Relaxed) < 2
+            || scheduler.loads[to.as_usize()].0.load(Ordering::Relaxed) != 0
+        {
+            continue;
+        }
+        let moved = scheduler.move_queued(attr, from, to, source);
+        drop(placement);
+        if moved {
+            refresh_preemption_on(from);
+            refresh_preemption_on(to);
+            return;
+        }
+    }
+}
+
+fn least_loaded<T: Copy>(
+    candidates: impl Iterator<Item = T>,
+    load: impl Fn(T) -> u32,
+) -> Option<T> {
+    let mut best = None;
+    for candidate in candidates {
+        let value = load(candidate);
+        if value == 0 {
+            return Some(candidate);
+        }
+        if best.is_none_or(|(_, minimum)| value < minimum) {
+            best = Some((candidate, value));
+        }
+    }
+    best.map(|(cpu, _)| cpu)
+}
+
+#[cfg(ktest)]
+mod placement_tests {
+    use ostd::prelude::ktest;
+
+    use super::least_loaded;
+
+    #[ktest]
+    fn skip_busy_cpus_and_stop_at_first_idle() {
+        let loads = [1, 2, 0];
+        assert_eq!(least_loaded(0..4, |cpu| loads[cpu]), Some(2));
+    }
+
+    #[ktest]
+    fn preserve_affinity_order_on_busy_ties() {
+        let loads = [0, 1, 2, 1];
+        assert_eq!(
+            least_loaded([2, 3, 1].into_iter(), |cpu| loads[cpu]),
+            Some(3)
+        );
+    }
+}
+
 impl PerCpuClassRqSet {
+    fn can_handoff_to(&self, peer: &Thread) -> bool {
+        if !self.fair.is_empty() || !self.real_time.is_empty() || !self.stop.is_empty() {
+            return false;
+        }
+        let Some(((_, current), _)) = &self.current else {
+            return false;
+        };
+        let attr = current.sched_attr();
+        attr.policy_kind() == SchedPolicyKind::Fair
+            && peer.sched_attr().fair.eligible_for_handoff(&attr.fair)
+            && peer
+                .as_posix_thread()
+                .zip(current.as_posix_thread())
+                .is_some_and(|(a, b)| a.weak_process().ptr_eq(b.weak_process()))
+    }
+
+    fn remove(&mut self, attr: &SchedAttr) -> Option<SchedEntity> {
+        let task = match attr.policy_kind() {
+            SchedPolicyKind::Fair => self.fair.remove(attr),
+            SchedPolicyKind::RealTime => self.real_time.remove(attr),
+            _ => None,
+        }?;
+        let thread = task.as_thread().unwrap().clone();
+        Some((task, thread))
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn arm_preemption(&self, irq: &ostd::irq::DisabledLocalIrqGuard) {
         let deadline = if (self.fair.is_empty()
@@ -434,7 +777,16 @@ impl PerCpuClassRqSet {
     }
 
     fn enqueue_entity(&mut self, (task, thread): SchedEntity, flags: Option<EnqueueFlags>) {
-        match thread.sched_attr().policy_kind() {
+        self.enqueue_task(task, thread.sched_attr().policy_kind(), flags);
+    }
+
+    fn enqueue_task(
+        &mut self,
+        task: Arc<Task>,
+        kind: SchedPolicyKind,
+        flags: Option<EnqueueFlags>,
+    ) {
+        match kind {
             SchedPolicyKind::Stop => self.stop.enqueue(task, flags),
             SchedPolicyKind::RealTime => self.real_time.enqueue(task, flags),
             SchedPolicyKind::Fair => self.fair.enqueue(task, flags),
@@ -458,6 +810,20 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
+        // A remote migration or policy change can invalidate a pending preemption.
+        if let Some(((_, current), _)) = &self.current {
+            let attr = current.sched_attr();
+            if attr.dispatch.load(Ordering::Relaxed) != MOVE_AFTER_SWITCH
+                && self.stop.is_empty()
+                && match attr.policy_kind() {
+                    SchedPolicyKind::RealTime => !self.real_time.can_yield(attr),
+                    SchedPolicyKind::Fair => self.real_time.is_empty() && self.fair.is_empty(),
+                    _ => false,
+                }
+            {
+                return None;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled() {
             let _ = self.update_current(UpdateFlags::Tick);
@@ -465,9 +831,24 @@ impl LocalRunQueue for PerCpuClassRqSet {
         self.pick_next_entity().and_then(|next| {
             // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same
             // as the current task here.
-            if let Some((old, _)) = self.current.replace((next, CurrentRuntime::new())) {
-                self.enqueue_entity(old, None);
+            if let Some(((task, thread), _)) = self.current.take() {
+                // Higher-priority preemption preserves the interrupted task's FIFO position.
+                let attr = thread.sched_attr();
+                if attr.policy_kind() == SchedPolicyKind::RealTime
+                    && next.1.sched_attr().policy().preempts(attr.policy())
+                {
+                    self.real_time.enqueue_rt(task, true);
+                } else {
+                    self.enqueue_entity((task, thread), None);
+                }
             }
+            if ostd::cpu::num_cpus() > 1 {
+                next.1
+                    .sched_attr()
+                    .dispatch
+                    .store(DISPATCHED, Ordering::Release);
+            }
+            self.current = Some((next, CurrentRuntime::new()));
             self.current.as_ref().map(|((task, _), _)| task)
         })
     }
@@ -491,7 +872,11 @@ impl LocalRunQueue for PerCpuClassRqSet {
             lookahead = 4;
         }
 
+        let migrating = self.current.as_ref().is_some_and(|((_, thread), _)| {
+            thread.sched_attr().dispatch.load(Ordering::Relaxed) == MOVE_AFTER_SWITCH
+        });
         should_preempt
+            || migrating
             || (lookahead >= 1 && !self.stop.is_empty())
             || (lookahead >= 2 && !self.real_time.is_empty())
             || (lookahead >= 3 && !self.fair.is_empty())

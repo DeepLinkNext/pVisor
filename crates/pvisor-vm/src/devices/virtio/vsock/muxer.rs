@@ -219,6 +219,7 @@ impl VsockMuxer {
         queue: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
         frozen: bool,
+        _acked_features: u64,
     ) {
         self.queue = Some(queue.clone());
         self.mem = Some(mem.clone());
@@ -226,14 +227,16 @@ impl VsockMuxer {
 
         #[cfg(target_os = "macos")]
         {
-            let timesync = TimesyncThread::new(
-                self.stop.clone(),
-                self.cid,
-                mem.clone(),
-                queue.clone(),
-                interrupt.clone(),
-            );
-            self.parked_timesync = Some(timesync);
+            self.parked_timesync =
+                (_acked_features & (1 << uapi::VIRTIO_VSOCK_F_DGRAM) != 0).then(|| {
+                    TimesyncThread::new(
+                        self.stop.clone(),
+                        self.cid,
+                        mem.clone(),
+                        queue.clone(),
+                        interrupt.clone(),
+                    )
+                });
         }
 
         let (sender, receiver) = unbounded();
@@ -1279,6 +1282,21 @@ mod snapshot_channel_tests {
         assert!(mux.capture_state(true).unwrap_err().contains("release_queue=1"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[rstest::rstest]
+    #[case::stream_only(1 << uapi::VIRTIO_F_VERSION_1, false)]
+    #[case::datagrams(1 << uapi::VIRTIO_VSOCK_F_DGRAM, true)]
+    fn timesync_requires_negotiated_datagrams(#[case] features: u64, #[case] enabled: bool) {
+        use crate::devices::legacy::DummyIrqChip;
+
+        let mut mux = VsockMuxer::new(3, None, None, TsiFlags::empty());
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+        let queue = Arc::new(Mutex::new(VirtQueue::new(256)));
+        let interrupt = InterruptTransport::new(DummyIrqChip::new().into(), "test".into()).unwrap();
+        mux.activate(mem, queue, interrupt, true, features);
+        assert_eq!(mux.parked_timesync.is_some(), enabled);
+    }
+
     #[test]
     fn snapshot_channel_restores_only_closed_reverse_port_reservations() {
         use crate::devices::legacy::DummyIrqChip;
@@ -1342,7 +1360,7 @@ mod snapshot_channel_tests {
         saved.closed_reverse_ports.pop();
         child.restore_state(&saved).unwrap();
         let interrupt = InterruptTransport::new(DummyIrqChip::new().into(), "test".into()).unwrap();
-        child.activate(mem.clone(), queue, interrupt, true);
+        child.activate(mem.clone(), queue, interrupt, true, 0);
         // Replay late stream packets against both copies of the same closed ID.
         use crate::devices::virtio::{Descriptor, DescriptorChain};
         use vm_memory::Bytes;

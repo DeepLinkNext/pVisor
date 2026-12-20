@@ -42,6 +42,12 @@ struct Args {
     /// Shared Criterion result directory, including saved baselines.
     #[arg(long)]
     criterion_output: Option<PathBuf>,
+    /// Use six balanced blocks, without confidence intervals.
+    #[arg(long, requires = "micro")]
+    quick: bool,
+    /// Local, non-gating three-backend comparison: all, a subsystem or a workload.
+    #[arg(long)]
+    micro: Option<String>,
     /// List registered entries and readiness without running commands.
     #[arg(long)]
     list: bool,
@@ -110,6 +116,11 @@ fn configure(args: &Args) -> Criterion {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        args.micro.is_none()
+            || (args.entry == "vm/guest-kernels" && args.diagnose.is_none() && !args.smoke),
+        "--micro requires vm/guest-kernels"
+    );
     if args.list {
         print!("{}", include_str!("../../registry.csv"));
         return Ok(());
@@ -235,7 +246,7 @@ fn run() -> Result<()> {
                     args.criterion_args.is_empty() && args.criterion_output.is_none(),
                     "the guest-kernel comparison uses fixed blocks, not Criterion baselines"
                 );
-                vm_guest::publication::measure()?;
+                vm_guest::publication::measure(args.micro.as_deref(), args.quick)?;
             } else {
                 vm_guest::register(&mut c, entry == "vm/startup.md")?;
             }

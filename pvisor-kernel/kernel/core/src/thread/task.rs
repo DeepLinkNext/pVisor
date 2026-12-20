@@ -15,7 +15,7 @@ use crate::{
     cpu::LinuxAbi,
     prelude::*,
     process::{
-        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
+        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal},
         signal::{HandlePendingSignal, PauseReason, handle_pending_signal},
     },
     syscall::handle_syscall,
@@ -55,8 +55,11 @@ pub(crate) fn user_task_options(
             let _ = current_userspace!().write_val(child_tid_ptr, &current_posix_thread.tid());
         }
 
+        // A cached waker owns the task, so keep it on the entry stack, not in Task.
+        let futex_wait = Default::default();
         let ctx = Context {
             process: current_process,
+            futex_wait: &futex_wait,
             thread_local: current_thread_local,
             posix_thread: current_posix_thread,
             thread: current_thread.as_ref(),
@@ -68,58 +71,7 @@ pub(crate) fn user_task_options(
             crate::init::on_first_process_startup(&ctx);
         }
 
-        while !current_thread.is_exited() {
-            // Execute the user code
-            let return_reason = user_mode.execute(&ctx);
-
-            // Handle user events
-            let user_ctx = user_mode.context_mut();
-            match return_reason {
-                ReturnReason::UserException => {
-                    let exception = user_ctx.take_exception().unwrap();
-                    ctx.thread_local.set_orig_syscall_ret(None);
-                    handle_exception(&ctx, user_ctx, exception)
-                }
-                ReturnReason::UserSyscall => {
-                    ctx.thread_local
-                        .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
-
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
-                    if !matches!(res, PtraceStopResult::Interrupted) {
-                        handle_syscall(&ctx, user_ctx);
-
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
-                    }
-                }
-                ReturnReason::KernelEvent => {
-                    ctx.thread_local.set_orig_syscall_ret(None);
-                }
-            };
-
-            // Exit if the thread terminates
-            if current_thread.is_exited() {
-                break;
-            }
-
-            // Handle signals
-            handle_pending_signal(user_ctx, &ctx);
-
-            // Handle signals while the thread is stopped
-            // FIXME: Currently, we handle all signals when the process is stopped.
-            // However, when the process is stopped, at least signals with user-provided handlers
-            // should not be handled; these signals should only be handled when the process is continued.
-            // Certain signals, such as SIGKILL, should be handled even if the process is stopped.
-            // We need to further investigate Linux behavior regarding which signals should be handled
-            // when the thread is stopped.
-            while !current_thread.is_exited() && ctx.process.is_stopped() {
-                let _ = stop_waiter.pause_until_by(
-                    || (!ctx.process.is_stopped()).then_some(()),
-                    // We currently do not support ptrace.
-                    PauseReason::StopBySignal,
-                );
-                handle_pending_signal(user_ctx, &ctx);
-            }
-        }
+        run_user(&ctx, &mut user_mode, &stop_waiter);
     };
 
     let user_task_func = move || user_task_entry(*user_ctx);
@@ -133,7 +85,62 @@ pub(crate) fn user_task_options(
     .local_data(thread_local)
 }
 
+// Keep the syscall loop independent of the task initialization stack frame.
+#[inline(never)]
+fn run_user(ctx: &Context, user_mode: &mut UserMode, stop_waiter: &Waiter) {
+    if ctx.thread.is_exited() {
+        return;
+    }
+    loop {
+        let return_reason = user_mode.execute(ctx);
+        let user_ctx = user_mode.context_mut();
+        match return_reason {
+            ReturnReason::UserException => {
+                let exception = user_ctx.take_exception().unwrap();
+                ctx.thread_local.set_orig_syscall_ret(None);
+                handle_exception(ctx, user_ctx, exception)
+            }
+            ReturnReason::UserSyscall => {
+                ctx.thread_local
+                    .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
+
+                if !ctx.posix_thread.syscall_stop_interrupted(ctx, user_ctx) {
+                    handle_syscall(ctx, user_ctx);
+
+                    // A tracer can attach while the syscall is blocked.
+                    ctx.posix_thread.syscall_stop_interrupted(ctx, user_ctx);
+                }
+            }
+            ReturnReason::KernelEvent => {
+                ctx.thread_local.set_orig_syscall_ret(None);
+            }
+        };
+
+        // Only this thread can exit itself. A remote kill arrives as a signal.
+        if ctx.thread.is_exited() || handle_pending_signal(user_ctx, ctx) {
+            return;
+        }
+
+        // FIXME: Defer user handlers while stopped, but still process SIGKILL.
+        while ctx.process.is_stopped() {
+            let _ = stop_waiter.pause_until_by(
+                || (!ctx.process.is_stopped()).then_some(()),
+                PauseReason::StopBySignal,
+            );
+            if handle_pending_signal(user_ctx, ctx) {
+                return;
+            }
+        }
+    }
+}
+
 impl UserModeHooks for Context<'_> {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn syscall_redirect(&self) -> Option<ostd::user::SyscallRedirect> {
+        crate::syscall::redirect::repeat(self)
+    }
+
     fn has_kernel_event(&self) -> bool {
         self.has_pending()
     }
@@ -143,6 +150,13 @@ impl UserModeHooks for Context<'_> {
         self.thread_local
             .supp_user_context()
             .before_user_exec(guard);
-        crate::time::cpu_runtime::begin_user(self.task, guard)
+        let finish = crate::time::cpu_runtime::begin_user(self.task, guard);
+        move |end: ostd::user::UserRunEnd| {
+            #[cfg(target_arch = "x86_64")]
+            if end.redirect_hits != [0; 8] && crate::syscall::profile::enabled() {
+                crate::syscall::profile::record_gateway(end.redirect_hits);
+            }
+            finish(end);
+        }
     }
 }

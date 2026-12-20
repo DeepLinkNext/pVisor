@@ -8,7 +8,7 @@ use super::{Mount, MountTopology, Path};
 use crate::{
     fs::{
         file::{
-            InodeType, Permission,
+            CreationFlags, InodeType, OpenArgs, Permission, StatusFlags,
             file_table::{FileDesc, RawFileDesc, get_file_fast},
         },
         utils::{NAME_MAX, PATH_MAX, SYMLINKS_MAX},
@@ -148,6 +148,13 @@ pub(crate) enum EmptyPathStr {
 pub(crate) struct PathResolver {
     root: Path,
     cwd: Path,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    Follow,
+    NoFollow,
+    ExclusiveCreate,
 }
 
 impl PathResolver {
@@ -652,7 +659,8 @@ impl PathResolver {
                 None,
             )
         } else {
-            let (target_dentry, observed) = dir_dentry.lookup_child_observed(name, Some(&path.mount))?;
+            let (target_dentry, observed) =
+                dir_dentry.lookup_child_observed(name, Some(&path.mount))?;
             (Path::new(path.mount.clone(), target_dentry), observed)
         };
 
@@ -713,18 +721,43 @@ impl PathResolver {
         self.lookup_inner(fs_path, false).map(|(result, _)| result)
     }
 
-    pub(crate) fn lookup_inner(
+    pub(crate) fn lookup_for_open(
+        &self,
+        fs_path: &FsPath,
+        args: &OpenArgs,
+    ) -> Result<(LookupResult, Option<Metadata>)> {
+        if args
+            .creation_flags
+            .contains(CreationFlags::O_CREAT | CreationFlags::O_EXCL)
+            && !args.status_flags.contains(StatusFlags::O_PATH)
+        {
+            self.walk(fs_path, Tail::ExclusiveCreate)
+        } else {
+            self.lookup_inner(fs_path, args.follow_tail_link())
+        }
+    }
+
+    fn lookup_inner(
         &self,
         fs_path: &FsPath,
         follow_tail_link: bool,
     ) -> Result<(LookupResult, Option<Metadata>)> {
+        self.walk(
+            fs_path,
+            if follow_tail_link {
+                Tail::Follow
+            } else {
+                Tail::NoFollow
+            },
+        )
+    }
+
+    fn walk(&self, fs_path: &FsPath, tail: Tail) -> Result<(LookupResult, Option<Metadata>)> {
         let lookup_res = match fs_path.inner {
             FsPathInner::Absolute(path) => {
-                self.lookup_from_parent(&self.root, path.trim_start_matches('/'), follow_tail_link)?
+                self.lookup_from_parent(&self.root, path.trim_start_matches('/'), tail)?
             }
-            FsPathInner::CwdRelative(path) => {
-                self.lookup_from_parent(&self.cwd, path, follow_tail_link)?
-            }
+            FsPathInner::CwdRelative(path) => self.lookup_from_parent(&self.cwd, path, tail)?,
             FsPathInner::Cwd => (LookupResult::Resolved(self.cwd.clone()), None),
             FsPathInner::FdRelative(fd, path) => {
                 let parent = {
@@ -733,7 +766,7 @@ impl PathResolver {
                     let file = get_file_fast!(&mut file_table, fd);
                     file.path().clone()
                 };
-                self.lookup_from_parent(&parent, path, follow_tail_link)?
+                self.lookup_from_parent(&parent, path, tail)?
             }
             FsPathInner::Fd(fd) => {
                 let task = Task::current().unwrap();
@@ -754,15 +787,14 @@ impl PathResolver {
     /// While looking up the path, symbolic links will be followed for
     /// at most `SYMLINKS_MAX` times.
     ///
-    /// If `follow_tail_link` is true and the trailing component is a symlink,
-    /// it will be followed.
+    /// `Tail::Follow` resolves a trailing symbolic link.
     /// Symlinks in earlier components of the path will always be followed.
     #[expect(clippy::redundant_closure)]
     fn lookup_from_parent(
         &self,
         parent: &Path,
         relative_path: &str,
-        follow_tail_link: bool,
+        tail: Tail,
     ) -> Result<(LookupResult, Option<Metadata>)> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -793,6 +825,29 @@ impl PathResolver {
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
             let parent_observed = current_observed.take();
+            // A denied parent still needs lookup: EEXIST can precede EACCES.
+            if tail == Tail::ExclusiveCreate
+                && next_is_tail
+                && !target_is_dir
+                && !super::is_dot_or_dotdot(next_name)
+                && next_name.len() <= NAME_MAX
+                && current_path.inode().can_create_without_lookup()
+                && let Ok(dir) = current_path.dentry.as_dir_dentry_or_err()
+                && !dir.has_positive_child(next_name)
+                && current_path
+                    .check_dir_entry_mutation_observed(parent_observed)
+                    .is_ok()
+            {
+                return Ok((
+                    LookupResult::AtParent(LookupParentResult::new(
+                        current_path,
+                        next_name.to_string(),
+                        false,
+                        parent_observed,
+                    )),
+                    None,
+                ));
+            }
             let (next_path, observed) =
                 match self.lookup_at_path_observed(&current_path, next_name, parent_observed) {
                     Ok(child) => child,
@@ -815,7 +870,7 @@ impl PathResolver {
             let next_type = next_path.type_();
             // If next inode is a symlink, follow symlinks at most `SYMLINKS_MAX` times.
             if next_type == InodeType::SymLink
-                && (follow_tail_link || !next_is_tail
+                && (tail == Tail::Follow || !next_is_tail
                     // A trailing `/` forces directory semantics, so the tail symlink must still be
                     // resolved even when `follow_tail_link` is false.
                     || target_is_dir)

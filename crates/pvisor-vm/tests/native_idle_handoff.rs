@@ -29,9 +29,14 @@ fn native_idle_handoff() {
     }
     let probe = std::env::var_os("PVISOR_CASE_IDLE_GUEST").expect("path to idle_handoff.c binary");
     let root = tempfile::tempdir().unwrap();
-    for dir in ["dev", "proc", "sys", "tmp"] {
+    for dir in ["dev", "proc", "sys", "tmp", "etc"] {
         std::fs::create_dir(root.path().join(dir)).unwrap();
     }
+    std::fs::write(
+        root.path().join("etc/hosts"),
+        "127.0.0.1 localhost\n::1 localhost\n",
+    )
+    .unwrap();
     std::fs::copy(probe, root.path().join("probe")).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -39,9 +44,7 @@ fn native_idle_handoff() {
         .env(CHILD, root.path())
         .env("PVISOR_GUEST_KERNEL", "rust-native");
     if std::env::var(DIAGNOSTIC).as_deref() == Ok(PERIODIC_CONTROL) {
-        command
-            .env("PVISOR_DIAG_NATIVE_TICKLESS", "0")
-            .env_remove("PVISOR_DIAG_NATIVE_WALL_DEADLINE");
+        command.env("PVISOR_DIAG_NATIVE_TIMER", "periodic");
     }
     let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);

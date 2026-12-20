@@ -24,10 +24,10 @@ use ostd::{
         dma::{FromDevice, ToDevice},
         io::util::HasVmReaderWriter,
     },
-    sync::{LocalIrqDisabled, SpinLock},
+    sync::{LocalIrqDisabled, SpinLock, WaitQueue},
 };
 use queue::FsRequestQueue;
-use request::{FuseRequest, IndexChange, IndexEpoch, RequestBufs};
+use request::{FuseRequest, Mutation, MutationEpoch, RequestBufs};
 use spin::Once;
 use waiter::{FuseWaiter, ReplyBufs};
 
@@ -35,6 +35,41 @@ pub use self::session::{AttrVersion, FuseSession, WalAppend, WalSync, WalWait};
 use super::config::FileSystemFeatures;
 
 static REQUEST_CREDENTIALS: Once<fn() -> (u32, u32, u32)> = Once::new();
+
+/// Rootfs request boundaries. Completion may run in interrupt context.
+pub enum RequestEvent {
+    /// Before queue admission, carrying the FUSE opcode.
+    Submit(u32),
+    /// Used descriptor drained by the queue interrupt handler.
+    Interrupt,
+    /// Reply processed, before publishing the completion to waiters.
+    Complete,
+    /// A waiter observed completion.
+    Resume,
+}
+
+static REQUEST_TRACE: Once<fn(u64, RequestEvent)> = Once::new();
+
+/// Install before mounting rootfs. The callback must not sleep or allocate.
+pub fn set_request_trace(trace: fn(u64, RequestEvent)) {
+    REQUEST_TRACE.call_once(|| trace);
+}
+
+type RequestWait = fn(&WaitQueue, &mut dyn FnMut() -> bool) -> bool;
+static REQUEST_WAIT: Once<RequestWait> = Once::new();
+
+/// Installs the kernel's bounded wait before mounting any filesystem.
+/// False means the predicate was still false at the deadline.
+pub fn set_request_wait(wait: RequestWait) {
+    REQUEST_WAIT.call_once(|| wait);
+}
+
+fn wait_for_request(queue: &WaitQueue, ready: &mut dyn FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    REQUEST_WAIT.get().is_some_and(|wait| wait(queue, ready))
+}
 
 /// Installs the kernel credential provider before mounting any virtio-fs filesystem.
 /// Threadless requests use PID 0 and must never impersonate a userspace process.
@@ -46,33 +81,41 @@ fn request_credentials() -> (u32, u32, u32) {
     REQUEST_CREDENTIALS.get().map_or((0, 0, 0), |get| get())
 }
 
-fn changes_index(opcode: FuseOpcode) -> bool {
+fn changes_data(opcode: FuseOpcode) -> bool {
     matches!(
         opcode,
         FuseOpcode::Setattr
-            | FuseOpcode::Mknod
+            | FuseOpcode::Open
+            | FuseOpcode::Create
+            | FuseOpcode::Write
+            | FuseOpcode::Fallocate
+            | FuseOpcode::CopyFileRange
+    )
+}
+
+fn changes_index(opcode: FuseOpcode) -> bool {
+    changes_data(opcode)
+        || matches!(
+            opcode,
+            FuseOpcode::Mknod
             | FuseOpcode::Mkdir
             | FuseOpcode::Unlink
+            | FuseOpcode::UnlinkNlink
             | FuseOpcode::Rmdir
             | FuseOpcode::Symlink
             | FuseOpcode::Rename
             | FuseOpcode::Rename2
             | FuseOpcode::Link
-            | FuseOpcode::Create
             | FuseOpcode::Tmpfile
             | FuseOpcode::Setxattr
             | FuseOpcode::Removexattr
-            | FuseOpcode::Open
-            | FuseOpcode::Write
-            | FuseOpcode::Fallocate
-            | FuseOpcode::CopyFileRange
             // Reads can change atime, even when the namespace is unchanged.
             | FuseOpcode::Read
             | FuseOpcode::Readlink
             | FuseOpcode::Opendir
             | FuseOpcode::Readdir
             | FuseOpcode::Readdirplus
-    )
+        )
 }
 
 use crate::{
@@ -115,7 +158,7 @@ pub struct FileSystemDevice {
     next_unique: AtomicU64,
     tag: String,
     features: FileSystemFeatures,
-    index_epoch: Option<Arc<SpinLock<IndexEpoch, LocalIrqDisabled>>>,
+    mutation_epoch: Option<Arc<SpinLock<MutationEpoch, LocalIrqDisabled>>>,
 }
 
 impl FileSystemDevice {
@@ -137,9 +180,11 @@ impl FileSystemDevice {
             // rather than ordinary request/reply matching.
             next_unique: AtomicU64::new(1),
             tag,
-            index_epoch: features
-                .contains(FileSystemFeatures::PVISOR_READ_INDEX)
-                .then(|| Arc::new(SpinLock::new(IndexEpoch::default()))),
+            mutation_epoch: features
+                .intersects(
+                    FileSystemFeatures::PVISOR_READ_INDEX | FileSystemFeatures::PVISOR_PRIVATE_DATA,
+                )
+                .then(|| Arc::new(SpinLock::new(MutationEpoch::default()))),
             features,
         }
     }
@@ -188,7 +233,7 @@ impl FileSystemDevice {
         let queue = if wait.is_some() && opcode == FuseOpcode::SyncFs {
             self.request_queues[0].as_ref()
         } else {
-            self.select_request_queue(request.nodeid())
+            self.select_request_queue(request.nodeid(), opcode, credentials.2)
         };
         queue.add_request(request, opcode, deferred, wait)?;
 
@@ -254,29 +299,70 @@ impl FileSystemDevice {
             }
         };
 
+        let mut waiter = FuseWaiter::new(reply_bufs);
+        if let Some(trace) = REQUEST_TRACE.get()
+            && self.tag == "/dev/root"
+        {
+            waiter.trace_id = unique.as_u64();
+            trace(waiter.trace_id, RequestEvent::Submit(opcode as u32));
+        }
         Ok(FuseRequest::new(
             unique,
             nodeid,
             reply_expectation,
             request_bufs,
-            reply_bufs,
+            waiter,
             complete_fn,
-            self.index_epoch
+            self.mutation_epoch
                 .as_ref()
-                .filter(|_| changes_index(opcode))
-                .map(IndexChange::start),
+                .filter(|_| {
+                    if self
+                        .features
+                        .contains(FileSystemFeatures::PVISOR_READ_INDEX)
+                    {
+                        changes_index(opcode)
+                    } else {
+                        changes_data(opcode)
+                    }
+                })
+                .map(Mutation::start),
         ))
     }
 
-    fn select_request_queue(&self, nodeid: FuseNodeId) -> &FsRequestQueue {
-        let request_queue_count = self.request_queues.len();
-        let queue_index = if request_queue_count <= 1 {
-            0
-        } else {
-            (nodeid.as_u64() as usize) % request_queue_count
-        };
-
-        self.request_queues[queue_index].as_ref()
+    fn select_request_queue(
+        &self,
+        nodeid: FuseNodeId,
+        opcode: FuseOpcode,
+        tid: u32,
+    ) -> &FsRequestQueue {
+        let queues = &self.request_queues;
+        if queues.len() == 1 {
+            return &queues[0];
+        }
+        let home = nodeid.as_u64() as usize % queues.len();
+        // GETATTR stays with the inode's data queue, as do mutations and barriers.
+        if tid != 0
+            && opcode == FuseOpcode::Lookup
+            && self
+                .features
+                .contains(FileSystemFeatures::PVISOR_ADAPTIVE_METADATA)
+        {
+            let local = tid as usize % queues.len();
+            // Cross-directory path walks benefit from thread locality. Repeated
+            // lookups under one parent can share its CREATE/UNLINK worker.
+            let preferred = if queues[local].same_parent(nodeid.as_u64()) {
+                home
+            } else {
+                local
+            };
+            for step in 0..queues.len().min(4) {
+                let queue = &queues[(preferred + step) % queues.len()];
+                if queue.idle() {
+                    return queue;
+                }
+            }
+        }
+        &queues[home]
     }
 
     fn alloc_unique(&self) -> FuseUnique {

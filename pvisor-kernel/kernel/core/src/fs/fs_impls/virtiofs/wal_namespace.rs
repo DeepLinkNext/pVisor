@@ -323,15 +323,35 @@ impl Namespace {
     }
 
     pub fn entries(&self, directory: Directory) -> impl Iterator<Item = (&[u8], Object)> {
+        self.entries_from(directory, None)
+    }
+
+    /// Resume at a visible name from the same namespace revision. Baseline
+    /// names precede delta names, regardless of their relative lexical order.
+    pub(super) fn entries_from<'a>(
+        &'a self,
+        directory: Directory,
+        resume: Option<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Object)> + use<'a> {
+        use core::ops::Bound::{Included, Unbounded};
+
         let delta = self.delta.get(&directory);
+        let in_delta = resume.is_some_and(|key| delta.is_some_and(|d| d.contains_key(key)));
+        let start = resume.map_or(Unbounded, Included);
         self.baseline_names
             .get(&directory)
+            .filter(|_| !in_delta)
+            .map(|names| names.range::<[u8], _>((start, Unbounded)))
             .into_iter()
             .flatten()
             .filter(move |(name, _)| !delta.is_some_and(|entries| entries.contains_key(*name)))
             .map(|(name, object)| (name.as_slice(), *object))
             .chain(
                 delta
+                    .map(|names| {
+                        let lower = if in_delta { start } else { Unbounded };
+                        names.range::<[u8], _>((lower, Unbounded))
+                    })
                     .into_iter()
                     .flatten()
                     .filter_map(|(name, object)| object.map(|object| (name.as_slice(), object))),
@@ -1007,6 +1027,33 @@ mod tests {
             to: b"target".to_vec(),
             replace,
             whiteout: None,
+        }
+    }
+
+    #[test]
+    fn resume_preserves_baseline_then_delta_order_across_tombstones() {
+        let mut ns = Namespace::new(
+            1,
+            2,
+            vec![1],
+            vec![(1, b"m".to_vec(), 10), (1, b"z".to_vec(), 11)],
+            8,
+        )
+        .unwrap();
+        ns.commit(Operation::Unlink {
+            directory: 1,
+            name: b"m".to_vec(),
+        })
+        .unwrap();
+        ns.commit(create(1, b"a")).unwrap();
+        ns.commit(create(1, b"m")).unwrap();
+        let all: Vec<_> = ns.entries(1).collect();
+        assert_eq!(
+            all.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [b"z", b"a", b"m"]
+        );
+        for (i, &(key, _)) in all.iter().enumerate() {
+            assert_eq!(ns.entries_from(1, Some(key)).collect::<Vec<_>>(), all[i..]);
         }
     }
 

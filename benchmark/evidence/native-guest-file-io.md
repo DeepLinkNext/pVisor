@@ -176,9 +176,8 @@ Use the [three-backend gate recipe](../vm/guest.md) with base `9c248c37`
 and a separate build of the candidate. Keep the same harness, guest C
 executable, Linux firmware, Firecracker v1.13.1 and its Linux 6.1.141 ELF.
 Run the two cohorts sequentially with `taskset -c 2-5`; do not profile the
-Criterion runs. For the IRQ-only comparison, launch the same native runner
-with `PVISOR_VM_FS_IRQ_READ_ACK=0` and `=1`, alternating order in fresh
-roots. Each disk cell checks lengths and contents; both writes include
+Criterion runs. The IRQ-only comparison alternated standard and read-ack
+interrupts on the same runner in fresh roots. Each disk cell checks lengths and contents; both writes include
 the final `fsync`. The [publication probe](../../pvisor-kernel/README.md#tests-and-hardware-acceptance)
 has separate host verification.
 

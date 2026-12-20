@@ -40,19 +40,17 @@ pub(crate) fn init_in_first_kthread() {
 
 pub(crate) fn init_in_first_process(ctx: &Context) {
     let fs = ctx.thread_local.borrow_fs();
-    let path_resolver = fs.resolver().read();
-
-    lookup_or_create_dev(&path_resolver)
-        .unwrap()
-        .mount(
-            FsAndRoot::new(devtmpfs::singleton().clone()),
-            PerMountFlags::default(),
-            Some("devtmpfs".to_string()),
-            ctx,
-        )
-        .unwrap();
+    let dev = lookup_or_create_dev(&fs.resolver().read()).unwrap();
+    dev.mount(
+        FsAndRoot::new(devtmpfs::singleton().clone()),
+        PerMountFlags::default(),
+        Some("devtmpfs".to_string()),
+        ctx,
+    )
+    .unwrap();
 
     // Initialize the file table for the first process.
+    let path_resolver = fs.resolver().read();
     let tty_path = FsPath::try_from("/dev/console").unwrap();
     let stdin = {
         let open_args = OpenArgs::from_modes(AccessMode::O_RDONLY, mkmod!(u+r));

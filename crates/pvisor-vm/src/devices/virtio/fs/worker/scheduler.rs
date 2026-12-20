@@ -41,6 +41,7 @@ fn heavy(opcode: u32) -> bool {
         || x == Opcode::Open as u32 || x == Opcode::Create as u32
         || x == Opcode::Setattr as u32 || x == Opcode::Rename as u32
         || x == Opcode::Rename2 as u32 || x == Opcode::Unlink as u32
+        || x == Opcode::UnlinkNlink as u32
         || x == Opcode::Rmdir as u32 || x == Opcode::Link as u32
         // The create family and xattr writes admit through namespace shards,
         // so a lane stuck on one of them must let its backlog be stolen.
@@ -331,9 +332,19 @@ impl Runtime {
         if header.opcode == Opcode::Lookup as u32 {
             self.profile.add("vcpu_inline_lookup", 1);
         }
-        let len = self.execution.handle(&request);
+        let len = self.execute(&request, true);
         self.publish_used(request, len, false);
         true
+    }
+
+    fn execute(&self, request: &Request, inline: bool) -> usize {
+        let Some(trace) = &self.execution.trace else {
+            return self.execution.handle(request);
+        };
+        let start = Instant::now();
+        let len = self.execution.handle(request);
+        trace.record(request, inline, start);
+        len
     }
 
     fn next(&self, owner: usize, cursor: &mut usize) -> Option<Request> {
@@ -387,7 +398,7 @@ impl Runtime {
                     },
                     1,
                 );
-                let len = self.execution.handle(&request);
+                let len = self.execute(&request, false);
                 self.lanes[owner].started.store(0, Ordering::Release);
                 if request.header.opcode == Opcode::Read as u32 {
                     let _span = self.profile.span("read_publish");

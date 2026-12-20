@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <poll.h>
@@ -8,7 +9,11 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#ifdef __x86_64__
+#include <sys/user.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -150,6 +155,141 @@ static void check_concurrent_delivery(void)
     close(ack[1]);
 }
 
+static volatile sig_atomic_t continued;
+
+static void record_continue(int signo)
+{
+    if (signo != SIGCONT)
+        _exit(1);
+    ++continued;
+}
+
+static int wait_for_exit(pid_t child)
+{
+    int status;
+    for (int i = 0; i < 200; ++i) {
+        pid_t rc = waitpid(child, &status, WNOHANG);
+        assert(rc >= 0);
+        if (rc == child)
+            return status;
+        usleep(10000);
+    }
+    assert(kill(child, SIGKILL) == 0);
+    assert(waitpid(child, &status, 0) == child);
+    assert(0 && "stopped child did not exit");
+}
+
+static void check_pending_job_control(void)
+{
+    sigset_t pending;
+    pid_t pid = getpid();
+    assert(kill(pid, SIGTSTP) == 0);
+    assert(sigpending(&pending) == 0 && sigismember(&pending, SIGTSTP) == 1);
+    assert(syscall(SYS_tgkill, pid, pid, SIGCONT) == 0);
+    assert(sigpending(&pending) == 0 && sigismember(&pending, SIGTSTP) == 0);
+    assert(sigismember(&pending, SIGCONT) == 1);
+    assert(kill(pid, SIGTSTP) == 0);
+    assert(sigpending(&pending) == 0 && sigismember(&pending, SIGCONT) == 0);
+    assert(sigismember(&pending, SIGTSTP) == 1);
+}
+
+static void check_masked_continue(int thread_directed)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        struct sigaction sa = {.sa_handler = record_continue};
+        sigset_t mask, pending;
+        sigemptyset(&sa.sa_mask);
+        assert(sigaction(SIGCONT, &sa, NULL) == 0);
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCONT);
+        sigaddset(&mask, SIGTSTP);
+        assert(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
+        check_pending_job_control();
+        assert(raise(SIGSTOP) == 0);
+        assert(continued == 0);
+        assert(sigpending(&pending) == 0 && sigismember(&pending, SIGCONT) == 1);
+        assert(sigismember(&pending, SIGTSTP) == 0);
+        assert(sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0);
+        assert(continued == 1);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, WUNTRACED) == child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    if (thread_directed)
+        assert(syscall(SYS_tgkill, child, child, SIGCONT) == 0);
+    else
+        assert(kill(child, SIGCONT) == 0);
+    status = wait_for_exit(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_stopped_return(int signo, int ignore_continue)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        if (ignore_continue)
+            assert(signal(SIGCONT, SIG_IGN) != SIG_ERR);
+        assert(raise(SIGSTOP) == 0);
+        _exit(37);
+    }
+    int status;
+    assert(waitpid(child, &status, WUNTRACED) == child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(kill(child, signo) == 0);
+    status = wait_for_exit(child);
+    if (signo == SIGKILL)
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    else
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 37);
+}
+
+#ifdef __x86_64__
+enum { TRACED_RCX = 0x1234, TRACED_R11 = 0x5678 };
+
+static void check_syscall_stops(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        assert(raise(SIGSTOP) == 0);
+        long pid = SYS_getpid, cx;
+        register long flags_reg __asm__("r11");
+        __asm__ volatile("syscall" : "+a"(pid), "=c"(cx), "=r"(flags_reg) : : "cc", "memory");
+        _exit(pid > 0 && cx == TRACED_RCX && flags_reg == TRACED_R11 ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, PTRACE_O_TRACESYSGOOD) == 0);
+    int stops = 0;
+    // libc may restore the signal mask before the explicit syscall.
+    for (int i = 0; i < 12 && stops < 2; ++i) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, NULL) == 0);
+        assert(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
+        assert(WSTOPSIG(status) == (SIGTRAP | 0x80));
+        struct user_regs_struct regs;
+        assert(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0);
+        if (regs.orig_rax == SYS_getpid) {
+            if (stops == 1) {
+                assert(regs.rax == (unsigned long)child);
+                // SYSRET would clobber the tracer's edits with RIP and RFLAGS.
+                regs.rcx = TRACED_RCX;
+                regs.r11 = TRACED_R11;
+                assert(ptrace(PTRACE_SETREGS, child, NULL, &regs) == 0);
+            }
+            ++stops;
+        }
+    }
+    assert(stops == 2);
+    assert(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 int main(void)
 {
     sigemptyset(&usr1);
@@ -160,6 +300,14 @@ int main(void)
     check_interrupted_read(0);
     check_interrupted_read(SA_RESTART);
     check_concurrent_delivery();
+    check_stopped_return(SIGCONT, 0);
+    check_stopped_return(SIGCONT, 1);
+    check_stopped_return(SIGKILL, 0);
+    check_masked_continue(0);
+    check_masked_continue(1);
+#ifdef __x86_64__
+    check_syscall_stops();
+#endif
     puts("SIGNAL_RETURN_OK");
     return 0;
 }

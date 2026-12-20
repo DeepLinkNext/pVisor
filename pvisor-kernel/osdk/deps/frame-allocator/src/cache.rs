@@ -63,7 +63,9 @@ impl<const NR_CONT_FRAMES: usize, const COUNT: usize> CacheArray<NR_CONT_FRAMES,
             );
         };
 
-        for i in 1..nr_to_alloc {
+        // The cache is a stack. Preserve physical order across a refill so
+        // sequential faults can later return a contiguous run.
+        for i in (1..nr_to_alloc).rev() {
             self.push_front(allocated + i * Self::segment_size());
         }
 
@@ -124,7 +126,8 @@ impl CacheOfSizes {
 
 pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
     let nr_frames = layout.size() / PAGE_SIZE;
-    if layout.align() > layout.size() {
+    // The size-only cache can contain segments split at any page boundary.
+    if layout.align() > PAGE_SIZE {
         return super::pools::alloc(guard, layout);
     }
 

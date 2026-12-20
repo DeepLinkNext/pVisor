@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #ifdef __x86_64__
 #include <cpuid.h>
@@ -226,6 +227,31 @@ static void check_replacement(clockid_t clock) {
     assert(close(fd) == 0 && close(blocker) == 0);
 }
 
+static void check_cancel_churn(void) {
+    int head = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    int pending = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    int live = timerfd_create(CLOCK_MONOTONIC, 0);
+    assert(head >= 0 && pending >= 0 && live >= 0);
+    uint64_t start = now(CLOCK_MONOTONIC);
+    arm(head, start + 60 * SEC, 0);
+    for (int i = 0; i < 4096; i++) {
+        arm(pending, start + 120 * SEC + i * MS, 0);
+        if (i % 2 == 0)
+            arm(pending, 0, 0);
+    }
+    assert(close(pending) == 0);
+    expect_empty(head);
+    uint64_t deadline = now(CLOCK_MONOTONIC) + 10 * MS;
+    arm(head, deadline, 0);
+    arm(live, deadline, 0);
+    arm(head, 0, 0);
+    expect_expired(live);
+    assert(now(CLOCK_MONOTONIC) >= deadline);
+    expect_empty(head);
+    assert(close(head) == 0 && close(live) == 0);
+    puts("TIMER_CANCEL_OK");
+}
+
 static void check_busy_expiry(void) {
     int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     assert(fd >= 0);
@@ -323,8 +349,7 @@ static void check_smp(int deadline_mode) {
     else
         assert(idle_irqs > (uint64_t)cpus * 100);
 
-    // Affinity changes do not currently migrate a runnable task. Test an
-    // actual AP selected by the scheduler, not just a requested affinity.
+    // Exercise placement on an AP without forcing it via affinity.
     for (long attempt = 0; attempt < 2 * cpus; attempt++) {
         pid_t child = fork();
         assert(child >= 0);
@@ -350,6 +375,10 @@ static void check_smp(int deadline_mode) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "cancel-churn") == 0) {
+        check_cancel_churn();
+        return 0;
+    }
     if (strcmp(argv[1], "wall-same") == 0) {
         check_same_deadline();
         return 0;

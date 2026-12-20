@@ -84,9 +84,15 @@ and `CLONE_INTO_CGROUP` with `EOPNOTSUPP` before creating a child.
 `pipe2`, `socketpair` and `CLONE_PIDFD` reserve descriptor numbers during
 user-memory copyout and install the files only after it succeeds. Uninstalled descriptors
 cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
+`dup` and `F_DUPFD` reuse the lowest available slot in their allowed range.
+Closing the highest descriptor or rolling back a reservation trims trailing
+holes; large tables shrink opportunistically below one-quarter occupancy
+of the allocated span. `tests/fd_publication.c` checks sparse duplication,
+descriptor limits and failed publication.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
-warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
+warning. Unknown syscall numbers also return `ENOSYS`, with a warning.
+Legacy `clone` ignores `CLONE_DETACHED` unless combined with
 `CLONE_PIDFD`. That combination and any `clone3` request with
 `CLONE_DETACHED` fail with `EINVAL`. `waitid` reports exits only with
 `WEXITED` and preserves them for a later wait when given `WNOWAIT`.
@@ -95,6 +101,187 @@ warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
 Build [the syscall probe](tests/syscall_compat.c) with
 `cc -static -O2 -Wall -Wextra -Werror` and run it in a Rust guest.
 Expect `SYSCALL_COMPAT_OK` and exit status 0.
+
+### Syscall counts
+
+Set `PVISOR_RNGK_SYSCALL_PROFILE=1` on the host before starting a fresh
+Rust native guest. Guest root can then read `/proc/rngk_syscalls`. With the
+option off, the file is absent and no counter arrays are allocated.
+Each row is a dispatch name and a cumulative decimal count; `OTHER` groups
+unknown numbers. Counts include failures, retries and the observer's own
+syscalls. They exclude calls completed entirely in user space. The per-CPU
+sums are live, not an atomic snapshot. Compare deltas in an otherwise idle VM
+and disable profiling for timing runs.
+
+Build `tests/syscall_profile.c` with `cc -static -O2 -Wall -Wextra -Werror`
+against glibc. Run `/probe off` without profiling and `/probe` with profiling.
+Expect `PROFILE_OFF_OK` and `SYSCALL_PROFILE_OK` respectively. The probe
+compares known libc call counts with kernel entries and checks the results
+against explicit syscalls. Linux vDSO code reads `CLOCK_MONOTONIC_RAW` from
+the second clock data block; RNGK uses the same cycle conversion as monotonic.
+
+### Experimental x86-64 vDSO redirection
+
+The pVisor launcher enables redirection by default for fresh x86-64
+Rust native guests with one vCPU. Set `PVISOR_RNGK_VDSO_REDIRECT=0` to
+disable it. SMP uses ordinary entry even with `PVISOR_RNGK_VDSO_REDIRECT=1`. Other explicit
+values disable redirection. Ordinary libc vDSO calls are unchanged. Eligible
+raw `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid` and
+`time(NULL)` calls enter the kernel, but return through
+stackless Ring 3 continuations in the unused tail of the vDSO text page
+instead of invoking the syscall handlers. Everything else keeps normal
+dispatch. The hardware transition and both `SWAPGS` instructions remain.
+
+`IA32_LSTAR` initially selects an ordinary entry that never reads gateway
+state. Only successful redirect installation on a single vCPU selects
+the gateway entry. The kernel restores that choice when restoring the
+syscall MSRs. With the ordinary entry, returning to user mode skips
+gateway preparation and counter collection.
+
+On one vCPU, after an eligible syscall, the kernel can authorize up to 64
+calls from that set for one uninterrupted user run. With interrupts masked,
+it checks mapping validity, tracing, stop state, signal queues and saved
+signal mask. No peer can change those conditions before the next full trap.
+The assembly entry switches RSP to kernel-owned context storage, uses
+scratch slots without pushing a frame, and returns directly to the selected
+vDSO continuation. An interrupt, exception, miss or exhausted budget returns
+through the normal register save and Rust loop. Each user entry rechecks
+eligibility. SMP, filesystem tracing and info-level syscall logging retain
+the full entry path.
+
+With execution-clock accounting, the gateway uses the same initial KVM
+steal version as the enclosing user interval; setup needs no extra TSC
+read. Two TSC samples per hit still bracket the entry checks.
+Their accumulated cycles are deducted from the user interval before runtime
+publication. A KVM steal version change discards the current sample and
+forces full entry; previously completed samples still count. This measures
+the sampled body, not every cycle at the privilege boundary. Wall-only
+guests retain their existing periodic accounting.
+
+The kernel maps a read-only, non-executable identity page in the reserved
+gap one page below `AT_SYSINFO_EHDR`. The upper 16 bits of RAX now carry
+a byte-swapped offset, not a truncated PID. The lower 48 bits carry the
+user continuation. A single stackless stub reads the selected 32-bit word
+and jumps back. No user memory supplies credentials to the kernel.
+
+Each thread lazily publishes six words in syscall order above. Records
+are readable by everyone sharing that address space, including `CLONE_VM`
+peers. They are snapshots, not an authoritative table of live threads.
+Issuing writable credentials invalidates that thread's selector, not the
+old record: a signal handler can interrupt a pending user load. Fork
+installs a fresh page in the child; exec starts a new address space.
+There are 170 records per 4 KiB page. When exhausted, new queries needing
+a record use normal dispatch until exec; existing records remain usable.
+Neither PID nor TID is restricted to 16 bits.
+
+`time(NULL)` computes seconds
+from the sequence-protected VVAR clock base, TSC and fractional boot epoch.
+Non-null pointers keep kernel copyout and `EFAULT`. The prototype requires
+long-mode SAHF, a low canonical continuation and a clean return context.
+Traced callers and pending signals use normal dispatch. VMAR
+changes to the vDSO range revoke redirection until exec. As with direct
+vDSO calls, do not concurrently replace mappings while a continuation is
+in flight. Signals and sampling can observe an intermediate user PC.
+
+With syscall profiling enabled, `REDIRECT_*` counts are subsets of their
+corresponding `SYS_*` entries, not additional syscalls. `GATEWAY_HITS`
+counts the subset completed without a full frame. Counts are folded into
+the profile on the next full trap, before syscall dispatch. In a fresh
+disposable root containing `/etc/hosts`, install the following probe:
+
+```sh
+cc -static -pthread -O2 -mno-red-zone -Wall -Wextra -Werror \
+  pvisor-kernel/tests/vdso_redirect.c -o "$root/probe"
+for mode in off on; do
+  PVISOR_GUEST_KERNEL=rust-native PVISOR_RNGK_SYSCALL_PROFILE=1 \
+    PVISOR_RNGK_VDSO_REDIRECT=$([ "$mode" = on ] && echo 1 || echo 0) \
+    timeout 20 /path/to/vm_api_case --rootfs "$root" --cpus 1 --memory 256 \
+    --task-stdio -- /probe "$mode" </dev/null >"$root/../$mode.log" 2>&1
+done
+```
+
+Expect `VDSO_REDIRECT_OK` in both logs. With profiling and the selector set to `1`,
+run `/probe gateway` on one vCPU and `/probe no-gateway` on four vCPUs.
+Both must print `GATEWAY_OK`. For timings use `/probe bench`
+without profiling, with and without redirection. The probe uses the same
+binary for libc `time`, raw `SYS_time`, all six raw identity queries,
+alternating PID/TID and an ineligible `getppid` control.
+
+### Measuring syscall entry costs
+
+On Linux x86-64 with KVM, use the same source snapshot for the native
+`vm_api_case` and `bundle` below. The test needs the matching build tree's
+`source/vdso/redirect.bin`, a static glibc toolchain and Linux KVM headers.
+Choose four allowed physical cores and a fresh output directory.
+
+```sh
+taskset -c 2-5 python3 pvisor-kernel/tests/syscall_cost.py \
+  --binary /path/to/vm_api_case --bundle /path/to/bundle \
+  --output target/syscall-cost
+```
+
+The first table comes from a separate one-vCPU KVM fixture. It checks CS
+at the beginning of each run and the result of every iteration. A and B
+measure a function and a hot read-only load. C contains a fixed-return-PC
+and flags check. D adds a SWAPGS pair. E adds a stack switch and register
+spills/reloads. F adds two TSC samples and local accumulation, **not** the
+RNGK accounting implementation. A separate stackless model uses the actual
+identity continuation with a fixed kernel-owned target and slot. The fixture
+has no competing tasks, asynchronous work, tracing or mapping changes.
+Its entry points cannot be selected by an RNGK application. Times include
+loop overhead; a hot load can overlap the loop. Each of 16 balanced rounds
+uses 131072 iterations per case after warmup.
+
+The second table uses the actual RNGK entry code and 256 MiB single-vCPU
+VMs. The same binary runs with redirection on (G) or off (H), and either
+wall-only or tickless timers. Each arm first checks redirect counts in a
+separate profiled VM, then warms up without profiling. All 24 permutations
+of the four arms run in fresh VMs. `samples.json` stores the measurements.
+The tickless contrast includes timer policy as well as accounting. Do not
+subtract fixture times from RNGK measurements to attribute individual
+kernel functions, or treat the stackless model as a safe production path.
+
+### Root filesystem trace
+
+Set `PVISOR_RNGK_FS_TRACE=1` on the host for a fresh native VM. This is
+independent of syscall counts and `PVISOR_FS_PROFILE`. Capture host stderr
+to `host.log` (prefer a regular file). At the end of a short workload,
+copy `/proc/rngk_fs_trace` as guest root to `guest.bin` without text
+conversion. Its first read seals the per-CPU buffers, not an atomic cut
+across CPUs. Let the VM exit normally to flush the host record. Use one
+VM per directory. Run `python3 pvisor-kernel/tests/fs_trace.py DIRECTORY`
+to produce `joined.json` and a per-opcode summary.
+
+Guest records are four little-endian u64 words: monotonic ns, request ID,
+TID, and `(cpu << 48) | (kind << 32) | detail`. Kinds 1/2 mark syscall
+dispatch entry/return, 3/4/5 FUSE submission/completion/waiter return,
+6 interrupt drain, 7/8 switch out/in and 9 wake enqueue. Detail holds
+the syscall number, opcode or wake target where applicable. A kind-0
+trailer stores the CPU's dropped count in the request ID word. Each CPU
+gets `min(8192, 32768 / vcpus)` records including its trailer. The host
+retains the first 32768 handled requests and counts overflow separately.
+Only `/dev/root` FUSE IDs are joined. No paths, data or syscall arguments
+are recorded. Disable tracing for throughput measurements.
+
+Host service time covers request handling, not queue wait or used-ring
+publication. Host and guest have independent time origins: compare
+durations; never subtract absolute timestamps across clocks. A waiter
+return need not follow a context switch. Async requests may have no
+waiter, and a snapshot may split a syscall or request. Inspect dropped
+counts before interpreting missing events.
+
+To verify correlation and metadata requests on Linux x86_64/KVM:
+
+```sh
+out=$(mktemp -d "$PWD/target/fs-trace.XXXXXX")
+cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/fs_trace.c -o "$out/probe"
+for n in 1 4; do
+  python3 pvisor-kernel/tests/fs_trace.py --binary /path/to/vm_api_case \
+    --probe "$out/probe" --cpus "$n" "$out/run-$n"
+done
+```
+
+### Native guest devices
 
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
@@ -162,7 +349,8 @@ python3 pvisor-kernel/tests/free_report.py \
 
 The probe checks that reallocated anonymous memory is zero and a separate
 live mapping keeps its contents. `--require-reclaim` checks for an incremental
-PSS drop on the single-vCPU fixture with THP disabled. Host PSS and anonymous
+PSS drop on the single-vCPU fixture with THP disabled for that child via
+`PR_SET_THP_DISABLE`. Both arms retain the same guest RAM layout. Host PSS and anonymous
 huge-page residency are not a guaranteed discard quota.
 
 Selection never downloads, compiles or reads an external kernel at runtime.
@@ -188,13 +376,31 @@ or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 These are launch limits, not a guarantee that an arbitrary workload fits.
 The MADT lists each configured vCPU; the kernel reports the scheduling CPU
 through both `getcpu(2)` and the Linux vDSO.
-New processes and threads inherit the creator's CPU affinity mask for initial
-placement. Changing an existing task's mask does not migrate it.
+New processes and threads inherit the creator's CPU affinity mask. A mask
+change moves an excluded queued task, redirects a sleeper's next wake,
+or forces a running task through a context switch before migration.
+Normal user threads can wake on an allowed idle CPU when the previous CPU
+is busy. On entry to idle a CPU can pull one eligible fair task from an
+overloaded peer. Neither path automatically moves RT or kernel threads.
+Policy changes update queue membership and weight under the owning queue
+lock; only the previous CPU's switch completion releases a running task
+for migration. Equal virtual runtimes are ordered by enqueue ticket.
+A fair task that voluntarily yields with a queued peer gives up any lead
+over the first peer. A local wake can request a reschedule for a sibling
+thread of equal non-idle weight if it is not ahead in virtual runtime and
+no other non-idle contender is queued. Selection still uses the runqueue;
+this does not transfer the caller's remaining time slice.
+Remote affinity callers join the target thread's current handoff and are
+woken after the destination is committed or the task has gone to sleep.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
 In x2APIC mode an IPI is one ICR write, without error-status or delivery
 polling.
+Remote calls notify on an empty-to-nonempty queue transition. Each interrupt
+detaches up to 16 callbacks, executes them outside the queue lock and publishes
+each FIFO completion before running the next callback. Waiters track their
+last ticket per CPU. Remote rescheduling uses a separate coalesced flag.
 Linux aarch64/KVM and macOS aarch64/HVF still require one vCPU and at least 256 MiB.
 ARM64 uses the existing RAM base `0x80000000`, an Image/header entry at
 `0x80200000`, FDT in `x0`, GICv3, the architectural timer and PSCI.
@@ -276,6 +482,33 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 
 ### Filesystem transport
 
+Linux Rust native writable passthrough devices can negotiate two independent
+optimizations. Neither changes queue topology, mutation ordering requirements
+or the caller's metadata TTL. Managed filesystems, shared memory windows,
+read-only attachments, OverlayFS and WAL retain their existing paths.
+
+- `PVISOR_VM_FS_ADAPTIVE_METADATA=1` opts into LOOKUP routing (device bit 9).
+  A path walk across parents prefers the submitting TID's lane. Repeated
+  lookups in one parent prefer its inode lane. The last parent is a lane
+  hint, not an identity check. At most four queues are probed without
+  waiting for locks; busy queues and queued descriptor waiters are skipped.
+  With no idle candidate, the inode lane handles normal descriptor admission.
+  GETATTR remains on the data lane. No in-flight request is migrated.
+- The private data grant (bit 10) requires a caller-declared private writable attachment with
+  nonzero metadata TTL, guest cache, no virtual directories, no host
+  writeback and `AUTO_INVAL_DATA`. A successful GETATTR can certify clean
+  buffered reads and `SEEK_END` across TTL expiry, never `stat`, permission
+  checks or path resolution. A device-wide generation advances before
+  OPEN, CREATE, SETATTR, WRITE, FALLOCATE or COPY_FILE_RANGE. Grants cannot
+  be issued or reused during these requests, including failed operations.
+  Exposing a file VMO permanently excludes it from this fast path.
+
+Ordinary shared roots retain synchronous validation. For clean, unexposed
+pages a changed ctime also invalidates data when an outside writer restores
+mtime. This is a change detector, not a writer lease: it cannot distinguish
+changes that leave all timestamps and size identical. It does not add
+coherence for concurrent mapped writers.
+
 The [inline metadata path](../crates/pvisor-vm/README.md#virtio-fs-并发与冻结契约)
 negotiates device feature bit 23. An idle ordinary queue can use bit 31 in its
 MMIO notification value for `LOOKUP` or `GETATTR`. The guest checks the used
@@ -283,10 +516,13 @@ ring on return and waits for the ordinary IRQ if the worker owns the request.
 On eligible Linux x86_64/KVM shares it defaults on for single-vCPU guests
 or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
-Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
-On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
-defaults to `auto`. A request after an idle gap still uses inline metadata
+On eligible mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF` defaults
+to `1` (bounded polling) on both single-vCPU and SMP boots. SMP snapshot
+profiles retain ordinary notifications. The queue lock serializes admission,
+polling and interrupt rearming. A busy queue, hiprio request or `FSYNC` keeps
+the interrupt path. The host must have at least two distinct physical cores
+available. With `auto`, a request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
 the same queue can instead poll the used ring briefly; repeated misses back
 off. The poll samples only the used cursor. The guest rearms interrupts before
@@ -296,9 +532,22 @@ forces the bounded polling policy, not hardware eligibility. Neither mode
 buffers writes across syscalls. See the
 [transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
 
+When descriptors run out, submitters queue in FIFO order. A completion
+wakes only the head if its full descriptor chain fits. Submission or a
+WAL admission timeout hands remaining space to the next waiter. A small
+request can therefore wait behind a larger one that needs more descriptors.
+
+Ordinary FUSE descriptor admission and completion waits each have a
+120-second deadline. An admission timeout removes the unsubmitted waiter
+and reports `ETIMEDOUT`. A completion timeout invokes guest failure
+poweroff: the device may still own DMA into locked pages, and the driver
+has no reset acknowledgement. This is not a retry or a final filesystem
+sync. These deadlines cover guest waits, not time spent inside a synchronous
+Host MMIO handler. WAL transport uses its own deadline and generation rules.
+
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM
 offers private virtio-fs feature bit 22 under the MMIO vendor ID `pVis`
-(little endian). Set `PVISOR_VM_FS_IRQ_READ_ACK=0` to disable it.
+(little endian). Without negotiation, the guest uses ordinary IRQ handling.
 Only a modern x86 MMIO filesystem
 driver that selects the bit and completes `FEATURES_OK` and `DRIVER_OK` uses
 the private register. Other devices, PCI, and older hosts/guests keep their
@@ -341,9 +590,10 @@ The [directory-cache
 comparison](../benchmark/evidence/native-guest-wide-directory.md) separates
 first traversal from repeated scans of a working set larger than the cache.
 
-On staged OverlayFS with explicitly immutable lowers and a guest-exclusive
-upper, virtio-fs can import positive entries with the Linux firmware's
-`READINDEX` protocol when DAX and host writeback are off.
+With explicitly immutable lowers and a guest-exclusive upper, virtio-fs can
+import positive entries with `READINDEX` when DAX and host writeback are off.
+Fresh Linux-hosted overlays can also qualify through [stable namespace
+leases](../crates/pvisor-vm/README.md#guest-目录镜像).
 Four distinct successful host lookups in a directory
 admit a 16 KiB page. A hit and at least three quarters consumption can admit
 one continuation of up to 512 KiB. Each mount retains at most one such image.
@@ -352,8 +602,7 @@ directory, credential context and request generation. Guest requests that
 may change names or attributes invalidate that generation. Directory search
 permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
-ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
-default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
+ordinary inode TTLs. `PVISOR_VM_GUEST_CACHE=0` disables the protocol.
 Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
@@ -406,27 +655,32 @@ one FUSE request. A fallback open uses the ordinary inode path, not previously
 retained immutable pages. The option does not change shared-directory TTLs,
 write acknowledgement, stage recording, or who may apply changes.
 
+Buffered reads of an immutable object can submit two 62-page requests
+before waiting for the batch, subject to descriptor availability. The
+object's fixed EOF bounds the last request. A short success is an I/O
+error, not a zero-filled hole. Ordinary files retain variable-length reads.
+
 After the last open or mapping closes, each mount may retain up to 1024
 objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
 Empty caches and objects larger than the budget in resident bytes are not
 retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or
-total VM memory. `PVISOR_VM_FS_LOWER_DATA_CACHE=0` disables the automatic
-data policy. Plain mutable passthrough and unqualified bind mounts are unchanged.
+total VM memory. `PVISOR_VM_GUEST_CACHE=0` disables the guest data protocol.
+Plain mutable passthrough and unqualified bind mounts are unchanged.
 
 ### Wall-clock deadline diagnostic
 
 Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
-competition. Only the first item queued behind an empty work queue notifies;
-it wakes an idle worker on the submitting CPU, which needs no IPI and does
-not preempt the submitter. A busy local worker drains the item when its
-current item returns, and the pool monitor is woken to watch for a stall.
-A CPU without a worker wakes an idle remote worker, or else the monitor.
-The monitor creates a missing worker
-immediately, then adds one only after 100 ms without a completed item while
-work remains queued.
+competition. Work queues wake local workers first, then eligible idle peers.
+Unrestricted normal work requests parallel execution up to the pool CPU count.
+High-priority signal bursts notify one worker and request a stall check rather
+than waking a worker on every CPU for the same receiver.
+The monitor starts missing workers according to queued demand and checks
+for stalls every 100 ms while work remains. Each activated CPU retains one
+worker per pool without an idle timer. Extra workers retire after one second
+of inactivity if no eligible work remains.
 The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
@@ -439,10 +693,7 @@ cc -static -pthread -O2 -Wall -Wextra -Werror pvisor-kernel/tests/wall_deadline.
 for mode in periodic deadline; do
     mkdir "$root/$mode"
     cp "$root/probe" "$root/$mode/probe"
-    enabled=0
-    if [ "$mode" = deadline ]; then enabled=1; fi
-    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_TICKLESS=0 \
-        PVISOR_DIAG_NATIVE_WALL_DEADLINE="$enabled" \
+    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_TIMER="$mode" \
         timeout 20 target/release/examples/vm_api_case \
         --rootfs "$root/$mode" --cpus 1 --memory 256 -- /probe "$mode"
 done
@@ -453,11 +704,29 @@ and futex timeouts. It checks that idle hardware interrupts and busy timer
 softirqs decrease without removing the busy-time tick. The final 256 samples
 measure wake lateness relative to a 200 µs timerfd deadline, not throughput.
 
+Timer queues remove cancelled callbacks by heap index, including timers
+behind an earlier live deadline. Run `wall_deadline.c` with `cancel-churn`
+and a 15 s timeout to check repeated replacement, close and cancellation of
+one of two equal deadlines. Expect `TIMER_CANCEL_OK` and exit zero.
+
 To check preemption without voluntary yields and alarm delivery through
 the worker pool, also build `tests/deadline_scheduler.c` with
 `cc -static -pthread -O2 -Wall -Wextra -Werror`. Run the resulting probe with
 no arguments and the same VM settings as the `deadline` arm.
 Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
+This probe also checks FIFO/RR inheritance and `SCHED_RESET_ON_FORK`
+for both pthreads and forked children.
+
+Build `tests/sync_priority.c` with the same flags. Run it with one and four
+vCPUs under a 15 s host timeout; expect `SYNC_PRIORITY_OK` and exit zero.
+It checks wake-free futex requeue, bitset filtering, cancellation by timeout
+and signal, signed wake operations, and per-thread nice inheritance. One thread
+alternates untimed waits between addresses, interleaves expired and mismatched
+waits, then waits again after signal cancellation. Untimed waits reuse one
+registration per task only when no previous wake still owns it; timer callbacks
+use separate registrations. Two threads pinned to one CPU check that voluntary
+yields make progress without spinning for whole time slices. The probe also
+distinguishes `SCHED_OTHER` at nice 19 from the fixed-weight `SCHED_IDLE`.
 
 ### Multi-vCPU idle tickless
 
@@ -467,12 +736,11 @@ timer deadlines; remote changes request a rearm without waiting.
 Busy vCPUs retain the 1 kHz CPU accounting tick so process timers continue to
 include work done by threads running on different vCPUs. Empty timer queues
 skip the heap lock, not the accounting update. To restore periodic
-mode, set `PVISOR_DIAG_NATIVE_TICKLESS=0` and leave
-`PVISOR_DIAG_NATIVE_WALL_DEADLINE` unset. Host idle handoff remains single-vCPU.
+mode, set `PVISOR_DIAG_NATIVE_TIMER=periodic`. Host idle handoff remains single-vCPU.
 
 To validate, run `wall_deadline.c` with four vCPUs, once with
-`PVISOR_DIAG_NATIVE_TICKLESS=0` and `/probe smp-periodic`, then with both
-diagnostic variables unset and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
+`PVISOR_DIAG_NATIVE_TIMER=periodic` and `/probe smp-periodic`, then with
+`auto` and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
 validating an earlier wall deadline on an AP and a process CPU timer that
 expires while a peer thread runs on a different vCPU. The second run must
 also observe the reduction in idle IRQs.
@@ -483,16 +751,15 @@ The pVisor VMM defaults to tickless for single-vCPU Rust native guests on
 Linux x86_64/KVM, independently of idle handoff. On aarch64, the Rust guest
 uses the architectural counter for interval accounting and delivers CPU
 timer events on the existing periodic interrupt. Set
-`PVISOR_DIAG_NATIVE_TICKLESS=0` for the sampled-accounting control on ARM.
+`PVISOR_DIAG_NATIVE_TIMER=periodic` for the sampled-accounting control on ARM.
 With KVM steal time the execution clock deducts host scheduling delay. Without
 that facility it charges elapsed TSC time, including host preemption during
 a running task’s interval.
 
-Set `PVISOR_DIAG_NATIVE_TICKLESS=0` to restore the periodic path when idle
+Set `PVISOR_DIAG_NATIVE_TIMER=periodic` to restore the periodic path when idle
 handoff is disabled. With handoff enabled, the guest still uses one-shots while
-idle. `PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` selects wall and preemption
-deadlines with a busy-time accounting tick. An explicit
-`PVISOR_DIAG_NATIVE_TICKLESS=1` takes precedence over the wall-only setting.
+idle. On Linux x86-64 `PVISOR_DIAG_NATIVE_TIMER=deadline` selects wall and
+preemption deadlines with a busy-time accounting tick. `auto` is the default.
 
 The APIC wakes for wall timers, CPU-runtime timers, and scheduler deadlines.
 Explicitly recurring workload and load-average timers still run.
@@ -523,7 +790,10 @@ is still the same on return, the guest
 accumulates user cycles without converting them to nanoseconds. Otherwise
 it deducts the reported scheduling delay from that run. A switch or clock
 read publishes user time and charges the remainder of total execution
-time to the kernel. If all CPU timer queues are empty, switch-in skips
+time to the kernel. Both charges use the same cgroup hierarchy snapshot.
+Single-CPU interval updates exclude other writers with the existing IRQ
+guard; concurrent periodic ticks use atomic saturating updates.
+If all CPU timer queues are empty, switch-in skips
 the deadline scan. Wall timers, CPU timers and preemption can reuse an
 earlier APIC interrupt while busy. An earlier request still advances the
 hardware deadline immediately. Idle entry recomputes the next required wakeup.
@@ -549,29 +819,20 @@ The profiling timer checks total CPU time and compares it with the enclosing
 `getrusage` deltas; the workload does not require a fixed system-time share.
 The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.
 It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU usage.
-See the [CPU-runtime engineering measurements](../benchmark/evidence/native-cpu-runtime.md)
-for the measured cost of this mode.
 
 ## Tests and hardware acceptance
 
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
 back its write, rejects forged exit ioctls, and exits with code 7.
-On Apple Silicon, the aarch64 Rust guest passed this workload on HVF with
-one vCPU and 256 MiB. The VM used the embedded Rust kernel and supervisor,
-returned exit code 7, and persisted the expected file on the host. ARM KVM
-workload acceptance remains pending.
+On Apple Silicon use one vCPU and 256 MiB with HVF. ARM KVM workload
+acceptance remains pending.
 
 `tests/clock_refresh.c` calls both coarse clocks directly through the guest
 vDSO after a 1.25 s sleep and during a 400 ms userspace loop. It checks the
 coarse values against raw clock syscalls. Build it as a static Linux binary
 for the guest architecture and run it as `/probe` with a 15 s host timeout.
-On aarch64/HVF it returned `CLOCK_REFRESH_OK` with exit code zero using the
-existing periodic architectural timer. The same guest passed
-`wall_deadline.c periodic`, `cpu_runtime.c ordinary` and the short-burst
-accounting regression. The two-thread scheduling probe passed
-`SCHED_OTHER`, `SCHED_RR`, thread join and signal delivery. For the paired sampled control and interval results,
-see the [engineering record](../benchmark/evidence/native-cpu-runtime.md#apple-silicon-hvf-short-burst-accounting).
+Expect `CLOCK_REFRESH_OK` and exit code zero.
 
 To repeat the clock probe on Apple Silicon, run from the repository root
 with the development toolchain, Zig and Python 3. Set `PVISOR_KRUNFW_PATH`
@@ -649,6 +910,9 @@ writes, extend a TTL, batch discontiguous file offsets, or remove validation
 from a loop of independent `pread` calls. Direct I/O still reads from the host.
 `lseek(SEEK_SET)` and `lseek(SEEK_CUR)` do not need the file length and no
 longer issue an EOF query. `SEEK_END` still validates live EOF.
+On host-certified immutable shares (bit 27), read-only buffered handles
+reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
+and mutable shares do not gain this guarantee.
 
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
@@ -715,9 +979,12 @@ restoring the host write limit, and the host contents before closing the
 dirty mapping.
 
 On virtio-fs, buffered reads alone use a private clean page cache. A write
-evicts overlapping pages under the inode lock and sends only the caller's
+invalidates overlapping pages under the inode lock and sends only the caller's
 bytes on its own file handle. It returns the host's accepted count or error;
-subsequent buffered reads refill evicted pages from the server. `fsync` does
+subsequent buffered reads refill invalidated pages from the server. For a
+write within one page, an exclusively owned clean cache can keep the frame
+uninitialized instead of retiring the slot through RCU. The frame remains
+eligible for reclaim. `fsync` does
 not scan this clean cache, but still sends and waits for the server `FSYNC`.
 Handing out the cache VMO (including for `mmap`) switches the inode to its
 mapped write-through and flush path under the same lock. This transition is
@@ -741,12 +1008,15 @@ On ordinary virtio-fs mounts, `syncfs` flushes exposed page caches before
 sending `FUSE_SYNCFS`. A short or failed mapped writeback returns `EIO` and
 keeps the page dirty for retry. A legacy server's `ENOSYS` is not a durable
 host acknowledgement.
+The mount indexes an inode when its cache VMO first escapes and keeps it
+eligible until inode destruction. A clean pass cannot retire the entry:
+an existing shared mapping may dirty it again without calling `write`.
 
 On an RNGK WAL root, `fsync` and `fdatasync` on WAL-backed files and directories
 wait for the ordered prefix and the host backing-filesystem barrier. A lower-only
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
-writes wait for the same barrier after releasing the stage and reservation locks.
+writes wait for the same barrier after releasing the file lock and queue credit.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
@@ -799,14 +1069,19 @@ checkpoint. If that prefix was insufficient, they synchronously checkpoint
 the current end once before retrying admission. A successful host barrier
 restores only its acknowledged budget without changing logical offsets.
 Transfer and barrier failures do not grant credit.
-Data writes up to 256 KiB check the framed write budget and wait for transient
-queue space before taking the stage lock. Waiting for the exclusive writer
-slot uses the same SIGKILL-interruptible wait as queue admission. Dropping
-the reservation wakes contenders even if all bytes were used. Only queue
-space is reserved.
-Each frame rechecks the outstanding budget under the lock because other
-producers can consume credit in between. Larger writes still wait for space
-under the stage lock to keep syscall ordering.
+
+Data writes reserve transient WAL space in batches of at most 256 KiB.
+Concurrent reservations leave room for an unsealed tail and a metadata
+frame. Credits do not move the checkpoint cursor. The file's page lock
+serializes reads, writes and truncation across batches. User copy, page
+preparation and cache installation run outside the stage lock; link state
+is rechecked under that lock before each frame. Metadata queries and
+checkpoints can observe completed prefixes. Synchronous writes issue one
+barrier after the last accepted batch.
+Consecutive exact overwrites of the same named object, offset and length reuse the last
+WRITE frame only while it is entirely inside the private, unsealed tail.
+Sealing, transfer splits and intervening records prevent reuse. Published
+and staged segments remain immutable, including data for private refaults.
 
 After a further 64 MiB of successful checkpoints the guest scans complete
 64 KiB spool blocks. It pins both ends of each file edit before append and
@@ -828,17 +1103,18 @@ handles are reserved before publishing readers or writers. Pipes keep the
 4 KiB atomic write limit. Page-cache
 invalidation and writeback keep range-wide mapping synchronization and
 store page lists in blocks of up to 64 entries. RCU queues preserve the
-grace-period boundary and FIFO order with up to 128 callbacks per block.
-TLB flushes retain frames in batches of at most 128 references. Remote
-queues share the batches until their flush and RCU grace period complete.
+grace-period boundary and dequeue callbacks in FIFO order.
+TLB flushes collect up to 128 references in a private batch before sharing
+it with remote queues. After all flushes and RCU grace periods complete,
+each frame still drops its own metadata on its last reference. Adjacent
+released pages return to the allocator in one contiguous range.
 Total memory still depends on the number of pages and pending callbacks.
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
 copy-up returns `ENOMEM` before publishing the temporary file.
-Wait queues hold weak waker references in FIFO order. Expired registrations
-can release the waiting task before a later wake. Each enqueue removes up
-to eight expired entries from the head.
+Wait queues track FIFO registrations by slot and ticket. Dropping a
+registration removes its unconsumed entry without waiting for a wake.
 Timer queues use a tree keyed by deadline and callback identity. Cancelling
 or replacing a timer removes its queued entry immediately.
 TCP retains 128 KiB per direction. If either buffer cannot be allocated,
@@ -897,7 +1173,8 @@ The [directory probe](tests/readdir.rs) checks short buffers, retry after
 `EINVAL`, resume from a directory cookie, rewind, EOF and exact names across
 several buffer sizes. Rust native virtio-fs sizes `READDIR` from the caller's
 buffer, between one page and 32 KiB, without caching directory entries across
-calls. To run it with a native-enabled `vm_api_case`:
+calls. Guest copyout groups up to 32 records and resumes at the last
+fully copied server cookie. To run it with a native-enabled `vm_api_case`:
 
 ```sh
 root=$(mktemp -d "$PWD/target/readdir-root.XXXXXX")
@@ -944,6 +1221,12 @@ with the same major and minor numbers.
 
 ### Signal delivery on syscall return
 
+The syscall dispatcher translates errors to negative errno values before
+returning to the user loop. `NoReturn` leaves the restored context intact,
+including the return register after `rt_sigreturn`. On x86_64, the user
+entry check and IRQ guard share one RFLAGS read. If an RCU report is due,
+the kernel checks for atomic context separately before running callbacks.
+
 When both the thread and process pending queues are empty, the return path
 skips locking the process signal dispositions. It still converts internal
 restart errors and restores temporary signal masks. A nonempty queue uses
@@ -956,19 +1239,37 @@ two-vCPU guest with a PID 1 reaper. Each of the 100 trials requires pipe
 EOF after the first group kill, before reaping the leader.
 
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
-interrupted versus restarted pipe reads, and concurrent process- and
-thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
+interrupted versus restarted pipe reads, concurrent process- and
+thread-directed delivery, and both `SIGCONT` and `SIGKILL` after a confirmed
+`SIGSTOP`. On x86_64 it also checks `PTRACE_SYSCALL` entry
+and exit stops, the original syscall number and the returned PID. It edits
+RCX and R11 at the exit stop and checks that the child observes both edits
+via the IRET fallback. The task checks for tracing on both sides of the
+syscall, including after blocking.
+See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance
 
 On Linux x86_64/KVM, validate `newfstatat` against host mutations with inline
-metadata enabled and disabled. This probe disables handoff to isolate inline dispatch:
+metadata negotiated and with an emulated worker-only device. This probe
+disables handoff to isolate inline dispatch. Build the fixture runners
+with the native bundle selected as above:
 
 ```sh
+mise exec -- cargo build --locked --release -p pvisor-vm --features test_utils \
+  --example vm_api_case --example guest_metadata_case
 cc -static -O2 pvisor-kernel/tests/stat_visibility.c -o target/native-stat-visibility
 python3 pvisor-kernel/tests/stat_visibility.py --binary target/release/examples/vm_api_case \
   --guest target/native-stat-visibility
+python3 pvisor-kernel/tests/cache_routing.py --binary target/release/examples/vm_api_case \
+  --guest target/native-stat-visibility
 ```
+
+`cache_routing.py` exercises one and four vCPUs with four request queues.
+It compares host trace counts across a 1 ms private TTL, checks updates via
+another descriptor and a forked child, and verifies live rewrites, grow,
+truncate and pathname replacement on the zero-TTL control. Its request
+counts include startup and shutdown; trace runs are not timing samples.
 
 CI runs the same checks and verifies that the default and disabled modes
 use different paths. To reproduce the full check with native-enabled
@@ -1006,6 +1307,13 @@ separate operations; other server errors propagate.
 Exclusive create reuses the parent attributes from the same walk and lets
 atomic `CREATE` decide absence when no positive dentry appeared. The fallback
 still checks absence before creating separately.
+With negotiated virtio-fs bit 11, eligible Linux writable passthrough
+directories below root can omit the preliminary negative leaf `LOOKUP`.
+Cached positives, denied parents, special components and trailing slashes
+retain the normal walk. On these mounts `UNLINK_NLINK` returns the pinned
+child's post-unlink link count for notifications. An unavailable count
+falls back to a metadata query, not a second mutation. Neither optimization
+extends a cache lifetime.
 The removal probe checks trailing-slash errors and a non-writable parent.
 `unlink` and `rmdir` can use attributes from the same parent path walk for
 the permission check; post-unlink link count and notification behavior are unchanged.
@@ -1070,28 +1378,33 @@ on hosts with fewer physical CPUs.
 
 `tests/affinity.c` checks that `fork` and `pthread_create` inherit a singleton
 CPU mask, run on that CPU, and keep the inherited mask after the creator
-changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
+changes its own. It also checks self-migration, repeated remote mask
+changes, empty-mask rejection, and waking a fair peer on an idle CPU.
+Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
 and run as `/probe` in a fresh root with two vCPUs. Expect
 `AFFINITY_INHERITANCE_OK` and exit zero.
 
-The Linux/KVM probes `tests/fork_cow.c` and `tests/rcu_idle.c` check
-parent/child private writes with active sibling threads and anonymous memory
-reclamation while another vCPU stays idle. A new RCU grace period wakes
+The Linux/KVM probe `tests/fork_cow.c` needs at least three vCPUs. It checks
+parent/child private writes with active sibling threads, remote visibility
+after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
+discard across a hole. `tests/rcu_idle.c` checks anonymous memory
+reclamation while another vCPU stays idle. Its single-vCPU `discard` mode
+checks reclamation across repeated 64 KiB `MADV_DONTNEED` calls without
+an intervening sleep or yield and verifies zero-fill on reuse.
+A new RCU grace period wakes
 halted x86 vCPUs to report from task context, not from the interrupt handler.
+Each CPU reports once per generation. Task switches, idle transitions and
+eligible returns to user mode drain at most 32 callbacks each. This allows
+a syscall loop to release evicted pages without waiting for another runnable
+task. A CPU cannot halt while ready callbacks remain.
+`tests/maps_fault.c` reads `/proc/self/maps` into untouched buffers while
+another thread changes mappings. Expect `MAPS_FAULT_OK` on one or more vCPUs.
 
-On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
-and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the
-configured CPU count at both sizes. With admission bypassed
-for diagnosis, a single-vCPU probe passed at 8 MiB but the image did not fit
-at 7 MiB. Before boot-stack reclamation, a 16-vCPU boot at 16 MiB exhausted
-the kernel heap. These observations do not extend the supported sizes.
-
-The x86 image starts at 2 MiB rather than 128 MiB. The guest uses 64 KiB task
+The x86 image starts at 2 MiB. The guest uses 64 KiB task
 stacks. Virtio-fs small DMA pools grow on demand per device. Each direction
 retains at most one control buffer of up to one page for the next request of
 the same length. Reuse requires exclusive ownership: neither an in-flight
-descriptor nor a caller parsing a reply may still hold the buffer. This saves
-allocation, not FUSE requests, and does not extend metadata validity.
+descriptor nor a caller parsing a reply may still hold the buffer.
 Each direction's large arena is shared across devices and reserved on its first allocation over
 one page. Together the arenas use at most one eighth of usable RAM (up to
 16 MiB total); requests that do not fit use per-request DMA. Network pools
@@ -1106,8 +1419,6 @@ At `BOOT_MEMORY_READY`, record the guest's `MemFree` and the runner's
 `/proc/<pid>/smaps_rollup` `Pss`, then write `!` to stdin and require exit 0.
 Compare identical guest binaries, vCPU/RAM and shares. Guest free pages and
 host residency are different measurements; neither is a VM density limit.
-The [KVM engineering comparison](../benchmark/evidence/native-guest-boot-resources.md)
-separates AP startup, headless VT allocation, and DMA pools.
 
 ## License
 

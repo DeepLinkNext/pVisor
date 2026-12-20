@@ -520,8 +520,21 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
     /// Panics if:
     ///  - the length is longer than the remaining range of the cursor;
     ///  - the length is not page-aligned.
+    #[inline(always)]
     pub(crate) unsafe fn take_next(&mut self, len: usize) -> Option<PageTableFrag<C>> {
-        self.0.find_next_impl(len, true, true)?;
+        // A base page never needs splitting. Avoid decoding the same PTE
+        // first as a borrowed item and then again to take ownership.
+        assert_eq!(len % C::BASE_PAGE_SIZE, 0);
+        assert!(len <= self.0.barrier_va.end - self.0.va);
+        let end = self.0.va + len;
+        while self.0.level == 1 && self.0.va < end {
+            let frag = self.replace_cur_entry(PteState::Absent);
+            self.0.move_forward();
+            if frag.is_some() {
+                return frag;
+            }
+        }
+        self.0.find_next_impl(end - self.0.va, true, true)?;
 
         let frag = self.replace_cur_entry(PteState::Absent);
 
@@ -572,6 +585,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         Some(protected_va)
     }
 
+    #[inline(always)]
     fn replace_cur_entry(&mut self, new_child: PteState<C>) -> Option<PageTableFrag<C>> {
         let rcu_guard = self.0.rcu_guard;
 

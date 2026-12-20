@@ -93,10 +93,10 @@ impl Worker {
                     break;
                 }
                 self.inner.disable_irq().lock().worker_status = WorkerStatus::Idle;
-                worker_pool.idle_current_worker(self.bound_cpu, self.clone());
-                if !self.is_destroying() {
-                    self.inner.disable_irq().lock().worker_status = WorkerStatus::Running;
+                if !worker_pool.idle_current_worker(self.bound_cpu, self) {
+                    break;
                 }
+                self.inner.disable_irq().lock().worker_status = WorkerStatus::Running;
             }
         }
         self.exit();

@@ -145,10 +145,19 @@ impl RootDirOps {
     pub(crate) fn new_inode(fs: Weak<ProcFs>, sb: &SuperBlock) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/root.c#L368>
         let fs: Weak<dyn FileSystem> = fs;
-        ProcDir::new_root(Self, fs, PROC_ROOT_INO, sb, mkmod!(a+rx))
+        ProcDir::new_root(Self, fs, PROC_ROOT_INO, sb, mkmod!(a + rx))
+    }
+
+    fn entries() -> &'static [StaticEntry] {
+        let start = usize::from(!crate::syscall::fs_trace::enabled());
+        let end = Self::STATIC_ENTRIES.len() - usize::from(!crate::syscall::profile::enabled());
+        &Self::STATIC_ENTRIES[start..end]
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        ("rngk_fs_trace", InodeType::File, |parent| {
+            template::ProcFile::new(FsTrace, parent, mkmod!(u + r))
+        }),
         ("cmdline", InodeType::File, CmdLineFileOps::new_inode),
         ("cpuinfo", InodeType::File, CpuInfoFileOps::new_inode),
         (
@@ -170,7 +179,33 @@ impl RootDirOps {
         ),
         ("uptime", InodeType::File, UptimeFileOps::new_inode),
         ("version", InodeType::File, VersionFileOps::new_inode),
+        // Keep the opt-in entry last: entries() drops it on ordinary boots.
+        ("rngk_syscalls", InodeType::File, |parent| {
+            template::ProcFile::new(SyscallCounts, parent, mkmod!(u + r))
+        }),
     ];
+}
+
+struct FsTrace;
+
+impl template::ProcFileOps for FsTrace {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        crate::syscall::fs_trace::read(offset, writer)
+    }
+}
+
+struct SyscallCounts;
+
+impl template::ProcFileOps for SyscallCounts {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let mut printer = aster_util::printer::VmPrinter::new_skip(writer, offset);
+        // Stable row lengths keep offsets valid while counters advance between reads.
+        crate::syscall::profile::visit(|name, count| {
+            writeln!(printer, "{name} {count:20}")?;
+            Ok(())
+        })?;
+        Ok(printer.bytes_written())
+    }
 }
 
 impl ProcDirOps for RootDirOps {
@@ -194,9 +229,9 @@ impl ProcDirOps for RootDirOps {
             }
         }
 
-        if let Some(child) = lookup_child_from_table(name, Self::STATIC_ENTRIES, |f| {
-            (f)(this_dir.this_weak().clone())
-        }) {
+        if let Some(child) =
+            lookup_child_from_table(name, Self::entries(), |f| (f)(this_dir.this_weak().clone()))
+        {
             return Ok(child);
         }
 
@@ -207,9 +242,10 @@ impl ProcDirOps for RootDirOps {
     where
         F: FnMut(ReaddirEntry<'a>) -> Result<()>,
     {
-        const FIRST_PID_OFFSET: usize = 2 + RootDirOps::STATIC_ENTRIES.len();
+        let entries = Self::entries();
+        let first_pid_offset = 2 + entries.len();
         visit_readdir_entries(
-            sequential_readdir_entries(offset, 2, listed_entries_from_table(Self::STATIC_ENTRIES)),
+            sequential_readdir_entries(offset, 2, listed_entries_from_table(entries)),
             &mut visit_fn,
         )?;
 
@@ -223,7 +259,7 @@ impl ProcDirOps for RootDirOps {
         };
 
         visit_readdir_entries(
-            keyed_readdir_entries(offset, FIRST_PID_OFFSET, process_pids, |process_pid| {
+            keyed_readdir_entries(offset, first_pid_offset, process_pids, |process_pid| {
                 ListedEntry::new(process_pid.to_string(), InodeType::Dir)
             }),
             visit_fn,

@@ -20,39 +20,39 @@ use ostd::{
 };
 use smallvec::SmallVec;
 
-use super::waiter::{FuseWaiter, ReplyBufs};
+use super::waiter::FuseWaiter;
 use crate::device::filesystem::pool::FuseRequestBuf;
 
 /// DMA buffers sent to the device as one FUSE request.
 pub(super) type RequestBufs = SmallVec<[FuseRequestBuf; 2]>;
 
 #[derive(Default)]
-pub(super) struct IndexEpoch {
+pub(super) struct MutationEpoch {
     generation: u64,
     in_flight: usize,
 }
 
-impl IndexEpoch {
+impl MutationEpoch {
     pub(super) fn snapshot(&self) -> Option<u64> {
-        (self.in_flight == 0).then_some(self.generation)
+        (self.in_flight == 0 && self.generation != u64::MAX).then_some(self.generation)
     }
 }
 
-/// Suppresses indexed lookups while a request can change the view.
-pub(super) struct IndexChange(Arc<SpinLock<IndexEpoch, LocalIrqDisabled>>);
+/// Suppresses directory or data grants until every potential mutation completes.
+pub(super) struct Mutation(Arc<SpinLock<MutationEpoch, LocalIrqDisabled>>);
 
-impl IndexChange {
-    pub(super) fn start(epoch: &Arc<SpinLock<IndexEpoch, LocalIrqDisabled>>) -> Self {
+impl Mutation {
+    pub(super) fn start(epoch: &Arc<SpinLock<MutationEpoch, LocalIrqDisabled>>) -> Self {
         {
             let mut state = epoch.lock();
-            state.generation = state.generation.wrapping_add(1);
+            state.generation = state.generation.saturating_add(1);
             state.in_flight += 1;
         }
         Self(epoch.clone())
     }
 }
 
-impl Drop for IndexChange {
+impl Drop for Mutation {
     fn drop(&mut self) {
         self.0.lock().in_flight -= 1;
     }
@@ -66,7 +66,7 @@ pub(super) struct FuseRequest {
     request_bufs: RequestBufs,
     waiter: Arc<FuseWaiter>,
     complete_fn: Option<FuseCompleteFn>,
-    index_change: Option<IndexChange>,
+    mutation: Option<Mutation>,
 }
 
 impl FuseRequest {
@@ -80,18 +80,18 @@ impl FuseRequest {
         nodeid: FuseNodeId,
         reply_expectation: ReplyExpectation,
         request_bufs: RequestBufs,
-        reply_bufs: ReplyBufs,
+        waiter: FuseWaiter,
         complete_fn: Option<FuseCompleteFn>,
-        index_change: Option<IndexChange>,
+        mutation: Option<Mutation>,
     ) -> Self {
         Self {
             unique,
             nodeid,
             reply_expectation,
             request_bufs,
-            waiter: Arc::new(FuseWaiter::new(reply_bufs)),
+            waiter: Arc::new(waiter),
             complete_fn,
-            index_change,
+            mutation,
         }
     }
 
@@ -106,7 +106,7 @@ impl FuseRequest {
             complete_fn(completion);
         }
 
-        drop(self.index_change.take());
+        drop(self.mutation.take());
         self.waiter.wake_completed(completion);
     }
 
@@ -215,6 +215,23 @@ mod tests {
 
     use super::*;
 
+    #[ktest]
+    fn grants_wait_for_all_mutations_and_never_reuse_a_generation() {
+        let epoch = Arc::new(SpinLock::new(MutationEpoch::default()));
+        assert_eq!(epoch.lock().snapshot(), Some(0));
+        let first = Mutation::start(&epoch);
+        let second = Mutation::start(&epoch);
+        assert_eq!(epoch.lock().snapshot(), None);
+        drop(second);
+        assert_eq!(epoch.lock().snapshot(), None);
+        drop(first);
+        assert_eq!(epoch.lock().snapshot(), Some(2));
+        epoch.lock().generation = u64::MAX - 1;
+        drop(Mutation::start(&epoch));
+        drop(Mutation::start(&epoch));
+        assert_eq!(epoch.lock().snapshot(), None);
+    }
+
     fn write_ack(len: u32, error: i32, unique: u64, written: u32, used: usize) -> FuseCompletion {
         let mut bytes = [0xff; 24];
         bytes[..4].copy_from_slice(&len.to_ne_bytes());
@@ -229,6 +246,39 @@ mod tests {
             used,
             &mut VmReader::from(&bytes[..]),
         )
+    }
+
+    #[ktest]
+    fn immutable_read_rejects_short_success_without_changing_ordinary_reads() {
+        use aster_fuse::{
+            FuseFileHandle, FuseOperation,
+            ops::read::{ReadOperation, ReadReq},
+        };
+
+        let req = ReadReq::new(FuseFileHandle::new(1), 0, 4096, 0);
+        let classify = |op: ReadOperation, payload: u32| {
+            let mut header = [0u8; 16];
+            header[..4].copy_from_slice(&(16 + payload).to_ne_bytes());
+            header[8..].copy_from_slice(&17u64.to_ne_bytes());
+            FuseRequest::classify_reply(
+                FuseUnique::new(17),
+                op.reply_expectation(),
+                16 + payload as usize,
+                &mut VmReader::from(&header[..]),
+            )
+        };
+        assert_eq!(
+            classify(ReadOperation::new(req), 17),
+            FuseCompletion::Complete(17)
+        );
+        assert_eq!(
+            classify(ReadOperation::exact(req), 17),
+            FuseCompletion::MalformedResponse
+        );
+        assert_eq!(
+            classify(ReadOperation::exact(req), 4096),
+            FuseCompletion::Complete(4096)
+        );
     }
 
     #[ktest]

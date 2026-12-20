@@ -324,6 +324,11 @@ impl RootStage {
         end: usize,
         barrier: impl FnOnce(&Barrier) -> io::Result<()>,
     ) -> io::Result<()> {
+        // Preserve the incremental replica during an outage. Otherwise each failed
+        // exchange discards it and the next attempt replays the entire history.
+        if !self.target.symlink_metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
         let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
             Some(spare) => spare,
             None => match &last.recovery {
@@ -1195,6 +1200,43 @@ mod tests {
         let spare = publication.wait_for_spare(Duration::ZERO)?.unwrap();
         assert_eq!(spare.upper(), path);
         assert!(publication.wait_for_spare(Duration::ZERO)?.is_none());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn unavailable_upper_preserves_the_spare_for_retry() -> io::Result<()> {
+        let (_temp, root, mut writer) = fixture()?;
+        let window = Arc::new(tempfile::tempfile()?);
+        for name in [b"first".as_slice(), b"second"] {
+            writer
+                .commit(Operation::Create {
+                    directory: 2,
+                    name: name.to_vec(),
+                    mode: 0o600,
+                    owner: None,
+                })
+                .unwrap();
+            window.write_all_at(writer.bytes(), 4096)?;
+            window.write_all_at(&(writer.bytes().len() as u64).to_le_bytes(), 0)?;
+            if name == b"first" {
+                commit(&root, &window)?;
+            }
+        }
+        let saved = root.target.with_file_name("saved-upper");
+        fs::rename(&root.target, &saved)?;
+        for _ in 0..2 {
+            assert_eq!(
+                commit(&root, &window).unwrap_err().raw_os_error(),
+                Some(libc::ENOENT)
+            );
+            assert!(root.cursor.lock().unwrap().refresh.is_some());
+            assert!(saved.join("first").is_file());
+            assert!(!saved.join("second").exists());
+        }
+        fs::rename(saved, &root.target)?;
+        commit(&root, &window)?;
+        assert!(root.target.join("first").is_file());
+        assert!(root.target.join("second").is_file());
         Ok(())
     }
 

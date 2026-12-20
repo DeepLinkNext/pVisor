@@ -337,6 +337,7 @@ impl VirtioDevice for Vsock {
             self.queue_rx.clone().unwrap(),
             interrupt.clone(),
             self.frozen,
+            self.acked_features,
         );
 
         self.device_state = DeviceState::Activated(mem, interrupt);

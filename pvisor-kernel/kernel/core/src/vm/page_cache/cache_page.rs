@@ -279,6 +279,22 @@ impl<PageRef: Borrow<CachePage>> LockedCachePage<PageRef> {
         self.page.as_ref().expect("page already taken").borrow()
     }
 
+    /// Discards clean contents while the filesystem excludes all readers and mappings.
+    pub(super) fn try_reset_clean(&self) -> bool {
+        if self.is_writing_back() {
+            return false;
+        }
+        let state = self.page().state();
+        if !state.is_up_to_date() {
+            return state.is_uninit();
+        }
+        self.page()
+            .metadata()
+            .state
+            .store(PageState::Uninit, Ordering::Release);
+        true
+    }
+
     /// Marks the page as up-to-date.
     ///
     /// This indicates that the page's contents are synchronized with disk

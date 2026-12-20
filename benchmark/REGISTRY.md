@@ -257,6 +257,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
+- **Nightly 正确性复用：** `wal_scan_reclaim.py --verify-pressure-only` 仅核验原生与 RNGK 的 4,096 文件摘要、压缩描述符和元数据对照，不采集或发布性能结果。
 - **`git add -A` 并行预扫描诊断：** 用相同 Git 仓库分别对照并行预加载和串行检查、1 和 4 vCPU，以及 RNGK 单核 tickless 与周期 tick。校验最终 Git 树，不将关闭预加载当作跳过文件检查。预扫描和线程阶段使用独立的 Trace2 样本归因。
 - **`git add -A` 路径诊断：** 复用编译与 Git 本地对照的输入和计时边界。在 RNGK WAL 与 Firecracker 各自比较普通 `.git`、仅索引放 tmpfs、仅新对象放 tmpfs、两者均放 tmpfs。只测 `git add -A`，并核对最终索引树。Git Trace2 和系统调用跟踪使用独立 VM，不纳入延迟对照。
 - **RNGK WAL 编译与 Git 本地对照：** 同机同预算，以相同用户态工具链和 zlib 1.3.1 工作树对比 RNGK Image Pack rootfs stage 的 WAL 开关，以 Firecracker + ext4 作整条路径参照。分别计时从零构建 `libz.a`、单文件增量构建、`git status`、`git grep` 和 `git add`；每种工作流使用新 VM，不把启动或退出发布计入命令时钟。核对归档内容、Git 输出和索引。报告随机平衡区组的中位数和配对区间，保留 `.data/` 下的制品、日志和样本，不将对照差异归因于单一文件系统。
@@ -1194,6 +1195,8 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VM-GUEST-ENG：guest 内部操作的回归门禁 {#b-vm-guest-eng}
 
+- **本地机制对照（诊断，不替代 Stage 门禁）：** `mise run microbench` 用同一静态探针按子系统比较 Linux FW、RNGK 与 Firecracker。运行时覆盖两档 vCPU，另列 4 vCPU 直接启动。沿用 B-GUEST-KERNEL 的普通 virtio-fs / ext4、四物理核绑定和随机平衡区组；30 组给出配对差区间，快速 6 组仅给探索性中位数。不同分组不合并为总分。
+- **当前 PR 矩阵：** 保留 17 个既有负载，增加 fork/exit/wait、Futex 等待唤醒、定时器重设取消、FD 复用、匿名页丢弃。按 `core`（11 项内核机制）和 `io`（11 项文件与存储）并行分片，分片间不比较时钟；每片在同一 runner 顺序测两版、三个后端和两档 vCPU。两片合计每版 88 个产品门禁、44 个必测参照，全部通过才放行。只复核超阈值的产品项，读路径专项诊断仅在对应读项超阈值时运行。保留 15% 阈值、16 对复核、逐项校验和独立新 VM；不改变 B-GUEST-KERNEL 的 17 项运行时口径。
 - **角色与问题：** engineering A/B。候选版本是否使 Linux 固件或 Rust native guest 的计算、系统调用、进程间通信、跨 vCPU 唤醒、内存、磁盘文件或 virtio-fs 多文件元数据操作变慢？
 - **结论形式：** 按后端、负载列出基线和候选的 Criterion 中位耗时。两个 pVisor 后端各自对比本后端基线；顺序比较单项变慢超过 15% 时，用 16 对平衡试次复核，复核的配对变化下四分位仍超过 15% 才失败。固定 Firecracker 是同机参照，不是产品性能下限。
 - **实验设计：** 同一台 Linux x86_64/KVM 主机，256 MiB，使用相同静态探针；保留原 17 项（1 vCPU，跨 vCPU 唤醒项为 2 vCPU），另以 4 vCPU 跑同一组负载。每项只和同后端、同 vCPU 数的基线比较；各版本用自身默认定时器策略。每次新 VM 在 guest 内计时。分别采样整数循环、系统调用、单/跨 vCPU 双进程管道往返、内存复制和匿名映射首次触页。文件负载区分顺序写、预热后顺序/乱序读和乱序覆写；磁盘写含 fsync；`/work` 上另外创建、`stat` 和删除 32×32 个文件，覆盖 virtio-fs 根的多文件元数据路径。tmpfs 单独测数据读写、单文件元数据和多文件目录遍历。检查数据、挂载类型和成功完成标记；4 vCPU 组另核验 guest 在线 CPU 数，跨 vCPU 唤醒项还要确认两端位于不同 vCPU。缺项或失败不计作通过。pVisor 使用 virtio-fs，Firecracker 使用 ext4/virtio-blk，不宣称裸盘等价。跨 vCPU 唤醒和多文件元数据项直接来自 kata 3.31.0 对照中发现的跨核 IPI 与目录元数据路径，用来防止后续回归。
@@ -1204,7 +1207,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **物理核心准入：** [队列交接](evidence/native-queue-handoff.md)用同核 SMT 线程与不同核心分别核验协商。在仅允许同一物理核心的条件下，比较两版均请求交接时的热读与写加同步；不改变三后端门禁。
 - **自动交接诊断：** 使用同一候选制品，比较 `0` / `1` / `auto` 在连续读写、间歇读上的时间与 CPU 成本；另用 profile 确认协商，回退不得计作成功启用。独立于原 45 项矩阵。
 - **两版读路径归因：** 单 vCPU Rust native 热读或乱序读超过顺序阈值时，在同一 runner 上做 16 个区组，每组以固定种子打乱 `auto`、`1`、`0` 的顺序，各模式内两版本的先后平衡。用单独的 VM 采集两版实际协商与交接/内联计数；证据不参与门禁判定。
-- **[Rust native idle arm 诊断](evidence/native-idle-arm.md)：** 同一宿主和内嵌 guest 制品、同一静态 stdin fixture，Linux x86_64/KVM、1 vCPU/256 MiB。三组为周期 tick（关闭 handoff）、ABI v2 的 50 ms 重试（`PVISOR_DIAG_NATIVE_IDLE_WAKE=0`）和注册 LAPIC 唤醒。先验证唤醒和退出；各组用 fresh VM，固定 CPU affinity，随机交替，按 ready 后 1 秒的整个 runner CPU 时间、arm 到 pause ACK 的延迟分别报告。保留冻结制品摘要和全部样本；不据此推断真实 Agent 完成时间、P99、RAM 或并发容量。
+- **[Rust native idle arm 诊断](evidence/native-idle-arm.md)：** 同一宿主和内嵌 guest 制品、同一静态 stdin fixture，Linux x86_64/KVM、1 vCPU/256 MiB。三组为周期 tick（关闭 handoff）、ABI v2 的 50 ms 重试和注册 LAPIC 唤醒。先验证唤醒和退出；各组用 fresh VM，固定 CPU affinity，随机交替，按 ready 后 1 秒的整个 runner CPU 时间、arm 到 pause ACK 的延迟分别报告。保留冻结制品摘要和全部样本；不据此推断真实 Agent 完成时间、P99、RAM 或并发容量。
 - **[Rust native wall-clock deadline 诊断](evidence/native-wall-deadline.md)：** 同一制品在 Linux x86_64/KVM、1 vCPU 上随机交替启用／关闭 APIC deadline，两臂均不启用 idle handoff。检查 `timerfd` 和 futex 正确性，分别记录空闲硬件中断、忙时定时器 softirq 和 200 µs `timerfd` 唤醒超时量。不替代默认路径的 45 项门禁；以同一候选另跑一次开启 deadline 的矩阵，单独判定。
 - **[Firecracker 多 VM 定时唤醒诊断](vm/timer-wake.md)（独立子实验）：** 固定 Firecracker 和 Linux guest，串行启动单 vCPU VM，按 1、2、4、8、16 台递增。扩展批次独立测 32、64、128 台，每档检查宿主余量并落盘后再决定是否继续。比较默认空闲、`nohz=off` 空闲和默认内核下同相／错相的 10 ms 应用等待。记录就绪后共同窗口的宿主进程 CPU、vCPU 调度与排队、guest 本地定时中断和应用唤醒分布，扩展批次同时统计晚到至少 1 ms 和 10 ms 的次数；保留原始读数及宿主压力，超出资源预算立即停止，失败不补零。只用于系统设计中的机制分析，不作密度上限、pVisor 对比或产品门禁。
 - **[pVisor 内核多 VM 定时唤醒诊断](vm/timer-wake.md#pvisor-kernel-comparison)：** 在同一 `vm_api_case` 下切换默认 Linux FW 与 Rust native，独立批次按 1 至 128 台倍增，保持单 vCPU、等内存、相同 virtio-fs、无 idle handoff、相同静态探针和宿主预算。对照默认空闲和 10 ms 同相／错相等待，单 VM 另测忙循环。记录 runner CPU 时间、vCPU 调度和排队、guest 总中断、等待晚到和驻留内存；不把内核间全部差值归因于 tickless。每档校验退出并保存后再继续；压力触线即停，未完成条件不得补值或跨批拼接。只用于设计分析，不测最大可用容量。

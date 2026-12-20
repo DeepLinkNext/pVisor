@@ -51,6 +51,16 @@ impl !Sync for DisabledLocalIrqGuard {}
 unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 
 impl DisabledLocalIrqGuard {
+    /// Check the user-entry preconditions and mask IRQs with one RFLAGS read.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[track_caller]
+    pub(crate) fn for_user_entry() -> Self {
+        let was_enabled = crate::task::atomic_mode::check_might_sleep();
+        arch_irq::disable_local();
+        Self { was_enabled }
+    }
+
     fn new() -> Self {
         let was_enabled = arch_irq::is_local_enabled();
         if was_enabled {

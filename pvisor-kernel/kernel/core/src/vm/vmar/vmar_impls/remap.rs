@@ -162,7 +162,8 @@ impl Vmar {
                     .is_ok()
             {
                 let old_mapping_addr = inner.check_lies_in_single_mapping(old_addr, old_size)?;
-                let (old_mapping, mut rmap_to_remove) = inner.remove(&old_mapping_addr).unwrap();
+                let (old_mapping, mut rmap_to_remove) =
+                    inner.remove(self, &old_mapping_addr).unwrap();
                 let mut rmap = rmap_to_remove.remove(self, old_mapping_addr);
                 let new_mapping = old_mapping.enlarge(new_size - old_size);
                 inner.insert_try_merge(self, new_mapping, rmap.as_deref_mut());
@@ -174,7 +175,7 @@ impl Vmar {
 
         let old_mapping_addr = inner.check_lies_in_single_mapping(old_addr, old_size)?;
         if action == RemapOldMappingAction::Unmap {
-            let (vm_mapping, mut rmap_to_remove) = inner.remove(&old_mapping_addr).unwrap();
+            let (vm_mapping, mut rmap_to_remove) = inner.remove(self, &old_mapping_addr).unwrap();
             let mut rmap = rmap_to_remove.remove(self, old_mapping_addr);
 
             let (left, old_mapping, right) = vm_mapping.split_range(&old_range);
@@ -197,6 +198,9 @@ impl Vmar {
             // Move the mapping before dropping `rmap`.
             self.move_pt(old_range, new_range.clone());
         } else {
+            // A retained alias could otherwise carry a live identity page into a fork.
+            #[cfg(target_arch = "x86_64")]
+            inner.revoke_redirect(self, old_range.clone());
             let old_mapping = inner.vm_mappings.find_one(&old_mapping_addr).unwrap();
             let vmo_for_rmap = old_mapping.vmo_for_rmap().cloned();
             let mut rmap = vmo_for_rmap.as_ref().map(|vmo| vmo.rmap().lock());

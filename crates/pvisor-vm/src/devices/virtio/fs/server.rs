@@ -190,6 +190,7 @@ impl WalSpool {
 }
 
 pub struct Server<F: FileSystem + Sync> {
+    pub(super) metadata_ops: bool,
     profile: pvisor_overlay_core::profile::Profile,
     dispatch_profile: pvisor_overlay_core::profile::Profile,
     profile_scope: Option<String>,
@@ -223,6 +224,7 @@ impl<F: FileSystem> Drop for DirectoryReplyLookups<'_, F> {
 impl<F: FileSystem + Sync> Server<F> {
     pub fn new(fs: F, guest_cache: bool) -> Server<F> {
         Server {
+            metadata_ops: false,
             profile: pvisor_overlay_core::profile::Profile::from_env("virtio-fs-protocol"),
             dispatch_profile: pvisor_overlay_core::profile::Profile::from_env("virtio-fs-dispatch"),
             profile_scope: None,
@@ -415,7 +417,7 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Getxattr as u32 => "GETXATTR",
             x if x == Opcode::Listxattr as u32 => "LISTXATTR",
             x if x == Opcode::Removexattr as u32 => "REMOVEXATTR",
-            x if x == Opcode::Unlink as u32 => "UNLINK",
+            x if x == Opcode::Unlink as u32 || x == Opcode::UnlinkNlink as u32 => "UNLINK",
             x if x == Opcode::Rmdir as u32 => "RMDIR",
             x if x == Opcode::Rename as u32 => "RENAME",
             x if x == Opcode::Rename2 as u32 => "RENAME2",
@@ -455,6 +457,9 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Mknod as u32 => self.mknod(in_header, r, w),
             x if x == Opcode::Mkdir as u32 => self.mkdir(in_header, r, w),
             x if x == Opcode::Unlink as u32 => self.unlink(in_header, r, w),
+            x if x == Opcode::UnlinkNlink as u32 && self.metadata_ops => {
+                self.unlink(in_header, r, w)
+            }
             x if x == Opcode::Rmdir as u32 => self.rmdir(in_header, r, w),
             x if x == Opcode::Rename as u32 => self.rename(in_header, r, w),
             x if x == Opcode::Link as u32 => self.link(in_header, r, w),
@@ -901,21 +906,53 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn unlink(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
-        let namelen = (in_header.len as usize)
+        let mut namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
+        let child = if in_header.opcode == Opcode::UnlinkNlink as u32 {
+            namelen = namelen
+                .checked_sub(size_of::<u64>())
+                .ok_or(Error::InvalidHeaderLength)?;
+            if w.available_bytes() < size_of::<OutHeader>() + size_of::<u64>() {
+                return Err(Error::InvalidHeaderLength);
+            }
+            Some(r.read_obj::<u64>().map_err(Error::DecodeMessage)?)
+        } else {
+            None
+        };
         let mut name = vec![0; namelen];
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
+        let name = bytes_to_cstr(&name)?;
+        if child.is_some()
+            && (matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/'))
+        {
+            return reply_error(einval(), in_header.unique, w);
         }
+        if let Err(e) = self
+            .fs
+            .unlink(Context::from(in_header), in_header.nodeid.into(), name)
+        {
+            return reply_error(e, in_header.unique, w);
+        }
+        let Some(child) = child else {
+            return reply_ok(None::<u8>, None, in_header.unique, w);
+        };
+        // Observe the pinned inode, never a replacement at the same path.
+        // The mutation succeeded even if the observation fails.
+        let count = self
+            .fs
+            .getattr(Context::from(in_header), child.into(), None)
+            .map(|(st, _)| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let count = st.st_nlink;
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let count = u64::from(st.st_nlink);
+                count
+            })
+            .unwrap_or(u64::MAX);
+        reply_ok(Some(count), None, in_header.unique, w)
     }
 
     fn rmdir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
@@ -3245,6 +3282,58 @@ mod guest_cache_tests {
         body: &[u8],
     ) -> (OutHeader, Vec<u8>) {
         try_request(server, opcode, body, body.len()).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::legacy(false, Opcode::Unlink, b"file\0", 0, 1)]
+    #[case::not_negotiated(false, Opcode::UnlinkNlink, b"file\0", -bindings::LINUX_ENOSYS, 0)]
+    #[case::invalid_name(true, Opcode::UnlinkNlink, b"dir/file\0", -libc::EINVAL, 0)]
+    #[case::observation_failed(true, Opcode::UnlinkNlink, b"file\0", 0, 1)]
+    fn unlink_wire(
+        #[case] enabled: bool,
+        #[case] opcode: Opcode,
+        #[case] name: &[u8],
+        #[case] error: i32,
+        #[case] mutations: i32,
+    ) {
+        struct Backend(AtomicI32);
+        impl FileSystem for Backend {
+            type Inode = u64;
+            type Handle = u64;
+
+            fn unlink(&self, _: Context, parent: u64, name: &CStr) -> io::Result<()> {
+                assert_eq!((parent, name), (ROOT_ID, c"file"));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn getattr(
+                &self,
+                _: Context,
+                node: u64,
+                _: Option<u64>,
+            ) -> io::Result<(bindings::stat64, Duration)> {
+                assert_eq!(node, 17);
+                assert_eq!(self.0.load(Ordering::Relaxed), 1);
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            }
+        }
+        let mut server = Server::new(Backend(AtomicI32::new(0)), false);
+        server.metadata_ops = enabled;
+        let extended = matches!(opcode, Opcode::UnlinkNlink);
+        let mut body = Vec::new();
+        if extended {
+            body.extend(17u64.to_le_bytes());
+        }
+        body.extend(name);
+        let (header, payload) = request(&server, opcode, &body);
+        assert_eq!(header.error, error);
+        assert_eq!(server.fs.0.load(Ordering::Relaxed), mutations);
+        if extended && error == 0 {
+            assert_eq!(payload, u64::MAX.to_le_bytes());
+        } else {
+            assert!(payload.is_empty());
+        }
     }
 
     #[rstest::rstest]

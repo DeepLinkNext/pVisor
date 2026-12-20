@@ -15,7 +15,7 @@ use ostd::{
     sync::{LocalIrqDisabled, SpinLock, SpinLockGuard},
 };
 
-use crate::chunk::{BuddyOrder, greater_order_of, lesser_order_of, size_of_order, split_to_chunks};
+use crate::chunk::{BuddyOrder, greater_order_of, size_of_order, split_to_chunks};
 
 use super::set::BuddySet;
 
@@ -57,6 +57,9 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     }
 
     let order = greater_order_of(layout.size()).max(greater_order_of(layout.align()));
+    if order >= MAX_BUDDY_ORDER {
+        return None;
+    }
     let allocated_size = size_of_order(order);
     // Buddies freed on different CPUs cannot coalesce until they share a pool.
     // Take one local lock at a time, always before taking the global lock.

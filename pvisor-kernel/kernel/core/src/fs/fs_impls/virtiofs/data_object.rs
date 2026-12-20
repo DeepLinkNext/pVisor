@@ -2,15 +2,9 @@
 
 //! Mount-local clean data pages, separate from the mutable namespace inode.
 
-use aster_fuse::ReadReq;
-use aster_virtio::device::filesystem::{
-    device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST},
-    pool::{FuseReplyBuf, FuseReplyBufs},
-};
+use aster_virtio::device::filesystem::device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST};
 use io_util::batch::IoBatch;
 use lru::LruCache;
-use ostd::mm::{Segment, io::util::HasVmReaderWriter};
-use smallvec::SmallVec;
 
 use super::open_handle::{OpenHandles, VirtioFsOpenHandle};
 use crate::{
@@ -117,44 +111,44 @@ struct LowerReader {
 }
 
 impl LowerReader {
-    fn fill(&self, index: usize, pages: &[LockedCachePage]) -> Result<()> {
+    fn submit(
+        &self,
+        index: usize,
+        pages: impl ExactSizeIterator<Item = LockedCachePage>,
+        batch: &mut IoBatch,
+    ) -> Result<()> {
         let offset = index.checked_mul(PAGE_SIZE).ok_or(Errno::EOVERFLOW)?;
-        if offset >= self.size {
+        if offset >= self.size || pages.len() > (self.size - offset).div_ceil(PAGE_SIZE) {
             return_errno!(Errno::EINVAL);
         }
         let len = (pages.len() * PAGE_SIZE).min(self.size - offset);
         let handle = self.handles.find_readable_handle().ok_or(Errno::EBADF)?;
-        let buffers = pages
-            .iter()
-            .map(|p| FuseReplyBuf::new_map(Segment::from((**p).clone()).into()))
-            .collect::<core::result::Result<FuseReplyBufs, _>>()?;
-        let req = ReadReq::new(handle.fh(), offset as u64, len as u32, handle.file_flags());
-        if self.session.read_buffers(handle.nodeid(), req, buffers)? != len {
-            return_errno_with_message!(Errno::EIO, "short immutable object read");
-        }
-        if len % PAGE_SIZE != 0 {
-            let mut tail = pages.last().unwrap().writer();
-            tail.skip(len % PAGE_SIZE);
-            tail.fill_zeros(PAGE_SIZE - len % PAGE_SIZE);
-        }
-        for page in pages {
-            page.set_up_to_date();
-        }
-        Ok(())
+        super::inode::submit_lower_read(&self.session, handle, offset, len, pages, batch)
     }
 }
 
 impl PageCacheBackend for LowerReader {
-    fn read_page_async(&self, idx: usize, page: LockedCachePage, _: &mut IoBatch) -> Result<()> {
-        self.fill(idx, core::slice::from_ref(&page))
+    fn read_batch_pages(&self) -> usize {
+        2 * MAX_READ_DATA_PAGES_PER_REQUEST
     }
 
-    fn read_pages_async(&self, mut pages: PageRun<'_>, _: &mut IoBatch) -> Result<()> {
+    fn read_page_async(
+        &self,
+        idx: usize,
+        page: LockedCachePage,
+        batch: &mut IoBatch,
+    ) -> Result<()> {
+        self.submit(idx, core::iter::once(page), batch)
+    }
+
+    fn read_pages_async(&self, mut pages: PageRun<'_>, batch: &mut IoBatch) -> Result<()> {
         while pages.len() != 0 {
             let start = pages.start_idx();
-            let chunk: SmallVec<[_; 1]> =
-                (&mut pages).take(MAX_READ_DATA_PAGES_PER_REQUEST).collect();
-            self.fill(start, &chunk)?;
+            self.submit(
+                start,
+                (&mut pages).take(MAX_READ_DATA_PAGES_PER_REQUEST),
+                batch,
+            )?;
         }
         Ok(())
     }

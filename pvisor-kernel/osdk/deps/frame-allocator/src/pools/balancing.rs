@@ -1,118 +1,53 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Controlling the balancing between CPU-local free pools and the global free pool.
+//! Balancing between CPU-local free pools and the global free pool.
 
-use ostd::cpu::num_cpus;
+use ostd::{cpu::num_cpus, mm::PAGE_SIZE};
 
-use super::{BuddyOrder, BuddySet, MAX_LOCAL_BUDDY_ORDER, OnDemandGlobalLock, lesser_order_of};
+use super::{BuddySet, MAX_LOCAL_BUDDY_ORDER, OnDemandGlobalLock};
 
-use crate::chunk::{size_of_order, split_to_order};
+// Both pool locks are held with interrupts disabled.
+const MAX_TRANSFERS: usize = 8;
 
-/// Controls the expected size of cache for each CPU-local free pool.
-///
-/// The expected size will be the size of `GLOBAL_POOL` divided by the number
-/// of the CPUs, and then divided by this constant.
-const CACHE_EXPECTED_PORTION: usize = 2;
-
-/// Returns the expected size of cache for each CPU-local free pool.
-///
-/// It depends on the size of the global free pool.
-fn cache_expected_size(global_size: usize) -> usize {
-    global_size / num_cpus() / CACHE_EXPECTED_PORTION
-}
-
-/// Controls the minimal size of cache for each CPU-local free pool.
-///
-/// The minimal will be the expected size divided by this constant.
-const CACHE_MINIMAL_PORTION: usize = 8;
-
-/// Returns the minimal size of cache for each CPU-local free pool.
-///
-/// It depends on the size of the global free pool.
-fn cache_minimal_size(global_size: usize) -> usize {
-    cache_expected_size(global_size) / CACHE_MINIMAL_PORTION
-}
-
-/// Controls the maximal size of cache for each CPU-local free pool.
-///
-/// The maximal will be the expected size multiplied by this constant.
-const CACHE_MAXIMAL_MULTIPLIER: usize = 2;
-
-/// Returns the maximal size of cache for each CPU-local free pool.
-///
-/// It depends on the size of the global free pool.
-fn cache_maximal_size(global_size: usize) -> usize {
-    cache_expected_size(global_size) * CACHE_MAXIMAL_MULTIPLIER
-}
-
-/// Balances a local cache and the global free pool.
 pub(super) fn balance(
     local: &mut BuddySet<MAX_LOCAL_BUDDY_ORDER>,
     global: &mut OnDemandGlobalLock,
 ) {
-    let global_size = global.get_global_size();
-
-    let minimal_local_size = cache_minimal_size(global_size);
-    let expected_local_size = cache_expected_size(global_size);
-    let maximal_local_size = cache_maximal_size(global_size);
-
-    let local_size = local.total_size();
-
-    if local_size >= maximal_local_size {
-        // Move local frames to the global pool.
-        if local_size == 0 {
-            return;
-        }
-
-        let expected_removal = local_size - expected_local_size;
-        if let Some(order) = lesser_order_of(expected_removal) {
-            balance_to(local, &mut *global.get(), order);
-        }
-    } else if local_size < minimal_local_size {
-        // Move global frames to the local pool.
-        if global_size == 0 {
-            return;
-        }
-
-        let expected_allocation = expected_local_size - local_size;
-        if let Some(order) = lesser_order_of(expected_allocation) {
-            balance_to(&mut *global.get(), local, order);
-        }
+    let target = global.get_global_size() / PAGE_SIZE / num_cpus() / 2;
+    let cached = local.total_size() / PAGE_SIZE;
+    if cached > 0 && cached >= target * 2 {
+        balance_to(local, global.get(), cached - target);
+    } else if cached * 8 < target {
+        balance_to(global.get(), local, target - cached);
     }
 }
 
-/// Balances from `a` to `b`.
-fn balance_to<const MAX_ORDER1: BuddyOrder, const MAX_ORDER2: BuddyOrder>(
-    a: &mut BuddySet<MAX_ORDER1>,
-    b: &mut BuddySet<MAX_ORDER2>,
-    order: BuddyOrder,
+fn balance_to<const SRC: usize, const DST: usize>(
+    src: &mut BuddySet<SRC>,
+    dst: &mut BuddySet<DST>,
+    mut pages: usize,
 ) {
-    // Only the source loses blocks. Once an order misses, retrying that
-    // order cannot help until the pool locks are released.
-    let mut remaining = size_of_order(order);
-    for current in (order.min(1)..=order).rev() {
-        let bytes = size_of_order(current);
-        while remaining >= bytes {
-            let Some(addr) = a.alloc_chunk(current) else {
-                break;
-            };
-            let target = current.min(MAX_ORDER2 - 1);
-            for addr in split_to_order(addr, current, target) {
-                b.insert_chunk(addr, target);
-            }
-            remaining -= bytes;
+    let min_order = usize::from(pages > 1 && DST > 1);
+    for _ in 0..MAX_TRANSFERS {
+        let (Some(limit), Some(largest)) = (pages.checked_ilog2(), src.largest_order()) else {
+            break;
+        };
+        let order = largest.min(limit as usize).min(DST - 1);
+        if order < min_order {
+            break;
         }
-        if remaining == 0 {
-            return;
-        }
+        let addr = src.alloc_chunk(order).unwrap();
+        dst.insert_chunk(addr, order);
+        pages -= 1 << order;
     }
 }
 
 #[cfg(ktest)]
 mod test {
+    use ostd::{mm::HasPaddr, prelude::ktest};
+
     use super::*;
     use crate::test::MockMemoryRegion;
-    use ostd::{mm::PAGE_SIZE, prelude::ktest};
 
     #[ktest]
     fn fragmented_pool_transfers_only_available_pairs() {
@@ -123,15 +58,34 @@ mod test {
         src.insert_chunk(base, 1);
         src.insert_chunk(base + 4 * PAGE_SIZE, 1);
         src.insert_chunk(base + 8 * PAGE_SIZE, 0);
-        balance_to(&mut src, &mut dst, 3);
+        balance_to(&mut src, &mut dst, 8);
         assert_eq!(src.total_size(), PAGE_SIZE);
         assert_eq!(dst.total_size(), 4 * PAGE_SIZE);
-        balance_to(&mut src, &mut dst, 0);
+        balance_to(&mut src, &mut dst, 1);
         assert_eq!(src.total_size(), 0);
         assert_eq!(dst.total_size(), 5 * PAGE_SIZE);
         assert_eq!(dst.alloc_chunk(0), Some(base + 8 * PAGE_SIZE));
         assert!(dst.alloc_chunk(1).is_some());
         assert!(dst.alloc_chunk(1).is_some());
         assert_eq!(dst.total_size(), 0);
+    }
+
+    #[ktest]
+    fn bounded_transfer() {
+        let size = 16 * PAGE_SIZE;
+        let region = MockMemoryRegion::alloc(size * 2);
+        let addr = region.paddr().next_multiple_of(size);
+        let mut src = BuddySet::<5>::new_empty();
+        let mut dst = BuddySet::<1>::new_empty();
+        src.insert_chunk(addr, 4);
+        balance_to(&mut src, &mut dst, 0);
+        assert_eq!(src.largest_order(), Some(4));
+        balance_to(&mut src, &mut dst, 16);
+        assert_eq!(dst.total_size(), MAX_TRANSFERS * PAGE_SIZE);
+        assert_eq!(src.total_size() + dst.total_size(), size);
+        dst.drain_into(&mut src);
+        assert_eq!(dst.largest_order(), None);
+        assert_eq!(src.alloc_chunk(usize::MAX), None);
+        assert_eq!(src.alloc_chunk(4), Some(addr));
     }
 }

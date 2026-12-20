@@ -98,10 +98,10 @@ pVisor's root CI runs the firmware bundle regression tests.
 
 ### Linux virtio-fs notifications
 
-New Linux x86_64/KVM VMs offer the `pVis` MMIO transport by default. To
-isolate IRQ acknowledgement, set `PVISOR_VM_FS_INLINE_METADATA=0` in both
-runs and compare `PVISOR_VM_FS_IRQ_READ_ACK=0` (standard transport and vendor
-ID) with `=1` (offer bit 22). No guest command-line parameter is needed.
+New Linux x86_64/KVM VMs offer the `pVis` MMIO transport automatically.
+The compatibility probe compares a standard transport and vendor ID with
+a worker-only device offering bit 22 and a current device offering inline
+metadata. No guest command-line parameter is needed.
 
 Patch `0058` negotiates private bit 22 only on a modern `pVis` MMIO filesystem
 device whose mapped resource contains the 32-bit word at `0x1fc`. Once
@@ -131,12 +131,13 @@ Overlays and other opcodes retain worker completion.
 
 This changes how Linux waits for attributes, not when it checks them.
 `FUSE_AUTO_INVAL_DATA` and the zero attribute timeout still validate size
-and mtime before serving a buffered read. `PVISOR_VM_FS_INLINE_METADATA=0`
-disables this path without disabling read-to-ack. To verify overwrite,
+and mtime before serving a buffered read. To verify overwrite,
 truncate and replacement against open descriptors and exercise four pinned
 readers with the SMP fast path on and off:
 
 ```sh
+mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case
+VM_API_CASE=target/debug/examples/vm_api_case
 cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$STAT_PROBE"
 python3 pvisor-kernel/tests/stat_visibility.py --binary "$VM_API_CASE" \
   --firmware "$LIBKRUNFW" --guest "$STAT_PROBE"

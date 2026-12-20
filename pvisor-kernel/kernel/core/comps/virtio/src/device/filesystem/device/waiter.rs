@@ -77,6 +77,7 @@ impl ReplyBufs {
 /// A waiter for one submitted FUSE request.
 #[must_use]
 pub struct FuseWaiter {
+    pub(super) trace_id: u64,
     /// Reply buffers in virtqueue descriptor order. The first buffer is the
     /// [`ReplyHeader`] whenever a reply is expected.
     reply_bufs: ReplyBufs,
@@ -88,6 +89,7 @@ impl FuseWaiter {
     /// Creates a waiter for a request's reply buffers.
     pub(super) fn new(reply_bufs: ReplyBufs) -> Self {
         Self {
+            trace_id: 0,
             reply_bufs,
             status: SpinLock::new(FuseStatus::Pending),
             wait_queue: WaitQueue::new(),
@@ -119,19 +121,16 @@ impl FuseWaiter {
     /// spinlock, IRQ-disabled guard, or any other lock that cannot be held
     /// across sleep.
     pub(super) fn wait(&self) -> FuseCompletion {
-        // FIXME: There is no timeout logic. If the host virtio-fs server stalls,
-        // the guest driver task will block indefinitely. Adding timeout support
-        // is non-trivial: simply dropping the in-flight request is not safe,
-        // because the host may still hold descriptors pointing to the guest's
-        // DMA buffers. A proper timeout path would require restoring the
-        // virtqueue state, which in turn likely necessitates a full device reset.
-        self.wait_queue.wait_until(|| {
-            let status = *self.status.lock();
-            status.has_completed()
-        })
+        self.wait_with(&super::wait_for_request)
+            .unwrap_or_else(|_| {
+                // Direct page DMA may still be live. Returning would let callers
+                // unlock and reuse those pages without a device reset.
+                ostd::error!("virtio-fs completion deadline expired with outstanding DMA");
+                ostd::power::poweroff(ostd::power::ExitCode::Failure)
+            })
     }
 
-    pub(super) fn wait_wal(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
+    pub(super) fn wait_with(&self, wait: &super::WalWait<'_>) -> Result<FuseCompletion, FuseError> {
         let mut completed = None;
         let ready = &mut || {
             completed = self.status.lock().has_completed();
@@ -141,11 +140,19 @@ impl FuseWaiter {
             // The queue owns the submitted request (and all DMA buffers) until used.
             return Err(FuseError::TimedOut);
         }
+        self.trace(super::RequestEvent::Resume);
         Ok(completed.unwrap())
+    }
+
+    pub(super) fn trace(&self, event: super::RequestEvent) {
+        if self.trace_id != 0 {
+            super::REQUEST_TRACE.get().unwrap()(self.trace_id, event);
+        }
     }
 
     /// Records completion and wakes waiters.
     pub(super) fn wake_completed(&self, completion: FuseCompletion) {
+        self.trace(super::RequestEvent::Complete);
         let should_wake = {
             let mut current_status = self.status.lock();
             if !current_status.is_pending() {
@@ -183,6 +190,17 @@ mod test {
     use ostd::prelude::ktest;
 
     use super::*;
+
+    #[ktest]
+    fn timeout_does_not_consume_a_late_completion() {
+        let waiter = FuseWaiter::new(ReplyBufs::new(None));
+        assert!(matches!(
+            waiter.wait_with(&|_, ready| ready()),
+            Err(FuseError::TimedOut)
+        ));
+        waiter.wake_completed(FuseCompletion::Complete(7));
+        assert_eq!(waiter.wait(), FuseCompletion::Complete(7));
+    }
 
     #[ktest]
     fn short_write_is_not_completed_io() {

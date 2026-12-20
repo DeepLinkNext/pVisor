@@ -74,6 +74,11 @@ int main(void) {
     assert(sample(vdso, CLOCK_MONOTONIC_COARSE) - before >= 1100000000);
     check_pair(vdso, CLOCK_REALTIME, CLOCK_REALTIME_COARSE);
     check_pair(vdso, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE);
+    struct timespec raw_before, raw_after;
+    assert(syscall(SYS_clock_gettime, CLOCK_MONOTONIC_RAW, &raw_before) == 0);
+    int64_t raw = sample(vdso, CLOCK_MONOTONIC_RAW);
+    assert(syscall(SYS_clock_gettime, CLOCK_MONOTONIC_RAW, &raw_after) == 0);
+    assert(nanos(raw_before) <= raw && raw <= nanos(raw_after));
 
     int64_t start = sample(vdso, CLOCK_MONOTONIC);
     int64_t previous = sample(vdso, CLOCK_MONOTONIC_COARSE);

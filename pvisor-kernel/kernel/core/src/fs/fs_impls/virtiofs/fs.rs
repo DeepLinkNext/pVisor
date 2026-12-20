@@ -17,12 +17,12 @@ use super::{
     dir_index::DirIndex,
     image_index::{self, ImageIndex},
     inode::{InodeCache, VirtioFsInode},
-    wal_stage::{self, WalStage},
-    wal_stream::{Journal, WriteReservation},
+    wal_stage::{self, WalPages, WalStage},
+    wal_stream::{Journal, MAX_RESERVED_WRITE},
 };
 use crate::{
     fs::{
-        file::SyncMode,
+        file::{StatusFlags, SyncMode},
         pseudofs::AnonDeviceId,
         utils::NAME_MAX,
         vfs::{
@@ -244,12 +244,46 @@ impl VirtioFs {
         wal.journal.sync()
     }
 
-    pub(super) fn finish_wal_write(
+    pub(super) fn write_wal(
         &self,
-        count: usize,
-        flags: crate::fs::file::StatusFlags,
+        identity: (u64, u64),
+        pages: &Mutex<WalPages>,
+        offset: usize,
+        reader: &mut VmReader,
+        flags: StatusFlags,
     ) -> Result<usize> {
-        use crate::fs::file::StatusFlags;
+        let wal = self.wal.get().ok_or(Errno::ENODEV)?;
+        // Keep one inode's writes, reads and truncates ordered across credit waits.
+        // Never acquire its pages while holding the mount's stage lock.
+        let mut pages = pages.lock();
+        let append = flags.contains(StatusFlags::O_APPEND);
+        let mut count = 0;
+        while reader.has_remain() {
+            let len = reader.remain().min(MAX_RESERVED_WRITE);
+            let batch = (|| {
+                let mut reservation = wal.journal.reserve_write(len)?;
+                WalStage::write(
+                    &wal.stage,
+                    identity,
+                    &mut pages,
+                    if append { 0 } else { offset + count },
+                    append,
+                    reader.clone().limit(len),
+                    &mut reservation,
+                )
+            })();
+            let written = match batch {
+                Ok(n) => n,
+                Err(err) if count == 0 => return Err(err),
+                Err(_) => break,
+            };
+            reader.skip(written);
+            count += written;
+            if written < len {
+                break;
+            }
+        }
+        drop(pages);
         if count != 0 && flags.intersects(StatusFlags::O_SYNC | StatusFlags::O_DSYNC) {
             self.sync_wal()?;
         }
@@ -258,14 +292,6 @@ impl VirtioFs {
 
     pub(super) fn wal_stage(&self) -> Option<&Mutex<WalStage>> {
         self.wal.get().map(|wal| &wal.stage)
-    }
-
-    pub(super) fn reserve_wal_write(&self, bytes: usize) -> Result<Option<WriteReservation<'_>>> {
-        self.wal
-            .get()
-            .ok_or(Errno::ENODEV)?
-            .journal
-            .reserve_write(bytes)
     }
 
     pub(super) fn image(&self) -> Option<&ImageIndex> {
@@ -384,7 +410,7 @@ impl FileSystem for VirtioFs {
             return Ok(());
         }
         let mut first_error = None;
-        for inode in self.inode_cache.live_inodes()? {
+        for inode in self.inode_cache.writeback_inodes()? {
             if let Err(error) = inode.sync(SyncMode::Full) {
                 first_error.get_or_insert(error);
             }

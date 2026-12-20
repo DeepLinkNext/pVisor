@@ -58,15 +58,6 @@ struct CpuMax {
     period_usec: u64,
 }
 
-/// Selects the counter to charge.
-#[derive(Clone, Copy)]
-pub(crate) enum CpuStatKind {
-    /// Charges user execution time.
-    User,
-    /// Charges kernel execution time.
-    System,
-}
-
 impl CpuController {
     pub(super) fn init_attr_set(builder: &mut SysAttrSetBuilder, is_root: bool) {
         builder.add(SysStr::from("cpu.stat"), SysPerms::DEFAULT_RO_ATTR_PERMS);
@@ -135,11 +126,16 @@ impl CpuController {
         Ok(printer.bytes_written())
     }
 
-    fn account(&self, cpu: CpuId, stat_kind: CpuStatKind, nanos: u64) {
-        let nanos = isize::try_from(nanos).unwrap_or(isize::MAX);
-        match stat_kind {
-            CpuStatKind::User => self.stats.user.add_on_cpu(cpu, nanos),
-            CpuStatKind::System => self.stats.system.add_on_cpu(cpu, nanos),
+    fn account(&self, cpu: CpuId, user: u64, system: u64) {
+        if user != 0 {
+            self.stats
+                .user
+                .add_on_cpu(cpu, isize::try_from(user).unwrap_or(isize::MAX));
+        }
+        if system != 0 {
+            self.stats
+                .system
+                .add_on_cpu(cpu, isize::try_from(system).unwrap_or(isize::MAX));
         }
     }
 }
@@ -317,45 +313,41 @@ impl super::SubControlStatic for CpuController {
 
 impl super::SubController<CpuController> {
     /// Accounts CPU time for this cgroup and all of its ancestors.
-    fn account_hierarchy(&self, stat_kind: CpuStatKind, nanos: u64) {
+    fn account_hierarchy(&self, user: u64, system: u64) {
         // This is race-free because `charge_cpu_time` holds `cgroup_guard` when
         // invoking this method.
         let cpu = CpuId::current_racy();
 
         let mut current = Some(self);
         while let Some(node) = current {
-            node.inner.as_ref().unwrap().account(cpu, stat_kind, nanos);
+            node.inner.as_ref().unwrap().account(cpu, user, system);
             current = node.parent.as_deref();
         }
     }
 }
 
 impl super::Controller {
-    fn charge_cpu_time<G: AsAtomicModeGuard + ?Sized>(
-        &self,
-        guard: &G,
-        stat_kind: CpuStatKind,
-        nanos: u64,
-    ) {
-        self.cpu
-            .read_with(guard)
-            .account_hierarchy(stat_kind, nanos);
+    fn charge_cpu_time<G: AsAtomicModeGuard + ?Sized>(&self, guard: &G, user: u64, system: u64) {
+        self.cpu.read_with(guard).account_hierarchy(user, system);
     }
 }
 
-/// Charges CPU time to `process`'s cgroup hierarchy.
+/// Charges both parts of one execution interval (in ns) to the same cgroup hierarchy.
 ///
 /// If `process` is not attached to a non-root cgroup, the charge is applied to the root cgroup.
-pub(crate) fn charge_cpu_time(process: &Process, stat_kind: CpuStatKind, nanos: u64) {
+pub(crate) fn charge_cpu_time(process: &Process, user: u64, system: u64) {
+    if user == 0 && system == 0 {
+        return;
+    }
     let cgroup_guard = process.cgroup();
 
     if let Some(cgroup) = cgroup_guard.get() {
         cgroup
             .controller()
-            .charge_cpu_time(&cgroup_guard, stat_kind, nanos);
+            .charge_cpu_time(&cgroup_guard, user, system);
     } else {
         CgroupSystem::singleton()
             .controller()
-            .charge_cpu_time(&cgroup_guard, stat_kind, nanos);
+            .charge_cpu_time(&cgroup_guard, user, system);
     }
 }

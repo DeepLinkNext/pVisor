@@ -10,6 +10,8 @@ pub struct DirentRef<'a> {
     pub ino: u64,
     pub type_: InodeType,
     pub offset: usize,
+    /// Cursor after acceptance: the next slot for ramfs, or the opaque FUSE cookie.
+    pub resume: usize,
 }
 
 /// A visitor for dir entries.
@@ -22,16 +24,15 @@ pub trait DirentVisitor {
         None
     }
 
-    /// Visit slot-indexed entries in order. On success or failure, advance
-    /// `next_slot` only past entries that were accepted in full.
-    fn visit_slots(
+    /// Advance the cursor only past entries that were accepted in full.
+    fn visit_batch(
         &mut self,
         entries: &mut dyn Iterator<Item = DirentRef<'_>>,
-        next_slot: &mut usize,
+        cursor: &mut usize,
     ) -> Result<()> {
         for entry in entries {
             self.visit(entry.name, entry.ino, entry.type_, entry.offset)?;
-            *next_slot = entry.offset + 1;
+            *cursor = entry.resume;
         }
         Ok(())
     }

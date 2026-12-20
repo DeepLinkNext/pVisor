@@ -524,18 +524,33 @@ impl<T: Send + 'static> Drop for RcuDrop<T> {
 /// Finishes the current grace period.
 ///
 /// This function is called when the current grace period on current CPU is
-/// finished. If this CPU is the last CPU to finish the current grace period,
-/// it takes all the current callbacks and invokes them.
+/// finished. Each report can also drain a bounded batch of eligible callbacks.
 ///
 /// # Safety
 ///
 /// The caller must ensure that this CPU is not executing in a RCU read-side
 /// critical section.
+#[inline]
 pub(crate) unsafe fn finish_grace_period() {
     let rcu_monitor = RCU_MONITOR.get().unwrap();
-    // SAFETY: The caller ensures safety.
-    unsafe {
-        rcu_monitor.finish_grace_period();
+    if rcu_monitor.needs_report() {
+        // SAFETY: The caller ensures safety.
+        unsafe { rcu_monitor.report_and_drain() };
+    }
+}
+
+/// A syscall loop can retire pages without switching tasks. Only validate
+/// an RCU quiescent point here if there is work to do.
+#[inline]
+pub(crate) fn report_before_user_entry() {
+    if crate::IN_BOOTSTRAP_CONTEXT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let monitor = RCU_MONITOR.get().unwrap();
+    if monitor.needs_report() {
+        crate::task::atomic_mode::might_sleep();
+        // SAFETY: User entry skips bootstrap, so might_sleep excludes RCU readers.
+        unsafe { monitor.report_and_drain() };
     }
 }
 
@@ -544,23 +559,16 @@ pub(crate) unsafe fn finish_grace_period() {
 pub(crate) fn try_halt_cpu(irq: &crate::irq::DisabledLocalIrqGuard) -> Option<RcuIdleHalt> {
     use crate::cpu::PinCurrentCpu;
 
-    if crate::cpu::num_cpus() == 1 {
-        return Some(RcuIdleHalt(None));
-    }
     let monitor = RCU_MONITOR.get().unwrap();
     let cpu = irq.current_cpu();
-    monitor
-        .try_register_halt(cpu)
-        .then(|| RcuIdleHalt(Some(cpu)))
+    monitor.try_register_halt(cpu).then(|| RcuIdleHalt(cpu))
 }
 
-pub(crate) struct RcuIdleHalt(Option<crate::cpu::CpuId>);
+pub(crate) struct RcuIdleHalt(crate::cpu::CpuId);
 
 impl Drop for RcuIdleHalt {
     fn drop(&mut self) {
-        if let Some(cpu) = self.0 {
-            RCU_MONITOR.get().unwrap().unregister_halt(cpu);
-        }
+        RCU_MONITOR.get().unwrap().unregister_halt(self.0);
     }
 }
 

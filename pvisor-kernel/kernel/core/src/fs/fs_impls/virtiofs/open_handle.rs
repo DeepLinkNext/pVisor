@@ -103,44 +103,81 @@ impl Drop for VirtioFsOpenHandle {
 
 /// Open handles that have been opened on a virtio-fs inode.
 pub(super) struct OpenHandles {
-    handles: Mutex<Vec<Weak<VirtioFsOpenHandle>>>,
+    handles: Mutex<HandleLists>,
+}
+
+#[derive(Default)]
+struct HandleLists {
+    readable: Vec<Weak<VirtioFsOpenHandle>>,
+    writable: Vec<Weak<VirtioFsOpenHandle>>,
+}
+
+fn register<T>(list: &mut Vec<Weak<T>>, handle: &Arc<T>) {
+    // Leave headroom after pruning so churn near capacity cannot force a scan per open.
+    if list.len() == list.capacity() {
+        list.retain(|entry| entry.strong_count() != 0);
+        list.reserve(list.len().max(1));
+    }
+    list.push(Arc::downgrade(handle));
+}
+
+fn newest<T>(list: &mut Vec<Weak<T>>) -> Option<Arc<T>> {
+    loop {
+        if let Some(handle) = list.last()?.upgrade() {
+            return Some(handle);
+        }
+        list.pop();
+    }
 }
 
 impl OpenHandles {
     pub(super) fn new() -> Self {
         Self {
-            handles: Mutex::new(Vec::new()),
+            handles: Mutex::new(HandleLists::default()),
         }
     }
 
-    /// Registers a handle, pruning dead weak references first.
+    /// Indexes an open under each operation it can serve.
     pub(super) fn insert(&self, handle: &Arc<VirtioFsOpenHandle>) {
         let mut handles = self.handles.lock();
 
-        handles.retain(|h| h.strong_count() > 0);
-        handles.push(Arc::downgrade(handle));
+        if handle.access_mode.is_readable() {
+            register(&mut handles.readable, handle);
+        }
+        if handle.access_mode.is_writable() {
+            register(&mut handles.writable, handle);
+        }
     }
 
     /// Finds a readable handle, if any.
     pub(super) fn find_readable_handle(&self) -> Option<Arc<VirtioFsOpenHandle>> {
-        self.find_handle(AccessMode::is_readable)
+        newest(&mut self.handles.lock().readable)
     }
 
     /// Finds a writable handle, if any.
     pub(super) fn find_writable_handle(&self) -> Option<Arc<VirtioFsOpenHandle>> {
-        self.find_handle(AccessMode::is_writable)
+        newest(&mut self.handles.lock().writable)
     }
+}
 
-    fn find_handle(
-        &self,
-        accepts_fn: impl Fn(&AccessMode) -> bool,
-    ) -> Option<Arc<VirtioFsOpenHandle>> {
-        let mut handles = self.handles.lock();
-        handles.retain(|h| h.strong_count() > 0);
-        handles
-            .iter()
-            .rev()
-            .filter_map(Weak::upgrade)
-            .find(|h| accepts_fn(&h.access_mode))
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn closed_handles_do_not_displace_live_ones() {
+        let mut list = Vec::new();
+        let first = Arc::new(1);
+        register(&mut list, &first);
+        for _ in 0..1024 {
+            register(&mut list, &Arc::new(2));
+        }
+        assert!(list.len() < 16);
+        assert!(Arc::ptr_eq(&newest(&mut list).unwrap(), &first));
+        assert_eq!(list.len(), 1);
+        drop(first);
+        assert!(newest(&mut list).is_none());
     }
 }

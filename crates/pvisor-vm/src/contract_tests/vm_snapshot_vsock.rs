@@ -54,6 +54,8 @@ fn submit(mem: &GuestMemoryMmap, q: u64, index: u16, bytes: &[u8], writable: boo
         .unwrap();
 }
 fn activate(vsock: &mut Vsock, mem: GuestMemoryMmap, saved: Option<&DeviceSnapshot>) {
+    // This fixture bypasses MMIO negotiation and expects timesync datagrams.
+    vsock.set_acked_features(vsock.avail_features());
     if let Some(saved) = saved {
         vsock.restore_state(&saved.state).unwrap();
     }

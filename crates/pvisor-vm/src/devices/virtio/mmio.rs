@@ -1569,18 +1569,18 @@ pub(crate) mod tests {
 
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     #[rstest::rstest]
-    #[case::default(None, None, true)]
-    #[case::disabled(Some("0"), None, false)]
-    #[case::enabled(Some("1"), None, true)]
-    #[case::legacy_single_queue(None, Some(1 << 23), false)]
-    #[case::legacy_multiqueue(None, Some(0), false)]
-    #[case::restored(None, Some(FS_IRQ_READ_ACK), true)]
+    #[case::linux_firmware(false, None, true)]
+    #[case::rust_native(true, None, true)]
+    #[case::legacy_single_queue(false, Some(1 << 23), false)]
+    #[case::legacy_multiqueue(false, Some(0), false)]
+    #[case::legacy_native(true, Some(0), false)]
+    #[case::restored(false, Some(FS_IRQ_READ_ACK), true)]
     fn fs_irq_read_ack_lifecycle(
-        #[case] irq_ack: Option<&str>,
+        #[case] native: bool,
         #[case] saved: Option<u64>,
         #[case] offer: bool,
     ) {
-        use crate::env::fs::{FsProfile, IRQ_READ_ACK};
+        use crate::env::fs::FsProfile;
         use crate::vmm::vmm_config::fs::FsDeviceConfig;
         use device_status::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED, FEATURES_OK};
         fn read(d: &mut MmioTransport, reg: u64) -> u32 {
@@ -1591,10 +1591,8 @@ pub(crate) mod tests {
 
         let kvm = cfg!(all(target_os = "linux", target_arch = "x86_64"));
         let offer = kvm && offer;
-        let profile = FsProfile::parse(|key| match key {
-            IRQ_READ_ACK => irq_ack.map(Into::into),
-            crate::env::fs::WORKERS => Some("1".into()),
-            _ => None,
+        let profile = FsProfile::parse_for_guest(native, |key| {
+            (key == crate::env::fs::WORKERS).then(|| "1".into())
         })
         .unwrap();
         let share = tempfile::tempdir().unwrap();

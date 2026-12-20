@@ -40,6 +40,9 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
         root = Path(directory)
         if firmware is not None:
             (root / "dev").mkdir()
+        else:
+            (root / "etc").mkdir()
+            (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
         shutil.copy2(guest, root / "probe")
         subject = root / "subject"
         subject.write_bytes(b"old")
@@ -68,19 +71,18 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
             "PVISOR_FS_PROFILE": "1",
             "PVISOR_VM_FS_QUEUE_HANDOFF": "0",
         }
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
+        if irq_ack == 0:
+            env["PVISOR_TEST_FS_DEVICE"] = "standard-irq"
+        elif inline == 0:
+            env["PVISOR_TEST_FS_DEVICE"] = "worker-only"
         if firmware is not None:
-            env.pop("PVISOR_VM_FS_IRQ_READ_ACK", None)
-            if irq_ack is not None:
-                env["PVISOR_VM_FS_IRQ_READ_ACK"] = str(irq_ack)
             expected = "00" if irq_ack == 0 else ("10" if inline == 0 else "11")
             command.append(expected if cpus != 4 else expected + ("1" if expected == "11" else "0"))
         elif cpus == 4:
             command.append("native")
         if cpus == 4:
             command.append("--parallel")
-        env.pop("PVISOR_VM_FS_INLINE_METADATA", None)
-        if inline is not None:
-            env["PVISOR_VM_FS_INLINE_METADATA"] = str(inline)
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
             command,
             env=env,

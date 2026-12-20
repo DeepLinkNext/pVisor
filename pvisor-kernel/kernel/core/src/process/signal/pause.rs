@@ -250,9 +250,9 @@ impl Pause for WaitQueue {
             return Ok(res);
         }
 
-        let (waiter, _) = Waiter::new_pair();
+        let (waiter, mut registration) = Waiter::new_registered();
         let cond = || {
-            self.enqueue(waiter.waker());
+            registration.enqueue(self);
             cond()
         };
         waiter.pause_until_or_timeout_impl(cond, timeout, reason)

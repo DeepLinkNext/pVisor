@@ -133,11 +133,21 @@ pub(crate) struct RootWal {
     pub(crate) image: Option<pvisor_overlay_core::backend::MappedImage>,
 }
 
+/// Maximum reclaim authority. The balloon still checks the actual mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReclaimPolicy {
+    #[default]
+    Disabled,
+    Anonymous,
+    AllowWalSource,
+}
+
 /// A data structure that encapsulates the device configurations
 /// held in the Vmm.
 #[derive(Default)]
 pub struct VmResources {
     pub(crate) rust_native_kernel: bool,
+    pub(crate) reclaim: ReclaimPolicy,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -390,7 +400,7 @@ impl VmResources {
 #[cfg(test)]
 mod tests {
     use crate::utils::tempfile::TempFile;
-    use crate::vmm::resources::VmResources;
+    use crate::vmm::resources::{ReclaimPolicy, VmResources};
     use crate::vmm::vmm_config::kernel_cmdline::KernelCmdlineConfig;
     use crate::vmm::vmm_config::machine_config::{CpuFeaturesTemplate, VmConfig, VmConfigError};
     use crate::vmm::vmm_config::vsock::tests::{TempSockFile, default_config};
@@ -407,6 +417,7 @@ mod tests {
     fn default_vm_resources() -> VmResources {
         VmResources {
             rust_native_kernel: false,
+            reclaim: ReclaimPolicy::Disabled,
             shared_kernel_base: None,
             ram_backing: None,
             direct_ring: None,

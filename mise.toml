@@ -41,6 +41,10 @@ set -euo pipefail
 cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin pvisor-benchmarks -- "$@"
 '''
 
+[tasks.microbench]
+description = "KVM 三后端分类对照：all（默认）/ list / core / io / 子系统 / 负载名，可加 --quick"
+file = "scripts/tasks/microbench.sh"
+
 [tasks.benchmark-compare]
 description = "Criterion estimates 的进程回归门禁；不重新采样或计算统计"
 hide = true

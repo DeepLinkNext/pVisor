@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::sync::Arc;
-use core::time::Duration;
-
-use ostd::{
-    sync::{LocalIrqDisabled, SpinLock},
-    timer::Jiffies,
+use core::{
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
 };
+
+use ostd::{irq::DisabledLocalIrqGuard, timer::Jiffies};
 
 use crate::time::Clock;
 
 /// A clock used to record the CPU time for processes and threads.
 pub(crate) struct CpuClock {
-    nanos: SpinLock<u64, LocalIrqDisabled>,
+    nanos: AtomicU64,
 }
 
 /// A profiling clock that contains a user CPU clock and a kernel CPU clock.
@@ -28,18 +28,29 @@ impl CpuClock {
     /// Creates a new `CpuClock`. The recorded time is initialized to 0.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            nanos: SpinLock::new(0),
+            nanos: AtomicU64::new(0),
         })
     }
 
     /// Adds `jiffies` to the original recorded time to update the `CpuClock`.
     pub(crate) fn add_jiffies(&self, jiffies: u64) {
-        self.add_nanos(Jiffies::new(jiffies).as_duration().as_nanos() as u64);
+        self.add_shared(Jiffies::new(jiffies).as_duration().as_nanos() as u64);
     }
 
-    pub(crate) fn add_nanos(&self, nanos: u64) {
-        let mut total = self.nanos.lock();
-        *total = total.saturating_add(nanos);
+    fn add_shared(&self, nanos: u64) {
+        // A process clock can receive ticks concurrently on different CPUs.
+        self.nanos
+            .update(Relaxed, Relaxed, |v| v.saturating_add(nanos));
+    }
+
+    pub(crate) fn add_runtime(&self, nanos: u64, _irq: &DisabledLocalIrqGuard) {
+        // On a single CPU the IRQ guard excludes every other clock writer.
+        if ostd::cpu::num_cpus() == 1 {
+            self.nanos
+                .store(self.nanos.load(Relaxed).saturating_add(nanos), Relaxed);
+        } else {
+            self.add_shared(nanos);
+        }
     }
 
     /// Reads the current time of this clock in [`Jiffies`].
@@ -57,7 +68,7 @@ impl Clock for CpuClock {
 
 impl CpuClock {
     pub(crate) fn accounted_time(&self) -> Duration {
-        Duration::from_nanos(*self.nanos.lock())
+        Duration::from_nanos(self.nanos.load(Relaxed))
     }
 }
 

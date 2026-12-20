@@ -30,7 +30,7 @@ const MAX_SEGMENTS: usize = 128;
 const RECLAIM_INTERVAL: usize = ROOT_WAL_MAX_BYTES / 4;
 const RELEASE_BATCH: usize = 256;
 // Leave room for metadata producers, which still append under the stage lock.
-const MAX_RESERVED_WRITE: usize = 256 << 10;
+pub(super) const MAX_RESERVED_WRITE: usize = 256 << 10;
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const _: () = {
     assert!(MAX_FRAME <= TRANSFER);
@@ -62,7 +62,9 @@ struct Stream {
     tail: Vec<u8>,
     // Retain at most one write burst of completed transfers.
     spare: [Vec<u8>; MAX_RESERVED_WRITE / TRANSFER],
-    reserved: Option<QueueSpace>,
+    last_frame_len: usize,
+    spare_payload: Vec<u8>,
+    reserved: QueueSpace,
     transferring: bool,
     publishing: bool,
     // A caller may time out or be killed while the host still owns the barrier.
@@ -90,6 +92,11 @@ enum QueueRequest {
 }
 
 impl QueueSpace {
+    fn release(&mut self, credit: Self) {
+        self.bytes -= credit.bytes;
+        self.segments -= credit.segments;
+    }
+
     fn for_write(bytes: usize) -> Option<Self> {
         if bytes == 0 || bytes > MAX_RESERVED_WRITE {
             return None;
@@ -111,6 +118,20 @@ pub(super) struct Payload {
 }
 
 impl Stream {
+    fn reserve(&mut self, space: QueueSpace) -> bool {
+        // Even with every writer paused before commit, metadata must fit
+        // beside an unsealed tail without waiting for a writer's stage lock.
+        if self.reserved.bytes + space.bytes > BUFFER_BYTES - TRANSFER - MAX_FRAME
+            || self.reserved.segments + space.segments > MAX_SEGMENTS - 2
+            || !self.has_space(space)
+        {
+            return false;
+        }
+        self.reserved.bytes += space.bytes;
+        self.reserved.segments += space.segments;
+        true
+    }
+
     fn fits(&self, bytes: usize) -> bool {
         self.end.checked_add(bytes).is_some_and(|next| {
             next <= i64::MAX as usize - TRANSFER && next - self.acknowledged <= ROOT_WAL_MAX_BYTES
@@ -174,7 +195,7 @@ impl Stream {
 
     fn has_space(&self, space: QueueSpace) -> bool {
         let segments = self.pending.len() + usize::from(!self.tail.is_empty());
-        let reserved = self.reserved.unwrap_or_default();
+        let reserved = self.reserved;
         self.end - self.released + reserved.bytes + space.bytes <= BUFFER_BYTES
             && segments + reserved.segments + space.segments <= MAX_SEGMENTS
     }
@@ -235,6 +256,13 @@ impl Stream {
             self.pending
                 .push_back(Arc::new(core::mem::take(&mut self.tail)));
         }
+        self.last_frame_len = 0;
+    }
+
+    fn replace_last(&mut self, object: u64, offset: u64, data: &[u8]) -> Option<usize> {
+        let start = self.tail.len().checked_sub(self.last_frame_len)?;
+        super::wal_namespace::wire::replace_write(&mut self.tail[start..], object, offset, data)
+            .then_some(self.end - self.last_frame_len)
     }
 
     // Claim only the tail sealed by this sync. A worker already staging
@@ -287,19 +315,14 @@ impl Journal {
 
     /// Reserves transient queue space for one bounded write before locking the stage.
     /// The reservation does not stage bytes or move the checkpoint cursor.
-    pub(super) fn reserve_write(
-        self: &Arc<Self>,
-        bytes: usize,
-    ) -> Result<Option<WriteReservation<'_>>> {
-        let Some(space) = QueueSpace::for_write(bytes) else {
-            return Ok(None);
-        };
-        // A slow checkpoint must not block unrelated lookups behind the
-        // stage lock. Other producers can still consume WAL budget before
-        // append, so each frame rechecks admission under that lock.
+    pub(super) fn reserve_write(self: &Arc<Self>, bytes: usize) -> Result<WriteReservation<'_>> {
+        let space = QueueSpace::for_write(bytes).ok_or(Errno::EINVAL)?;
         let mut s = self.acquire_frame(space.bytes, QueueRequest::Reserve(space))?;
-        s.reserved = Some(space);
-        Ok(Some(WriteReservation { journal: self }))
+        Ok(WriteReservation {
+            journal: self,
+            remaining: space,
+            payload: core::mem::take(&mut s.spare_payload),
+        })
     }
 
     pub(super) fn append(self: &Arc<Self>, frame: &[u8]) -> Result<()> {
@@ -315,22 +338,19 @@ impl Journal {
         request: QueueRequest,
     ) -> Result<MutexGuard<'_, Stream>> {
         let ready = || {
-            let s = self.stream.lock();
-            // Wait for ownership on the same killable queue as the byte budget.
-            // A staged append must never wait for another writer to take the stage.
-            let space = match request {
-                QueueRequest::Reserve(_) if s.reserved.is_some() => return None,
-                QueueRequest::Reserve(space) => space,
-                QueueRequest::Append => QueueSpace { bytes, segments: 1 },
-                QueueRequest::UseReservation => QueueSpace::default(),
-            };
+            let mut s = self.stream.lock();
             if let Err(err) = s.admission(bytes)? {
                 if s.transfer_error.is_some() || err.error() != Errno::ENOSPC {
                     return Some(Err(s.transfer_error.unwrap_or(err)));
                 }
                 return Some(Ok(None));
             }
-            if s.has_space(space) {
+            let admitted = match request {
+                QueueRequest::Reserve(space) => s.reserve(space),
+                QueueRequest::Append => s.has_space(QueueSpace { bytes, segments: 1 }),
+                QueueRequest::UseReservation => s.has_space(QueueSpace::default()),
+            };
+            if admitted {
                 Some(Ok(Some(s)))
             } else {
                 s.transfer_error.map(Err)
@@ -359,6 +379,7 @@ impl Journal {
             self.start(s);
         }
         s.end = end;
+        s.last_frame_len = frame.len();
         if s.request_checkpoint() {
             self.start(s);
         }
@@ -647,13 +668,24 @@ impl Journal {
     }
 
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.read_into(offset, VmWriter::from(dst))
+    }
+
+    pub(super) fn read_into(
+        &self,
+        offset: usize,
+        mut dst: VmWriter<'_, ostd::mm::Infallible>,
+    ) -> Result<()> {
         let s = self.stream.lock();
+        let len = dst.avail();
         let end = offset
-            .checked_add(dst.len())
+            .checked_add(len)
             .filter(|&end| end <= s.end)
             .ok_or(Errno::EIO)?;
-        let stored = s.released.saturating_sub(offset).min(dst.len());
-        if stored < dst.len() {
+        let stored = s.released.saturating_sub(offset).min(len);
+        if stored < len {
+            let mut tail = dst.clone_exclusive();
+            tail.skip(stored);
             let mut base = s.released;
             for bytes in s
                 .pending
@@ -664,7 +696,7 @@ impl Journal {
                 let from = offset.max(base);
                 let to = end.min(base + bytes.len());
                 if from < to {
-                    dst[from - offset..to - offset].copy_from_slice(&bytes[from - base..to - base]);
+                    tail.write(&mut VmReader::from(&bytes[from - base..to - base]));
                 }
                 base += bytes.len();
                 if base >= end {
@@ -677,7 +709,11 @@ impl Journal {
         let mapped = MAPPED_BYTES.saturating_sub(offset).min(stored);
         if mapped != 0 {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            crate::device::read_wal_bytes(offset, &mut dst[..mapped])?;
+            {
+                let mut prefix = dst.clone_exclusive();
+                prefix.limit(mapped);
+                crate::device::read_wal_bytes(offset, prefix)?;
+            }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             return_errno!(Errno::EOPNOTSUPP);
         }
@@ -688,10 +724,14 @@ impl Journal {
         if self.stalled.load(Ordering::Acquire) {
             return_errno!(Errno::ETIMEDOUT);
         }
+        dst.limit(stored).skip(mapped);
         let result = Self::bounded_io(|wait| {
-            for chunk in dst[mapped..stored].chunks_mut(TRANSFER) {
-                self.session.wal_read(pos as u64, chunk, wait)?;
-                pos += chunk.len();
+            while dst.has_avail() {
+                let len = dst.avail().min(TRANSFER);
+                self.session
+                    .wal_read(pos as u64, dst.clone_exclusive().limit(len), wait)?;
+                dst.skip(len);
+                pos += len;
             }
             Ok(())
         });
@@ -704,27 +744,48 @@ impl Journal {
 
 pub(super) struct WriteReservation<'a> {
     journal: &'a Arc<Journal>,
+    remaining: QueueSpace,
+    pub(super) payload: Vec<u8>,
 }
 
 impl WriteReservation<'_> {
+    pub(super) fn replace_last(&self, object: u64, offset: u64) -> Result<Option<Payload>> {
+        let mut s = self.journal.stream.lock();
+        if self.journal.stalled.load(Ordering::Acquire) {
+            return_errno!(Errno::ETIMEDOUT);
+        }
+        Ok(s.replace_last(object, offset, &self.payload).map(|start| {
+            s.pin(
+                start + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET,
+                self.payload.len(),
+            )
+        }))
+    }
+
     pub(super) fn append(&mut self, frame: &[u8]) -> Result<()> {
         let mut s = self
             .journal
             .acquire_frame(frame.len(), QueueRequest::UseReservation)?;
-        let mut remaining = s.reserved.unwrap();
-        debug_assert!(remaining.segments > 0 && frame.len() <= remaining.bytes);
+        debug_assert!(self.remaining.segments > 0 && frame.len() <= self.remaining.bytes);
         self.journal.append_locked(&mut s, frame)?;
-        remaining.bytes -= frame.len();
-        remaining.segments -= 1;
-        s.reserved = Some(remaining);
+        let spent = QueueSpace {
+            bytes: frame.len(),
+            segments: 1,
+        };
+        self.remaining.release(spent);
+        s.reserved.release(spent);
         Ok(())
     }
 }
 
 impl Drop for WriteReservation<'_> {
     fn drop(&mut self) {
-        // A fully consumed reservation still owns the writer slot.
-        self.journal.stream.lock().reserved = None;
+        let mut s = self.journal.stream.lock();
+        s.reserved.release(self.remaining);
+        if self.payload.capacity() > s.spare_payload.capacity() {
+            core::mem::swap(&mut self.payload, &mut s.spare_payload);
+        }
+        drop(s);
         self.journal.progress.wake_all();
     }
 }
@@ -898,12 +959,45 @@ mod reservation_tests {
     }
 
     #[ktest]
+    fn concurrent_credits_leave_metadata_room_and_release_independently() {
+        let mut s = Stream::default();
+        let credit = QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap();
+        let mut count = 0;
+        while s.reserve(credit) {
+            count += 1;
+        }
+        assert!(count > 1);
+        assert!(s.has_space(QueueSpace {
+            bytes: TRANSFER + MAX_FRAME,
+            segments: 2,
+        }));
+        s.reserved.release(credit);
+        assert_eq!(s.reserved.bytes, (count - 1) * credit.bytes);
+        assert_eq!(s.reserved.segments, (count - 1) * credit.segments);
+        assert!(s.reserve(credit));
+    }
+
+    #[ktest]
+    fn sealed_and_split_frames_cannot_be_rewritten() {
+        let mut s = Stream {
+            end: 100,
+            tail: vec![0; 60],
+            last_frame_len: 100,
+            ..Default::default()
+        };
+        assert!(s.replace_last(1, 0, &[1; 35]).is_none());
+        s.seal();
+        assert!(s.replace_last(1, 0, &[2; 35]).is_none());
+        assert_eq!(s.pending.front().unwrap().as_slice(), &[0; 60]);
+    }
+
+    #[ktest]
     fn sealing_a_tail_cannot_consume_reserved_space() {
         let reserved = QueueSpace::for_write(MAX_RESERVED_WRITE).unwrap();
         let mut s = Stream {
             end: MAPPED_BYTES,
             tail: vec![0; TRANSFER],
-            reserved: Some(reserved),
+            reserved,
             ..Default::default()
         };
         let fits = QueueSpace {

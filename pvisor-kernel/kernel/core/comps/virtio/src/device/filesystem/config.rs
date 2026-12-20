@@ -13,6 +13,9 @@ bitflags::bitflags! {
     /// The virtio-fs feature bits supported by the driver.
     pub(super) struct FileSystemFeatures: u64 {
         const NOTIFICATION = 1 << 0;
+        const PVISOR_ADAPTIVE_METADATA = 1 << 9;
+        const PVISOR_PRIVATE_DATA = 1 << 10;
+        const PVISOR_METADATA_OPS = 1 << 11;
         const PVISOR_IMAGE_DIR_EOF = 1 << 12;
         const PVISOR_IMAGE_BATCH_READ = 1 << 13;
         const PVISOR_IMAGE_READ = 1 << 14;
@@ -30,7 +33,10 @@ impl FileSystemFeatures {
     /// Returns the virtio-fs feature bits supported by this driver.
     pub(super) const fn supported_features() -> Self {
         Self::from_bits_truncate(
-            Self::PVISOR_IMAGE_DIR_EOF.bits()
+            Self::PVISOR_ADAPTIVE_METADATA.bits()
+                | Self::PVISOR_PRIVATE_DATA.bits()
+                | Self::PVISOR_METADATA_OPS.bits()
+                | Self::PVISOR_IMAGE_DIR_EOF.bits()
                 | Self::PVISOR_IMAGE_BATCH_READ.bits()
                 | Self::PVISOR_IMAGE_READ.bits()
                 | Self::PVISOR_CHECK_MOUNTPOINT.bits()

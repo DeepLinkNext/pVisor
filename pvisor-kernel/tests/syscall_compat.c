@@ -57,6 +57,8 @@ static void check_wait_events(void) {
 }
 
 int main(void) {
+    // An unknown number takes the dispatcher's fallback, not the rseq handler.
+    assert(syscall(-1L) == -1 && errno == ENOSYS);
     for (int i = 0; i < 3; ++i)
         assert(syscall(SYS_rseq, NULL, 0, 0, 0) == -1 && errno == ENOSYS);
     check_detached();
