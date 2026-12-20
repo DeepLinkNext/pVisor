@@ -29,9 +29,14 @@ fn native_idle_handoff() {
     }
     let probe = std::env::var_os("PVISOR_CASE_IDLE_GUEST").expect("path to idle_handoff.c binary");
     let root = tempfile::tempdir().unwrap();
-    for dir in ["dev", "proc", "sys", "tmp"] {
+    for dir in ["dev", "proc", "sys", "tmp", "etc"] {
         std::fs::create_dir(root.path().join(dir)).unwrap();
     }
+    std::fs::write(
+        root.path().join("etc/hosts"),
+        "127.0.0.1 localhost\n::1 localhost\n",
+    )
+    .unwrap();
     std::fs::copy(probe, root.path().join("probe")).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command

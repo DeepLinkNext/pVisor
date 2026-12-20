@@ -1921,11 +1921,7 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
             target_arch = "x86_64",
             not(any(feature = "tee", feature = "aws-nitro"))
         ))]
-        let thp_memory = if vm_resources.rust_native_kernel
-            && firmware_data.is_none()
-            && std::env::var_os("PVISOR_DIAG_NATIVE_THP").as_deref()
-                != Some(std::ffi::OsStr::new("0"))
-        {
+        let thp_memory = if vm_resources.rust_native_kernel && firmware_data.is_none() {
             let memory = crate::vmm::ram::map_native_thp(&arch_mem_regions, &shared);
             if memory.is_none() {
                 debug!("native THP: using ordinary RAM layout");

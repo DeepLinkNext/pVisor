@@ -63,7 +63,6 @@ def run_case(binary, case, log):
                 SCAN_ROOT=str(binary),
                 SCAN_DOCKER=str(binary / "pvisor"),
                 PVISOR_CACHE_SERVER="off",
-                PVISOR_VM_FS_INLINE_METADATA="1",
             )
             cmd = [sys.executable, PRESSURE, "--verify-pressure-only"]
             marker = "All 4,096 pressure files have a Zstd frame descriptor."

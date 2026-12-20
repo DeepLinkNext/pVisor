@@ -267,8 +267,9 @@ def run_staged(binary, guest, output, enabled, seed=None):
             "PVISOR_FS_PROFILE": "1",
         }
         label = "staged-default" if enabled else "staged-disabled"
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
         if not enabled:
-            env["PVISOR_VM_FS_RNGK_READINDEX"] = "0"
+            env["PVISOR_TEST_FS_DEVICE"] = "no-readindex"
         command = [binary, lower, "-", guest, "rust-readindex"]
         expected = b"RUST_READINDEX_OK\n"
         if seed is not None:

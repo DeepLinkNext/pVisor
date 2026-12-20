@@ -9,14 +9,8 @@ pub(crate) mod fs {
     use crate::devices::virtio::fs::write_buffer::WriteBufferOptions;
 
     pub(crate) const WORKERS: &str = "PVISOR_VM_FS_WORKERS";
-    pub(crate) const INLINE_METADATA: &str = "PVISOR_VM_FS_INLINE_METADATA";
-    pub(crate) const IRQ_READ_ACK: &str = "PVISOR_VM_FS_IRQ_READ_ACK";
     pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
     pub(crate) const ADAPTIVE_METADATA: &str = "PVISOR_VM_FS_ADAPTIVE_METADATA";
-    pub(crate) const PRIVATE_DATA: &str = "PVISOR_VM_FS_PRIVATE_DATA";
-    pub(crate) const RNGK_READINDEX: &str = "PVISOR_VM_FS_RNGK_READINDEX";
-    pub(crate) const IMAGE_BATCH_READ: &str = "PVISOR_VM_FS_IMAGE_BATCH_READ";
-    pub(crate) const IMAGE_DIR_EOF: &str = "PVISOR_VM_FS_IMAGE_DIR_EOF";
     pub(crate) const CACHE_EXPERIMENT: &str = "PVISOR_VM_CACHE_EXPERIMENT";
     pub(crate) const GUEST_CACHE: &str = "PVISOR_VM_GUEST_CACHE";
     pub(crate) const HOST_WRITEBACK: &str = "PVISOR_VM_FS_HOST_WRITEBACK";
@@ -58,20 +52,28 @@ pub(crate) mod fs {
         }
     }
 
+    #[cfg(feature = "test_utils")]
+    #[derive(Clone, Copy)]
+    pub(crate) enum TestDevice {
+        Current,
+        StandardIrq,
+        WorkerOnly,
+        NoBatch,
+        NoDirEof,
+        NoReadIndex,
+        NoPrivateData,
+    }
+
     /// Captured once before publishing any device. Shared-open errors are deferred
     /// until overlay construction; other backends do not consume that setting.
     pub(crate) struct FsProfile {
+        #[cfg(feature = "test_utils")]
+        pub(crate) test_device: TestDevice,
         pub(crate) rust_native_guest: bool,
         pub(crate) trace_root: bool,
         pub(crate) workers: usize,
-        pub(crate) inline_metadata: bool,
-        pub(crate) irq_read_ack: bool,
         pub(crate) queue_handoff: QueueHandoff,
         pub(crate) adaptive_metadata: bool,
-        pub(crate) private_data: bool,
-        pub(crate) rngk_readindex: bool,
-        pub(crate) image_batch_read: bool,
-        pub(crate) image_dir_eof: bool,
         pub(crate) root_data_cache: bool,
         pub(crate) guest_cache: bool,
         pub(crate) host_writeback: bool,
@@ -128,26 +130,35 @@ pub(crate) mod fs {
                 native_data_default,
             )?;
             Ok(Self {
+                #[cfg(feature = "test_utils")]
+                test_device: match get("PVISOR_TEST_FS_DEVICE")
+                    .as_deref()
+                    .map(OsStrExt::as_bytes)
+                {
+                    None => TestDevice::Current,
+                    Some(b"standard-irq") => TestDevice::StandardIrq,
+                    Some(b"worker-only") => TestDevice::WorkerOnly,
+                    Some(b"no-batch") => TestDevice::NoBatch,
+                    Some(b"no-dir-eof") => TestDevice::NoDirEof,
+                    Some(b"no-readindex") => TestDevice::NoReadIndex,
+                    Some(b"no-private-data") => TestDevice::NoPrivateData,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unknown PVISOR_TEST_FS_DEVICE",
+                        ));
+                    }
+                },
                 rust_native_guest,
                 trace_root: rust_native_guest
                     && get("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1"),
                 workers,
-                inline_metadata: boolean(get(INLINE_METADATA).as_deref(), INLINE_METADATA, true)?,
-                irq_read_ack: boolean(get(IRQ_READ_ACK).as_deref(), IRQ_READ_ACK, true)?,
                 queue_handoff: QueueHandoff::parse(get(QUEUE_HANDOFF).as_deref())?,
                 adaptive_metadata: boolean(
                     get(ADAPTIVE_METADATA).as_deref(),
                     ADAPTIVE_METADATA,
                     false,
                 )?,
-                private_data: boolean(get(PRIVATE_DATA).as_deref(), PRIVATE_DATA, true)?,
-                rngk_readindex: boolean(get(RNGK_READINDEX).as_deref(), RNGK_READINDEX, true)?,
-                image_batch_read: boolean(
-                    get(IMAGE_BATCH_READ).as_deref(),
-                    IMAGE_BATCH_READ,
-                    true,
-                )?,
-                image_dir_eof: boolean(get(IMAGE_DIR_EOF).as_deref(), IMAGE_DIR_EOF, true)?,
                 root_data_cache: root_data_cache_enabled("/dev/root", cache_setting.as_deref())?,
                 guest_cache: guest_cache_enabled(get(GUEST_CACHE).as_deref())?,
                 host_writeback: host_writeback_enabled(get(HOST_WRITEBACK).as_deref())?,
@@ -340,5 +351,31 @@ pub(crate) mod fs {
                     ),
                 )
             })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[rstest::rstest]
+        #[case::linux(false)]
+        #[case::native(true)]
+        fn negotiated_features_are_not_environment_inputs(#[case] native: bool) {
+            let retired = [
+                "PVISOR_VM_FS_INLINE_METADATA",
+                "PVISOR_VM_FS_IRQ_READ_ACK",
+                "PVISOR_VM_FS_PRIVATE_DATA",
+                "PVISOR_VM_FS_RNGK_READINDEX",
+                "PVISOR_VM_FS_IMAGE_BATCH_READ",
+                "PVISOR_VM_FS_IMAGE_DIR_EOF",
+            ];
+            FsProfile::parse_for_guest(native, |key| {
+                assert!(!retired.contains(&key), "unexpected selector: {key}");
+                #[cfg(not(feature = "test_utils"))]
+                assert_ne!(key, "PVISOR_TEST_FS_DEVICE");
+                None
+            })
+            .unwrap();
+        }
     }
 }

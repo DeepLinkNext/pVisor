@@ -50,6 +50,22 @@ const SMP_INLINE_LOOKUP_FEATURE: u64 = 1 << 26;
 const IMMUTABLE_LAZY_OPEN_FEATURE: u64 = 1 << 27;
 const SMP_INLINE_FEATURES: u64 = SMP_INLINE_GETATTR_FEATURE | SMP_INLINE_LOOKUP_FEATURE;
 
+// KVM compatibility probes emulate one older device, never add an offer.
+#[cfg(feature = "test_utils")]
+fn missing_test_features(model: crate::env::fs::TestDevice) -> u64 {
+    use crate::env::fs::TestDevice;
+    let inline = INLINE_METADATA_FEATURE | SMP_INLINE_FEATURES;
+    match model {
+        TestDevice::Current => 0,
+        TestDevice::StandardIrq => inline | HANDOFF_FEATURES | super::super::FS_IRQ_READ_ACK,
+        TestDevice::WorkerOnly => inline,
+        TestDevice::NoBatch => IMAGE_BATCH_READ_FEATURE,
+        TestDevice::NoDirEof => IMAGE_DIR_EOF_FEATURE,
+        TestDevice::NoReadIndex => READ_INDEX_FEATURE,
+        TestDevice::NoPrivateData => PRIVATE_DATA_FEATURE,
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn can_run_handoff_peers() -> bool {
     use nix::sched::{CpuSet, sched_getaffinity};
@@ -189,11 +205,8 @@ impl Fs {
             })
         {
             self.avail_features |= IMAGE_READ_FEATURE;
-            if self.profile.image_batch_read && self.profile.guest_cache {
-                self.avail_features |= IMAGE_BATCH_READ_FEATURE;
-            }
-            if self.profile.image_dir_eof && self.profile.guest_cache {
-                self.avail_features |= IMAGE_DIR_EOF_FEATURE;
+            if self.profile.guest_cache {
+                self.avail_features |= IMAGE_BATCH_READ_FEATURE | IMAGE_DIR_EOF_FEATURE;
             }
         }
     }
@@ -227,7 +240,6 @@ impl Fs {
             if plain
                 && !device_config.metadata_ttl.is_zero()
                 && profile.guest_cache
-                && profile.private_data
                 && !profile.host_writeback
             {
                 avail_features |= PRIVATE_DATA_FEATURE;
@@ -251,7 +263,7 @@ impl Fs {
         {
             avail_features |= NEGATIVE_ENTRY_FEATURE;
         }
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) && profile.irq_read_ack {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             avail_features |= super::super::FS_IRQ_READ_ACK;
             if profile.queue_handoff != QueueHandoff::Off
                 && device_config.fs_id == "/dev/root"
@@ -310,7 +322,6 @@ impl Fs {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let inline_platform = cfg!(all(target_os = "linux", target_arch = "x86_64"));
         let inline_dispatch = (inline_platform
-            && profile.inline_metadata
             && !device_config.managed
             && device_config.overlay.is_none()
             && device_config.shm_size.is_none()
@@ -552,8 +563,7 @@ impl VirtioDevice for Fs {
                 .is_some_and(|cfg| !cfg.managed);
         // FUSE bit 41 also means io_uring. This bit advertises the protocol;
         // the server checks directory eligibility before serving READINDEX.
-        let read_index = self.profile.rngk_readindex
-            && self.profile.guest_cache
+        let read_index = self.profile.guest_cache
             && !self.profile.host_writeback
             && self.overlay_cfg.as_ref().is_some_and(|overlay| {
                 self.profile.logical_directory_cache
@@ -592,14 +602,17 @@ impl VirtioDevice for Fs {
         } else {
             self.avail_features & !SMP_INLINE_FEATURES
         };
-        offered
+        let features = offered
             | if read_index { READ_INDEX_FEATURE } else { 0 }
             | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
             | if immutable_lazy_open {
                 IMMUTABLE_LAZY_OPEN_FEATURE
             } else {
                 0
-            }
+            };
+        #[cfg(feature = "test_utils")]
+        let features = features & !missing_test_features(self.profile.test_device);
+        features
     }
 
     fn acked_features(&self) -> u64 {
@@ -856,7 +869,11 @@ mod tests {
     #[case::logical(Some(false), &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], true)]
     #[case::passthrough(None, &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], false)]
     #[case::guest_cache_off(Some(true), &[(crate::env::fs::GUEST_CACHE, "0")], false)]
-    #[case::readindex_off(Some(true), &[(crate::env::fs::RNGK_READINDEX, "0")], false)]
+    #[case::mutable_cache_off(
+        Some(false),
+        &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1"), (crate::env::fs::GUEST_CACHE, "0")],
+        false
+    )]
     #[case::host_writeback(Some(true), &[(crate::env::fs::HOST_WRITEBACK, "1")], false)]
     fn readindex_feature_offer(
         #[case] overlay: Option<bool>,
@@ -1080,7 +1097,7 @@ mod tests {
         true,
         true
     )]
-    #[case::cannot_restore_disabled_inline(1, Some(INLINE_METADATA_FEATURE), false, false, false)]
+    #[case::cannot_restore_managed_inline(1, Some(INLINE_METADATA_FEATURE), false, false, false)]
     fn transport_feature_offer(
         #[case] queues: usize,
         #[case] saved: Option<u64>,
@@ -1092,7 +1109,6 @@ mod tests {
 
         let profile = fs::FsProfile::parse(|key| match key {
             fs::WORKERS => Some("4".into()),
-            fs::INLINE_METADATA if !enabled => Some("0".into()),
             _ => None,
         })
         .unwrap();
@@ -1103,7 +1119,7 @@ mod tests {
                 shared_dir: Some("/shared".into()),
                 shm_size: None,
                 read_only: false,
-                managed: false,
+                managed: !enabled,
                 keep_file_pages: false,
                 metadata_ttl: Duration::ZERO,
                 virtual_entries: vec![],

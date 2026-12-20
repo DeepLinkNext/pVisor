@@ -29,8 +29,10 @@ def run(vm, probe, cpus, adaptive, private, grant):
         subject = root / "file-0"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PVISOR_VM_", "PVISOR_FS_"))}
         env.update(PVISOR_GUEST_KERNEL="rust-native", PVISOR_VM_FS_WORKERS="4",
-                   PVISOR_RNGK_FS_TRACE="1", PVISOR_VM_FS_ADAPTIVE_METADATA=str(adaptive),
-                   PVISOR_VM_FS_PRIVATE_DATA=str(grant))
+                   PVISOR_RNGK_FS_TRACE="1", PVISOR_VM_FS_ADAPTIVE_METADATA=str(adaptive))
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
+        if not grant:
+            env["PVISOR_TEST_FS_DEVICE"] = "no-private-data"
         cmd = [vm, "--rootfs", root, "--cpus", str(cpus), "--memory", "256", "--task-stdio"]
         if private:
             cmd += ["--root-metadata-ttl-ms", "1"]

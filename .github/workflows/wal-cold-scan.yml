@@ -80,7 +80,8 @@ jobs:
           mkdir "$legacy"
           ln -s "$native/kernel.bin" "$legacy/kernel.bin"
           jq -e 'select(.mapped_image_lower == true) | .mapped_image_lower = false' "$native/kernel.json" > "$legacy/kernel.json"
-          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$legacy" cargo build --locked --release -p pvisor-cli --bin pvisor --target-dir target
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$legacy" cargo build --locked --release \
+            -p pvisor-cli -p pvisor-vm --features pvisor-vm/test_utils --bin pvisor --target-dir target
           cp target/release/pvisor "$RUNNER_TEMP/pvisor-rootfs-legacy"
           sha256sum target/release/wal-scan-{driver,bench} target/release/wal-zlib-build-bench "$RUNNER_TEMP"/scan-root/{probe,probe-phases} \
             "$RUNNER_TEMP"/pvisor-rootfs-{control,legacy,wal} > "$RUNNER_TEMP/scan-output/binaries.sha256"
@@ -133,7 +134,6 @@ jobs:
       - name: Build the common Docker image and verify every scan path
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           context="$RUNNER_TEMP/scan-context"
           mkdir -p "$context/tree"/{dev,proc,sys,etc,run,tmp}
@@ -150,7 +150,6 @@ jobs:
       - name: Measure first scans and profile separate invocations
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           expected="$(find "$SCAN_TREE" -name .git -prune -o -type f -printf '%s\n' | awk '{sum+=$1} END {print NR, sum}')"
           target/release/wal-scan-bench "$SCAN_OUTPUT" "$expected"
@@ -163,7 +162,6 @@ jobs:
       - name: Build the zlib workload image with a read-only compiler volume
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
           PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
           PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
         run: |
@@ -195,7 +193,6 @@ jobs:
       - name: Compare zlib incremental build on ext4, ordinary rootfs stage and WAL rootfs stage
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
           PVISOR_DOCKER_HOME: ${{ runner.temp }}/zlib-build-containers
           PVISOR_IMAGE_STORE: ${{ runner.temp }}/zlib-build-images
           SCAN_CPUS: "1"
@@ -206,27 +203,23 @@ jobs:
       - name: Profile the Docker WAL rootfs against native ext4
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           python3 benchmark/filesystem/wal_scan_profile.py | tee "$SCAN_OUTPUT/profile.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Compare 256 MiB guest pressure and repeated scans with ext4
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
           PVISOR_CACHE_SERVER: "off"
         run: |
           python3 benchmark/filesystem/wal_scan_reclaim.py | tee "$SCAN_OUTPUT/reclaim.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure first generation of the mapped image artifacts
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
         run: |
           python3 benchmark/filesystem/wal_scan_index_build.py | tee "$SCAN_OUTPUT/index-build.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure first Zstd artifact generation for the 128 MiB fixture
         if: always()
         env:
           PVISOR_GUEST_KERNEL: rust-native
-          PVISOR_VM_FS_INLINE_METADATA: "1"
           PVISOR_CACHE_SERVER: "off"
           PVISOR_DOCKER_HOME: ${{ runner.temp }}/scan-pressure-containers
           PVISOR_IMAGE_STORE: ${{ runner.temp }}/scan-pressure-images

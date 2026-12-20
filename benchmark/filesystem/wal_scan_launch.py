@@ -38,6 +38,7 @@ docker_arms = {
 }
 if arm in docker_arms:
     cli = os.environ[docker_arms[arm]]
+    os.environ.pop("PVISOR_TEST_FS_DEVICE", None)
     os.environ["PVISOR_EXPERIMENTAL_IMAGE_ZSTD"] = "1" if arm == "rootfs-wal-zstd" else "0"
     cpus = os.environ.get("SCAN_CPUS", "2")
     tag = os.environ.get("SCAN_IMAGE_TAG", "scan-repo:local")
@@ -51,9 +52,9 @@ if arm in docker_arms:
     elif operation == "zlib-build":
         args.extend(["--entrypoint", "/probe"])
     if arm == "rootfs-wal-unbatched":
-        os.environ["PVISOR_VM_FS_IMAGE_BATCH_READ"] = "0"
+        os.environ["PVISOR_TEST_FS_DEVICE"] = "no-batch"
     if arm == "rootfs-wal-dir-legacy":
-        os.environ["PVISOR_VM_FS_IMAGE_DIR_EOF"] = "0"
+        os.environ["PVISOR_TEST_FS_DEVICE"] = "no-dir-eof"
     if operation == "zlib-build":
         tag = os.environ.get("SCAN_BUILD_IMAGE_TAG", tag)
     os.execv(cli, [*args, tag, arm, operation])

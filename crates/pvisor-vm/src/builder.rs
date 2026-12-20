@@ -934,8 +934,6 @@ impl<B: Backend> Builder<B> {
             idle.configure_cpus(self.resources.vcpu_config().vcpu_count);
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if self.resources.rust_native_kernel
-                && std::env::var_os("PVISOR_DIAG_NATIVE_IDLE_WAKE").as_deref()
-                    != Some(std::ffi::OsStr::new("0"))
                 && vm.lock().unwrap().supports_native_idle_wake()
             {
                 idle.enable_native_wake();

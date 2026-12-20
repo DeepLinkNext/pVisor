@@ -58,8 +58,9 @@ def run(binary, guest, output, mode, enabled=None, *, hardlink=False, mixed=Fals
         )
         if enabled is not None:
             env["PVISOR_VM_FS_LOWER_DATA_CACHE"] = str(int(enabled))
+        env.pop("PVISOR_TEST_FS_DEVICE", None)
         if mixed:
-            env["PVISOR_VM_FS_RNGK_READINDEX"] = "0"
+            env["PVISOR_TEST_FS_DEVICE"] = "no-readindex"
         log = output / f"{label}.log"
         command = [
             binary,
