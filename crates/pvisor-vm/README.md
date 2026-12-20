@@ -8,6 +8,8 @@ pVisor 的 Rust VM 运行时。VMM、设备、架构支持和虚拟化后端在�
 
 ## 实验性 Rust native kernel
 
+宿主侧开关的默认值、资源准入条件和已移除的实验变量见[运行策略清单](runtime-policy.md)。
+
 Linux 固件保持默认。`PVISOR_GUEST_KERNEL=rust-native` 显式选择
 根目录 [`pvisor-kernel`](../../pvisor-kernel/README.md) 的内置裁剪源码构建。
 Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rust native 两个压缩内核，
@@ -43,7 +45,7 @@ Linux Rust native 可写直通挂载另有两个独立的设备能力：
   `LOOKUP` 队列（位 9，默认关闭）。不改变 `GETATTR`、数据读写或屏障的路由。
 - 位 10 允许已通过 `filesystem_with_metadata_ttl` 声明独占、非零 TTL 的目录
   在无数据变更时复用已验证的文件内容和 EOF。它不延长名称或权限的 TTL。
-  `PVISOR_VM_FS_PRIVATE_DATA=0` 可关闭此能力。开关不能把普通共享目录变成独占目录；
+  普通共享目录不能获得这一独占授权；
   有外部写入者时必须使用普通 `filesystem`，不能为加速而设置非零 TTL。
 
 适用条件、失效范围和验证方法见 [RNGK 文件系统传输](../../pvisor-kernel/README.md#filesystem-transport)。
@@ -72,7 +74,7 @@ Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
 [KVM 内存验收](../../pvisor-kernel/README.md#kvm-memory-acceptance) 分项验证。
 
 Linux x86_64/KVM 的全新 Rust native VM 默认尝试使用宿主透明大页。
-设 `PVISOR_DIAG_NATIVE_THP=0` 可恢复原 RAM 布局。普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
+普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
 对齐的 memslot，并向 Linux 请求 `MADV_HUGEPAGE`；首尾余量、嵌入内核和
 共享设备窗口不请求。无法对齐或请求失败时使用原 RAM 布局。文件背书和恢复
 路径不使用此开关。不预留 hugetlb 页、不主动 fault-in RAM，也不修改宿主
@@ -1607,7 +1609,7 @@ upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 惰性只读 open 独立于此资格，目录镜像被拒绝时仍可使用。
 
 [Rust native kernel](../../pvisor-kernel/README.md#experimental-selection) 只移植正项
-`READINDEX`，对符合条件的挂载默认开启；`PVISOR_VM_FS_RNGK_READINDEX=0` 单独关闭。
+`READINDEX`，仅为符合条件且允许 guest 缓存的挂载提供。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
 pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
 逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
@@ -1792,7 +1794,7 @@ Rust native 单 vCPU 或旧单普通队列路径支持 `LOOKUP` / `GETATTR`；�
 协商 bit 25 后，多 vCPU 路径可内联前台同步 `GETATTR`，Rust native 另协商 bit 26
 以使用相同机制处理 `LOOKUP`。这些位仅在共享根的
 宿主文件系统类型为 ext 系列、XFS、Btrfs 或 tmpfs 时提供，不适用于 OverlayFS。
-`PVISOR_VM_FS_INLINE_METADATA=0` 可关闭。目标队列须只有一个待取请求且没有未发布的完成
+目标队列须只有一个待取请求且没有未发布的完成
 （含其他 worker 认领的请求）。当前宿主 vCPU 线程在 MMIO 和 ring 锁之外做 I/O；
 成功时不发 IRQ，不能认领时唤醒普通 worker，不重新提交请求。旧 guest/host
 组合保留已协商的旧行为。共享文件的属性仍按原 TTL 校验；打开的 fd 不构成独占权。
@@ -1800,8 +1802,8 @@ Rust native 单 vCPU 或旧单普通队列路径支持 `LOOKUP` / `GETATTR`；�
 Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在一个 guest CPU
 在线时使用。内联过程不改变宿主队列数或共享文件可见性。宿主文件系统类型检查不是
 延迟保证：任意阻塞的查询仍会停住发起请求的 vCPU。
-两种 guest 都可协商 bit 22，一次读取并确认中断原因。`PVISOR_VM_FS_IRQ_READ_ACK=0`
-恢复标准中断协议和 vendor ID；Linux 此时也不使用专用 metadata kick。`WRITE` /
+两种 guest 都可协商 bit 22，一次读取并确认中断原因。旧设备未提供该位时
+使用标准中断协议；Linux 此时也不使用专用 metadata kick。`WRITE` /
 `FSYNC` 始终等待实际完成。恢复快照时按保存的 offer 重建设备，旧快照不必改环境。
 见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
 [Rust native 工程对照](../../benchmark/evidence/native-guest-file-io.md)。

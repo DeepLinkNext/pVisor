@@ -350,7 +350,8 @@ python3 pvisor-kernel/tests/free_report.py \
 
 The probe checks that reallocated anonymous memory is zero and a separate
 live mapping keeps its contents. `--require-reclaim` checks for an incremental
-PSS drop on the single-vCPU fixture with THP disabled. Host PSS and anonymous
+PSS drop on the single-vCPU fixture with THP disabled for that child via
+`PR_SET_THP_DISABLE`. Both arms retain the same guest RAM layout. Host PSS and anonymous
 huge-page residency are not a guaranteed discard quota.
 
 Selection never downloads, compiles or reads an external kernel at runtime.
@@ -494,8 +495,7 @@ read-only attachments, OverlayFS and WAL retain their existing paths.
   waiting for locks; busy queues and queued descriptor waiters are skipped.
   With no idle candidate, the inode lane handles normal descriptor admission.
   GETATTR remains on the data lane. No in-flight request is migrated.
-- `PVISOR_VM_FS_PRIVATE_DATA=0` disables the default private data grant
-  (bit 10). It requires a caller-declared private writable attachment with
+- The private data grant (bit 10) requires a caller-declared private writable attachment with
   nonzero metadata TTL, guest cache, no virtual directories, no host
   writeback and `AUTO_INVAL_DATA`. A successful GETATTR can certify clean
   buffered reads and `SEEK_END` across TTL expiry, never `stat`, permission
@@ -517,7 +517,6 @@ ring on return and waits for the ordinary IRQ if the worker owns the request.
 On eligible Linux x86_64/KVM shares it defaults on for single-vCPU guests
 or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
-Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
 On eligible mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF` defaults
 to `1` (bounded polling) on both single-vCPU and SMP boots. SMP snapshot
@@ -549,7 +548,7 @@ Host MMIO handler. WAL transport uses its own deadline and generation rules.
 
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM
 offers private virtio-fs feature bit 22 under the MMIO vendor ID `pVis`
-(little endian). Set `PVISOR_VM_FS_IRQ_READ_ACK=0` to disable it.
+(little endian). Without negotiation, the guest uses ordinary IRQ handling.
 Only a modern x86 MMIO filesystem
 driver that selects the bit and completes `FEATURES_OK` and `DRIVER_OK` uses
 the private register. Other devices, PCI, and older hosts/guests keep their
@@ -603,8 +602,7 @@ directory, credential context and request generation. Guest requests that
 may change names or attributes invalidate that generation. Directory search
 permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
-ordinary inode TTLs. Set `PVISOR_VM_FS_RNGK_READINDEX=0` to disable the
-default-on path. `PVISOR_VM_GUEST_CACHE=0` also disables the protocol.
+ordinary inode TTLs. `PVISOR_VM_GUEST_CACHE=0` disables the protocol.
 Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
@@ -1265,9 +1263,13 @@ See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-
 ### KVM metadata acceptance
 
 On Linux x86_64/KVM, validate `newfstatat` against host mutations with inline
-metadata enabled and disabled. This probe disables handoff to isolate inline dispatch:
+metadata negotiated and with an emulated worker-only device. This probe
+disables handoff to isolate inline dispatch. Build the fixture runners
+with the native bundle selected as above:
 
 ```sh
+mise exec -- cargo build --locked --release -p pvisor-vm --features test_utils \
+  --example vm_api_case --example guest_metadata_case
 cc -static -O2 pvisor-kernel/tests/stat_visibility.c -o target/native-stat-visibility
 python3 pvisor-kernel/tests/stat_visibility.py --binary target/release/examples/vm_api_case \
   --guest target/native-stat-visibility

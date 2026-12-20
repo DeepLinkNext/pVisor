@@ -35,6 +35,9 @@ generated source and build artifacts stay in the rootfs stage.
 The workflow retains paired Criterion samples, artifact-size checks, compiler
 version and input-integrity validation in its Actions artifact. This is an
 engineering regression workload, not a published cross-platform benchmark.
+Only the legacy image-lower CLI is built with `pvisor-vm/test_utils`. Its
+unbatched and legacy-directory controls emulate missing device features;
+the profile still checks the actual batch and directory request counts.
 The nightly KVM runner uses `wal_scan_reclaim.py --verify-pressure-only`
 to check the 4,096-file manifest and Zstd descriptors without recording
 performance samples. The default scan workflow still runs both comparisons.
