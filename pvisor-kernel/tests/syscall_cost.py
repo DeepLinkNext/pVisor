@@ -32,8 +32,7 @@ def guest(binary, probe, runtime, redirect, *, verify=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PVISOR_")}
     env.update(
         PVISOR_GUEST_KERNEL="rust-native",
-        PVISOR_DIAG_NATIVE_WALL_DEADLINE="1",
-        PVISOR_DIAG_NATIVE_TICKLESS=str(runtime),
+        PVISOR_DIAG_NATIVE_TIMER="auto" if runtime else "deadline",
         PVISOR_RNGK_VDSO_REDIRECT=str(redirect),
         PVISOR_RNGK_SYSCALL_PROFILE=str(int(verify)),
     )

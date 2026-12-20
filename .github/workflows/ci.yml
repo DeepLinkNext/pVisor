@@ -511,6 +511,27 @@ jobs:
                   assert marker in result.stdout.splitlines()
           PY
 
+      - name: Rust guest syscall gateway and SMP fallback / KVM
+        if: runner.os == 'Linux' && matrix.shard == 'pvisor'
+        env:
+          PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_RNGK_SYSCALL_PROFILE: "1"
+          PVISOR_RNGK_VDSO_REDIRECT: "1"
+        shell: bash
+        run: |
+          root="$(mktemp -d "$RUNNER_TEMP/gateway.XXXXXX")"
+          mkdir "$root"/{etc,dev,ram,work}
+          printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+          cc -static -O2 -pthread -mno-red-zone -Wall -Wextra -Werror pvisor-kernel/tests/vdso_redirect.c -o "$root/probe"
+          for cpus in 1 4; do
+            mode=gateway
+            if [[ "$cpus" == 4 ]]; then mode=no-gateway; fi
+            log="$RUNNER_TEMP/$mode.log"
+            timeout 30 target/debug/examples/vm_api_case --rootfs "$root" --cpus "$cpus" \
+              --memory 256 --task-stdio -- /probe "$mode" </dev/null >"$log" 2>&1 || { cat "$log"; exit 1; }
+            grep -Fx GATEWAY_OK "$log"
+          done
+
       - name: Rust guest tmpfs sparse reads and concurrent truncate / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:

@@ -124,8 +124,7 @@ the second clock data block; RNGK uses the same cycle conversion as monotonic.
 
 The pVisor launcher enables redirection by default for fresh x86-64
 Rust native guests with one vCPU. Set `PVISOR_RNGK_VDSO_REDIRECT=0` to
-disable it. SMP defaults to off; `PVISOR_RNGK_VDSO_REDIRECT=1` opts into
-redirection after full entry, not the stackless gateway. Other explicit
+disable it. SMP uses ordinary entry even with `PVISOR_RNGK_VDSO_REDIRECT=1`. Other explicit
 values disable redirection. Ordinary libc vDSO calls are unchanged. Eligible
 raw `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid` and
 `time(NULL)` calls enter the kernel, but return through
@@ -196,12 +195,12 @@ cc -static -pthread -O2 -mno-red-zone -Wall -Wextra -Werror \
 for mode in off on; do
   PVISOR_GUEST_KERNEL=rust-native PVISOR_RNGK_SYSCALL_PROFILE=1 \
     PVISOR_RNGK_VDSO_REDIRECT=$([ "$mode" = on ] && echo 1 || echo 0) \
-    timeout 20 /path/to/vm_api_case --rootfs "$root" --cpus 4 --memory 256 \
+    timeout 20 /path/to/vm_api_case --rootfs "$root" --cpus 1 --memory 256 \
     --task-stdio -- /probe "$mode" </dev/null >"$root/../$mode.log" 2>&1
 done
 ```
 
-Expect `VDSO_REDIRECT_OK` in both logs. With profiling and redirection on,
+Expect `VDSO_REDIRECT_OK` in both logs. With profiling and the selector set to `1`,
 run `/probe gateway` on one vCPU and `/probe no-gateway` on four vCPUs.
 Both must print `GATEWAY_OK`. For timings use `/probe bench`
 without profiling, with and without redirection. The probe uses the same
@@ -693,10 +692,7 @@ cc -static -pthread -O2 -Wall -Wextra -Werror pvisor-kernel/tests/wall_deadline.
 for mode in periodic deadline; do
     mkdir "$root/$mode"
     cp "$root/probe" "$root/$mode/probe"
-    enabled=0
-    if [ "$mode" = deadline ]; then enabled=1; fi
-    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_TICKLESS=0 \
-        PVISOR_DIAG_NATIVE_WALL_DEADLINE="$enabled" \
+    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_TIMER="$mode" \
         timeout 20 target/release/examples/vm_api_case \
         --rootfs "$root/$mode" --cpus 1 --memory 256 -- /probe "$mode"
 done
@@ -739,12 +735,11 @@ timer deadlines; remote changes request a rearm without waiting.
 Busy vCPUs retain the 1 kHz CPU accounting tick so process timers continue to
 include work done by threads running on different vCPUs. Empty timer queues
 skip the heap lock, not the accounting update. To restore periodic
-mode, set `PVISOR_DIAG_NATIVE_TICKLESS=0` and leave
-`PVISOR_DIAG_NATIVE_WALL_DEADLINE` unset. Host idle handoff remains single-vCPU.
+mode, set `PVISOR_DIAG_NATIVE_TIMER=periodic`. Host idle handoff remains single-vCPU.
 
 To validate, run `wall_deadline.c` with four vCPUs, once with
-`PVISOR_DIAG_NATIVE_TICKLESS=0` and `/probe smp-periodic`, then with both
-diagnostic variables unset and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
+`PVISOR_DIAG_NATIVE_TIMER=periodic` and `/probe smp-periodic`, then with
+`auto` and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
 validating an earlier wall deadline on an AP and a process CPU timer that
 expires while a peer thread runs on a different vCPU. The second run must
 also observe the reduction in idle IRQs.
@@ -755,16 +750,15 @@ The pVisor VMM defaults to tickless for single-vCPU Rust native guests on
 Linux x86_64/KVM, independently of idle handoff. On aarch64, the Rust guest
 uses the architectural counter for interval accounting and delivers CPU
 timer events on the existing periodic interrupt. Set
-`PVISOR_DIAG_NATIVE_TICKLESS=0` for the sampled-accounting control on ARM.
+`PVISOR_DIAG_NATIVE_TIMER=periodic` for the sampled-accounting control on ARM.
 With KVM steal time the execution clock deducts host scheduling delay. Without
 that facility it charges elapsed TSC time, including host preemption during
 a running task’s interval.
 
-Set `PVISOR_DIAG_NATIVE_TICKLESS=0` to restore the periodic path when idle
+Set `PVISOR_DIAG_NATIVE_TIMER=periodic` to restore the periodic path when idle
 handoff is disabled. With handoff enabled, the guest still uses one-shots while
-idle. `PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` selects wall and preemption
-deadlines with a busy-time accounting tick. An explicit
-`PVISOR_DIAG_NATIVE_TICKLESS=1` takes precedence over the wall-only setting.
+idle. On Linux x86-64 `PVISOR_DIAG_NATIVE_TIMER=deadline` selects wall and
+preemption deadlines with a busy-time accounting tick. `auto` is the default.
 
 The APIC wakes for wall timers, CPU-runtime timers, and scheduler deadlines.
 Explicitly recurring workload and load-average timers still run.

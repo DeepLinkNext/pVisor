@@ -139,7 +139,7 @@ static void check_gateway(int enabled)
             assert(numbers[i] == SYS_time ? result >= 0 : result == (i < 2 ? pid : 0));
         }
         unsigned long fast = count("GATEWAY_HITS") - hits;
-        assert(count(keys[i]) - before == 4096);
+        assert(count(keys[i]) - before == (enabled ? 4096UL : 0));
         assert(enabled ? (fast > 0 && fast < 4096) : fast == 0);
     }
     unsigned long before = count("GATEWAY_HITS");

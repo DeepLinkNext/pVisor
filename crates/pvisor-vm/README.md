@@ -24,8 +24,8 @@ Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rus
 
 x86-64 单 vCPU Rust native guest 默认启用
 [实验性 vDSO 短路](../../pvisor-kernel/README.md#experimental-x86-64-vdso-redirection)，
-设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 可关闭。多 vCPU 默认关闭，显式设置
-`PVISOR_RNGK_VDSO_REDIRECT=1` 仅开启完整内核入口后的重定向，不启用无栈入口。
+设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 可关闭。多 vCPU 始终走普通入口，
+显式设置 `1` 也不会启用重定向。
 开启后内核为每个地址空间映射一个用户只读身份页，支持 `getpid`、`gettid`、
 `getuid`、`geteuid`、`getgid`、`getegid` 和 `time(NULL)` 的短路，不改变 glibc
 或应用二进制。原始 syscall 仍进入内核；这不是用户态零陷入接口。
@@ -65,7 +65,7 @@ bundle 元数据、物理地址、长度和 SHA-256 在编译嵌入前验证；�
 Linux x86_64/KVM 的 Rust guest 默认启用空闲停 tick 和按需抢占，不要求 idle handoff。
 单 vCPU 使用区间计账并移除忙时 1 kHz 记账 tick。KVM 提供 steal time 时扣除宿主调度等待，
 缺少该能力时直接使用 TSC。aarch64 Rust guest 从架构计数器结算运行区间，周期中断继续处理
-墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TICKLESS=0` 可切回周期采样对照。验收方法见
+墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TIMER=periodic` 可切回周期采样对照。验收方法见
 [Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
@@ -117,7 +117,7 @@ its size. The worker holds the device lease through completion, so snapshot
 capture waits for the operation and the guest cannot reuse pages early.
 A failed punch is logged and the report is acknowledged. Private restores,
 WAL windows and other files cannot be punched. Set
-`PVISOR_DIAG_WAL_RECLAIM=off` before starting a source to disable this
+`PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=anonymous` before starting a source to disable this
 optimization without changing guest free-page reporting.
 
 A compatible guest with one stable, unmasked image lower can use the

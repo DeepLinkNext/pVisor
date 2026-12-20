@@ -44,9 +44,7 @@ fn native_idle_handoff() {
         .env(CHILD, root.path())
         .env("PVISOR_GUEST_KERNEL", "rust-native");
     if std::env::var(DIAGNOSTIC).as_deref() == Ok(PERIODIC_CONTROL) {
-        command
-            .env("PVISOR_DIAG_NATIVE_TICKLESS", "0")
-            .env_remove("PVISOR_DIAG_NATIVE_WALL_DEADLINE");
+        command.env("PVISOR_DIAG_NATIVE_TIMER", "periodic");
     }
     let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);

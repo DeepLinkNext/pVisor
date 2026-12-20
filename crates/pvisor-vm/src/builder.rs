@@ -4,7 +4,7 @@ use crate::{
     firmware::KernelOwner,
     polly::event_manager::EventManager,
     vmm::{
-        resources::{TsiFlags, VmResources},
+        resources::{ReclaimPolicy, TsiFlags, VmResources},
         vmm_config::{
             kernel_cmdline::{DEFAULT_KERNEL_CMDLINE, KernelCmdlineConfig},
             machine_config::VmConfig,
@@ -662,6 +662,15 @@ impl<B: Backend> Builder<B> {
         {
             self.install_default_kernel(crate::firmware::embedded_kernel())?;
         }
+        let native_policy = self
+            .resources
+            .rust_native_kernel
+            .then(|| {
+                NativePolicy::resolve(self.resources.vcpu_config().vcpu_count, |key| {
+                    std::env::var_os(key)
+                })
+            })
+            .transpose()?;
         let uses_default_cmdline = self.guest_cmdline.is_none();
         let mut command = self
             .guest_cmdline
@@ -726,26 +735,16 @@ impl<B: Backend> Builder<B> {
                 write!(prolog, " pvisor_image_index={}", image.len).unwrap();
             }
         }
-        if self.resources.rust_native_kernel {
+        if let Some(policy) = native_policy {
+            self.resources.reclaim = policy.reclaim;
             let prolog = command.prolog.get_or_insert_with(String::new);
             prolog.push_str(" root=/dev/root earlycon");
             if uses_default_cmdline {
                 prolog.push_str(" loglevel=warn");
             }
-            let vcpus = self.resources.vcpu_config().vcpu_count;
-            prolog.push_str(native_timer_args(
-                vcpus,
-                std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref(),
-                std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref(),
-            ));
+            policy.append_to(prolog);
             if std::env::var_os("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1") {
                 prolog.push_str(" pvisor_fs_trace=1");
-            }
-            if native_vdso_redirect(
-                vcpus,
-                std::env::var_os("PVISOR_RNGK_VDSO_REDIRECT").as_deref(),
-            ) {
-                prolog.push_str(" pvisor_vdso_redirect=1");
             }
             if std::env::var_os("PVISOR_RNGK_SYSCALL_PROFILE").is_some_and(|v| v == "1") {
                 prolog.push_str(" pvisor_syscall_profile=1");
@@ -813,12 +812,6 @@ impl<B: Backend> Builder<B> {
                     == Some(std::ffi::OsStr::new("1"))
             {
                 prolog.push_str(" pvisor_timer_stats=1");
-            }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && std::env::var_os("PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING").as_deref()
-                    != Some(std::ffi::OsStr::new("0"))
-            {
-                prolog.push_str(" pvisor_free_page_reporting=1");
             }
         }
         if self.guest_idle {
@@ -1495,31 +1488,98 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
     }
 }
 
-fn native_vdso_redirect(vcpus: u8, setting: Option<&std::ffi::OsStr>) -> bool {
-    // Only the uniprocessor gateway can exclude concurrent mapping changes at entry.
-    cfg!(target_arch = "x86_64") && setting.map_or(vcpus == 1, |v| v == "1")
+#[derive(Debug, PartialEq, Eq)]
+enum TimerPolicy {
+    Periodic,
+    Deadline,
+    ExecutionClock,
 }
 
-fn native_timer_args(
-    vcpus: u8,
-    tickless: Option<&std::ffi::OsStr>,
-    wall_deadline: Option<&std::ffi::OsStr>,
-) -> &'static str {
-    if cfg!(target_arch = "aarch64") && vcpus == 1 && tickless.is_none_or(|v| v != "0") {
-        return " pvisor_cpu_runtime=1";
+#[derive(Debug, PartialEq, Eq)]
+enum SyscallPolicy {
+    Standard,
+    Gateway,
+}
+
+struct NativePolicy {
+    timer: TimerPolicy,
+    syscall: SyscallPolicy,
+    reclaim: ReclaimPolicy,
+}
+
+impl NativePolicy {
+    fn resolve(vcpus: u8, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let kvm = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let single = vcpus == 1;
+        let timer = match get("PVISOR_DIAG_NATIVE_TIMER")
+            .as_deref()
+            .map(OsStrExt::as_bytes)
+        {
+            None | Some(b"auto") => {
+                if single && (kvm || cfg!(target_arch = "aarch64")) {
+                    TimerPolicy::ExecutionClock
+                } else if kvm {
+                    TimerPolicy::Deadline
+                } else {
+                    TimerPolicy::Periodic
+                }
+            }
+            Some(b"periodic") => TimerPolicy::Periodic,
+            Some(b"deadline") if kvm => TimerPolicy::Deadline,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PVISOR_DIAG_NATIVE_TIMER requires auto, periodic or deadline (Linux x86-64 only)",
+                ));
+            }
+        };
+        // An override can opt out, but never grant an SMP continuation.
+        let syscall = if kvm && single && get("PVISOR_RNGK_VDSO_REDIRECT").is_none_or(|v| v == "1")
+        {
+            SyscallPolicy::Gateway
+        } else {
+            SyscallPolicy::Standard
+        };
+        let reclaim = if kvm {
+            match get("PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING")
+                .as_deref()
+                .map(OsStrExt::as_bytes)
+            {
+                None | Some(b"1") => ReclaimPolicy::AllowWalSource,
+                Some(b"anonymous") => ReclaimPolicy::Anonymous,
+                Some(b"0") => ReclaimPolicy::Disabled,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING requires 0, 1 or anonymous",
+                    ));
+                }
+            }
+        } else {
+            ReclaimPolicy::Disabled
+        };
+        Ok(Self {
+            timer,
+            syscall,
+            reclaim,
+        })
     }
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return "";
-    }
-    let wall_only = wall_deadline.is_some_and(|value| value == "1");
-    // Preserve the wall-only diagnostic unless tickless is explicitly requested.
-    let tickless = tickless.map_or(!wall_only, |value| value == "1");
-    if tickless && vcpus == 1 {
-        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
-    } else if tickless || wall_only {
-        " pvisor_wall_deadline=1"
-    } else {
-        ""
+
+    fn append_to(self, prolog: &mut String) {
+        prolog.push_str(match self.timer {
+            TimerPolicy::Periodic => "",
+            TimerPolicy::Deadline => " pvisor_wall_deadline=1",
+            TimerPolicy::ExecutionClock if cfg!(target_arch = "aarch64") => " pvisor_cpu_runtime=1",
+            TimerPolicy::ExecutionClock => " pvisor_wall_deadline=1 pvisor_cpu_runtime=1",
+        });
+        if self.syscall == SyscallPolicy::Gateway {
+            prolog.push_str(" pvisor_vdso_redirect=1");
+        }
+        if self.reclaim != ReclaimPolicy::Disabled {
+            prolog.push_str(" pvisor_free_page_reporting=1");
+        }
     }
 }
 
@@ -1599,64 +1659,103 @@ mod contract_tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn native_reclaim_rejects_unknown_authority() {
+        let policy = NativePolicy::resolve(1, |key| {
+            (key == "PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING").then(|| "typo".into())
+        });
+        assert!(matches!(policy, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::ordinary(None, ReclaimPolicy::AllowWalSource)]
+    #[case::explicit(Some("1"), ReclaimPolicy::AllowWalSource)]
+    #[case::no_file_backing(Some("anonymous"), ReclaimPolicy::Anonymous)]
+    #[case::off(Some("0"), ReclaimPolicy::Disabled)]
+    fn native_reclaim_policy(#[case] setting: Option<&str>, #[case] expected: ReclaimPolicy) {
+        let policy = NativePolicy::resolve(1, |key| match key {
+            "PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING" => setting.map(Into::into),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(policy.reclaim, expected);
+        let mut args = String::new();
+        policy.append_to(&mut args);
+        assert_eq!(
+            args.contains("pvisor_free_page_reporting=1"),
+            expected != ReclaimPolicy::Disabled
+        );
+    }
+
     #[rstest::rstest]
     #[case::single_default(1, None, true)]
     #[case::single_opt_out(1, Some("0"), false)]
     #[case::single_opt_in(1, Some("1"), true)]
     #[case::invalid_override(1, Some("invalid"), false)]
     #[case::smp_default(2, None, false)]
-    #[case::smp_opt_in(4, Some("1"), true)]
+    #[case::smp_cannot_force_gateway(4, Some("1"), false)]
     #[case::smp_opt_out(4, Some("0"), false)]
     fn rust_native_vdso_redirect(
         #[case] vcpus: u8,
         #[case] setting: Option<&str>,
         #[case] expected: bool,
     ) {
+        let policy = NativePolicy::resolve(vcpus, |key| match key {
+            "PVISOR_RNGK_VDSO_REDIRECT" => setting.map(Into::into),
+            _ => None,
+        })
+        .unwrap();
         assert_eq!(
-            native_vdso_redirect(vcpus, setting.map(std::ffi::OsStr::new)),
-            cfg!(target_arch = "x86_64") && expected
+            policy.syscall == SyscallPolicy::Gateway,
+            cfg!(all(target_os = "linux", target_arch = "x86_64")) && expected
         );
     }
 
     #[rstest::rstest]
-    #[case::single_vcpu_default(1, None, None, " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
-    #[case::wall_only_disabled(1, None, Some("0"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
-    #[case::periodic_override(1, Some("0"), None, "")]
-    #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
-    #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
-    #[case::explicit_tickless(
-        1,
-        Some("1"),
-        Some("1"),
-        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
-    )]
-    #[case::smp_default(2, None, None, " pvisor_wall_deadline=1")]
-    #[case::four_vcpu_default(4, None, None, " pvisor_wall_deadline=1")]
-    #[case::smp_periodic_override(4, Some("0"), None, "")]
-    #[case::smp_tickless_keeps_busy_accounting(4, Some("1"), None, " pvisor_wall_deadline=1")]
-    #[case::smp_wall_only(4, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
+    #[case::single_default(1, None, true, " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::single_auto(1, Some("auto"), false, " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::single_deadline(1, Some("deadline"), true, " pvisor_wall_deadline=1")]
+    #[case::single_periodic(1, Some("periodic"), false, "")]
+    #[case::smp_default(2, None, false, " pvisor_wall_deadline=1")]
+    #[case::smp_auto(64, Some("auto"), true, " pvisor_wall_deadline=1")]
+    #[case::smp_deadline(4, Some("deadline"), false, " pvisor_wall_deadline=1")]
+    #[case::smp_periodic(4, Some("periodic"), true, "")]
+    #[case::invalid(1, Some("typo"), true, "")]
     fn rust_native_timer_mode(
         #[case] vcpus: u8,
-        #[case] tickless: Option<&str>,
-        #[case] wall_deadline: Option<&str>,
+        #[case] timer: Option<&str>,
+        #[case] reporting: bool,
         #[case] expected: &str,
     ) {
-        use std::ffi::OsStr;
-        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let kvm = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let policy = NativePolicy::resolve(vcpus, |key| match key {
+            "PVISOR_DIAG_NATIVE_TIMER" => timer.map(Into::into),
+            "PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING" if !reporting => Some("0".into()),
+            _ => None,
+        });
+        if timer == Some("typo") || (!kvm && timer == Some("deadline")) {
+            assert!(matches!(policy, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+            return;
+        }
+        let expected = if kvm {
             expected
-        } else if cfg!(target_arch = "aarch64") && vcpus == 1 && tickless != Some("0") {
+        } else if cfg!(target_arch = "aarch64") && vcpus == 1 && timer != Some("periodic") {
             " pvisor_cpu_runtime=1"
         } else {
             ""
         };
-        assert_eq!(
-            native_timer_args(
-                vcpus,
-                tickless.map(OsStr::new),
-                wall_deadline.map(OsStr::new)
-            ),
-            expected
-        );
+        let mut args = String::new();
+        policy.unwrap().append_to(&mut args);
+        let mut expected = expected.to_owned();
+        if kvm && vcpus == 1 {
+            expected.push_str(" pvisor_vdso_redirect=1");
+        }
+        if kvm && reporting {
+            expected.push_str(" pvisor_free_page_reporting=1");
+        }
+        assert_eq!(args, expected);
     }
 
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]

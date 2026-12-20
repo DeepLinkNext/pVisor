@@ -1172,7 +1172,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
                 && vm_resources.snapshot_profile
                 && vm_resources.root_wal.is_some()
                 && vm_resources.machine_restore.is_none()
-                && std::env::var("PVISOR_DIAG_WAL_RECLAIM").as_deref() != Ok("off")
+                && vm_resources.reclaim == crate::vmm::resources::ReclaimPolicy::AllowWalSource
             {
                 vm_resources.ram_backing.clone()
             } else {
