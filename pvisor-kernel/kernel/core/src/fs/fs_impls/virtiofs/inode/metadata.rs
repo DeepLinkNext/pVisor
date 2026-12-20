@@ -49,6 +49,7 @@ impl VirtioFsInode {
         }
         let old_size = self.size();
         let old_mtime = inner.metadata.last_modify_at;
+        let old_ctime = inner.metadata.last_meta_change_at;
 
         let accepted = inner.accepts_attr_version(request_attr_version);
         if accepted {
@@ -56,7 +57,9 @@ impl VirtioFsInode {
             inner.commit_attr_snapshot(metadata, attr_valid_until, attr_version);
         } else {
             match stale_action {
-                StaleAttrAction::Discard | StaleAttrAction::Open => {}
+                StaleAttrAction::Discard
+                | StaleAttrAction::Open
+                | StaleAttrAction::ValidateData(_) => {}
                 StaleAttrAction::MergeSetattr(valid) => {
                     let attr_version = fs.session().bump_attr_version();
                     inner.merge_stale_setattr(metadata, valid, now, attr_version);
@@ -70,11 +73,19 @@ impl VirtioFsInode {
 
         let new_size = inner.metadata.size;
         self.set_size(new_size);
-        let is_mtime_changed = old_mtime != inner.metadata.last_modify_at;
+        // An external writer can restore mtime after an in-place rewrite.
+        // Never discard potentially dirty mappings on a ctime-only change.
+        let changed = old_mtime != inner.metadata.last_modify_at
+            || (old_ctime != inner.metadata.last_meta_change_at
+                && inner
+                    .page_cache
+                    .as_ref()
+                    .is_some_and(|cache| !cache.exposed));
 
         if new_size != old_size
-            || (session_flags.contains(FuseInitFlags::AUTO_INVAL_DATA) && is_mtime_changed)
+            || (session_flags.contains(FuseInitFlags::AUTO_INVAL_DATA) && changed)
         {
+            inner.data_epoch = None;
             inner.invalidate_page_cache()?;
         }
 
@@ -85,6 +96,13 @@ impl VirtioFsInode {
             page_cache.resize_from_backing(new_size, old_size)?;
         }
 
+        if accepted
+            && let StaleAttrAction::ValidateData(epoch) = stale_action
+            && fs.session().private_data_epoch() == Some(epoch)
+            && !inner.page_cache.as_ref().is_some_and(|cache| cache.exposed)
+        {
+            inner.data_epoch = Some(epoch);
+        }
         Ok(accepted.then_some(metadata))
     }
 
@@ -105,6 +123,7 @@ impl VirtioFsInode {
 impl InodeInner {
     /// Commits metadata changes after a local write.
     pub(super) fn commit_local_write(&mut self, committed_size: usize, attr_version: AttrVersion) {
+        self.data_epoch = None;
         let now = RealTimeCoarseClock::get().read_time();
         self.metadata.size = committed_size;
         self.metadata.nr_sectors_allocated = committed_size.div_ceil(512);
@@ -129,6 +148,7 @@ impl InodeInner {
     }
 
     fn expire_attr_snapshot(&mut self, now: Duration) {
+        self.data_epoch = None;
         self.attr_valid_until = now;
         self.no_set_id_until = now;
     }
@@ -201,6 +221,8 @@ impl InodeInner {
 pub(super) enum StaleAttrAction {
     /// Discards the stale reply without changing cached metadata or TTL.
     Discard,
+    /// Discard stale replies; only a fresh reply can certify this private data generation.
+    ValidateData(u64),
     /// Discards stale OPEN attributes or those predating mapped writeback.
     Open,
     /// Merges fields changed by a successful `SETATTR` request.

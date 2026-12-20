@@ -732,11 +732,24 @@ impl<B: Backend> Builder<B> {
             if uses_default_cmdline {
                 prolog.push_str(" loglevel=warn");
             }
+            let vcpus = self.resources.vcpu_config().vcpu_count;
             prolog.push_str(native_timer_args(
-                self.resources.vcpu_config().vcpu_count,
+                vcpus,
                 std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref(),
                 std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref(),
             ));
+            if std::env::var_os("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1") {
+                prolog.push_str(" pvisor_fs_trace=1");
+            }
+            if native_vdso_redirect(
+                vcpus,
+                std::env::var_os("PVISOR_RNGK_VDSO_REDIRECT").as_deref(),
+            ) {
+                prolog.push_str(" pvisor_vdso_redirect=1");
+            }
+            if std::env::var_os("PVISOR_RNGK_SYSCALL_PROFILE").is_some_and(|v| v == "1") {
+                prolog.push_str(" pvisor_syscall_profile=1");
+            }
             if let Some(value) = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_INET") {
                 use std::{fmt::Write as _, net::SocketAddrV4};
                 let invalid = || {
@@ -1484,6 +1497,11 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
     }
 }
 
+fn native_vdso_redirect(vcpus: u8, setting: Option<&std::ffi::OsStr>) -> bool {
+    // Only the uniprocessor gateway can exclude concurrent mapping changes at entry.
+    cfg!(target_arch = "x86_64") && setting.map_or(vcpus == 1, |v| v == "1")
+}
+
 fn native_timer_args(
     vcpus: u8,
     tickless: Option<&std::ffi::OsStr>,
@@ -1581,6 +1599,25 @@ mod contract_tests {
             environment: Default::default(),
             working_directory: "/".into(),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::single_default(1, None, true)]
+    #[case::single_opt_out(1, Some("0"), false)]
+    #[case::single_opt_in(1, Some("1"), true)]
+    #[case::invalid_override(1, Some("invalid"), false)]
+    #[case::smp_default(2, None, false)]
+    #[case::smp_opt_in(4, Some("1"), true)]
+    #[case::smp_opt_out(4, Some("0"), false)]
+    fn rust_native_vdso_redirect(
+        #[case] vcpus: u8,
+        #[case] setting: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            native_vdso_redirect(vcpus, setting.map(std::ffi::OsStr::new)),
+            cfg!(target_arch = "x86_64") && expected
+        );
     }
 
     #[rstest::rstest]

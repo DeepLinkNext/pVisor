@@ -28,6 +28,11 @@ use crate::devices::virtio::passthrough::PermissionSemantics;
 use crate::env::fs::QueueHandoff;
 use crate::vmm::vmm_config::fs::OverlaySource;
 
+const ADAPTIVE_METADATA_FEATURE: u64 = 1 << 9;
+const PRIVATE_DATA_FEATURE: u64 = 1 << 10;
+const METADATA_OPS_FEATURE: u64 = 1 << 11;
+const PASSTHROUGH_FEATURES: u64 =
+    ADAPTIVE_METADATA_FEATURE | PRIVATE_DATA_FEATURE | METADATA_OPS_FEATURE;
 const IMAGE_DIR_EOF_FEATURE: u64 = 1 << 12;
 const IMAGE_BATCH_READ_FEATURE: u64 = 1 << 13;
 const IMAGE_READ_FEATURE: u64 = 1 << 14;
@@ -199,6 +204,35 @@ impl Fs {
         profile: Arc<crate::env::fs::FsProfile>,
     ) -> super::Result<Fs> {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+        if cfg!(target_os = "linux")
+            && profile.rust_native_guest
+            && device_config.shared_dir.is_some()
+            && device_config.overlay.is_none()
+            && device_config.shm_size.is_none()
+            && !device_config.managed
+            && !device_config.read_only
+        {
+            if profile.adaptive_metadata {
+                avail_features |= ADAPTIVE_METADATA_FEATURE;
+            }
+            // A synthetic subtree could shadow names below root.
+            let plain = !device_config
+                .virtual_entries
+                .iter()
+                .any(|v| v.entry.is_dir());
+            if plain && device_config.metadata_ttl.is_zero() {
+                avail_features |= METADATA_OPS_FEATURE;
+            }
+            // Only the caller's private attachment contract excludes outside writers.
+            if plain
+                && !device_config.metadata_ttl.is_zero()
+                && profile.guest_cache
+                && profile.private_data
+                && !profile.host_writeback
+            {
+                avail_features |= PRIVATE_DATA_FEATURE;
+            }
+        }
         if cfg!(target_os = "macos")
             && device_config.fs_id == "/dev/root"
             && device_config.shared_dir.is_some()
@@ -345,6 +379,7 @@ impl Fs {
             | !(super::super::FS_IRQ_READ_ACK
                 | HANDOFF_FEATURES
                 | SMP_INLINE_FEATURES
+                | PASSTHROUGH_FEATURES
                 | NEGATIVE_ENTRY_FEATURE
                 | CHECK_MOUNTPOINT_FEATURE
                 | IMAGE_DIR_EOF_FEATURE
@@ -358,14 +393,14 @@ impl Fs {
 
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
         self.shm_region = Some(shm_region);
-        self.avail_features &= !HANDOFF_FEATURES;
+        self.avail_features &= !(HANDOFF_FEATURES | PASSTHROUGH_FEATURES);
     }
     pub(crate) fn set_managed(&mut self, managed: bool) {
         if let Some(cfg) = self.passthrough_cfg.as_mut() {
             cfg.managed = managed;
         }
         if managed {
-            self.avail_features &= !HANDOFF_FEATURES;
+            self.avail_features &= !(HANDOFF_FEATURES | PASSTHROUGH_FEATURES);
         }
     }
 
@@ -652,6 +687,7 @@ impl VirtioDevice for Fs {
             shm_region: self.shm_region.clone(),
             overlay_role,
             check_mountpoint: self.acked_features & CHECK_MOUNTPOINT_FEATURE != 0,
+            metadata_ops: self.acked_features & self.avail_features & METADATA_OPS_FEATURE != 0,
             negative_entry_ttl: if self.acked_features & NEGATIVE_ENTRY_FEATURE != 0 {
                 self.passthrough_cfg
                     .as_ref()
@@ -718,6 +754,53 @@ impl VirtioDevice for Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::live(true, false, true, true, ADAPTIVE_METADATA_FEATURE)]
+    #[case::private(true, true, true, true, ADAPTIVE_METADATA_FEATURE | PRIVATE_DATA_FEATURE)]
+    #[case::private_without_routing(true, true, false, true, PRIVATE_DATA_FEATURE)]
+    #[case::cache_disabled(true, true, true, false, ADAPTIVE_METADATA_FEATURE)]
+    #[case::linux_firmware(false, true, true, true, 0)]
+    fn routing_and_private_data_offers(
+        #[case] native: bool,
+        #[case] private: bool,
+        #[case] adaptive: bool,
+        #[case] cache: bool,
+        #[case] expected: u64,
+    ) {
+        use crate::env::fs;
+        let profile = fs::FsProfile::parse_for_guest(native, |key| {
+            let enabled = match key {
+                fs::ADAPTIVE_METADATA => adaptive,
+                fs::GUEST_CACHE => cache,
+                _ => return None,
+            };
+            Some(if enabled { "1" } else { "0" }.into())
+        })
+        .unwrap();
+        let mut device = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "share".into(),
+                semantics: PermissionSemantics::LinuxComplete,
+                shared_dir: Some("/shared".into()),
+                shm_size: None,
+                read_only: false,
+                managed: false,
+                keep_file_pages: false,
+                metadata_ttl: Duration::from_millis(u64::from(private)),
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        let mask = ADAPTIVE_METADATA_FEATURE | PRIVATE_DATA_FEATURE;
+        assert_eq!(device.avail_features() & mask, expected);
+        device.restore_transport(4, !mask).unwrap();
+        assert_eq!(device.avail_features() & mask, 0);
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[rstest::rstest]

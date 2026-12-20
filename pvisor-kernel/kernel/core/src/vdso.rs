@@ -32,10 +32,141 @@ use crate::{
 
 const CLOCK_TAI: usize = 11;
 const VDSO_BASES: usize = CLOCK_TAI + 1;
+// Both bundled Linux vDSOs read CLOCK_MONOTONIC_RAW from vdso_data[1].
+const RAW_OFFSET: usize = size_of::<VdsoData>();
+const_assert!(RAW_OFFSET == 0xf0);
 const DEFAULT_CLOCK_MODE: VdsoClockMode = VdsoClockMode::Tsc;
 
 static START_SECS_COUNT: Once<u64> = Once::new();
 static VDSO: Once<Arc<Vdso>> = Once::new();
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod redirect {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{
+        prelude::Context,
+        vm::{
+            perms::VmPerms,
+            vmar::{Vmar, VmarMapOffset},
+        },
+    };
+
+    pub(crate) const OFFSET: usize = 0xf30;
+    pub(crate) const TIME_ENTRY: usize = 40;
+    const_assert!(PAGE_SIZE + OFFSET == 0x1f30);
+    const CODE: &[u8] = include_bytes!(concat!(env!("VDSO_LIBRARY_DIR"), "/redirect.bin"));
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    // RIP-relative displacements in vdso/redirect_x86.rs.
+    const_assert!(PREBUILT_VDSO_LIB.len() <= OFFSET);
+    const_assert!(OFFSET + CODE.len() <= VDSO_VMO_LAYOUT.text_segment_size);
+    const_assert!(VDSO_VMO_LAYOUT.text_segment_offset + OFFSET == 0x4f30);
+    const_assert!(VDSO_VMO_LAYOUT.data_offset + core::mem::offset_of!(VdsoData, seq) == 0x80);
+    const_assert!(
+        VDSO_VMO_LAYOUT.data_offset + core::mem::offset_of!(VdsoData, last_cycles) == 0x88
+    );
+    const_assert!(VDSO_VMO_LAYOUT.data_offset + core::mem::offset_of!(VdsoData, basetime) == 0xa0);
+    const_assert!(VDSO_VMO_LAYOUT.data_offset + 2 * RAW_OFFSET <= 0x300);
+
+    pub(super) fn install(vmo: &Vmo, data: &VdsoData) {
+        if !ostd::boot::boot_info()
+            .kernel_cmdline
+            .split_ascii_whitespace()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "pvisor_vdso_redirect=1")
+        {
+            return;
+        }
+        // The time continuation uses SAHF in long mode to restore user flags.
+        if !ostd::arch::cpu::cpuid::cpuid(0x8000_0001, 0).is_some_and(|leaf| leaf.ecx & 1 != 0) {
+            return;
+        }
+        let start = START_TIME
+            .get()
+            .unwrap()
+            .duration_since(&SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let factors = [
+            u64::from(data.mult),
+            1_000_000_000u64 << data.shift,
+            u64::from(start.subsec_nanos()) << data.shift,
+        ];
+        for (offset, bytes) in [(0x300, factors.as_bytes()), (0x4f30, CODE)] {
+            vmo.write(offset, &mut VmReader::from(bytes).to_fallible())
+                .unwrap();
+        }
+        ENABLED.store(true, Ordering::Release);
+        ostd::arch::trap::enable_syscall_gateway();
+    }
+
+    #[inline]
+    pub(crate) fn enabled() -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod)]
+    pub(crate) struct Identity {
+        pub(crate) pid: u32,
+        pub(crate) tid: u32,
+        pub(crate) uid: u32,
+        pub(crate) euid: u32,
+        pub(crate) gid: u32,
+        pub(crate) egid: u32,
+    }
+
+    // Never recycle a published record: a signal may interrupt a continuation,
+    // change credentials, and then resume the old query.
+    pub(crate) struct IdentityPage {
+        frame: UFrame,
+        next: AtomicUsize,
+    }
+
+    impl IdentityPage {
+        /// Called only while constructing a new, not yet runnable address space.
+        pub(crate) fn map(vmar: &Vmar, text: usize) -> Option<Self> {
+            let base = text - PAGE_SIZE;
+            // Replace the reserved gap at exec, or the inherited page at fork.
+            // Even allocation failure must not leave a live parent page mapped.
+            vmar.remove_mapping(base..text);
+            let vmo = VmoOptions::new(PAGE_SIZE).alloc().ok()?;
+            let (frame, _) = vmo.try_commit_page(0, VmoMapMode::SharedWrite).ok()?;
+            vmar.new_map(PAGE_SIZE, VmPerms::READ)
+                .may_perms(VmPerms::MAY_READ)
+                .offset(VmarMapOffset::FixedNoReplace(base))
+                .vmo(vmo)
+                .build()
+                .ok()?;
+            Some(Self {
+                frame: frame.into(),
+                next: AtomicUsize::new(0),
+            })
+        }
+
+        pub(crate) fn publish(&self, ctx: &Context) -> Option<usize> {
+            let len = size_of::<Identity>();
+            let offset = self
+                .next
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |pos| {
+                    (pos + len <= PAGE_SIZE).then_some(pos + len)
+                })
+                .ok()?;
+            let credentials = ctx.posix_thread.credentials();
+            let ids = Identity {
+                pid: ctx.process.pid(),
+                tid: ctx.posix_thread.tid(),
+                uid: credentials.ruid().into(),
+                euid: credentials.euid().into(),
+                gid: credentials.rgid().into(),
+                egid: credentials.egid().into(),
+            };
+            self.frame.write_val(offset, &ids).ok()?;
+            Some(offset)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum VdsoClockMode {
@@ -237,10 +368,12 @@ impl Vdso {
             let vmo_options = VmoOptions::new(VDSO_VMO_LAYOUT.size);
             let vdso_vmo = vmo_options.alloc().unwrap();
             // Write vDSO data to vDSO VMO.
-            let mut reader = VmReader::from(vdso_data.as_bytes()).to_fallible();
-            vdso_vmo
-                .write(VDSO_VMO_LAYOUT.data_offset, &mut reader)
-                .unwrap();
+            for offset in [0, RAW_OFFSET] {
+                let mut reader = VmReader::from(vdso_data.as_bytes()).to_fallible();
+                vdso_vmo
+                    .write(VDSO_VMO_LAYOUT.data_offset + offset, &mut reader)
+                    .unwrap();
+            }
 
             // Write vDSO library to vDSO VMO.
             let mut reader = VmReader::from(
@@ -252,6 +385,8 @@ impl Vdso {
             vdso_vmo
                 .write(VDSO_VMO_LAYOUT.text_segment_offset, &mut reader)
                 .unwrap();
+            #[cfg(target_arch = "x86_64")]
+            redirect::install(&vdso_vmo, &vdso_data);
 
             let (data_frame, _) = vdso_vmo
                 .try_commit_page(0, VmoMapMode::SharedWrite)
@@ -275,9 +410,14 @@ impl Vdso {
         // Update begins.
         self.begin_update_data_frame(&mut data);
 
-        self.data_frame
-            .write_val(vdso_data_field_offset!(last_cycles), &instant_cycles)
-            .unwrap();
+        for offset in [0, RAW_OFFSET] {
+            self.data_frame
+                .write_val(
+                    offset + vdso_data_field_offset!(last_cycles),
+                    &instant_cycles,
+                )
+                .unwrap();
+        }
         for clock_id in HIGH_RES_CLOCK_IDS {
             self.update_data_frame_instant(clock_id, &mut data);
         }
@@ -293,20 +433,22 @@ impl Vdso {
         debug_assert!(data.seq.is_multiple_of(2));
 
         data.seq = data.seq.wrapping_add(1);
-        self.data_frame
-            .write_once(vdso_data_field_offset!(seq), &data.seq)
-            .unwrap();
+        self.write_sequences(data.seq);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     }
 
     /// Updates the requisite fields of the vDSO data in the frame.
     fn update_data_frame_instant(&self, clockid: ClockId, data: &mut VdsoData) {
         let clock_index = clockid as usize;
 
+        let offset = if clockid == ClockId::CLOCK_MONOTONIC_RAW {
+            RAW_OFFSET
+        } else {
+            0
+        };
         let secs_offset =
-            vdso_data_field_offset!(basetime) + clock_index * size_of::<VdsoInstant>();
-        let nanos_info_offset = vdso_data_field_offset!(basetime)
-            + core::mem::offset_of!(VdsoInstant, nanos_info)
-            + clock_index * size_of::<VdsoInstant>();
+            offset + vdso_data_field_offset!(basetime) + clock_index * size_of::<VdsoInstant>();
+        let nanos_info_offset = secs_offset + core::mem::offset_of!(VdsoInstant, nanos_info);
         self.data_frame
             .write_val(secs_offset, &data.basetime[clock_index].secs)
             .unwrap();
@@ -319,11 +461,16 @@ impl Vdso {
         debug_assert!(!data.seq.is_multiple_of(2));
 
         data.seq = data.seq.wrapping_add(1);
-        // FIXME: To synchronize with the vDSO library, this needs to be an atomic write with the
-        // Release memory order.
-        self.data_frame
-            .write_once(vdso_data_field_offset!(seq), &data.seq)
-            .unwrap();
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        self.write_sequences(data.seq);
+    }
+
+    fn write_sequences(&self, seq: u32) {
+        for offset in [0, RAW_OFFSET] {
+            self.data_frame
+                .write_once(offset + vdso_data_field_offset!(seq), &seq)
+                .unwrap();
+        }
     }
 }
 
@@ -431,6 +578,6 @@ const_assert!(VDSO_VMO_LAYOUT.size.is_multiple_of(PAGE_SIZE));
 // `VDSO_VMO_LAYOUT.data_segment_offset <= VDSO_VMO_LAYOUT.data_offset` should also hold, but we
 // skipped that assertion due to the broken `clippy::absurd_extreme_comparisons` lint.
 const_assert!(
-    VDSO_VMO_LAYOUT.data_offset + size_of::<VdsoData>()
+    VDSO_VMO_LAYOUT.data_offset + RAW_OFFSET + size_of::<VdsoData>()
         <= VDSO_VMO_LAYOUT.data_segment_offset + VDSO_VMO_LAYOUT.data_segment_size
 );

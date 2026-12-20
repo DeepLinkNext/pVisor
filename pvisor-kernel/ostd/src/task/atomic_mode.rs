@@ -35,6 +35,13 @@ use core::sync::atomic::Ordering;
 #[track_caller]
 #[inline]
 pub fn might_sleep() {
+    check_might_sleep();
+}
+
+/// Returns the local IRQ state observed during the check.
+#[track_caller]
+#[inline]
+pub(crate) fn check_might_sleep() -> bool {
     let preempt_count = super::preempt::cpu_local::get_guard_count();
     let is_local_irq_enabled = crate::arch::irq::is_local_enabled();
     if (preempt_count != 0 || !is_local_irq_enabled)
@@ -42,6 +49,7 @@ pub fn might_sleep() {
     {
         atomic_sleep_violation(preempt_count, is_local_irq_enabled);
     }
+    is_local_irq_enabled
 }
 
 #[cold]

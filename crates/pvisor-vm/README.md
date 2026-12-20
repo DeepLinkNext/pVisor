@@ -16,6 +16,38 @@ Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rus
 也不在构建时选择内核。独立 Cargo 构建若未嵌入该载荷，选择实验内核会明确报错，
 不下载、不编译、不回退到 Linux。实验内核不接受 `set_firmware_path`。
 
+全新 Rust native VM 可在宿主设置 `PVISOR_RNGK_SYSCALL_PROFILE=1`，
+由 guest root 读取 `/proc/rngk_syscalls`。这是全机累计分发次数，不是耗时或单进程统计。
+默认关闭；[计数口径和验证方法](../../pvisor-kernel/README.md#syscall-counts)。
+
+x86-64 单 vCPU Rust native guest 默认启用
+[实验性 vDSO 短路](../../pvisor-kernel/README.md#experimental-x86-64-vdso-redirection)，
+设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 可关闭。多 vCPU 默认关闭，显式设置
+`PVISOR_RNGK_VDSO_REDIRECT=1` 仅开启完整内核入口后的重定向，不启用无栈入口。
+开启后内核为每个地址空间映射一个用户只读身份页，支持 `getpid`、`gettid`、
+`getuid`、`geteuid`、`getgid`、`getegid` 和 `time(NULL)` 的短路，不改变 glibc
+或应用二进制。原始 syscall 仍进入内核；这不是用户态零陷入接口。
+
+`PVISOR_RNGK_FS_TRACE=1` 单独启用[根文件系统追踪](../../pvisor-kernel/README.md#root-filesystem-trace)。
+正常退出时宿主在 stderr 输出 `rngk-fs-trace` 记录，按 FUSE unique 与同一台 VM 的
+guest 记录关联。仅用于诊断，不用于计时。默认不分配追踪缓冲。
+
+Linux Rust native 普通可写、非托管、零 TTL 的直通挂载在没有共享内存窗口及虚拟
+子目录时提供 virtio-fs 设备位 11。协商后，非根目录的独占创建可由宿主原子判断
+名称不存在；`UNLINK_NLINK` 合并删除与链接数查询。旧 guest 和未协商的设备仍使用
+标准 FUSE 请求。此能力不适用于 OverlayFS、WAL 或普通 Linux 固件。
+
+Linux Rust native 可写直通挂载另有两个独立的设备能力：
+
+- `PVISOR_VM_FS_ADAPTIVE_METADATA=1` 开启按路径局部性和队列忙闲程度选择
+  `LOOKUP` 队列（位 9，默认关闭）。不改变 `GETATTR`、数据读写或屏障的路由。
+- 位 10 允许已通过 `filesystem_with_metadata_ttl` 声明独占、非零 TTL 的目录
+  在无数据变更时复用已验证的文件内容和 EOF。它不延长名称或权限的 TTL。
+  `PVISOR_VM_FS_PRIVATE_DATA=0` 可关闭此能力。开关不能把普通共享目录变成独占目录；
+  有外部写入者时必须使用普通 `filesystem`，不能为加速而设置非零 TTL。
+
+适用条件、失效范围和验证方法见 [RNGK 文件系统传输](../../pvisor-kernel/README.md#filesystem-transport)。
+
 实验 profile 只支持全新 VM。Linux x86_64/KVM 支持 1–64 vCPU，内存下限为
 16 MiB 与每 vCPU 1.5 MiB（向上取整）中的较大值；实际工作负载可能需要更多。
 Linux aarch64/KVM 和 macOS aarch64/HVF 仍限于单 vCPU、至少 256 MiB。两种架构都

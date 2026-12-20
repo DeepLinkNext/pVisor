@@ -23,6 +23,9 @@ use crate::{cpu::LinuxAbi, prelude::*};
 #[cfg_attr(target_arch = "aarch64", path = "arch/arm.rs")]
 mod arch;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod redirect;
+
 mod accept;
 mod access;
 mod alarm;
@@ -52,6 +55,7 @@ mod fallocate;
 mod fcntl;
 mod flock;
 mod fork;
+pub(crate) mod fs_trace;
 mod fsconfig;
 mod fsmount;
 mod fsopen;
@@ -116,6 +120,7 @@ mod prctl;
 mod pread64;
 mod preadv;
 mod prlimit64;
+pub(crate) mod profile;
 mod pselect6;
 mod ptrace;
 mod pwrite64;
@@ -324,40 +329,47 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
             pub(crate) const $name: u64 = $num;
         )*
 
-        // Then, define the dispatcher function
         pub(crate) fn syscall_dispatch(
             ctx: &crate::context::Context,
             user_ctx: &mut ostd::arch::cpu::context::UserContext,
-        ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
+        ) -> $crate::syscall::SyscallReturn {
             use $crate::cpu::LinuxAbi;
 
             let syscall_number = user_ctx.syscall_num() as u64;
+            $crate::syscall::profile::record(syscall_number);
             if ostd::log_enabled!(ostd::log::Level::Info) {
                 log_syscall_entry(syscall_number, ctx);
             }
-            match syscall_number {
+            #[cfg(target_arch = "x86_64")]
+            if $crate::vdso::redirect::enabled()
+                && $crate::syscall::redirect::try_redirect(syscall_number, ctx, user_ctx)
+            {
+                return $crate::syscall::SyscallReturn::NoReturn;
+            }
+            let result = match syscall_number {
                 $(
                     $num => {
                         let _args = user_ctx.syscall_args();
                         $crate::syscall::dispatch_fn_inner!(_args, ctx, user_ctx, $handler $args)
-                    }
+                    },
                 )*
-                _ => {
-                    ostd::warn!("Unimplemented syscall number: {}", syscall_number);
-                    $crate::return_errno_with_message!(
-                        $crate::error::Errno::ENOSYS,
-                        "Syscall was unimplemented"
-                    );
-                }
+                _ => return $crate::syscall::unsupported_syscall(syscall_number),
+            };
+            $crate::syscall::SyscallReturn::from_result(result)
+        }
+
+        pub(super) fn syscall_name(number: u64) -> Option<&'static str> {
+            match number {
+                $($num => Some(stringify!($name)),)*
+                _ => None,
             }
         }
 
         #[cold]
         #[inline(never)]
         fn log_syscall_entry(number: u64, ctx: &crate::context::Context) {
-            let name = match number {
-                $($num => stringify!($name),)*
-                _ => return,
+            let Some(name) = syscall_name(number) else {
+                return;
             };
             ostd::info!(
                 "[pid={}][tid={}][id={}][{}]",
@@ -381,6 +393,39 @@ enum SyscallReturn {
     NoReturn,
 }
 
+impl SyscallReturn {
+    // Keep the diagnostic payload inside the dispatcher. Only the register
+    // update (or NoReturn for a restored context) crosses the call boundary.
+    #[inline(always)]
+    fn from_result(result: Result<Self>) -> Self {
+        match result {
+            Ok(ret) => ret,
+            Err(err) => {
+                if ostd::log_enabled!(ostd::log::Level::Debug) {
+                    log_syscall_error(&err);
+                }
+                Self::Return(-(err.error() as i32) as isize)
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_syscall(number: u64) -> SyscallReturn {
+    ostd::warn!("Unimplemented syscall number: {}", number);
+    SyscallReturn::from_result(Err(Error::with_message(
+        Errno::ENOSYS,
+        "Syscall was unimplemented",
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn log_syscall_error(err: &Error) {
+    debug!("syscall return error: {:?}", err);
+}
+
 // libc probes rseq on thread startup and falls back when registration is unavailable.
 fn sys_rseq(_ctx: &Context) -> Result<SyscallReturn> {
     return_errno_with_message!(Errno::ENOSYS, "restartable sequences are unavailable");
@@ -389,18 +434,14 @@ fn sys_rseq(_ctx: &Context) -> Result<SyscallReturn> {
 // Single caller on the per-syscall path.
 #[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
-    let syscall_return = arch::syscall_dispatch(ctx, user_ctx);
-
-    match syscall_return {
-        Ok(return_value) => {
-            if let SyscallReturn::Return(return_value) = return_value {
-                user_ctx.set_syscall_ret(return_value as usize);
-            }
-        }
-        Err(err) => {
-            debug!("syscall return error: {:?}", err);
-            let errno = err.error() as i32;
-            user_ctx.set_syscall_ret((-errno) as usize)
-        }
+    let trace = fs_trace::enabled();
+    if trace {
+        fs_trace::enter(ctx.posix_thread.tid(), user_ctx.syscall_num() as u64);
+    }
+    if let SyscallReturn::Return(value) = arch::syscall_dispatch(ctx, user_ctx) {
+        user_ctx.set_syscall_ret(value as usize);
+    }
+    if trace {
+        fs_trace::leave(ctx.posix_thread.tid());
     }
 }

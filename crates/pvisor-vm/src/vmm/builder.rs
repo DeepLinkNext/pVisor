@@ -2453,7 +2453,9 @@ fn attach_fs_devices(
         #[cfg(target_os = "macos")]
         fs.lock().unwrap().set_map_sender(map_sender.clone());
 
-        if std::env::var("PVISOR_FS_PROFILE").as_deref() == Ok("1") {
+        if std::env::var("PVISOR_FS_PROFILE").as_deref() == Ok("1")
+            || (profile.trace_root && config.fs_id == "/dev/root")
+        {
             let filesystem = fs.clone();
             vmm.exit_observers.push(Arc::new(Mutex::new(move || {
                 // stop() uses _exit, so it never drops live filesystem

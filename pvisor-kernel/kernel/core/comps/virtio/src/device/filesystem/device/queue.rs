@@ -7,7 +7,10 @@
 //! IRQ-disabled queue lock.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::mem;
+use core::{
+    mem,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use aster_fuse::{FuseError, FuseOpcode};
 use aster_softirq::{BottomHalfDisabled, Taskless};
@@ -79,6 +82,7 @@ impl Burst {
 
 /// A virtio-fs request queue and its in-flight request state.
 pub(super) struct FsRequestQueue {
+    last_parent: AtomicU64,
     inner: SpinLock<FsRequestQueueInner, LocalIrqDisabled>,
     taskless: Once<Arc<Taskless>>,
     mode: SubmitMode,
@@ -152,6 +156,7 @@ impl FsRequestQueue {
     /// Creates a request queue backed by a virtqueue.
     pub(super) fn new(queue: VirtQueue, mode: SubmitMode) -> Arc<Self> {
         Arc::new(Self {
+            last_parent: AtomicU64::new(0),
             inner: SpinLock::new(FsRequestQueueInner {
                 queue,
                 admission: DescriptorWaiters::default(),
@@ -191,6 +196,22 @@ impl FsRequestQueue {
                 queue.inner.lock().spare_completions = completions;
             })
         });
+    }
+
+    /// Collisions between threads sharing a lane affect only the routing hint.
+    pub(super) fn same_parent(&self, parent: u64) -> bool {
+        if self.last_parent.load(Ordering::Relaxed) == parent {
+            return true;
+        }
+        self.last_parent.store(parent, Ordering::Relaxed);
+        false
+    }
+
+    /// A routing hint only; descriptor admission still runs under the queue lock.
+    pub(super) fn idle(&self) -> bool {
+        self.inner.try_lock().is_some_and(|inner| {
+            inner.in_flight_requests.is_empty() && inner.admission.pending.is_empty()
+        })
     }
 
     /// Submits a FUSE request to the virtqueue.
@@ -354,6 +375,7 @@ impl FsRequestQueue {
             has_freed_descs = true;
             let reply_len = len as usize;
             let request = inner.in_flight_requests.remove(token as usize).unwrap();
+            request.waiter().trace(super::RequestEvent::Interrupt);
             inner
                 .pending_completions
                 .push(CompletedFuseRequest { request, reply_len });

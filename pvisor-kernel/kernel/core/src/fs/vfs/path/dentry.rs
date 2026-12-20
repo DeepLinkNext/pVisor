@@ -406,6 +406,13 @@ impl DirDentry<'_> {
         Ok(self.publish_child(name, inode, children))
     }
 
+    pub(super) fn has_positive_child(&self, name: &str) -> bool {
+        matches!(
+            self.children.read().find(name),
+            Some(CachedDentry::Positive { .. })
+        )
+    }
+
     pub(super) fn try_atomic_create_child<T>(
         &self,
         name: &str,
@@ -679,10 +686,17 @@ impl DirDentry<'_> {
         }
 
         let dir_inode = self.inode();
-        let child_dentry = self.remove_child(name, |dir_inode, child| dir_inode.unlink(child))?;
+        let mut observed = None;
+        let child_dentry = self.remove_child(name, |dir_inode, child| {
+            observed = dir_inode.unlink_observed(child)?;
+            Ok(())
+        })?;
         let child_inode = child_dentry.inode();
 
-        let nlinks = child_inode.metadata()?.nr_hard_links;
+        let nlinks = match observed {
+            Some(count) => count,
+            None => child_inode.metadata()?.nr_hard_links,
+        };
         fs::vfs::notify::on_link_count(child_inode);
         if nlinks == 0 {
             // FIXME: `DELETE_SELF` should be generated after closing the last FD.

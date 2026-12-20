@@ -145,4 +145,5 @@ pub enum FuseOpcode {
     WalRead = 0x5056_0003,
     WalAppend = 0x5056_0004,
     ReadImageBatch = 0x5056_0005,
+    UnlinkNlink = 0x5056_0006,
 }

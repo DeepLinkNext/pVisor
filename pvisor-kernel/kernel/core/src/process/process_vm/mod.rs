@@ -286,6 +286,8 @@ pub(super) fn activate_vmar<'a>(
     // Disable preemption because `thread_local::vmar()` will be borrowed during a context switch.
     let old_vmar = {
         let _preempt_guard = disable_preempt();
+        #[cfg(target_arch = "x86_64")]
+        ctx.thread_local.identity_offset.set(None);
         let old_vmar = ctx
             .thread_local
             .vmar()

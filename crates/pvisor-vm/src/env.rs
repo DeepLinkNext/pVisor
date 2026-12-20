@@ -12,6 +12,8 @@ pub(crate) mod fs {
     pub(crate) const INLINE_METADATA: &str = "PVISOR_VM_FS_INLINE_METADATA";
     pub(crate) const IRQ_READ_ACK: &str = "PVISOR_VM_FS_IRQ_READ_ACK";
     pub(crate) const QUEUE_HANDOFF: &str = "PVISOR_VM_FS_QUEUE_HANDOFF";
+    pub(crate) const ADAPTIVE_METADATA: &str = "PVISOR_VM_FS_ADAPTIVE_METADATA";
+    pub(crate) const PRIVATE_DATA: &str = "PVISOR_VM_FS_PRIVATE_DATA";
     pub(crate) const RNGK_READINDEX: &str = "PVISOR_VM_FS_RNGK_READINDEX";
     pub(crate) const IMAGE_BATCH_READ: &str = "PVISOR_VM_FS_IMAGE_BATCH_READ";
     pub(crate) const IMAGE_DIR_EOF: &str = "PVISOR_VM_FS_IMAGE_DIR_EOF";
@@ -60,10 +62,13 @@ pub(crate) mod fs {
     /// until overlay construction; other backends do not consume that setting.
     pub(crate) struct FsProfile {
         pub(crate) rust_native_guest: bool,
+        pub(crate) trace_root: bool,
         pub(crate) workers: usize,
         pub(crate) inline_metadata: bool,
         pub(crate) irq_read_ack: bool,
         pub(crate) queue_handoff: QueueHandoff,
+        pub(crate) adaptive_metadata: bool,
+        pub(crate) private_data: bool,
         pub(crate) rngk_readindex: bool,
         pub(crate) image_batch_read: bool,
         pub(crate) image_dir_eof: bool,
@@ -124,10 +129,18 @@ pub(crate) mod fs {
             )?;
             Ok(Self {
                 rust_native_guest,
+                trace_root: rust_native_guest
+                    && get("PVISOR_RNGK_FS_TRACE").is_some_and(|v| v == "1"),
                 workers,
                 inline_metadata: boolean(get(INLINE_METADATA).as_deref(), INLINE_METADATA, true)?,
                 irq_read_ack: boolean(get(IRQ_READ_ACK).as_deref(), IRQ_READ_ACK, true)?,
                 queue_handoff: QueueHandoff::parse(get(QUEUE_HANDOFF).as_deref())?,
+                adaptive_metadata: boolean(
+                    get(ADAPTIVE_METADATA).as_deref(),
+                    ADAPTIVE_METADATA,
+                    false,
+                )?,
+                private_data: boolean(get(PRIVATE_DATA).as_deref(), PRIVATE_DATA, true)?,
                 rngk_readindex: boolean(get(RNGK_READINDEX).as_deref(), RNGK_READINDEX, true)?,
                 image_batch_read: boolean(
                     get(IMAGE_BATCH_READ).as_deref(),

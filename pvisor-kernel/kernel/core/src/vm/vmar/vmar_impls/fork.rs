@@ -20,12 +20,18 @@ impl Vmar {
         let heap_guard = vmar.process_vm.heap().lock();
 
         let new_vmar = VmarHandle::new(ProcessVm::fork_from(&vmar.process_vm, &heap_guard));
+        #[cfg(target_arch = "x86_64")]
+        let redirect_text;
 
         {
             // Keep parent faults from copying a frame while a sibling CPU can
             // still write it through a stale writable TLB entry.
             let inner = vmar.inner.write();
             let mut new_inner = new_vmar.inner.write();
+            #[cfg(target_arch = "x86_64")]
+            {
+                redirect_text = vmar.vdso_redirect_text();
+            }
 
             let mut rss_delta = RssDelta::new(&new_vmar);
             let mut remaining = inner.vm_mappings.len();
@@ -68,6 +74,10 @@ impl Vmar {
             }
         }
 
+        #[cfg(target_arch = "x86_64")]
+        if let Some(text) = redirect_text {
+            new_vmar.register_vdso_redirect(text);
+        }
         new_vmar
     }
 }

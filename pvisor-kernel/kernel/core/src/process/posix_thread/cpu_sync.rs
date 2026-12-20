@@ -155,6 +155,11 @@ impl<R: UserReg> CpuSync<R> {
 
     // ---- Lifecycle callbacks ----
 
+    #[inline]
+    pub(super) fn is_on_cpu(&self) -> bool {
+        self.location.get() == CanonicalValueLocation::OnCpu
+    }
+
     /// Scheduler hook: this task is about to be switched off the CPU.
     ///
     /// This hook method ensures that

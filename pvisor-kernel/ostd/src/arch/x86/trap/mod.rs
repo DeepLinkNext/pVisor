@@ -19,6 +19,7 @@
 pub(super) mod gdt;
 pub(super) mod idt;
 pub(super) mod syscall;
+pub use syscall::enable_syscall_gateway;
 
 use super::cpu::context::GeneralRegs;
 use crate::{
@@ -147,6 +148,7 @@ pub(super) struct RawUserContext {
     pub(super) rflags: usize,
     pub(super) trap_num: usize,
     pub(super) error_code: usize,
+    pub(super) gateway: syscall::Gateway,
 }
 
 /// Handle traps (only from kernel).

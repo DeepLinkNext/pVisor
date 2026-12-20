@@ -107,22 +107,25 @@ pub(crate) fn begin_user(
     task: &Task,
     irq: &DisabledLocalIrqGuard,
 ) -> impl FnOnce(ostd::user::UserRunEnd) {
-    // Resume a virtual timer that woke early in kernel mode.
     if ARM_ON_USER_RETURN.load() {
-        publish(task, irq);
-        rearm(task, irq, false);
+        resume_user_timer(task, irq);
     }
-    #[cfg(target_arch = "x86_64")]
-    let start = timer::sample_cpu_runtime(irq);
     #[cfg(target_arch = "aarch64")]
     let start = timer::read_cpu_runtime_ns(irq);
     move |_end| {
         #[cfg(target_arch = "x86_64")]
-        if let Some(sample) = start {
-            if let Some(cycles) = sample.elapsed_cycles(_end, irq) {
+        if let Some(sample) = &_end.start {
+            let redirected = _end.redirect_cycles;
+            if let Some(cycles) = sample.elapsed_cycles(&_end, irq) {
                 USER_CYCLES.add_assign(cycles);
             } else {
-                account_interrupted_run(sample, irq);
+                // Keep the full sample out of the slow-path calling convention.
+                account_interrupted_run(
+                    sample
+                        .nanos()
+                        .saturating_add(sample.cycles_to_nanos(redirected)),
+                    irq,
+                );
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -136,12 +139,20 @@ pub(crate) fn begin_user(
     }
 }
 
+// Resume a virtual timer that woke early in kernel mode.
+#[cold]
+#[inline(never)]
+fn resume_user_timer(task: &Task, irq: &DisabledLocalIrqGuard) {
+    publish(task, irq);
+    rearm(task, irq, false);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
-fn account_interrupted_run(sample: timer::RuntimeSample, irq: &DisabledLocalIrqGuard) {
+fn account_interrupted_run(start_ns: u64, irq: &DisabledLocalIrqGuard) {
     let now = timer::read_cpu_runtime_ns(irq).unwrap();
-    USER_NS.add_assign(now.saturating_sub(sample.nanos()));
+    USER_NS.add_assign(now.saturating_sub(start_ns));
 }
 
 pub(crate) fn switch_in(task: &Task) {

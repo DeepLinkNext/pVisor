@@ -34,32 +34,29 @@ syscall_return: # (regs: &mut RawUserContext) -> u64
     mov gs:4, rsp           # store kernel rsp -> TSS.sp0
     # Keep the stack copy for interrupts. SYSCALL can load the context
     # directly from the unused ring-2 stack slot, without chasing sp0.
-    mov gs:20, rdi          # RawUserContext -> TSS.sp2
-    mov rsp, rdi            # set rsp -> UserContext
+    lea rax, [rdi + 19*8]
+    mov gs:20, rax          # TSS.sp2 points just past trap_num
+    lea rsp, [rdi + 16*8]   # saved RIP; also the IRET frame base
 
     # restore user gsbase
     swapgs
 
-    pop rax
-    pop rbx
-    pop rcx
-    pop rdx
-    pop rsi
-    pop rdi
-    pop rbp
-    pop r8                  # skip rsp
-    pop r8
-    pop r9
-    pop r10
-    pop r11
-    pop r12
-    pop r13
-    pop r14
-    pop r15
-    # rip
-    # rflags
-    # trap_num
-    # error_code
+    # Load SYSRET inputs first, without walking RSP through the register file.
+    mov rcx, [rsp - 14*8]
+    mov r11, [rsp - 5*8]
+    mov rax, [rsp - 16*8]
+    mov rbx, [rsp - 15*8]
+    mov rdx, [rsp - 13*8]
+    mov rsi, [rsp - 12*8]
+    mov rdi, [rsp - 11*8]
+    mov rbp, [rsp - 10*8]
+    mov r8,  [rsp - 8*8]
+    mov r9,  [rsp - 7*8]
+    mov r10, [rsp - 6*8]
+    mov r12, [rsp - 4*8]
+    mov r13, [rsp - 3*8]
+    mov r14, [rsp - 2*8]
+    mov r15, [rsp - 1*8]
 
     # Determine whether to use sysret or iret.
     # If returning to user space with a clean context,
@@ -101,8 +98,9 @@ _syscall_sysret:
     # - load rip <- rcx
     sysretq
 
-.global syscall_entry
-syscall_entry:
+.p2align 5
+.global gateway_entry
+gateway_entry:
     # syscall instruction do:
     # - load cs
     # - store rflags -> r11
@@ -112,9 +110,96 @@ syscall_entry:
 
     swapgs                  # swap in kernel gs
     mov gs:12, rsp          # store user rsp -> scratch at TSS.sp1
-    mov rsp, gs:20          # load rsp <- UserContext
-    add rsp, 19*8           # rsp -> error code of UserContext
+    mov rsp, gs:20          # rsp -> error code of UserContext
 
+    # Gateway follows error_code. Never touch user memory or build a frame.
+    cmp qword ptr [rsp + {SELECTORS}], 0
+    je .Lfull
+    cmp rax, 255
+    ja .Lfull
+    # A full entry overwrites these scratch slots. Keep the selector in
+    # R8 across both RDTSCs, independent of the timestamp dependency chain.
+    mov [rsp - 4*8], rax
+    mov [rsp - 3*8], rdx
+    mov [rsp - 2*8], r8
+    movzx r8d, al
+    cmp qword ptr [rsp + {VERSION_PTR}], 0
+    je .Lcheck
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [rsp - 8], rax
+.Lcheck:
+    mov rdx, [rsp + {SELECTORS}]
+    movzx r8d, byte ptr [rdx + r8]
+    cmp r8d, 6
+    ja .Lmiss
+    test r8d, r8d
+    jz .Lcheck_null
+    cmp qword ptr [rsp + {WORD_TARGET}], 0
+    je .Lmiss
+.Lresume:
+    test r11, 0x10100
+    jnz .Lmiss
+    cmp rcx, 0x10000
+    jb .Lmiss
+    movabs rdx, {USER_END}
+    cmp rcx, rdx
+    jae .Lmiss
+    sub qword ptr [rsp + {REMAINING}], 1
+    jb .Lmiss
+    cmp qword ptr [rsp + {VERSION_PTR}], 0
+    je .Lredirect
+
+    # A changed steal version invalidates only this interval.
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [rsp - 8]
+    mov rdx, [rsp + {VERSION_PTR}]
+    mov edx, [rdx]
+    cmp edx, [rsp + {VERSION}]
+    jne .Lmiss
+    add [rsp + {CYCLES}], rax
+.Lredirect:
+    mov eax, r8d
+    mov r8, [rsp - 2*8]
+    mov rdx, [rsp - 3*8]
+    inc byte ptr [rsp + {HITS} + rax]
+    test eax, eax
+    jz .Lnull
+    lea eax, [rax*4 - 4]
+    add rax, [rsp + {OFFSET}]
+    bswap rax
+    or rax, rcx
+    mov rcx, [rsp + {WORD_TARGET}]
+    jmp .Lreturn
+.Lnull:
+    mov rax, rcx
+    mov rcx, [rsp + {NULL_TARGET}]
+.Lreturn:
+    mov rsp, gs:12
+    swapgs
+    sysretq
+
+.Lcheck_null:
+    test rdi, rdi
+    jnz .Lmiss
+    cmp qword ptr [rsp + {NULL_TARGET}], 0
+    jne .Lresume
+.Lmiss:
+    mov r8, [rsp - 2*8]
+    mov rdx, [rsp - 3*8]
+    mov rax, [rsp - 4*8]
+    jmp .Lfull
+
+.p2align 5
+.global syscall_entry
+syscall_entry:
+    swapgs
+    mov gs:12, rsp
+    mov rsp, gs:20
+.Lfull:
     push 0x100              # push trap_num
     # push general registers
     push r11                # push rflags

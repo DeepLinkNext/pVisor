@@ -46,20 +46,24 @@ pub(crate) trait SignalContext {
     fn set_arguments(&mut self, sig_num: SigNum, siginfo_addr: usize, ucontext_addr: usize);
 }
 
-/// Handles a pending signal for the current process.
+#[inline]
+pub(crate) fn signal_return_idle(ctx: &Context) -> bool {
+    ctx.thread_local.sig_mask_saved().get().is_none()
+        && pending::signal_queues_empty(ctx.posix_thread, &ctx.process)
+}
+
+/// Handles a pending signal and reports whether delivery terminated this thread.
 #[inline(always)]
-pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
+pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) -> bool {
     // Every syscall return passes here; keep the common case out of the large
     // frame of the delivery path.
-    let restart = ctx.thread_local.orig_syscall_ret().is_some()
-        && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize;
-    if !restart
-        && ctx.thread_local.sig_mask_saved().get().is_none()
-        && pending::signal_queues_empty(ctx.posix_thread, &ctx.process)
-    {
-        return;
+    let restart = user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize
+        && ctx.thread_local.orig_syscall_ret().is_some();
+    if !restart && signal_return_idle(ctx) {
+        return false;
     }
     handle_pending_signal_slow(user_ctx, ctx);
+    ctx.thread.is_exited()
 }
 
 #[inline(never)]

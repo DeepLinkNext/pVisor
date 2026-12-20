@@ -223,6 +223,13 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Allows exclusive CREATE below root without LOOKUP and UNLINK_NLINK.
+    pub fn supports_metadata_ops(&self) -> bool {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_METADATA_OPS)
+    }
+
     /// Whether root mountpoint identity checks are available.
     pub fn can_check_mountpoint(&self) -> bool {
         self.device
@@ -259,8 +266,27 @@ impl FuseSession {
         if !self.negotiated_flags2.contains(FuseInitFlags2::PVISOR_META) {
             return None;
         }
-        let epoch = self.device.index_epoch.as_ref()?.lock().snapshot()?;
+        let epoch = self.device.mutation_epoch.as_ref()?.lock().snapshot()?;
         Some((epoch, request_credentials()))
+    }
+
+    /// A private attachment has no outside writers. None denies reuse, including
+    /// while a possible data mutation is between submission and completion.
+    pub fn private_data_epoch(&self) -> Option<u64> {
+        if !self
+            .device
+            .features
+            .contains(FileSystemFeatures::PVISOR_PRIVATE_DATA)
+            || !self
+                .negotiated_flags
+                .contains(FuseInitFlags::AUTO_INVAL_DATA)
+            || self
+                .negotiated_flags
+                .contains(FuseInitFlags::WRITEBACK_CACHE)
+        {
+            return None;
+        }
+        self.device.mutation_epoch.as_ref()?.lock().snapshot()
     }
 
     /// Returns the maximum write size accepted by the server.

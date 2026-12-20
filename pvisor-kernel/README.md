@@ -91,7 +91,8 @@ of the allocated span. `tests/fd_publication.c` checks sparse duplication,
 descriptor limits and failed publication.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
-warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
+warning. Unknown syscall numbers also return `ENOSYS`, with a warning.
+Legacy `clone` ignores `CLONE_DETACHED` unless combined with
 `CLONE_PIDFD`. That combination and any `clone3` request with
 `CLONE_DETACHED` fail with `EINVAL`. `waitid` reports exits only with
 `WEXITED` and preserves them for a later wait when given `WNOWAIT`.
@@ -100,6 +101,188 @@ warning. Legacy `clone` ignores `CLONE_DETACHED` unless combined with
 Build [the syscall probe](tests/syscall_compat.c) with
 `cc -static -O2 -Wall -Wextra -Werror` and run it in a Rust guest.
 Expect `SYSCALL_COMPAT_OK` and exit status 0.
+
+### Syscall counts
+
+Set `PVISOR_RNGK_SYSCALL_PROFILE=1` on the host before starting a fresh
+Rust native guest. Guest root can then read `/proc/rngk_syscalls`. With the
+option off, the file is absent and no counter arrays are allocated.
+Each row is a dispatch name and a cumulative decimal count; `OTHER` groups
+unknown numbers. Counts include failures, retries and the observer's own
+syscalls. They exclude calls completed entirely in user space. The per-CPU
+sums are live, not an atomic snapshot. Compare deltas in an otherwise idle VM
+and disable profiling for timing runs.
+
+Build `tests/syscall_profile.c` with `cc -static -O2 -Wall -Wextra -Werror`
+against glibc. Run `/probe off` without profiling and `/probe` with profiling.
+Expect `PROFILE_OFF_OK` and `SYSCALL_PROFILE_OK` respectively. The probe
+compares known libc call counts with kernel entries and checks the results
+against explicit syscalls. Linux vDSO code reads `CLOCK_MONOTONIC_RAW` from
+the second clock data block; RNGK uses the same cycle conversion as monotonic.
+
+### Experimental x86-64 vDSO redirection
+
+The pVisor launcher enables redirection by default for fresh x86-64
+Rust native guests with one vCPU. Set `PVISOR_RNGK_VDSO_REDIRECT=0` to
+disable it. SMP defaults to off; `PVISOR_RNGK_VDSO_REDIRECT=1` opts into
+redirection after full entry, not the stackless gateway. Other explicit
+values disable redirection. Ordinary libc vDSO calls are unchanged. Eligible
+raw `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid` and
+`time(NULL)` calls enter the kernel, but return through
+stackless Ring 3 continuations in the unused tail of the vDSO text page
+instead of invoking the syscall handlers. Everything else keeps normal
+dispatch. The hardware transition and both `SWAPGS` instructions remain.
+
+`IA32_LSTAR` initially selects an ordinary entry that never reads gateway
+state. Only successful redirect installation on a single vCPU selects
+the gateway entry. The kernel restores that choice when restoring the
+syscall MSRs. With the ordinary entry, returning to user mode skips
+gateway preparation and counter collection.
+
+On one vCPU, after an eligible syscall, the kernel can authorize up to 64
+calls from that set for one uninterrupted user run. With interrupts masked,
+it checks mapping validity, tracing, stop state, signal queues and saved
+signal mask. No peer can change those conditions before the next full trap.
+The assembly entry switches RSP to kernel-owned context storage, uses
+scratch slots without pushing a frame, and returns directly to the selected
+vDSO continuation. An interrupt, exception, miss or exhausted budget returns
+through the normal register save and Rust loop. Each user entry rechecks
+eligibility. SMP, filesystem tracing and info-level syscall logging retain
+the full entry path.
+
+With execution-clock accounting, the gateway uses the same initial KVM
+steal version as the enclosing user interval; setup needs no extra TSC
+read. Two TSC samples per hit still bracket the entry checks.
+Their accumulated cycles are deducted from the user interval before runtime
+publication. A KVM steal version change discards the current sample and
+forces full entry; previously completed samples still count. This measures
+the sampled body, not every cycle at the privilege boundary. Wall-only
+guests retain their existing periodic accounting.
+
+The kernel maps a read-only, non-executable identity page in the reserved
+gap one page below `AT_SYSINFO_EHDR`. The upper 16 bits of RAX now carry
+a byte-swapped offset, not a truncated PID. The lower 48 bits carry the
+user continuation. A single stackless stub reads the selected 32-bit word
+and jumps back. No user memory supplies credentials to the kernel.
+
+Each thread lazily publishes six words in syscall order above. Records
+are readable by everyone sharing that address space, including `CLONE_VM`
+peers. They are snapshots, not an authoritative table of live threads.
+Issuing writable credentials invalidates that thread's selector, not the
+old record: a signal handler can interrupt a pending user load. Fork
+installs a fresh page in the child; exec starts a new address space.
+There are 170 records per 4 KiB page. When exhausted, new queries needing
+a record use normal dispatch until exec; existing records remain usable.
+Neither PID nor TID is restricted to 16 bits.
+
+`time(NULL)` computes seconds
+from the sequence-protected VVAR clock base, TSC and fractional boot epoch.
+Non-null pointers keep kernel copyout and `EFAULT`. The prototype requires
+long-mode SAHF, a low canonical continuation and a clean return context.
+Traced callers and pending signals use normal dispatch. VMAR
+changes to the vDSO range revoke redirection until exec. As with direct
+vDSO calls, do not concurrently replace mappings while a continuation is
+in flight. Signals and sampling can observe an intermediate user PC.
+
+With syscall profiling enabled, `REDIRECT_*` counts are subsets of their
+corresponding `SYS_*` entries, not additional syscalls. `GATEWAY_HITS`
+counts the subset completed without a full frame. Counts are folded into
+the profile on the next full trap, before syscall dispatch. In a fresh
+disposable root containing `/etc/hosts`, install the following probe:
+
+```sh
+cc -static -pthread -O2 -mno-red-zone -Wall -Wextra -Werror \
+  pvisor-kernel/tests/vdso_redirect.c -o "$root/probe"
+for mode in off on; do
+  PVISOR_GUEST_KERNEL=rust-native PVISOR_RNGK_SYSCALL_PROFILE=1 \
+    PVISOR_RNGK_VDSO_REDIRECT=$([ "$mode" = on ] && echo 1 || echo 0) \
+    timeout 20 /path/to/vm_api_case --rootfs "$root" --cpus 4 --memory 256 \
+    --task-stdio -- /probe "$mode" </dev/null >"$root/../$mode.log" 2>&1
+done
+```
+
+Expect `VDSO_REDIRECT_OK` in both logs. With profiling and redirection on,
+run `/probe gateway` on one vCPU and `/probe no-gateway` on four vCPUs.
+Both must print `GATEWAY_OK`. For timings use `/probe bench`
+without profiling, with and without redirection. The probe uses the same
+binary for libc `time`, raw `SYS_time`, all six raw identity queries,
+alternating PID/TID and an ineligible `getppid` control.
+
+### Measuring syscall entry costs
+
+On Linux x86-64 with KVM, use the same source snapshot for the native
+`vm_api_case` and `bundle` below. The test needs the matching build tree's
+`source/vdso/redirect.bin`, a static glibc toolchain and Linux KVM headers.
+Choose four allowed physical cores and a fresh output directory.
+
+```sh
+taskset -c 2-5 python3 pvisor-kernel/tests/syscall_cost.py \
+  --binary /path/to/vm_api_case --bundle /path/to/bundle \
+  --output target/syscall-cost
+```
+
+The first table comes from a separate one-vCPU KVM fixture. It checks CS
+at the beginning of each run and the result of every iteration. A and B
+measure a function and a hot read-only load. C contains a fixed-return-PC
+and flags check. D adds a SWAPGS pair. E adds a stack switch and register
+spills/reloads. F adds two TSC samples and local accumulation, **not** the
+RNGK accounting implementation. A separate stackless model uses the actual
+identity continuation with a fixed kernel-owned target and slot. The fixture
+has no competing tasks, asynchronous work, tracing or mapping changes.
+Its entry points cannot be selected by an RNGK application. Times include
+loop overhead; a hot load can overlap the loop. Each of 16 balanced rounds
+uses 131072 iterations per case after warmup.
+
+The second table uses the actual RNGK entry code and 256 MiB single-vCPU
+VMs. The same binary runs with redirection on (G) or off (H), and either
+wall-only or tickless timers. Each arm first checks redirect counts in a
+separate profiled VM, then warms up without profiling. All 24 permutations
+of the four arms run in fresh VMs. `samples.json` stores the measurements.
+The tickless contrast includes timer policy as well as accounting. Do not
+subtract fixture times from RNGK measurements to attribute individual
+kernel functions, or treat the stackless model as a safe production path.
+
+### Root filesystem trace
+
+Set `PVISOR_RNGK_FS_TRACE=1` on the host for a fresh native VM. This is
+independent of syscall counts and `PVISOR_FS_PROFILE`. Capture host stderr
+to `host.log` (prefer a regular file). At the end of a short workload,
+copy `/proc/rngk_fs_trace` as guest root to `guest.bin` without text
+conversion. Its first read seals the per-CPU buffers, not an atomic cut
+across CPUs. Let the VM exit normally to flush the host record. Use one
+VM per directory. Run `python3 pvisor-kernel/tests/fs_trace.py DIRECTORY`
+to produce `joined.json` and a per-opcode summary.
+
+Guest records are four little-endian u64 words: monotonic ns, request ID,
+TID, and `(cpu << 48) | (kind << 32) | detail`. Kinds 1/2 mark syscall
+dispatch entry/return, 3/4/5 FUSE submission/completion/waiter return,
+6 interrupt drain, 7/8 switch out/in and 9 wake enqueue. Detail holds
+the syscall number, opcode or wake target where applicable. A kind-0
+trailer stores the CPU's dropped count in the request ID word. Each CPU
+gets `min(8192, 32768 / vcpus)` records including its trailer. The host
+retains the first 32768 handled requests and counts overflow separately.
+Only `/dev/root` FUSE IDs are joined. No paths, data or syscall arguments
+are recorded. Disable tracing for throughput measurements.
+
+Host service time covers request handling, not queue wait or used-ring
+publication. Host and guest have independent time origins: compare
+durations; never subtract absolute timestamps across clocks. A waiter
+return need not follow a context switch. Async requests may have no
+waiter, and a snapshot may split a syscall or request. Inspect dropped
+counts before interpreting missing events.
+
+To verify correlation and metadata requests on Linux x86_64/KVM:
+
+```sh
+out=$(mktemp -d "$PWD/target/fs-trace.XXXXXX")
+cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/fs_trace.c -o "$out/probe"
+for n in 1 4; do
+  python3 pvisor-kernel/tests/fs_trace.py --binary /path/to/vm_api_case \
+    --probe "$out/probe" --cpus "$n" "$out/run-$n"
+done
+```
+
+### Native guest devices
 
 On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
 reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
@@ -298,6 +481,34 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 ```
 
 ### Filesystem transport
+
+Linux Rust native writable passthrough devices can negotiate two independent
+optimizations. Neither changes queue topology, mutation ordering requirements
+or the caller's metadata TTL. Managed filesystems, shared memory windows,
+read-only attachments, OverlayFS and WAL retain their existing paths.
+
+- `PVISOR_VM_FS_ADAPTIVE_METADATA=1` opts into LOOKUP routing (device bit 9).
+  A path walk across parents prefers the submitting TID's lane. Repeated
+  lookups in one parent prefer its inode lane. The last parent is a lane
+  hint, not an identity check. At most four queues are probed without
+  waiting for locks; busy queues and queued descriptor waiters are skipped.
+  With no idle candidate, the inode lane handles normal descriptor admission.
+  GETATTR remains on the data lane. No in-flight request is migrated.
+- `PVISOR_VM_FS_PRIVATE_DATA=0` disables the default private data grant
+  (bit 10). It requires a caller-declared private writable attachment with
+  nonzero metadata TTL, guest cache, no virtual directories, no host
+  writeback and `AUTO_INVAL_DATA`. A successful GETATTR can certify clean
+  buffered reads and `SEEK_END` across TTL expiry, never `stat`, permission
+  checks or path resolution. A device-wide generation advances before
+  OPEN, CREATE, SETATTR, WRITE, FALLOCATE or COPY_FILE_RANGE. Grants cannot
+  be issued or reused during these requests, including failed operations.
+  Exposing a file VMO permanently excludes it from this fast path.
+
+Ordinary shared roots retain synchronous validation. For clean, unexposed
+pages a changed ctime also invalidates data when an outside writer restores
+mtime. This is a change detector, not a writer lease: it cannot distinguish
+changes that leave all timestamps and size identical. It does not add
+coherence for concurrent mapped writers.
 
 The [inline metadata path](../crates/pvisor-vm/README.md#virtio-fs-并发与冻结契约)
 negotiates device feature bit 23. An idle ordinary queue can use bit 31 in its
@@ -715,6 +926,9 @@ writes, extend a TTL, batch discontiguous file offsets, or remove validation
 from a loop of independent `pread` calls. Direct I/O still reads from the host.
 `lseek(SEEK_SET)` and `lseek(SEEK_CUR)` do not need the file length and no
 longer issue an EOF query. `SEEK_END` still validates live EOF.
+On host-certified immutable shares (bit 27), read-only buffered handles
+reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
+and mutable shares do not gain this guarantee.
 
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
@@ -973,7 +1187,8 @@ The [directory probe](tests/readdir.rs) checks short buffers, retry after
 `EINVAL`, resume from a directory cookie, rewind, EOF and exact names across
 several buffer sizes. Rust native virtio-fs sizes `READDIR` from the caller's
 buffer, between one page and 32 KiB, without caching directory entries across
-calls. To run it with a native-enabled `vm_api_case`:
+calls. Guest copyout groups up to 32 records and resumes at the last
+fully copied server cookie. To run it with a native-enabled `vm_api_case`:
 
 ```sh
 root=$(mktemp -d "$PWD/target/readdir-root.XXXXXX")
@@ -1020,6 +1235,12 @@ with the same major and minor numbers.
 
 ### Signal delivery on syscall return
 
+The syscall dispatcher translates errors to negative errno values before
+returning to the user loop. `NoReturn` leaves the restored context intact,
+including the return register after `rt_sigreturn`. On x86_64, the user
+entry check and IRQ guard share one RFLAGS read. If an RCU report is due,
+the kernel checks for atomic context separately before running callbacks.
+
 When both the thread and process pending queues are empty, the return path
 skips locking the process signal dispositions. It still converts internal
 restart errors and restores temporary signal masks. A nonempty queue uses
@@ -1032,10 +1253,13 @@ two-vCPU guest with a PID 1 reaper. Each of the 100 trials requires pipe
 EOF after the first group kill, before reaping the leader.
 
 The [KVM regression probe](tests/signal_return.c) checks mask restoration,
-interrupted versus restarted pipe reads, and concurrent process- and
-thread-directed delivery. On x86_64 it also checks `PTRACE_SYSCALL` entry
-and exit stops, the original syscall number and the returned PID. The task
-checks for tracing on both sides of the syscall, including after blocking.
+interrupted versus restarted pipe reads, concurrent process- and
+thread-directed delivery, and both `SIGCONT` and `SIGKILL` after a confirmed
+`SIGSTOP`. On x86_64 it also checks `PTRACE_SYSCALL` entry
+and exit stops, the original syscall number and the returned PID. It edits
+RCX and R11 at the exit stop and checks that the child observes both edits
+via the IRET fallback. The task checks for tracing on both sides of the
+syscall, including after blocking.
 See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance
@@ -1047,7 +1271,15 @@ metadata enabled and disabled. This probe disables handoff to isolate inline dis
 cc -static -O2 pvisor-kernel/tests/stat_visibility.c -o target/native-stat-visibility
 python3 pvisor-kernel/tests/stat_visibility.py --binary target/release/examples/vm_api_case \
   --guest target/native-stat-visibility
+python3 pvisor-kernel/tests/cache_routing.py --binary target/release/examples/vm_api_case \
+  --guest target/native-stat-visibility
 ```
+
+`cache_routing.py` exercises one and four vCPUs with four request queues.
+It compares host trace counts across a 1 ms private TTL, checks updates via
+another descriptor and a forked child, and verifies live rewrites, grow,
+truncate and pathname replacement on the zero-TTL control. Its request
+counts include startup and shutdown; trace runs are not timing samples.
 
 CI runs the same checks and verifies that the default and disabled modes
 use different paths. To reproduce the full check with native-enabled
@@ -1085,6 +1317,13 @@ separate operations; other server errors propagate.
 Exclusive create reuses the parent attributes from the same walk and lets
 atomic `CREATE` decide absence when no positive dentry appeared. The fallback
 still checks absence before creating separately.
+With negotiated virtio-fs bit 11, eligible Linux writable passthrough
+directories below root can omit the preliminary negative leaf `LOOKUP`.
+Cached positives, denied parents, special components and trailing slashes
+retain the normal walk. On these mounts `UNLINK_NLINK` returns the pinned
+child's post-unlink link count for notifications. An unavailable count
+falls back to a metadata query, not a second mutation. Neither optimization
+extends a cache lifetime.
 The removal probe checks trailing-slash errors and a non-writable parent.
 `unlink` and `rmdir` can use attributes from the same parent path walk for
 the permission check; post-unlink link count and notification behavior are unchanged.

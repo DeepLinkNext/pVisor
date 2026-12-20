@@ -28,6 +28,9 @@ pub(crate) struct ThreadLocal {
 
     // Virtual memory address regions.
     vmar: RefCell<Option<VmarHandle>>,
+    /// Byte offset of this thread's immutable identity snapshot in the current VMAR.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) identity_offset: Cell<Option<usize>>,
     page_fault_disabled: Cell<bool>,
 
     // Robust futexes.
@@ -74,6 +77,8 @@ impl ThreadLocal {
             set_child_tid: Cell::new(set_child_tid),
             clear_child_tid: Cell::new(clear_child_tid),
             vmar: RefCell::new(Some(vmar)),
+            #[cfg(target_arch = "x86_64")]
+            identity_offset: Cell::new(None),
             page_fault_disabled: Cell::new(false),
             robust_list: RefCell::new(None),
             file_table: RefCell::new(Some(file_table)),
@@ -178,7 +183,7 @@ impl ThreadLocal {
 
     /// Returns the original syscall-return register value
     /// for the most recent kernel entry.
-    pub(in crate::process) fn orig_syscall_ret(&self) -> Option<usize> {
+    pub(crate) fn orig_syscall_ret(&self) -> Option<usize> {
         self.orig_syscall_ret.get()
     }
 
@@ -289,6 +294,17 @@ impl SuppUserContext {
 
     #[inline(always)]
     pub(crate) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
+        let ready = self.fpu.is_on_cpu();
+        #[cfg(target_arch = "x86_64")]
+        let ready = ready & self.fs_base.is_on_cpu() & self.gs_base.is_on_cpu();
+        if !ready {
+            self.restore_for_user(guard);
+        }
+    }
+
+    // Keep register restores and RefCell checks off the ordinary syscall path.
+    #[inline(never)]
+    fn restore_for_user(&self, guard: &DisabledLocalIrqGuard) {
         self.fpu.before_user_exec(guard);
         #[cfg(target_arch = "x86_64")]
         {

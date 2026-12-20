@@ -40,7 +40,7 @@ pub(super) struct VirtioFsFile {
 
 impl VirtioFsFile {
     pub(super) fn supports_lazy_open(&self) -> bool {
-        matches!(self.cache_policy, CachePolicy::Cached)
+        matches!(self.cache_policy, CachePolicy::Immutable)
             && (self.open_handle.open_flags()
                 - (FuseOpenFlags::FOPEN_KEEP_CACHE | FuseOpenFlags::FOPEN_NOFLUSH))
                 .is_empty()
@@ -71,7 +71,7 @@ impl Drop for VirtioFsFile {
                 return;
             }
             CachePolicy::Direct => return,
-            CachePolicy::Cached => (),
+            CachePolicy::Immutable | CachePolicy::Cached => (),
         }
 
         let fs = self.inode.fs_ref();
@@ -149,6 +149,7 @@ impl FileOps for VirtioFsFile {
         if !status_flags.contains(StatusFlags::O_DIRECT) {
             match &self.cache_policy {
                 CachePolicy::Lower(object) => return object.read_at(offset, writers),
+                CachePolicy::Immutable => return self.inode.read_inode_pages(offset, writers),
                 CachePolicy::Cached => return self.inode.cached_read_at(offset, writers, fh),
                 CachePolicy::Direct => (),
             }
@@ -275,9 +276,14 @@ impl PerOpenFileOps for VirtioFsFile {
         if let CachePolicy::Lower(object) = &self.cache_policy {
             return Ok(Some(object.size()));
         }
-        // The cached inode size may be stale. Refreshing attributes here keeps
-        // `SEEK_END` consistent with the latest file size on the server.
-        self.inode.revalidate_attr(Some(self.open_handle.fh()))?;
+        if matches!(self.cache_policy, CachePolicy::Immutable) {
+            return Ok(Some(self.inode.size()));
+        }
+        if matches!(self.cache_policy, CachePolicy::Cached) {
+            self.inode.revalidate_data(self.open_handle.fh())?;
+        } else {
+            self.inode.revalidate_attr(Some(self.open_handle.fh()))?;
+        }
 
         Ok(Some(self.inode.size()))
     }
@@ -395,6 +401,8 @@ impl PerOpenFileOps for LazyReadOnlyFile {
 pub(super) enum CachePolicy {
     /// Pages and EOF belong to this OPEN's immutable backing object.
     Lower(Arc<LowerObject>),
+    /// The host guarantees stable file contents and metadata for the entire mount.
+    Immutable,
     /// I/O goes through the page cache.
     Cached,
     /// I/O bypasses the page cache and hits the FUSE server directly, due to

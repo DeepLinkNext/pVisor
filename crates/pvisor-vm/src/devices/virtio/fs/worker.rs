@@ -41,6 +41,7 @@ use crate::env::fs::{
 use crate::vmm::vmm_config::fs::{DeferredOverlay, OverlaySource};
 
 mod scheduler;
+mod trace;
 
 enum HostReadRequest {
     Read(ReadIn),
@@ -268,6 +269,7 @@ pub(super) use scheduler::InlineDispatch;
 /// Shared execution state, never virtqueue indices. The session guard also
 /// protects INIT/DESTROY against a driver issuing overlapping control requests.
 struct Execution {
+    trace: Option<trace::Trace>,
     mem: GuestMemoryMmap,
     server: FsServer,
     session: RwLock<()>,
@@ -725,6 +727,7 @@ pub(super) struct FsWorkerConfig {
     pub shm_region: Option<VirtioShmRegion>,
     pub overlay_role: OverlayRole,
     pub check_mountpoint: bool,
+    pub metadata_ops: bool,
     pub negative_entry_ttl: std::time::Duration,
     pub passthrough_cfg: Option<passthrough::Config>,
     pub overlay_cfg: Option<OverlaySource>,
@@ -751,6 +754,7 @@ impl FsWorker {
             shm_region,
             overlay_role,
             check_mountpoint,
+            metadata_ops,
             negative_entry_ttl,
             passthrough_cfg,
             overlay_cfg,
@@ -842,6 +846,9 @@ impl FsWorker {
                 guest_cache,
             )),
         };
+        if let FsServer::ReadWrite(server) = &mut server {
+            server.metadata_ops = metadata_ops;
+        }
         server.configure_profile_scope(&fs_tag);
         let dispatch_profile = server.dispatch_profile();
         Ok(Self {
@@ -849,6 +856,7 @@ impl FsWorker {
             queue_evts,
             interrupt,
             execution: Arc::new(Execution {
+                trace: (profile.trace_root && fs_tag == "/dev/root").then(trace::Trace::new),
                 mem,
                 allow_idmap,
                 shm_region,
@@ -931,6 +939,9 @@ impl FsWorker {
             self.dispatch_profile.clone(),
             self.inline_dispatch.as_ref(),
         );
+        if let Some(trace) = &self.execution.trace {
+            trace.emit();
+        }
         self.dispatch_profile.emit_checkpoint();
         self
     }
@@ -1234,6 +1245,7 @@ mod tests {
             shm_region: None,
             overlay_role: OverlayRole::Mount,
             check_mountpoint: false,
+            metadata_ops: false,
             negative_entry_ttl: std::time::Duration::ZERO,
             passthrough_cfg,
             overlay_cfg: None,
@@ -1821,6 +1833,7 @@ mod tests {
         .unwrap();
         let allocator = InodeAllocator::new();
         let execution = Execution {
+            trace: None,
             mem: mem.clone(),
             server: FsServer::Null(Server::new(
                 AugmentFs::new(NullFs, &allocator, vec![]),

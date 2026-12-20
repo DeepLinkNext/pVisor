@@ -11,7 +11,7 @@ mod rwmutex;
 mod spin;
 mod wait;
 
-pub(crate) use self::rcu::{finish_grace_period, try_halt_cpu};
+pub(crate) use self::rcu::{finish_grace_period, report_before_user_entry, try_halt_cpu};
 pub use self::{
     guard::{GuardTransfer, LocalIrqDisabled, PreemptDisabled, SpinGuardian, WriteIrqDisabled},
     mutex::{Mutex, MutexGuard},

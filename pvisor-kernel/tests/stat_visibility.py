@@ -40,6 +40,9 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
         root = Path(directory)
         if firmware is not None:
             (root / "dev").mkdir()
+        else:
+            (root / "etc").mkdir()
+            (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
         shutil.copy2(guest, root / "probe")
         subject = root / "subject"
         subject.write_bytes(b"old")

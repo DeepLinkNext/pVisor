@@ -41,6 +41,9 @@ const MAP_32BIT_HIGH_LIMIT: Vaddr = 0x8000_0000;
 ///
 /// A VMAR is the address space of a process.
 pub(crate) struct Vmar {
+    /// Zero after revocation. Readers of already published records need no mapping lock.
+    #[cfg(target_arch = "x86_64")]
+    redirect_text: AtomicUsize,
     /// VMAR inner
     inner: RwMutex<VmarInner>,
     /// The attached `VmSpace`
@@ -64,6 +67,8 @@ impl Vmar {
         let vm_space = VmSpace::new();
         let rss_counters = array::from_fn(|_| PerCpuCounter::new());
         Arc::new_cyclic(move |weak_self| Vmar {
+            #[cfg(target_arch = "x86_64")]
+            redirect_text: AtomicUsize::new(0),
             inner: RwMutex::new(inner),
             vm_space: Arc::new(vm_space),
             rss_counters,
@@ -91,6 +96,26 @@ impl Vmar {
     /// Returns the attached `ProcessVm`.
     pub(crate) fn process_vm(&self) -> &ProcessVm {
         &self.process_vm
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn register_vdso_redirect(&self, text: Vaddr) {
+        if let Some(page) = crate::vdso::redirect::IdentityPage::map(self, text) {
+            self.inner.write().redirect = Some(page);
+            self.redirect_text.store(text, Ordering::Release);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn vdso_redirect_text(&self) -> Option<Vaddr> {
+        let text = self.redirect_text.load(Ordering::Acquire);
+        (text != 0).then_some(text)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    pub(crate) fn publish_identity(&self, ctx: &Context) -> Option<usize> {
+        self.inner.try_read()?.redirect.as_ref()?.publish(ctx)
     }
 
     /// Returns whether this VMAR has multiple handles.
@@ -192,6 +217,8 @@ impl RmapToRemove {
 }
 
 struct VmarInner {
+    #[cfg(target_arch = "x86_64")]
+    redirect: Option<crate::vdso::redirect::IdentityPage>,
     /// The mapped pages and associated metadata.
     ///
     /// When inserting a `VmMapping` into this set, use `insert_try_merge` to
@@ -205,6 +232,8 @@ struct VmarInner {
 impl VmarInner {
     const fn new() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            redirect: None,
             vm_mappings: IntervalSet::new(),
             total_vm: 0,
         }
@@ -325,13 +354,27 @@ impl VmarInner {
     }
 
     /// Removes a `VmMapping` based on the provided key from the `Vmar`.
-    fn remove(&mut self, key: &Vaddr) -> Option<(VmMapping, RmapToRemove)> {
+    fn remove(&mut self, vmar: &Vmar, key: &Vaddr) -> Option<(VmMapping, RmapToRemove)> {
         let vm_mapping = self.vm_mappings.remove(key)?;
+        // Revoke before unmap, MAP_FIXED replacement, remap or protection changes.
+        #[cfg(target_arch = "x86_64")]
+        self.revoke_redirect(vmar, vm_mapping.range());
         self.total_vm -= vm_mapping.map_size();
 
         let rmap_to_remove = RmapToRemove::new(vm_mapping.vmo_for_rmap().cloned());
 
         Some((vm_mapping, rmap_to_remove))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn revoke_redirect(&mut self, vmar: &Vmar, range: Range<Vaddr>) {
+        if let Some(text) = vmar.vdso_redirect_text() {
+            let base = text - crate::vdso::VDSO_VMO_LAYOUT.text_segment_offset;
+            if range.start < base + crate::vdso::VDSO_VMO_LAYOUT.size && base < range.end {
+                vmar.redirect_text.store(0, Ordering::Release);
+                self.redirect = None;
+            }
+        }
     }
 
     /// Finds a set of [`VmMapping`]s that intersect with the provided range.
@@ -389,7 +432,7 @@ impl VmarInner {
         }
 
         for vm_mapping_addr in mappings_to_remove {
-            let (vm_mapping, mut rmap_to_remove) = self.remove(&vm_mapping_addr).unwrap();
+            let (vm_mapping, mut rmap_to_remove) = self.remove(vmar, &vm_mapping_addr).unwrap();
             let mut rmap = rmap_to_remove.remove(vmar, vm_mapping_addr);
 
             let vm_mapping_range = vm_mapping.range();
@@ -550,7 +593,7 @@ impl VmarInner {
         }
 
         self.check_extra_size_fits_rlimit(new_size - old_size)?;
-        let (last_mapping, mut rmap_to_remove) = self.remove(&last_mapping_addr).unwrap();
+        let (last_mapping, mut rmap_to_remove) = self.remove(vmar, &last_mapping_addr).unwrap();
         let mut rmap = rmap_to_remove.remove(vmar, last_mapping_addr);
         let last_mapping = last_mapping.enlarge(new_size - old_size);
         self.insert_try_merge(vmar, last_mapping, rmap.as_deref_mut());

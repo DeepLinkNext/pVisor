@@ -90,15 +90,15 @@ impl UserMode {
     #[track_caller]
     #[inline(always)]
     pub fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
+        // On x86 the entry check shares its RFLAGS read with the IRQ guard.
+        #[cfg(not(target_arch = "x86_64"))]
         crate::task::atomic_mode::might_sleep();
         #[cfg(target_arch = "x86_64")]
         let report = crate::mm::tlb::backlog::needs_progress();
         #[cfg(not(target_arch = "x86_64"))]
         let report = true;
-        // A syscall loop can retire pages indefinitely without switching tasks.
-        if report && !crate::IN_BOOTSTRAP_CONTEXT.load(core::sync::atomic::Ordering::Relaxed) {
-            // SAFETY: Outside bootstrap, might_sleep excludes atomic-mode readers.
-            unsafe { crate::sync::finish_grace_period() };
+        if report {
+            crate::sync::report_before_user_entry();
         }
         self.context.execute(hooks)
     }
@@ -129,12 +129,44 @@ pub enum ReturnReason {
 /// Architecture-specific timing information for one return from user space.
 /// Consumed by the matching completion hook while local IRQs are disabled.
 pub struct UserRunEnd {
+    /// Start of this user interval, shared with gateway steal-time validation.
+    /// Absent when execution-clock accounting is disabled.
+    #[cfg(target_arch = "x86_64")]
+    pub start: Option<crate::timer::RuntimeSample>,
     #[cfg(target_arch = "x86_64")]
     pub(crate) tsc: u64,
+    /// Cycles spent in completed in-entry redirects, excluding interrupted samples.
+    #[cfg(target_arch = "x86_64")]
+    pub redirect_cycles: u64,
+    /// Completed calls by selector. The last byte is reserved and always zero.
+    #[cfg(target_arch = "x86_64")]
+    pub redirect_hits: [u8; 8],
+}
+
+/// Register-only redirects for the next uninterrupted user run.
+#[cfg(target_arch = "x86_64")]
+pub struct SyscallRedirect {
+    /// Indexed by syscall number. Selector 0 requires a null first argument;
+    /// 1..=6 select consecutive u32 fields. All other values mean fallback.
+    pub selectors: &'static [u8; 256],
+    /// Low canonical continuation for selector zero. Zero disables it.
+    pub null_target: usize,
+    /// Low canonical continuation for word reads. Zero disables them.
+    pub word_target: usize,
+    /// Byte offset of the first word, encoded with field displacement in
+    /// the high 16 bits of RAX. The low 48 bits carry the caller's PC.
+    pub offset: u16,
 }
 
 /// Hooks that will be called during [`UserMode::execute`].
 pub trait UserModeHooks {
+    /// Selects repeatable redirects with IRQs masked on a uniprocessor.
+    /// The selection expires on the next full trap. Default: normal dispatch.
+    #[cfg(target_arch = "x86_64")]
+    fn syscall_redirect(&self) -> Option<SyscallRedirect> {
+        None
+    }
+
     /// Checks whether a kernel event is pending.
     ///
     /// This method will be called after user space is interrupted

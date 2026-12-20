@@ -16,6 +16,7 @@ use crate::{
     vm::vmar::{PageFaultInfo, Vmar},
 };
 
+#[inline(never)]
 pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception: CpuException) {
     debug!("handle exception: {:#x?}", exception);
 

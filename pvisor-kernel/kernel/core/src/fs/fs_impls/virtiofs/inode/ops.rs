@@ -34,7 +34,7 @@ use super::{
 use crate::{
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags},
-        utils::DirentVisitor,
+        utils::{DirentRef, DirentVisitor},
         vfs::inode::{Inode, Metadata, read_dir_to_end},
     },
     prelude::*,
@@ -81,11 +81,11 @@ impl VirtioFsInode {
         writers: &mut [VmWriter],
         fh: FuseFileHandle,
     ) -> Result<usize> {
-        self.revalidate_attr(Some(fh))?;
+        self.revalidate_data(fh)?;
         self.read_inode_pages(offset, writers)
     }
 
-    pub(super) fn read_inode_pages(
+    pub(in virtiofs) fn read_inode_pages(
         &self,
         offset: usize,
         writers: &mut [VmWriter],
@@ -501,7 +501,17 @@ impl VirtioFsInode {
                 .open_flags()
                 .contains(FuseOpenFlags::FOPEN_DIRECT_IO)
         {
-            CachePolicy::Cached
+            if access_mode == AccessMode::O_RDONLY
+                && self
+                    .fs_ref()
+                    .session()
+                    .immutable_open_credentials()
+                    .is_some()
+            {
+                CachePolicy::Immutable
+            } else {
+                CachePolicy::Cached
+            }
         } else {
             CachePolicy::Direct
         };
@@ -531,7 +541,7 @@ impl VirtioFsInode {
         }
 
         // Cache the open handle for later page cache I/O.
-        if matches!(cache_policy, CachePolicy::Cached) {
+        if matches!(cache_policy, CachePolicy::Cached | CachePolicy::Immutable) {
             self.open_handles.insert(&open_handle);
         }
 
@@ -686,20 +696,21 @@ impl VirtioFsInode {
         complete: bool,
     ) -> Result<(usize, bool)> {
         let mut next = offset;
-        let mut consumed = true;
-        for entry in &entries {
+        let mut records = entries.iter().map(|entry| {
             let cookie = entry.offset().get() as usize;
-            if let Err(error) =
-                visitor.visit(entry.name(), entry.ino(), entry.type_().into(), cookie)
-            {
-                if next == offset {
-                    return Err(error);
-                }
-                consumed = false;
-                break;
+            DirentRef {
+                name: entry.name(),
+                ino: entry.ino(),
+                type_: entry.type_().into(),
+                offset: cookie,
+                resume: cookie,
             }
-            next = cookie;
-        }
+        });
+        let consumed = match visitor.visit_batch(&mut records, &mut next) {
+            Ok(()) => true,
+            Err(err) if next == offset => return Err(err),
+            Err(_) => false,
+        };
         // The existing VFS directory cursor expects an offset delta.
         let advance = next
             .checked_sub(offset)
@@ -861,6 +872,32 @@ impl VirtioFsInode {
         Ok(metadata_from_attr(reply.attr(), fs.container_device_id()))
     }
 
+    /// A private data grant can outlive the attribute TTL. A mutation, including
+    /// an OPEN that might truncate, requires a new observation before reuse.
+    pub(in virtiofs) fn revalidate_data(&self, fh: FuseFileHandle) -> Result<()> {
+        let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            return Ok(());
+        }
+        let inner = self.inner.read();
+        let epoch = fs
+            .session()
+            .private_data_epoch()
+            .filter(|_| !inner.page_cache.as_ref().is_some_and(|cache| cache.exposed));
+        if epoch.is_some() && epoch == inner.data_epoch {
+            return Ok(());
+        }
+        // Preserve ordinary TTL hits, but never renew a revoked grant from a TTL.
+        if inner.data_epoch.is_none()
+            && inner.is_attr_valid(MonotonicCoarseClock::get().read_time())
+        {
+            return Ok(());
+        }
+        drop(inner);
+        let action = epoch.map_or(StaleAttrAction::Discard, StaleAttrAction::ValidateData);
+        self.fetch_attr(Some(fh), action)
+    }
+
     /// Refreshes cached attributes when their server TTL has expired.
     ///
     /// Calls this before operations that depend on a current size or on
@@ -881,6 +918,10 @@ impl VirtioFsInode {
     }
 
     fn refresh_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
+        self.fetch_attr(fh, StaleAttrAction::Discard)
+    }
+
+    fn fetch_attr(&self, fh: Option<FuseFileHandle>, action: StaleAttrAction) -> Result<()> {
         let fs = self.fs_ref();
         let request_attr_version = fs.session().snapshot_attr_version();
         let getattr_req = match fh {
@@ -891,7 +932,7 @@ impl VirtioFsInode {
             .session()
             .do_fuse_op(self.nodeid(), GetattrOperation::new(getattr_req))?;
 
-        self.commit_attr_reply(attr_reply, request_attr_version, StaleAttrAction::Discard)?;
+        self.commit_attr_reply(attr_reply, request_attr_version, action)?;
 
         Ok(())
     }

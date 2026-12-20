@@ -42,7 +42,8 @@ impl Vmar {
             let new_perms = perms | (vm_mapping_perms & VmPerms::ALL_MAY_PERMS);
             new_perms.check()?;
 
-            let Some((vm_mapping, mut rmap_to_remove)) = inner.remove(&vm_mapping_range.start)
+            let Some((vm_mapping, mut rmap_to_remove)) =
+                inner.remove(self, &vm_mapping_range.start)
             else {
                 // This can happen only if the mapping is merged to the previous one (just
                 // protected before). We can skip this mapping because its property is already

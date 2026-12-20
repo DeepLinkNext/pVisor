@@ -544,6 +544,11 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Err(Error::new(Errno::ENOTDIR))
     }
 
+    /// Whether exclusive CREATE can decide absence without first resolving the name.
+    fn can_create_without_lookup(&self) -> bool {
+        false
+    }
+
     /// Creates and opens a new regular file atomically, or declines before mutation.
     fn create_exclusive_open(
         &self,
@@ -605,6 +610,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Removes the specified child directory entry from this directory.
     fn unlink(&self, child_dentry: &Dentry) -> Result<()> {
         Err(Error::new(Errno::ENOTDIR))
+    }
+
+    /// Returns the pinned inode's post-unlink link count when observed by the backend.
+    fn unlink_observed(&self, child: &Dentry) -> Result<Option<usize>> {
+        self.unlink(child)?;
+        Ok(None)
     }
 
     /// Removes the specified child directory from this directory.
@@ -780,7 +791,7 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Checks permissions using attributes observed for this inode in the same path walk.
     fn check_permission_observed(
         &self,
-        mut perm: Permission,
+        perm: Permission,
         observed: Option<Metadata>,
     ) -> Result<()> {
         let Some(task) = Task::current() else {
@@ -791,8 +802,9 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         };
 
         let dac_override = has_dac_override_capability(&task, posix_thread);
-        if perm == Permission::MAY_EXEC && self.type_() == InodeType::Dir && dac_override {
-            // Directory search with DAC_OVERRIDE is independent of mode and ownership.
+        // Directory DAC checks do not depend on ownership or mode with DAC_OVERRIDE.
+        // Mount writability and sticky-directory checks are separate.
+        if dac_override && self.type_() == InodeType::Dir {
             return Ok(());
         }
         let creds = posix_thread.credentials();
@@ -802,31 +814,18 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         };
         let mode = metadata.mode;
 
-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.
         if dac_override {
-            if metadata.type_ == InodeType::Dir {
-                // DACs are overridable for directories, including the search permission
-                // even when the directory has no execute bits set.
-                perm -= Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC;
-            } else {
-                // Read/write DACs are always overridable.
-                perm -= Permission::MAY_READ | Permission::MAY_WRITE;
-
-                // Executable DACs are overridable when there is at least one exec bit set.
-                if perm.may_exec() {
-                    if mode.is_owner_executable()
-                        || mode.is_group_executable()
-                        || mode.is_other_executable()
-                    {
-                        perm -= Permission::MAY_EXEC;
-                    } else {
-                        return_errno_with_message!(
-                            Errno::EACCES,
-                            "root execute permission denied: no execute bits set"
-                        );
-                    }
-                }
+            if perm.may_exec()
+                && !mode.is_owner_executable()
+                && !mode.is_group_executable()
+                && !mode.is_other_executable()
+            {
+                return_errno_with_message!(
+                    Errno::EACCES,
+                    "root execute permission denied: no execute bits set"
+                );
             }
+            return Ok(());
         }
 
         if metadata.uid == creds.fsuid() {

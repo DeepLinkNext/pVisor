@@ -352,8 +352,83 @@ static int wal_scan(unsigned count)
     return 0;
 }
 
+static int cache_routing(int private)
+{
+    int other = -1;
+    if (private) {
+        other = open("/file-0", O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(other >= 0 && write(other, "old", 3) == 3);
+    }
+    int fd[8];
+    for (int i = 0; i < 8; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "/file-%d", i);
+        fd[i] = open(name, O_RDONLY);
+        assert(fd[i] >= 0);
+    }
+    for (int pass = 0; pass < 16; ++pass) {
+        /* Outlive the private fixture's 1 ms metadata TTL. */
+        assert(usleep(4000) == 0);
+        for (int i = 0; i < 8; ++i) {
+            expect_read(fd[i], 0, "old");
+            assert(lseek(fd[i], 0, SEEK_END) == 3);
+        }
+    }
+    if (private) {
+        expect_read(fd[0], 0, "old");
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child)
+            _exit(pwrite(other, "new", 3, 0) == 3 ? 0 : 1);
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        expect_read(fd[0], 0, "new");
+        assert(pwrite(other, "tail", 4, 3) == 4);
+        assert(lseek(fd[0], 0, SEEK_END) == 7);
+        expect_read(fd[0], 0, "newtail");
+        assert(close(other) == 0);
+    } else {
+        await_host("restore-mtime");
+        expect_read(fd[0], 0, "new");
+        await_host("grow");
+        assert(lseek(fd[0], 0, SEEK_END) == 7);
+        expect_read(fd[0], 0, "newtail");
+        await_host("shrink");
+        assert(lseek(fd[0], 0, SEEK_END) == 2);
+        expect_read(fd[0], 0, "ne");
+        await_host("replace");
+        expect_read(fd[0], 0, "ne");
+        int fresh = open("/file-0", O_RDONLY);
+        assert(fresh >= 0);
+        expect_read(fresh, 0, "replacement");
+        assert(close(fresh) == 0);
+        /* Allocate parent node IDs together, not interleaved with child IDs.
+           A stride of two aliases four queues into just two in the control. */
+        for (int i = 0; i < 8; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dir-%d", i);
+            struct stat st;
+            assert(stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        for (int i = 0; i < 128; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dir-%d/item", i % 8);
+            struct stat st;
+            assert(stat(path, &st) == 0 && st.st_size == i % 8);
+        }
+    }
+    for (int i = 0; i < 8; ++i)
+        assert(close(fd[i]) == 0);
+    puts("CACHE_ROUTING_OK");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--private-cache"))
+        return cache_routing(1);
+    if (argc == 2 && !strcmp(argv[1], "--shared-cache"))
+        return cache_routing(0);
     if (argc == 2 && !strcmp(argv[1], "--handoff")) {
         parallel_io(1);
         return 0;
@@ -386,8 +461,11 @@ int main(int argc, char **argv)
     int reader = open("/subject", O_RDONLY);
     int updater = open("/subject", O_RDWR);
     int writer = open("/subject", O_WRONLY);
-    if (reader < 0 || updater < 0 || writer < 0)
+    if (reader < 0 || updater < 0 || writer < 0) {
+        fprintf(stderr, "subject open: reader=%d updater=%d writer=%d errno=%d\n",
+                reader, updater, writer, errno);
         return 21;
+    }
     expect_read(reader, 0, "old");
     expect_read(updater, 1, "ld");
     char byte;

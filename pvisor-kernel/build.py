@@ -103,6 +103,34 @@ def kernel_image(elf_path: Path, architecture: str = "x86_64") -> tuple[bytes, i
         return bytes(image), start, entry
 
 
+def build_redirect(source: Path, env: dict[str, str]) -> None:
+    """Extract only position-independent user code, never kernel text."""
+    from elftools.elf.elffile import ELFFile
+
+    vdso = source / "vdso"
+    obj = vdso / "redirect.o"
+    subprocess.run(
+        [
+            env["RUSTC"],
+            "--crate-type=lib",
+            "--target=x86_64-unknown-none",
+            "--emit=obj",
+            str(vdso / "redirect_x86.rs"),
+            "-o",
+            str(obj),
+        ],
+        env=env,
+        check=True,
+        stdout=sys.stderr,
+    )
+    with obj.open("rb") as stream:
+        elf = ELFFile(stream)
+        if elf.get_section_by_name(".rela.text.redirect") is not None:
+            raise RuntimeError("vDSO continuation contains unresolved relocations")
+        code = elf.get_section_by_name(".text.redirect").data()
+    (vdso / "redirect.bin").write_bytes(code)
+
+
 def build(args: argparse.Namespace) -> Path:
     if sys.platform not in {"linux", "darwin"}:
         raise RuntimeError("Rust native kernel requires a Linux or macOS build host")
@@ -204,6 +232,8 @@ def build(args: argparse.Namespace) -> Path:
             shutil.copy2(file, copied)
         env["VDSO_LIBRARY_DIR"] = str(source / "vdso")
         env["CARGO_TARGET_DIR"] = str(work / "target")
+        if architecture == "x86_64":
+            build_redirect(source, env)
         if architecture == "aarch64":
             host = next(
                 line.removeprefix("host: ")

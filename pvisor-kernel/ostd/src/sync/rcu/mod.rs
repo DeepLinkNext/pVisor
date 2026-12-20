@@ -533,9 +533,24 @@ impl<T: Send + 'static> Drop for RcuDrop<T> {
 #[inline]
 pub(crate) unsafe fn finish_grace_period() {
     let rcu_monitor = RCU_MONITOR.get().unwrap();
-    // SAFETY: The caller ensures safety.
-    unsafe {
-        rcu_monitor.finish_grace_period();
+    if rcu_monitor.needs_report() {
+        // SAFETY: The caller ensures safety.
+        unsafe { rcu_monitor.report_and_drain() };
+    }
+}
+
+/// A syscall loop can retire pages without switching tasks. Only validate
+/// an RCU quiescent point here if there is work to do.
+#[inline]
+pub(crate) fn report_before_user_entry() {
+    if crate::IN_BOOTSTRAP_CONTEXT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let monitor = RCU_MONITOR.get().unwrap();
+    if monitor.needs_report() {
+        crate::task::atomic_mode::might_sleep();
+        // SAFETY: User entry skips bootstrap, so might_sleep excludes RCU readers.
+        unsafe { monitor.report_and_drain() };
     }
 }
 

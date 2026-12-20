@@ -77,6 +77,7 @@ impl ReplyBufs {
 /// A waiter for one submitted FUSE request.
 #[must_use]
 pub struct FuseWaiter {
+    pub(super) trace_id: u64,
     /// Reply buffers in virtqueue descriptor order. The first buffer is the
     /// [`ReplyHeader`] whenever a reply is expected.
     reply_bufs: ReplyBufs,
@@ -88,6 +89,7 @@ impl FuseWaiter {
     /// Creates a waiter for a request's reply buffers.
     pub(super) fn new(reply_bufs: ReplyBufs) -> Self {
         Self {
+            trace_id: 0,
             reply_bufs,
             status: SpinLock::new(FuseStatus::Pending),
             wait_queue: WaitQueue::new(),
@@ -138,11 +140,19 @@ impl FuseWaiter {
             // The queue owns the submitted request (and all DMA buffers) until used.
             return Err(FuseError::TimedOut);
         }
+        self.trace(super::RequestEvent::Resume);
         Ok(completed.unwrap())
+    }
+
+    pub(super) fn trace(&self, event: super::RequestEvent) {
+        if self.trace_id != 0 {
+            super::REQUEST_TRACE.get().unwrap()(self.trace_id, event);
+        }
     }
 
     /// Records completion and wakes waiters.
     pub(super) fn wake_completed(&self, completion: FuseCompletion) {
+        self.trace(super::RequestEvent::Complete);
         let should_wake = {
             let mut current_status = self.status.lock();
             if !current_status.is_pending() {

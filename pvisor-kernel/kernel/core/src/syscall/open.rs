@@ -92,8 +92,7 @@ fn do_open(
         return do_open_tmpfile(path_resolver, fs_path, &open_args);
     }
 
-    let (lookup_res, observed) =
-        path_resolver.lookup_inner(fs_path, open_args.follow_tail_link())?;
+    let (lookup_res, observed) = path_resolver.lookup_for_open(fs_path, &open_args)?;
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
         LookupResult::Resolved(path) => Arc::new(path.open_observed(open_args, observed)?),

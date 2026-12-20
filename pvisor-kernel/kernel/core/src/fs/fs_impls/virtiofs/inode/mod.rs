@@ -28,7 +28,7 @@ use aster_fuse::{
         rename::{RenameOperation, RenameReq},
         rmdir::RmdirOperation,
         symlink::SymlinkOperation,
-        unlink::UnlinkOperation,
+        unlink::{UnlinkNlinkOperation, UnlinkOperation},
     },
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
@@ -202,6 +202,7 @@ impl VirtioFsInode {
                 metadata,
                 attr_valid_until,
                 no_set_id_until: attr_valid_until,
+                data_epoch: None,
                 attr_version,
             }),
             entry_valid_until: Mutex::new(entry_valid_until),
@@ -257,6 +258,7 @@ impl VirtioFsInode {
 
     pub(super) fn expose_page_cache(&self) -> Result<Arc<Vmo>> {
         let mut inner = self.inner.write();
+        inner.data_epoch = None;
         let cache = self.ensure_page_cache(&mut inner)?;
         if !cache.exposed {
             let fs = self.fs_ref();
@@ -342,6 +344,8 @@ struct InodeInner {
     metadata: Metadata,
     attr_valid_until: Duration,
     no_set_id_until: Duration,
+    // Only certifies clean buffered data and EOF, never permissions or names.
+    data_epoch: Option<u64>,
     attr_version: AttrVersion,
 }
 
@@ -777,6 +781,10 @@ impl Inode for VirtioFsInode {
         Ok(child)
     }
 
+    fn can_create_without_lookup(&self) -> bool {
+        self.nodeid() != FUSE_ROOT_ID && self.fs_ref().session().supports_metadata_ops()
+    }
+
     fn create_exclusive_open(
         &self,
         name: &str,
@@ -881,23 +889,33 @@ impl Inode for VirtioFsInode {
     }
 
     fn unlink(&self, child_dentry: &Dentry) -> Result<()> {
+        self.unlink_observed(child_dentry).map(|_| ())
+    }
+
+    fn unlink_observed(&self, child_dentry: &Dentry) -> Result<Option<usize>> {
         let fs = self.fs_ref();
         let name = child_dentry.name();
         if let Some(stage) = fs.wal_stage() {
-            return stage.lock().unlink(self.ino(), &name);
+            return stage.lock().unlink(self.ino(), &name).map(|_| None);
         }
         let child = child_dentry
             .inode()
             .downcast_ref::<VirtioFsInode>()
             .unwrap();
 
-        fs.session()
-            .do_fuse_op(self.nodeid(), UnlinkOperation::new(&name))?;
+        let op = UnlinkOperation::new(&name);
+        let count = if fs.session().supports_metadata_ops() {
+            fs.session()
+                .do_fuse_op(self.nodeid(), UnlinkNlinkOperation(child.nodeid(), op))?
+        } else {
+            fs.session().do_fuse_op(self.nodeid(), op)?;
+            None
+        };
 
         self.expire_attr_cache();
         child.expire_attr_cache();
 
-        Ok(())
+        Ok(count)
     }
 
     fn rmdir(&self, child_dentry: &Dentry) -> Result<()> {

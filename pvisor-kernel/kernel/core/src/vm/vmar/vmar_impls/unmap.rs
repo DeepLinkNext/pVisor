@@ -16,6 +16,8 @@ impl Vmar {
     /// After being cleared, this VMAR will become an empty VMAR.
     pub(super) fn clear(&self) {
         let mut inner = self.inner.write();
+        #[cfg(target_arch = "x86_64")]
+        inner.revoke_redirect(self, 0..VMAR_CAP_ADDR);
         for vm_mapping in inner.vm_mappings.iter() {
             if let Some(mut rmap) = vm_mapping.lock_rmap() {
                 rmap.remove(self.weak_self.clone(), vm_mapping.map_to_addr());

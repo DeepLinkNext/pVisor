@@ -154,7 +154,28 @@ static void check_concurrent_delivery(void)
     close(ack[1]);
 }
 
+static void check_stopped_return(int signo)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(raise(SIGSTOP) == 0);
+        _exit(37);
+    }
+    int status;
+    assert(waitpid(child, &status, WUNTRACED) == child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(kill(child, signo) == 0);
+    assert(waitpid(child, &status, 0) == child);
+    if (signo == SIGKILL)
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    else
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 37);
+}
+
 #ifdef __x86_64__
+enum { TRACED_RCX = 0x1234, TRACED_R11 = 0x5678 };
+
 static void check_syscall_stops(void)
 {
     pid_t child = fork();
@@ -162,7 +183,10 @@ static void check_syscall_stops(void)
     if (child == 0) {
         assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
         assert(raise(SIGSTOP) == 0);
-        _exit(syscall(SYS_getpid) > 0 ? 0 : 1);
+        long pid = SYS_getpid, cx;
+        register long flags_reg __asm__("r11");
+        __asm__ volatile("syscall" : "+a"(pid), "=c"(cx), "=r"(flags_reg) : : "cc", "memory");
+        _exit(pid > 0 && cx == TRACED_RCX && flags_reg == TRACED_R11 ? 0 : 1);
     }
     int status;
     assert(waitpid(child, &status, 0) == child && WIFSTOPPED(status));
@@ -176,8 +200,13 @@ static void check_syscall_stops(void)
         struct user_regs_struct regs;
         assert(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0);
         if (regs.orig_rax == SYS_getpid) {
-            if (stops == 1)
+            if (stops == 1) {
                 assert(regs.rax == (unsigned long)child);
+                // SYSRET would clobber the tracer's edits with RIP and RFLAGS.
+                regs.rcx = TRACED_RCX;
+                regs.r11 = TRACED_R11;
+                assert(ptrace(PTRACE_SETREGS, child, NULL, &regs) == 0);
+            }
             ++stops;
         }
     }
@@ -197,6 +226,8 @@ int main(void)
     check_interrupted_read(0);
     check_interrupted_read(SA_RESTART);
     check_concurrent_delivery();
+    check_stopped_return(SIGCONT);
+    check_stopped_return(SIGKILL);
 #ifdef __x86_64__
     check_syscall_stops();
 #endif

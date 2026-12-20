@@ -109,6 +109,11 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn has_tracee_status(&self) -> bool {
+        self.tracee_status.get().is_some()
+    }
+
     pub(crate) fn process(&self) -> Arc<Process> {
         self.process.upgrade().unwrap()
     }
@@ -391,6 +396,8 @@ impl ContextPthreadAdminApi for Context<'_> {
     }
 
     fn credentials_mut(&self) -> Credentials<ReadWriteOp> {
+        #[cfg(target_arch = "x86_64")]
+        self.thread_local.identity_offset.set(None);
         self.posix_thread.credentials.dup().restrict()
     }
 }

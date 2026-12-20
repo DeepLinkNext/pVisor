@@ -388,6 +388,12 @@ impl Scheduler for ClassScheduler {
                 && rq.can_handoff_to(&thread));
         rq.enqueue_task(task, kind, Some(flags));
         self.publish_load(cpu, &rq);
+        if crate::syscall::fs_trace::enabled()
+            && flags == EnqueueFlags::Wake
+            && let Some(posix) = thread.as_posix_thread()
+        {
+            crate::syscall::fs_trace::wake(posix.tid(), cpu);
+        }
 
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled() && !should_preempt {

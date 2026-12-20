@@ -110,8 +110,8 @@ impl<'a, T: DirentHeader> DirentBufferReader<'a, T> {
         Ok(())
     }
 
-    fn flush_slots(&mut self, boundaries: &[(usize, usize)], next_slot: &mut usize) -> Result<()> {
-        let Some(&(_, resume_slot)) = boundaries.last() else {
+    fn flush_batch(&mut self, boundaries: &[(usize, usize)], cursor: &mut usize) -> Result<()> {
+        let Some(&(_, resume)) = boundaries.last() else {
             return Ok(());
         };
         match self
@@ -120,7 +120,7 @@ impl<'a, T: DirentHeader> DirentBufferReader<'a, T> {
         {
             Ok(bytes) => {
                 self.read_len += bytes;
-                *next_slot = resume_slot;
+                *cursor = resume;
                 self.records.clear();
                 Ok(())
             }
@@ -130,7 +130,7 @@ impl<'a, T: DirentHeader> DirentBufferReader<'a, T> {
                     boundaries.iter().rev().find(|&&(end, _)| end <= copied)
                 {
                     self.read_len += bytes;
-                    *next_slot = slot;
+                    *cursor = slot;
                 }
                 Err(err.into())
             }
@@ -154,6 +154,7 @@ impl<T: DirentHeader> DirentVisitor for DirentBufferReader<'_, T> {
             ino,
             type_,
             offset,
+            resume: offset,
         })?;
         self.read_len += self
             .writer
@@ -161,27 +162,27 @@ impl<T: DirentHeader> DirentVisitor for DirentBufferReader<'_, T> {
         Ok(())
     }
 
-    fn visit_slots(
+    fn visit_batch(
         &mut self,
         entries: &mut dyn Iterator<Item = DirentRef<'_>>,
-        next_slot: &mut usize,
+        cursor: &mut usize,
     ) -> Result<()> {
         self.records.clear();
         let mut boundaries = [(0, 0); 32];
         let mut count = 0;
         for entry in entries {
             if let Err(err) = self.append(&entry) {
-                self.flush_slots(&boundaries[..count], next_slot)?;
+                self.flush_batch(&boundaries[..count], cursor)?;
                 return Err(err);
             }
-            boundaries[count] = (self.records.len(), entry.offset + 1);
+            boundaries[count] = (self.records.len(), entry.resume);
             count += 1;
             if count == boundaries.len() {
-                self.flush_slots(&boundaries, next_slot)?;
+                self.flush_batch(&boundaries, cursor)?;
                 count = 0;
             }
         }
-        self.flush_slots(&boundaries[..count], next_slot)
+        self.flush_batch(&boundaries[..count], cursor)
     }
 }
 

@@ -17,6 +17,14 @@ bytes. A qualified read-only open returns a nonzero object ID and a fixed
 length; the ID identifies data within the session, not permission to open
 it. `CREATE` and `OPENDIR` retain the base reply even on these sessions.
 
+Virtio-fs device bit 11 (`PVISOR_METADATA_OPS`) enables `UNLINK_NLINK`
+(`0x50560006`). The header identifies the parent. The body is the pinned
+child node ID as a little-endian u64 followed by the NUL-terminated leaf
+name. Success returns one little-endian u64: a post-unlink link count or
+`u64::MAX` if unavailable. The two host operations are not atomic. An
+unavailable observation must never cause a retry of the mutation.
+Standard `UNLINK` remains header-only on success.
+
 ## Scope
 
 This crate only describes the FUSE protocol. It does not choose a transport,
