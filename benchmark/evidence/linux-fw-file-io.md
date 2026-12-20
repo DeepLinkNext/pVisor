@@ -106,12 +106,7 @@ timings) measured baseline → final:
 
 The inline path eliminates the worker round trip, **not** the check. The
 IRQ path removes one acknowledgement access, **not** the write reply.
-For shipping behavior, the vendor ID follows the bit-22 offer, as in old
-snapshots. Thus `PVISOR_VM_FS_IRQ_READ_ACK=0` selects the standard transport
-for Linux; the inline-only experimental arm is not a shipping configuration.
-For a reproducible three-way ablation use neither, default with
-`PVISOR_VM_FS_INLINE_METADATA=0`, and default. Set these in the host
-environment of `vm_api_case` directly; the Criterion gate sanitizes it.
+For the current transport comparison, see the [firmware probe](../../fw/README.md#linux-virtio-fs-notifications).
 
 ## Explicit publication: eight files as one new directory
 

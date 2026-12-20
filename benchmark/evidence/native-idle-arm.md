@@ -16,8 +16,8 @@ resume and exit with the authenticated status `7`.
 
 The three arms are periodic tick (handoff disabled), ABI v2 with the 50 ms
 guest retry, and ABI v2 with the host LAPIC arm interrupt. The follow-up
-uses one binary and the same embedded guest for all three arms; the retry
-arm sets `PVISOR_DIAG_NATIVE_IDLE_WAKE=0` to withhold the interrupt extension.
+used one binary and the same embedded guest for all three arms, withholding
+the interrupt extension in the retry arm.
 The periodic control has no arm-to-pause sample. CPU time sums all runner threads' `/proc` `schedstat`
 runtime, not only the vCPU. The timing excludes boot, host arm phase offset
 from the latency interval, and input delivery/exit from both intervals.
@@ -25,8 +25,7 @@ from the latency interval, and input delivery/exit from both intervals.
 The [KVM fixture](../../crates/pvisor-vm/tests/native_idle_handoff.rs) runs
 the short diagnostic with `PVISOR_CASE_IDLE_DIAGNOSTIC` set; use `periodic`
 to disable handoff and deadlines or set it to the arm name otherwise.
-To reproduce the historical handoff arms, set `PVISOR_DIAG_NATIVE_TICKLESS=0`
-and leave the wall-only override unset. Pass the shared phase offset in
+The measured handoff arms used periodic accounting. Pass the shared phase offset in
 `PVISOR_CASE_IDLE_ARM_PHASE_MS`. The ordinary fixture separately
 checks device wake, timer wake and resume-and-arm. Enable `PVISOR_DIAG_IDLE=1`
 only in the untimed check to distinguish an injected `native_arm_irq` from

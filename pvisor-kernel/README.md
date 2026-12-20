@@ -593,7 +593,7 @@ first traversal from repeated scans of a working set larger than the cache.
 With explicitly immutable lowers and a guest-exclusive upper, virtio-fs can
 import positive entries with `READINDEX` when DAX and host writeback are off.
 Fresh Linux-hosted overlays can also qualify through [stable namespace
-leases](../crates/pvisor-vm/runtime-policy.md#native-boot-and-cache-policy).
+leases](../crates/pvisor-vm/README.md#guest-目录镜像).
 Four distinct successful host lookups in a directory
 admit a 16 KiB page. A hit and at least three quarters consumption can admit
 one continuation of up to 512 KiB. Each mount retains at most one such image.
@@ -819,29 +819,20 @@ The profiling timer checks total CPU time and compares it with the enclosing
 `getrusage` deltas; the workload does not require a fixed system-time share.
 The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.
 It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU usage.
-See the [CPU-runtime engineering measurements](../benchmark/evidence/native-cpu-runtime.md)
-for the measured cost of this mode.
 
 ## Tests and hardware acceptance
 
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
 back its write, rejects forged exit ioctls, and exits with code 7.
-On Apple Silicon, the aarch64 Rust guest passed this workload on HVF with
-one vCPU and 256 MiB. The VM used the embedded Rust kernel and supervisor,
-returned exit code 7, and persisted the expected file on the host. ARM KVM
-workload acceptance remains pending.
+On Apple Silicon use one vCPU and 256 MiB with HVF. ARM KVM workload
+acceptance remains pending.
 
 `tests/clock_refresh.c` calls both coarse clocks directly through the guest
 vDSO after a 1.25 s sleep and during a 400 ms userspace loop. It checks the
 coarse values against raw clock syscalls. Build it as a static Linux binary
 for the guest architecture and run it as `/probe` with a 15 s host timeout.
-On aarch64/HVF it returned `CLOCK_REFRESH_OK` with exit code zero using the
-existing periodic architectural timer. The same guest passed
-`wall_deadline.c periodic`, `cpu_runtime.c ordinary` and the short-burst
-accounting regression. The two-thread scheduling probe passed
-`SCHED_OTHER`, `SCHED_RR`, thread join and signal delivery. For the paired sampled control and interval results,
-see the [engineering record](../benchmark/evidence/native-cpu-runtime.md#apple-silicon-hvf-short-burst-accounting).
+Expect `CLOCK_REFRESH_OK` and exit code zero.
 
 To repeat the clock probe on Apple Silicon, run from the repository root
 with the development toolchain, Zig and Python 3. Set `PVISOR_KRUNFW_PATH`
@@ -1409,19 +1400,11 @@ task. A CPU cannot halt while ready callbacks remain.
 `tests/maps_fault.c` reads `/proc/self/maps` into untouched buffers while
 another thread changes mappings. Expect `MAPS_FAULT_OK` on one or more vCPUs.
 
-On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
-and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the
-configured CPU count at both sizes. With admission bypassed
-for diagnosis, a single-vCPU probe passed at 8 MiB but the image did not fit
-at 7 MiB. Before boot-stack reclamation, a 16-vCPU boot at 16 MiB exhausted
-the kernel heap. These observations do not extend the supported sizes.
-
-The x86 image starts at 2 MiB rather than 128 MiB. The guest uses 64 KiB task
+The x86 image starts at 2 MiB. The guest uses 64 KiB task
 stacks. Virtio-fs small DMA pools grow on demand per device. Each direction
 retains at most one control buffer of up to one page for the next request of
 the same length. Reuse requires exclusive ownership: neither an in-flight
-descriptor nor a caller parsing a reply may still hold the buffer. This saves
-allocation, not FUSE requests, and does not extend metadata validity.
+descriptor nor a caller parsing a reply may still hold the buffer.
 Each direction's large arena is shared across devices and reserved on its first allocation over
 one page. Together the arenas use at most one eighth of usable RAM (up to
 16 MiB total); requests that do not fit use per-request DMA. Network pools
@@ -1436,8 +1419,6 @@ At `BOOT_MEMORY_READY`, record the guest's `MemFree` and the runner's
 `/proc/<pid>/smaps_rollup` `Pss`, then write `!` to stdin and require exit 0.
 Compare identical guest binaries, vCPU/RAM and shares. Guest free pages and
 host residency are different measurements; neither is a VM density limit.
-The [KVM engineering comparison](../benchmark/evidence/native-guest-boot-resources.md)
-separates AP startup, headless VT allocation, and DMA pools.
 
 ## License
 

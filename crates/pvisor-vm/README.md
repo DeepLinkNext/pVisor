@@ -8,8 +8,6 @@ pVisor 的 Rust VM 运行时。VMM、设备、架构支持和虚拟化后端在�
 
 ## 实验性 Rust native kernel
 
-宿主侧开关的默认值、资源准入条件和已移除的实验变量见[运行策略清单](runtime-policy.md)。
-
 Linux 固件保持默认。`PVISOR_GUEST_KERNEL=rust-native` 显式选择
 根目录 [`pvisor-kernel`](../../pvisor-kernel/README.md) 的内置裁剪源码构建。
 Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rust native 两个压缩内核，
@@ -65,7 +63,8 @@ bundle 元数据、物理地址、长度和 SHA-256 在编译嵌入前验证；�
 Linux x86_64/KVM 的 Rust guest 默认启用空闲停 tick 和按需抢占，不要求 idle handoff。
 单 vCPU 使用区间计账并移除忙时 1 kHz 记账 tick。KVM 提供 steal time 时扣除宿主调度等待，
 缺少该能力时直接使用 TSC。aarch64 Rust guest 从架构计数器结算运行区间，周期中断继续处理
-墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TIMER=periodic` 可切回周期采样对照。验收方法见
+墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TIMER` 默认为 `auto`，`periodic`
+切回周期采样，Linux x86_64 还支持 `deadline`（保留忙时计账 tick）。验收方法见
 [Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
@@ -77,18 +76,16 @@ Linux x86_64/KVM 的全新 Rust native VM 默认尝试使用宿主透明大页�
 普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
 对齐的 memslot，并向 Linux 请求 `MADV_HUGEPAGE`；首尾余量、嵌入内核和
 共享设备窗口不请求。无法对齐或请求失败时使用原 RAM 布局。文件背书和恢复
-路径不使用此开关。不预留 hugetlb 页、不主动 fault-in RAM，也不修改宿主
-THP 策略。日志中的 `advised_bytes` 只是请求范围，不是宿主实际大页驻留量，
-也不是 KVM 二阶段大页覆盖率。此开关不改变 guest 空闲页报告行为。
+路径不请求 THP。`advised_bytes` 记录请求范围，实际驻留由宿主 THP 策略决定。
 
 Linux/KVM 的 Rust native guest 空闲页回收按实际宿主 RAM 映射分段，只在同一
 映射内合并相邻或重叠区间；允许一条报告跨越连续的匿名 RAM memslot。报告
-必须使用可写描述符并覆盖完整宿主页；跨越空洞、设备窗口、只读、文件背书
-或 hugetlb RAM 的描述符不回收。回收建议完成后才更新 used ring；确认
+必须使用可写描述符并覆盖完整宿主页；跨越空洞、设备窗口、只读或 hugetlb RAM
+的描述符不回收。文件背书仅允许下文限定的 WAL 源 RAM。回收建议完成后才更新 used ring；确认
 不代表宿主实际释放了页面。由 pager 接管的报告不走这条路径。
-Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
-`PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` 可关闭。Linux 固件不收到该启动参数，
-沿用原接收路径。
+Linux x86_64/KVM 上，`PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING` 默认为 `1`，
+允许回收上述 RAM。`anonymous` 仅允许匿名 RAM，
+`0` 关闭 guest 报告。此设置只适用于 Rust native guest。
 
 On Linux x86_64/KVM, the root WAL uses the first shared-memory address
 above guest RAM. It stays at 4 GiB when RAM fits below the MMIO gap.
@@ -321,10 +318,10 @@ Unix virtio-fs 在 VMM attach 构造边界一次读取并验证 Host FS 环境�
 `PVISOR_VM_FS_WRITEBACK` 使用三态规则：仅字符串 `0` 显式关闭，
 其他 UTF-8 值启用；未设置或非 Unicode 在新 session 关闭，但允许恢复快照的 WB 状态。
 共享 OPEN 的非法设置仍仅在创建 OverlayFS 时拒绝，不影响 passthrough/null FS。
-RNGK 的缓存准入由挂载契约和会话决定，详见[策略与旧变量迁移](runtime-policy.md#native-boot-and-cache-policy)。
+RNGK 的缓存准入取决于挂载契约和会话，见[目录镜像](#guest-目录镜像)和[数据对象](#independent-immutable-lower-data-objects)。
 Linux 固件的目录名、逻辑目录和逻辑数据实验仍独立解析，默认关闭。
 prepared-copy-up 和 object-read-barriers 仍默认关闭，显式值只接受 `0` 或 `1`。
-诊断开关 `PVISOR_FS_PROFILE` 不参与此行为配置，不声称所有 FS 相关环境都被冻结。
+`PVISOR_FS_PROFILE` 只控制诊断计数。
 此 profile 不进入公开 API 或快照，也不改变 Windows 独立 FS 的设置读取行为。
 
 Linux 的 FUSE mmap 写回始终使用 guest 指定的文件偏移，即使内核选中了
@@ -934,10 +931,6 @@ Rust supervisor 的可选私有 tmpfs 契约见 [pvisor-guest](../pvisor-guest/R
 
 运行时不下载、编译、校验发行版、维护固件缓存或提供版本/准备 API；固件构建、获取和打包属于仓库构建工具与 Python packaging。调用方使用本地 resolver，并通过 setter 把精确文件交给 runner，负责宿主隔离和证据存储。
 
-为保持 Run/证据协议兼容，部分记录标识、trace stage、环境变量和 runner 参数使用 `krun` 命名；VM 控制通过 Rust API 实现。基准证据只描述其实际测量的实现，不能作为其他实现的验证结果。
-
-硬件专名（如 `EAX/EBX/ECX/EDX`、`RTC`）、诊断含义明确的错误名称和持久化协议不因 lint 告警而改变；必要的局部豁免须说明理由。生成的 ABI 定义、跨平台 libc 字段宽度和 FUSE 协议签名须保持兼容。
-
 ## EXP-001 M0：observe-only vCPU 观测
 
 `api::VcpuObservationControl` 由 `VmmHandle` 实现，默认关闭，所有平台公开
@@ -1095,8 +1088,7 @@ root-device data-page retention is described below. Set
 `PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` in the host runner
 before device construction for the same-contract uncached A/B control; unset
 for caching. `PVISOR_FS_PROFILE=1` reports Core hit/miss/eviction counters; the
-shared Core README specifies bounds and exact measurement names. No real guest
-performance claim is made by these contract tests.
+shared Core README specifies bounds and exact measurement names.
 
 ## Rootfs data-cache default
 
@@ -1120,12 +1112,7 @@ New VM writeback and
 DAX remain default-off; existing explicit choices and saved writeback sessions
 keep their documented behavior.
 
-For Linux firmware only, before constructing the serving host runner, set
-`PVISOR_VM_CACHE_EXPERIMENT=off` for the uncached control or `root-data` for this
-profile; unset also selects `root-data`. The old frozen experiment's metadata,
-combined and no-open values are rejected rather than silently enabled. This
-variable controls admission to the optimization, not physical immutability.
-No per-request environment lookup is added.
+Linux firmware accepts `PVISOR_VM_CACHE_EXPERIMENT=root-data` (default) or `off`.
 
 ## Read-only local FLUSH experiment
 
@@ -1427,9 +1414,7 @@ Core mutation guard；整个修改期间禁用命中与填充。guard 在锁释�
 `exclusive_upper_absence_cache_requested`（请求值 `0|1`），Core 的
 `exclusive_upper_absence_cache_enabled` 才是实际生效值；暂时 mutation 禁用
 不会改变配置值。hit/miss、MissingLeaf/UnavailableParent 分类和失效计数用于
-诊断宿主物理查询变化，不代表少了 FUSE 请求或已经测得时间收益。
-guest 属性与 entry TTL 保持原值；本实验不修改内核、KEEP_CACHE、WB 或 DAX，
-也不把未测候选作为默认优化。
+诊断宿主物理查询变化。guest 属性和 entry TTL 保持原值。
 
 ## 普通只读目录
 
@@ -1478,8 +1463,8 @@ Linux symlink 不能存储 user xattr，因此其 guest UID/GID 保存在卷内�
 `.pvisor-managed` 目录，以 native device/inode/birth-time 标识，跨重命名、硬链接
 和 VM 重开保留。新建链接总是初始化所有权，不能继承已删除 inode 的旧记录。
 不跟随链接，不修改 target 或宿主 symlink 所有权；非 root 变更仍执行 guest
-所有权检查。symlink 时间戳仍使用 native 属性，虚拟 chown 本身不推进 ctime；
-不宣称这一路径已提供完整 POSIX 时间戳语义。后端必须提供 inode birth time 和目录 xattr。
+所有权检查。symlink 时间戳使用 native 属性，虚拟 chown 不推进 ctime。
+后端必须提供 inode birth time 和目录 xattr。
 birth time 查询与 passthrough 共用 Linux statx wire layout，并直接调用 syscall，
 不依赖 glibc 专有的 libc 绑定；GNU 和静态 musl 使用同一实现与布局测试。
 目录内记录兼容原有的 UID:GID 编码，新记录同时保留 mode。这个私有 inode
@@ -1488,9 +1473,9 @@ catalog 也用于 Linux 私有 rootfs 的 Unix socket：较旧宿主内核不允
 权限存放在 upper 的 `.wh..pvisor-socket-metadata` 控制目录。该目录使用 Core
 已有的保留 whiteout 命名空间，guest lookup、创建和目录遍历不能访问它。
 socket 记录以 device/inode/birth time 标识，重命名、硬链接和重开保留；
-历史无引用记录同样保留至私有 backing 删除，不假装已实现独立 GC。
+无引用记录保留至私有 backing 删除。
 这个根目录名称是保留名：lookup/readdir 不暴露，所有 guest 命名空间写入均拒绝。
-已存在但无版本标记的目录、损坏记录或不支持的后端返回错误，不把失败假装成成功。
+已存在但无版本标记的目录、损坏记录或不支持的后端返回错误。
 目录初始化和元数据更新由根目录 flock 跨 VM 串行化；记录以 fsync + 原子替换提交。
 删除 symlink 后保留其记录直到卷删除，以支持仍被 pin 的 inode；目前没有独立 GC，
 大量创建/删除链接会积累元数据。宿主直接编辑这些私有目录不在支持契约内。
@@ -1582,18 +1567,14 @@ Immutable 的 overlay 保留最近一个目录的名称/类型快照，供分页
 保留的名称数组、类型数组和路径按分配容量限制为约 4 MiB，超限不缓存。
 所有 namespace/metadata 修改在独占 operation guard 内先失效，失败也失效；
 已经打开的目录仍持有各自 Arc 快照。capture/restore/destroy 经过同一屏障，
-缓存不序列化；Mutable/lazy 物理投影不扩大资格。性能
-证据必须将目录导入与完整工作负载分开，不以减少枚举次数推导耗时收益。
-
-名称缓存统一采用上述保守失效规则，不提供按修改范围保留其他目录快照的模式。
-访问策略、guest rename 镜像协议和已打开目录的快照生命周期不变。
+缓存不序列化。
 
 在宿主 runner 启动前设置 `PVISOR_VM_GUEST_CACHE=0`，可整体关闭 guest
 目录元数据镜像和惰性只读 open；`1` 或未设置默认开启。该开关对所有
-virtio-fs attachment 生效，在 worker 构造时读取，非法值会导致启动失败。
+virtio-fs attachment 生效，在设备构造时读取，非法值会导致启动失败。
 关闭时宿主不协商 `FUSE_PVISOR_META`，同一份已打补丁的固件回到普通
 FUSE 查询和打开路径。1 MiB 请求窗口与预读、宿主 root-data 策略、TTL
-及 writeback/DAX 配置保持一致，用于隔离目录镜像和惰性 open 的整体收益。
+及 writeback/DAX 配置保持一致。
 已有快照恢复保留保存的协商状态；A/B 应分别启动新 VM。
 
 ```bash
@@ -1614,8 +1595,8 @@ upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 [Rust native kernel](../../pvisor-kernel/README.md#experimental-selection) 只移植正项
 `READINDEX`，仅为符合条件且允许 guest 缓存的挂载提供。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
-pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
-逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
+pVisor 协议。无 DAX 共享区和宿主写回时，设备检查物理不可变声明或上述逻辑目录资格；
+服务端在激活时重新获取并持有逻辑租约。
 下面的完整目录、负项、`readdir` 和惰性 `OPEN`
 行为仍是 Linux FW 的能力。
 
@@ -1716,10 +1697,6 @@ ROOTFS 须包含 `/usr/bin/python3`，FIRMWARE 是支持 DAX 的 libkrunfw 文�
 `mise run test -- pvisor-vm` 运行设备、快照和接口契约测试；macOS 自动使用仓库既有 Hypervisor entitlement 签署测试程序。真实 HVF/KVM 和本地 socket 测试需要宿主权限。Linux 测试中创建 VM 的用例需要可用 `/dev/kvm`。
 
 `repository_boundary` 检查所有工作区 manifest 与外部 Rust 调用者，保证 VM 核心组件只在本 crate 内编译。`api_contract` 保证 API 无条件编译、无方法体，并禁止私有适配器另设公开固有方法。
-
-外部源码扫描覆盖 `crates/` 和 `benchmark/`，包括迁入 guest 的 allocator reclaim；
-不依赖已退役的顶层 `tools/`。临时仓库回归同时检查缺少该目录仍能扫描，
-以及 guest preload 中引入旧 VM runtime 时仍会失败。
 
 真实 Linux guest 的独立 rootfs/RAM 保存与恢复验证使用 `mise run test-environment-snapshot`，整机冷恢复使用 `mise run test-linux-cold-restore`（均为 Apple Silicon HVF 的私有专项入口）。报告保存到 `${CARGO_TARGET_DIR:-target}/vm-validation/`，可传 `--report PATH` 覆盖；固件需先通过 `mise run fw -- build` 准备，并将 `PVISOR_CASE_VM_LIBRARY_DIR` 指向生成的 dylib 目录，默认读取构建目录的 `release/`。guest 探针在 `src/probes/guest_linux.rs`，readiness 使用原子 rename 发布，避免把探针写文件的中间状态误判为恢复失败。底层 CPU/RAM 与 VMM-thread CPU/RAM/GIC 检查分别使用 `mise run test-hvf-cold-restore` 和 `mise run test-vm-snapshot-state`，它们的报告只描述各自覆盖的范围。mise 负责编译、签名与签名校验；Python 只运行已构建的探针并检查状态和报告。环境快照验证仍为源进程与恢复进程复制同一个已签名 runner 到私有目录。
 
@@ -1929,7 +1906,7 @@ staged OverlayFS 的新会话默认不协商 FUSE_WRITEBACK_CACHE；构造前设
 转换为 O_RDWR 以支持部分页回读，O_APPEND 由 guest 计算 offset，原生 FD
 清除 O_APPEND。未协商批量扩展时，close/fsync 和 guest 后台回写使脏数据
 到达宿主；文件写入错误可能延后报告。协商状态随 backing 和 FUSE session 保存并校验，完整
-机器快照保留 guest 脏页，不声称排空 virtqueue 已把 guest 脏页刷到 stage。
+机器快照保留 guest 脏页。排空 virtqueue 不会将 guest 脏页刷到 stage。
 恢复仍拒绝 exported descriptors/DAX 等既有不支持状态。
 
 ### Host 大粒度写缓存基础
@@ -2011,13 +1988,6 @@ descriptor 引用释放、guest 输入被复用和 RAM gate 关闭后，host 队
 `host_buffer_protocol_write_detaches_guest_ram_before_backing_completion`
 进一步经过真实 FUSE WRITE 解码和 OverlayFs 接管路径，分别验证成功与
 延迟 ENOSPC，后台完成不修改此前的 guest 回复。
-这两项是所有权边界测试，不等于真实 VM offload/restore 验收。
-
-合版前仍须在 Linux/KVM 跑通受阻 backing 下的暂停/恢复、完整收尾与错误
-注入；待处理请求、恢复后唤醒和 stage 生命周期也须联测。guest writeback=1
-的历史 close→unlink→syncfs ENOENT 已有独立的宿主对象生命周期修复与 SDK
-正确性证据，见下文；这不属于 host 写缓存或完整 Agent IOCP 的验收。
-DAX、并行写 worker 和更大预算不作为补齐验收线的前置优化。
 
 ### Overlay 只读旧句柄
 
@@ -2100,31 +2070,9 @@ lower 保留原只读对象和逻辑属性墓碑，时间戳回写不修改物�
 `review-poll` 注入 deferred OPEN 的 ENOENT，验证 poll 只返回 POLLERR。
 `bench` 在同一显式 Immutable share 内执行三轮 stat256、scan300 和 open10000；
 它属于 B-FS-ENG 独立 SDK 计时，不与普通 CLI 工作区的结果合并。
-`review*` 与 `full` 是正确性探针，不使用其运行耗时作为性能结果。固件 0045 修复保留原生 parallel
-lookup/目录 alias 协议、regular-file mutation 与 deferred-open 发布的串行化区间，
-以及 auto-submount 的同步最终 RELEASE；性能需独立比较修复前后固件。
 
 writeback 预算探针按目标挂载的 `st_dev` 定位 BDI，分别检查根与附加 share 的
 strict limit、最大份额和最低字节预留，避免把无关 loop 设备当成 virtio-fs。
-2026-10-16 的历史 supervisor 复测记录了普通 CLI 在 WB 开启后
-close→unlink→syncfs 返回 ENOENT，旧0044/0045固件均可见；旧制品与失败现场保留。
-2026-10-17 的新宿主 SDK 回归在新0048与旧0047固件上均通过完整探针，
-包括 fd 已关闭的 unlink/rename-overwrite 后 syncfs；这验证宿主对象退休修复
-不依赖新压力算法。新宿主+0048的 backing EIO 用例也通过，PID1 以125报告失败。
-本地[正确性收据](../../benchmark/filesystem/.data/guest-writeback-correctness-20261017/receipt.json)
-关联三组成功与旧组合失败日志，保留为0048历史证据。
-
-0049v2 的[独立正确性收据](../../benchmark/filesystem/.data/guest-writeback-tuning-correctness-v2-20261017/receipt.json)
-关联新固件 FULL、故障注入 ERROR、同 inode 多 FD、7项固件合同及当时50项
-filesystem Python 合同；511项 Rust 通过与8项跳过明确复用未变化的宿主实现范围。
-原失败写入历史随后在512 MiB guest／2 GiB父预算下由5个全新 guest 完成，
-[压力验证](../../benchmark/filesystem/.data/guest-writeback-memory-v2-20261017/verification.json)
-保留225行、guest与host全字节校验及原分配错误未复现的记录。
-新的四臂 N5 曲线完成20个环境、900行；普通 CLI 则以同一0049v2固件对照
-WB0/1，PRE、独立诊断与 N5正式环境均通过。CLI七工具整体及 Ready 未检出收益，
-逐工作负载结果与回退点见[独立实验](../../docs/src/zh/lab-notes/filesystem-io-performance-analysis.md#guest-writeback-tuning)
-和[普通 CLI 数据](../../docs/src/zh/lab-notes/filesystem-io-performance-analysis.md#guest-writeback-cli)。
-探针时间不作为性能样本，新会话默认仍关闭 guest writeback。
 
 ```bash
 rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld \
@@ -2136,31 +2084,12 @@ PVISOR_VM_FS_WRITEBACK=1 target/debug/examples/guest_writeback_case \
   ROOTFS FIRMWARE /tmp/writeback-guest error
 ```
 
-上述命令对应 Linux x86_64 新验证路径。父进程拥有临时 upper，并校验
+在 Linux x86_64 上，父进程拥有临时 upper，并校验
 空闲定时回写、256文件关闭重开、rename/unlink、截断、关闭后立即卸载和最终提交。
 当前 full 探针还写入128 MiB以越过该小内存 guest 的压力目标，对同一4 KiB页
 覆盖16384次，并核对 O_SYNC 与8 MiB共享 mmap/msync及完整内容。故障用例用
-独立 runner 的文件大小限制模拟后台写失败，要求最终125。旧macOS/HVF入口仍需
-原有 entitlement；没有本次0048/宿主修复的对应新验证。PASS仅表示所述正确性范围。
-
-新增同 inode 多 FD 回归使用4线程独立打开同一文件，三代重写互不重叠的1 KiB
-字节区间；这些区间共享4 KiB页，部分写跨页。文件为2 MiB加256字节，累计写入
-6 MiB，交错114次 checked-close/reopen，并在写线程仍活动时短暂空闲15 ms，
-给提交 timer 推进机会。最后显式 fsync、syncfs，guest 与宿主分别核对完整长度及
-全部字节。该新增 full 探针已在0048基线上通过；[独立调用记录](../../benchmark/filesystem/.data/guest-writeback-tuning-correctness-20261017/full-baseline-0048.invocation.json)
-与原0048性能批次分开。0049v2 的新 FULL 也通过该用例，记录在上方的新正确性收据中；
-该正确性结果不用于推导性能收益。
-
-本次只修改 VM virtio-fs 执行路径，不改宿主 FUSE 的 dispatch。
-回归覆盖直接 kick/stop、短操作不偷取、长操作 backlog 原 ring 完成、
-同对象屏障、无关 namespace 修改及等待期间新 I/O admission，并保留
-hiprio、RAM lease、冻结与 writeback 恢复覆盖。性能结果使用独立冻结
-release 制品与正式配对批次，不由并发单测推导收益。
-
-设计参考 [virtiofsd 的线程池和 EVENT_IDX 处理](https://gitlab.com/virtio-fs/virtiofsd/-/blob/main/src/vhost_user.rs)
-及 [passthrough 的资源持有方式](https://gitlab.com/virtio-fs/virtiofsd/-/blob/main/src/passthrough/mod.rs)。
-并发调度使用 pVisor 内部实现，不复制上游代码；不提供 vhost-user 或
-上游的工作目录切换。只读 DAX 使用上文的独立权限、缓存和冻结契约。
+独立 runner 的文件大小限制模拟后台写失败，要求退出码 125。
+同 inode 多 FD 用例覆盖并发跨页写、关闭重开和同步后的完整内容校验。
 
 ## Guest idle handoff and conditional offload (experimental)
 
@@ -2227,12 +2156,7 @@ valid until revocation. A revoked epoch is never renewed. The native runner
 exchanges independent 500 ms heartbeats; three seconds of controller silence,
 EOF or malformed control messages terminate the runner instead of leaving an
 unmanaged pause. Health checks do not resume a healthy VM.
-The offload regression cases passed the focused Linux tests on 2026-10-17.
-The pvisor `vm_reasoning_rounds` engineering probe exercised repeated offload,
-timer/network revocation and stream delivery with the matching single-vCPU
-Linux/KVM firmware. Actual reclaim was observed, together with timer delays
-when wake raced with admitted writeback; this does not establish hard-real-time
-wake behavior, production density or support for other platforms.
+An in-flight writeback can delay a concurrent timer wake.
 
 Host-owned filesystem reads also expose `pending_host_reads`. READ (at most
 1 MiB per response) and read-only OPEN may detach their captured descriptor plan
@@ -2652,15 +2576,6 @@ the public API with the same static Linux workload on KVM, HVF and WHP.
 Product CLI coverage remains in the container and Session suites. Windows CI
 retains the existing WHP API smoke. See the [platform matrix](../../docs/src/en/reference/platforms.md)
 for supported features, inputs and results.
-
-## Snapshot allocation regression measurements
-
-The shared-RAM capture regression synchronizes source fixture writes before and
-after capture's allocation comparison, so delayed filesystem allocation is not
-attributed to capture. Byte contents, file offsets, unchanged source allocation
-and sparse destination checks remain enforced. KVM entry-failure diagnostics
-distinguish the host CPU returned by KVM from the runtime's vCPU ID; entry
-failures remain fatal.
 
 ## Apple Silicon 的空闲页实际释放
 
