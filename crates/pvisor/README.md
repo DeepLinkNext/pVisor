@@ -1469,7 +1469,13 @@ publication, a restart can still use the extracted root on the same boot. Runnin
 VMs and snapshot restores are not switched in place. Pool maintenance retains
 the recorded revision even if the catalog tag is removed. Readers and the
 publisher hold shared locks; removal of a cold-bound instance, subsequent runs
-and pool prune reclaim unreferenced imports. After a host reboot a surviving
+and pool prune reclaim unreferenced imports. Explicit removal outside Compose
+and the cold-run worker detach unused imports under the catalog lock. After
+checking references and unmounting any prefix view, they rename each import
+to `.retiring-<id>` and sync its parent. Bulk deletion runs outside the
+catalog under the exclusive directory lease and the store cleanup limit.
+A later collection retries an interrupted deletion after the lease expires.
+After a host reboot a surviving
 instance requires its recorded durable revision. A publication error is recorded
 in the import's `publication-error.json`; an explicit pull can retry publication
 for future instances.
@@ -1819,10 +1825,12 @@ revalidates its exclusive lease, running generation, owner epoch and released
 VMM lease. Removal still waits for the owner to finish and release its lease.
 After stop, removal checks the same ID and generation again. For ordinary
 non-Compose removal, the catalog protects rename, directory synchronization
-and shared image reclamation. A lease on the retired directory fences concurrent
+and shared image retirement. A lease on the retired directory fences concurrent
 cleanup of the same ID. Private tree deletion then runs outside the catalog,
-with up to four explicit removers per store doing bulk unlinks. A failed deletion can
-be retried with `pvisor rm --retired ID` after the original remover exits.
+with up to four explicit removers per store doing bulk unlinks. A separate
+queue lock lets one waiter check all four slots every 10 ms under contention.
+It releases the queue lock before deletion. A failed deletion can be retried
+with `pvisor rm --retired ID` after the original remover exits.
 
 Published TCP relays cancel the guest tunnel on client reset or failed input
 writes, releasing the bounded connection slot without waiting for the guest

@@ -2067,7 +2067,11 @@ impl Store {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn reap_retired_images(&self, directory: &Path) -> anyhow::Result<bool> {
+    fn reap_retired_images(
+        &self,
+        directory: &Path,
+        deferred: Option<&mut Vec<early_image::RetiredImport>>,
+    ) -> anyhow::Result<bool> {
         use pvisor_journal::api::{DurableFiles, Persistence};
 
         let file = match OpenOptions::new()
@@ -2093,7 +2097,7 @@ impl Store {
         Persistence::sync_directory(&self.retired_root())?;
         Persistence::sync_directory(&self.root.join("instances"))?;
         if plan.collect_cold_imports {
-            early_image::collect(self)?;
+            early_image::collect_imports(self, deferred)?;
         }
         live_fork::reap_projections(self, plan.projections)?;
         Ok(true)
@@ -2108,21 +2112,23 @@ impl Store {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn wait_for_cleanup_slot(&self, id: &str) -> anyhow::Result<File> {
-        // Spread waiters across the slots when all are busy. Hold no catalog lock here.
-        let preferred = usize::from_str_radix(id.get(..2).context("invalid retirement ID")?, 16)?
-            % Self::CLEANUP_SLOTS;
-        for offset in 0..Self::CLEANUP_SLOTS {
-            let slot = self.cleanup_slot((preferred + offset) % Self::CLEANUP_SLOTS)?;
-            match FileExt::try_lock_exclusive(&slot) {
-                Ok(()) => return Ok(slot),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-                Err(error) => return Err(error.into()),
+    fn wait_for_cleanup_slot(&self) -> anyhow::Result<File> {
+        // Only the head waiter scans. Release the queue lock before unlinking.
+        let queue = lease_file(&self.root.join("retire-queue.lock"))?;
+        FileExt::lock_exclusive(&queue)?;
+        let mut slots = (0..Self::CLEANUP_SLOTS)
+            .map(|i| self.cleanup_slot(i))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        loop {
+            for (i, slot) in slots.iter().enumerate() {
+                match FileExt::try_lock_exclusive(slot) {
+                    Ok(()) => return Ok(slots.swap_remove(i)),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let slot = self.cleanup_slot(preferred)?;
-        FileExt::lock_exclusive(&slot)?;
-        Ok(slot)
     }
 
     fn reap_retired(
@@ -2146,15 +2152,18 @@ impl Store {
                 lease
                     .try_lock_exclusive()
                     .context("retirement already in progress")?;
-                if self.reap_retired_images(directory)? {
-                    // The durable rename and shared image work are complete. Only
-                    // this private tree remains, fenced by the directory lease.
+                let mut imports = Vec::new();
+                if self.reap_retired_images(directory, _catalog.as_ref().map(|_| &mut imports))? {
+                    // Retired trees are now unreachable and protected by directory leases.
                     let _cleanup = if let Some(catalog) = _catalog {
                         drop(catalog);
-                        Some(self.wait_for_cleanup_slot(id)?)
+                        Some(self.wait_for_cleanup_slot()?)
                     } else {
                         None
                     };
+                    for import in imports {
+                        import.remove()?;
+                    }
                     // Keep the plan through a partial directory deletion. Once the
                     // plan is gone, only an empty retirement directory can remain.
                     let entries = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
@@ -5389,13 +5398,23 @@ mod tests {
         drop(owner);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn docker_removal_waits_for_private_cleanup_outside_the_catalog() {
+    #[rstest::rstest]
+    #[case::private(false)]
+    #[case::cold_import(true)]
+    fn docker_removal_waits_for_private_cleanup_outside_the_catalog(#[case] cold: bool) {
         let (_temporary, store, _) = fixture();
-        let instance = store.create(request()).unwrap();
+        let mut instance = store.create(request()).unwrap();
+        let imports = store.root.join("cold-imports");
+        let import_id = uuid();
+        if cold {
+            let _catalog = store.lock().unwrap();
+            private_directory(&imports.join(&import_id)).unwrap();
+            instance.image.cache.handle = format!("{}{import_id}", early_image::PREFIX);
+            store.save(&instance).unwrap();
+        }
         private_directory(&store.retired_root()).unwrap();
-        let queue: Vec<_> = (0..Store::CLEANUP_SLOTS)
-            .map(|_| store.wait_for_cleanup_slot(&instance.id).unwrap())
+        let mut queue: Vec<_> = (0..Store::CLEANUP_SLOTS)
+            .map(|_| store.wait_for_cleanup_slot().unwrap())
             .collect();
         for i in 0..Store::CLEANUP_SLOTS {
             let error = FileExt::try_lock_exclusive(&store.cleanup_slot(i).unwrap()).unwrap_err();
@@ -5410,7 +5429,10 @@ mod tests {
             let _ = tx.send(remover.force_remove(&id, false));
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !retired.exists() || observer.try_lock_exclusive().is_err() {
+        while !retired.exists()
+            || !lease_active(&store.root.join("retire-queue.lock")).unwrap()
+            || observer.try_lock_exclusive().is_err()
+        {
             assert!(
                 Instant::now() < deadline,
                 "catalog remained locked during cleanup"
@@ -5418,13 +5440,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(retired.join(RETIRED_IMAGES).is_file());
+        let detached = imports.join(format!(".retiring-{import_id}"));
+        if cold {
+            assert!(!imports.join(&import_id).exists());
+            assert!(detached.is_dir());
+        }
         assert!(rx.try_recv().is_err());
         drop(observer);
         assert!(store.remove_retired(&instance.id).is_err());
-        drop(queue);
+        // Free only the last slot while the first three stay occupied.
+        drop(queue.pop().unwrap());
         rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         task.join().unwrap();
-        assert!(!retired.exists());
+        assert!(!retired.exists() && !detached.exists());
     }
 
     #[test]

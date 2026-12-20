@@ -137,11 +137,11 @@ fn owned_mounts(
 }
 
 // Caller owns the exclusive directory lease. Never let permission repair descend into a mount.
-pub(super) fn remove_unmounted(dir: &Path) -> anyhow::Result<()> {
+pub(super) fn detach_mount(dir: &Path) -> anyhow::Result<()> {
     // The owner marker precedes every prefix mount and survives a killed worker. An
     // ordinary, exclusively leased import has no mounted view and uses its original GC.
     if !dir.join(OWNER).try_exists()? {
-        return Ok(crate::image::store::remove_import(dir)?);
+        return Ok(());
     }
     let mounts = || owned_mounts(dir, &fs::read("/proc/self/mountinfo")?, true);
     for path in mounts()? {
@@ -160,7 +160,6 @@ pub(super) fn remove_unmounted(dir: &Path) -> anyhow::Result<()> {
             path.display()
         );
     }
-    crate::image::store::remove_import(dir)?;
     Ok(())
 }
 
