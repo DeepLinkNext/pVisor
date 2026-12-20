@@ -473,7 +473,12 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn update_current(&mut self, flags: UpdateFlags) -> bool {
-        let (should_preempt, mut lookahead) = if let Some(((_, cur), rt)) = &mut self.current {
+        let (should_preempt, mut lookahead) = if let Some(((task, cur), rt)) = &mut self.current {
+            // Only sleep reopens the CPU claim. A wake already in flight must
+            // fail both enqueue attempts after the final dequeue.
+            if flags == UpdateFlags::Wait {
+                task.cpu().set_to_none();
+            }
             rt.update();
             let attr = &cur.sched_attr();
 
@@ -499,10 +504,7 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn dequeue_current(&mut self) -> Option<Arc<Task>> {
-        self.current.take().map(|((cur_task, _), _)| {
-            cur_task.schedule_info().cpu.set_to_none();
-            cur_task
-        })
+        self.current.take().map(|((task, _), _)| task)
     }
 }
 

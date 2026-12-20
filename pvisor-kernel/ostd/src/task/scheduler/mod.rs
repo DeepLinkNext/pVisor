@@ -387,6 +387,10 @@ pub trait LocalRunQueue<T = Task> {
     /// Updates the current runnable task's scheduling statistics and
     /// potentially its position in the runqueue.
     ///
+    /// For [`UpdateFlags::Wait`] and [`UpdateFlags::Exit`], OSTD immediately
+    /// dequeues the task under the same lock. Only a waiting task may become
+    /// runnable again, even if a wake started before the dequeue.
+    ///
     /// The return value of this method indicates whether an invocation of `pick_next` should be followed
     /// to find another task to replace the current one.
     #[must_use]
