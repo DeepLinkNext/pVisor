@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <linux/futex.h>
@@ -191,7 +192,7 @@ static void check_nice(int expected) {
     assert(syscall(SYS_getpriority, PRIO_PROCESS, 0) == 20 - expected);
     assert(syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0);
     assert(attr.nice == expected && attr.policy == SCHED_OTHER);
-    assert(sched_getscheduler(0) == SCHED_OTHER);
+    assert(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
 }
 
 static void *check_thread(void *arg) {
@@ -217,8 +218,8 @@ static void check_priority(void) {
         assert(syscall(SYS_sched_setattr, 0, &attr, 0) == 0);
         check_nice(19);
         struct sched_param param = {0};
-        assert(sched_setscheduler(0, SCHED_IDLE, &param) == 0);
-        assert(sched_getscheduler(0) == SCHED_IDLE);
+        assert(syscall(SYS_sched_setscheduler, 0, SCHED_IDLE, &param) == 0);
+        assert(syscall(SYS_sched_getscheduler, 0) == SCHED_IDLE);
         assert(syscall(SYS_getpriority, PRIO_PROCESS, 0) == 1);
         _exit(0);
     }

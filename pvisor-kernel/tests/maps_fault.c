@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>

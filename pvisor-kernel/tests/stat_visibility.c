@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* Hardware probe for host mutations through a virtio-fs root. */
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -8,6 +9,7 @@
 #include <glob.h>
 #include <linux/magic.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,29 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x2000U
+#endif
+
+#ifdef STATX_MNT_ID
+static uint64_t mount_id(const struct statx *st)
+{
+    return st->stx_mnt_id;
+}
+#else
+#define STATX_MNT_ID 0x1000U
+
+static uint64_t mount_id(const struct statx *st)
+{
+    /* Older musl headers reserve the Linux mount ID slot as padding. */
+    enum { MOUNT_ID_OFFSET = 0x90 };
+    uint64_t id;
+    _Static_assert(sizeof(*st) >= MOUNT_ID_OFFSET + sizeof(id), "short statx");
+    memcpy(&id, (const unsigned char *)st + MOUNT_ID_OFFSET, sizeof(id));
+    return id;
+}
+#endif
 
 static void expect_fstatat(int dirfd, const char *path, int flags, off_t size,
                            mode_t mode)
@@ -301,7 +326,7 @@ static int wide_directory(unsigned count)
     assert(statx(AT_FDCWD, "mount", 0, mask, &by_path) == 0);
     assert(statx(mounted, "", AT_EMPTY_PATH, mask, &by_fd) == 0);
     assert((by_path.stx_mask & STATX_MNT_ID) && (by_path.stx_attributes & STATX_ATTR_MOUNT_ROOT));
-    assert(by_path.stx_mnt_id == by_fd.stx_mnt_id && by_path.stx_ino == by_fd.stx_ino &&
+    assert(mount_id(&by_path) == mount_id(&by_fd) && by_path.stx_ino == by_fd.stx_ino &&
            by_path.stx_dev_minor == by_fd.stx_dev_minor && by_path.stx_dev_major == by_fd.stx_dev_major);
     assert(close(mounted) == 0);
     assert(umount("mount") == 0);

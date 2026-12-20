@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#undef NDEBUG
 #include <assert.h>
 #include <inttypes.h>
 #include <signal.h>

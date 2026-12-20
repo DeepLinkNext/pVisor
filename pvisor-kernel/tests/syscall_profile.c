@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Run in an otherwise idle native guest; counts cover the entire VM.
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
