@@ -66,8 +66,10 @@ inputs. It does not require a successful original solve or compare all terminal
 output byte-for-byte. Guest processes that need external downloads cannot reach
 them. Only `regex-log__YjNkvGj` runs the upstream verifier.
 
-Empty keystrokes are waits, the observed control-key tokens are sent to tmux as
-keys, and a trace that ends without a completion handshake is not rewritten.
+Empty keystrokes are waits. Only a standalone `C-c`, `C-d` or `C-z` is a
+tmux key. Space-separated sequences such as `C-c C-c C-c C-c` are literal
+text, as recorded in `bn-fit-modify`. A trace that ends without a completion
+handshake is not rewritten.
 Unknown tools or NUL bytes in terminal input fail validation before execution. Only
 bounded fresh pane excerpts are retained per call.
 
@@ -79,7 +81,9 @@ python3 examples/pvisor/09-trajectory-replay/corpus.py \
 ```
 
 `--sync-prompts` keeps recorded delays and additionally checks recognizable
-turn-ending prompts against the live pane. Only the prompt kind is derived
+turn-ending prompts against the live pane. A recorded root prompt can
+include an environment name, e.g. `(.venv) root@modal:/app#`.
+Only the prompt kind is derived
 from the recording, not the output or command result. A missing Bash, SSH
 host-key or password prompt stops replay with `divergence` in `replay.json`
 instead of sending the next reply into a different program. The extra wait
@@ -89,6 +93,37 @@ reports that status, not the status of every command in a batch. Nonzero
 statuses during agent debugging are not replay failures. Unrecognized
 prompts and inputs within a turn retain recorded timing. `executed` means
 keys were sent, not that a task was solved. Prompt matching is not authentication.
+
+For shell-only traces with long foreground jobs, use `--sync-commands`:
+
+```bash
+python3 examples/pvisor/09-trajectory-replay/corpus.py \
+  --trial large-scale-text-editing__5Zcr5GZ --sync-commands
+```
+
+This includes `--sync-prompts` and keeps the original keys and delays.
+Through the last recorded shell boundary, when a newline-terminated batch
+starts at a marked Bash prompt, the runner waits
+for Bash to process the submitted lines before pasting another batch. Both
+primary and continuation prompts advance a counter, so an intermediate
+prompt in a multi-line paste cannot finish the wait early. A continuation
+prompt permits more input but does not report a command exit status.
+The runner does not add a wait before an immediately following control key.
+The additional wait is limited to 300 seconds per command batch and 600
+seconds per trial, including turn checks. `sync_seconds` measures only
+the extra wait, not the command runtime. `command_sync_through` is the
+one-based index of the last recorded shell boundary (zero if none).
+Beyond it, a foreground program may still need input, so recorded timing
+and any interactive prompt checks apply. `dispatch_only: true` identifies
+key batches with no completion check; these must not be counted as
+successful commands. In the example above, call 101 is the last recorded
+shell boundary, not the last input.
+
+Use `--sync-prompts` instead for interactive programs, input consumed by a
+foreground process, or traces that change Bash prompts. Such inputs need not
+produce a Bash prompt per line. A completed replay does not certify the
+recorded Vim macros: compare the transformed CSV with the expected data
+separately. Do not pool different synchronization modes for timing.
 
 `--prepare-tools` installs SQLite CLI, `file` and `hexdump` for
 `sqlite-db-truncate`, or `sshpass` and `sudo` for `git-multibranch`.
@@ -104,6 +139,10 @@ metadata. The offline run still uses the selected `PVISOR_GUEST_KERNEL`.
 Package versions other than the pinned
 inputs may vary; the generated Dockerfile is retained with the trial.
 Do not pool these measurements with default timed replay.
+
+The guest launcher sets the controller's `argv[0]` to `pvisor-replay`
+so `pkill -f python3` in a trace targets Python workers rather than the
+replay controller. It does not change signal handling or isolate processes.
 
 Run `python3 -B test_replay.py` in this directory for prompt unit tests.
 Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools

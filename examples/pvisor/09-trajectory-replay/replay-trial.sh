@@ -6,10 +6,12 @@ pvisor=$(realpath "$(command -v "${PVISOR_BIN:-pvisor}")")
 record=$1 trace_sha=$2 image=$3 cpus=$4 memory=$5 mode=$6
 shift 6
 sync_prompts=false
+sync_commands=false
 prepare_tools=false
 for option in "$@"; do
     case "$option" in
         --sync-prompts) sync_prompts=true ;;
+        --sync-commands) sync_commands=true ;;
         --prepare-tools) prepare_tools=true ;;
         *) echo "Unknown option: $option" >&2; exit 2 ;;
     esac
@@ -36,8 +38,8 @@ base=https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboar
 job=submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon
 download "$base/$job/$trial/agent/trajectory.json" "$workspace/trajectory.json"
 printf '%s  %s\n' "$trace_sha" "$workspace/trajectory.json" | sha256sum --check
-cp "$example/replay.py" "$workspace/"
-sha256sum "$workspace/replay.py" > "$record/runner.sha256"
+cp "$example/replay.py" "$example/guest-replay.sh" "$workspace/"
+sha256sum "$workspace/replay.py" "$workspace/guest-replay.sh" > "$record/runner.sha256"
 guest_args=(--calls-only)
 if [[ "$mode" == grade ]]; then
     task=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c/regex-log
@@ -47,19 +49,21 @@ if [[ "$mode" == grade ]]; then
         "$workspace/test_outputs.py" | sha256sum --check
     guest_args=()
 fi
-if "$sync_prompts"; then
+if "$sync_commands"; then
+    guest_args+=(--sync-commands)
+elif "$sync_prompts"; then
     guest_args+=(--sync-prompts)
 fi
-deadline=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$example" python3 - "$workspace/trajectory.json" "$sync_prompts" <<'PY'
+deadline=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$example" python3 - "$workspace/trajectory.json" "${guest_args[@]}" <<'PY'
 import json
 import math
 import sys
 from pathlib import Path
-from replay import load_calls
+from replay import COMMAND_BUDGET, PROMPT_BUDGET, load_calls
 
 calls = load_calls(json.loads(Path(sys.argv[1]).read_text()))
-print(math.ceil(sum(c["arguments"].get("duration", 0) for c in calls)) + 180 + len(calls)
-      + (120 if sys.argv[2] == "true" else 0))
+budget = COMMAND_BUDGET if "--sync-commands" in sys.argv else PROMPT_BUDGET if "--sync-prompts" in sys.argv else 0
+print(math.ceil(sum(c["arguments"].get("duration", 0) for c in calls)) + 180 + len(calls) + budget)
 PY
 )
 
@@ -156,8 +160,8 @@ launch_attempted=true
 timeout --kill-after=15s "${deadline}s" "$pvisor" run --name "$container" --network none \
     --cpus "$cpus" --memory "$memory" --no-healthcheck \
     --volume "$workspace:/pvisor-replay-input:ro" --entrypoint /bin/bash "$prepared" \
-    -c 'exec python3 /pvisor-replay-input/replay.py --workspace /pvisor-replay-input \
-        --output /tmp/pvisor-replay-result.json "$@"' bash "${guest_args[@]}" \
+    /pvisor-replay-input/guest-replay.sh --workspace /pvisor-replay-input \
+    --output /tmp/pvisor-replay-result.json "${guest_args[@]}" \
     >"$record/vm.log" 2>&1 || rc=$?
 "$pvisor" container inspect "$container" >"$record/container.json" || rc=1
 "$pvisor" cp "$container:/tmp/pvisor-replay-result.json" "$record/replay.json" || rc=1

@@ -2,7 +2,7 @@
 
 use core::{
     num::Wrapping,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 
 use spin::Once;
@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub(super) struct Connected {
+    pub(super) rights_balance: Arc<AtomicIsize>,
     // `addr` should be dropped as soon as the socket file is closed,
     // so it must not belong to `Inner`.
     addr: Option<UnixSocketAddrBound>,
@@ -73,11 +74,15 @@ impl Connected {
 
         let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner)?;
 
+        // Both directions retain the same pair of queues.
+        let rights_balance = Arc::new(AtomicIsize::new(0));
         let this = Connected {
+            rights_balance: rights_balance.clone(),
             addr,
             inner: this_inner,
         };
         let peer = Connected {
+            rights_balance,
             addr: peer_addr,
             inner: peer_inner,
         };

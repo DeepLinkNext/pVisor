@@ -439,10 +439,33 @@ per interface. Wildcard TCP binds with multiple interfaces return
 `EADDRNOTAVAIL`; this does not implement UDP or IPv6 wildcard listeners.
 TCP and UDP port zero request an ephemeral port without requiring
 `CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
+If local unicast delivery finds no receiver for a connected UDP peer, the
+send succeeds and `poll` reports `POLLERR`. The next `SO_ERROR`, receive
+or send consumes `ECONNREFUSED`. This lets resolvers fail promptly when
+no local DNS server exists. This path does not process remote ICMP errors.
 
 Child exit notifications carry PID, real UID, `CLD_EXITED` or `CLD_KILLED`,
 and exit status or signal number through `SIGCHLD` and `signalfd`. This lets
 util-linux `script` reap the inner shell and return control to its caller.
+Closing the last PTY master reference detaches the controlling session
+and sends its leader `SIGHUP` and `SIGCONT`. A blocked slave read wakes
+with `EIO`; subsequent reads see EOF. This lets PTY wrappers finish when
+the child is still waiting for terminal input.
+`poll` and `ppoll` combine wakeup interests for repeated references to
+one endpoint, including duplicated descriptors. Each entry still returns
+only its own requested events and mandatory error or hangup flags.
+Connected UNIX stream and sequenced-packet pairs support unprivileged
+`SCM_RIGHTS` handoff to a different pair. A pair holding socket rights
+cannot itself be in flight. Nested transfers, unconnected sockets and
+datagram carriers still require `CAP_SYS_ADMIN` for passing these sockets.
+Set `RNGK_RIGHTS_TEST=1` in a native guest without that capability to
+include the cycle and `MSG_PEEK` checks in `terminal_compat.py`.
+UNIX sockets expose `SO_DOMAIN` and `SO_PROTOCOL` for applications
+reconstructing a socket from a received descriptor. `/proc/<pid>/task`
+reports two directory links plus one per thread, so applications can
+check for a single thread before forking.
+`MSG_DONTWAIT` on receive makes one attempt without changing the
+descriptor's blocking mode, including when draining route netlink events.
 Run `python3 -B /probes/terminal_compat.py -v` as root in a fresh offline
 guest with `tests/` mounted read-only at `/probes`, Bash, tmux and util-linux
 `script`, under a 35-second host timeout. It checks port conflicts, TCP
@@ -604,6 +627,11 @@ release immediately and groups pending releases into batches of up to 128.
 The [directory-cache
 comparison](../benchmark/evidence/native-guest-wide-directory.md) separates
 first traversal from repeated scans of a working set larger than the cache.
+
+`getcwd()` follows a renamed working directory. Removing it or replacing
+it with another directory makes `getcwd()` return `ENOENT`, even if the
+same name is recreated. The VFS records removal on the directory entry
+without a new lookup or metadata request on each `getcwd()`.
 
 With explicitly immutable lowers and a guest-exclusive upper, virtio-fs can
 import positive entries with `READINDEX` when DAX and host writeback are off.
@@ -1273,6 +1301,13 @@ and exit stops, the original syscall number and the returned PID. It edits
 RCX and R11 at the exit stop and checks that the child observes both edits
 via the IRET fallback. The task checks for tracing on both sides of the
 syscall, including after blocking.
+The `test_unprivileged_traceme_exec` case in `tests/terminal_compat.py`
+checks that a child without `CAP_SYS_PTRACE` can request tracing by
+its parent, stop on exec and resume to exit under relational Yama policy.
+On x86-64, exec also randomizes the position of the initial stack tables
+below the argument strings, independently of the page-aligned mapping.
+`test_exec_stack_subpage_randomization` checks repeated execs with identical
+arguments and environment in guests with address randomization enabled.
 See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance

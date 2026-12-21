@@ -12,7 +12,10 @@ import time
 from pathlib import Path
 
 
-SHELL = re.compile(r"pvisor-(replay|outer)\[(\d+):(\d+)\]>$")
+SHELL = re.compile(r"pvisor-(replay|outer)\[(\d+):(\d+)(?::(\d+))?\]>$")
+CONTINUATION = re.compile(r"pvisor-(replay|outer)-more\[(\d+)\]>$")
+COMMAND_BUDGET = 600
+PROMPT_BUDGET = 120
 HOST_KEY_PROMPTS = ("Please type 'yes', 'no' or the fingerprint:", "(yes/no/[fingerprint])?")
 CONTROL_KEYS = {"C-c", "C-d", "C-z"}
 
@@ -25,7 +28,7 @@ def recorded_prompt(step):
     if not isinstance(text, str):
         return None
     text = text.rstrip()
-    if re.search(r"(?:^|\n)root@[^:\n]+:[^\n]*#$", text):
+    if re.search(r"(?:^|\n)(?:\([^()\r\n]+\) )?root@[^:\n]+:[^\n]*#$", text):
         return "shell"
     return prompt_kind(text)
 
@@ -33,6 +36,8 @@ def recorded_prompt(step):
 def prompt_kind(text):
     if SHELL.search(text):
         return "shell"
+    if CONTINUATION.search(text):
+        return "continuation"
     if text.endswith(HOST_KEY_PROMPTS):
         return "host-key"
     if text.lower().endswith("password:"):
@@ -58,20 +63,57 @@ class PromptMismatch(RuntimeError):
         self.terminal = terminal
 
 
-def await_state(kind, previous, budget):
+def prompt_position(text):
+    match = SHELL.search(text) or CONTINUATION.search(text)
+    if match and match.groups()[-1]:
+        return match.group(1), int(match.groups()[-1])
+    return None
+
+
+def command_target(previous, keys, next_keys):
+    """Bash emits one primary or continuation prompt per submitted input line."""
+    if not keys.endswith(("\n", "\r")) or next_keys in CONTROL_KEYS:
+        return None
+    position = prompt_position(previous)
+    if position is None:
+        return None
+    label, number = position
+    return label, number + keys.count("\n") + keys.count("\r")
+
+
+def last_shell_boundary(calls, states):
+    # Without a later recorded shell, the remaining keys may belong to the
+    # foreground program itself. Waiting for Bash would withhold that input.
+    return max(
+        (i for i, call in enumerate(calls) if states.get(call["tool_call_id"]) == "shell"),
+        default=-1,
+    )
+
+
+def await_state(kind, previous, budget, target=None):
     start = time.monotonic()
+    delay = 0.05
+    limit = min(300 if target is not None else 10, budget)
+    accepted = ("shell", "continuation") if kind == "command" else (kind,)
     while True:
         text = capture()
         if pane_dead():
             raise RuntimeError(f"Terminal exited while waiting for {kind}")
         current = prompt_kind(text)
-        if current == kind and (kind != "shell" or text != previous):
+        if target is not None:
+            position = prompt_position(text)
+            ready = position is not None and (position[0] != target[0] or position[1] >= target[1])
+        else:
+            ready = kind != "shell" or text != previous
+        if ready and current in accepted:
             return text, time.monotonic() - start
-        if (kind != "shell" and current == "shell" and text != previous) or (
-            time.monotonic() - start >= min(10, budget)
+        if (kind in ("host-key", "password") and current == "shell" and text != previous) or (
+            time.monotonic() - start >= limit
         ):
             raise PromptMismatch(kind, text)
-        time.sleep(0.05)
+        time.sleep(delay)
+        if target is not None:
+            delay = min(0.5, delay * 2)
 
 
 def load_calls(trajectory):
@@ -172,16 +214,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calls-only", action="store_true")
     parser.add_argument("--sync-prompts", action="store_true")
+    parser.add_argument(
+        "--sync-commands", action="store_true",
+        help="Pace Bash batches up to the last recorded shell prompt",
+    )
     parser.add_argument("--workdir")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.sync_commands:
+        args.sync_prompts = True
     workspace = args.workspace.resolve()
     output = (args.output or workspace / "replay.json").resolve()
     trajectory = json.loads((workspace / "trajectory.json").read_text())
     calls = load_calls(trajectory)
     states = sync_turns(trajectory) if args.sync_prompts else {}
     result = {"calls": [], "reward": None}
+    if args.sync_commands:
+        boundary = last_shell_boundary(calls, states)
+        result["command_sync_through"] = boundary + 1
 
     def save():
         output.write_text(json.dumps(result, indent=2) + "\n")
@@ -201,10 +252,16 @@ def main():
         raise RuntimeError("Replay requires a pristine task workspace")
     save()
     suffix = r"[\#:$?]> " if args.sync_prompts else "> "
-    inner = shlex.join(
-        ["env", "PS1=pvisor-replay" + suffix, "/bin/bash", "--noprofile", "--norc", "-i"]
-    )
-    outer = shlex.quote("pvisor-outer" + suffix)
+    if args.sync_commands:
+        # Counting PS2 as well prevents accepting a prompt mid-paste or inside a heredoc.
+        suffix = r"[\#:$?:$((++__pvisor_line))]> "
+
+    def shell(label):
+        env = ["env", "PS1=pvisor-" + label + suffix]
+        if args.sync_commands:
+            env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
+        return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])
+
     tmux(
         "-f",
         "/dev/null",
@@ -224,17 +281,17 @@ def main():
         "-y",
         "40",
         # The source recording has an inner PTY shell and an outer fallback shell.
-        f"script -q -c {shlex.quote(inner)} /dev/null; "
-        f"PS1={outer} exec /bin/bash --noprofile --norc -i",
+        f"script -q -c {shlex.quote(shell('replay'))} /dev/null; exec {shell('outer')}",
     )
     try:
         terminal = wait_for_prompt(args.sync_prompts)
-        budget = 120.0
+        budget = COMMAND_BUDGET if args.sync_commands else PROMPT_BUDGET
         expected_reply = None
         last_confirmation_turn = None
         completed = False
-        for call in calls:
+        for index, call in enumerate(calls):
             observation = {}
+            target = None
             call_id = call["tool_call_id"]
             kind = states.get(call_id)
             name, arguments = call["function_name"], call["arguments"]
@@ -255,6 +312,12 @@ def main():
                             divergence(call_id, expected_reply, error)
                             raise error
                     expected_reply = None
+                if args.sync_commands and index <= boundary and kind in (None, "shell"):
+                    following = calls[index + 1] if index + 1 < len(calls) else None
+                    next_keys = following["arguments"].get("keystrokes") if following else None
+                    target = command_target(terminal, keys, next_keys)
+                    if target is not None:
+                        kind = kind or "command"
                 send_keys(keys)
                 time.sleep(arguments["duration"])
                 outcome = "executed" if keys else "waited"
@@ -265,19 +328,23 @@ def main():
                 outcome = "completed" if completed else "confirmation_requested"
             if kind:
                 try:
-                    terminal, elapsed = await_state(kind, terminal if keys else None, budget)
+                    terminal, elapsed = await_state(kind, terminal if keys else None, budget, target)
                 except PromptMismatch as error:
                     divergence(call_id, kind, error)
                     raise
                 budget -= elapsed
+                if kind == "command":
+                    kind = prompt_kind(terminal)
                 observation = {"prompt": kind, "sync_seconds": elapsed}
                 if kind == "shell":
                     expected_reply = None
                     observation["shell_status"] = int(SHELL.search(terminal).group(3))
-                else:
+                elif kind in ("host-key", "password"):
                     expected_reply = kind
             else:
                 terminal = capture()
+                if args.sync_commands and name == "bash_command" and keys:
+                    observation["dispatch_only"] = True
             dead = pane_dead()
             result["calls"].append(
                 {

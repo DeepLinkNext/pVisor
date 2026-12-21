@@ -592,9 +592,11 @@ impl<E: Ext> PollContext<'_, E> {
                 }
 
                 if !socket.can_process(udp_repr.dst_port) {
-                    // TODO: Generate the ICMP message here once we're able to handle incoming ICMP
-                    // messages.
-                    let _ = this.process_udp(ip_repr, udp_repr, PacketSlice::from(udp_payload));
+                    if !this.process_udp(ip_repr, udp_repr, PacketSlice::from(udp_payload))
+                        && !is_broadcast
+                    {
+                        socket.local_port_unreachable(ip_repr, udp_repr);
+                    }
                     return;
                 }
 
@@ -604,8 +606,11 @@ impl<E: Ext> PollContext<'_, E> {
             });
 
             if let Some((ip_repr, udp_repr, payload)) = deferred {
-                let _ =
-                    self.process_udp(&ip_repr, &udp_repr, PacketSlice::from(payload.as_slice()));
+                if !self.process_udp(&ip_repr, &udp_repr, PacketSlice::from(payload.as_slice()))
+                    && !self.iface.context().is_broadcast(&ip_repr.dst_addr())
+                {
+                    socket.local_port_unreachable(&ip_repr, &udp_repr);
+                }
             }
 
             if tx_packet.is_some() {

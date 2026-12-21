@@ -58,6 +58,9 @@ pub(crate) const MAX_LEN_STRING_ARG: usize = PAGE_SIZE * 32;
  *  | by variables below  |
  *  |                     |
  *  +---------------------+
+ *  | x86-64 random gap   |
+ *  | AT_RANDOM bytes     |
+ *  +---------------------+
  *  | AT_NULL             |
  *  +---------------------+
  *  | AT_NULL             |
@@ -266,6 +269,15 @@ impl InitStackWriter<'_> {
         let argv_end = self.pos();
         let argv_pointers = self.write_argv_strings()?;
         let argv_start = self.pos();
+
+        // Linux x86 arch_align_stack shuffles the tables independently of the
+        // page-aligned mapping. Keep the gap outside the argv and envp ranges.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut random = 0u16;
+            getrandom(random.as_mut_bytes());
+            self.reserve_pos(usize::from(random) % 8192, 16)?;
+        }
 
         // Generate random values for the auxiliary vector.
         let random_value_pointer = {

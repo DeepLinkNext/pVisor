@@ -251,6 +251,7 @@ impl Drop for PtyMaster {
         devpts.remove_slave(index);
 
         self.slave_flags().set_other_closed();
+        self.slave.job_control().hangup();
         self.slave.notify_hup();
     }
 }
