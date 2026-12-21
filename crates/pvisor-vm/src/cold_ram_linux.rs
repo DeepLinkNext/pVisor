@@ -654,7 +654,11 @@ fn publish_snapshot<S: ColdRamStore>(
 impl<S: ColdRamStore> Pager<S> {
     /// The caller has stopped CPUs and drained device leases. Balloon keeps the
     /// chain unacknowledged throughout this transition and reference release.
-    fn release_free_pages(&mut self, reported: &[(u64, usize)]) -> io::Result<Vec<S::Object>> {
+    fn release_free_pages(
+        &mut self,
+        reported: &[(u64, usize)],
+        mut allow: impl FnMut(u64, usize) -> bool,
+    ) -> io::Result<Vec<S::Object>> {
         use vm_memory::GuestAddress;
         if !self.share_resident {
             return Err(io::Error::other(
@@ -691,6 +695,7 @@ impl<S: ColdRamStore> Pager<S> {
             if self.pages.range(first).start != start
                 || self.pages.range(last).start + self.pages.range(last).len != end
                 || (last - first + 1) * 4096 != len
+                || !allow(start, len)
             {
                 continue;
             }
@@ -1086,6 +1091,52 @@ impl<S: ColdRamStore> Pager<S> {
     }
 }
 
+// A fixed mapping can split one VMA into three. Measure outside the pause,
+// then charge both report descriptors and possible pool remaps until recount.
+#[derive(Default)]
+struct BranchReportBudget {
+    remaining: usize,
+    retry: Option<Instant>,
+}
+
+impl BranchReportBudget {
+    fn measure() -> Option<usize> {
+        use std::io::Read;
+        let limit: usize = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let mut maps = std::fs::File::open("/proc/self/maps").ok()?;
+        let mut buf = [0; 16384];
+        let mut used = 0;
+        loop {
+            let n = maps.read(&mut buf).ok()?;
+            if n == 0 {
+                return (used > 0).then(|| (limit - limit / 8).saturating_sub(used) / 2);
+            }
+            used += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        }
+    }
+
+    fn admit(
+        &mut self,
+        count: usize,
+        now: Instant,
+        measure: impl FnOnce() -> Option<usize>,
+    ) -> bool {
+        if count > self.remaining && self.retry.is_none_or(|at| now >= at) {
+            self.remaining = measure().unwrap_or(0);
+            self.retry = Some(now + Duration::from_secs(1));
+        }
+        count <= self.remaining
+    }
+
+    fn charge(&mut self, count: usize) {
+        self.remaining = self.remaining.saturating_sub(count);
+    }
+}
+
 #[derive(Default)]
 struct BranchScanCadence {
     misses: u8,
@@ -1218,7 +1269,8 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             })?;
         (memory, mappings, kernel, branch)
     };
-    let free_reports = (options.share_resident && !branch)
+    let free_reports = options
+        .share_resident
         .then(|| Arc::new(crate::devices::virtio::memory_gate::SharedFreeReports::default()));
     let initialized = (|| {
         let uffd = if options.share_resident {
@@ -1390,6 +1442,7 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
     let worker_stop = stop.clone();
     let worker = std::thread::Builder::new().name("pvisor-cold-pager".into()).spawn(move || {
         let pool = worker_pager.lock().unwrap().store.clone();
+        let mut report_budget = BranchReportBudget::default();
         let mut cadence = branch.then(BranchScanCadence::default);
         let mut scan_deadline = None;
         let mut budget = MappingBudget::default();
@@ -1414,12 +1467,32 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             }
             if let Some(reports) = &free_reports {
                 if let Some(report) = reports.pending() {
-                    let freed = handle.ram_quiesced(|_| {
+                    if branch && !report_budget.admit(report.ranges.len(), Instant::now(), BranchReportBudget::measure) {
+                        if options.metrics {
+                            eprintln!("pvisor-branch-free skipped=map_budget");
+                        }
+                        reports.complete(&report).unwrap_or_else(|error| fatal(error));
+                        continue;
+                    }
+                    let mut replaced = 0usize;
+                    let freed = handle.ram_quiesced(|vmm| {
                         worker_pager.lock().map_err(|_| "pager poisoned")?
-                            .release_free_pages(&report.ranges).map_err(|error| error.to_string())
+                            .release_free_pages(&report.ranges, |start, len| {
+                                if branch && !vmm.branch_can_replace_free_range(start, len) {
+                                    return false;
+                                }
+                                replaced += len;
+                                true
+                            }).map_err(|error| error.to_string())
                     });
                     match freed {
                         Ok(Some(objects)) => {
+                            if branch {
+                                report_budget.charge(report.ranges.len());
+                                if options.metrics {
+                                    eprintln!("pvisor-branch-free remapped_bytes={replaced} retired={}", objects.len());
+                                }
+                            }
                             budget.charge(report.ranges.len());
                             for object in objects {
                                 pool.lock().unwrap_or_else(|_| fatal("store poisoned"))
@@ -1510,6 +1583,9 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             }
             worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).put_rejections += put_rejections;
             let defer = pressure.as_mut().is_some_and(|p| p.busy(started));
+            if branch {
+                report_budget.charge(objects.len());
+            }
             let committed = quiesce_nonempty(&mut objects, |objects| {
                 // Skipped publications still own their pins until the release loop below.
                 if defer {
@@ -1861,7 +1937,9 @@ mod tests {
         assert!(!request.is_done());
         // No descriptor lease is retained, so the worker can drain devices.
         assert!(gate.try_close().unwrap());
-        let retired = pager.release_free_pages(&request.ranges).unwrap();
+        let retired = pager
+            .release_free_pages(&request.ranges, |_, _| true)
+            .unwrap();
         assert_eq!(retired.len(), BLOCK / 4096);
         assert_eq!(
             resident(Range {
@@ -1908,22 +1986,96 @@ mod tests {
             .iter()
             .all(|page| page.cold.is_none()));
     }
+    #[rstest::rstest]
+    fn branch_report_budget_counts_pool_remaps_and_retries_after_cooldown() {
+        let mut budget = BranchReportBudget::default();
+        let now = Instant::now();
+        assert!(!budget.admit(1, now, || None));
+        assert!(!budget.admit(1, now, || panic!("early retry")));
+        let next = now + Duration::from_secs(2);
+        assert!(budget.admit(8, next, || Some(10)));
+        budget.charge(8);
+        budget.charge(1);
+        assert!(!budget.admit(2, next, || panic!("early retry")));
+        assert!(budget.admit(1, next, || panic!("unused allowance")));
+        budget.charge(usize::MAX);
+        assert!(!budget.admit(1, next, || panic!("early retry")));
+    }
+
+    #[rstest::rstest]
+    fn branch_report_releases_only_approved_spans_once() {
+        let mut pager = shared_pager();
+        for snapshot in &pager.sample().0 {
+            let object = pager.store.lock().unwrap().put(&snapshot.bytes).unwrap();
+            pager.commit(snapshot, object).unwrap();
+        }
+        let first = pager.pages.range(0).start;
+        let retired = pager
+            .release_free_pages(
+                &[(0, 8192), (0, 4096), (4096, 4096), (4096, 4096)],
+                |start, _| start != first,
+            )
+            .unwrap();
+        assert_eq!(retired.len(), 1);
+        assert!(pager.pages[0].cold.is_some());
+        assert!(pager.pages[1].cold.is_none());
+        assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
+        assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(4096)).unwrap(), 0);
+        for object in retired {
+            pager.store.lock().unwrap().release(object).unwrap();
+        }
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[rstest::rstest]
+    fn shared_balloon_never_reclaims_a_read_only_descriptor() {
+        use crate::devices::virtio::memory_gate::{ColdFaultActivity, SharedFreeReports, register};
+        let pager = shared_pager_with_size(3 * BLOCK);
+        let memory = &pager.memory;
+        let gate = register(memory);
+        let reports = Arc::new(SharedFreeReports::default());
+        assert!(gate.try_close().unwrap());
+        gate.install_cold_faults(Arc::new(ColdFaultActivity::default()))
+            .unwrap();
+        gate.install_free_reports(reports.clone()).unwrap();
+        gate.open();
+        let (mut balloon, queue) = reporting_balloon(memory);
+        queue.dtable[0].flags.set(0);
+        queue.avail.ring[0].set(0);
+        queue.avail.idx.set(1);
+        assert!(!balloon.process_frq());
+        let request = reports.pending().unwrap();
+        assert!(request.ranges.is_empty());
+        reports.complete(&request).unwrap();
+        assert!(balloon.process_frq());
+        assert_eq!(queue.used.idx.get(), 1);
+        assert_eq!(
+            memory.read_obj::<u8>(GuestAddress(BLOCK as u64)).unwrap(),
+            0x5a
+        );
+    }
+
     #[test]
     fn shared_free_reports_reject_unaligned_outside_and_excluded_ram() {
         let mut pager = shared_pager();
         let start = pager.pages.range(0).start;
         // Simulate a raw firmware/device exclusion at the second page.
         pager.pages = host_sorted_pages(&[Range { start, len: 4096 }], Instant::now(), 4096);
-        assert!(pager
-            .release_free_pages(&[
-                (1, 4096),
-                (0, 4097),
-                (8192, 4096),
-                (0, 8192),
-                (u64::MAX - 4095, 8192)
-            ])
-            .unwrap()
-            .is_empty());
+        assert!(
+            pager
+                .release_free_pages(
+                    &[
+                        (1, 4096),
+                        (0, 4097),
+                        (8192, 4096),
+                        (0, 8192),
+                        (u64::MAX - 4095, 8192)
+                    ],
+                    |_, _| true
+                )
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
         assert_eq!(
             pager.memory.read_obj::<u8>(GuestAddress(4096)).unwrap(),

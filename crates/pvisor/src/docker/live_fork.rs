@@ -629,7 +629,7 @@ impl Drop for NewDirectory {
 
 /// Serve control on the child generation's host-only socket.
 pub(super) fn serve_memory(listener: UnixListener, handle: VmmHandle) -> io::Result<()> {
-    use pvisor_vm::api::VmControl;
+    use pvisor_vm::api::{OffloadOutcome, VmControl, VmOffload};
     std::thread::Builder::new()
         .name("fork-memory".into())
         .spawn(move || {
@@ -651,9 +651,28 @@ pub(super) fn serve_memory(listener: UnixListener, handle: VmmHandle) -> io::Res
                     continue;
                 }
                 let result = match op[0] {
-                    b'O' if !offloaded => handle.offload_ram().map(|_| {
-                        offloaded = true;
-                    }),
+                    b'O' if !offloaded => {
+                        let refusal = match handle.try_offload_ram() {
+                            Ok(OffloadOutcome::Offloaded(_)) => {
+                                offloaded = true;
+                                Ok(None)
+                            }
+                            Ok(OffloadOutcome::DeviceBusy) => Ok(Some("device busy")),
+                            Ok(OffloadOutcome::BranchDeltaBudget) => {
+                                Ok(Some("branch delta budget exceeded"))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match refusal {
+                            Ok(Some(message)) => {
+                                let reply: Result<(), String> =
+                                    Err(format!("{message}; child remains running"));
+                                let _ = serde_json::to_writer(&mut stream, &reply);
+                                continue;
+                            }
+                            other => other.map(|_| ()),
+                        }
+                    }
                     b'R' if offloaded => handle.resume().map(|_| {
                         offloaded = false;
                     }),
@@ -774,10 +793,6 @@ impl Store {
                     .len()
                     == names.len(),
             "invalid or duplicate child names"
-        );
-        ensure!(
-            !rust_native() || (!offload && placements.is_empty() && pool.is_none()),
-            "root WAL live fork does not support offload or managed children"
         );
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;

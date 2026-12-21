@@ -11,6 +11,7 @@ edition.workspace = true
 [dependencies]
 ostd.workspace = true
 paste.workspace = true
+spin.workspace = true
 
 [lints]
 workspace = true

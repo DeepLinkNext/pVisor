@@ -240,9 +240,37 @@ pub(super) fn open(store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
     })
 }
 
-// Caller holds the catalog lock, which serializes admission, fork and removal.
-// Filesystem locks additionally pin live readers and a publisher yet to admit a Session.
+const RETIRING: &str = ".retiring-";
+
+pub(super) struct RetiredImport {
+    path: PathBuf,
+    lease: File,
+}
+
+impl RetiredImport {
+    pub(super) fn remove(self) -> anyhow::Result<()> {
+        let expected = self.lease.metadata()?;
+        let actual = self.path.symlink_metadata()?;
+        ensure!(
+            actual.is_dir() && (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()),
+            "retired cold import changed during cleanup"
+        );
+        crate::image::store::remove_import(&self.path)?;
+        Ok(())
+    }
+}
+
 pub(super) fn collect(store: &Store) -> anyhow::Result<()> {
+    collect_imports(store, None)
+}
+
+// Caller holds the catalog through reference checks, mount detachment and rename.
+// A deferred import keeps its exclusive lease until recursive deletion finishes.
+pub(super) fn collect_imports(
+    store: &Store,
+    mut deferred: Option<&mut Vec<RetiredImport>>,
+) -> anyhow::Result<()> {
+    use pvisor_journal::api::{DurableFiles, Persistence};
     let root = imports(store);
     if !root.try_exists()? {
         return Ok(());
@@ -253,24 +281,59 @@ pub(super) fn collect(store: &Store) -> anyhow::Result<()> {
         .into_iter()
         .map(|i| i.image.cache.handle)
         .collect::<std::collections::HashSet<_>>();
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let id = entry.file_name();
-        let Some(id) = id.to_str().filter(|id| valid_id(id)) else {
-            continue;
-        };
-        if retained.contains(&format!("{PREFIX}{id}")) {
+    let mut renamed = false;
+    // Renames within this directory must not perturb the scan.
+    for entry in fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let retiring = name.strip_prefix(RETIRING);
+        let id = retiring.unwrap_or(name);
+        if !valid_id(id) || (retiring.is_none() && retained.contains(&format!("{PREFIX}{id}"))) {
             continue;
         }
-        ensure!(entry.file_type()?.is_dir(), "invalid cold import owner");
-        let lease = File::open(entry.path())?;
+        let mut path = entry.path();
+        let lease = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if retiring.is_some() && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).context("invalid cold import owner"),
+        };
         match FileExt::try_lock_exclusive(&lease) {
-            Ok(()) => view::remove_unmounted(&entry.path())?,
+            Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                view::request_retirement(&entry.path())?;
+                if retiring.is_none() {
+                    view::request_retirement(&path)?;
+                }
+                continue;
             }
             Err(e) => return Err(e.into()),
         }
+        // The previous remover can finish between opening a retired directory and locking it.
+        if retiring.is_some() && lease.metadata()?.nlink() == 0 {
+            continue;
+        }
+        view::detach_mount(&path)?;
+        if let Some(queue) = &mut deferred {
+            if retiring.is_none() {
+                let target = root.join(format!("{RETIRING}{id}"));
+                ensure!(
+                    matches!(target.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                    "retired cold import already exists"
+                );
+                fs::rename(&path, &target)?;
+                renamed = true;
+                path = target;
+            }
+            queue.push(RetiredImport { path, lease });
+        } else {
+            crate::image::store::remove_import(&path)?;
+        }
+    }
+    if renamed {
+        Persistence::sync_directory(&root)?;
     }
     match fs::remove_dir(root) {
         Ok(()) => Ok(()),
@@ -413,8 +476,15 @@ pub(super) fn worker(store: &Store) -> anyhow::Result<()> {
     {
         let _ = event(Event::Failed(format!("{e:#}")));
     }
-    let _guard = store.lock()?;
-    collect(store)?;
+    let mut deferred = Vec::new();
+    {
+        let _guard = store.lock()?;
+        collect_imports(store, Some(&mut deferred))?;
+    }
+    for import in deferred {
+        let _slot = store.wait_for_cleanup_slot()?;
+        import.remove()?;
+    }
     result
 }
 
@@ -497,6 +567,75 @@ mod tests {
         collect(&store).unwrap();
         assert!(!dir.exists());
     }
+    #[test]
+    fn deferred_import_stays_exclusive_until_removal_or_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("docker")).unwrap();
+        let id = uuid();
+        let live = imports(&store).join(&id);
+        let retired = imports(&store).join(format!("{RETIRING}{id}"));
+        private_directory(&live).unwrap();
+        fs::write(live.join("data"), b"old").unwrap();
+        let mut queue = Vec::new();
+        {
+            let _guard = store.lock().unwrap();
+            collect_imports(&store, Some(&mut queue)).unwrap();
+        }
+        assert_eq!(queue.len(), 1);
+        assert!(!live.exists());
+        let _guard = store.lock().unwrap();
+        collect(&store).unwrap();
+        assert_eq!(fs::read(retired.join("data")).unwrap(), b"old");
+        drop(queue);
+        collect(&store).unwrap();
+        assert!(!retired.exists());
+    }
+
+    #[test]
+    fn deferred_import_does_not_follow_reused_paths_or_redirects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("docker")).unwrap();
+        let id = uuid();
+        let live = imports(&store).join(&id);
+        let mut queue = Vec::new();
+        {
+            let _guard = store.lock().unwrap();
+            private_directory(&live).unwrap();
+            collect_imports(&store, Some(&mut queue)).unwrap();
+            private_directory(&live).unwrap();
+            fs::write(live.join("data"), b"new").unwrap();
+        }
+        let job = queue.pop().unwrap();
+        let retired = job.path.clone();
+        job.remove().unwrap();
+        assert_eq!(fs::read(live.join("data")).unwrap(), b"new");
+        let _guard = store.lock().unwrap();
+        let reader = File::open(&live).unwrap();
+        FileExt::lock_shared(&reader).unwrap();
+        std::os::unix::fs::symlink(&live, &retired).unwrap();
+        assert!(collect(&store).is_err());
+        assert_eq!(fs::read(live.join("data")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn deferred_import_refuses_replaced_retirement_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("docker")).unwrap();
+        let mut queue = Vec::new();
+        {
+            let _guard = store.lock().unwrap();
+            private_directory(&imports(&store).join(uuid())).unwrap();
+            collect_imports(&store, Some(&mut queue)).unwrap();
+        }
+        let pending = queue.pop().unwrap();
+        let path = pending.path.clone();
+        fs::rename(&path, tmp.path().join("moved")).unwrap();
+        private_directory(&path).unwrap();
+        fs::write(path.join("data"), b"replacement").unwrap();
+        assert!(pending.remove().is_err());
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"replacement");
+    }
+
     #[test]
     fn cleanup_refuses_a_redirected_import_directory() {
         let tmp = tempfile::tempdir().unwrap();

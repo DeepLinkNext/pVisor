@@ -63,6 +63,7 @@ fn main() {
                 .open("/seed")
                 .unwrap();
             write("/result", b"ready");
+            let mut common = Vec::new();
             let mut prev = String::new();
             for _ in 0..4800 {
                 thread::sleep(Duration::from_millis(50));
@@ -78,6 +79,13 @@ fn main() {
                         x.fill(71);
                         std::hint::black_box(&mut x);
                         fd.seek(SeekFrom::Start(M as u64 + 19)).unwrap();
+                    }
+                    "share" => {
+                        common.resize(16 * M, 0x6au8);
+                        for (i, page) in common.chunks_exact_mut(4096).enumerate() {
+                            page[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        }
+                        std::hint::black_box(&mut common);
                     }
                     "read" => {
                         assert!(x.iter().all(|&v| v == 71));

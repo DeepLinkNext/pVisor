@@ -97,6 +97,12 @@ impl<T: CommonSchedInfo> LocalRunQueue<T> for FifoRunQueue<T> {
     }
 
     fn update_current(&mut self, flags: UpdateFlags) -> bool {
+        // Keep the last CPU claimed on exit so a delayed wake cannot requeue it.
+        if flags == UpdateFlags::Wait
+            && let Some(task) = &self.current
+        {
+            task.cpu().set_to_none();
+        }
         match flags {
             UpdateFlags::Tick => false,
             UpdateFlags::Wait | UpdateFlags::Yield | UpdateFlags::Exit => !self.queue.is_empty(),
@@ -113,12 +119,38 @@ impl<T: CommonSchedInfo> LocalRunQueue<T> for FifoRunQueue<T> {
     }
 
     fn dequeue_current(&mut self) -> Option<Arc<T>> {
-        self.current.take().inspect(|task| task.cpu().set_to_none())
+        self.current.take()
     }
 }
 
 impl Default for FifoScheduler<Task> {
     fn default() -> Self {
         Self::new(num_cpus())
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::{prelude::ktest, task::TaskOptions};
+
+    #[ktest]
+    fn wake_after_wait_and_exit() {
+        let scheduler = FifoScheduler::new(num_cpus());
+        let task = Arc::new(TaskOptions::new(|| {}).data(()).build().unwrap());
+        let cpu = scheduler.select_cpu();
+        let rq = &scheduler.rq[cpu.as_usize()];
+        let _ = scheduler.enqueue(task.clone(), EnqueueFlags::Spawn);
+
+        for reason in [UpdateFlags::Wait, UpdateFlags::Exit] {
+            {
+                let mut rq = rq.disable_irq().lock();
+                assert!(Arc::ptr_eq(rq.try_pick_next().unwrap(), &task));
+                assert!(!rq.update_current(reason));
+                assert!(Arc::ptr_eq(&rq.dequeue_current().unwrap(), &task));
+            }
+            let _ = scheduler.enqueue(task.clone(), EnqueueFlags::Wake);
+        }
+        assert!(rq.disable_irq().lock().try_pick_next().is_none());
     }
 }

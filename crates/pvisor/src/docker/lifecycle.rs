@@ -118,10 +118,14 @@ fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<bool> {
     }
 }
 
-pub(super) fn supervise(store: &Store, instance: &mut Instance) -> anyhow::Result<()> {
+pub(super) fn supervise(
+    store: &Store,
+    instance: &mut Instance,
+    owner: &File,
+) -> anyhow::Result<()> {
     let mut attempts = 0u32;
     loop {
-        let runtime = run_owner_generation(store, instance)?;
+        let runtime = run_owner_generation(store, instance, owner)?;
         if instance.config.restart == RestartPolicy::No {
             return Ok(());
         }

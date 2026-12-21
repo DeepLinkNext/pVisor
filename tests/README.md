@@ -301,6 +301,20 @@ for cpus in 1 2; do
 done
 ```
 
+Add `--offload` to offload and resume each opted-in child after parent
+removal and again after private memory and WAL writes. The runner checks
+the unlinked file, the open descriptor offset, private bytes and the WAL
+append after resume. Ordinary children must reject the operation.
+
+For managed mode, replace `--offload` with one `--pressure-cgroup PATH`
+per child, pointing to distinct empty delegated cgroup v2 leaves. Optionally
+add `--memory-pool PATH` for a private physical pool socket. The harness
+acts as the sole scheduler for these disposable children. Do not bind
+another controller. It checks the owner identity, cgroup membership,
+offload report, paused status and post-resume guest state twice per child.
+With a pool, it also checks that two children map at least one common
+pool slot. Leave the leaves and pool alive until the test exits.
+
 To exercise the relocated WAL window during capture and restore, add
 `--memory 8g --cpus 2 --children 2` to the runner. The default is 384 MiB.
 On ext4, repeat with `PVISOR_WAL_SYNC=tree` to cover incremental sync.

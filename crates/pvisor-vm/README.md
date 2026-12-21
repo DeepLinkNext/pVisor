@@ -524,6 +524,12 @@ byte write to port `0x505`. The VMM logs the kernel panic and exits with 151
 even if PID 1 already reported success. Ordinary reboot and workload status
 keep their existing path. This notification does not publish or recover WAL.
 
+For a detached native container, set `PVISOR_KRUN_LOG=1` and
+`RUST_LOG=error,native_panic=debug` before launch to log up to 32 serial
+backtrace PCs on pvpanic. Keep the matching kernel ELF for symbolization.
+This best-effort trace excludes registers and panic text. Enabling full
+`init_or_kernel` debug logging separately includes raw serial data.
+
 For hardware acceptance, compile a disposable x86_64 native bundle with
 `panic!("pvpanic probe")` replacing `restart(ExitCode::Success)` in
 `sys_reboot` (the supervisor reports workload status before this call). For
@@ -911,6 +917,13 @@ worker 在 CPU 停驻和设备排空
 不能直接对私有文件页使用 MADV_DONTNEED，否则 backing 字节可能再次出现。
 报告页重新分配/写入后继续参与普通共享扫描。暂存报告使 snapshot capture
 明确拒绝，不把未完成队列状态当成可恢复设备状态。
+
+Linux x86-64 托管分支使用物理页池时也通过此队列处理可写描述符。每个
+区间必须完整落在单个分支 RAM 区域，且不能覆盖已映射的私有增量页或填充页。
+此类区间保留原映射，以便恢复后的写入仍进入增量文件。WAL 与设备窗口
+不参与回收。映射预算不足或无法读取时只确认本次报告，不替换映射。
+开启内存指标时，`pvisor-branch-free` 的 `remapped_bytes` 表示已重映射的
+区间长度，包含重复上报和原本不驻留的页。实际内存变化需另行测量。
 
 逐页状态只保存池对象指针和单调毫秒 cooldown，地址/长度从有序 RAM 区间
 推导；512 MiB / 4 KiB 的基础状态数组为 2 MiB（不含少量区间记录）。恢复
@@ -2628,9 +2641,28 @@ remains read-only. If the branch would exceed 4,096 delta runs, offload copies
 the smallest one- or two-page gaps within each RAM region until the runs fit.
 Padding across all offloads is limited to 10% of the non-padding delta pages.
 The backing-byte counters include these copied pages. If the limits cannot be
-met, offload fails before writing new pages. On transition failure the runner
-must terminate.
+met, planning stops before any delta write or remap.
 
+For a running VM, `VmOffload::try_offload_ram` allows 100 ms for devices to
+release their RAM views before reclaim. A timeout returns
+`OffloadOutcome::DeviceBusy` and a rejected mapping plan returns
+`OffloadOutcome::BranchDeltaBudget`. Both refusals precede writeback and require
+reopening the device gate and receiving all vCPU resume acknowledgements.
+`OffloadOutcome::Offloaded(report)` keeps the VM paused until explicit resume.
+A poisoned gate is fatal. Inventory, writeback, remapping, reclaim
+and resume failures remain fatal. Unconditional `VmControl::offload_ram` keeps
+its fail-stop contract.
+
+When a restore includes a root WAL window, the branch excludes only that
+shared mapping from delta ownership, pool eligibility and residency accounting.
+The live device keeps its mapping. The VMM verifies the address, length, file
+identity and offset before validating the remaining regions against the snapshot.
+See the [Rust WAL branch options](../pvisor/README.md#experimental-rust-root-wal-live-fork) for CLI and managed offload.
+
+Branch offload counts present page-table entries across the restored RAM ranges
+before and after reclaim. This includes compact restores and pages remapped to
+the pool or delta. Shared pages count towards each branch's residency, so the
+drop in resident bytes can exceed physical memory freed on the host.
 
 On Linux x86-64 a restored branch can use a physical page pool together with
 its private offload delta. The scanner admits resident anonymous CoW pages and

@@ -1036,6 +1036,8 @@ pub struct Vcpu {
     #[cfg(target_arch = "x86_64")]
     pub(crate) pvpanic_enabled: bool,
     #[cfg(target_arch = "x86_64")]
+    pub(crate) panic_trace: Option<crate::devices::virtio::port_io::PanicTrace>,
+    #[cfg(target_arch = "x86_64")]
     cpuid: CpuId,
     #[cfg(target_arch = "x86_64")]
     msr_list: MsrList,
@@ -1209,6 +1211,7 @@ impl Vcpu {
             exit_evt,
             io_bus,
             pvpanic_enabled: false,
+            panic_trace: None,
             cpuid,
             msr_list,
             xsave_size: (vm_fd.check_extension_int(Xsave2) as usize)
@@ -1708,6 +1711,9 @@ impl Vcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
                     if let Some(code) = pvpanic_exit_code(self.pvpanic_enabled, addr, data) {
+                        if let Some(trace) = &self.panic_trace {
+                            trace.report();
+                        }
                         error!("Rust native guest kernel panicked (vCPU {})", self.id);
                         return Ok(VcpuEmulation::Stopped(code));
                     }

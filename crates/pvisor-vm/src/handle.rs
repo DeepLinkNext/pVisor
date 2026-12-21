@@ -1,5 +1,5 @@
 use crate::{
-    api::{RamReclaim, VmControl, VmmHandle},
+    api::{OffloadOutcome, RamReclaim, VmControl, VmmHandle},
     vmm,
 };
 #[cfg(target_os = "macos")]
@@ -303,6 +303,18 @@ impl VmmHandle {
         &self,
         idle_epoch: Option<u64>,
     ) -> Result<Option<RamReclaim>, String> {
+        match self.offload_transition(idle_epoch, false)? {
+            Some(OffloadOutcome::Offloaded(report)) => Ok(Some(report)),
+            None => Ok(None),
+            Some(_) => Err("unexpected conditional offload refusal".into()),
+        }
+    }
+
+    fn offload_transition(
+        &self,
+        idle_epoch: Option<u64>,
+        allow_refusal: bool,
+    ) -> Result<Option<OffloadOutcome>, String> {
         // In this profile automatic reclaim must carry its original idle epoch.
         // Manual offload remains unsupported; a manual pause/resume is unchanged.
         if idle_epoch.is_none() && self.idle.status().enabled {
@@ -330,6 +342,12 @@ impl VmmHandle {
                     "whole-VM offload is incompatible with experimental RAM preparation".into(),
                 );
             }
+            if allow_refusal && (locked.is_paused() || locked.device_memory_gate().is_idle_closed())
+            {
+                return Err(
+                    "conditional offload requires a running VM with an open RAM gate".into(),
+                );
+            }
             if idle_epoch.is_some() {
                 if !locked.is_paused() {
                     return Err("guest idle offload requires an acknowledged pause".into());
@@ -351,6 +369,23 @@ impl VmmHandle {
                 self.idle.trace_offload(epoch, "device_gate_busy", None);
                 return Ok(None);
             }
+        } else if allow_refusal {
+            // No backing or mapping changes are possible before device admission.
+            match gate.drain(std::time::Duration::from_millis(100)) {
+                Ok(true) => (),
+                Ok(false) => {
+                    let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
+                    if let Err(error) = locked.resume() {
+                        locked.fail_control();
+                        return Err(error.to_string());
+                    }
+                    return Ok(Some(OffloadOutcome::DeviceBusy));
+                }
+                Err(error) => {
+                    vmm.lock().map_err(|_| "VMM lock poisoned")?.fail_control();
+                    return Err(error.to_owned());
+                }
+            }
         } else if let Err(error) = gate.close(std::time::Duration::from_secs(5)) {
             vmm.lock().map_err(|_| "VMM lock poisoned")?.fail_control();
             return Err(error.to_owned());
@@ -365,7 +400,17 @@ impl VmmHandle {
         // A wake after admission is latched; never interrupt writeback or reopen
         // RAM writers until native reclaim and host publication have completed.
         let reclaim_started = std::time::Instant::now();
-        let result = locked.offload_ram();
+        let result = match locked.offload_ram() {
+            // Only undo our own pause. Keep the transition lock through gate reopen
+            // and all vCPU acknowledgements. A failed resume remains fatal.
+            Ok(None) if allow_refusal => locked
+                .resume()
+                .map(|()| Some(OffloadOutcome::BranchDeltaBudget)),
+            Ok(None) => Err(vmm::Error::VcpuControl(
+                "branch delta VMA budget exceeded".into(),
+            )),
+            other => other.map(|report| report.map(OffloadOutcome::Offloaded)),
+        };
         if let Some(epoch) = idle_epoch {
             self.idle.trace_offload(
                 epoch,
@@ -380,7 +425,7 @@ impl VmmHandle {
         if result.is_err() {
             locked.fail_control();
         }
-        result.map(Some).map_err(|error| error.to_string())
+        result.map_err(|error| error.to_string())
     }
 
     fn control(&self, paused: bool) -> Result<(), String> {
@@ -397,6 +442,13 @@ impl VmmHandle {
             vmm.resume()
         };
         result.map_err(|error| error.to_string())
+    }
+}
+
+impl crate::api::VmOffload for VmmHandle {
+    fn try_offload_ram(&self) -> Result<OffloadOutcome, String> {
+        self.offload_transition(None, true)?
+            .ok_or_else(|| "missing conditional offload outcome".into())
     }
 }
 

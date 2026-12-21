@@ -533,7 +533,7 @@ impl Vmm {
     }
 
     /// Pause and flush/reclaim file-backed RAM. Host device mappings stay valid.
-    pub fn offload_ram(&mut self) -> Result<ram::RamReclaim> {
+    pub fn offload_ram(&mut self) -> Result<Option<ram::RamReclaim>> {
         let is_branch = self.has_branch_ram();
         if self.compact_restore_ram && !is_branch {
             return Err(Error::VcpuControl(
@@ -567,8 +567,19 @@ impl Vmm {
             return Err(Error::VcpuControl("VM has no file-backed RAM".into()));
         }
         self.pause()?;
-        let before = ram::residency(&self.guest_memory);
         self.control_failed = true;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(branch) = &mut self.branch_ram {
+            // CPUs are parked, device writers drained, and the gate stays closed until resume.
+            let report = unsafe { branch.offload() }.map_err(Error::VcpuControl)?;
+            self.control_failed = false;
+            return Ok(report.map(|report| ram::RamReclaim {
+                backed_bytes: report.logical_bytes,
+                resident_before_bytes: Some(report.resident_before),
+                resident_after_bytes: report.resident_after,
+            }));
+        }
+        let before = ram::residency(&self.guest_memory);
         #[cfg(target_os = "macos")]
         if !self.ram_unmapped {
             // HVF must release its GPA mappings before host pages can be reclaimed.
@@ -584,24 +595,14 @@ impl Vmm {
             }
             self.ram_unmapped = true;
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let backed_bytes = if let Some(branch) = &mut self.branch_ram {
-            // CPUs are parked, device writers drained, and the gate stays closed until resume.
-            unsafe { branch.offload() }
-                .map_err(Error::VcpuControl)?
-                .logical_bytes
-        } else {
-            ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let backed_bytes = ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?;
         let after = ram::residency(&self.guest_memory);
         self.control_failed = false;
-        Ok(ram::RamReclaim {
+        Ok(Some(ram::RamReclaim {
             backed_bytes,
             resident_before_bytes: before,
             resident_after_bytes: after,
-        })
+        }))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -800,6 +801,13 @@ impl Vmm {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing branch owner"))?
             .private_candidate(address)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn branch_can_replace_free_range(&self, start: u64, len: usize) -> bool {
+        self.branch_ram
+            .as_ref()
+            .is_some_and(|owner| owner.can_replace_free_range(start, len))
     }
 
     pub(crate) fn has_branch_ram(&self) -> bool {

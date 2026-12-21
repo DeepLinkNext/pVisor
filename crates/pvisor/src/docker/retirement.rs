@@ -193,7 +193,7 @@ impl Store {
                 "{}: retired directory identity changed",
                 context()
             );
-            self.reap_retired(&retired, id)?;
+            self.reap_retired(&retired, id, None)?;
         }
         // An absent directory also covers a crash or exact-ID rm after deletion.
         self.finish_compose_retirement(path)

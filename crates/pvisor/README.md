@@ -150,7 +150,16 @@ paths use that override unless a caller explicitly supplies another signal.
 For a nonzero stop timeout, PID 1 can acknowledge that all children were
 reaped when the host escalates to SIGKILL. Only this reply allows up to 60 s
 for final writeback before forced VM teardown. It does not confirm VM exit or
-override the authenticated exit status. Zero-timeout removal keeps its short grace.
+override the authenticated exit status. Zero-timeout removal keeps its short
+grace except for explicit `rm -f` of an isolated, running, one-shot WAL fork
+child on Linux x86-64. This operation directs the owner to terminate that VM
+without requesting a final guest sync of the private tree being deleted.
+Uncommitted guest changes are discarded even if later cleanup fails.
+The VM still has a 10-second termination deadline. Once its lease is gone,
+the owner has up to 30 seconds to finish its exit record. Removal still
+requires the original generation to be inactive. Ordinary stop, kill, parent
+VMs, children without WAL and instances with external mounts keep their
+existing shutdown paths.
 Empty/null Compose values inherit the image default rather than the image
 parser's legacy empty-spelling SIGTERM fallback.
 Docker-style workloads use the generic guest's pipe/PTY output adapter rather
@@ -1460,7 +1469,13 @@ publication, a restart can still use the extracted root on the same boot. Runnin
 VMs and snapshot restores are not switched in place. Pool maintenance retains
 the recorded revision even if the catalog tag is removed. Readers and the
 publisher hold shared locks; removal of a cold-bound instance, subsequent runs
-and pool prune reclaim unreferenced imports. After a host reboot a surviving
+and pool prune reclaim unreferenced imports. Explicit removal outside Compose
+and the cold-run worker detach unused imports under the catalog lock. After
+checking references and unmounting any prefix view, they rename each import
+to `.retiring-<id>` and sync its parent. Bulk deletion runs outside the
+catalog under the exclusive directory lease and the store cleanup limit.
+A later collection retries an interrupted deletion after the lease expires.
+After a host reboot a surviving
 instance requires its recorded durable revision. A publication error is recorded
 in the import's `publication-error.json`; an explicit pull can retry publication
 for future instances.
@@ -1544,7 +1559,25 @@ including the refresh spare. Capture and verification still read the data.
 Keep the store private and on one filesystem that supports hard links.
 Use running container `cp` to change a shared file. Stopped `cp` refuses
 writes to pinned files.
-Nested branches, managed children, offload and durable snapshots are unsupported.
+For a quiescent child, pass `--offload` at branch creation and use
+`pvisor container offload CHILD` and `pvisor container resume CHILD` between
+commands. Wait for resume to succeed before issuing more work. Each child
+keeps a private sparse RAM delta separate from its WAL and filesystem.
+Offloading does not create a durable checkpoint or force a WAL commit.
+
+For pressure management use one `--pressure-cgroup PATH` per child in
+name order instead of `--offload`. Use distinct empty cgroup v2 leaves and
+bind the returned generations to the pressure owner before dispatch. Only
+the owner may transition these children. Use Wait/Acquire at model wait
+boundaries and check guest readiness again before dispatch. The CLI does
+not infer wait times or select a pressure threshold. See the
+[pressure owner workflow](../pvisor-daemon/README.md#pressure-managed-live-oci-fork-linux-x86-64).
+
+With pressure management, `--memory-pool SOCKET` enables physical sharing
+of private pages across children in the same trust domain. The parent has
+no pool. The scanner excludes the WAL window and any page already owned by
+the child delta. The owner must budget for the shared pool and the sparse
+delta files. Nested branches and durable snapshots are unsupported.
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
@@ -1744,7 +1777,7 @@ but can leave unreferenced pool objects for the next sweep.
 Each launch self-executes a detached owner and a separate native VMM. Embedding
 applications using `docker::Store::start` must dispatch
 `docker::internal_if_requested` at process entry, before threads or normal CLI
-parsing. Lifecycle mutations use the catalog lock, and both owner and VMM hold
+parsing. Lifecycle mutations normally use the catalog lock. Owner and VMM hold
 independent lifetime leases. A private inherited pipe terminates the VMM when
 its owner dies. Stop escalation goes through the current owner and generation;
 lookup and force-stop publication share the removal lock, with no lock held
@@ -1783,6 +1816,21 @@ client liveness probes through the public stopped-container removal path.
 Liveness probes open existing lease files without creating them, so observation
 cannot recreate a lock while the owner is deleting its directory. Anonymous
 volume retention considers other containers, excluding the instance being removed.
+
+On Linux x86-64, explicit removal by full ID reads the selected Session directly.
+For an isolated one-shot WAL fork child, forced removal records the exact
+generation's force request at admission. After reaping the child, the
+owner can publish its exit without waiting for unrelated catalog work. It
+revalidates its exclusive lease, running generation, owner epoch and released
+VMM lease. Removal still waits for the owner to finish and release its lease.
+After stop, removal checks the same ID and generation again. For ordinary
+non-Compose removal, the catalog protects rename, directory synchronization
+and shared image retirement. A lease on the retired directory fences concurrent
+cleanup of the same ID. Private tree deletion then runs outside the catalog,
+with up to four explicit removers per store doing bulk unlinks. A separate
+queue lock lets one waiter check all four slots every 10 ms under contention.
+It releases the queue lock before deletion. A failed deletion can be retried
+with `pvisor rm --retired ID` after the original remover exits.
 
 Published TCP relays cancel the guest tunnel on client reset or failed input
 writes, releasing the bounded connection slot without waiting for the guest
@@ -2860,3 +2908,12 @@ file in the Session directory. Use `pvisor container resume a` before issuing
 the next guest command. Each child retains the sealed shared base across cycles
 and after the parent exits. Use a disk-backed Session directory to reclaim
 host memory. The private delta lasts for the running Session.
+
+If a branch exceeds the delta mapping or padding budget before writeback,
+manual offload reports an error after the child resumes. Do not send a resume
+for this refusal. Managed offload returns `state=running`, no memory report
+and `offload_refusal=branch_delta_budget` for that request only. Devices that
+retain guest RAM past the 100 ms preflight budget cause the same running
+acknowledgement with `offload_refusal=device_busy`. Manual offload reports
+the busy device and leaves the child running. An uncertain transition or a
+failed resume still requires teardown.

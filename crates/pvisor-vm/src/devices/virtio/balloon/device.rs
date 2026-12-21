@@ -133,6 +133,7 @@ impl Balloon {
             if let Some(reports) = &free_reports {
                 let ranges = head
                     .into_iter()
+                    .filter(|desc| desc.is_write_only())
                     .map(|desc| (desc.addr.0, desc.len as usize))
                     .collect();
                 let report = reports.submit(ranges, queues[FRQ_INDEX].event.clone());

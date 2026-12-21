@@ -48,6 +48,7 @@ fn concrete_owners_implement_the_declared_contracts() {
     fn config<T: VmConfiguration + VmRuntime>() {}
     fn control<
         T: VmControl
+            + api::VmOffload
             + SnapshotControl
             + api::ColdRamControl
             + api::RamDedupControl
