@@ -285,7 +285,7 @@ impl Dentry {
         self.name_and_parent.parent()
     }
 
-    fn this(&self) -> Arc<Self> {
+    pub(in crate::fs) fn this(&self) -> Arc<Self> {
         self.this.upgrade().unwrap()
     }
 

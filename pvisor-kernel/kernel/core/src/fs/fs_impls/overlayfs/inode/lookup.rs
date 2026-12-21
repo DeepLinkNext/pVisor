@@ -79,6 +79,7 @@ impl OverlayFs {
                 fs: self.self_weak().clone(),
                 lowers,
                 upper: upper.map_or_else(Once::new, Once::initialized),
+                times: Once::new(),
                 name_taken: AtomicBool::new(false),
                 object_id,
                 lock: Mutex::new(None),

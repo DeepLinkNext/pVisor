@@ -12,6 +12,7 @@ use aster_util::printer::VmPrinter;
 use crate::{prelude::*, time::clocks::MonotonicClock};
 
 pub(super) static DATA_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(super) static METADATA: AtomicU64 = AtomicU64::new(0);
 pub(super) static REQUESTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static COPY: Timing = Timing::new();
 pub(super) static SYNC: Timing = Timing::new();
@@ -49,6 +50,7 @@ pub(super) fn print(printer: &mut VmPrinter) -> Result<()> {
         ("copyup_calls", &COPY.calls),
         ("copyup_ns", &COPY.nanos),
         ("copyup_bytes", &DATA_BYTES),
+        ("metadata_updates", &METADATA),
         ("wal_sync_calls", &SYNC.calls),
         ("wal_sync_ns", &SYNC.nanos),
         ("wal_sync_requests", &REQUESTS),

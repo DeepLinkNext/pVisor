@@ -1014,14 +1014,35 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+On a writable overlay with a WAL upper and a stable image lower, explicit
+timestamp changes to a single-link regular file can stay in the guest.
+The overlay pins up to 4,096 dirty dentries per mount. At capacity, new
+entries follow ordinary copy-up. Reads and private mappings keep using the
+lower data. A writable open, rename or link promotion transfers the pending
+times to the upper. Removing the last name cancels pending writeback without
+changing what an existing handle can read.
+
+File sync materializes a pending file before syncing it. Merged `syncfs`
+(including the pre-fork root sync) takes a snapshot of the dirty dentries,
+stages the copies and waits for one enclosing WAL barrier. This can still
+copy the contents of every surviving file. A failed promotion leaves that
+entry pending and a failed barrier uses the usual WAL retry path. Pending
+timestamps have no separate crash-recoverable format.
+
 Subtract guest `/proc/stat` samples taken on the same branch. The
 `pvisor_copyup_calls` and `pvisor_copyup_ns` counters cover staging attempts
 including directory promotion. `pvisor_copyup_bytes` counts completed data
-copies.
+copies. `pvisor_metadata_updates` counts timestamp-only updates.
 `pvisor_wal_sync_calls` includes already acknowledged syncs, while
 `pvisor_wal_sync_requests` counts requests actually submitted to the host.
 `pvisor_wal_sync_ns` sums elapsed time across callers and can overlap
 copy-up time and other callers' waits.
+
+Run [the timestamp probe](tests/metadata_copyup.py) inside a fresh,
+disposable WAL guest with six different nonempty, single-link regular files
+from the immutable image. Pass the six paths as positional arguments to
+`python3 metadata_copyup.py`. The probe modifies or removes those files.
+Expect `METADATA_COPYUP_OK` and exit 0.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
