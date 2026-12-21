@@ -1200,6 +1200,10 @@ impl FileOps for VirtioFsInode {
 
     fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
         let fs = self.fs_ref();
+        if fs.has_stable_namespace() && fs.image().is_none() && !fs.session().supports_image_read()
+        {
+            return self.read_pinned_dir(visitor);
+        }
         if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
             let mut pages = 0;
             read_dir_to_end(|offset| {

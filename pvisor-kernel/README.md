@@ -1014,6 +1014,22 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+For the pinned WAL lower without the mapped index or the image-read
+extension, an overlay scan keeps one directory handle through EOF. When
+the server negotiates `READDIRPLUS`, the guest uses the returned identity
+for a nonempty regular file with a single link on a single lower. The
+directory entry, node ID and attributes must agree. A higher-layer name
+replaces this information along with the entry. Other objects retain the
+existing whiteout and identity checks. Plain `READDIR` remains available
+when the server does not support the batch request.
+
+Run [the directory probe](tests/pinned_readdir.py) only in a disposable
+WAL guest. Pass a multi-page source directory such as
+`/usr/local/go/src/runtime` with more than 256 entries and at least three
+writable Go files. It compares inode numbers, then deletes, renames and
+modifies files before checking the merged view across sync. Expect
+`PINNED_READDIR_OK` and exit 0.
+
 On a writable overlay with a WAL upper and a stable image lower, explicit
 timestamp changes to a single-link regular file can stay in the guest.
 The overlay pins up to 4,096 dirty dentries per mount. At capacity, new

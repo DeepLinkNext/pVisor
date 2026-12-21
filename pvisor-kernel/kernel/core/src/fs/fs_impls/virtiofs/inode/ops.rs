@@ -14,7 +14,7 @@ use aster_fuse::{
         getattr::{GetattrOperation, GetattrReq},
         init::{FuseInitFlags, FuseInitFlags2},
         open::{OpenOperation, OpenReq, OpendirOperation},
-        read_index::ReaddirplusOperation,
+        read_index::{ReaddirplusOperation, ReaddirplusPage},
         release::ReleaseOptions,
         setattr::SetattrOperation,
     },
@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     fs::{
-        file::{AccessMode, PerOpenFileOps, StatusFlags},
+        file::{AccessMode, InodeType, PerOpenFileOps, StatusFlags},
         utils::{DirentRef, DirentVisitor},
         vfs::inode::{Inode, Metadata, read_dir_to_end},
     },
@@ -655,6 +655,98 @@ impl VirtioFsInode {
         let page = Self::visit_dir_page(entries, offset, visitor, complete)?;
         self.expire_attr_cache();
         Ok(page)
+    }
+
+    // The WAL lower is pinned for the lifetime of the mount. Keep one open
+    // snapshot across pages, including the last read that establishes EOF.
+    pub(super) fn read_pinned_dir(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
+        let fs = self.fs_ref();
+        let handle = self.open_directory_for_read()?;
+        let mut plus = fs
+            .session()
+            .negotiated_flags()
+            .contains(FuseInitFlags::DO_READDIRPLUS);
+        read_dir_to_end(|offset| {
+            if plus {
+                let req = ReadReq::new(
+                    handle.fh(),
+                    offset as u64,
+                    MAX_READDIR_BYTES as u32,
+                    handle.file_flags(),
+                );
+                match fs
+                    .session()
+                    .do_fuse_op(self.nodeid(), ReaddirplusOperation::new(req))
+                    .map_err(Error::from)
+                {
+                    Ok(page) => return self.visit_pinned_page(page, offset, visitor),
+                    Err(err)
+                        if matches!(
+                            err.error(),
+                            Errno::ENOMEM | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EACCES
+                        ) =>
+                    {
+                        plus = false
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.readdir(&handle, offset, visitor, false)
+        })
+    }
+
+    fn visit_pinned_page(
+        &self,
+        page: ReaddirplusPage,
+        offset: usize,
+        visitor: &mut dyn DirentVisitor,
+    ) -> Result<(usize, bool)> {
+        // Only scalar fields escape to the visitor. Retire every lookup even
+        // if the page is malformed or the visitor subsequently fails.
+        let fs = self.fs_ref();
+        for record in &page.records {
+            let node = record.entry.nodeid();
+            if node.as_u64() != 0 {
+                fs.defer_forget(node, 1);
+            }
+        }
+        if !page.valid {
+            return_errno!(Errno::EIO);
+        }
+        let mut last = offset;
+        for record in page.records {
+            let dirent = record.dirent.ok_or(Errno::EIO)?;
+            let name = record.name.ok_or(Errno::EIO)?;
+            let next = dirent.off() as usize;
+            if next <= last {
+                return_errno!(Errno::EIO);
+            }
+            let kind = DirentType::try_from(dirent.typ()).unwrap_or(DirentType::Unknown);
+            let attr = record.entry.attr();
+            let ino = record.entry.nodeid().as_u64();
+            if ino > 1
+                && ino == dirent.ino()
+                && ino == attr.ino()
+                && matches!(kind, DirentType::Regular)
+                && matches!(
+                    InodeType::from_raw_mode(attr.mode() as u16),
+                    Ok(InodeType::File)
+                )
+                && attr.size() != 0
+                && attr.nlink() == 1
+            {
+                visitor.visit_immutable_file(&name, ino, next)?;
+            } else {
+                visitor.visit(&name, dirent.ino(), kind.into(), next)?;
+            }
+            last = next;
+        }
+        // Dot entries are omitted by the decoder but still advance the cookie.
+        let end = page.next_offset.map_or(last, |cookie| cookie as usize);
+        if end < last || (end == offset && !page.complete) {
+            return_errno!(Errno::EIO);
+        }
+        Ok((end - offset, page.complete))
     }
 
     pub(super) fn read_image_dir_to_end(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {

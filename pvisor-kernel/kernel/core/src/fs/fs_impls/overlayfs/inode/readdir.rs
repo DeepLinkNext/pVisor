@@ -39,6 +39,8 @@ pub(super) struct ReaddirEntry {
     /// The inode number to publish; `0` means the emit path must resolve it through the overlay.
     overlay_ino: u64,
     is_whiteout: bool,
+    // Before whiteout resolution, overlay_ino holds the verified lower number.
+    immutable_file: bool,
     /// Whether the winner's identity comes from a lower layer; gates the marker clear.
     is_origin_preserved: bool,
 }
@@ -69,6 +71,7 @@ impl ReaddirEntry {
             layer_index,
             overlay_ino,
             is_whiteout: false,
+            immutable_file: false,
             is_origin_preserved: false,
         }
     }
@@ -153,6 +156,7 @@ impl OverlayInode {
             let dir = layer.dentry().as_dir_dentry_or_err()?;
             dir.inode().read_all_dirents(&mut LayerEntryVisitor {
                 layer_index,
+                single_lower: layer_index != 0 && self.lowers.len() == 1,
                 defer_ino: defer_all || (layer_index == 0 && dir_is_impure),
                 entries: &mut entries,
                 index: &mut index,
@@ -175,6 +179,12 @@ impl OverlayInode {
         for entry in entries {
             // Only these two forms can carry a whiteout here, so every other type skips the probe.
             if !matches!(entry.type_, InodeType::CharDevice | InodeType::File) {
+                continue;
+            }
+            if entry.immutable_file {
+                debug_assert!(stable_lower && entry.layer_index != 0);
+                let id = fs.identity().layer_id(entry.layer_index, entry.overlay_ino);
+                entry.overlay_ino = fs.identity().project(id, false).ino;
                 continue;
             }
             let layer_dir = self.layer_dir(entry.layer_index)?;
@@ -270,6 +280,7 @@ impl OverlayInode {
 /// The index stores positions, not a second copy of each name.
 struct LayerEntryVisitor<'a> {
     layer_index: usize,
+    single_lower: bool,
     defer_ino: bool,
     entries: &'a mut Vec<ReaddirEntry>,
     index: &'a mut HashTable<usize>,
@@ -278,10 +289,20 @@ struct LayerEntryVisitor<'a> {
 
 impl DirentVisitor for LayerEntryVisitor<'_> {
     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, _offset: usize) -> Result<()> {
+        self.record(name, ino, type_, false)
+    }
+
+    fn visit_immutable_file(&mut self, name: &str, ino: u64, _offset: usize) -> Result<()> {
+        self.record(name, ino, InodeType::File, self.single_lower)
+    }
+}
+
+impl LayerEntryVisitor<'_> {
+    fn record(&mut self, name: &str, ino: u64, type_: InodeType, immutable: bool) -> Result<()> {
         if is_dot_or_dotdot(name) {
             return Ok(());
         }
-        let ino = if self.defer_ino { 0 } else { ino };
+        let ino = if self.defer_ino && !immutable { 0 } else { ino };
         let hash = self.hasher.hash_one(name);
         let entries = &mut *self.entries;
         if let Some(&position) = self.index.find(hash, |&i| entries[i].name() == name) {
@@ -290,9 +311,12 @@ impl DirentVisitor for LayerEntryVisitor<'_> {
             entry.type_ = type_;
             entry.layer_index = self.layer_index;
             entry.overlay_ino = ino;
+            entry.immutable_file = immutable;
         } else {
             let position = entries.len();
-            entries.push(ReaddirEntry::new(name, type_, self.layer_index, ino));
+            let mut entry = ReaddirEntry::new(name, type_, self.layer_index, ino);
+            entry.immutable_file = immutable;
+            entries.push(entry);
             self.index
                 .insert_unique(hash, position, |&i| self.hasher.hash_one(entries[i].name()));
         }

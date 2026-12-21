@@ -167,7 +167,7 @@ impl VirtioFs {
         // Only the WAL root's private lower is pinned by the stage owner.
         let stable_lower = tag == image_index::TAG && wal_stage::config().is_some();
         let wal_config = (tag == wal_stage::TAG).then(wal_stage::config).flatten();
-        let session = FuseSession::new(device, wal_config.is_some())
+        let session = FuseSession::new(device, wal_config.is_some() || stable_lower)
             .map_err(|_| Error::with_message(Errno::EIO, "virtiofs FUSE_INIT failed"))?;
 
         let anon_device_id =
