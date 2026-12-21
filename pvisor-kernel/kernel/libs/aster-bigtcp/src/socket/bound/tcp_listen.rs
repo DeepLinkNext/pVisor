@@ -249,6 +249,7 @@ impl<E: Ext> TcpListenerBg<E> {
                 .iface()
                 .bind_tcp(BindPortConfig::new_backlog(
                     backlog.socket.local_endpoint().unwrap(),
+                    self.bound.can_reuse(),
                 ))
                 .unwrap(),
             |weak| {

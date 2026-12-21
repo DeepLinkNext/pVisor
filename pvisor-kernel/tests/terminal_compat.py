@@ -458,6 +458,69 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
                         peer.sendall(b"ok")
                         self.assertEqual(client.recv(2, socket.MSG_WAITALL), b"ok")
 
+    def test_mapped_tcp_loopback(self):
+        for bind_addr in ("0.0.0.0", "127.0.0.1"):
+            with self.subTest(bind_addr=bind_addr), socket.socket() as listener:
+                listener.bind((bind_addr, 0))
+                listener.listen()
+                listener.settimeout(2)
+                port = listener.getsockname()[1]
+                with socket.socket(socket.AF_INET6) as client:
+                    client.setblocking(False)
+                    target = ("::ffff:127.0.0.1", port, 0, 0)
+                    self.assertEqual(client.connect_ex(target), errno.EINPROGRESS)
+                    self.assertEqual(select.select([], [client], [], 2)[1], [client])
+                    self.assertEqual(client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0)
+                    self.assertEqual(client.getpeername(), target)
+                    client.settimeout(2)
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(2)
+                        self.assertEqual(peer.getsockname(), ("127.0.0.1", port))
+                        addr, source_port = peer.getpeername()
+                        self.assertEqual(addr, "127.0.0.1")
+                        self.assertEqual(client.getsockname(), (target[0], source_port, 0, 0))
+                        client.sendall(b"x")
+                        self.assertEqual(peer.recv(1), b"x")
+                        peer.sendall(b"y")
+                        self.assertEqual(client.recv(1), b"y")
+
+    def test_mapped_tcp_refusal(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+            for address in ("::ffff:127.0.0.1", "::ffff:0.0.0.0"):
+                with self.subTest(address=address), socket.socket(socket.AF_INET6) as client:
+                    client.setblocking(False)
+                    self.assertEqual(client.connect_ex((address, port)), errno.EINPROGRESS)
+                    self.assertEqual(select.select([], [client], [], 2)[1], [client])
+                    self.assertEqual(client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR),
+                                     errno.ECONNREFUSED)
+                    self.assertEqual(client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0)
+                    with self.assertRaises(OSError) as error:
+                        client.getpeername()
+                    self.assertEqual(error.exception.errno, errno.ENOTCONN)
+
+    def test_mapped_tcp_preserves_ipv6_binding(self):
+        with socket.socket(socket.AF_INET6) as client:
+            client.bind(("::1", 0))
+            source = client.getsockname()
+            client.settimeout(2)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                target = ("::ffff:127.0.0.1", listener.getsockname()[1])
+                self.assertEqual(client.connect_ex(target), errno.ENETUNREACH)
+                self.assertEqual(client.getsockname(), source)
+                self.assertFalse(select.select([listener], [], [], 0)[0])
+            with socket.socket(socket.AF_INET6) as listener:
+                listener.bind(("::1", 0))
+                listener.listen()
+                listener.settimeout(2)
+                client.connect(listener.getsockname())
+                with listener.accept()[0] as peer:
+                    self.assertEqual(peer.getpeername(), source)
+                    self.assertEqual(client.getpeername(), listener.getsockname())
+
     def test_bind_conflicts(self):
         for first, second in [("0.0.0.0", "127.0.0.1"), ("127.0.0.1", "0.0.0.0")]:
             with self.subTest(first=first), socket.socket() as a, socket.socket() as b:
@@ -473,6 +536,53 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
                 s.bind(("192.0.2.1", 0))
             self.assertEqual(error.exception.errno, errno.EADDRNOTAVAIL)
 
+    def test_reuse_after_server_close(self):
+        port = 0
+        clients = [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::ffff:127.0.0.1")]
+        for i in range(50):
+            family, host = clients[i % 2]
+            with self.subTest(iteration=i), socket.socket() as listener, socket.socket(family) as client:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("0.0.0.0", port))
+                port = listener.getsockname()[1]
+                listener.listen()
+                listener.settimeout(2)
+                client.settimeout(2)
+                client.connect((host, port))
+                with listener.accept()[0] as peer:
+                    peer.settimeout(2)
+                    self.assertEqual(peer.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 1)
+                    peer.sendall(b"a")
+                    self.assertEqual(client.recv(1), b"a")
+                    if i % 4 < 2:
+                        listener.close()
+                self.assertEqual(client.recv(1), b"")
+                client.close()
+
+    def test_reuse_inherited_at_connection(self):
+        for reuse in (0, 1):
+            with self.subTest(reuse=reuse), socket.socket() as listener, socket.socket() as client:
+                listener.bind(("127.0.0.1", 0))
+                address = listener.getsockname()
+                listener.listen()
+                listener.settimeout(2)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                client.settimeout(2)
+                client.connect(address)
+                self.assertEqual(select.select([listener], [], [], 2)[0], [listener])
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1 - reuse)
+                with listener.accept()[0] as peer, socket.socket() as replacement:
+                    self.assertEqual(peer.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), reuse)
+                    listener.close()
+                    replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    if not reuse:
+                        with self.assertRaises(OSError) as error:
+                            replacement.bind(address)
+                        self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+                        peer.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    replacement.bind(address)
+                    replacement.listen()
+
     def test_listener_conflicts_even_with_reuse(self):
         for first, second in [("0.0.0.0", "127.0.0.1"), ("127.0.0.1", "0.0.0.0")]:
             with self.subTest(first=first), socket.socket() as a, socket.socket() as b:
@@ -484,6 +594,11 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
                 with self.assertRaises(OSError) as error:
                     b.listen()
                 self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+                with socket.socket() as later:
+                    later.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    with self.assertRaises(OSError) as error:
+                        later.bind((second, a.getsockname()[1]))
+                    self.assertEqual(error.exception.errno, errno.EADDRINUSE)
 
     def test_child_signal_matches_waitid(self):
         old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})

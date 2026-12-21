@@ -33,7 +33,7 @@ use crate::{
     iface::ScheduleNextPoll,
     packet::{FreshTxPacket, LinkLayer, NetworkLayer, RxPacket, TxPacket},
     socket::{TcpListenerBg, UdpSocketBg},
-    socket_table::SocketTable,
+    socket_table::{ListenerKey, SocketTable},
 };
 
 pub struct IfaceCommon<E: Ext> {
@@ -184,6 +184,18 @@ impl<E: Ext> IfaceCommon<E> {
         iface: Arc<dyn Iface<E>>,
         config: BindPortConfig,
     ) -> Result<BoundTcpPort<E>, BindError> {
+        // Serialize reusable binds with listen(). Backlog allocation already holds sockets.
+        let sockets;
+        if config.can_reuse()
+            && !config.is_backlog()
+            && let Some(port) = config.port()
+        {
+            sockets = self.sockets();
+            let key = ListenerKey::new(config.addr(), port);
+            if sockets.lookup_listener(&key).is_some() {
+                return Err(BindError::InUse);
+            }
+        }
         self.bind(iface, config, PortProtocol::Tcp)
             .map(BoundTcpPort)
     }
@@ -312,6 +324,11 @@ impl<E: Ext> BoundPort<E> {
     /// Returns the bound endpoint.
     pub fn endpoint(&self) -> IpEndpoint {
         IpEndpoint::new(self.addr, self.port)
+    }
+
+    /// Returns this socket's address reuse flag, not the aggregate port state.
+    pub fn can_reuse(&self) -> bool {
+        self.can_reuse.load(Ordering::Relaxed)
     }
 
     /// Sets whether the port can be reused.
@@ -489,9 +506,6 @@ impl PortTable {
         match entry {
             Entry::Occupied(mut occupied) => {
                 let port_state = occupied.get_mut();
-                // FIXME: If the socket is not a backlog socket,
-                // we should check whether there is a listening socket on the port.
-                // If there is, the socket cannot be bound to that port.
                 let can_reuse = config.is_backlog() || (port_state.can_reuse() & config_can_reuse);
                 if can_reuse {
                     port_state.nsocket += 1;

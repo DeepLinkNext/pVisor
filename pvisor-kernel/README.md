@@ -437,6 +437,14 @@ In a loopback-only guest (`--network none`), IPv4 TCP servers can bind
 report the destination address. Port reservations and listener tables are
 per interface. Wildcard TCP binds with multiple interfaces return
 `EADDRNOTAVAIL`; this does not implement UDP or IPv6 wildcard listeners.
+An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
+uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
+the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
+This does not enable mapped destinations outside loopback.
+TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
+After the listener closes, a new reusable bind can coexist with reusable
+accepted connections, including those in TIME_WAIT. Address reuse does not
+allow a second bind over a live listener or overlapping listeners.
 TCP and UDP port zero request an ephemeral port without requiring
 `CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
 If local unicast delivery finds no receiver for a connected UDP peer, the

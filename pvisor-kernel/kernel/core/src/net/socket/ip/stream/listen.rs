@@ -83,6 +83,10 @@ impl ListenStream {
         self.tcp_listener.local_endpoint()
     }
 
+    pub(super) fn bound_port(&self) -> &BoundTcpPort {
+        self.tcp_listener.bound_port()
+    }
+
     pub(super) fn iface(&self) -> &Arc<Iface> {
         self.tcp_listener.iface()
     }
