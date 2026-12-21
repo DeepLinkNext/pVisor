@@ -1441,8 +1441,8 @@ mod tests {
         let sym = root.target.join("sym");
         #[cfg(target_os = "linux")]
         assert_eq!(
-            crate::devices::virtio::fs::wal_symlink_owner(&root.target, &sym)?,
-            (45, 46)
+            crate::devices::virtio::fs::wal_special_attrs(&root.target, &sym)?,
+            (45, 46, 0o777)
         );
         #[cfg(target_os = "macos")]
         assert_eq!(

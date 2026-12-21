@@ -47,6 +47,31 @@ const MAX_CLEAN_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
+/// Only for an unpublished overlay workdir directory. Promotion preserves the
+/// image identity; it is not a chown requested by the process creating a child.
+pub(in crate::fs::fs_impls) fn copy_up_image_directory(
+    source: &dyn Inode,
+    temp: &dyn Inode,
+) -> Result<bool> {
+    if source.type_() != InodeType::Dir || !source.fs().has_stable_namespace() {
+        return Ok(false);
+    }
+    let Some(target) = temp.downcast_ref::<WalInode>() else {
+        return Ok(false);
+    };
+    if target.type_() != InodeType::Dir {
+        return_errno!(Errno::ENOTDIR);
+    }
+    let attrs = source.metadata()?;
+    target.fs_ref().wal_stage().unwrap().lock().set_attrs(
+        target.ino(),
+        attrs.uid,
+        attrs.gid,
+        attrs.mode,
+    )?;
+    Ok(true)
+}
+
 pub(super) fn config() -> Option<(u64, u64)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     return crate::device::wal_stage_config();
@@ -801,6 +826,7 @@ impl WalStage {
                 self.idle_pages.clone(),
             )?)),
             InodeType::Dir => WalNode::Directory,
+            InodeType::Socket => WalNode::Socket,
             _ => return Err(Error::new(Errno::EOPNOTSUPP)),
         };
         self.create_node(fs, parent, name, mode, node)
@@ -861,6 +887,15 @@ impl WalStage {
                     },
                 )
             }
+            WalNode::Socket => (
+                mode,
+                Operation::Socket {
+                    directory,
+                    name,
+                    mode: mode.bits(),
+                    owner: (owner.into(), group.into()),
+                },
+            ),
             WalNode::Symlink(target) => {
                 if target.is_empty() {
                     return_errno!(Errno::ENOENT);
@@ -916,6 +951,11 @@ impl WalStage {
                 Metadata::new_dir(ino, mode, PAGE_SIZE, fs.container_device_id())
             }
             WalNode::File(_) => Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id()),
+            WalNode::Socket => {
+                let mut attrs = Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id());
+                attrs.type_ = InodeType::Socket;
+                attrs
+            }
             WalNode::Symlink(target) => {
                 let mut attrs =
                     Metadata::new_symlink(ino, mode, PAGE_SIZE, fs.container_device_id());
@@ -1243,7 +1283,10 @@ impl WalStage {
         ctime: Duration,
     ) -> Result<()> {
         let attrs = self.metadata(ino)?;
-        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+        if !matches!(
+            attrs.type_,
+            InodeType::File | InodeType::Dir | InodeType::Socket
+        ) {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let atime = atime.unwrap_or(attrs.last_access_at);
@@ -1265,7 +1308,10 @@ impl WalStage {
 
     pub(super) fn chown(&mut self, ino: u64, uid: Option<Uid>, gid: Option<Gid>) -> Result<()> {
         let attrs = self.metadata(ino)?;
-        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+        if !matches!(
+            attrs.type_,
+            InodeType::File | InodeType::Dir | InodeType::Socket
+        ) {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let thread = current_thread!();
@@ -1336,7 +1382,10 @@ impl WalStage {
 
     fn set_attrs(&mut self, ino: u64, uid: Uid, gid: Gid, mode: InodeMode) -> Result<()> {
         let attrs = self.metadata(ino)?;
-        if !matches!(attrs.type_, InodeType::File | InodeType::Dir) {
+        if !matches!(
+            attrs.type_,
+            InodeType::File | InodeType::Dir | InodeType::Socket
+        ) {
             return_errno!(Errno::EINVAL);
         }
         if attrs.nr_hard_links != 0 {

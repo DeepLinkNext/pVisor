@@ -431,7 +431,22 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 `SIOCADDRT` are unsupported.
 `/proc/net/tcp` exposes IPv4 listeners; it does not enumerate established
 connections or provide real queue and timer statistics.
-Do not treat this as Linux syscall or workload compatibility.
+
+In a loopback-only guest (`--network none`), IPv4 TCP servers can bind
+`0.0.0.0`. The listener reports the wildcard address; accepted streams
+report the destination address. Port reservations and listener tables are
+per interface. Wildcard TCP binds with multiple interfaces return
+`EADDRNOTAVAIL`; this does not implement UDP or IPv6 wildcard listeners.
+TCP and UDP port zero request an ephemeral port without requiring
+`CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
+
+Child exit notifications carry PID, real UID, `CLD_EXITED` or `CLD_KILLED`,
+and exit status or signal number through `SIGCHLD` and `signalfd`. This lets
+util-linux `script` reap the inner shell and return control to its caller.
+Run `python3 -B /probes/terminal_compat.py -v` as root in a fresh offline
+guest with `tests/` mounted read-only at `/probes`, Bash, tmux and util-linux
+`script`, under a 35-second host timeout. It checks port conflicts, TCP
+round trips, unprivileged binds, `signalfd` versus `waitid` and PTY handoff.
 
 The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
 exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
@@ -1046,12 +1061,20 @@ A read DMA timeout still stalls the generation. SIGKILL interrupts the
 wait without freeing queue-owned buffers. An outstanding release hint blocks
 further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 7 reserves window bytes 16 through 47 for a private restore seed
+WAL ABI 8 adds pathname Unix sockets to the root upper. The guest owns the
+endpoint; only the socket inode and guest metadata are published. Unlinking
+the path permits a new bind without disconnecting existing peers. To check
+this, build `tests/socket_path.rs` like `tests/guest.rs` and run the static
+probe under a 30-second deadline in a fresh image with writable `/tmp` and
+`/app`. Set `PVISOR_GUEST_KERNEL=rust-native` and `PVISOR_REQUIRE_ROOT_WAL=1`
+on the host. Expect `SOCKET_PATH_OK` and exit zero.
+
+As in ABI 7, the window reserves bytes 16 through 47 for a private restore seed
 and moves the root mask length to byte 48. On x86-64 WAL fork boots,
 the first random request after restore consumes and clears this seed
 under the kernel generator lock. It mixes the seed with prior generator
 output before serving the request. This does not alter userspace state
-inherited in RAM. ABI 7 retains the block release hints from ABI 6. The VMM supplies the launch epoch on WAL boots.
+inherited in RAM. The block release hints from ABI 6 remain available. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
@@ -1113,6 +1136,10 @@ Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
 copy-up returns `ENOMEM` before publishing the temporary file.
+When an unprivileged process first writes to an image directory such as
+`/tmp`, the private WAL workdir copy inherits the pinned directory's UID,
+GID and mode. The new child uses normal creation credentials; user-initiated
+ownership changes still require the usual permissions.
 Wait queues track FIFO registrations by slot and ticket. Dropping a
 registration removes its unconsumed entry without waiting for a wake.
 Timer queues use a tree keyed by deadline and callback identity. Cancelling

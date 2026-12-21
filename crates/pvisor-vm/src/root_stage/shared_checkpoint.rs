@@ -50,6 +50,9 @@ enum Leaf {
         owner: (u32, u32),
         times: [(i64, i64); 2],
     },
+    Socket {
+        times: [(i64, i64); 2],
+    },
 }
 
 pub(in crate::root_stage) struct Checkpoint {
@@ -508,10 +511,16 @@ impl Replica {
                     if info.is_dir() {
                         continue;
                     }
-                    let leaf = if info.is_symlink() {
+                    let leaf = if info.file_type().is_socket() {
+                        Leaf::Socket {
+                            times: times(&info),
+                        }
+                    } else if info.is_symlink() {
                         #[cfg(target_os = "linux")]
-                        let owner =
-                            crate::devices::virtio::fs::wal_symlink_owner(&self.upper(), &src)?;
+                        let (uid, gid, _) =
+                            crate::devices::virtio::fs::wal_special_attrs(&self.upper(), &src)?;
+                        #[cfg(target_os = "linux")]
+                        let owner = (uid, gid);
                         #[cfg(not(target_os = "linux"))]
                         let owner = (0, 0);
                         let target = fs::read_link(&src)?.into_os_string();
@@ -763,6 +772,18 @@ impl Checkpoint {
                         .ok_or_else(|| invalid("bad checkpoint hard link"))?,
                     &path,
                 )?,
+                Leaf::Socket { times } => {
+                    let attrs = index
+                        .view
+                        .lookup(*dir, name.as_bytes())
+                        .ok()
+                        .flatten()
+                        .and_then(|id| index.guest_attrs.get(&id))
+                        .ok_or_else(|| invalid("missing checkpoint socket attributes"))?;
+                    create_socket_node(&path)?;
+                    record_socket_attrs(&directories[&2], &path, *attrs)?;
+                    stamp(&path, *times)?;
+                }
                 Leaf::Symlink {
                     target,
                     owner,
@@ -772,10 +793,11 @@ impl Checkpoint {
                     #[cfg(not(target_os = "linux"))]
                     let _ = owner;
                     #[cfg(target_os = "linux")]
-                    crate::devices::virtio::fs::record_wal_symlink(
+                    crate::devices::virtio::fs::record_wal_special(
                         &scratch.path().join("tree/upper"),
                         &path,
                         *owner,
+                        0o777,
                     )?;
                     stamp(&path, *times)?;
                 }

@@ -339,9 +339,16 @@ impl<E: Ext> BoundTcpPort<E> {
     /// Ensures that the bound address is a unicast address.
     ///
     /// The bound address will be converted to a unicast address belonging to the local interface if
-    /// it is a broadcast address.
+    /// it is a broadcast or wildcard address.
     pub(crate) fn ensure_unicast(&mut self, interface: &PollableIface<E>) {
-        let new_addr = interface.map_broadcast_to_local(self.addr);
+        let new_addr = if self.addr == IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED) {
+            let Some(cidr) = interface.ipv4_cidr() else {
+                return;
+            };
+            IpAddress::Ipv4(cidr.address())
+        } else {
+            interface.map_broadcast_to_local(self.addr)
+        };
         if new_addr == self.addr {
             return;
         }
@@ -389,9 +396,9 @@ impl<E: Ext> Deref for BoundUdpPort<E> {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PortKey {
-    addr: NormalizedAddress,
     port: u16,
     protocol: PortProtocol,
+    addr: NormalizedAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -423,6 +430,29 @@ struct PortTable {
 }
 
 impl PortTable {
+    fn overlaps_wildcard(&self, key: PortKey, reuse: bool) -> bool {
+        if key.protocol != PortProtocol::Tcp || key.addr.0.to_ipv4_mapped().is_none() {
+            return false;
+        }
+        let any = PortKey {
+            addr: NormalizedAddress(core::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+            ..key
+        };
+        if key != any {
+            return self
+                .used_ports
+                .get(&any)
+                .is_some_and(|s| !reuse || !s.can_reuse());
+        }
+        let last = PortKey {
+            addr: NormalizedAddress(core::net::Ipv4Addr::BROADCAST.to_ipv6_mapped()),
+            ..key
+        };
+        self.used_ports
+            .range(any..=last)
+            .any(|(_, s)| !reuse || !s.can_reuse())
+    }
+
     fn new() -> Self {
         Self {
             used_ports: BTreeMap::new(),
@@ -452,6 +482,9 @@ impl PortTable {
             port,
             protocol,
         };
+        if !config.is_backlog() && self.overlaps_wildcard(key, config_can_reuse) {
+            return Err(BindError::InUse);
+        }
         let entry = self.used_ports.entry(key);
         match entry {
             Entry::Occupied(mut occupied) => {
@@ -511,7 +544,7 @@ impl PortTable {
         let mut port = start_port;
         loop {
             key.port = port;
-            if !self.used_ports.contains_key(&key) {
+            if !self.used_ports.contains_key(&key) && !self.overlaps_wildcard(key, false) {
                 self.next_ephemeral_port = next_ephemeral_port_after(port);
                 return Some(port);
             }

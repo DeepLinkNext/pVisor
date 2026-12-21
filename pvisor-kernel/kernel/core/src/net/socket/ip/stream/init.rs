@@ -14,13 +14,13 @@ use super::{connecting::ConnectingStream, listen::ListenStream, observer::Stream
 use crate::{
     events::IoEvents,
     net::{
-        iface::BoundTcpPort,
+        iface::{BoundTcpPort, iter_all_ifaces},
         route::is_broadcast_endpoint,
         socket::{
             ip::{
                 addr::IpAddressFamily,
                 common::{
-                    get_ephemeral_endpoint, map_unspecified_to_localhost,
+                    bind_config, get_ephemeral_endpoint, map_unspecified_to_localhost,
                     resolve_bind_iface_and_config,
                 },
             },
@@ -240,8 +240,6 @@ impl InitStream {
         }
 
         let Some(bound_port) = self.bound_port else {
-            // FIXME: The socket should be bound to INADDR_ANY (i.e., 0.0.0.0) with an ephemeral
-            // port. However, INADDR_ANY is not yet supported, so we need to return an error first.
             warn!("listen() without bind() is not implemented");
             return Err((
                 Error::with_message(Errno::EINVAL, "listen() without bind() is not implemented"),
@@ -312,6 +310,16 @@ impl InitStream {
 }
 
 fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
+    if endpoint.addr == IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED) {
+        let config = bind_config(endpoint, can_reuse)?;
+        // Port reservations and listener tables are per interface.
+        let mut ifaces = iter_all_ifaces();
+        let iface = ifaces.next().unwrap();
+        if ifaces.next().is_some() {
+            return_errno!(Errno::EADDRNOTAVAIL);
+        }
+        return Ok(iface.bind_tcp(config)?);
+    }
     let (iface, config) = resolve_bind_iface_and_config(endpoint, can_reuse)?;
     Ok(iface.bind_tcp(config)?)
 }

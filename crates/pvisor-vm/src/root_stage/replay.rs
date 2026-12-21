@@ -6,12 +6,41 @@ use std::{
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
 
 const MAX_ENTRIES: usize = 4096;
+
+fn create_socket_node(path: &Path) -> io::Result<()> {
+    // Only the guest owns the endpoint. The backing tree needs an inert inode.
+    #[cfg(target_os = "linux")]
+    {
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: name is NUL-terminated and lives through mknod.
+        if unsafe { libc::mknod(name.as_ptr(), libc::S_IFSOCK | 0o600, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    drop(std::os::unix::net::UnixDatagram::bind(path)?);
+    fs::set_permissions(path, Permissions::from_mode(0o600))
+}
+
+fn record_socket_attrs(
+    upper: &Path,
+    path: &Path,
+    (uid, gid, mode): (u32, u32, u16),
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return crate::devices::virtio::fs::record_wal_special(upper, path, (uid, gid), mode);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = upper;
+        guest_stat::write(path, format!("{uid}:{gid}:0{mode:o}").as_bytes())
+    }
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -345,12 +374,14 @@ impl StageTree {
         let Some(&(uid, gid, mode)) = self.guest_attrs.get(&object) else {
             return Ok(());
         };
-        let mode = u32::from(mode);
         let value = format!("{uid}:{gid}:0{mode:o}");
         if let Some(directory) = self.directories.get(&(object + 1)) {
             guest_stat::write(directory, value.as_bytes())?;
         } else if let Some(file) = self.file_path(object) {
             let attrs = file.symlink_metadata()?;
+            if attrs.file_type().is_socket() {
+                return record_socket_attrs(&self.directories[&2], &file, (uid, gid, mode));
+            }
             if !attrs.is_file() {
                 return Err(invalid("ownership requires a regular file"));
             }
@@ -359,7 +390,7 @@ impl StageTree {
                 fs::set_permissions(&file, Permissions::from_mode(0o600))?;
             }
             guest_stat::write(&file, value.as_bytes())?;
-            let final_mode = mode & 0o1777;
+            let final_mode = u32::from(mode & 0o1777);
             if native & 0o200 == 0 || native != final_mode {
                 fs::set_permissions(file, Permissions::from_mode(final_mode))?;
             }
@@ -424,6 +455,20 @@ impl StageTree {
                 };
                 self.create_whiteout(*directory, name, object)
             }
+            Operation::Socket {
+                directory,
+                name,
+                mode,
+                owner,
+            } => {
+                let Outcome::Created(object) = record.result() else {
+                    return Err(invalid("missing socket object"));
+                };
+                create_socket_node(&self.path(*directory, name))?;
+                self.guest_attrs.insert(object, (owner.0, owner.1, *mode));
+                self.add_name(object, *directory, name);
+                Ok(())
+            }
             Operation::Symlink {
                 directory,
                 name,
@@ -433,10 +478,11 @@ impl StageTree {
                 let path = self.path(*directory, name);
                 std::os::unix::fs::symlink(target, &path)?;
                 #[cfg(target_os = "linux")]
-                crate::devices::virtio::fs::record_wal_symlink(
+                crate::devices::virtio::fs::record_wal_special(
                     &self.directories[&1].join("upper"),
                     &path,
                     *owner,
+                    0o777,
                 )?;
                 #[cfg(target_os = "macos")]
                 guest_stat::write(&path, format!("{}:{}:0777", owner.0, owner.1).as_bytes())?;
@@ -522,7 +568,9 @@ impl StageTree {
                 if let Some(mode) = self.directory_modes.get_mut(&(object + 1)) {
                     *mode = permissions;
                 } else if let Some(path) = self.file_path(*object) {
-                    fs::set_permissions(path, permissions)?;
+                    if !path.symlink_metadata()?.file_type().is_socket() {
+                        fs::set_permissions(path, permissions)?;
+                    }
                 }
                 Ok(())
             }

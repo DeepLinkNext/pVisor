@@ -11,15 +11,20 @@ use crate::{
     prelude::*,
 };
 
+pub(super) fn bind_config(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BindPortConfig> {
+    // Port zero asks the IP port allocator for an unprivileged ephemeral port.
+    if endpoint.port != 0 {
+        check_port_privilege(endpoint.port)?;
+    }
+    Ok(BindPortConfig::new(*endpoint, can_reuse))
+}
+
 pub(super) fn resolve_bind_iface_and_config(
     endpoint: &IpEndpoint,
     can_reuse: bool,
 ) -> Result<(Arc<Iface>, BindPortConfig)> {
-    check_port_privilege(endpoint.port)?;
-
+    let bind_port_config = bind_config(endpoint, can_reuse)?;
     let iface = route::lookup_local_iface(endpoint.addr)?;
-
-    let bind_port_config = BindPortConfig::new(*endpoint, can_reuse);
 
     Ok((iface, bind_port_config))
 }

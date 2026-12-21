@@ -28,6 +28,7 @@ pub(super) enum WalNode {
     Whiteout,
     Directory,
     File(Mutex<WalPages>),
+    Socket,
     Symlink(String),
 }
 
@@ -59,12 +60,12 @@ impl WalInode {
         match &self.node {
             WalNode::File(pages) => Ok(pages),
             WalNode::Directory => Err(Error::new(Errno::EISDIR)),
-            WalNode::Whiteout => Err(Error::new(Errno::ENXIO)),
+            WalNode::Whiteout | WalNode::Socket => Err(Error::new(Errno::ENXIO)),
             WalNode::Symlink(_) => Err(Error::new(Errno::EINVAL)),
         }
     }
 
-    fn fs_ref(&self) -> Arc<VirtioFs> {
+    pub(super) fn fs_ref(&self) -> Arc<VirtioFs> {
         self.fs.upgrade().unwrap()
     }
 }
@@ -193,6 +194,7 @@ impl Inode for WalInode {
             WalNode::Whiteout => InodeType::CharDevice,
             WalNode::Directory => InodeType::Dir,
             WalNode::File(_) => InodeType::File,
+            WalNode::Socket => InodeType::Socket,
             WalNode::Symlink(_) => InodeType::SymLink,
         }
     }
