@@ -72,9 +72,19 @@ def main():
     selection.add_argument("--trial", choices=sorted(rows), metavar="TRIAL_ID")
     selection.add_argument("--pilot", action="store_true")
     selection.add_argument("--list", action="store_true", help="Validate and print the inventory")
-    parser.add_argument("--sync-prompts", action="store_true", help="Check terminal state at recorded turn boundaries")
-    parser.add_argument("--sync-commands", action="store_true", help="Pace Bash batches through the last recorded shell prompt")
-    parser.add_argument("--prepare-tools", action="store_true", help="Stage task dependencies before offline replay")
+    parser.add_argument(
+        "--sync-prompts",
+        action="store_true",
+        help="Check terminal state at recorded turn boundaries",
+    )
+    parser.add_argument(
+        "--sync-commands",
+        action="store_true",
+        help="Pace Bash batches through the last recorded shell prompt",
+    )
+    parser.add_argument(
+        "--prepare-tools", action="store_true", help="Stage task dependencies before offline replay"
+    )
     args = parser.parse_args()
     if args.list:
         print(json.dumps(rows, indent=2))

@@ -1,7 +1,9 @@
 {
   "number": 7,
   "trial": "build-cython-ext__3pJT6Uf",
+  "solution_verifier_sha256": "6549f1a8e04b6163ec08877e6f6b9868bf94563f3a3c72ac1fba9c512c31689e",
+  "solution_outputs": ["/app/pyknotid-result.json"],
   "outputs": [
-    "/app/pyknotid/make/torus.py"
+    "/app/pyknotid/pyknotid/make/torus.py"
   ]
 }

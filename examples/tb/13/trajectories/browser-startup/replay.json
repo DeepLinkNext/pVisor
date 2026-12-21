@@ -1,0 +1,22 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 1,
+      "tool_calls": [
+        {
+          "tool_call_id": "local-browser",
+          "function_name": "bash_command",
+          "arguments": {
+            "duration": 15,
+            "keystrokes": "python3 - <<'PY'\nfrom pathlib import Path\nfrom selenium import webdriver\nfrom selenium.webdriver.chrome.service import Service\npage = Path('/tmp/check.html')\npage.write_text('<title>local page</title><p>ready</p>')\noptions = webdriver.ChromeOptions()\noptions.binary_location = '/usr/bin/chromium'\nfor arg in ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--window-size=1920,1080']:\n    options.add_argument(arg)\nwith webdriver.Chrome(service=Service('/usr/bin/chromedriver'), options=options) as browser:\n    browser.get(page.as_uri())\n    assert browser.title == 'local page'\nPath('/tmp/browser-ok.txt').write_text('ok\\n')\nPY\n"
+          }
+        }
+      ]
+    }
+  ]
+}

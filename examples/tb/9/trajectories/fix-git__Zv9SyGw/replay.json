@@ -1,0 +1,464 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status -s\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git reflog --count 20\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -5\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -vv\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git reflog | head -20\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git stash list\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Checking if commit 650dba4 is on any branch ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a --contains 650dba4\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Showing commit 650dba4 to inspect changes ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git show 650dba4 --name-status\n",
+            "duration": 0.3
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Creating a temporary branch from commit 650dba4 ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch temp-for-changes 650dba4\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Switching to master and merging the changes ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge temp-for-changes --no-ff -m \"Merge changes from detached commit 650dba4\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Checking status after merge ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Clean up temporary branch ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -d temp-for-changes\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Final log to verify changes are in master ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -3\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Current conflict state of _includes/about.md ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat _includes/about.md\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Choosing to keep the version from temp-for-changes (theirs) ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout --theirs -- _includes/about.md\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git add _includes/about.md\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Committing the merge ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git commit\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Deleting the temporary branch ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -d temp-for-changes\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Final log to verify changes are in master ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -5\n",
+            "duration": 0.3
+          }
+        },
+        {
+          "tool_call_id": "call_3_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Check working tree status ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Committing the merge with message ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git commit -m \"Merge changes from temp-for-changes\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Deleting temporary branch now that merge is complete ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -d temp-for-changes\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Final log to verify merge commit is present ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -3\n",
+            "duration": 0.3
+          }
+        },
+        {
+          "tool_call_id": "call_4_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Check final working tree status ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Verify about.md content now (should be the updated one) ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 _includes/about.md\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,208 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat *.dat 2>/dev/null | head -20\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "file *\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import sys, scipy, numpy; print('SciPy version:', scipy.__version__)\"\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import sys, numpy; print('numpy:', numpy.__version__); import scipy; print('scipy:', scipy.__version__)\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip3 list | grep scipy\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip3 install scipy 2>&1 | tail -20\n",
+            "duration": 30.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import numpy as np; data = np.genfromtxt('graphene.dat', delimiter=','); print(data.shape); print('x range:', data[:,0].min(), data[:,0].max()); print('y range:', data[:,1].min(), data[:,1].max()); print('sample points:', data[:5,:])\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import numpy as np; import matplotlib.pyplot as plt; data = np.genfromtxt('graphene.dat', delimiter=','); plt.figure(); plt.plot(data[:,0], data[:,1]); plt.title('Raman spectrum'); plt.xlabel('Wavenumber (cm^-1)'); plt.ylabel('Intensity'); plt.xlim(1500, 3000); plt.show()\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# We'll create a fitting script\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Create fitting script\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > fit_raman.py << 'EOF'\nimport numpy as np\nfrom scipy.optimize import curve_fit\nimport json\n\ndef lorentz(x, A, x0, gamma, offset):\n    # Lorentzian line shape\n    return A * gamma**2 / ((x - x0)**2 + gamma**2) + offset\n\n# Load data: delimiter ','\ndata = np.genfromtxt('graphene.dat', delimiter=',')\n# columns: [x, NaN, y]\nx = data[:,0]\ny = data[:,2]  # third column\n# Filter NaNs\nmask = ~np.isnan(y)\nx = x[mask]\ny = y[mask]\n\n# G peak: typical around 1580 cm^-1\n# Define region for fitting\nxG = x[(x >= 1500) & (x <= 1700)]\nyG = y[(x >= 1500) & (x <= 1700)]\n# Initial guess\nA_guess = yG.max() - yG.min()\nx0_guess = 1580.0\n# Width guess: from data spread\nwidth_guess = 10.0\noffset_guess = yG.min()\np0 = [A_guess, x0_guess, width_guess, offset_guess]\n# Bounds\nlb = [0, 1550, 1, -np.inf]\nub = [np.inf, 1600, 100, np.inf]\ntry:\n    poptG, _ = curve_fit(lorentz, xG, yG, p0=p0, bounds=(lb, ub))\nexcept RuntimeError:\n    poptG = [None]*4\n\n# 2D peak: typical around 2700 cm^-1\nx2 = x[(x >= 2600) & (x <= 2800)]\ny2 = y[(x >= 2600) & (x <= 2800)]\nA_guess2 = y2.max() - y2.min()\nx0_guess2 = 2700.0\nwidth_guess2 = 10.0\noffset_guess2 = y2.min()\np0_2 = [A_guess2, x0_guess2, width_guess2, offset_guess2]\nlb2 = [0, 2650, 1, -np.inf]\nub2 = [np.inf, 2750, 100, np.inf]\ntry:\n    popt2, _ = curve_fit(lorentz, x2, y2, p0=p0_2, bounds=(lb2, ub2))\nexcept RuntimeError:\n    popt2 = [None]*4\n\n# Prepare results\ndef to_float(val):\n    return float(val) if val is not None else None\n\nresults = {\n    \"G\": {\"x0\": to_float(poptG[1]), \"gamma\": to_float(poptG[2]), \"amplitude\": to_float(poptG[0]), \"offset\": to_float(poptG[3])},\n    \"2D\": {\"x0\": to_float(popt2[1]), \"gamma\": to_float(popt2[2]), \"amplitude\": to_float(popt2[0]), \"offset\": to_float(popt2[3])}\n}\n\nwith open('results.json', 'w') as f:\n    json.dump(results, f, indent=2)\nprint('Fitting completed. Results saved to results.json')\nEOF\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 fit_raman.py\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat results.json\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    }
+  ]
+}

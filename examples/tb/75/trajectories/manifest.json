@@ -1,0 +1,27 @@
+{
+  "train-fasttext__8RdUkEX": {
+    "source_sha256": "fcd95b765ef69453cc66bb3cedbaa21b5ab7d1294af5a638e1ff79c51876a24b",
+    "sha256": "7084c2a7fc997aec32ef4f8830b1a8a4d8d6578f0438b411f171ee430d2dc9fe",
+    "calls": 426
+  },
+  "train-fasttext__HqJjCGr": {
+    "source_sha256": "826552bf191651bca7aa5ca0ef6010e99db87924f809c6203584616b0acced51",
+    "sha256": "ba5441b0b452f3b4bdebfac39052655c0dd49061f6826953a862b7497202d472",
+    "calls": 705
+  },
+  "train-fasttext__UKCDyv6": {
+    "source_sha256": "f1633b16f2627ee4bab93eeb99959e913244c4d9111e276647898281296a7d79",
+    "sha256": "5da178cea9ecbc39208bd72d2b7d8fefe17f832270fa2a2a4a9db150208d1b34",
+    "calls": 869
+  },
+  "train-fasttext__kC7bqF7": {
+    "source_sha256": "6b8ffb4454d5cab65bdb8ea949b390acdac0896a5e6101de19e8f56c61e4e6e6",
+    "sha256": "52b07cba6d2f19a7d1e7f4ef55b8ef316a09e47d9d3bf6f7789d7ab8473b8164",
+    "calls": 446
+  },
+  "train-fasttext__xWSMaJY": {
+    "source_sha256": "ef1276dc37cf60b08aac9359061181ac0516a653a8b9573f8ec6142055b0d5f7",
+    "sha256": "af23673ea1c4f426761eb7e9c9f838e4dceb360d4b8afc065333d8f47c286ddd",
+    "calls": 458
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "write-compressor__LQRQdbx": {
+    "source_sha256": "513f12143c46e0197f30b1eb748f405952b64733860c0b3c0410d8066b963085",
+    "sha256": "ec5bd991ab8b4fed8158ef338de000597bef94585d2f38acb67a1738d3abeb05",
+    "calls": 39
+  },
+  "write-compressor__MePw3ds": {
+    "source_sha256": "0414de5295bc15d1e02f2e0d77bb97c2fb72e127a78aa23ba7233b15aedb2c97",
+    "sha256": "463a6c869fdf417f298f63e029102e33e91631fcc418f544543ada520bdaacd4",
+    "calls": 58
+  },
+  "write-compressor__W8QMRwP": {
+    "source_sha256": "0eae86ab17d3119f31c61da529e54b203e9e4be98d5793000b06e03717a3af3f",
+    "sha256": "1431824939e5e2eb5f5824868f6291656a96ff7904e2b7403b6fae6ca9ad6c9b",
+    "calls": 60
+  },
+  "write-compressor__ju8VbLW": {
+    "source_sha256": "b3cd42c178394262565fbb5c09bd24e3d942e4079df58b5d578dc60fac86d813",
+    "sha256": "a6610773d5a926559fdf38649603919cd5e1e42b0bc16a1f285d13912f3205cb",
+    "calls": 63
+  },
+  "write-compressor__vMymoQV": {
+    "source_sha256": "44fc329faec7ccefb378a042732e706c076fe3cc32e7dc442852047b144ebd93",
+    "sha256": "288927548b85dae1a9663d1d420ea534475299383b9277edb8aa7fd29e6b7f0e",
+    "calls": 36
+  }
+}

@@ -1,6 +1,7 @@
 {
   "number": 12,
   "trial": "bn-fit-modify__VidtAsZ",
+  "solution_verifier_sha256": "364069f893e336a021c907dd0ac11ff4c9e7ca7b4fa7ab506c360166960e455b",
   "outputs": [
     "/app/learned_dag.csv",
     "/app/intervened_dag.csv",

@@ -1,0 +1,27 @@
+{
+  "cobol-modernization__2wWcBPV": {
+    "source_sha256": "602bdb4e549047fcfd2e950d49989e1839e2aea252390b4e6a1da3b46a9b4a8c",
+    "sha256": "066c219b31853097f7d112c90f8235e7f9a8050797e790354aa6f2f608bfc420",
+    "calls": 191
+  },
+  "cobol-modernization__EKj8wrJ": {
+    "source_sha256": "449ec4390fdbeaaa8e23a18dcc65d2f1d153d2e32259f054a5d7ead850a896f9",
+    "sha256": "598a53d98d830e7b825afdf7918bb6b899624e88788c5ef1dacf60b72a8c9abc",
+    "calls": 258
+  },
+  "cobol-modernization__PcWK3kp": {
+    "source_sha256": "c052d85d6d84a723a55d2f8f6acb61fc9bd0e72ba18a5007bfef23e40979302e",
+    "sha256": "0258a690b5611fbc70d4ef62db61ef8d9a221b21f6d0f45045bad37fda522d44",
+    "calls": 271
+  },
+  "cobol-modernization__axYj8Wi": {
+    "source_sha256": "4443afe864d30a15e5dfa835da77fa487f8997ee5f88c9b55e2c7a5d09a9df26",
+    "sha256": "0534c05f73bccb9a8fab8a8f35969903af93460fdf78c43d49c38c05a45a8c09",
+    "calls": 293
+  },
+  "cobol-modernization__cxRpyYY": {
+    "source_sha256": "606a850cbf42547f55f5276b6315d24c0db5b706afa72f8a8e8140780184d793",
+    "sha256": "5498bec9194ed22a14d48c47332ce5922196658a2775eac743a10cb90fc5caec",
+    "calls": 151
+  }
+}

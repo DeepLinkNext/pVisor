@@ -1,6 +1,6 @@
 # Terminal-Bench 三端复验
 
-在 Linux x86-64/KVM 上使用 Python 3.11+、Bash、GNU `timeout`、`curl`、Docker
+在 Linux x86-64/KVM 上使用 Python 3.11+、Bash、GNU `timeout`、Docker
 和 `skopeo`。从仓库根目录开始：
 
 ```bash
@@ -24,10 +24,10 @@ python3 -B status.py
   使用原镜像，不包含或执行过滤绕过轨迹，也不作为原题成绩。
 - `task.json` 标明题号、固定 trial 和待提取的绝对路径。镜像摘要、内存、CPU 和
   轨迹 SHA-256 来自 [cohort.txt](../pvisor/09-trajectory-replay/cohort.txt)。
-  `prepare.sh` 只准备并检查输入。首次缺少 `trajectory.json` 时从固定的公开
-  [Terminus-2 提交](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/tree/572b2614be2c0cb2527e14f5b1e4026f1072e6c1)
-  下载到本题目录，之后复用。原始记录含完整终端内容，只在本地存储，不随 Git
-  发布。已存在但校验失败的文件不会被覆盖。#1 同时校验上游 `test_outputs.py`。
+  `prepare.sh` 只准备并检查默认输入；`prepare.sh --all-trajectories` 准备本题全部轨迹。
+  [按题号保存的快照](../tb/README.md#本地题面与轨迹)位于 `../tb/<编号>/trajectories/<trial>/replay.json`。
+  轨迹和验收文件仅从仓库读取，缺失或校验失败不会自动下载。
+  `summary.json` 的 `source_sha256` 是原始记录摘要，`sha256` 是本地回放快照摘要。
 - 运行前审阅输入。准备阶段需要网络；`tools.Dockerfile` 补齐回放工具，部分题目
   还会执行本题的 `prepare.Dockerfile`。不在镜像构建上下文中放入轨迹。
   运行阶段只挂载本轮输入副本（只读），使用 `--network none`。不要给容器
@@ -41,9 +41,73 @@ python3 -B status.py
 容器状态、`replay.json` 和不超过 1 MiB 的产物。`status.py` 只展示每题最近
 一次三端尝试，`unfinished` 可能是运行中或被中断，不能视为通过。
 
+`python3 -B status.py --update` 将最近一轮三端结果写入仓库根目录
+`terminal-bench-single.md` 的 `default-replay` 标记区间，保留历史快照。
+`python3 -B status.py --watch` 持续监听新结果（需 `watchfiles`，按 Ctrl-C 停止）。
+两者均拒绝混合不同的 pVisor 二进制摘要，不会自动提交或推送。
+
 计时包括容器启动和轨迹中的原始等待，不含准备及复制结果。`complete` 只检查
-回放器退出、容器状态、调用顺序以及 #1 的上游评分；其他题目不做上游验收。
+回放器退出、容器状态、调用顺序以及 #1 的上游评分；其他题目的原始回放不做上游验收。
 文件未取得和文件内容不同分列，末帧单独比较。默认模式不等待额外的 Shell
 提示符，输入完整不保证命令都执行结束。不同任务可并发，单题结果不会覆盖旧轮次。
 
-运行 `python3 -B test_run.py` 检查题目入口、已缓存的轨迹和报告逻辑，不启动容器。
+运行 `python3 -B test_run.py` 检查题目入口、全部本地轨迹和报告逻辑，不启动容器。
+
+## 命令同步专项复测
+
+```bash
+./large-scale-text-editing/run.sh --compare-sync-commands
+```
+
+仅三端入口支持。至少预留 16 GiB；构建一次镜像，先按默认参数跑完三端，
+再在新容器中用同一镜像和输入跑三端 `--sync-commands`。第二轮写到独立的
+`.work/sync-*/summary.json`，`baseline` 指向第一轮 `run-*`，`selection=sync-commands`
+不参与 `status.py` 默认计时。比较每轮自己的 `artifact-*`、`state.json` 和
+`replay.json`，不要把两轮的耗时相加。
+
+此模式保留按键和原始等待，在[记录的最后一个 Shell 边界](../pvisor/09-trajectory-replay/README.md#prompt-checks-and-offline-tools)
+之前及该边界处，额外检查 Bash 是否已处理提交的行。`command_sync_through` 是
+记录的边界，`last_shell_call` 是最后实际取得退出状态的调用序号（从 1 起），
+`shell_checkpoints` 包括非零状态，`shell_nonzero` 单列其中返回非零的检查点数
+（例如 `diff` 发现差异）。续行提示符和任务完成确认不算 Shell 检查点。
+`dispatch_only` 统计仅确认发送的非空按键批次。默认回放不采集这些状态，缺失不代表零。
+需要给前台程序继续输入的交互轨迹不适合这种模式。
+
+#4 中第 8 和 77 次调用的 heredoc 分别写入 182 B 和 195 B 的 `apply_macros.vim`。
+默认回放可能在 Vim 或 `diff` 尚未退出时继续粘贴，终端回显不是写入证据。
+核对实际文件字节与 heredoc 内容，并检查第 77 次调用后的 Shell 状态。
+原轨迹最后一个 Shell 边界是第 101 次调用，之后的输入不能据此认定已执行。
+脚本相同也不能证明 `input.csv` 已转换为 `expected.csv`。
+
+## 第 7 题：独立编译和验收
+
+```bash
+./build-cython-ext/run.sh --solution
+```
+
+原始轨迹第 78 次调用用 `__EOF>` 而非 `EOF` 结束 heredoc，后续输入被写入
+`/app/pyknotid/pyknotid/make/torus.py`。默认回放保留这个错误。`--solution`
+不回放或改写轨迹，而是在同样的离线容器中运行本题的 `solution.sh`，不要在宿主直接执行。
+它从固定提交编译并全局安装 pyknotid 0.5.3，在源码目录外检查 NumPy 2.3.0、
+三个原生扩展和 `three_twist` 的 Alexander 多项式，再运行项目测试（按题意排除
+`test_random_curves.py` 和 `test_catalogue.py`）。任一步失败或目标文件缺失均返回非零。
+每端在 `.work/solution-*/<后端>/` 保存 `run.log`、`artifact-0`（修复后的 `torus.py`）
+和 `artifact-1`（`pyknotid-result.json`）。后者记录实际包版本、两项计算结果和通过的
+官方用例名；只有 11 项全部通过且无跳过时才写入。`summary.json` 比较两个文件的
+SHA-256，不计入默认回放统计。默认回放只采集原轨迹写出的 `torus.py`，文件一致不代表可执行。
+
+## 第 12 题：贝叶斯网络干预与验收
+
+```bash
+../tb/12/reproduce.sh prepare --all-trajectories  # 离线校验五条输入
+../tb/12/reproduce.sh                             # 原始回放
+../tb/12/test.sh                                  # 三端独立解法及官方验收
+```
+
+默认轨迹尝试在线安装依赖，且第 302 次调用的 `Let's` 打断了单引号字符串。
+独立解法仅在构建验收镜像时追加 `solution.Dockerfile`，不改变默认回放环境。
+它在 U 无父节点、六条边的约束下枚举拓扑序和候选边，用线性高斯模型的似然选择
+结构。对等价方向优先采用字母序靠后的父节点。干预时只切断 Y 的入边，固定
+`Y=0`，用固定随机种子按拓扑序采样一万行。三个 `artifact-0/1/2` 依次对应
+`learned_dag.csv`、`intervened_dag.csv`、`final_bn_sample.csv`。
+官方测试检查两张图、样本形状和 D 的分布，脚本额外检查有限值和 Y 全为零。

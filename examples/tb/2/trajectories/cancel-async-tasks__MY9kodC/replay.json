@@ -1,0 +1,140 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > run.py << 'EOF'\nimport asyncio\nfrom typing import Callable, Awaitable, List\n\nasync def run_tasks(tasks: List[Callable[[], Awaitable[None]]], max_concurrent: int) -> None:\n    \"\"\"Run async tasks concurrently but limit the number of concurrent tasks.\n\n    Args:\n        tasks: List of callables returning awaitables.\n        max_concurrent: Maximum number of tasks to run at the same time.\n    \"\"\"\n    semaphore = asyncio.Semaphore(max_concurrent)\n\n    async def limited(task):\n        async with semaphore:\n            return await task()\n\n    coros = [limited(task) for task in tasks]\n    tasks_objs = [asyncio.create_task(coroutine) for coroutine in coros]\n\n    try:\n        await asyncio.gather(*tasks_objs)\n    except KeyboardInterrupt:\n        # If interrupted, cancel all tasks and let them finish cleanup\n        for t in tasks_objs:\n            t.cancel()\n        # Await all cancelled tasks to ensure cleanup runs\n        await asyncio.gather(*tasks_objs, return_exceptions=True)\n        # Re-raise to propagate the interrupt\n        raise\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat run.py\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile run.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Syntax check passed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_run.py << 'EOF'\nimport asyncio\nfrom run import run_tasks\n\nasync def task_with_cleanup(id, sleep):\n    try:\n        print(f'Task {id} started')\n        await asyncio.sleep(sleep)\n        print(f'Task {id} finished')\n    finally:\n        print(f'Task {id} cleanup')\n        await asyncio.sleep(0.1)  # simulate cleanup work\n\nasync def main():\n    tasks = [lambda id=i, s=sleep: task_with_cleanup(id, s) for i, sleep in enumerate([5, 5, 5, 5, 5])]\n    # We'll run 5 tasks with max_concurrent=2\n    # We'll interrupt after 1 second\n    loop = asyncio.get_running_loop()\n    def stop():\n        loop.stop()\n    loop.call_later(1, stop)  # schedule stop after 1 second\n    try:\n        await run_tasks(tasks, 2)\n    except KeyboardInterrupt:\n        print('Interrupted!')\n\nasyncio.run(main(), debug=True)\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_run.py\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

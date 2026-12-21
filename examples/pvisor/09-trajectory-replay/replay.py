@@ -11,7 +11,6 @@ import subprocess
 import time
 from pathlib import Path
 
-
 SHELL = re.compile(r"pvisor-(replay|outer)\[(\d+):(\d+)(?::(\d+))?\]>$")
 CONTINUATION = re.compile(r"pvisor-(replay|outer)-more\[(\d+)\]>$")
 COMMAND_BUDGET = 600
@@ -215,7 +214,8 @@ def main():
     parser.add_argument("--calls-only", action="store_true")
     parser.add_argument("--sync-prompts", action="store_true")
     parser.add_argument(
-        "--sync-commands", action="store_true",
+        "--sync-commands",
+        action="store_true",
         help="Pace Bash batches up to the last recorded shell prompt",
     )
     parser.add_argument("--workdir")
@@ -328,7 +328,9 @@ def main():
                 outcome = "completed" if completed else "confirmation_requested"
             if kind:
                 try:
-                    terminal, elapsed = await_state(kind, terminal if keys else None, budget, target)
+                    terminal, elapsed = await_state(
+                        kind, terminal if keys else None, budget, target
+                    )
                 except PromptMismatch as error:
                     divergence(call_id, kind, error)
                     raise

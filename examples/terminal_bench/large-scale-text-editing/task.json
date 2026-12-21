@@ -1,6 +1,11 @@
 {
   "number": 4,
   "trial": "large-scale-text-editing__5Zcr5GZ",
+  "solution_verifier_sha256": "f5e69f4fedeefa23197745888a5847161529f454e6b5c32a4057363d9ae4cd43",
+  "solution_inputs": {
+    "gen_large_csv.py": "167daab578dc75ba1385c40492037f11708b06ea4cda836cd05f12017ae54654"
+  },
+  "solution_outputs": ["/app/vim_keystrokes.out", "/app/transformed.sha256"],
   "outputs": [
     "/app/apply_macros.vim"
   ]

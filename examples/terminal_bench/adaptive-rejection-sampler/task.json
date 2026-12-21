@@ -1,6 +1,7 @@
 {
   "number": 11,
   "trial": "adaptive-rejection-sampler__EMX8c79",
+  "solution_verifier_sha256": "547dc6e107f034f41703722aeceb6d0236e3fb69116fc3f2fbaba11884de352f",
   "outputs": [
     "/app/ars.R",
     "/app/normal_samples.txt",

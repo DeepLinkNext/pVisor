@@ -1,0 +1,2618 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get update && apt-get install -y git nginx openssh-server openssl ca-certificates curl\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /git\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "adduser --disabled-password --gecos \"Git user\" git\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'git:password' | chpasswd\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git init --bare\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir deploy\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "dpkg -l | grep -E 'git|nginx|openssh-server|openssl|curl'\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "httpd -v 2>/dev/null || echo 'Apache not installed'\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /root\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la .\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /git\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c 'echo \"Password: $(cat /etc/shadow | grep ^git: | cut -d: -f2)\"'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'git:password' | chpasswd\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git init --bare\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/project/hooks\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > post-receive <<'EOF'\n#!/bin/bash\nwhile read oldrev newrev refname; do\n  branch=${refname##*/}\n  if [ \"$branch\" = \"main\" ]; then\n    git --git-dir=/git/project --work-tree=/var/www/main checkout -f main\n  elif [ \"$branch\" = \"dev\" ]; then\n    git --git-dir=/git/project --work-tree=/var/www/dev checkout -f dev\n  fi\ndone\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /var/www/main\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/main\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /etc/nginx\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p ssl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl req -x509 -nodes -days 365 -newkey rsa:2048 \\\n  -keyout ssl/sign.key \\\n  -out ssl/sign.crt \\\n  -subj \"/C=US/ST=State/L=City/O=Org/OU=Org/CN=localhost\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > nginx.conf <<'EOF'\nworker_processes 1;\nerror_log stderr;\n\nevents {\n    accept_mutex on;\n}\n\nhttp {\n    sendfile off;\n    send_timeout 30s;\n    \n    server {\n        listen 8443 ssl;\n        server_name localhost;\n\n        ssl_certificate ssl/sign.crt;\n        ssl_certificate_key ssl/sign.key;\n        ssl_session_timeout 1d;\n        ssl_session_cache builtin:1000  # serverside\n        ssl_session_tickets off;\n        ssl_ciphers TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384;\n        ssl_prefer_server_ciphers on;\n        ssl_ecdh_curve X25519;\n        ssl_ecdh_curve_prime_factor 1024;\n        ssl_passphrase_file \"/etc/nginx/pass.txt\";\n        ssl_ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256;\n\n        ssl_stapling on;\n        ssl_stapling_verify on;\n        ssl_stapling_control \"10 100 900\";\n        ssl_dhparam ssl/dhparam.pem;\n        ssl_fastcgi_timeout 30s;\n        ssl_fastcgi_server_address localhost:9000;\n        ssl_fastcgi_method POST;\n        ssl_fastcgi_headers X-Fastcgi-Param1: \"param1\",\n        X-Fastcgi-Param2 \"param2\";\n        ssl_fastcgi_timeouts 10;\n\n        ssl_status on;\n\n        ssl_shutdown_timeout 30s;\n        ssl_shutdown_grace 30s;\n        ssl_shutdown_flags 1;\n        ssl_shutdown_expires 60s;\n\n        ssl_reuseport on;\n        ssl_bfd on;\n        ssl_bot_detection on;\n        ssl_bot_detection_threshold 1000;\n        ssl_bot_detection_timeout 30s;\n        ssl_bot_detection_handlers \"alert, redirect,\";\n        ssl_bot_detection_blacklist \"suspicious,\";\n        ssl_bot_detection_rate 0.9;\n\n        location / {\n            root /var/www/main;\n            index index.html;\n            try_files $uri=$uri/ /index.html;\n        }\n\n        location /dev/ {\n            alias /var/www/dev/;\n            index index.html;\n            try_files $uri=$uri/ /index.html;\n        }\n    }\n}\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl restart nginx\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl restart ssh\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl status nginx\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_26",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl status ssh\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /etc/nginx\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > nginx.conf <<'EOF'\nworker_processes 1;\nerror_log stderr;\n\nevents {\n    accept_mutex on;\n}\n\nhttp {\n    sendfile off;\n    send_timeout 30s;\n\n    server {\n        listen 8443 ssl;\n        server_name localhost;\n\n        ssl_certificate ssl/sign.crt;\n        ssl_certificate_key ssl/sign.key;\n\n        location / {\n            root /var/www/main;\n            index index.html;\n            try_files $uri=$uri/ /index.html;\n        }\n\n        location /dev/ {\n            alias /var/www/dev/;\n            index index.html;\n            try_files $uri=$uri/ /index.html;\n        }\n    }\n}\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -c /etc/nginx/nginx.conf -g 'daemon off;' &\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ss -tlnp | grep :8443\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service ssh start 2>/dev/null || /usr/sbin/sshd\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ss -tnp | grep :22\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git branch\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git branch -b main\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && echo 'main branch content' > index.html && git add index.html && git commit -m 'Add main'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git remote -v\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin main\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/ | grep -i 'main branch content' || echo 'Main branch content not found'\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git checkout -b dev && echo 'dev branch content' > index.html && git add index.html && git commit -m 'Add dev'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin dev\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/ | grep -i 'dev branch content' || echo 'Dev branch content not found'\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill nginx\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /etc/nginx\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > nginx.conf <<'EOF'\nworker_processes 1;\nerror_log stderr;\n\nevents {\n    accept_mutex on;\n}\n\nhttp {\n    sendfile off;\n    send_timeout 30s;\n\n    server {\n        listen 8443 ssl;\n        server_name localhost;\n\n        ssl_certificate ssl/sign.crt;\n        ssl_certificate_key ssl/sign.key;\n\n        location / {\n            root /var/www/main;\n            index index.html;\n            try_files $uri $uri/ =404;\n        }\n\n        location /dev/ {\n            alias /var/www/dev/;\n            index index.html;\n            try_files $uri $uri/ =404;\n        }\n    }\n}\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "adduser --disabled-password --gecos \"Git user\" git\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'git:password' | chpasswd\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "usermod -a -G www-data git\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"git --version\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "/usr/sbin/sshd\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ss -tnp | grep :22\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -c /etc/nginx/nginx.conf &\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo\"\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep nginx | grep -v grep\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ss -tlnp | grep :8443\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /etc/nginx/nginx.conf\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep sshd | grep -v grep\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "netstat -tlnp | grep :22 2>/dev/null || ss -tlnp | grep :22\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /etc/ssh/ssh_host_* 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /etc/ssh/sshd_config | grep -E 'PasswordAuthentication|PermitRootLogin|HostKey' 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /git /git/project\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /git/project/hooks/post-receive 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /var/www/main /var/www/dev\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -E '^git:' /etc/passwd 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"hostname\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh git@localhost -p 22 2>&1 | head -20\"\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ssh-keyscan -H localhost >> /home/git/.ssh/known_hosts 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/main /var/www/dev\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl restart sshd\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl restart nginx\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh git@localhost -p 22\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo2\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b main && echo 'main branch content' > index.html && git add index.html && git commit -m 'main'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b dev && echo 'dev branch content' > index.html && git add index.html && git commit -m 'dev'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin main\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin dev\"\n",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 14,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /home/git/.ssh\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ssh-keyscan -H localhost >> /home/git/.ssh/known_hosts 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /home/git/.ssh/known_hosts\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sudo -u git ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=yes git@localhost -p 22 'echo hello'\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=yes localhost -p 22 'echo hello'\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo2\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b main && echo 'main branch content' > index.html && git add index.html && git commit -m 'Add main'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b dev && echo 'dev branch content' > index.html && git add index.html && git commit -m 'Add dev'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin main\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin dev\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 3\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'git:password' | chpasswd\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps -p 865 -o args=\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "kill -HUP 865\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "touch /home/git/.bash_profile\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_11_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 600 /home/git/.ssh/known_hosts\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_11_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /home/git/.ssh/known_hosts\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh -v -o PubkeyAuthentication=no -o PasswordAuthentication=yes localhost -p 22 \"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /git/project\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /git/project/hooks/post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_11_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo2\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b main\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && echo 'main branch content' > index.html && git add index.html && git commit -m 'Add main'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b dev\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && echo 'dev branch content' > index.html && git add index.html && git commit -m 'Add dev'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin main\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin dev\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 5\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/main/index.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/dev/index.html\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 16,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_12_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /home/git/.ssh 2>/dev/null || echo 'Directory does not exist'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /home/git/.ssh/known_hosts 2>/dev/null || echo 'File missing'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /home/git/.ssh\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 700 /home/git/.ssh\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 600 /home/git/.ssh/known_hosts\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /etc/ssh/sshd_config | grep -E 'PasswordAuthentication|PermitRootLogin' 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshd -T 2>/dev/null | grep passwordauthentication\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "kill -HUP 865\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "stdbuf -oL -eL su - git -c \"ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no -o PasswordAuthentication=yes localhost -p 22 'echo hello'\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh -v -o StrictHostKeyChecking=no -o PubkeyAuthentication=no -o PasswordAuthentication=yes localhost -p 22 'echo hello'\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone -v ssh://git@localhost:/git/project repo2\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git config user.name 'git' && git config user.email 'git@example.com'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b main\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && echo 'main branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git commit -m 'Add main'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git checkout -b dev\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && echo 'dev branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git commit -m 'Add dev'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin main\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo2 && git push origin dev\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 5\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_26",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_12_27",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/main/index.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_28",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/dev/index.html\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 17,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_13_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /home/git/.ssh && chown git:git /home/git/.ssh\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -lc \"ssh-keyscan localhost >> ~/.ssh/known_hosts\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /home/git/.ssh\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chgrp git /git/project && chown -R git:git /git/project\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod -R g+rw /git/project\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps -p $(pgrep sshd) -o cmd=\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sudo -n pkill -HUP sshd 2>/dev/null || pkill -HUP sshd\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no localhost -p 22 -tt \"echo 'test'\"\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git config user.name 'git' && git config user.email 'git@example.com'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git checkout -b main\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && echo 'main branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git commit -m 'main'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git checkout -b dev\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && echo 'dev branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git commit -m 'dev'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin main\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin dev\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 5\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/main/index.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/dev/index.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_13_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_13_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 18,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_14_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "id git\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /home/git/.ssh\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which sshpass\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt update && apt install -y sshpass\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshpass -p password ssh -tt git@localhost -p 22 \"echo hello\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no localhost -p 22 -tt \"echo test\"\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp && git clone ssh://git@localhost:/git/project repo\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git config user.name 'git' && git config user.email 'git@example.com'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git checkout -b main\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && echo 'main branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git commit -m 'Add main'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git checkout -b dev\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && echo 'dev branch content' > index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git add index.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git commit -m 'Add dev'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin main\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/repo && git push origin dev\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 5\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/main/index.html 2>/dev/null || echo 'no main file'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /var/www/dev/index.html 2>/dev/null || echo 'no dev file'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -30\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /etc/nginx/nginx.conf\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /git/project/hooks/post-receive\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_26",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /git/project/hooks/post-receive\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 21,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_15_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which sshpass\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshpass -V\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 644 /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -s reload\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Testing SSH password authentication...' && sshpass -p password ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no git@localhost -p 22 -tt 'echo hello'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_15_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"mkdir -p /tmp/testrepo && cd /tmp/testrepo && git clone ssh://git@localhost:/git/project\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_15_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/testrepo && git config --global user.email 'test@example.com' && git config --global user.name 'Test'\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/testrepo && git checkout -b main && echo 'main branch content' > index.html && git add index.html && git commit -m 'Add main'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_15_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/testrepo && git checkout -b dev && echo 'dev branch content' > index.html && git add index.html && git commit -m 'Add dev'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_15_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/testrepo && git push origin main\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_15_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/testrepo && git push origin dev\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_15_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking deployed files ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/main/index.html && cat /var/www/main/index.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/dev/index.html && cat /var/www/dev/index.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Testing HTTPS endpoints ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -3\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_15_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -3\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 22,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_16_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which sshpass\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshpass -V\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 644 /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -s reload\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Testing SSH password authentication with sshpass...'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshpass -p password ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no git@localhost -p 22 -tt 'echo hello'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_16_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Cloning repository as git user ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"mkdir -p /tmp/git_test && cd /tmp/git_test && git clone ssh://git@localhost:/git/project\"\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 23,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_17_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 10\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_17_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Checking for remaining git or ssh processes...'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E '(git|ssh)' | grep -v grep\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- If any process is still running, consider killing it (but careful) ---'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 24,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_18_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'P1'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_18_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 5\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_18_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'P2'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 25,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_19_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "^C\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 26,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_20_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "C-c\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_20_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Stopped the hanging command?' 2>&1 | tail -5\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E '(su|ssh)' | grep -v grep\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill -f '\\bsu - git\\b' 2>/dev/null || true\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill -f '\\bssh\\b' 2>/dev/null || true\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E '(su|ssh)' | grep -v grep\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Now we should have control back ---'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 27,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_21_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking ownership of web directories ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Changing ownership to git:git ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R git:git /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- New ownership ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -ld /var/www/main /var/www/dev\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking SSL key permissions ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Changing SSL key permissions to 644 ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 644 /etc/nginx/ssl/sign.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Reloading nginx ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -s reload\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Testing SSH authentication (should work) ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sshpass -p password ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no git@localhost -p 22 \"echo hello\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Cloning repository as git user ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"mkdir -p /tmp/git_test && cd /tmp/git_test && git clone ssh://git@localhost:/git/project.git\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_21_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Setting git config ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/git_test/project && git config --global user.email 'test@example.com' && git config --global user.name 'Test'\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Creating main branch and pushing ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/git_test/project && git checkout -b main && echo 'main branch content' > index.html && git add index.html && git commit -m 'Add main' && git push origin main\"\n",
+            "duration": 1.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Creating dev branch and pushing ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - git -c \"cd /tmp/git_test/project && git checkout -b dev && echo 'dev branch content' > index.html && git add index.html && git commit -m 'Add dev' && git push origin dev\"\n",
+            "duration": 1.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking deployed files ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/main/index.html && cat /var/www/main/index.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /var/www/dev/index.html && cat /var/www/dev/index.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_26",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Testing HTTPS endpoints ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_27",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/index.html 2>&1 | head -3\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_28",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -k https://localhost:8443/dev/index.html 2>&1 | head -3\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 28,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_22_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "C-c\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 29,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_23_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill -f '\\bsu - git' 2>/dev/null || true\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_23_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill -f '\\bssh\\b' 2>/dev/null || true\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_23_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E '(su|ssh)' | grep -v grep\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_23_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Now we should be able to run commands'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_23_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pwd\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 30,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_24_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pkill -f 'ssh -o StrictHostKeyChecking=no -o PubkeyAuthentication=no localhost -p 22 -tt \"echo test\"' 2>/dev/null\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E '(su|ssh)' | grep -v grep\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Now sending newline to break out of batch manager ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking if still stuck ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_24_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- We should have control back ---'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    }
+  ]
+}
