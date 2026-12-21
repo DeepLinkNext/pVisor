@@ -119,6 +119,10 @@ key batches with no completion check; these must not be counted as
 successful commands. In the example above, call 101 is the last recorded
 shell boundary, not the last input.
 
+For a single noninteractive local probe, `--require-probe-exit` explicitly
+requires a fresh Bash prompt and exit status zero after the recorded wait.
+This is not inferred for upstream trajectories or interactive commands.
+
 Use `--sync-prompts` instead for interactive programs, input consumed by a
 foreground process, or traces that change Bash prompts. Such inputs need not
 produce a Bash prompt per line. A completed replay does not certify the

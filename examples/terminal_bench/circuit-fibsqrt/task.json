@@ -1,6 +1,7 @@
 {
   "number": 18,
   "trial": "circuit-fibsqrt__A8xQfWB",
+  "solution_verifier_sha256": "6117b8edb7d567b30e32b16a9244bec4c131ec01e9065d52f6f53f87e36f0438",
   "outputs": [
     "/app/gates.txt"
   ]

@@ -1,6 +1,9 @@
 {
   "number": 72,
   "trial": "sqlite-with-gcov__JpdmNRA",
+  "solution_verifier_sha256": "b165f8504bb93a901451b80c4ea73344b71b6af377ebdabef745fbcdd1d2993b",
+  "artifact_limit_mib": 16,
+  "solution_outputs": ["/app/coverage-files.txt"],
   "outputs": [
     "/usr/local/bin/sqlite3"
   ]

@@ -1,6 +1,7 @@
 {
   "number": 17,
   "trial": "chess-best-move__E64nVAX",
+  "solution_verifier_sha256": "a540714e0156fc14564badedcb48d1f7b69a4b457d876036535439b30cb8f286",
   "outputs": [
     "/app/move.txt"
   ]

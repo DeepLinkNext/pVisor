@@ -1,0 +1,19 @@
+from setuptools import setup, find_packages
+
+def read_requirements():
+    try:
+        with open('install-requires.txt') as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+setup(
+    name='vectorops',
+    version='0.1.0',
+    description='Simple vector operations',
+    packages=find_packages(),
+    install_requires=read_requirements(),
+    # Optional: include package data
+    include_package_data=True,
+    # Author and license omitted for brevity
+)

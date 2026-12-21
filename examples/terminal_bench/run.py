@@ -110,7 +110,7 @@ def image_recipe(task, spec, *, solution):
     return recipe
 
 
-def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False):
+def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pull_timeout=900):
     context = runtime / "context"
     context.mkdir()
     recipe = image_recipe(task, spec, solution=solution)
@@ -119,7 +119,7 @@ def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False):
     archive = runtime / "image.tar"
     memory = spec["memory"].replace("GiB", "g")
     steps = [
-        ([cli, "image", "pull", spec["image"]], "pull", 900),
+        ([cli, "image", "pull", spec["image"]], "pull", pull_timeout),
         (
             [
                 cli,
@@ -145,10 +145,21 @@ def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False):
         steps.append(
             (["skopeo", "copy", f"oci-archive:{archive}", f"docker-daemon:{tag}"], "load", 600)
         )
+    stages = {}
     for args, stage, limit in steps:
         print(task.name, stage, flush=True)
-        if command(args, record / f"{stage}.log", limit):
-            raise RuntimeError(f"{stage} failed; see {record}/{stage}.log")
+        start = time.monotonic()
+        code = command(args, record / f"{stage}.log", limit)
+        elapsed = round(time.monotonic() - start, 6)
+        outcome = "ok" if code == 0 else "timeout" if code == 124 else "failed"
+        if code < 0 or 128 < code < 192:
+            outcome = "signal"
+        stages[stage] = dict(exit=code, seconds=elapsed, limit=limit, outcome=outcome)
+        save(record / "stages.json", stages)
+        if code:
+            raise RuntimeError(
+                f"{stage} {outcome} (exit {code}, {elapsed}s, limit {limit}s); see {record}/{stage}.log"
+            )
     with tarfile.open(archive) as tar:
 
         def blob(digest):
@@ -225,7 +236,10 @@ def replay(
         if not graded:
             args.append("--calls-only")
         timeout = math.ceil(config["wait"]) + 180 + len(calls)
-        if sync_commands:
+        if config.get("mode") == "checked-probe":
+            args.append("--require-probe-exit")
+            timeout += COMMAND_BUDGET
+        elif sync_commands:
             args.append("--sync-commands")
             timeout += COMMAND_BUDGET
     result = {"backend": backend, "complete": False, "calls": 0, "files": {}, "copy_errors": {}}
@@ -246,7 +260,7 @@ def replay(
             data = json.loads((dest / "replay.json").read_bytes())
             actual = data["calls"]
             result.update(calls=len(actual), reward=data.get("reward"))
-        if sync_commands:
+        if sync_commands or config.get("mode") == "checked-probe":
             result.update(
                 command_sync_through=data["command_sync_through"],
                 shell_checkpoints=sum("shell_status" in x for x in actual),
@@ -276,13 +290,13 @@ def replay(
                 copy_file(exe, name, path, local)
                 with local.open("rb") as stream:
                     result["files"][path] = hashlib.file_digest(stream, "sha256").hexdigest()
-                if local.stat().st_size > 2**20:
+                if local.stat().st_size > config.get("artifact_limit_mib", 1) * 2**20:
                     local.unlink()
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 result["copy_errors"][path] = (getattr(exc, "stderr", None) or b"").decode(
                     errors="replace"
                 )[-240:] or str(exc)
-        if solution and result["copy_errors"]:
+        if (solution or config.get("mode") == "checked-probe") and result["copy_errors"]:
             result["complete"] = False
     except (OSError, KeyError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         result["complete"] = False
@@ -359,6 +373,9 @@ def main():
         action="store_true",
         help="Replay every pinned trajectory for this task, default first",
     )
+    mode.add_argument(
+        "--check-probe", action="store_true", help="Wait for a local probe's exit status"
+    )
     args = parser.parse_args()
     if args.compare_sync_commands and args.backend != "all":
         parser.error("--compare-sync-commands requires run.sh")
@@ -374,6 +391,8 @@ def main():
         parser.error(reason)
     selected = available if args.all_trajectories else [None]
     batches = [inputs(task, solution=args.solution, trial=trial) for trial in selected]
+    if args.check_probe and "image_trial" not in batches[0][0]:
+        parser.error("--check-probe requires a local probe")
     if args.backend == "prepare":
         for config, _, calls in batches:
             print(config["trial"], len(calls), "calls verified")
@@ -422,6 +441,8 @@ def main():
                 summary["round"] = os.environ["TB_ROUND"]
             if args.solution:
                 summary.update(selection="solution", mode="solution", backends=arms)
+            if args.check_probe:
+                summary["mode"] = "checked-probe"
             save(folder / "summary.json", summary)
             attempts.append((folder, summary, workspace, calls))
         folder, attempt, workspace, calls = attempts[0]
@@ -435,6 +456,7 @@ def main():
                 cli,
                 "docker" in arms,
                 solution=args.solution,
+                pull_timeout=attempt.get("pull_timeout", 900),
             )
             if args.compare_sync_commands:
                 diagnostic = Path(tempfile.mkdtemp(prefix="sync-", dir=work))

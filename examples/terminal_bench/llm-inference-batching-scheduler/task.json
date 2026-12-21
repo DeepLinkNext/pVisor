@@ -1,0 +1,8 @@
+{
+  "number": 39,
+  "trial": "llm-inference-batching-scheduler__2mFgcQr",
+  "outputs": [
+    "/app/task_file/output_data/plan_b1.jsonl",
+    "/app/task_file/output_data/plan_b2.jsonl"
+  ]
+}

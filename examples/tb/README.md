@@ -1,8 +1,8 @@
-# Terminal-Bench：按题号测试、复现和验证
+# Terminal-Bench：按题号测试
 
 目录名是[报告](../../terminal-bench-single.md)中的题号，不补零。每题的 `task.json`
 链接到[原题目录](../terminal_bench/)，共用镜像配置、执行器和 `.work/` 结果。
-`test.sh` 运行测试，`reproduce.sh` 重放记录，`verify.sh` **只读取结果，不执行被测代码**。
+每题只有两个入口：`test.sh` 运行测试，`verify.sh` **只读取结果，不执行被测代码**。
 
 ## 先跑一题，再验证
 
@@ -21,26 +21,17 @@ mise run build
 `verify.sh` 检查三端的边表、样本和 pytest 记录。成功的这轮会显示 `official: passed`，
 三个 CSV 均为 `exact`，仅耗时不同的终端为 `equivalent`。
 
-## 测试和复现怎么选
+## 每题一种模式
 
 ```bash
-./examples/tb/7/reproduce.sh prepare    # 仅准备和校验轨迹
-./examples/tb/7/reproduce.sh prepare --all-trajectories  # 离线校验本题全部轨迹，不运行
-./examples/tb/7/reproduce.sh            # 原始轨迹，依次运行 Docker、Linux FW、RNGK
-./examples/tb/7/reproduce.sh --all-trajectories  # 逐条回放，每条都跑三端
-./examples/tb/7/reproduce.sh rngk --all-trajectories  # 只在 RNGK 上逐条回放
-./examples/tb/7/test.sh                 # 独立修复版，三端官方验收
-./examples/tb/7/test.sh rngk            # 只验收 RNGK
-./examples/tb/12/test.sh                # 学习贝叶斯网络、干预、采样并验收三个 CSV
-./examples/tb/4/reproduce.sh --compare-sync-commands
-./examples/tb/1/test.sh docker
+./examples/tb/7/test.sh prepare  # 只校验本题全部本地轨迹
+./examples/tb/7/test.sh          # 三端运行
+./examples/tb/7/test.sh rngk     # 单端调试，不计入三端报告
 ```
 
-- `reproduce.sh [all|docker|linux-fw|rngk|prepare]` 使用原始等待回放；三端模式可加
-  `--compare-sync-commands` 做同步对照。#13 只运行已收录的静态页面探针。
-- `test.sh [all|docker|linux-fw|rngk]` 优先执行本题独立解法（目录中有 `solution.sh`）；
-  其余题调用已有回放测试。#1 含上游评分；没有验收器时，退出成功仅表示回放完成，
-  不表示任务解答正确。#10、#75 本轮安全审查跳过，编号入口只允许准备输入。
+- `test.sh [all|docker|linux-fw|rngk|prepare]` 自动选择一种模式。有 `solution.sh`
+  时运行独立验收，否则回放默认轨迹。#13 只做静态页面探针，不计为原题成绩。
+  #10、#26、#75 仅允许 `prepare`。底层回放工具见[执行器说明](../terminal_bench/README.md)。
 - 每次运行打印结果目录。查看其中的 `summary.json` 和各端 `run.log`。
   #7 修复版还保存 `artifact-0`（源码）与 `artifact-1`（计算结果和通过的用例）。
   不要在宿主直接运行原题的 `solution.sh`。
@@ -48,8 +39,7 @@ mise run build
 ## 离线验证与排查
 
 ```bash
-./examples/tb/7/verify.sh             # 与 test.sh 对应：最近一次三端独立解法
-./examples/tb/7/verify.sh --replay    # 与 reproduce.sh 对应：最近一次三端原始回放
+./examples/tb/7/verify.sh             # 最近一次三端尝试
 ./examples/tb/12/verify.sh --strict   # 禁用模糊比较；时间不同也会报差异
 ./examples/tb/1/verify.sh > check.json
 ```
@@ -63,13 +53,16 @@ mise run build
 
 `--record` 接受 `run-*`、`sync-*`、`solution-*`、整个 `batch-*` 或其中一个
 `<trial>` 子目录。整批逐条验证，不跨轨迹、轮次或模式拼接数据。默认按
-`summary.json` 修改时间选择与 `test.sh` 相同模式的最新三端尝试，不回退到旧成功记录。
+`summary.json` 修改时间选择最新三端尝试，不回退到旧成功记录。设置 `TB_ROUND`
+后只选该轮，与报告一致；未设置时在所有轮次中选择。
 单端运行可用于调试，但不能替代三端验证。
 
 输出是 JSON 数组，每条轨迹一个对象。`checks` 将 Linux FW 和 RNGK **分别与 Docker**
 比较。`exact` 为原始一致，`equivalent` 为归一化后一致，`different` 表示差异，
 `unverified` 表示缺少可用证据。`errors` 给出后端和失败项，`warnings` 提醒检查
-末帧报错、未确认输入等。退出码：
+末帧报错、未确认输入等。还会检查各帧中单独成行的崩溃和 Python 语法诊断，记录首次出现的调用。
+末尾仅有命令回显、无 Shell 提示符或退出状态会提示完成未确认。中途错误可能已恢复，因此只告警，
+不把带续行提示符的回显当作崩溃证据。终端文本不等于进程信号记录。退出码：
 
 | 退出码 | 含义 |
 |---|---|
@@ -96,31 +89,36 @@ mise run build
 | 二进制及未知格式 | 无 | 完整字节 |
 
 检查器先核对保留文件的 SHA-256，再解析内容；三个后端都缺文件不算一致。
-超过 1 MiB 而仅保留摘要的产物会标为 `unverified`。终端比较使用 `replay.json`
+超过 `artifact_limit_mib`（默认 1 MiB，#52 为 64 MiB，#72 为 16 MiB）而仅保留摘要的产物会标为 `unverified`。终端比较使用 `replay.json`
 的**最后一帧**和全部调用的状态，不要求异步中间画面帧帧相同。没有 Shell 状态时
 不推断命令已执行。原始报告仍使用原始哈希，不会被模糊检验改写。
 
 排查时先看 `summary.json` 的 `outputs`、`runs[].copy_errors` 与 `exit`，再看对应
 后端的 `artifact-N`（按 `outputs` 从 0 编号）、`replay.json` 或 `run.log`。
+镜像准备失败时，在本轮根目录查看 `stages.json` 和 `pull.log`、`build.log`、`load.log`。
+每个已返回的阶段记录耗时、退出码和时限。拉取默认上限 900 秒，#66 的 `pull_timeout`
+为 1,800 秒；镜像准备不计入后端耗时。
 例如 #7 原始回放三端即使取得相同文件，也会因第 50 行 Python 语法错误被拒绝；
 #23 允许日历生成时间不同，但会议开始时间变化会被报告。
 
 ## 单独记录一次复测
 
 ```bash
-TB_ROUND=tb-v1 ./examples/tb/5/test.sh
+export TB_ROUND=tb-v1
+./examples/tb/5/test.sh
 ./examples/tb/5/verify.sh
-python3 -B examples/terminal_bench/status.py --round tb-v1 --update
+python3 -B examples/terminal_bench/status.py --round "$TB_ROUND" --update
 ```
 
 各组使用同一 `TB_ROUND` 和二进制。`--watch` 可替代 `--update` 持续刷新（需
-`watchfiles`）。仅刷新报告的 `tb-round` 区块；保留各题各模式最后一次三端尝试，
-不以旧结果填补空白。新一轮请更换标签。复测记录不参与默认轮的累计计时。
+`watchfiles`）。每题选一种模式，三端使用相同输入。报告的 `tb-round` 区块按题号统计；
+每题只列 `summary.json` 最近更新的一次三端尝试，即使失败或未完成也不回退。
+历史记录仍可用 `--record` 核查。新一轮请更换标签。复测记录不参与默认轮的累计计时。
 
 ## 本地题面与轨迹
 
-每题的 `trajectories/` 随仓库保存。现有 42 题各 5 条；#13 仅有 1 条独立探针。
-#26 仅保留题号及历史结果入口，不提供加密 WAL 恢复轨迹；`prepare` 会明确显示跳过。
+常规题目的 `trajectories/` 各有 5 条轨迹，#13 仅有 1 条独立探针。
+#26 只保留题号，不提供轨迹，`prepare` 会明确显示跳过。
 无需下载轨迹或验收脚本。镜像拉取和构建依赖仍可能需要网络。
 
 - `task.md`：默认输入的题面。
@@ -135,12 +133,12 @@ python3 -B examples/terminal_bench/status.py --round tb-v1 --update
 原始文件不入库。日常使用只需校验随附快照，缺失或摘要不符会报错，不联网修复：
 
 ```bash
-for script in examples/tb/[0-9]*/reproduce.sh; do "$script" prepare --all-trajectories || break; done
+for script in examples/tb/[0-9]*/test.sh; do "$script" prepare || exit 1; done
 ```
 
-默认只回放 `task.json` 中的 `trial`，其余按 `cohort.txt` 顺序排列。全部模式复用
-一次构建，每条轨迹在新容器中执行，结果分存于原题 `.work/batch-*/<trial>/summary.json`，
-不会覆盖单轨迹报告。`--all-trajectories` 不与同步对照、独立解法组合。
+回放只使用 `task.json` 中的 `trial`。
+#54 默认使用 `e9WpQpF`，避开会终止 Python 回放器的 `DcSVG3z`；#55 使用
+`b4QvefW`，它在本地写入 `main.rs` 并尝试两种编译器，不依赖在线搜索。
 校验摘要只能确认来源，运行前仍需审阅每条轨迹。
 
 新增题目后运行 `python3 examples/tb/index.py` 补齐编号入口。用

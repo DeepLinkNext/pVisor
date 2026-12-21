@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -16,6 +17,16 @@ from pathlib import Path
 import tomllib
 
 ARMS = ("docker", "linux-fw", "rngk")
+PYTEST_SUMMARY = re.compile(
+    r"^=+ (\d+) passed(?:, (\d+) warnings?)? in \d+(?:\.\d+)?s(?: \(\d+:[0-5]\d:[0-5]\d\))? =+$",
+    re.MULTILINE,
+)
+CRASH = re.compile(
+    r"(?m)^(?:\*\*\* stack smashing detected \*\*\*: terminated|"
+    r"(?:Segmentation fault|Aborted)(?: \(core dumped\))?|Fatal Python error: .+)$"
+)
+SYNTAX = re.compile(r"(?m)^(?:SyntaxError|IndentationError|TabError): [^\n]+$")
+SHELL_END = re.compile(r"(?:^|\n)pvisor-(?:outer|replay)(?:\[\d+:\d+(?::\d+)?\])?>\s*\Z")
 LISTING = re.compile(
     r"^([dlcbps-][rwxStTs-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+"
     r"[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d\d:\d\d|\d{4})\s+(.+)$"
@@ -31,6 +42,12 @@ def terminal(text):
     lines = []
     for line in text.splitlines():
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()
+        summary = PYTEST_SUMMARY.fullmatch(line)
+        if summary:
+            passed, warnings = summary.groups()
+            suffix = f", {warnings} warnings" if warnings else ""
+            lines.append(f"{passed} passed{suffix} in <time>")
+            continue
         listing = LISTING.fullmatch(line)
         if listing:
             mode, links, owner, group, size, name = listing.groups()
@@ -45,7 +62,7 @@ def terminal(text):
             line,
         )
         line = re.sub(
-            r"(\d+ (?:passed|failed|errors?|skipped)) in [\d.]+s\b", r"\1 in <time>", line
+            r"(\d+ (?:passed|failed|errors?|skipped|warnings?)) in [\d.]+s\b", r"\1 in <time>", line
         )
         line = re.sub(r" object at 0x[0-9a-fA-F]+>", " object at <address>>", line)
         lines.append(line)
@@ -127,6 +144,12 @@ def content(name, raw):
         return rows
     elif name == "/tmp/browser-ok.txt" and text.strip() != "ok":
         raise ValueError("browser probe did not report success")
+    elif name == "/app/sol.sql":
+        # Recognize the unsupported window form without running guest SQL on the host.
+        if re.search(
+            r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(\s*DISTINCT\s+[\w.]+\s*\)\s*OVER\b", text, re.I
+        ):
+            raise ValueError("SQLite does not support DISTINCT in window functions")
     elif name == "/app/answer.txt" and not re.fullmatch(r"[0-9]+\n?", text):
         raise ValueError("expected an integer")
     elif name == "/app/training_output.txt":
@@ -138,10 +161,10 @@ def evidence(directory, result, solution):
     if solution:
         log = (directory / "run.log").read_bytes().decode()
         cases = re.findall(r"(?m)^.*?test_outputs\.py::(\S+) (PASSED|FAILED|ERROR|SKIPPED)\b", log)
-        counts = re.findall(r"(?m)^=+ (\d+) passed in [\d.]+s =+$", log)
+        summaries = PYTEST_SUMMARY.findall(log)
         if (
             not cases
-            or counts != [str(len(cases))]
+            or [n for n, _ in summaries] != [str(len(cases))]
             or any(status != "PASSED" for _, status in cases)
         ):
             raise ValueError("missing or failed pytest results")
@@ -152,7 +175,9 @@ def evidence(directory, result, solution):
         diagnostics = re.findall(
             r"(?im)^.*(?:error:|traceback|exception:).*$", log[: start.start()]
         )
-        return log, terminal(log[start.start() :]), (diagnostics, cases)
+        warning_count = summaries[0][1]
+        warnings = [f"pytest warnings: {warning_count}"] if warning_count else []
+        return log, terminal(log[start.start() :]), (diagnostics, cases), warnings
     data = json.loads((directory / "replay.json").read_bytes())
     calls = data["calls"]
     if not calls or len(calls) != result["calls"] or data.get("reward") != result.get("reward"):
@@ -171,7 +196,30 @@ def evidence(directory, result, solution):
         )
         for c in calls
     ]
-    return frame, terminal(frame), checkpoints
+    # Scrolled-off diagnostics are evidence, but the pane alone cannot prove a signal.
+    first_seen = {}
+    for i, call in enumerate(calls, 1):
+        for label, pattern in (("crash", CRASH), ("syntax", SYNTAX)):
+            for match in pattern.finditer(call["terminal"]):
+                first_seen.setdefault((label, match.group()), i)
+    warnings = [
+        f"call {i}: {label} diagnostic: {message}" for (label, message), i in first_seen.items()
+    ]
+    last_command = next((c for c in reversed(calls) if c["function_name"] == "bash_command"), None)
+    if last_command and "shell_status" not in last_command and not SHELL_END.search(frame):
+        warnings.append("no final shell prompt or exit status; completion unconfirmed")
+    return frame, terminal(frame), checkpoints, warnings
+
+
+def expected_cases(source, config):
+    names = [
+        node.name
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+    if "solution_parameters" in config:
+        names = [f"{name}[{value}]" for name in names for value in config["solution_parameters"]]
+    return sorted(names)
 
 
 def verify(folder, config, strict=False):
@@ -207,11 +255,7 @@ def verify(folder, config, strict=False):
         source = verifier.read_bytes()
         if hashlib.sha256(source).hexdigest() != config["solution_verifier_sha256"]:
             raise ValueError("changed local verifier")
-        tests = sorted(
-            n.name
-            for n in ast.parse(source).body
-            if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
-        )
+        tests = expected_cases(source, config)
     for arm in ARMS:
         r = runs[arm]
         directory = folder / arm
@@ -219,7 +263,8 @@ def verify(folder, config, strict=False):
             errors.append(f"{arm}: incomplete or failed execution")
             continue
         try:
-            text, normalized, states = evidence(directory, r, solution)
+            text, normalized, states, warnings = evidence(directory, r, solution)
+            report["warnings"].extend(f"{arm}: {message}" for message in warnings)
             if solution and sorted(name for name, _ in states[1]) != tests:
                 raise ValueError("pytest cases do not match the task verifier")
             if not solution:
@@ -279,16 +324,26 @@ def verify(folder, config, strict=False):
     return report
 
 
+def attempts(paths, round_id=None):
+    """Yield three-backend attempts newest first, including incomplete ones."""
+    for path in sorted(paths, key=lambda p: (p.stat().st_mtime_ns, p), reverse=True):
+        data = json.loads(path.read_bytes())
+        if round_id and data.get("round") != round_id:
+            continue
+        if data["selection"] not in ("all", "solution", "sync-commands"):
+            continue
+        if tuple(data.get("backends", ARMS)) == ARMS:
+            yield path.parent, data
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--strict", action="store_true", help="require exact bytes and terminal output"
     )
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--replay", action="store_true", help="select default replay even for solved tasks"
+    parser.add_argument(
+        "--record", type=Path, help="explicit run, solution, sync or batch directory"
     )
-    mode.add_argument("--record", type=Path, help="explicit run, solution, sync or batch directory")
     args = parser.parse_args()
     link = Path(sys.argv[0]).absolute().parent / "task.json"
     try:
@@ -300,18 +355,10 @@ def main():
             if not folder.is_relative_to(work.resolve()):
                 raise ValueError("record must be under this task's .work directory")
         else:
-            solution = not args.replay and (task / "solution.sh").exists()
-            paths = work.glob(("solution-" if solution else "run-") + "*/summary.json")
-            folder = None
-            for path in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True):
-                data = json.loads(path.read_bytes())
-                if (not solution and data.get("selection", "all") == "all") or (
-                    solution and len(data.get("backends", ARMS)) == 3
-                ):
-                    folder = path.parent
-                    break
-            if folder is None:
-                raise ValueError("no three-backend record; run test.sh or reproduce.sh first")
+            latest = next(attempts(work.glob("*/summary.json"), os.getenv("TB_ROUND")), None)
+            if latest is None:
+                raise ValueError("no three-backend record; run test.sh first")
+            folder, _ = latest
         if folder.name.startswith("batch-"):
             trials = json.loads((link.parent / "trajectories/manifest.json").read_text())
             folders = [folder / trial for trial in trials]

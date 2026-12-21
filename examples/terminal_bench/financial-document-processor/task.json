@@ -1,0 +1,7 @@
+{
+  "number": 31,
+  "trial": "financial-document-processor__EDBpBJM",
+  "outputs": [
+    "/app/invoices/summary.csv"
+  ]
+}

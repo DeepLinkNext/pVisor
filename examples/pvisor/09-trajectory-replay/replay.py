@@ -214,6 +214,11 @@ def main():
     parser.add_argument("--calls-only", action="store_true")
     parser.add_argument("--sync-prompts", action="store_true")
     parser.add_argument(
+        "--require-probe-exit",
+        action="store_true",
+        help="Require a fresh successful shell prompt for a single local probe",
+    )
+    parser.add_argument(
         "--sync-commands",
         action="store_true",
         help="Pace Bash batches up to the last recorded shell prompt",
@@ -222,6 +227,8 @@ def main():
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.require_probe_exit:
+        args.sync_commands = True
     if args.sync_commands:
         args.sync_prompts = True
     workspace = args.workspace.resolve()
@@ -229,6 +236,10 @@ def main():
     trajectory = json.loads((workspace / "trajectory.json").read_text())
     calls = load_calls(trajectory)
     states = sync_turns(trajectory) if args.sync_prompts else {}
+    if args.require_probe_exit:
+        if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
+            raise ValueError("Expected a single shell probe")
+        states[calls[0]["tool_call_id"]] = "shell"
     result = {"calls": [], "reward": None}
     if args.sync_commands:
         boundary = last_shell_boundary(calls, states)
@@ -360,6 +371,8 @@ def main():
                 }
             )
             save()
+        if args.require_probe_exit and result["calls"][-1].get("shell_status") != 0:
+            raise RuntimeError("Local probe returned a nonzero shell status")
         if args.calls_only:
             return
         if not completed:

@@ -31,8 +31,8 @@ OverlayFS 示例还需要 macFUSE 或 FUSE3。
 
 ## 工具执行接入示例
 
-[按题号测试和复现 Terminal-Bench](tb/)：例如 `./examples/tb/7/test.sh` 运行修复版验收，
-`./examples/tb/7/reproduce.sh` 回放原始轨迹。
+[按题号测试 Terminal-Bench](tb/)：`./examples/tb/7/test.sh` 运行三端测试，
+`./examples/tb/7/verify.sh` 检查结果。
 
 [Terminal-Bench 三端复验](terminal_bench/) 按题目保存轨迹和执行入口，在 Docker、
 Linux FW、Rust native guest kernel 上回放同一输入。独立运行，不加入 `mise run examples`。

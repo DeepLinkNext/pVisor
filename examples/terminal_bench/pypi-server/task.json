@@ -1,6 +1,12 @@
 {
   "number": 58,
   "trial": "pypi-server__8BcAmwh",
+  "solution_verifier_sha256": "82c6351722e9aa984ff1d701bf57df3150ce51466df2b70afa1aa62d2650be4c",
+  "solution_inputs": {
+    "candidate-0.py.txt": "4a73a9e82f98efe3a0d0388e6e3f85bf37bb3a8d79915b8765b5c8daf01ee51d",
+    "candidate-1.py.txt": "a9a67f5ce773c8c0a48a50fd71b647cdc28afdf942d39d08e58587bba3fe373d"
+  },
+  "solution_outputs": ["/app/index/simple/vectorops/vectorops-0.1.0-py3-none-any.whl"],
   "outputs": [
     "/app/vectorops/__init__.py",
     "/app/setup.py"

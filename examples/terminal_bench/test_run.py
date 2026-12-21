@@ -34,6 +34,31 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue({1, 13, 79}.issubset(numbers))
         self.assertGreaterEqual(len(numbers), 44)
 
+    def test_preparation_failure_preserves_stage_and_timeout(self):
+        for exit_code, reason in ((124, "timeout"), (137, "signal"), (1, "failed")):
+            with (
+                self.subTest(code=exit_code),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(run, "command", return_value=exit_code) as command,
+            ):
+                path = Path(tmp)
+                with self.assertRaisesRegex(RuntimeError, f"pull {reason}"):
+                    run.prepare(
+                        path,
+                        dict(image="example", memory="2GiB"),
+                        path,
+                        path,
+                        "tag",
+                        "cli",
+                        False,
+                        pull_timeout=1800,
+                    )
+                self.assertEqual(command.call_args.args[-1], 1800)
+                stage = json.loads((path / "stages.json").read_text())["pull"]
+                self.assertEqual(stage["exit"], exit_code)
+                self.assertEqual(stage["outcome"], reason)
+                self.assertGreaterEqual(stage["seconds"], 0)
+
     def test_excluded_task_cannot_launch(self):
         task = run.HERE / "db-wal-recovery"
         self.assertEqual(run.trials(task), [])
@@ -93,6 +118,14 @@ class ReplayTests(unittest.TestCase):
             staged = run.stage(task, solution, solution_spec, Path(tmp) / "inputs", True)
             self.assertEqual(staged["test_outputs.py"], solution["solution_verifier_sha256"])
             self.assertEqual(set(staged), {"solution.sh", "test_outputs.py"})
+
+    def test_cancellation_verifier_uses_the_recorded_candidate(self):
+        task = run.HERE / "cancel-async-tasks"
+        config, _, calls = run.inputs(task)
+        source = (run.fixtures(task, config) / "candidate.py.txt").read_text()
+        self.assertEqual(
+            calls[2]["arguments"]["keystrokes"], f"cat > run.py << 'EOF'\n{source}EOF\n"
+        )
 
     def test_solution_staging_checks_all_auxiliary_inputs(self):
         for script in run.HERE.glob("*/solution.sh"):
@@ -343,11 +376,23 @@ class ReplayTests(unittest.TestCase):
         with patch.object(round_report, "verify", return_value=result):
             self.assertEqual(
                 round_report.verdict(None, {}, runs, ["/out"]),
-                ("需排查", "不同 / 一致", "等价 / 不同", "一致 / 一致", "未评分"),
+                ("需排查", ("不同", "一致"), ("等价", "不同"), "一致 / 一致", "未评分"),
             )
             runs["linux-fw"]["files"].clear()
             checks["/out"]["linux-fw"] = "unverified"
-            self.assertEqual(round_report.verdict(None, {}, runs, ["/out"])[1], "缺项 / 一致")
+            self.assertEqual(round_report.verdict(None, {}, runs, ["/out"])[1], ("缺项", "一致"))
+
+    def test_round_summary_pairs_complete_tasks_only(self):
+        import round_report
+
+        runs = {a: dict(complete=True, seconds=t) for a, t in zip(run.BACKENDS, (10, 12, 9))}
+        paired = (runs, 8, ("缺项", "一致"), ("等价", "不同"))
+        partial = ({"docker": runs["docker"]}, None, ("—", "—"), ("—", "—"))
+        lines = round_report.summary_table({"回放": [paired, partial], "独立验收": [partial]})
+        self.assertIn("| 回放 | Docker | 2/2 | 1 | 10.000 | — | 2.000 | — | — |", lines)
+        self.assertIn("| 回放 | Linux FW | 1/1 | 1 | 12.000 | +20.0% | 4.000 | — | 1/1 |", lines)
+        self.assertIn("| 回放 | RNGK | 1/1 | 1 | 9.000 | -10.0% | 1.000 | 1/1 | 0/1 |", lines)
+        self.assertIn("| 独立验收 | Docker | 1/1 | 0 | — | — | — | — | — |", lines)
 
     def test_report_rejects_mixed_binaries(self):
         with self.assertRaises(ValueError):
@@ -386,6 +431,35 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("`current`", text)
             self.assertIn("待完成 0/3", text)
             self.assertTrue(text.endswith("original\n"))
+
+    def test_round_counts_only_latest_attempt_per_task_across_modes(self):
+        import round_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = root / "example"
+            task.mkdir()
+            run.save(task / "task.json", {"number": 2, "outputs": ["/out"]})
+            for stamp, mode in enumerate(("solution", "default"), 1):
+                path = task / ".work" / mode / "summary.json"
+                path.parent.mkdir(parents=True)
+                run.save(
+                    path,
+                    dict(
+                        number=2,
+                        mode=mode,
+                        selection="all",
+                        round="new",
+                        binary_sha256="abc",
+                        runs=[],
+                        error=mode == "default",
+                    ),
+                )
+                os.utime(path, (stamp, stamp))
+            text = round_report.render_round(root, "new")
+            self.assertEqual(text.count("| 2 | `example`"), 1)
+            self.assertIn("| 回放 | 准备异常 |", text)
+            self.assertIn("本轮共 **1** 题，**0** 题三端执行完整", text)
 
     def test_save_failure_still_removes_container(self):
         with (

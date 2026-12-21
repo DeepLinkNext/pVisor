@@ -19,8 +19,8 @@ python3 -B status.py
 
 ## 输入和隔离
 
-- 目录对应[历史报告](../../terminal-bench-single.md)中 43 个有实测记录的题号及
-  #60（当时仅尝试准备）。#13 `browser-startup` 只执行自编的本地静态页验证，
+- 目录按题名组织，题号见 `task.json`。收录轨迹不代表已完成测试，实测情况见
+  [三端报告](../../terminal-bench-single.md)。#13 `browser-startup` 只执行自编的本地静态页验证，
   使用原镜像，不包含或执行过滤绕过轨迹，也不作为原题成绩。
 - `task.json` 标明题号、固定 trial 和待提取的绝对路径。镜像摘要、内存、CPU 和
   轨迹 SHA-256 来自 [cohort.txt](../pvisor/09-trajectory-replay/cohort.txt)。
@@ -38,13 +38,14 @@ python3 -B status.py
 
 每次运行独立保存在 `<题目>/.work/run-*/`。`summary.json` 记录构建、输入摘要、
 实测秒数、调用数、退出码、目标文件摘要和复制错误。后端目录保留运行日志、
-容器状态、`replay.json` 和不超过 1 MiB 的产物。`status.py` 只展示每题最近
+容器状态、`replay.json` 和未超过 `artifact_limit_mib` 的产物（默认 1 MiB，
+#52 为渲染结果保留 64 MiB，#72 为带覆盖率的可执行文件保留 16 MiB）。`status.py` 只展示每题最近
 一次三端尝试，`unfinished` 可能是运行中或被中断，不能视为通过。
 
-`python3 -B status.py --update` 将最近一轮三端结果写入仓库根目录
-`terminal-bench-single.md` 的 `default-replay` 标记区间，保留历史快照。
-`python3 -B status.py --watch` 持续监听新结果（需 `watchfiles`，按 Ctrl-C 停止）。
-两者均拒绝混合不同的 pVisor 二进制摘要，不会自动提交或推送。
+测试前设置 `export TB_ROUND=tb-v1`，用 `python3 -B status.py --round tb-v1 --update`
+刷新仓库根目录的 `terminal-bench-single.md`。仅统计指定轮次每题最近一次三端尝试，
+不使用未标记或其他轮次的记录。`--watch` 可替代 `--update` 持续监听（需 `watchfiles`）。
+两者均要求指定 `--round` 或设置 `TB_ROUND`，并拒绝混合不同的 pVisor 二进制摘要。
 
 计时包括容器启动和轨迹中的原始等待，不含准备及复制结果。`complete` 只检查
 回放器退出、容器状态、调用顺序以及 #1 的上游评分；其他题目的原始回放不做上游验收。
@@ -99,9 +100,9 @@ SHA-256，不计入默认回放统计。默认回放只采集原轨迹写出的 
 ## 第 12 题：贝叶斯网络干预与验收
 
 ```bash
-../tb/12/reproduce.sh prepare --all-trajectories  # 离线校验五条输入
-../tb/12/reproduce.sh                             # 原始回放
-../tb/12/test.sh                                  # 三端独立解法及官方验收
+../tb/12/test.sh prepare  # 离线校验五条输入
+../tb/12/test.sh          # 三端独立解法及官方验收
+../tb/12/verify.sh        # 检查结果
 ```
 
 默认轨迹尝试在线安装依赖，且第 302 次调用的 `Let's` 打断了单引号字符串。

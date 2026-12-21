@@ -1,6 +1,8 @@
 {
   "number": 14,
   "trial": "build-pmars__4WxGLrz",
+  "solution_verifier_sha256": "d9d2796ddc19cf8159670567e174ea377e2bce675bf3451d5951c045b01f4e85",
+  "solution_outputs": ["/usr/local/bin/pmars"],
   "outputs": [
     "/app/pmars-0.9.4/src/pmars"
   ]

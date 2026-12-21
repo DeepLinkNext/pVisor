@@ -1,0 +1,9 @@
+{
+  "number": 52,
+  "trial": "path-tracing__5djVicA",
+  "artifact_limit_mib": 64,
+  "outputs": [
+    "/app/image.c",
+    "/app/reconstructed.ppm"
+  ]
+}

@@ -1,6 +1,11 @@
 {
   "number": 71,
   "trial": "sparql-university__Cberr9R",
+  "solution_verifier_sha256": "ecf15840fc14f1eeff2f3b6317d7f0febc8fa81f688d24e3054205ba13207b39",
+  "solution_inputs": {
+    "university_graph_test.ttl": "368ce01d32513ee04dfe592784b0c976086e514c1eab9b3165a016ca7b0192cb"
+  },
+  "solution_outputs": ["/app/professors.json"],
   "outputs": [
     "/app/solution.sparql"
   ]

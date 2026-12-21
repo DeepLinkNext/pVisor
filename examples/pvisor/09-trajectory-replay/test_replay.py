@@ -109,6 +109,15 @@ class GuestTests(unittest.TestCase):
             )
             return run, json.loads(Path(tmp, "replay.json").read_text())
 
+    def test_single_probe_waits_for_exit_without_recorded_prompt(self):
+        for status in (0, 7):
+            with self.subTest(status=status):
+                run, result = self.replay_turns(
+                    [(f"sleep 0.2; (exit {status})\n", "")], "--require-probe-exit"
+                )
+                self.assertEqual(run.returncode == 0, status == 0)
+                self.assertEqual(result["calls"][0]["shell_status"], status)
+
     def test_cleanup_targets_python_worker_not_controller(self):
         run, result = self.replay_turns(
             [

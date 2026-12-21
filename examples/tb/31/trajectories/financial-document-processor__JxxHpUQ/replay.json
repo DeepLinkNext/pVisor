@@ -1,0 +1,265 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get update && apt-get install -y poppler-utils tesseract-ocr\n",
+            "duration": 30.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /app/invoices /app/other\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /tmp/process_docs.sh << 'EOF'\n#!/bin/bash\nset -e\n\n# Directories\nSRC=\"/app/documents\"\nINV=\"/app/invoices\"\nOTR=\"/app/other\"\nSUMMARY=\"$INV/summary.csv\"\n\n# Ensure fresh summary file\n> \"$SUMMARY\"\necho \"filename,total_amount,vat_amount\" > \"$SUMMARY\"\n\n# Function to extract numbers from text\nextract_number() {\n    # Matches numbers like 1,234.56, 1234.56, 1234\n    echo \"$1\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1\n}\n\n# Process each file\nfor file in \"$SRC\"/*; do\n    [ -e \"$file\" ] || continue\n    filename=$(basename \"$file\")\n    echo \"Processing: $filename\"\n\n    # Extract text\n    if [[ \"$file\" == *.pdf ]]; then\n        text=$(pdftotext \"$file\" - 2>/dev/null || true)\n    elif [[ \"$file\" == *.jpg || \"$file\" == *.jpeg ]]; then\n        text=$(tesseract \"$file\" - -q 2>/dev/null || true)\n    else\n        echo \"Unknown file type: $file\"\n        continue\n    fi\n\n    # Determine if invoice\n    invoice_keywords=(\"Invoice\" \"Total\" \"Amount Due\" \"Grand Total\" \"VAT\" \"Tax\" \"GST\")\n    invoice=0\n    for kw in \"${invoice_keywords[@]}\"; do\n        if [[ \"$text\" =~ $kw ]]; then\n            invoice=1\n            break\n        fi\n    done\n\n    if [[ $invoice -eq 0 ]]; then\n        mv \"$file\" \"$OTR/\"\n        echo \"Moved to other: $filename\"\n        continue\n    fi\n\n    # Extract total amount\n    total_amount=\"\"\n    # Prefer \"Total:\" over \"Amount Due:\"\n    if [[ \"$text\" =~ Total[:\\s]*([0-9]+([.][0-9]+)?) ]]; then\n        total_amount=$(extract_number \"${BASH_REMATCH[0]}\")\n    elif [[ \"$text\" =~ \"Amount Due\"[:\\s]*([0-9]+([.][0-9]+)?) ]]; then\n        total_amount=$(extract_number \"${BASH_REMATCH[0]}\")\n    fi\n    # Fallback: any line containing both keywords\n    if [[ -z \"$total_amount\" ]]; then\n        for line in $(echo \"$text\" | tr '\\n' '\\\\n'); do\n            if [[ \"$line\" =~ \"Total\" && \"$line\" =~ \"Amount Due\" ]]; then\n                # Extract number from line\n                total_amount=$(extract_number \"$line\")\n                break\n            fi\n        done\n    fi\n    # Final fallback: any number in text\n    if [[ -z \"$total_amount\" ]]; then\n        total_amount=$(extract_number \"$text\")\n    fi\n\n    # Extract VAT amount\n    vat_amount=\"\"\n    if [[ \"$text\" =~ VAT[:\\s]*([0-9]+([.][0-9]+)?) ]]; then\n        vat_amount=$(extract_number \"${BASH_REMATCH[0]}\")\n    elif [[ \"$text\" =~ Tax[:\\s]*([0-9]+([.][0-9]+)?) ]]; then\n        vat_amount=$(extract_number \"${BASH_REMATCH[0]}\")\n    elif [[ \"$text\" =~ GST[:\\s]*([0-9]+([.][0-9]+)?) ]]; then\n        vat_amount=$(extract_number \"${BASH_REMATCH[0]}\")\n    fi\n    # If still empty, leave as empty string\n\n    # Write to summary\n    echo \"$filename,$total_amount,$vat_amount\" >> \"$SUMMARY\"\n    echo \"Recorded: $filename, Total: $total_amount, VAT: $vat_amount\"\n    mv \"$file\" \"$INV/\"\ndone\n\n# Append total row\nif grep -q ',' \"$SUMMARY\"; then\n    # Skip header\n    tail -n +2 \"$SUMMARY\" > /tmp/temp.csv\n    total_total=0\ntotal_vat=0\nwhile IFS=',' read -r name t vat; do\n    # Remove commas for numeric conversion\n    t_clean=$(echo $t | sed 's/,//g')\n    vat_clean=$(echo $vat | sed 's/,//g')\n    if [[ -n \"$t_clean\" ]]; then\ntotal_total=$(echo \"$total_total + $t_clean\" | bc)\n        fi\n    if [[ -n \"$vat_clean\" ]]; then\ntotal_vat=$(echo \"$total_vat + $vat_clean\" | bc)\n        fi\ndone < /tmp/temp.csv\n    echo \"total,$total_total,$total_vat\" >> \"$SUMMARY\"\nfi\n\necho \"Processing complete. Check /app/invoices and /app/other.\"\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /tmp/process_docs.sh\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "/tmp/process_docs.sh\n",
+            "duration": 30.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -lan /app/invoices\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -lan /app/other\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/invoices/summary.csv\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /app/invoices /app/other\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /app/documents\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /tmp/process_docs.sh << 'EOF'\n#!/bin/bash\nset -e\n\n# Directories\nSRC=\"/app/documents\"\nINV=\"/app/invoices\"\nOTR=\"/app/other\"\nSUMMARY=\"$INV/summary.csv\"\n\n# Ensure fresh summary file\n> \"$SUMMARY\"\necho \"filename,total_amount,vat_amount\" > \"$SUMMARY\"\n\n# Function to extract numbers from text\nextract_number() {\n    # Matches numbers like 1,234.56, 1234.56, 1234\n    echo \"$1\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1\n}\n\n# Process each file\nfor file in \"$SRC\"/*; do\n    [ -e \"$file\" ] || continue\n    filename=$(basename \"$file\")\n    echo \"Processing: $filename\"\n\n    # Extract text\n    if [[ \"$file\" == *.pdf ]]; then\n        text=$(pdftotext \"$file\" - 2>/dev/null || true)\n    elif [[ \"$file\" == *.jpg || \"$file\" == *.jpeg ]]; then\n        text=$(tesseract \"$file\" - -q 2>/dev/null || true)\n    else\n        echo \"Unknown file type: $file\"\n        continue\n    fi\n\n    # Determine if invoice\n    invoice_keywords=(\"Invoice\" \"Total\" \"Amount Due\" \"Grand Total\" \"VAT\" \"Tax\" \"GST\")\n    invoice=0\n    for kw in \"${invoice_keywords[@]}\"; do\n        if echo \"$text\" | grep -iq \"\\b$kw\\b\"; then\n            invoice=1\n            break\n        fi\n    done\n\n    if [[ $invoice -eq 0 ]]; then\n        mv \"$file\" \"$OTR/\"\n        echo \"Moved to other: $filename\"\n        continue\n    fi\n\n    # Extract total amount\n    total_amount=\"\"\n    # Prefer \"Total:\" over \"Amount Due:\"\n    if echo \"$text\" | grep -iq \"Total[:\\s]*[0-9]\"; then\n        total_amount=$(echo \"$text\" | grep -i -o \"[Tt]otal[:\\s]*[0-9][0-9.,]*[0-9]\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1)\n    elif echo \"$text\" | grep -iq \"Amount Due[:\\s]*[0-9]\"; then\n        total_amount=$(echo \"$text\" | grep -i -o \"Amount Due[:\\s]*[0-9][0-9.,]*[0-9]\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1)\n    fi\n    # Fallback: any number in text\n    if [[ -z \"$total_amount\" ]]; then\n        total_amount=$(extract_number \"$text\")\n    fi\n\n    # Extract VAT amount\n    vat_amount=\"\"\n    if echo \"$text\" | grep -iq \"VAT[:\\s]*[0-9]\"; then\n        vat_amount=$(echo \"$text\" | grep -i -o \"VAT[:\\s]*[0-9][0-9.,]*[0-9]\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1)\n    elif echo \"$text\" | grep -iq \"Tax[:\\s]*[0-9]\"; then\n        vat_amount=$(echo \"$text\" | grep -i -o \"Tax[:\\s]*[0-9][0-9.,]*[0-9]\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1)\n    elif echo \"$text\" | grep -iq \"GST[:\\s]*[0-9]\"; then\n        vat_amount=$(echo \"$text\" | grep -i -o \"GST[:\\s]*[0-9][0-9.,]*[0-9]\" | grep -oE '\\\\b[0-9]+([.][0-9]+)?\\\\b' | head -1)\n    fi\n    # Leave empty if not found\n\n    # Write to summary\n    echo \"$filename,$total_amount,$vat_amount\" >> \"$SUMMARY\"\n    echo \"Recorded: $filename, Total: $total_amount, VAT: $vat_amount\"\n    mv \"$file\" \"$INV/\"\n\ndone\n\n# Append total row\nif grep -q ',' \"$SUMMARY\"; then\n    # Skip header\n    tail -n +2 \"$SUMMARY\" > /tmp/temp.csv\n    total_total=0\ntotal_vat=0\nwhile IFS=',' read -r name t vat; do\n    # Remove commas for numeric conversion\n    t_clean=$(echo $t | sed 's/,//g')\n    vat_clean=$(echo $vat | sed 's/,//g')\n    if [[ -n \"$t_clean\" ]]; then\ntotal_total=$(echo \"$total_total + $t_clean\" | bc)\n        fi\n    if [[ -n \"$vat_clean\" ]]; then\ntotal_vat=$(echo \"$total_vat + $vat_clean\" | bc)\n        fi\ndone < /tmp/temp.csv\n    echo \"total,$total_total,$total_vat\" >> \"$SUMMARY\"\nfi\n\necho \"Processing complete.\"\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /tmp/process_docs.sh\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "/tmp/process_docs.sh\n",
+            "duration": 30.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Summary CSV:\" && cat /app/invoices/summary.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Invoice Directory:\" && ls -la /app/invoices\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Other Directory:\" && ls -la /app/other\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Documents Directory:\" && ls -la /app/documents\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Text extraction of T0r6Ou8zvqTA.pdf:\" && pdftotext /app/invoices/T0r6Ou8zvqTA.pdf - | head -20\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Checking invoice PDFs for markers\" && for f in /app/invoices/*.pdf; do echo \"\\n$f:\"; pdftotext $f - | head -5; done\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Final summary.csv:\" && cat /app/invoices/summary.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Verify counts\" && ls -la /app/invoices | grep -c \"pdf\" && ls -la /app/other | grep -c \"pdf\" \"*.jpg\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

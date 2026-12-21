@@ -31,11 +31,15 @@ def main():
             raise SystemExit(f"Expected a real directory: {directory}")
         if not args.check:
             directory.mkdir(exist_ok=True)
+        obsolete = directory / "reproduce.sh"
+        if obsolete.is_symlink() and os.readlink(obsolete) == "../entry.sh":
+            if args.check:
+                raise SystemExit(f"Run index.py to remove obsolete link: {obsolete}")
+            obsolete.unlink()
         for name, target in (
             ("task.json", config),
             ("test.sh", ROOT / "entry.sh"),
             ("verify.sh", ROOT / "verify.py"),
-            ("reproduce.sh", ROOT / "entry.sh"),
         ):
             link = directory / name
             if not args.check and not link.is_symlink() and not link.exists():

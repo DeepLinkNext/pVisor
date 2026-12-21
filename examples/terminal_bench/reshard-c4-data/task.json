@@ -1,6 +1,7 @@
 {
   "number": 66,
   "trial": "reshard-c4-data__7KaB7bC",
+  "pull_timeout": 1800,
   "outputs": [
     "/app/compress.py",
     "/app/decompress.py"

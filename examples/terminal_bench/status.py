@@ -222,10 +222,14 @@ if __name__ == "__main__":
     mode.add_argument(
         "--watch", action="store_true", help="refresh as results arrive (needs watchfiles)"
     )
-    parser.add_argument("--round", help="refresh the separate TB_ROUND section")
+    parser.add_argument("--round", help="select the TB_ROUND shown in the report")
     args = parser.parse_args()
     if args.round and not (args.watch or args.update):
         parser.error("--round requires --watch or --update")
+    if args.watch or args.update:
+        args.round = args.round or os.getenv("TB_ROUND")
+        if not args.round:
+            parser.error("select the report round with --round or TB_ROUND")
     if args.watch:
         watch_results(args.round)
     if args.update:

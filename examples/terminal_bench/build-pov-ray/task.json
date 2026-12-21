@@ -1,5 +1,10 @@
 {
   "number": 15,
   "trial": "build-pov-ray__5EYC4qg",
+  "solution_verifier_sha256": "64d6ce107503714ada346e5606832ee886be9950971cf81523e73d8ba28e8d37",
+  "solution_inputs": {
+    "reference_illum1.png": "bb084f430bbc9d5b623a656920670dc06cee6d9132a9d550be4a1b99e41ab9e0"
+  },
+  "solution_outputs": ["/app/illum1.tga"],
   "outputs": ["/usr/local/bin/povray"]
 }

@@ -1,0 +1,326 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la input_data\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la scripts\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat scripts/cost_model.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat scripts/baseline_packer.py\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la task_file\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la task_file/input_data\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la task_file/scripts\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "file task_file/input_data/*.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -n 5 task_file/input_data/requests_bucket_1.jsonl\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -n 5 task_file/input_data/requests_bucket_2.jsonl\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat task_file/scripts/cost_model.py\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat task_file/scripts/baseline_packer.py\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 task_file/output_data/plan_b1.jsonl\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 task_file/output_data/plan_b2.jsonl\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l task_file/input_data/requests_bucket_1.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l task_file/input_data/requests_bucket_2.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l task_file/output_data/plan_b1.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l task_file/output_data/plan_b2.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd task_file\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > scripts/validate.py << 'EOF'\nimport json\nfrom collections import defaultdict\nfrom cost_model import CostModel, align\n\ndef load_plan(path):\n    with open(path, 'r') as f:\n        return [json.loads(l) for l in f]\n\ndef load_requests(path):\n    with open(path, 'r') as f:\n        return [json.loads(l) for l in f]\n\n# Load\nplan_b1 = load_plan('output_data/plan_b1.jsonl')\nplan_b2 = load_plan('output_data/plan_b2.jsonl')\nreq_b1 = load_requests('input_data/requests_bucket_1.jsonl')\nreq_b2 = load_requests('input_data/requests_bucket_2.jsonl')\n\n# Map\nreq_map = {}\nfor r in req_b1 + req_b2:\n    req_map[r['request_id']] = r\n\nprint(f\"Total requests: {len(req_map)}\")\nprint(f\"Planned entries: {len(plan_b1)+len(plan_b2)}\")\n# ensure no missing/duplicate\nmissing = set(req_map.keys()) - {p['request_id'] for p in plan_b1 + plan_b2}\nextra = {p['request_id'] for p in plan_b1 + plan_b2} - set(req_map.keys())\nprint(f\"Missing: {len(missing)}\")\nprint(f\"Extra: {len(extra)}\")\n\n# shape constraints\nshapes = set()\nfor p in plan_b1 + plan_b2:\n    s = p['shape']['seq_align']\n    shapes.add(s)\n    rid = p['request_id']\n    req = req_map[rid]\n    aligned = align(req['prompt_len'], 64)\n    if s < aligned:\n        print(f\"Error: shape {s} < aligned {aligned} for {rid}\")\nprint(f\"Unique shapes: {len(shapes)}\")\nprint(f\"Shape set: {sorted(shapes)}\")\n\n# batch consistency\nfor plan in (plan_b1, plan_b2):\n    batch_to_shape = defaultdict(set)\n    for p in plan:\n        bid = p['batch_id']\n        batch_to_shape[bid].add(tuple(p['shape'].values()))\n    for bid, shapeset in batch_to_shape.items():\n        if len(shapeset) > 1:\n            print(f\"Batch {bid} has mismatched shapes\")\n\n# evaluate using cost_model (granularity 64)\nmodel = CostModel(64)\n# Prepare request dictionaries for each bucket\nreq_dict_b1 = {r['request_id']: r for r in req_b1}\nreq_dict_b2 = {r['request_id']: r for r in req_b2}\n# Build plan docs (as expected by plan_metrics)\n# baseline_packer adds notes; we can ignore\nplan_docs1 = []\nfor p in plan_b1:\n    plan_docs1.append({\n        'request_id': p['request_id'],\n        'batch_id': p['batch_id'],\n        'shape': p['shape']\n    })\nplan_docs2 = []\nfor p in plan_b2:\n    plan_docs2.append({\n        'request_id': p['request_id'],\n        'batch_id': p['batch_id'],\n        'shape': p['shape']\n    })\nmetrics1 = model.plan_metrics(req_dict_b1, plan_docs1)\nmetrics2 = model.plan_metrics(req_dict_b2, plan_docs2)\nfor name, m in [('B1', metrics1), ('B2', metrics2)]:\n    print(f\"{name} total cost: {m['cost']}\")\n    print(f\"{name} pad ratio: {m['pad_ratio']}\")\n    print(f\"{name} p95 latency ms: {m['p95_latency_ms']}\")\n    print(f\"{name} sequential timecost: {m['sequential_timecost']}\")\n    print()\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 scripts/validate.py\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/task_file\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 scripts/baseline_packer.py 2>&1 | head -20\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la output_data\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l output_data/plan_b1.jsonl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l output_data/plan_b2.jsonl\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

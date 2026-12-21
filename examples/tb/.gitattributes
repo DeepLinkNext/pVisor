@@ -2,3 +2,5 @@
 */trajectories/verifier.py.txt -text whitespace=-blank-at-eol
 */trajectories/*/replay.json text eol=lf linguist-generated=true
 */trajectories/gen_large_csv.py text eol=lf
+65/trajectories/verifier.py.txt -text whitespace=-blank-at-eol,-blank-at-eof
+71/trajectories/university_graph_test.ttl -text whitespace=-blank-at-eol,-blank-at-eof
