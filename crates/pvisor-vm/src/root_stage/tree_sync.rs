@@ -1,6 +1,12 @@
 //! Flush a private WAL candidate before exposing it at the published path.
 use super::*;
 
+// A volume barrier can wait for other parents to finish unpacking their images.
+// Check the actual filesystem and candidate in prepare() before narrowing the sync.
+pub(super) fn enabled(setting: Option<&OsStr>) -> bool {
+    cfg!(target_os = "linux") && setting.is_none_or(|value| value == "tree")
+}
+
 #[cfg(target_os = "linux")]
 fn supported(dir: &File) -> io::Result<bool> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -104,6 +110,19 @@ pub(super) fn finish(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[rstest::rstest]
+    #[case::default(None, true)]
+    #[case::explicit_tree(Some("tree"), true)]
+    #[case::force_volume(Some("volume"), false)]
+    #[case::unknown(Some("other"), false)]
+    #[case::empty(Some(""), false)]
+    fn fork_sync_selection(#[case] setting: Option<&str>, #[case] tree: bool) {
+        assert_eq!(
+            enabled(setting.map(OsStr::new)),
+            cfg!(target_os = "linux") && tree
+        );
+    }
 
     #[rstest::rstest]
     fn work_alias_writes_include_the_published_directory() -> io::Result<()> {

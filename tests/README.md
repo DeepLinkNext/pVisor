@@ -303,16 +303,16 @@ done
 
 To exercise the relocated WAL window during capture and restore, add
 `--memory 8g --cpus 2 --children 2` to the runner. The default is 384 MiB.
-On ext4, repeat with `PVISOR_WAL_SYNC=tree` to cover incremental sync.
+On ext4, run with `PVISOR_WAL_SYNC` unset for incremental tree sync, then
+repeat with `PVISOR_WAL_SYNC=volume` to exercise the volume barrier.
 
 Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
 open file. The default `--sync-case pending` closes a new file without
 syncing it. Use `--sync-case clean` to sync it first, or `--sync-case tmpfs`
 to also create and delete a temporary file in the guest's `/dev/shm`.
 The probe checks host visibility before capture and records the source
-sync interval and total branch time separately. Set `PVISOR_WAL_SYNC=tree`
-on the host to exercise the optional root WAL barrier on ext4. XFS uses
-the volume barrier.
+sync interval and total branch time separately. XFS always uses the
+volume barrier.
 
 For workloads that respect `TMPDIR`, use `pvisor exec -e TMPDIR=/dev/shm parent ...`
 to keep disposable scratch files out of the root WAL. This consumes guest

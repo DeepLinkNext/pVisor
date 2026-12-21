@@ -137,9 +137,8 @@ impl RootStage {
         fork_root: Option<PathBuf>,
     ) -> Self {
         Self {
-            tree_sync: cfg!(target_os = "linux")
-                && fork_root.is_some()
-                && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
+            tree_sync: fork_root.is_some()
+                && tree_sync::enabled(std::env::var_os("PVISOR_WAL_SYNC").as_deref()),
             image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,

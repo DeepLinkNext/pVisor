@@ -175,13 +175,16 @@ between private inodes to avoid repeated whole-file copies on ext4.
 Ordinary WAL publications without a restore checkpoint keep independent
 replicas.
 
-Fork-enabled Linux roots default to `syncfs` on the host filesystem.
-On a shared volume it can wait for unrelated writes. To test a narrower
-barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
-a fork-enabled VM. This experiment targets ext4. XFS keeps the
-volume barrier. Each replica first scans its entire upper. Later
-publications include directories changed during spare refresh and
-foreground replay. Before exchange the host fsyncs regular files directly
+Fork-enabled roots on ext4 default to syncing the private WAL tree.
+This avoids requesting a filesystem-wide `syncfs` while other parents
+unpack their images. Set `PVISOR_WAL_SYNC=volume`
+on the host before starting the VM to force the volume barrier.
+The existing `tree` setting selects the default. Other explicit values
+retain the volume barrier. XFS continues to use the volume barrier.
+
+Each replica first scans its entire upper. Later publications include
+directories changed during spare refresh and foreground replay.
+Before exchange the host fsyncs regular files directly
 in these directories and then the directories, deepest first. After
 exchange it fsyncs both parent directories.
 Private overlay work stays outside the published tree. Moving a subtree
@@ -191,7 +194,7 @@ Unsupported filesystems, symlinks, special files, inaccessible entries
 and scans exceeding 4096 directories or 4096 entries use the volume
 barrier. File or directory sync errors fail the request. A pre-exchange
 failure discards the candidate. After exchange, a retry uses the volume
-barrier before advancing the synced cursor. The opt-in mode does not
+barrier before advancing the synced cursor. Tree sync does not
 provide crash recovery for live snapshots or cover unrelated host writes.
 
 When a batch releases a pin or uses a tree barrier, the spare starts
