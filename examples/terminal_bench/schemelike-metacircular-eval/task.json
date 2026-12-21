@@ -1,6 +1,11 @@
 {
   "number": 70,
   "trial": "schemelike-metacircular-eval__MW3v3Rn",
+  "solution_verifier_sha256": "fbb84e3c0c2f72ed7de90f54380f860052c16155e7d0c9076cd57c966e9be7ed",
+  "solution_inputs": {
+    "eval.scm": "753375f10b9f9198702c0c7ea8a72279d6899fcf84d64cdd4ab4e178e2d837c5",
+    "shadow_test.json": "4a3ef50371b0ecf551696973e545888437ef4d10bc3e48005b2eec7843e8a0af"
+  },
   "outputs": [
     "/app/eval.scm"
   ]

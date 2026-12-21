@@ -1,6 +1,7 @@
 {
   "number": 74,
   "trial": "torch-tensor-parallelism__FoxZxFL",
+  "solution_verifier_sha256": "4ae4285e15fba1fcf13d7b7c0638ac8c2e2b0797c937abab1fb6b136fd508290",
   "outputs": [
     "/app/parallel_linear.py"
   ]

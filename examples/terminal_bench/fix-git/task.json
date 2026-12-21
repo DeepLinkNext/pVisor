@@ -1,6 +1,9 @@
 {
   "number": 9,
   "trial": "fix-git__Cfsbvzb",
+  "checked_replay": {
+    "fix-git__Cfsbvzb": ["/tmp/merge.txt"]
+  },
   "outputs": [
     "/app/personal-site/_includes/about.md",
     "/app/personal-site/_layouts/default.html"

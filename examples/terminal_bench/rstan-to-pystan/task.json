@@ -1,6 +1,16 @@
 {
   "number": 67,
   "trial": "rstan-to-pystan__6VcRPBL",
+  "solution_verifier_sha256": "d740077bc8f6f9df7e81a1dd96f6c91cbbb86b04b556e803729a7a48a037acfc",
+  "solution_inputs": {
+    "pystan_analysis.py": "010a7b63d12c65fd1998592dbe89d64061e90fdcc8259c9c865d1e3aed39e849"
+  },
+  "solution_outputs": [
+    "/app/alpha_est.csv",
+    "/app/sigma_est.csv",
+    "/app/rho_est.csv",
+    "/app/beta_est.csv"
+  ],
   "outputs": [
     "/app/pystan_analysis.py"
   ]

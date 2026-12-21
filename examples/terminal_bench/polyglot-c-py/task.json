@@ -1,6 +1,7 @@
 {
   "number": 54,
   "trial": "polyglot-c-py__e9WpQpF",
+  "solution_verifier_sha256": "b94a7a9882decd8114835bdf52b5bc42fc78e9fe67ecad9bd19050b11781ddec",
   "outputs": [
     "/app/polyglot/main.py.c"
   ]

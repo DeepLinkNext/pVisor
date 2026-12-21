@@ -123,6 +123,13 @@ For a single noninteractive local probe, `--require-probe-exit` explicitly
 requires a fresh Bash prompt and exit status zero after the recorded wait.
 This is not inferred for upstream trajectories or interactive commands.
 
+`--pace-heredoc CALL_ID` is for one reviewed `cat > file << 'TAG'` batch
+of printable lines. It enables numbered continuation prompts and waits for
+a fresh one before each body line and delimiter, so a long paste cannot
+echo ahead of Bash between Readline calls. A missing prompt stops dispatch.
+The original keys and recorded delay are retained; pacing adds wall time,
+not an exit-status check.
+
 Use `--sync-prompts` instead for interactive programs, input consumed by a
 foreground process, or traces that change Bash prompts. Such inputs need not
 produce a Bash prompt per line. A completed replay does not certify the

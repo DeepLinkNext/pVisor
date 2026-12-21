@@ -1,6 +1,9 @@
 {
   "number": 46,
   "trial": "modernize-scientific-stack__FbS3VhD",
+  "checked_replay": {
+    "modernize-scientific-stack__FbS3VhD": ["/tmp/station-means.txt"]
+  },
   "outputs": [
     "/app/analyze_climate_modern.py",
     "/app/requirements.txt"

@@ -32,12 +32,13 @@ def file_verdict(checks, runs, outputs, arm):
     )
 
 
-def verdict(directory, config, runs, outputs):
+def verdict(directory, config, runs):
     try:
         result = verify(directory, config)
     except (OSError, ValueError, KeyError, TypeError):
         return "记录不可验证", ("—", "—"), ("—", "—"), "— / —", "未确认"
     checks = result["checks"]
+    outputs = [key for key in checks if key.startswith("/")]
     files = tuple(file_verdict(checks, runs, outputs, a) for a in ARMS[1:])
     terminal = tuple(LABELS[checks["terminal"][a]] for a in ARMS[1:])
     checkpoints = " / ".join(LABELS[checks["checkpoints"][a]] for a in ARMS[1:])
@@ -111,12 +112,7 @@ def render_round(root, round_id):
         else:
             finished += 1
             wait = data.get("wait", 0)
-            outputs = config["outputs"] + (
-                config.get("solution_outputs", []) if mode == "solution" else []
-            )
-            state, files, terminal, checkpoints, official = verdict(
-                directory, config, runs, outputs
-            )
+            state, files, terminal, checkpoints, official = verdict(directory, config, runs)
             passed += official == "通过"
         kind = {"solution": "独立验收", "--sync-commands": "同步", "checked-probe": "探针"}.get(
             mode, "探针" if "image_trial" in data else "回放"

@@ -1,6 +1,13 @@
 {
   "number": 16,
   "trial": "caffe-cifar-10__fSA8tZD",
+  "solution_timeout": 1200,
+  "solution_verifier_sha256": "10bc2d83f1a421804d122bd43aa34826d688703ec73288399aff4e827125e9f2",
+  "solution_outputs": [
+    "/app/caffe/examples/cifar10/cifar10_quick_solver.prototxt",
+    "/app/caffe/examples/cifar10/cifar10_quick_iter_500.caffemodel"
+  ],
+  "artifact_limit_mib": 8,
   "outputs": [
     "/app/caffe/training_output.txt"
   ]

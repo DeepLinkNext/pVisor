@@ -10,6 +10,62 @@ import verify
 
 
 class SemanticTests(unittest.TestCase):
+    def test_caffe_timing_preserves_training_metrics(self):
+        path = "/app/caffe/training_output.txt"
+        log = b"Iteration 25 (3.21 iter/s, 7.79s/25 iters), loss = 1.02\nTest net output #0: accuracy = 0.53\n"
+        expected = verify.content(path, log)
+        self.assertEqual(
+            expected, verify.content(path, log.replace(b"3.21", b"5").replace(b"7.79", b"5"))
+        )
+        self.assertEqual(expected, verify.content(path, b"Waiting for data\n" + log))
+        self.assertNotEqual(expected, verify.content(path, b"Waiting for data: timeout\n" + log))
+        self.assertNotEqual(
+            verify.content("other.txt", log),
+            verify.content("other.txt", b"Waiting for data\n" + log),
+        )
+        for field in (b"Iteration 25", b"25 iters", b"1.02", b"0.53"):
+            self.assertNotEqual(expected, verify.content(path, log.replace(field, b"0")))
+
+    def test_stan_diagnostic_only_ignores_temporary_directory(self):
+        line = "Exception: -nan (in '/tmp/httpstan_68g_hhu7/model_75im7hrz.stan', line 67)"
+        normalize = verify.normalize_diagnostic
+        self.assertEqual(normalize(line), normalize(line.replace("68g_hhu7", "amf5l72_")))
+        for token in ("-nan", "75im7hrz", "line 67"):
+            self.assertNotEqual(normalize(line), normalize(line.replace(token, "different")))
+
+    def test_posterior_estimates_are_headerless_and_finite(self):
+        for name, size in (("alpha", 1), ("sigma", 1), ("rho", 3), ("beta", 3)):
+            path = f"/app/{name}_est.csv"
+            raw = b"1.25e-2\n" * size
+            self.assertEqual(verify.content(path, raw), [["1.25e-2"]] * size)
+            for bad in (raw + b"0\n", b"nan\n" * size, b"1,2\n" * size, b"header\n" * size):
+                with self.assertRaises(ValueError):
+                    verify.content(path, bad)
+        with self.assertRaises(ValueError):
+            verify.content("/app/summary.csv", b"1.25\n")
+
+    def test_stacked_parameters_are_local_to_each_test(self):
+        source = """def test_exists(): pass
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_linear(bias, world_size): pass
+"""
+        self.assertEqual(
+            verify.expected_cases(source, {}),
+            [
+                "test_exists",
+                "test_linear[1-False]",
+                "test_linear[1-True]",
+                "test_linear[2-False]",
+                "test_linear[2-True]",
+                "test_linear[4-False]",
+                "test_linear[4-True]",
+            ],
+        )
+        for invalid in ("[]", "load_cases()", "[1, 2], ids=['x', 'y']"):
+            with self.assertRaises(ValueError):
+                verify.expected_cases(source.replace("[1, 2, 4]", invalid), {})
+
     def test_latest_round_ignores_single_backend_and_keeps_pending_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -181,6 +237,27 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify.evidence(self.folder, {}, True)
 
+    def test_checked_replay_preserves_git_objects_and_legacy_output_list(self):
+        path = "/tmp/merge.txt"
+        self.config["checked_replay"] = {"example": [path]}
+        self.assertTrue(verify.verify(self.folder, self.config)["consistent"])
+        self.summary.update(
+            outputs=[*self.config["outputs"], path], inputs={"checked-replay.sh": "sha"}
+        )
+        for run in self.summary["runs"]:
+            arm = run["backend"]
+            raw = {
+                "docker": b"commit tree master recover\n",
+                "linux-fw": b"commit other master recover\n",
+                "rngk": b"commit tree recover master\n",
+            }[arm]
+            (self.folder / arm / "artifact-1").write_bytes(raw)
+            run["files"][path] = hashlib.sha256(raw).hexdigest()
+        (self.folder / "summary.json").write_text(json.dumps(self.summary))
+        result = verify.verify(self.folder, self.config)
+        self.assertFalse(result["consistent"])
+        self.assertEqual(result["checks"][path], {"linux-fw": "different", "rngk": "different"})
+
     def test_nonzero_status_is_not_normalized(self):
         path = self.folder / "rngk/replay.json"
         data = json.loads(path.read_text())
@@ -211,6 +288,23 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(
             verify.evidence(path.parent, result, False)[-1],
             ["call 1: crash diagnostic: Segmentation fault (core dumped)"],
+        )
+
+    def test_compiler_failures_survive_successful_pipeline_status(self):
+        path = self.folder / "rngk/replay.json"
+        frame = (
+            "> main.rs:1:2: error: quoted\nerror: aborting due to previous error\n"
+            "main.rs:4:1: error: unknown type\nG++ exit: 0\npvisor-replay>"
+        )
+        call = dict(tool_call_id="1", function_name="bash_command", terminal=frame, shell_status=0)
+        path.write_text(json.dumps({"calls": [call]}))
+        result = dict(calls=1, frame=hashlib.sha256(frame.encode()).hexdigest())
+        self.assertEqual(
+            verify.evidence(path.parent, result, False)[-1],
+            [
+                "call 1: compiler diagnostic: error: aborting due to previous error",
+                "call 1: compiler diagnostic: main.rs:4:1: error: unknown type",
+            ],
         )
 
     def test_completion_handshake_does_not_clear_syntax_error_or_confirm_echo(self):

@@ -13,7 +13,7 @@ python3 -B status.py
 
 `run.sh` 默认使用本次构建的 `target/debug/pvisor`，可用 `PVISOR_BIN` 指定其他
 可执行文件。每题单独构建一次 OCI 镜像，导入 Docker，核对层、工作目录、用户和
-环境变量，然后按 Docker → Linux FW → RNGK 顺序运行。没有强制 WAL、提示符同步、
+环境变量，然后按 Docker → Linux FW → RNGK 顺序运行。没有全局强制 WAL、提示符同步、
 缩短等待或性能调优。单独运行 `./regex-log/docker.sh`、`./regex-log/linux-fw.sh`、
 `./regex-log/rngk.sh` 时各自准备镜像，不应把不同构建当作同一轮。
 
@@ -39,7 +39,7 @@ python3 -B status.py
 每次运行独立保存在 `<题目>/.work/run-*/`。`summary.json` 记录构建、输入摘要、
 实测秒数、调用数、退出码、目标文件摘要和复制错误。后端目录保留运行日志、
 容器状态、`replay.json` 和未超过 `artifact_limit_mib` 的产物（默认 1 MiB，
-#52 为渲染结果保留 64 MiB，#72 为带覆盖率的可执行文件保留 16 MiB）。`status.py` 只展示每题最近
+#52 为渲染结果保留 64 MiB，#60 为模型保留 32 MiB，#72 为带覆盖率的可执行文件保留 16 MiB）。`status.py` 只展示每题最近
 一次三端尝试，`unfinished` 可能是运行中或被中断，不能视为通过。
 
 测试前设置 `export TB_ROUND=tb-v1`，用 `python3 -B status.py --round tb-v1 --update`
@@ -49,12 +49,22 @@ python3 -B status.py
 
 计时包括容器启动和轨迹中的原始等待，不含准备及复制结果。`complete` 只检查
 回放器退出、容器状态、调用顺序以及 #1 的上游评分；其他题目的原始回放不做上游验收。
-文件未取得和文件内容不同分列，末帧单独比较。默认模式不等待额外的 Shell
-提示符，输入完整不保证命令都执行结束。不同任务可并发，单题结果不会覆盖旧轮次。
+文件未取得和文件内容不同分列，末帧单独比较。未配置 `checked_replay` 的默认回放不等待额外的 Shell
+提示符，输入完整不保证命令都执行结束。#23 的默认轨迹通过 `pace_heredoc`
+仅对长 heredoc 按行等候 Bash 续行提示符，避免粘贴回显串入提示符前。
+原按键和等待不变，额外耗时计入运行时间。不同任务可并发，单题结果不会覆盖旧轮次。
 
 运行 `python3 -B test_run.py` 检查题目入口、全部本地轨迹和报告逻辑，不启动容器。
 
 ## 命令同步专项复测
+
+#9 `fix-git` 的 `Cfsbvzb` 直接使用下述命令同步，保留 58 次调用及原等待。
+镜像禁用 Git 分页并固定新提交的作者和提交者时间。第 56 次为最后的 Shell 边界；
+前面的冲突、重试等非零状态保留。从第 45 次列出冲突到第 56 次均须成功，
+包括第 53 次提交。`checked-replay.sh` 检查 `master` 的父节点依次为原 `master`
+和 `650dba4`、两处冲突文件与恢复版本一致且已跟踪文件无未提交改动。
+`artifact-2` 保存完整提交、树和有序父节点 ID，与两个目标文件一起比较。
+这不是上游评分。其他四条轨迹不运行此检查。
 
 ```bash
 ./large-scale-text-editing/run.sh --compare-sync-commands

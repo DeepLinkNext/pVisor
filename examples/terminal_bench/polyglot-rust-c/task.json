@@ -1,6 +1,7 @@
 {
   "number": 55,
   "trial": "polyglot-rust-c__b4QvefW",
+  "solution_verifier_sha256": "baed5e4d0cc0e5809ff41a7df1815d18c65c708a3a3f264428e1cda11ce692f9",
   "outputs": [
     "/app/polyglot/main.rs"
   ]

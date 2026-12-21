@@ -6,6 +6,7 @@ import ast
 import csv
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -26,6 +27,10 @@ CRASH = re.compile(
     r"(?:Segmentation fault|Aborted)(?: \(core dumped\))?|Fatal Python error: .+)$"
 )
 SYNTAX = re.compile(r"(?m)^(?:SyntaxError|IndentationError|TabError): [^\n]+$")
+COMPILER = re.compile(
+    r"(?m)^(?:error: aborting due to \d* ?previous errors?|"
+    r"[^>\s:]+:\d+(?::\d+)?: (?:fatal )?error: [^\n]+)$"
+)
 SHELL_END = re.compile(r"(?:^|\n)pvisor-(?:outer|replay)(?:\[\d+:\d+(?::\d+)?\])?>\s*\Z")
 LISTING = re.compile(
     r"^([dlcbps-][rwxStTs-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+"
@@ -122,6 +127,18 @@ def content(name, raw):
         return re.sub(r"(?m)^(DTSTAMP|CREATED|LAST-MODIFIED):\d{8}T\d{6}Z$", r"\1:<time>", text)
     elif suffix == ".csv":
         rows = list(csv.reader(io.StringIO(text), strict=True))
+        if name in (
+            "/app/alpha_est.csv",
+            "/app/sigma_est.csv",
+            "/app/rho_est.csv",
+            "/app/beta_est.csv",
+        ):
+            expected = 1 if name in ("/app/alpha_est.csv", "/app/sigma_est.csv") else 3
+            if len(rows) != expected or any(
+                len(row) != 1 or not math.isfinite(float(row[0])) for row in rows
+            ):
+                raise ValueError("invalid posterior estimate")
+            return rows
         if len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
             raise ValueError("missing data or inconsistent CSV columns")
         if name in ("/app/learned_dag.csv", "/app/intervened_dag.csv"):
@@ -152,9 +169,21 @@ def content(name, raw):
             raise ValueError("SQLite does not support DISTINCT in window functions")
     elif name == "/app/answer.txt" and not re.fullmatch(r"[0-9]+\n?", text):
         raise ValueError("expected an integer")
-    elif name == "/app/training_output.txt":
-        return terminal(text)
+    elif name == "/app/caffe/training_output.txt":
+        # BlockingQueue::pop logs this when the prefetch worker hasn't filled the queue yet.
+        text = re.sub(r"(?m)^Waiting for data\n", "", text)
+        return re.sub(
+            r"(?m)^(Iteration \d+) \([\d.eE+-]+ iter/s, [\d.eE+-]+s/(\d+ iters\)), loss = ",
+            r"\1 (<rate> iter/s, <time>s/\2, loss = ",
+            text,
+        )
     return text
+
+
+def normalize_diagnostic(line):
+    return re.sub(
+        r"/tmp/httpstan_[a-z0-9_]{8}/(?=model_[a-z0-9_]+\.stan')", "/tmp/httpstan_<id>/", line
+    )
 
 
 def evidence(directory, result, solution):
@@ -177,6 +206,11 @@ def evidence(directory, result, solution):
         )
         warning_count = summaries[0][1]
         warnings = [f"pytest warnings: {warning_count}"] if warning_count else []
+        rejected = log[: start.start()].count(
+            "The current Metropolis proposal is about to be rejected"
+        )
+        if rejected:
+            warnings.append(f"Stan proposal rejection diagnostics: {rejected}")
         return log, terminal(log[start.start() :]), (diagnostics, cases), warnings
     data = json.loads((directory / "replay.json").read_bytes())
     calls = data["calls"]
@@ -199,7 +233,7 @@ def evidence(directory, result, solution):
     # Scrolled-off diagnostics are evidence, but the pane alone cannot prove a signal.
     first_seen = {}
     for i, call in enumerate(calls, 1):
-        for label, pattern in (("crash", CRASH), ("syntax", SYNTAX)):
+        for label, pattern in (("crash", CRASH), ("syntax", SYNTAX), ("compiler", COMPILER)):
             for match in pattern.finditer(call["terminal"]):
                 first_seen.setdefault((label, match.group()), i)
     warnings = [
@@ -212,13 +246,37 @@ def evidence(directory, result, solution):
 
 
 def expected_cases(source, config):
-    names = [
-        node.name
-        for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
-    ]
-    if "solution_parameters" in config:
-        names = [f"{name}[{value}]" for name in names for value in config["solution_parameters"]]
+    names = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+            continue
+        if "solution_parameters" in config:
+            names.extend(f"{node.name}[{value}]" for value in config["solution_parameters"])
+            continue
+        # pytest applies stacked decorators from the innermost outwards.
+        axes = []
+        for mark in reversed(node.decorator_list):
+            if (
+                not isinstance(mark, ast.Call)
+                or ast.unparse(mark.func) != "pytest.mark.parametrize"
+            ):
+                continue
+            if len(mark.args) != 2 or mark.keywords:
+                raise ValueError("unsupported pytest parameter options")
+            values = ast.literal_eval(mark.args[1])
+            if (
+                not isinstance(values, (list, tuple))
+                or not values
+                or any(type(v) not in (int, bool) for v in values)
+            ):
+                raise ValueError("expected nonempty integer or boolean pytest parameters")
+            axes.append(values)
+        if not axes:
+            names.append(node.name)
+        else:
+            names.extend(
+                f"{node.name}[{'-'.join(map(str, args))}]" for args in itertools.product(*axes)
+            )
     return sorted(names)
 
 
@@ -227,6 +285,8 @@ def verify(folder, config, strict=False):
     mode = summary.get("mode", "default")
     solution = mode == "solution"
     outputs = config["outputs"] + (config.get("solution_outputs", []) if solution else [])
+    if "checked-replay.sh" in summary["inputs"]:
+        outputs += config["checked_replay"][summary["trial"]]
     if summary["number"] != config["number"] or not outputs:
         raise ValueError("wrong task or output list; rerun with current configuration")
     runs = {r["backend"]: r for r in summary["runs"]}
@@ -275,7 +335,11 @@ def verify(folder, config, strict=False):
                 if any(state[4] for state in states):
                     report["warnings"].append(f"{arm}: inputs without shell confirmation")
             items.setdefault("terminal", {})[arm] = (text, normalized)
-            items.setdefault("checkpoints", {})[arm] = (states, states)
+            normalized_states = states
+            if solution:
+                diagnostics, cases = states
+                normalized_states = ([normalize_diagnostic(line) for line in diagnostics], cases)
+            items.setdefault("checkpoints", {})[arm] = (states, normalized_states)
         except (OSError, ValueError, KeyError) as exc:
             errors.append(f"{arm}: terminal: {exc}")
         for name in outputs:

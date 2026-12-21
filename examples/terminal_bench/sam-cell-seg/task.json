@@ -1,6 +1,13 @@
 {
   "number": 68,
   "trial": "sam-cell-seg__CevuAU8",
+  "solution_verifier_sha256": "908c4b6aa44e12b6c429c221b92eaa6b150880b9b3d74d9d5ef6869a570f4fd4",
+  "solution_inputs": {
+    "test_img.png": "a0136a49776ad05b3444ed21d79f01e24d78dfd826c4f5ff5223d3bfc958559d",
+    "test_metadata.csv": "4473f27e274520b0d64e69dd1f893413aee916cc1767095d511ba93fe51eb607",
+    "correct_output.csv": "726c8315003fe604bdfa5aca5081420d4da2a6d788f51fe83400536dc51fd36e"
+  },
+  "solution_outputs": ["/app/test_output.csv"],
   "outputs": [
     "/app/convert_masks.py",
     "/app/verify_conversion.py"

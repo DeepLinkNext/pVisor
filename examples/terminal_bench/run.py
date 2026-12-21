@@ -66,11 +66,15 @@ def inputs(task, *, solution=False, trial=None):
     default = config["trial"]
     trial = trial or default
     config["trial"] = trial
+    if trial != default:
+        config.pop("pace_heredoc", None)
     spec = inventory()[config.get("image_trial", trial)]
     if task.name != trial.split("__")[0] or ("image_trial" in config and trial != default):
         raise ValueError("trial does not belong to this task")
     if solution:
         config["outputs"].extend(config.get("solution_outputs", []))
+    elif trial in config.get("checked_replay", {}):
+        config["outputs"].extend(config["checked_replay"][trial])
     for name in config["outputs"]:
         if not name.startswith("/") or ".." in Path(name).parts:
             raise ValueError(f"expected an absolute guest file path: {name}")
@@ -226,20 +230,24 @@ def replay(
         "/bin/bash",
         tag,
     ]
+    checked = not solution and config["trial"] in config.get("checked_replay", {})
     if solution:
         args.append("/inputs/solution.sh")
-        timeout = 600
+        timeout = config.get("solution_timeout", 600)
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("solution_timeout must be a positive integer in seconds")
     else:
-        args.extend(
-            ["/inputs/guest-replay.sh", "--workspace", "/inputs", "--output", "/tmp/replay.json"]
-        )
+        script = "checked-replay.sh" if checked else "guest-replay.sh"
+        args.extend([f"/inputs/{script}", "--workspace", "/inputs", "--output", "/tmp/replay.json"])
         if not graded:
             args.append("--calls-only")
         timeout = math.ceil(config["wait"]) + 180 + len(calls)
+        if config.get("pace_heredoc"):
+            args.extend(["--pace-heredoc", config["pace_heredoc"]])
         if config.get("mode") == "checked-probe":
             args.append("--require-probe-exit")
             timeout += COMMAND_BUDGET
-        elif sync_commands:
+        elif sync_commands or checked:
             args.append("--sync-commands")
             timeout += COMMAND_BUDGET
     result = {"backend": backend, "complete": False, "calls": 0, "files": {}, "copy_errors": {}}
@@ -260,7 +268,7 @@ def replay(
             data = json.loads((dest / "replay.json").read_bytes())
             actual = data["calls"]
             result.update(calls=len(actual), reward=data.get("reward"))
-        if sync_commands or config.get("mode") == "checked-probe":
+        if sync_commands or checked or config.get("mode") == "checked-probe":
             result.update(
                 command_sync_through=data["command_sync_through"],
                 shell_checkpoints=sum("shell_status" in x for x in actual),
@@ -296,7 +304,7 @@ def replay(
                 result["copy_errors"][path] = (getattr(exc, "stderr", None) or b"").decode(
                     errors="replace"
                 )[-240:] or str(exc)
-        if (solution or config.get("mode") == "checked-probe") and result["copy_errors"]:
+        if (solution or checked or config.get("mode") == "checked-probe") and result["copy_errors"]:
             result["complete"] = False
     except (OSError, KeyError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         result["complete"] = False
@@ -342,6 +350,8 @@ def stage(task, config, spec, workspace, solution):
     else:
         for path in [REPLAY / "replay.py", REPLAY / "guest-replay.sh"]:
             shutil.copyfile(path, workspace / path.name)
+        if config["trial"] in config.get("checked_replay", {}):
+            shutil.copyfile(task / "checked-replay.sh", workspace / "checked-replay.sh")
         shutil.copyfile(directory / config["trial"] / "replay.json", workspace / "trajectory.json")
         if sha(workspace / "trajectory.json") != spec["sha256"]:
             raise ValueError("trajectory changed during staging")

@@ -183,6 +183,29 @@ def send_keys(keys):
         tmux("paste-buffer", "-d", "-t", "replay")
 
 
+def send_heredoc(keys, previous):
+    """Keep the next line out of the PTY until Readline displays a fresh PS2."""
+    lines = keys.splitlines(keepends=True)
+    header = re.fullmatch(r"cat > [\w./-]+ << '(\w+)'\n", lines[0]) if lines else None
+    if (
+        not header
+        or lines[-1] != header[1] + "\n"
+        or lines[-1] in lines[1:-1]
+        or any(not line.endswith("\n") or not line[:-1].isprintable() for line in lines)
+    ):
+        raise ValueError("Expected one complete quoted cat heredoc")
+    if previous.split("\n")[-1] != "pvisor-replay>" and not SHELL.search(previous):
+        raise PromptMismatch("shell", previous)
+    deadline = time.monotonic() + PROMPT_BUDGET
+    for line in lines[:-1]:
+        if time.monotonic() >= deadline:
+            raise PromptMismatch("continuation", previous)
+        target = command_target(previous, line, None)
+        send_keys(line)
+        previous, _ = await_state("continuation", previous, deadline - time.monotonic(), target)
+    send_keys(lines[-1])
+
+
 def pane_dead():
     result = tmux(
         "display-message",
@@ -214,6 +237,9 @@ def main():
     parser.add_argument("--calls-only", action="store_true")
     parser.add_argument("--sync-prompts", action="store_true")
     parser.add_argument(
+        "--pace-heredoc", metavar="CALL_ID", help="Wait for PS2 between heredoc lines"
+    )
+    parser.add_argument(
         "--require-probe-exit",
         action="store_true",
         help="Require a fresh successful shell prompt for a single local probe",
@@ -235,6 +261,11 @@ def main():
     output = (args.output or workspace / "replay.json").resolve()
     trajectory = json.loads((workspace / "trajectory.json").read_text())
     calls = load_calls(trajectory)
+    if args.pace_heredoc and not any(
+        c["tool_call_id"] == args.pace_heredoc and c["function_name"] == "bash_command"
+        for c in calls
+    ):
+        raise ValueError("Unknown heredoc call")
     states = sync_turns(trajectory) if args.sync_prompts else {}
     if args.require_probe_exit:
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
@@ -269,7 +300,7 @@ def main():
 
     def shell(label):
         env = ["env", "PS1=pvisor-" + label + suffix]
-        if args.sync_commands:
+        if args.sync_commands or args.pace_heredoc:
             env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
         return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])
 
@@ -329,7 +360,14 @@ def main():
                     target = command_target(terminal, keys, next_keys)
                     if target is not None:
                         kind = kind or "command"
-                send_keys(keys)
+                if call_id == args.pace_heredoc:
+                    try:
+                        send_heredoc(keys, terminal)
+                    except PromptMismatch as error:
+                        divergence(call_id, "heredoc", error)
+                        raise
+                else:
+                    send_keys(keys)
                 time.sleep(arguments["duration"])
                 outcome = "executed" if keys else "waited"
             else:

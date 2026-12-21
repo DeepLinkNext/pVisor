@@ -1,6 +1,7 @@
 {
   "number": 52,
   "trial": "path-tracing__5djVicA",
+  "solution_verifier_sha256": "572e68b2843191d29592faf42a405861b7958d8e894868b74c5a8886b53eb879",
   "artifact_limit_mib": 64,
   "outputs": [
     "/app/image.c",

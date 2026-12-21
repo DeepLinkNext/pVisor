@@ -1,6 +1,7 @@
 {
   "number": 31,
   "trial": "financial-document-processor__EDBpBJM",
+  "solution_verifier_sha256": "978f506ad5c1bfaf28f9bc774dfe4347d33d046ca009b8496eb513956b7f5a9a",
   "outputs": [
     "/app/invoices/summary.csv"
   ]

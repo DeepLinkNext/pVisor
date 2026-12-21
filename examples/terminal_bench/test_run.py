@@ -73,6 +73,26 @@ class ReplayTests(unittest.TestCase):
                 run.checked_input(path, "0" * 64)
             self.assertEqual(path.read_text(), "changed")
 
+    def test_scheduling_paces_only_the_reviewed_trial_and_preserves_input(self):
+        import replay
+
+        task = run.HERE / "constraints-scheduling"
+        config, _, calls = run.inputs(task)
+        for trial in run.trials(task):
+            if trial != config["trial"]:
+                self.assertNotIn("pace_heredoc", run.inputs(task, trial=trial)[0])
+        (call,) = (c for c in calls if c["tool_call_id"] == config["pace_heredoc"])
+        keys = call["arguments"]["keystrokes"]
+        self.assertGreater(len(keys), 4096)
+        frames = (f"pvisor-replay-more[{i}]>" for i in range(1, keys.count("\n")))
+        with (
+            patch.object(replay, "capture", side_effect=frames),
+            patch.object(replay, "pane_dead", return_value=False),
+            patch.object(replay, "send_keys") as send,
+        ):
+            replay.send_heredoc(keys, "pvisor-replay>")
+        self.assertEqual([c.args[0] for c in send.call_args_list], keys.splitlines(keepends=True))
+
     def test_missing_files_are_not_successful_comparisons(self):
         outputs = ["/a", "/b"]
         ref = {"complete": True, "files": {"/a": "one", "/b": "two"}}
@@ -154,7 +174,7 @@ class ReplayTests(unittest.TestCase):
             task = Path(tmp).resolve() / "terminal_bench" / "fixture"
             task.mkdir(parents=True)
             (task / "solution.sh").write_text("exit 0\n")
-            config = dict(number=7, trial="fixture", outputs=["/target"])
+            config = dict(number=7, trial="fixture", outputs=["/target"], solution_timeout=1200)
             run.save(task / "task.json", config)
             source = run.fixtures(task, config) / "verifier.py.txt"
             source.parent.mkdir(parents=True)
@@ -167,6 +187,7 @@ class ReplayTests(unittest.TestCase):
                 if argv[1] != "run":
                     return 0
                 self.assertEqual(argv[-1], "/inputs/solution.sh")
+                self.assertEqual(timeout, 1200)
                 self.assertEqual(argv[argv.index("--network") + 1], "none")
                 return int(log.parent.name == "linux-fw")
 
@@ -242,6 +263,51 @@ class ReplayTests(unittest.TestCase):
             self.assertIsNone(status.latest(task))
             self.assertEqual(len(list(task.glob(".work/batch-*/*/summary.json"))), 3)
 
+    def test_fix_git_only_checks_the_pinned_merge_trial(self):
+        task = run.HERE / "fix-git"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            for trial in run.trials(task):
+                config, spec, calls = run.inputs(task, trial=trial)
+                workspace = Path(tmp) / trial
+                files = run.stage(task, config, spec, workspace, False)
+                checked = trial == "fix-git__Cfsbvzb"
+                self.assertEqual("checked-replay.sh" in files, checked)
+                self.assertEqual("/tmp/merge.txt" in config["outputs"], checked)
+                if not checked:
+                    continue
+                self.assertEqual(len(calls), 58)
+                self.assertEqual(calls[52]["tool_call_id"], "call_14_2")
+                self.assertTrue(calls[52]["arguments"]["keystrokes"].startswith("git commit "))
+                config.update(spec, wait=14)
+                state = json.dumps([{"State": {"Status": "exited", "ExitCode": 0}}])
+
+                def copy_file(exe, name, remote, local):
+                    if remote == "/tmp/replay.json":
+                        actual = [dict(c, terminal="", shell_status=0) for c in calls[:56]]
+                        actual[17]["shell_status"] = 1
+                        actual.extend(dict(c, terminal="") for c in calls[56:])
+                        run.save(local, dict(calls=actual, command_sync_through=56))
+                    elif remote == "/tmp/merge.txt":
+                        raise FileNotFoundError(remote)
+                    else:
+                        local.write_bytes(b"resolved")
+
+                with (
+                    patch.object(run, "command", return_value=0) as command,
+                    patch.object(run, "copy_file", copy_file),
+                    patch.object(run.subprocess, "check_output", return_value=state),
+                ):
+                    result = run.replay(
+                        "docker", "cli", "image", workspace, Path(tmp), config, calls
+                    )
+                argv = command.call_args_list[0].args[0]
+                self.assertIn("/inputs/checked-replay.sh", argv)
+                self.assertIn("--sync-commands", argv)
+                self.assertEqual(result["last_shell_call"], 56)
+                self.assertEqual(result["shell_nonzero"], 1)
+                self.assertIn("/tmp/merge.txt", result["copy_errors"])
+                self.assertFalse(result["complete"])
+
     def test_command_comparison_reuses_image_but_not_default_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             task = Path(tmp).resolve() / "terminal_bench" / "fixture"
@@ -298,7 +364,7 @@ class ReplayTests(unittest.TestCase):
 
             state = json.dumps([{"State": {"Status": "exited", "ExitCode": 0}}])
             with (
-                patch.dict(os.environ, PVISOR_BIN=sys.executable),
+                patch.dict(os.environ, PVISOR_BIN=sys.executable, TB_ROUND=""),
                 patch.object(sys, "argv", ["run.py", str(task), "all", "--compare-sync-commands"]),
                 patch.object(run, "inputs", return_value=(config, spec, calls)),
                 patch.object(run.shutil, "disk_usage", return_value=SimpleNamespace(free=2**35)),
@@ -375,12 +441,16 @@ class ReplayTests(unittest.TestCase):
         result = dict(consistent=False, warnings=[], official="not evaluated", checks=checks)
         with patch.object(round_report, "verify", return_value=result):
             self.assertEqual(
-                round_report.verdict(None, {}, runs, ["/out"]),
+                round_report.verdict(None, {}, runs),
                 ("需排查", ("不同", "一致"), ("等价", "不同"), "一致 / 一致", "未评分"),
             )
+            checks["/tmp/merge.txt"] = {"linux-fw": "exact", "rngk": "different"}
+            for record in runs.values():
+                record["files"]["/tmp/merge.txt"] = "hash"
+            self.assertEqual(round_report.verdict(None, {}, runs)[1], ("不同", "不同"))
             runs["linux-fw"]["files"].clear()
             checks["/out"]["linux-fw"] = "unverified"
-            self.assertEqual(round_report.verdict(None, {}, runs, ["/out"])[1], ("缺项", "一致"))
+            self.assertEqual(round_report.verdict(None, {}, runs)[1], ("缺项", "不同"))
 
     def test_round_summary_pairs_complete_tasks_only(self):
         import round_report

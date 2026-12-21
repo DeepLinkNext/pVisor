@@ -2,6 +2,10 @@
   "number": 66,
   "trial": "reshard-c4-data__7KaB7bC",
   "pull_timeout": 1800,
+  "solution_verifier_sha256": "7c3e934692e274d798d90e213a0f733a1d1ef08464245e17b9531335ea78ae0a",
+  "solution_outputs": [
+    "/app/pyproject.toml"
+  ],
   "outputs": [
     "/app/compress.py",
     "/app/decompress.py"

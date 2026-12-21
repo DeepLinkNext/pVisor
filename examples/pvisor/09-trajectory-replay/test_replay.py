@@ -47,6 +47,50 @@ class PromptTests(unittest.TestCase):
         ):
             self.assertEqual(replay.await_state("command", before, 1, target)[0], after)
 
+    def test_heredoc_waits_for_fresh_continuations_without_changing_keys(self):
+        keys = "cat > file << 'END'\n  indented\n\nC-c\nEND\n"
+        prompts = iter([(1, 1), (2, 1), (2, 2), (3, 3), (4, 4)])
+        sent = []
+
+        def capture():
+            count, number = next(prompts)
+            self.assertEqual(len(sent), count)
+            return f"pvisor-replay-more[{number}]>"
+
+        with (
+            patch.object(replay, "send_keys", side_effect=sent.append),
+            patch.object(replay, "capture", side_effect=capture),
+            patch.object(replay, "pane_dead", return_value=False),
+            patch.object(replay.time, "sleep"),
+        ):
+            replay.send_heredoc(keys, "pvisor-replay>")
+        self.assertEqual(sent, keys.splitlines(keepends=True))
+
+    def test_paced_heredoc_rejects_ambiguous_or_incomplete_input(self):
+        for keys in (
+            "echo text\n",
+            "cat > file << 'END'\nbody\n",
+            "cat > file << 'END'\nEND\nls\nEND\n",
+            "cat > file << 'END'\n\tcompletion\nEND\n",
+        ):
+            with self.subTest(keys=keys), patch.object(replay, "send_keys") as send:
+                with self.assertRaises(ValueError):
+                    replay.send_heredoc(keys, "pvisor-replay>")
+                send.assert_not_called()
+
+    def test_missing_ps2_stops_before_pasting_body_and_preserves_error(self):
+        error = "bash: syntax error\npvisor-replay>"
+        with (
+            patch.object(replay, "send_keys") as send,
+            patch.object(replay, "capture", return_value=error),
+            patch.object(replay, "pane_dead", return_value=False),
+            patch.object(replay.time, "monotonic", side_effect=range(0, 100, 12)),
+        ):
+            with self.assertRaises(replay.PromptMismatch) as failure:
+                replay.send_heredoc("cat > file << 'END'\nbody\nEND\n", "pvisor-replay>")
+        send.assert_called_once_with("cat > file << 'END'\n")
+        self.assertEqual(failure.exception.terminal, error)
+
     def test_pending_control_key_and_incomplete_input(self):
         before = "pvisor-replay[1:0:1]>"
         self.assertIsNone(replay.command_target(before, "sleep 30\n", "C-c"))
