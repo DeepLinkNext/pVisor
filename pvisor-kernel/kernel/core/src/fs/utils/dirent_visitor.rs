@@ -37,12 +37,6 @@ pub trait DirentVisitor {
         Ok(())
     }
 
-    /// A nonempty, single-link regular file from a pinned namespace.
-    /// The inode number was checked against the attributes in the same reply.
-    fn visit_immutable_file(&mut self, name: &str, ino: u64, offset: usize) -> Result<()> {
-        self.visit(name, ino, InodeType::File, offset)
-    }
-
     /// Visit a dir entry.
     ///
     /// If the visitor succeeds in visiting the given inode, an `Ok(())` is returned;

@@ -55,7 +55,7 @@ use crate::{
             file_system::FileSystem,
             inode::{
                 Extension, FileOps, Inode, LookupObservation, Metadata, RenameMode,
-                RevalidationPolicy, SymbolicLink,
+                RevalidationPolicy, SymbolicLink, read_dir_to_end,
             },
             path::Dentry,
         },
@@ -1200,17 +1200,32 @@ impl FileOps for VirtioFsInode {
 
     fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
         let fs = self.fs_ref();
-        if fs.has_stable_namespace() && fs.image().is_none() && !fs.session().supports_image_read()
-        {
-            return self.read_pinned_dir(visitor);
+        if fs.image().is_none() && fs.session().supports_image_dir_eof() {
+            return self.read_image_dir_to_end(visitor);
         }
-        if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
-            return self.read_dir_with_index_hint(|offset| {
-                self.readdir_at(offset, visitor)
-                    .map(|advance| (advance, false))
-            });
+
+        // Keep directory cookies on one handle for the entire pinned lower scan.
+        let pinned = fs.has_stable_namespace() && fs.image().is_none();
+        let handle = if pinned && !fs.session().supports_image_read() {
+            Some(self.open_directory_for_read()?)
+        } else {
+            None
+        };
+        let mut pages = 0;
+        read_dir_to_end(|offset| {
+            let (advance, complete) = match &handle {
+                Some(handle) => self.readdir(handle, offset, visitor, false)?,
+                None => (self.readdir_at(offset, visitor)?, false),
+            };
+            if advance != 0 {
+                pages += 1;
+            }
+            Ok((advance, complete))
+        })?;
+        if pinned && pages == 1 {
+            fs.dir_index().note_single_page(self.nodeid());
         }
-        self.read_image_dir_to_end(visitor)
+        Ok(())
     }
 }
 

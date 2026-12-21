@@ -1014,20 +1014,9 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
-For the pinned WAL lower without the mapped index or the image-read
-extension, an overlay scan keeps one directory handle through EOF. If
-`READINDEX` is available at scan start, the guest uses `READDIR` and lets
-overlay lookups populate reusable dentries. A single nonempty page suppresses
-index admission in the current request scope. Wider scans retain the usual
-demand-based admission policy.
-
-Otherwise, when the server negotiates `READDIRPLUS`, the guest uses the
-returned identity for a nonempty regular file with a single link on a
-single lower. The directory entry, node ID and attributes must agree.
-A higher-layer name replaces this information along with the entry.
-Other objects retain the existing whiteout and identity checks. Plain
-`READDIR` remains available when the server does not support the batch
-request.
+On a pinned WAL lower without a mapped index or the image-read extension,
+OverlayFS scans the directory with one open handle through EOF. It uses
+the single-page hint and demand-based READINDEX policy described above.
 
 Run [the directory probe](tests/pinned_readdir.py) only in a disposable
 WAL guest. Pass a multi-page source directory such as
