@@ -4,6 +4,16 @@ set -euo pipefail
 example=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 pvisor=$(realpath "$(command -v "${PVISOR_BIN:-pvisor}")")
 record=$1 trace_sha=$2 image=$3 cpus=$4 memory=$5 mode=$6
+shift 6
+sync_prompts=false
+prepare_tools=false
+for option in "$@"; do
+    case "$option" in
+        --sync-prompts) sync_prompts=true ;;
+        --prepare-tools) prepare_tools=true ;;
+        *) echo "Unknown option: $option" >&2; exit 2 ;;
+    esac
+done
 memory="${memory%GiB}g"
 trial=${record##*/}
 workspace=$record/workspace
@@ -37,7 +47,10 @@ if [[ "$mode" == grade ]]; then
         "$workspace/test_outputs.py" | sha256sum --check
     guest_args=()
 fi
-deadline=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$example" python3 - "$workspace/trajectory.json" <<'PY'
+if "$sync_prompts"; then
+    guest_args+=(--sync-prompts)
+fi
+deadline=$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$example" python3 - "$workspace/trajectory.json" "$sync_prompts" <<'PY'
 import json
 import math
 import sys
@@ -45,7 +58,8 @@ from pathlib import Path
 from replay import load_calls
 
 calls = load_calls(json.loads(Path(sys.argv[1]).read_text()))
-print(math.ceil(sum(c["arguments"].get("duration", 0) for c in calls)) + 180 + len(calls))
+print(math.ceil(sum(c["arguments"].get("duration", 0) for c in calls)) + 180 + len(calls)
+      + (120 if sys.argv[2] == "true" else 0))
 PY
 )
 
@@ -88,6 +102,32 @@ RUN set -e; packages=""; \
         apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \$packages && rm -rf /var/lib/apt/lists/*; \
     fi
 EOF
+if "$prepare_tools"; then
+    case "${trial%%__*}" in
+        sqlite-db-truncate) packages="sqlite3 file bsdextrautils" ;;
+        git-multibranch) packages="sshpass sudo" ;;
+        build-cython-ext) packages="build-essential git pkg-config" ;;
+        *) packages="" ;;
+    esac
+    if [[ -n "$packages" ]]; then
+        printf 'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\n' "$packages" >> "$context/Dockerfile"
+    fi
+    if [[ "$trial" == build-cython-ext__* ]]; then
+        cat "$example/cython-tools.Dockerfile" >> "$context/Dockerfile"
+    fi
+    if [[ "$trial" == git-multibranch__* ]]; then
+        cat >> "$context/Dockerfile" <<'EOF'
+RUN if [ ! -s /etc/hosts ]; then printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n' > /etc/hosts; fi
+EOF
+    fi
+    if [[ -n "$packages" ]]; then
+        cat >> "$context/Dockerfile" <<'EOF'
+RUN printf '%s\n' 'Acquire::Retries "0";' 'Acquire::http::Timeout "2";' > /etc/apt/apt.conf.d/99-replay-offline
+ENV RES_OPTIONS="attempts:1 timeout:1"
+EOF
+    fi
+fi
+cp "$context/Dockerfile" "$record/Dockerfile"
 for attempt in 1 2 3; do
     pull_log="$record/pull-$attempt.log"
     if timeout --kill-after=15s 15m "$pvisor" image pull "$image" >"$pull_log" 2>&1; then
@@ -101,7 +141,11 @@ for attempt in 1 2 3; do
     fi
     sleep "$((attempt * 5))"
 done
-if ! timeout --kill-after=15s 15m "$pvisor" image build --platform linux/amd64 \
+build_env=()
+if "$prepare_tools"; then
+    build_env=(env -u PVISOR_REQUIRE_ROOT_WAL PVISOR_GUEST_KERNEL=linux)
+fi
+if ! "${build_env[@]}" timeout --kill-after=15s 15m "$pvisor" image build --platform linux/amd64 \
     --memory "$memory" --timeout 600 --tag "$prepared" "$context" >"$record/build.log" 2>&1; then
     echo "$trial: image build failed; see $record/build.log" >&2
     exit 1

@@ -20,8 +20,8 @@ The fixture is Terminal-Bench 2.0 `regex-log__YjNkvGj`, from the
 The runner fetches and checksums the original ATIF and the verifier test at the
 task revision recorded in that trial. The seven recorded key batches run in
 one tmux pane with their recorded waits. The two `mark_task_complete` calls
-perform the confirmation handshake; they are not shell commands. Old
-observations are not used. This runner supports the printable keystrokes and
+perform the confirmation handshake; they are not shell commands. By default
+recorded observations are not used. This runner supports the printable keystrokes and
 newlines in this fixture, not arbitrary ATIF tools or terminal key notation.
 
 Success requires all nine call IDs in source order, fresh Python output,
@@ -70,6 +70,44 @@ Empty keystrokes are waits, the observed control-key tokens are sent to tmux as
 keys, and a trace that ends without a completion handshake is not rewritten.
 Unknown tools or NUL bytes in terminal input fail validation before execution. Only
 bounded fresh pane excerpts are retained per call.
+
+### Prompt checks and offline tools
+
+```bash
+python3 examples/pvisor/09-trajectory-replay/corpus.py \
+  --trial sqlite-db-truncate__Z334hMe --sync-prompts --prepare-tools
+```
+
+`--sync-prompts` keeps recorded delays and additionally checks recognizable
+turn-ending prompts against the live pane. Only the prompt kind is derived
+from the recording, not the output or command result. A missing Bash, SSH
+host-key or password prompt stops replay with `divergence` in `replay.json`
+instead of sending the next reply into a different program. The extra wait
+is bounded by 10 seconds per boundary and 120 seconds per trial. A shell
+prompt includes the Bash command number and last exit status; `shell_status`
+reports that status, not the status of every command in a batch. Nonzero
+statuses during agent debugging are not replay failures. Unrecognized
+prompts and inputs within a turn retain recorded timing. `executed` means
+keys were sent, not that a task was solved. Prompt matching is not authentication.
+
+`--prepare-tools` installs SQLite CLI, `file` and `hexdump` for
+`sqlite-db-truncate`, or `sshpass` and `sudo` for `git-multibranch`.
+The Git task also gets loopback entries if its `/etc/hosts` is empty or missing.
+For `build-cython-ext` it stages the pinned pyknotid 0.5.3 Git source
+and a local wheel directory, without installing the target package.
+Git redirects that repository URL to the local mirror; pip uses only
+the staged wheels. These three prepared images disable apt retries and
+shorten resolver timeouts. Other downloads are still unavailable at replay time.
+`--prepare-tools` uses Linux firmware for the networked image build only.
+RNGK's private WAL cannot install some dpkg symlink ownership and set-ID
+metadata. The offline run still uses the selected `PVISOR_GUEST_KERNEL`.
+Package versions other than the pinned
+inputs may vary; the generated Dockerfile is retained with the trial.
+Do not pool these measurements with default timed replay.
+
+Run `python3 -B test_replay.py` in this directory for prompt unit tests.
+Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools
+to include the live tmux tests. They use the replay socket exclusively.
 
 The runner checks for 12 GiB of free space before each trial. It uses
 trial-private pVisor image, container and cache directories. Inputs are mounted
