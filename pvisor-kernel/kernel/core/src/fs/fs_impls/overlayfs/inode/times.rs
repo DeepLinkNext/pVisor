@@ -21,39 +21,68 @@ pub(super) struct Times {
     pub(super) ctime: Duration,
 }
 
-// The pinned dentry owns its inode, so the address cannot be reused while indexed.
+#[derive(Debug)]
+struct PendingFile {
+    dentry: Arc<Dentry>,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct PendingTimes {
+    // A pinned dentry keeps its inode address unique until removal.
+    entries: BTreeMap<usize, PendingFile>,
+    bytes: usize,
+}
+
 #[derive(Debug)]
 pub(in crate::fs::fs_impls::overlayfs) struct DirtyTimes {
-    entries: Mutex<BTreeMap<usize, Arc<Dentry>>>,
+    pending: Mutex<PendingTimes>,
 }
 
 impl DirtyTimes {
     pub(in crate::fs::fs_impls::overlayfs) fn new() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(PendingTimes::default()),
         }
     }
 
-    fn pin(&self, inode: &OverlayInode, dentry: &Dentry) -> bool {
-        // Bound retained dentries and the size of a sync snapshot per mount.
-        const LIMIT: usize = 4096;
-        let mut entries = self.entries.lock();
-        if entries.len() >= LIMIT {
+    fn pin(&self, inode: &OverlayInode, dentry: &Dentry, bytes: usize) -> bool {
+        // Bound both the retained dentries and the data a later root sync
+        // would have to copy. Larger promotions stay interruptible by the caller.
+        const MAX_ENTRIES: usize = 4096;
+        const MAX_DEFERRED_BYTES: usize = 32 << 20;
+        let mut pending = self.pending.lock();
+        if pending.entries.len() >= MAX_ENTRIES || bytes > MAX_DEFERRED_BYTES - pending.bytes {
             return false;
         }
-        entries.insert(inode.key_for_times(), dentry.this());
+        // The inode transaction lock serializes first admission with retirement.
+        pending.entries.insert(
+            inode.key_for_times(),
+            PendingFile {
+                dentry: dentry.this(),
+                bytes,
+            },
+        );
+        pending.bytes += bytes;
         true
+    }
+
+    fn unpin(&self, inode: &OverlayInode) {
+        let mut pending = self.pending.lock();
+        if let Some(file) = pending.entries.remove(&inode.key_for_times()) {
+            pending.bytes -= file.bytes;
+        }
     }
 
     pub(in crate::fs::fs_impls::overlayfs) fn flush(&self, fs: &OverlayFs) -> Result<()> {
         // Never acquire a directory or inode transaction lock under the index lock.
         let snapshot = {
-            let entries = self.entries.lock();
+            let pending = self.pending.lock();
             let mut snapshot = Vec::new();
             snapshot
-                .try_reserve_exact(entries.len())
+                .try_reserve_exact(pending.entries.len())
                 .map_err(|_| Error::new(Errno::ENOMEM))?;
-            snapshot.extend(entries.values().cloned());
+            snapshot.extend(pending.entries.values().map(|file| file.dentry.clone()));
             snapshot
         };
         for dentry in snapshot {
@@ -103,7 +132,7 @@ impl OverlayInode {
                 return Ok(false);
             }
             let attrs = lower.metadata()?;
-            if attrs.nr_hard_links != 1 || !fs.dirty_times.pin(self, dentry) {
+            if attrs.nr_hard_links != 1 || !fs.dirty_times.pin(self, dentry, attrs.size) {
                 return Ok(false);
             }
             self.times.call_once(|| {
@@ -125,11 +154,7 @@ impl OverlayInode {
     // Called under the inode transaction lock after publication or unlink.
     pub(super) fn unpin_times(&self) {
         if self.times.get().is_some() {
-            self.fs_arc()
-                .dirty_times
-                .entries
-                .lock()
-                .remove(&self.key_for_times());
+            self.fs_arc().dirty_times.unpin(self);
         }
     }
 
@@ -156,10 +181,11 @@ impl OverlayInode {
         let fs = self.fs_arc();
         let entry = fs
             .dirty_times
-            .entries
+            .pending
             .lock()
+            .entries
             .get(&self.key_for_times())
-            .cloned();
+            .map(|file| file.dentry.clone());
         if let Some(dentry) = entry {
             self.flush_times_at(&fs, &dentry, CopyUp::Ordinary)?;
         }

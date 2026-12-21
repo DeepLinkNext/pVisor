@@ -1032,11 +1032,16 @@ modifies files before checking the merged view across sync. Expect
 
 On a writable overlay with a WAL upper and a stable image lower, explicit
 timestamp changes to a single-link regular file can stay in the guest.
-The overlay pins up to 4,096 dirty dentries per mount. At capacity, new
-entries follow ordinary copy-up. Reads and private mappings keep using the
-lower data. A writable open, rename or link promotion transfers the pending
-times to the upper. Removing the last name cancels pending writeback without
-changing what an existing handle can read.
+Each mount can defer up to 4,096 dirty dentries and 32 MiB of lower file
+contents. The byte budget bounds the copy work deferred to sync and fork.
+The first update charges the file's logical size once. Promotion or unlink
+returns the charge. A file that would exceed either budget follows ordinary
+interruptible copy-up before its timestamps change.
+
+While timestamps are pending, reads and private mappings keep using the lower
+data. A writable open, rename or link promotion transfers the pending times
+to the upper. Removing the last name cancels pending writeback without changing
+what an existing handle can read.
 
 File sync materializes a pending file before syncing it. Merged `syncfs`
 (including the pre-fork root sync) takes a snapshot of the dirty dentries,
