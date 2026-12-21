@@ -1,0 +1,9 @@
+{
+  "number": 12,
+  "trial": "bn-fit-modify__VidtAsZ",
+  "outputs": [
+    "/app/learned_dag.csv",
+    "/app/intervened_dag.csv",
+    "/app/final_bn_sample.csv"
+  ]
+}

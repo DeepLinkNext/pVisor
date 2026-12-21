@@ -1,0 +1,9 @@
+{
+  "number": 11,
+  "trial": "adaptive-rejection-sampler__EMX8c79",
+  "outputs": [
+    "/app/ars.R",
+    "/app/normal_samples.txt",
+    "/app/exponential_samples.txt"
+  ]
+}

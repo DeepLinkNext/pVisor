@@ -1,0 +1,7 @@
+{
+  "number": 74,
+  "trial": "torch-tensor-parallelism__FoxZxFL",
+  "outputs": [
+    "/app/parallel_linear.py"
+  ]
+}

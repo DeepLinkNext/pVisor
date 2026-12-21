@@ -1,0 +1,8 @@
+{
+  "number": 66,
+  "trial": "reshard-c4-data__7KaB7bC",
+  "outputs": [
+    "/app/compress.py",
+    "/app/decompress.py"
+  ]
+}

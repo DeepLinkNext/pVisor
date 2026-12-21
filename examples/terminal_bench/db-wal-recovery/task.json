@@ -1,0 +1,7 @@
+{
+  "number": 26,
+  "trial": "db-wal-recovery__2SZrnrz",
+  "outputs": [
+    "/app/recovered.json"
+  ]
+}

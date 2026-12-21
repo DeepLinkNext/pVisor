@@ -1,0 +1,7 @@
+{
+  "number": 60,
+  "trial": "pytorch-model-recovery__DtBxbS6",
+  "outputs": [
+    "/app/model.pt"
+  ]
+}

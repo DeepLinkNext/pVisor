@@ -1,0 +1,8 @@
+{
+  "number": 68,
+  "trial": "sam-cell-seg__CevuAU8",
+  "outputs": [
+    "/app/convert_masks.py",
+    "/app/verify_conversion.py"
+  ]
+}

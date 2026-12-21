@@ -1,0 +1,7 @@
+{
+  "number": 75,
+  "trial": "train-fasttext__8RdUkEX",
+  "outputs": [
+    "/app/model.bin"
+  ]
+}

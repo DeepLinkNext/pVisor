@@ -1,0 +1,7 @@
+{
+  "number": 16,
+  "trial": "caffe-cifar-10__fSA8tZD",
+  "outputs": [
+    "/app/caffe/training_output.txt"
+  ]
+}
