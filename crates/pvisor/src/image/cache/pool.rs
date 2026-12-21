@@ -74,7 +74,7 @@ pub(crate) fn publish_local_image(
 }
 
 /// Look up an already published reference without resolving the registry.
-/// Only absence is a miss; malformed or corrupt pool metadata remains an error.
+/// Missing or obsolete imports are misses; corrupt pool metadata remains an error.
 pub(crate) fn published_local_image(
     location: &Path,
     reference: &str,

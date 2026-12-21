@@ -589,6 +589,48 @@ fn socket_metadata_reader_authenticates_commit_catalog_and_binary_pages() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+fn legacy_pool_head_is_readable_offline_but_not_reused_for_pull() -> anyhow::Result<()> {
+    use super::super::pool::{publish_local_image, published_local_image};
+
+    let (tmp, _, store, image) = fixture();
+    let pool = tmp.path().join("pool");
+    let reference = "example:test";
+    let (canonical, _) = crate::image::oci::cache_reference(reference)?;
+    let lookup = || published_local_image(&pool, reference, "amd64");
+    let old = publish_local_image(&pool, &store, &image, reference, "amd64")?;
+    assert!(lookup()?.is_some());
+    let path = pool.join(head_key(&canonical, "linux-amd64"));
+    let mut head: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    head.as_object_mut().unwrap().remove("oci_identity");
+    fs::write(&path, serde_json::to_vec(&head)?)?;
+    assert!(lookup()?.is_none());
+    let client = super::super::CacheClient::configured_pool(&pool, true)?;
+    let open = || {
+        client.request(Request::Open {
+            handle: old.clone(),
+            architecture: "amd64".into(),
+        })
+    };
+    open()?;
+    let (_fresh, _, source, imported) = fixture();
+    assert_eq!(image.digest, imported.digest);
+    pvisor_overlay_core::sys::set_xattr(
+        &imported.rootfs.join("small"),
+        std::ffi::OsStr::new(pvisor_overlay_core::OVERRIDE_STAT_XATTR),
+        b"123:456:0100640",
+        0,
+    )?;
+    let new = publish_local_image(&pool, &source, &imported, reference, "amd64")?;
+    assert_ne!(old, new);
+    assert!(
+        matches!(lookup()?, Some(Response::Prepared { image_handle, .. }) if image_handle == new)
+    );
+    open()?;
+    Ok(())
+}
+
 #[test]
 fn immutable_open_survives_head_replacement_and_does_not_resolve_an_oci_tag() {
     let (tmp, cache, store, image) = fixture();

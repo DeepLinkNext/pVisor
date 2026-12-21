@@ -765,6 +765,7 @@ impl ImageStore {
                 &resolved.platform,
                 &resolved.layers,
                 |destination, layers| {
+                    set_image_identity(destination, 0, 0, 0o755)?;
                     apply(0..layers.len(), destination, false, progress)?;
                     reported_prefix = layers.len();
                     prefix_view::index_hardlinks(destination)
@@ -809,6 +810,9 @@ impl ImageStore {
                 .join("rootfs-v3/sha256")
                 .join(format!(".{manifest_hex}.partial-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&partial)?;
+            // OCI layers need not contain a root directory header.
+            #[cfg(target_os = "linux")]
+            set_image_identity(&partial, 0, 0, 0o755)?;
             // A freshly built prefix may prove ineligible for a shared mount.
             // Repeat its extraction into the flat root without reporting its layers twice.
             if let Err(error) = apply(0..reported_prefix, &partial, true, &mut |_| {})
@@ -1382,6 +1386,38 @@ fn audit_oci_entry<R: Read>(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn set_image_identity(path: &Path, uid: u32, gid: u32, mode: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = fs::symlink_metadata(path)?;
+    anyhow::ensure!(metadata.is_dir() || metadata.is_file(), "invalid OCI inode");
+    let logical = (metadata.mode() & libc::S_IFMT) | (mode & 0o7777);
+    // The private backing must be traversable/readable for publication. Never
+    // install image set-ID bits on an inode owned by the extracting account.
+    let backing = (mode & 0o1777) | if metadata.is_dir() { 0o700 } else { 0o400 };
+    fs::set_permissions(path, fs::Permissions::from_mode(backing | 0o200))?;
+    pvisor_overlay_core::sys::set_xattr(
+        path,
+        std::ffi::OsStr::new(pvisor_overlay_core::OVERRIDE_STAT_XATTR),
+        format!("{uid}:{gid}:0{logical:o}").as_bytes(),
+        0,
+    )?;
+    if backing & 0o200 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(backing))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn image_id(field: &[u8], value: std::io::Result<u64>) -> anyhow::Result<u32> {
+    // Some tar producers leave numeric owner fields empty.
+    if field.iter().all(|&b| b == 0 || b == b' ') {
+        return Ok(0);
+    }
+    Ok(u32::try_from(value?)?)
+}
+
 fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
     let mut archive = tar::Archive::new(&mut file);
     let mut unsupported = BTreeMap::new();
@@ -1415,7 +1451,7 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
 
     file.rewind()?;
     let mut archive = tar::Archive::new(file);
-    archive.set_preserve_permissions(true);
+    archive.set_preserve_permissions(!cfg!(target_os = "linux"));
     #[cfg(unix)]
     let mut deferred_directory_modes = BTreeMap::new();
     let mut directory_mtimes = BTreeMap::new();
@@ -1427,19 +1463,12 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
         }
         #[cfg(unix)]
         make_ancestor_directories_writable(rootfs, &relative, &mut deferred_directory_modes)?;
-        // A rootless extractor cannot preserve an OCI entry's uid/gid. On
-        // Linux, retaining setuid/setgid would therefore grant the host
-        // user's identity inside the guest instead of the image owner. pVisor
-        // VM workloads currently start as guest root, so stripping the bits
-        // preserves execution while avoiding that incorrect privilege shift.
-        #[cfg(target_os = "linux")]
-        let sanitized_mode = entry.header().mode()? & !0o6000;
         #[cfg(unix)]
         let directory_mode = if entry.header().entry_type().is_dir() {
             Some({
                 #[cfg(target_os = "linux")]
                 {
-                    sanitized_mode
+                    (entry.header().mode()? & 0o1777) | 0o500
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -1465,11 +1494,14 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
             relative.display()
         );
         #[cfg(target_os = "linux")]
-        if !entry.header().entry_type().is_dir() && !entry.header().entry_type().is_symlink() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                rootfs.join(&relative),
-                fs::Permissions::from_mode(sanitized_mode),
+        if !entry.header().entry_type().is_hard_link() && !entry.header().entry_type().is_symlink()
+        {
+            let header = entry.header();
+            set_image_identity(
+                &rootfs.join(&relative),
+                image_id(&header.as_old().uid, header.uid())?,
+                image_id(&header.as_old().gid, header.gid())?,
+                header.mode()?,
             )?;
         }
         #[cfg(target_os = "macos")]
@@ -1496,6 +1528,7 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
         }
         #[cfg(unix)]
         if let Some(mode) = directory_mode {
+            #[cfg(not(target_os = "linux"))]
             use std::os::unix::fs::PermissionsExt;
             directory_mtimes.insert(
                 relative.clone(),
@@ -1504,6 +1537,7 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
                     .context("OCI directory mtime overflow")?,
             );
             deferred_directory_modes.insert(relative.clone(), mode);
+            #[cfg(not(target_os = "linux"))]
             fs::set_permissions(
                 rootfs.join(&relative),
                 fs::Permissions::from_mode(mode | 0o700),
@@ -1533,6 +1567,13 @@ fn make_ancestor_directories_writable(
         let directory = rootfs.join(&relative_directory);
         let metadata = match fs::symlink_metadata(&directory) {
             Ok(metadata) => metadata,
+            #[cfg(target_os = "linux")]
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&directory)?;
+                set_image_identity(&directory, 0, 0, 0o755)?;
+                continue;
+            }
+            #[cfg(not(target_os = "linux"))]
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
             Err(error) => return Err(error.into()),
         };

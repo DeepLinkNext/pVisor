@@ -232,6 +232,8 @@ struct Identity {
 #[serde(deny_unknown_fields)]
 struct Head {
     format_version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    oci_identity: bool,
     image_key: String,
     platform: String,
     revision: String,
@@ -377,15 +379,16 @@ impl PortableCache {
         architecture: &str,
     ) -> anyhow::Result<Option<Response>> {
         let (canonical, _) = crate::image::oci::cache_reference(image)?;
-        self.observe(&canonical, platform(architecture)?)?
-            .map(|object| {
-                self.prepared_head(decode_head(
-                    &object.bytes,
-                    &image_key(&canonical),
-                    platform(architecture)?,
-                )?)
-            })
-            .transpose()
+        let platform = platform(architecture)?;
+        let Some(object) = self.observe(&canonical, platform)? else {
+            return Ok(None);
+        };
+        let head = decode_head(&object.bytes, &image_key(&canonical), platform)?;
+        // Explicit pulls must re-extract legacy Linux roots even when the OCI
+        // digest matches. Offline opens keep their pinned, immutable revision.
+        let reusable = !cfg!(target_os = "linux") || head.oci_identity;
+        let prepared = self.prepared_head(head)?;
+        Ok(reusable.then_some(prepared))
     }
 
     fn prepared_head(&self, head: Head) -> anyhow::Result<Response> {

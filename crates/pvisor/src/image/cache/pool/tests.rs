@@ -2,6 +2,76 @@ use super::*;
 use pvisor_overlay_core::{OverlayCore, backend};
 use std::{collections::BTreeMap, fs};
 
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::root(0, 0, 0o755, 0o644)]
+#[case::distinct_ids(1234, 5678, 0o2750, 0o4640)]
+#[case::restricted(37, 41, 0o011, 0o000)]
+fn oci_identity_survives_publication_and_projection(
+    #[case] uid: u32,
+    #[case] gid: u32,
+    #[case] directory: u32,
+    #[case] file: u32,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let source = ImageStore::new(Some(tmp.path().join("source")))?;
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let rootfs = source.root.join("rootfs-v3/sha256").join(&digest[7..]);
+    fs::create_dir(&rootfs)?;
+    let layer = tmp.path().join("layer.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&layer)?);
+    for (name, kind, mode) in [
+        ("repo", tar::EntryType::Directory, directory),
+        ("repo/HEAD", tar::EntryType::Regular, file),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_uid(uid.into());
+        header.set_gid(gid.into());
+        header.set_mode(mode);
+        header.set_size(0);
+        tar.append_data(&mut header, name, std::io::empty())?;
+    }
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Link);
+    link.set_mode(0o777);
+    link.set_size(0);
+    tar.append_link(&mut link, "implicit/alias", "repo/HEAD")?;
+    tar.finish()?;
+    crate::image::oci::apply_layer(&layer, "application/vnd.oci.image.layer.v1.tar", &rootfs)?;
+    let image = PreparedImage {
+        rootfs,
+        digest,
+        env: BTreeMap::new(),
+        entrypoint: vec![],
+        cmd: vec![],
+    };
+    let pool = tmp.path().join("pool");
+    let handle = publish_local_image(&pool, &source, &image, "example:identity", "amd64")?;
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir(&scratch)?;
+    let projection = open_local_image(&pool, None, &[], &handle, "amd64", &image.digest, &scratch)?;
+    for root in [image.rootfs.as_path(), projection.root()] {
+        for (name, expected) in [
+            ("repo", (uid, gid, libc::S_IFDIR | directory)),
+            ("repo/HEAD", (uid, gid, libc::S_IFREG | file)),
+            ("implicit", (0, 0, libc::S_IFDIR | 0o755)),
+            ("implicit/alias", (uid, gid, libc::S_IFREG | file)),
+        ] {
+            let path = root.join(name);
+            backend::prepare_metadata(&path)?;
+            let native = fs::symlink_metadata(&path)?;
+            assert_eq!(native.uid(), unsafe { libc::geteuid() });
+            assert_eq!(native.mode() & 0o6000, 0);
+            let guest = pvisor_overlay_core::logical_identity(&path, &native)?;
+            assert_eq!((guest.uid, guest.gid, guest.mode), expected, "{path:?}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn public_export_never_copies_private_predecessor_slots() {
     let tmp = tempfile::tempdir().unwrap();
