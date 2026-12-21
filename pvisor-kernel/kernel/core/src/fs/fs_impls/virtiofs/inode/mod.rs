@@ -55,7 +55,7 @@ use crate::{
             file_system::FileSystem,
             inode::{
                 Extension, FileOps, Inode, LookupObservation, Metadata, RenameMode,
-                RevalidationPolicy, SymbolicLink, read_dir_to_end,
+                RevalidationPolicy, SymbolicLink,
             },
             path::Dentry,
         },
@@ -1205,18 +1205,10 @@ impl FileOps for VirtioFsInode {
             return self.read_pinned_dir(visitor);
         }
         if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
-            let mut pages = 0;
-            read_dir_to_end(|offset| {
-                let advance = self.readdir_at(offset, visitor)?;
-                if advance != 0 {
-                    pages += 1;
-                }
-                Ok((advance, false))
-            })?;
-            if pages == 1 && fs.has_stable_namespace() && fs.image().is_none() {
-                fs.dir_index().note_single_page(self.nodeid());
-            }
-            return Ok(());
+            return self.read_dir_with_index_hint(|offset| {
+                self.readdir_at(offset, visitor)
+                    .map(|advance| (advance, false))
+            });
         }
         self.read_image_dir_to_end(visitor)
     }

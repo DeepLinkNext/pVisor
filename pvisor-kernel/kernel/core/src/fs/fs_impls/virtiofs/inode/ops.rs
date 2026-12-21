@@ -35,7 +35,10 @@ use crate::{
     fs::{
         file::{AccessMode, InodeType, PerOpenFileOps, StatusFlags},
         utils::{DirentRef, DirentVisitor},
-        vfs::inode::{Inode, Metadata, read_dir_to_end},
+        vfs::{
+            file_system::FileSystem,
+            inode::{Inode, Metadata, read_dir_to_end},
+        },
     },
     prelude::*,
     time::clocks::MonotonicCoarseClock,
@@ -657,16 +660,41 @@ impl VirtioFsInode {
         Ok(page)
     }
 
+    // Count only pages that advance the cookie, excluding an empty EOF read.
+    // Publish the hint only after the entire scan has succeeded.
+    pub(super) fn read_dir_with_index_hint(
+        &self,
+        mut read: impl FnMut(usize) -> Result<(usize, bool)>,
+    ) -> Result<()> {
+        let mut pages = 0usize;
+        read_dir_to_end(|offset| {
+            let (advance, complete) = read(offset)?;
+            if advance != 0 {
+                pages += 1;
+            }
+            Ok((advance, complete))
+        })?;
+        let fs = self.fs_ref();
+        if pages == 1 && fs.has_stable_namespace() && fs.image().is_none() {
+            fs.dir_index().note_single_page(self.nodeid());
+        }
+        Ok(())
+    }
+
     // The WAL lower is pinned for the lifetime of the mount. Keep one open
     // snapshot across pages, including the last read that establishes EOF.
     pub(super) fn read_pinned_dir(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
         let fs = self.fs_ref();
         let handle = self.open_directory_for_read()?;
-        let mut plus = fs
-            .session()
-            .negotiated_flags()
-            .contains(FuseInitFlags::DO_READDIRPLUS);
-        read_dir_to_end(|offset| {
+        // When READINDEX is available, let overlay lookups populate reusable
+        // dentries and drive index admission. READDIRPLUS projections alone
+        // would leave no lookup attributes for a resumed, invalidated snapshot.
+        let session = fs.session();
+        let mut plus = session.read_index_scope().is_none()
+            && session
+                .negotiated_flags()
+                .contains(FuseInitFlags::DO_READDIRPLUS);
+        self.read_dir_with_index_hint(|offset| {
             if plus {
                 let req = ReadReq::new(
                     handle.fh(),
@@ -674,8 +702,7 @@ impl VirtioFsInode {
                     MAX_READDIR_BYTES as u32,
                     handle.file_flags(),
                 );
-                match fs
-                    .session()
+                match session
                     .do_fuse_op(self.nodeid(), ReaddirplusOperation::new(req))
                     .map_err(Error::from)
                 {
