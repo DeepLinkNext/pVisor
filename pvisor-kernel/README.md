@@ -1014,6 +1014,15 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+Subtract guest `/proc/stat` samples taken on the same branch. The
+`pvisor_copyup_calls` and `pvisor_copyup_ns` counters cover staging attempts
+including directory promotion. `pvisor_copyup_bytes` counts completed data
+copies.
+`pvisor_wal_sync_calls` includes already acknowledged syncs, while
+`pvisor_wal_sync_requests` counts requests actually submitted to the host.
+`pvisor_wal_sync_ns` sums elapsed time across callers and can overlap
+copy-up time and other callers' waits.
+
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
 same bounded DMA wait as the transfer worker. A fatal signal may have to wait

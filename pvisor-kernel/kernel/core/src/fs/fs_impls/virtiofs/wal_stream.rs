@@ -387,6 +387,7 @@ impl Journal {
     }
 
     pub(super) fn sync(self: &Arc<Self>) -> Result<()> {
+        let _sample = super::super::copy_stats::SYNC.start();
         let mut s = self.stream.lock();
         let end = s.end;
         let inline = s.seal_for_sync();
@@ -631,7 +632,9 @@ impl Journal {
             return_errno!(Errno::EOPNOTSUPP);
             self.stream.lock().published = end;
         }
-        complete(self.session.start_wal_sync(wait)?)
+        let request = self.session.start_wal_sync(wait)?;
+        super::super::copy_stats::REQUESTS.fetch_add(1, Ordering::Relaxed);
+        complete(request)
     }
 
     fn transfer(&self, offset: usize, bytes: &[u8]) -> Result<()> {

@@ -167,6 +167,7 @@ impl OverlayFs {
             (None, None) => {}
         }
 
+        let _sample = crate::fs::fs_impls::copy_stats::COPY.start();
         let source = promoted_object.real_object();
         let staged = promoted_object.stage_in_workdir(name)?;
         // An early `?` here drops the temp unconsumed, so its guard removes it from the workspace.
