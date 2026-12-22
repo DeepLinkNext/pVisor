@@ -323,7 +323,7 @@ Unix virtio-fs 在 VMM attach 构造边界一次读取并验证 Host FS 环境�
 其他 UTF-8 值启用；未设置或非 Unicode 在新 session 关闭，但允许恢复快照的 WB 状态。
 共享 OPEN 的非法设置仍仅在创建 OverlayFS 时拒绝，不影响 passthrough/null FS。
 RNGK 的缓存准入取决于挂载契约和会话，见[目录镜像](#guest-目录镜像)和[数据对象](#independent-immutable-lower-data-objects)。
-Linux 固件的目录名、逻辑目录和逻辑数据实验仍独立解析，默认关闭。
+Linux 固件默认检查逻辑目录和逻辑数据缓存资格；物理目录名与独立物理数据缓存仍默认关闭。
 prepared-copy-up 和 object-read-barriers 仍默认关闭，显式值只接受 `0` 或 `1`。
 `PVISOR_FS_PROFILE` 只控制诊断计数。
 此 profile 不进入公开 API 或快照，也不改变 Windows 独立 FS 的设置读取行为。
@@ -1560,17 +1560,19 @@ guest 物理写入产生 MMIO exit。宿主映射保留 MAP_PRIVATE 的 COW 保�
 Linux 宿主的 Rust native guest 默认对启用 lower 数据缓存的 overlay 逐层检查：
 只有注册了 exact-root 固定版本的内容后端才取得逻辑数据租约。混合层和 live
 journal 不要求目录镜像，首次访问仍由 host OPEN 记录。只有 Linux 固件读取
-`PVISOR_VM_FS_LOGICAL_DATA_CACHE`，默认关闭，显式 `1` 请求逻辑对象实验，
+`PVISOR_VM_FS_LOGICAL_DATA_CACHE`，默认请求，显式 `0` 关闭，
 仍要求既有逻辑目录租约资格、无 journal/host 写缓存、guest 缓存开启及 DAX/guest WB 关闭。
+混合物理 Immutable 层的挂载还需显式开启 `PVISOR_VM_FS_LOWER_DATA_CACHE=1`，以免同时启用物理数据协议。
 复用既有独立lower-data inode协议，但key使用固定layer租约内backend对象ID
 与逻辑长度，不使用占位文件的native身份作为内容证明。OPEN仍做原授权、
 native FD形态核验，READ仍校验源内容；native与逻辑key不共用域，upper不能
 取得lower数据ID。未知backend、direct/write FD、旧peer保留普通路径。
 已协商会话拒绝capture，所有值只接受0/1。
 
-Linux 宿主 RNGK 对显式声明各层的 fresh 镜像视图自动检查逻辑目录资格：
+Linux 宿主 RNGK 和 Linux 固件对显式声明各层的 fresh 镜像视图自动检查逻辑目录资格：
 要求 LinuxComplete、开启 guest 缓存、无 DAX、无写回、无 preimage/apply/baseline。
-Linux 固件需显式设置 `PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=1`。每个物理
+Linux 固件设置 `PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=0` 可同时关闭逻辑目录和依赖它的数据缓存。
+快照会话不启用这两项缓存。每个物理
 Mutable lower 必须持有 exact-root、可信固定 revision 的 backend lease，
 且注册表禁止覆盖该租约的父/子附件。物理 Immutable 的现有资格保持。
 该开关不修改 lower mutability、native 属性/数据缓存或 DAX 资格；启用的
