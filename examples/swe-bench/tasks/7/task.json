@@ -1,6 +1,0 @@
-{
-  "number": 7,
-  "instance": "pylint-dev__pylint-6903",
-  "image": "docker.io/swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-6903@sha256:9c7e997eb1256599688e4c66193f1281e2b8223578cc8064e2936d6f1a30b45f",
-  "replay_sha256": "267d353883267de5d4969e9e09a0e2fe34ac74abaa32ea3eacabe9de7b112a33"
-}

@@ -1,6 +1,0 @@
-{
-  "number": 48,
-  "instance": "django__django-14315",
-  "image": "docker.io/swebench/sweb.eval.x86_64.django_1776_django-14315@sha256:f914cdb3cce55703e51ad3714a4f92f5cf40752174afef9d278dd9317435cf5e",
-  "replay_sha256": "20bf000c3dc50ae58e772fcf82681eb0874b3a03e2cb77e4e25b3381303fd90d"
-}
