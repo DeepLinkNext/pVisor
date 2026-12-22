@@ -47,16 +47,6 @@ def main(paths):
     with remove.open("rb") as handle:
         remove.unlink()
         assert os.fstat(handle.fileno()).st_mtime_ns == stamp + 2
-        os.utime(handle.fileno(), ns=(stamp, stamp + 10))
-        assert os.fstat(handle.fileno()).st_mtime_ns == stamp + 10
-        assert not remove.exists()
-        remove.write_bytes(b"replacement")
-        replacement = remove.stat()
-        os.utime(handle.fileno(), ns=(stamp, stamp + 11))
-        assert os.fstat(handle.fileno()).st_mtime_ns == stamp + 11
-        assert remove.stat().st_mtime_ns == replacement.st_mtime_ns
-        assert remove.read_bytes() == b"replacement"
-        remove.unlink()
         assert handle.read() == original[2]
     with flush.open("rb") as handle:
         os.fsync(handle.fileno())

@@ -121,7 +121,7 @@ impl OverlayInode {
             return Ok(false);
         }
         let _guard = self.lock();
-        if self.upper.get().is_some() {
+        if self.upper.get().is_some() || self.is_name_taken() {
             return Ok(false);
         }
         let slot = if let Some(slot) = self.times.get() {
@@ -132,10 +132,7 @@ impl OverlayInode {
                 return Ok(false);
             }
             let attrs = lower.metadata()?;
-            // An open, unlinked inode has no name to publish or charge.
-            if attrs.nr_hard_links != 1
-                || (!self.is_name_taken() && !fs.dirty_times.pin(self, dentry, attrs.size))
-            {
+            if attrs.nr_hard_links != 1 || !fs.dirty_times.pin(self, dentry, attrs.size) {
                 return Ok(false);
             }
             self.times.call_once(|| {
@@ -190,7 +187,7 @@ impl OverlayInode {
             .get(&self.key_for_times())
             .map(|file| file.dentry.clone());
         if let Some(dentry) = entry {
-            self.flush_times_at(&fs, &dentry, CopyUp::TimestampWriteback)?;
+            self.flush_times_at(&fs, &dentry, CopyUp::Ordinary)?;
         }
         Ok(())
     }

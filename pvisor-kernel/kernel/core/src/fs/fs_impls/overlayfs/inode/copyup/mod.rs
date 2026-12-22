@@ -68,7 +68,7 @@ pub(super) mod workdir;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyUp {
     Ordinary,
-    // The enclosing fsync or syncfs acknowledges both the data and rename.
+    // A merged syncfs will acknowledge the ordered data and rename together.
     TimestampWriteback,
 }
 
@@ -348,21 +348,7 @@ impl OverlayInode {
         source: &RealObject,
         cause: CopyUp,
     ) -> Result<bool> {
-        let private_times = self.private_times();
-        if (cause == CopyUp::TimestampWriteback || private_times.is_some())
-            && temp.inode().fs().is_wal_stage()
-        {
-            crate::fs::fs_impls::virtiofs::stage_copy_up_attributes(
-                temp.inode().as_ref(),
-                source.real_inode().as_ref(),
-            )?;
-            if temp.inode().type_().is_regular_file() {
-                temp.inode()
-                    .resize(temp.dentry(), source.real_inode().size())?;
-            }
-        } else {
-            source.copy_metadata_to(temp.dentry())?;
-        }
+        source.copy_metadata_to(temp.dentry())?;
 
         self.copy_eligible_xattrs(source, temp, false)?;
 
@@ -379,6 +365,7 @@ impl OverlayInode {
             false
         };
 
+        let private_times = self.private_times();
         if let Some(times) = private_times {
             temp.inode().set_times(
                 temp.dentry(),
@@ -391,7 +378,7 @@ impl OverlayInode {
         }
 
         // WAL replay cannot publish the rename ahead of its data frames. Only
-        // timestamp writeback has an enclosing barrier that covers the whole batch.
+        // syncfs writeback has an enclosing barrier that covers the whole batch.
         if temp.inode().type_().is_regular_file()
             && !(cause == CopyUp::TimestampWriteback
                 && private_times.is_some()

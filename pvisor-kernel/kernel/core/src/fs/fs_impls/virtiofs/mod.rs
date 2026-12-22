@@ -14,7 +14,6 @@ mod inode;
 mod open_handle;
 mod pvisor_ioctl;
 mod wal_file;
-pub(super) use wal_file::stage_copy_up_attributes;
 #[allow(dead_code)] // The decoder and producer-only API are exercised by host probes.
 mod wal_namespace;
 #[cfg(target_arch = "x86_64")]
