@@ -109,32 +109,40 @@ impl VirtioFsInode {
         flags: u32,
     ) -> Result<usize> {
         let _inner = self.inner.read();
-        let read_len = writer.avail();
-
-        if read_len == 0 {
-            return Ok(0);
-        }
 
         // FIXME: A direct read must observe writes already staged in the page cache.
         // With the current write-through policy, this usually has no dirty pages to
         // submit, but it is still required for future write-back semantics.
 
         let fs = self.fs_ref();
-        let data_buf = fs.session().alloc_read_buf(read_len)?;
-
-        let copied = fs.session().read(
-            self.nodeid(),
-            ReadReq::new(fh, offset as u64, read_len as u32, flags),
-            data_buf.clone(),
-        )?;
-
-        let mut segment_reader = data_buf.reader()?;
-        segment_reader.limit(copied);
-        segment_reader
-            .read_fallible(writer)
-            .map_err(|(err, _)| Error::from(err))?;
-
-        Ok(copied)
+        let session = fs.session();
+        let limit = session.max_read() as usize;
+        let requested = writer.avail();
+        while writer.avail() != 0 {
+            let done = requested - writer.avail();
+            let len = writer.avail().min(limit);
+            let result = (|| -> Result<usize> {
+                let pos = offset.checked_add(done).ok_or(Errno::EOVERFLOW)?;
+                let buf = session.alloc_read_buf(len)?;
+                let copied = session.read(
+                    self.nodeid(),
+                    ReadReq::new(fh, pos as u64, len as u32, flags),
+                    buf.clone(),
+                )?;
+                let mut reader = buf.reader()?;
+                reader.limit(copied);
+                reader
+                    .read_fallible(writer)
+                    .map_err(|(err, _)| Error::from(err))
+            })();
+            match result {
+                Ok(n) if n == len => continue,
+                Ok(_) => break,
+                Err(_) if writer.avail() != requested => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(requested - writer.avail())
     }
 
     /// Write the caller's exact range unless external VMO users require page writeback.

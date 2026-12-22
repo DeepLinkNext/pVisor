@@ -963,6 +963,14 @@ On host-certified immutable shares (bit 27), read-only buffered handles
 reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
 and mutable shares do not gain this guarantee.
 
+On a pVisor mount, direct reads split the caller's buffer at the server's
+common payload limit and honor a smaller negotiated page limit. A short
+reply ends the read. A fault after a successful copy returns the copied
+prefix. To test these cases in a Linux native guest, run
+`python3 tests/image_read.py /path/to/image-file` with a regular file of
+at least 4 MiB + 17 bytes on the original image layer. Copying the file
+to the writable upper changes the read path.
+
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
 
