@@ -1,0 +1,92 @@
+{
+  "environment": {
+    "cwd": "/testbed",
+    "env": {
+      "LESS": "-R",
+      "PAGER": "cat",
+      "MANPAGER": "cat",
+      "TQDM_DISABLE": "1",
+      "PIP_PROGRESS_BAR": "off"
+    },
+    "image": "docker.io/swebench/sweb.eval.x86_64.astropy_1776_astropy-13236:latest",
+    "timeout": 60,
+    "run_args": [
+      "--rm"
+    ],
+    "executable": "docker",
+    "forward_env": [],
+    "interpreter": [
+      "bash",
+      "-c"
+    ],
+    "pull_timeout": 300,
+    "container_timeout": "2h"
+  },
+  "actions": [
+    {
+      "turn": 2,
+      "id": "call_m05XYWLiuRi4iNNEAkBzMMXx",
+      "command": "ls -la",
+      "exit": 0
+    },
+    {
+      "turn": 4,
+      "id": "call_uBFh1ULp0ISgkRzBVAagSO2N",
+      "command": "grep -R \"NdarrayMixin\" -n astropy || true",
+      "exit": 0
+    },
+    {
+      "turn": 6,
+      "id": "call_DbpH8v53BSqmvdTY1xaJN5UR",
+      "command": "sed -n '1,260p' astropy/table/table.py",
+      "exit": 0
+    },
+    {
+      "turn": 8,
+      "id": "call_V811lZn9YH0byrqCuqvUs5My",
+      "command": "sed -n '260,620p' astropy/table/table.py",
+      "exit": 0
+    },
+    {
+      "turn": 10,
+      "id": "call_OXdaeCk5lwifL2vkJziiRFyA",
+      "command": "sed -n '1200,1260p' astropy/table/table.py",
+      "exit": 0
+    },
+    {
+      "turn": 12,
+      "id": "call_5TBKKfhNbYAsLjBt2LoPRL8l",
+      "command": "git apply -p0 << 'PATCH'\n*** Begin Patch\n*** Update File: astropy/table/table.py\n@@\n-        # Structured ndarray gets viewed as a mixin unless already a valid\n-        # mixin class\n-        if (not isinstance(data, Column) and not data_is_mixin\n-                and isinstance(data, np.ndarray) and len(data.dtype) > 1):\n-            data = data.view(NdarrayMixin)\n-            data_is_mixin = True\n+        # Structured ndarray gets viewed as a mixin unless already a valid\n+        # mixin class.  This legacy behavior will change in a future release\n+        # (5.2): structured numpy.ndarray objects will be added as a Column\n+        # instead of being automatically viewed as an NdarrayMixin.  For\n+        # forward-compatibility, users who want to keep the current behavior\n+        # should explicitly wrap the data in a Column (astropy.table.Column).\n+        if (not isinstance(data, Column) and not data_is_mixin\n+                and isinstance(data, np.ndarray) and len(data.dtype) > 1):\n+            warnings.warn(\n+                \"Adding a structured numpy.ndarray to a Table currently causes\"\n+                \" it to be viewed as an NdarrayMixin. In a future release (5.2)\"\n+                \" structured arrays will instead be added as a Column. To\"\n+                \" retain the current behavior, explicitly wrap the data in\"\n+                \" astropy.table.Column(...).\",\n+                FutureWarning,\n+                stacklevel=3,\n+            )\n+            data = data.view(NdarrayMixin)\n+            data_is_mixin = True\n*** End Patch\nPATCH",
+      "exit": 128
+    },
+    {
+      "turn": 14,
+      "id": "call_F7S35ojNad3zab2TV5xFymMG",
+      "command": "python - << 'PY'\nfrom pathlib import Path\np=Path('astropy/table/table.py')\ns=p.read_text()\nold='''        # Structured ndarray gets viewed as a mixin unless already a valid\n        # mixin class\n        if (not isinstance(data, Column) and not data_is_mixin\n                and isinstance(data, np.ndarray) and len(data.dtype) > 1):\n            data = data.view(NdarrayMixin)\n            data_is_mixin = True\n'''\nnew='''        # Structured ndarray gets viewed as a mixin unless already a valid\n        # mixin class.  This legacy behavior will change in a future release\n        # (5.2): structured numpy.ndarray objects will be added as a Column\n        # instead of being automatically viewed as an NdarrayMixin.  For\n        # forward-compatibility, users who want to keep the current behavior\n        # should explicitly wrap the data in a Column (astropy.table.Column).\n        if (not isinstance(data, Column) and not data_is_mixin\n                and isinstance(data, np.ndarray) and len(data.dtype) > 1):\n            warnings.warn(\n                \"Adding a structured numpy.ndarray to a Table currently causes\"\n                \" it to be viewed as an NdarrayMixin. In a future release (5.2)\"\n                \" structured arrays will instead be added as a Column. To\"\n                \" retain the current behavior, explicitly wrap the data in\"\n                \" astropy.table.Column(...).\",\n                FutureWarning,\n                stacklevel=3,\n            )\n            data = data.view(NdarrayMixin)\n            data_is_mixin = True\n'''\nif old in s:\n    s=s.replace(old,new)\n    p.write_text(s)\n    print('patched')\nelse:\n    print('pattern not found')\nPY",
+      "exit": 0
+    },
+    {
+      "turn": 16,
+      "id": "call_YJzDW32qVlY2QkybqHKnqp9B",
+      "command": "grep -n \"Adding a structured numpy.ndarray\" -n astropy/table/table.py || true",
+      "exit": 0
+    },
+    {
+      "turn": 18,
+      "id": "call_Mo9c7lIjFJQvpi3RoIH4DKDL",
+      "command": "python - << 'PY'\nfrom astropy.table import Table\nimport numpy as np\narr = np.array([(1,'x'),(2,'y')], dtype=[('i','i4'),('s','U1')])\nprint('dtype:', arr.dtype)\n# capture warnings\nimport warnings\nwith warnings.catch_warnings(record=True) as w:\n    warnings.simplefilter('always')\n    t=Table()\n    t['col']=arr\n    print('warnings:', len(w))\n    if w:\n        print(w[0].category, w[0].message)\n    print('col type:', type(t['col']))\n    print('isinstance NdarrayMixin:', hasattr(t['col'],'__array_priority__'))\nPY",
+      "exit": 1
+    },
+    {
+      "turn": 20,
+      "id": "call_5WuP8uts4ijfoTG8iBq2qzBs",
+      "command": "git diff -- astropy/table/table.py > patch.txt || true; echo 'Wrote patch.txt, size:' $(wc -c patch.txt)",
+      "exit": 0
+    }
+  ],
+  "submit": {
+    "turn": 22,
+    "id": "call_YDqFSyGVEf7Ve6GzB9KcYdCN",
+    "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt"
+  }
+}

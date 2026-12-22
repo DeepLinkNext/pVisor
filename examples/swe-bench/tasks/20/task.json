@@ -1,0 +1,6 @@
+{
+  "number": 20,
+  "instance": "scikit-learn__scikit-learn-10908",
+  "image": "docker.io/swebench/sweb.eval.x86_64.scikit-learn_1776_scikit-learn-10908@sha256:f3903e9da732f6d69540bd41a61e13b856d97dd54da060fee9fafab3a3c84116",
+  "replay_sha256": "0b51fecfa3dc5549f96a234251ae9db5330a5ef0b531891dfa334e6ac588f779"
+}

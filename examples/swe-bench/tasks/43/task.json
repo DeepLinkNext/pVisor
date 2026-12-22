@@ -1,0 +1,6 @@
+{
+  "number": 43,
+  "instance": "sphinx-doc__sphinx-9698",
+  "image": "docker.io/swebench/sweb.eval.x86_64.sphinx-doc_1776_sphinx-9698@sha256:1aa4fb3e28fa44b7a619b6edf41ca84b61d80d29baf1d474ef9f5e52e1b2eb25",
+  "replay_sha256": "378782933e0435f5823794b50e7e8ef7e8ed32587afe3ddd0438bdb71e0d24df"
+}
