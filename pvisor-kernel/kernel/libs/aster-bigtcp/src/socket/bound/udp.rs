@@ -8,7 +8,7 @@ use ostd::sync::SpinLock;
 use smoltcp::{
     iface::Context,
     socket::udp::UdpMetadata,
-    wire::{IpEndpoint, IpRepr, UdpRepr},
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpRepr, UdpRepr},
 };
 
 use super::{
@@ -82,13 +82,19 @@ impl<E: Ext> UdpSocketBg<E> {
         true
     }
 
+    pub(crate) fn is_ipv4_wildcard(&self) -> bool {
+        *self.bound.addr() == IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED)
+    }
+
     fn accepts(&self, ip_repr: &IpRepr, udp_repr: &UdpRepr) -> bool {
         // This must be stricter than `RawUdpSocket::accepts` so that `RawUdpSocket::process` is
         // guaranteed to work correctly if this method returns true.
         //
         // `RawUdpSocket::accepts` accepts all incoming broadcast and multicast packets, which is not
         // what we want.
-        ip_repr.dst_addr() == *self.bound.addr() && udp_repr.dst_port == self.bound.port()
+        udp_repr.dst_port == self.bound.port()
+            && (ip_repr.dst_addr() == *self.bound.addr()
+                || (self.is_ipv4_wildcard() && matches!(ip_repr.dst_addr(), IpAddress::Ipv4(_))))
     }
 
     /// Tries to generate an outgoing packet and dispatches the generated packet.
@@ -143,7 +149,11 @@ impl<E: Ext> UdpSocket<E> {
         let socket = {
             let mut socket = new_udp_socket();
 
-            if let Err(err) = socket.bind(local_endpoint) {
+            let listen = IpListenEndpoint {
+                addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
+                port: local_endpoint.port,
+            };
+            if let Err(err) = socket.bind(listen) {
                 return Err((bound, err));
             }
 

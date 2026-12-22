@@ -448,7 +448,7 @@ struct PortTable {
 
 impl PortTable {
     fn overlaps_wildcard(&self, key: PortKey, reuse: bool) -> bool {
-        if key.protocol != PortProtocol::Tcp || key.addr.0.to_ipv4_mapped().is_none() {
+        if key.addr.0.to_ipv4_mapped().is_none() {
             return false;
         }
         let any = PortKey {
