@@ -2220,6 +2220,7 @@ dependencies = [
  "bincode",
  "blake3",
  "chrono",
+ "crossbeam-channel",
  "dirs",
  "flate2",
  "fs2",

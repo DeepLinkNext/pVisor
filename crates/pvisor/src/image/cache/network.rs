@@ -7,6 +7,8 @@ use super::{
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, Write},
@@ -18,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -270,7 +272,7 @@ impl Drop for Permit {
 }
 struct Scheduler {
     active: Arc<AtomicUsize>,
-    tasks: mpsc::SyncSender<Task>,
+    tasks: crossbeam_channel::Sender<Task>,
     metrics: Telemetry,
 }
 impl Scheduler {
@@ -278,18 +280,15 @@ impl Scheduler {
         execute: impl Fn(Request) -> Reply + Send + Sync + 'static,
         metrics: Telemetry,
     ) -> Self {
-        let (tasks, receive) = mpsc::sync_channel::<Task>(QUEUE_LIMIT);
-        let receive = Arc::new(Mutex::new(receive));
+        let (tasks, receive) = crossbeam_channel::bounded::<Task>(QUEUE_LIMIT);
         let execute = Arc::new(execute);
         for _ in 0..WORKERS {
             let receive = receive.clone();
             let execute = execute.clone();
             let metrics = metrics.clone();
             std::thread::spawn(move || {
-                loop {
-                    let Ok(task) = receive.lock().unwrap().recv() else {
-                        break;
-                    };
+                let mut next = None;
+                while let Some(task) = next.take().or_else(|| receive.recv().ok()) {
                     count(&metrics, 14, u64::MAX);
                     count(&metrics, 13, 1);
                     if let Some(start) = task.queued {
@@ -297,7 +296,9 @@ impl Scheduler {
                     }
                     let result = execute(task.request);
                     count(&metrics, 13, u64::MAX);
-                    // A single response slot: delivery never waits for guest I/O.
+                    // Free a full queue slot before the client can reuse its connection.
+                    // Never wait for new work while holding a completed reply.
+                    next = receive.try_recv().ok();
                     let _ = task.reply.try_send(result);
                 }
             });
@@ -347,7 +348,7 @@ fn busy() -> Reply {
 }
 fn persistent_connection(
     mut socket: UnixStream,
-    tasks: &mpsc::SyncSender<Task>,
+    tasks: &crossbeam_channel::Sender<Task>,
     metrics: &Telemetry,
 ) -> anyhow::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
