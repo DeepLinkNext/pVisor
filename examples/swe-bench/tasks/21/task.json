@@ -1,0 +1,6 @@
+{
+  "number": 21,
+  "instance": "matplotlib__matplotlib-25775",
+  "image": "docker.io/swebench/sweb.eval.x86_64.matplotlib_1776_matplotlib-25775@sha256:0e72108fafecbb2cdc5c8d17ce24327e5aeff3033c81625dde59ca5d2d42b573",
+  "replay_sha256": "f4dfd4ada65ff28812110ecbe2e4c7582087f0d07984ceb61d4d298432c8999b"
+}

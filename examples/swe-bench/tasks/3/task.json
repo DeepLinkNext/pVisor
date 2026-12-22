@@ -1,0 +1,6 @@
+{
+  "number": 3,
+  "instance": "astropy__astropy-7671",
+  "image": "docker.io/swebench/sweb.eval.x86_64.astropy_1776_astropy-7671@sha256:e4a644271876ead58b4e1cd05780e0ddb17ca421bf7b2f6f5dca9269d574e201",
+  "replay_sha256": "f7ad2ae53af0275e219b7f971f38f5507d6bf518503c177b0dd2948622dcf253"
+}

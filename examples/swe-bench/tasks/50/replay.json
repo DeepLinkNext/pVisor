@@ -1,0 +1,152 @@
+{
+  "environment": {
+    "cwd": "/testbed",
+    "env": {
+      "LESS": "-R",
+      "PAGER": "cat",
+      "MANPAGER": "cat",
+      "TQDM_DISABLE": "1",
+      "PIP_PROGRESS_BAR": "off"
+    },
+    "image": "docker.io/swebench/sweb.eval.x86_64.pydata_1776_xarray-4687:latest",
+    "timeout": 60,
+    "run_args": [
+      "--rm"
+    ],
+    "executable": "docker",
+    "forward_env": [],
+    "interpreter": [
+      "bash",
+      "-c"
+    ],
+    "pull_timeout": 300,
+    "container_timeout": "2h"
+  },
+  "actions": [
+    {
+      "turn": 2,
+      "id": "call_8W2eGm6blxBqebwoq4hK2exn",
+      "command": "ls -la",
+      "exit": 0
+    },
+    {
+      "turn": 4,
+      "id": "call_pipwpM1n2xHQThoM6UVbQsPv",
+      "command": "grep -R \"def where\" -n xarray | head",
+      "exit": 0
+    },
+    {
+      "turn": 6,
+      "id": "call_xCj2dLbaIibPtB3iiu7avfRK",
+      "command": "sed -n '1,260p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 8,
+      "id": "call_X34JsMwxjeiCm3mXgywUuasR",
+      "command": "sed -n '260,560p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 10,
+      "id": "call_ZPXutOGmHtBpfX1vS8lx2swS",
+      "command": "sed -n '1,380p' xarray/core/duck_array_ops.py",
+      "exit": 0
+    },
+    {
+      "turn": 12,
+      "id": "call_wvm3o3XGCzXeWGQW7CNvkrd6",
+      "command": "sed -n '1700,1760p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 14,
+      "id": "call_xcZAXsfQ367VP7yOyBwUcm5t",
+      "command": "sed -n '1760,1960p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 16,
+      "id": "call_lLrmiDguP82p8QxjTuo9Ft6s",
+      "command": "grep -n \"def apply_ufunc\" -n xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 18,
+      "id": "call_o1cNDeleXsLo017Glu6qmKC3",
+      "command": "sed -n '760,980p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 20,
+      "id": "call_cZ9ep5SsD0NaDqrg6h5yq2pW",
+      "command": "sed -n '980,1400p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 22,
+      "id": "call_1C3WSemeP42s6Z15eTzDyLWo",
+      "command": "grep -n \"_get_keep_attrs\" -n xarray | sed -n '1,120p'",
+      "exit": 0
+    },
+    {
+      "turn": 24,
+      "id": "call_024tKAOzAPNBKKZZ9V3v54bg",
+      "command": "grep -R \"_get_keep_attrs\" -n . | sed -n '1,120p'",
+      "exit": 0
+    },
+    {
+      "turn": 26,
+      "id": "call_aLMeQAoFNnNgwL1vOJk6ncqv",
+      "command": "sed -n '104,140p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 28,
+      "id": "call_B38b99eSR0vuFygVgk25SCEu",
+      "command": "sed -n '1080,1140p' xarray/core/computation.py",
+      "exit": 0
+    },
+    {
+      "turn": 30,
+      "id": "call_R4WSZbHWVRotaeDAGBiPdYc0",
+      "command": "git apply -p0 << 'PATCH'\n*** Begin Patch\n*** Update File: xarray/core/computation.py\n@@\n-    return apply_ufunc(\n-        duck_array_ops.where,\n-        cond,\n-        x,\n-        y,\n-        join=\"exact\",\n-        dataset_join=\"exact\",\n-        dask=\"allowed\",\n-    )\n+    return apply_ufunc(\n+        duck_array_ops.where,\n+        cond,\n+        x,\n+        y,\n+        join=\"exact\",\n+        dataset_join=\"exact\",\n+        dask=\"allowed\",\n+        keep_attrs=_get_keep_attrs(default=True),\n+    )\n*** End Patch\nPATCH",
+      "exit": 128
+    },
+    {
+      "turn": 32,
+      "id": "call_Fbngbj8hfqu1axfui3dE4rXs",
+      "command": "python - << 'PY'\nfrom pathlib import Path\np=Path('xarray/core/computation.py')\ns=p.read_text()\nold='''    return apply_ufunc(\n        duck_array_ops.where,\n        cond,\n        x,\n        y,\n        join=\"exact\",\n        dataset_join=\"exact\",\n        dask=\"allowed\",\n    )\n'''\nnew='''    return apply_ufunc(\n        duck_array_ops.where,\n        cond,\n        x,\n        y,\n        join=\"exact\",\n        dataset_join=\"exact\",\n        dask=\"allowed\",\n        keep_attrs=_get_keep_attrs(default=True),\n    )\n'''\nif old in s:\n    s=s.replace(old,new)\n    p.write_text(s)\n    print('patched')\nelse:\n    print('pattern not found')\nPY",
+      "exit": 0
+    },
+    {
+      "turn": 34,
+      "id": "call_3aqGDgMRJOmsBhHpEs4OhRJb",
+      "command": "git add -A && git status --porcelain; git diff --staged -- xarray/core/computation.py | sed -n '1,200p'",
+      "exit": 0
+    },
+    {
+      "turn": 36,
+      "id": "call_D3StvTkDSe6HnrlRHv9G3Cht",
+      "command": "python - << 'PY'\nimport xarray as xr\nimport numpy as np\nfrom importlib import reload\nreload(xr.core.computation)\n# Re-import where\nfrom xarray.core.computation import where\n\ndata = xr.DataArray(np.ones([2,2], dtype=np.int8))\ndata.attrs['a']='foo'\nres = where(data==1,5,0)\nprint('attrs on res:', res.attrs)\nprint('dtype res:', res.dtype, 'dtype orig:', data.dtype)\nPY",
+      "exit": 1
+    },
+    {
+      "turn": 38,
+      "id": "call_6mMjsBRE4Mjw9mt4o7XXYMXq",
+      "command": "git diff -- xarray/core/computation.py > patch.txt && sed -n '1,200p' patch.txt",
+      "exit": 0
+    },
+    {
+      "turn": 40,
+      "id": "call_BT6CI99AJi0v3WsbXy2U0q4G",
+      "command": "git diff HEAD -- xarray/core/computation.py > patch.txt && sed -n '1,200p' patch.txt",
+      "exit": 0
+    }
+  ],
+  "submit": {
+    "turn": 42,
+    "id": "call_vLoz3VaHUoDCoOEZiJIJeJsH",
+    "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt"
+  }
+}

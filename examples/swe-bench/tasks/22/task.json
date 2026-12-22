@@ -1,0 +1,6 @@
+{
+  "number": 22,
+  "instance": "psf__requests-2931",
+  "image": "docker.io/swebench/sweb.eval.x86_64.psf_1776_requests-2931@sha256:852d3d1ddb3c859675e5bb7d9269cb27c1bf8a6e95965108ad8a38b3495fc1d0",
+  "replay_sha256": "8ab9f8c748a5fae785d67ad4d18d8203568c176950bc609490cd16eee800451a"
+}

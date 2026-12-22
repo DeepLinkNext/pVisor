@@ -1,0 +1,56 @@
+{
+  "environment": {
+    "cwd": "/testbed",
+    "env": {
+      "LESS": "-R",
+      "PAGER": "cat",
+      "MANPAGER": "cat",
+      "TQDM_DISABLE": "1",
+      "PIP_PROGRESS_BAR": "off"
+    },
+    "image": "docker.io/swebench/sweb.eval.x86_64.pytest-dev_1776_pytest-7982:latest",
+    "timeout": 60,
+    "run_args": [
+      "--rm"
+    ],
+    "executable": "docker",
+    "forward_env": [],
+    "interpreter": [
+      "bash",
+      "-c"
+    ],
+    "pull_timeout": 300,
+    "container_timeout": "2h"
+  },
+  "actions": [
+    {
+      "turn": 2,
+      "id": "toolu_01NEPkwf1TYN5BNt1LQcVL1t",
+      "command": "cd /testbed && grep -rn \"follow_symlinks\" src/",
+      "exit": 0
+    },
+    {
+      "turn": 4,
+      "id": "toolu_01HqYLRmYkNXdNimwey72xpU",
+      "command": "cd /testbed && sed -n '555,570p' src/_pytest/pathlib.py",
+      "exit": 0
+    },
+    {
+      "turn": 6,
+      "id": "toolu_01DaQo9U36oxuxEmDxu4dM8T",
+      "command": "cd /testbed && sed -i 's/entry.is_dir(follow_symlinks=False)/entry.is_dir()/' src/_pytest/pathlib.py",
+      "exit": 0
+    },
+    {
+      "turn": 8,
+      "id": "toolu_017gZUWbHej22khfuXN5PcRV",
+      "command": "cd /testbed && git diff -- src/_pytest/pathlib.py > patch.txt && cat patch.txt",
+      "exit": 0
+    }
+  ],
+  "submit": {
+    "turn": 10,
+    "id": "toolu_01ChW5C2yf82YXMgicbwUrTY",
+    "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt"
+  }
+}
