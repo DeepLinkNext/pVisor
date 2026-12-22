@@ -1358,6 +1358,12 @@ See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-
 
 ### KVM metadata acceptance
 
+For the OverlayFS `listxattr` fragmentation regression, run
+`PVISOR_GUEST_KERNEL=rust-native target/debug/pvisor run --rm --network none --cpus 1 --memory 512m -v "$PWD/pvisor-kernel/tests:/probes:ro" --entrypoint python3 "$image" /probes/copy_xattr.py`
+with a local Python 3 image and space for 3 GiB of guest writes. Expect
+`COPY_XATTR_OK` and exit 0. Listing names probes the backing inode before
+reserving storage, including when the filesystem does not support xattrs.
+
 On Linux x86_64/KVM, validate `newfstatat` against host mutations with inline
 metadata negotiated and with an emulated worker-only device. This probe
 disables handoff to isolate inline dispatch. Build the fixture runners
