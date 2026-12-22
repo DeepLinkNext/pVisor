@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import sys
@@ -123,27 +124,35 @@ class ReplayTests(unittest.TestCase):
     def test_solution_outputs_are_not_required_from_the_original_trace(self):
         task = run.TASKS / "7"
         original, _, _ = run.inputs(task)
-        solution, _, _ = run.inputs(task, solution=True)
         self.assertEqual(original["outputs"], ["/app/pyknotid/pyknotid/make/torus.py"])
-        self.assertEqual(solution["outputs"], original["outputs"] + ["/app/pyknotid-result.json"])
+        self.assertFalse(any(k.startswith("solution_") for k in original))
+
+    def test_cython_replays_stage_the_checked_build_script(self):
+        task = run.TASKS / "7"
+        script = "build-pyknotid.sh"
+        for trial in run.trials(task):
+            with self.subTest(trial=trial), tempfile.TemporaryDirectory() as tmp:
+                config, spec, calls = run.inputs(task, trial=trial)
+                keys = [call["arguments"].get("keystrokes", "") for call in calls]
+                self.assertEqual(sum(f"bash /inputs/{script}" in k for k in keys), 1)
+                self.assertNotIn("__EOF>", "".join(keys))
+                staged = run.stage(task, config, spec, Path(tmp) / "inputs")
+                self.assertEqual(staged[script], config["shared_inputs"][script])
+                self.assertNotIn("solution.sh", staged)
+                config["shared_inputs"][script] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "changed input"):
+                    run.stage(task, config, spec, Path(tmp) / "bad")
 
     def test_bn_verification_dependencies_do_not_change_replay(self):
         task = run.TASKS / "12"
         original, spec, calls = run.inputs(task)
-        solution, solution_spec, _ = run.inputs(task, solution=True)
         self.assertEqual(len(calls), 323)
-        self.assertEqual(original["outputs"], solution["outputs"])
-        self.assertEqual(spec["image"], solution_spec["image"])
-        baseline = run.image_recipe(task, spec, solution=False)
-        self.assertNotIn("python3-pandas", baseline)
-        self.assertEqual(
-            run.image_recipe(task, solution_spec, solution=True),
-            baseline + "\n" + (task / "solution.Dockerfile").read_text(),
-        )
+        baseline = run.image_recipe(task, spec)
+        self.assertIn("python3-pandas", baseline)
+        self.assertNotIn("python3-pytest", baseline)
         with tempfile.TemporaryDirectory() as tmp:
-            staged = run.stage(task, solution, solution_spec, Path(tmp) / "inputs", True)
-            self.assertEqual(staged["test_outputs.py"], solution["solution_verifier_sha256"])
-            self.assertEqual(set(staged), {"solution.sh", "test_outputs.py"})
+            staged = run.stage(task, original, spec, Path(tmp) / "inputs")
+            self.assertEqual(set(staged), {"guest-replay.sh", "replay.py", "trajectory.json"})
 
     def test_cancellation_verifier_uses_the_recorded_candidate(self):
         task = run.TASKS / "2"
@@ -153,52 +162,77 @@ class ReplayTests(unittest.TestCase):
             calls[2]["arguments"]["keystrokes"], f"cat > run.py << 'EOF'\n{source}EOF\n"
         )
 
-    def test_solution_staging_checks_all_auxiliary_inputs(self):
+    def test_all_former_solutions_stage_only_replay_inputs(self):
         for script in run.TASKS.glob("*/solution.sh"):
             with self.subTest(task=script.parent.name), tempfile.TemporaryDirectory() as tmp:
-                config, spec, _ = run.inputs(script.parent, solution=True)
-                staged = run.stage(script.parent, config, spec, Path(tmp) / "inputs", True)
-                self.assertEqual(
-                    staged,
-                    {
-                        "solution.sh": run.sha(script),
-                        "test_outputs.py": config["solution_verifier_sha256"],
-                        **config.get("solution_inputs", {}),
-                    },
-                )
-        task = run.TASKS / "4"
-        config, spec, _ = run.inputs(task, solution=True)
-        config["solution_inputs"]["gen_large_csv.py"] = "0" * 64
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            self.assertRaisesRegex(ValueError, "changed input"),
-        ):
-            run.stage(task, config, spec, Path(tmp) / "inputs", True)
+                config, spec, calls = run.inputs(script.parent)
+                self.assertTrue(calls)
+                staged = run.stage(script.parent, config, spec, Path(tmp) / "inputs")
+                self.assertEqual(staged["trajectory.json"], spec["sha256"])
+                self.assertNotIn("solution.sh", staged)
+                self.assertNotIn("test_outputs.py", staged)
+                self.assertNotIn("verifier.py.txt", staged)
 
-    def test_solution_runs_offline_and_requires_success_and_artifacts(self):
+    def test_repaired_command_boundaries(self):
+        def keys(number, trial):
+            _, _, calls = run.inputs(run.TASKS / str(number), trial=trial)
+            return {c["tool_call_id"]: c["arguments"].get("keystrokes") for c in calls}
+
+        merge = keys(3, "multi-source-data-merger__WF9KSVw")
+        for call in ("call_4_4", "call_5_6"):
+            self.assertTrue(merge[call].startswith("od -An -tx1"))
+        self.assertTrue(merge["call_5_16"].endswith("\nPY\n"))
+        cobol = keys(19, "cobol-modernization__EKj8wrJ")
+        self.assertTrue(cobol["call_20_2"].endswith("\nEOF\n"))
+        edit = keys(4, "large-scale-text-editing__5Zcr5GZ")
+        self.assertTrue(edit["call_6_7"].startswith('echo "'))
+        bn = keys(12, "bn-fit-modify__VidtAsZ")
+        for call, delimiter in (("call_48_2", "EOF"), ("call_50_2", "PY")):
+            body = bn[call].splitlines()
+            self.assertEqual(body[-1], delimiter)
+            ast.parse("\n".join(body[1:-1]))
+
+    def test_trial_selection_is_scoped_and_safety_skips_apply_to_run_sh(self):
+        for number, args in (
+            (3, ["--trial", "regex-log__YjNkvGj"]),
+            (3, ["--trial", "multi-source-data-merger__WF9KSVw", "--all-trajectories"]),
+            (7, ["--solution"]),
+            (10, []),
+            (75, ["--all-trajectories"]),
+        ):
+            with (
+                self.subTest(number=number, args=args),
+                patch.object(sys, "argv", ["run.py", str(run.TASKS / str(number)), "all", *args]),
+                patch.object(sys, "stderr"),
+                self.assertRaises(SystemExit) as exc,
+            ):
+                run.main()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_regex_replays_offline_without_grading_or_solution(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "tasks" / "7"
-            task.mkdir(parents=True)
+            import shutil
+
+            task = Path(tmp).resolve() / "tasks" / "1"
+            shutil.copytree(run.TASKS / "1", task, ignore=shutil.ignore_patterns(".work"))
             (task / "solution.sh").write_text("exit 0\n")
-            config = dict(number=7, trial="fixture", outputs=["/target"], solution_timeout=1200)
-            run.save(task / "task.json", config)
-            source = run.fixtures(task, config) / "verifier.py.txt"
-            source.parent.mkdir(parents=True)
-            source.write_text("def test_output(): pass\n")
-            verifier = run.sha(source)
-            config["solution_verifier_sha256"] = verifier
-            spec = dict(cpus="1", memory="2GiB")
+            (task / "trajectories/verifier.py.txt").unlink()
+            _, _, calls = run.inputs(task)
 
             def command(argv, log, timeout):
                 if argv[1] != "run":
                     return 0
-                self.assertEqual(argv[-1], "/inputs/solution.sh")
-                self.assertEqual(timeout, 1200)
+                self.assertIn("/inputs/guest-replay.sh", argv)
+                self.assertIn("--calls-only", argv)
+                self.assertNotIn("/inputs/solution.sh", argv)
                 self.assertEqual(argv[argv.index("--network") + 1], "none")
                 return int(log.parent.name == "linux-fw")
 
             def copy_file(exe, name, remote, local):
-                self.assertEqual(remote, "/target")
+                if remote == "/tmp/replay.json":
+                    run.save(local, {"calls": [dict(c, terminal="done") for c in calls]})
+                    return
+                self.assertEqual(remote, "/app/regex.txt")
                 if local.parent.name == "rngk":
                     raise FileNotFoundError(remote)
                 local.write_text("output")
@@ -206,8 +240,7 @@ class ReplayTests(unittest.TestCase):
             state = json.dumps([{"State": {"Status": "exited", "ExitCode": 0}}])
             with (
                 patch.dict(os.environ, PVISOR_BIN=sys.executable),
-                patch.object(sys, "argv", ["run.py", str(task), "all", "--solution"]),
-                patch.object(run, "inputs", return_value=(config, spec, [])),
+                patch.object(sys, "argv", ["run.py", str(task), "all"]),
                 patch.object(run.shutil, "disk_usage", return_value=SimpleNamespace(free=2**35)),
                 patch.object(run, "prepare", return_value="manifest"),
                 patch.object(run, "command", command),
@@ -217,14 +250,15 @@ class ReplayTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as exc:
                     run.main()
             self.assertEqual(exc.exception.code, 1)
-            self.assertIsNone(status.latest(task))
-            (path,) = task.glob(".work/solution-*/summary.json")
+            (path,) = task.glob(".work/run-*/summary.json")
             summary = json.loads(path.read_text())
             self.assertEqual(
-                summary["inputs"],
-                {"solution.sh": run.sha(task / "solution.sh"), "test_outputs.py": verifier},
+                set(summary["inputs"]),
+                {"guest-replay.sh", "replay.py", "trajectory.json"},
             )
-            self.assertEqual([r["complete"] for r in summary["runs"]], [True, False, False])
+            self.assertEqual([r["complete"] for r in summary["runs"]], [True, False, True])
+            self.assertIn("/app/regex.txt", summary["runs"][2]["copy_errors"])
+            self.assertIn("unverified", summary["runs"][2]["comparison"])
 
     def test_all_trajectories_default_first_isolated_and_not_in_single_report(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -275,7 +309,7 @@ class ReplayTests(unittest.TestCase):
             for trial in run.trials(task):
                 config, spec, calls = run.inputs(task, trial=trial)
                 workspace = Path(tmp) / trial
-                files = run.stage(task, config, spec, workspace, False)
+                files = run.stage(task, config, spec, workspace)
                 checked = trial == "fix-git__Cfsbvzb"
                 self.assertEqual("checked-replay.sh" in files, checked)
                 self.assertEqual("/tmp/merge.txt" in config["outputs"], checked)
@@ -394,7 +428,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertNotIn("dispatch_only", result)
             for result in diagnostic["runs"]:
                 self.assertTrue(result["complete"])
-                self.assertIsNone(result["reward"])
+                self.assertNotIn("reward", result)
                 if result["backend"] != "docker":
                     self.assertEqual(result["comparison"], "files match")
                 self.assertEqual(result["shell_checkpoints"], 2)
@@ -445,11 +479,16 @@ class ReplayTests(unittest.TestCase):
             "terminal": {"linux-fw": "equivalent", "rngk": "different"},
             "checkpoints": {"linux-fw": "exact", "rngk": "exact"},
         }
-        result = dict(consistent=False, warnings=[], official="not evaluated", checks=checks)
+        result = dict(
+            consistent=False,
+            warnings=[],
+            vs_docker=dict.fromkeys(run.BACKENDS[1:], "different"),
+            checks=checks,
+        )
         with patch.object(round_report, "verify", return_value=result):
             self.assertEqual(
                 round_report.verdict(None, {}, runs),
-                ("需排查", ("不同", "一致"), ("等价", "不同"), "一致 / 一致", "未评分"),
+                ("需排查", ("不同", "一致"), ("等价", "不同"), "一致 / 一致", "不同 / 不同"),
             )
             checks["/tmp/merge.txt"] = {"linux-fw": "exact", "rngk": "different"}
             for record in runs.values():
@@ -511,6 +550,61 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("待完成 0/3", text)
             self.assertTrue(text.endswith("original\n"))
 
+    def test_multi_report_keeps_batches_and_probe_separate(self):
+        import round_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for n, trials in [(1, ["a", "b"]), (13, ["probe"]), (10, ["excluded"])]:
+                task = root / str(n)
+                (task / "trajectories").mkdir(parents=True)
+                config = dict(number=n, trial=trials[0], outputs=["/out"])
+                if n == 13:
+                    config["image_trial"] = "image"
+                run.save(task / "task.json", config)
+                run.save(task / "trajectories/manifest.json", dict.fromkeys(trials, {}))
+
+            def record(n, name, trial, stamp, binary="sha", tag="new", selection="all"):
+                path = root / str(n) / ".work" / name / "summary.json"
+                path.parent.mkdir(parents=True)
+                run.save(
+                    path,
+                    dict(
+                        number=n,
+                        trial=trial,
+                        mode="default",
+                        selection=selection,
+                        binary_sha256=binary,
+                        round=tag,
+                        runs=[],
+                        error="pull failed",
+                    ),
+                )
+                os.utime(path, (stamp, stamp))
+                return path
+
+            record(1, "batch-old/b", "b", 1)
+            record(1, "batch-current/a", "a", 2)
+            record(1, "batch-other/b", "b", 3, tag="other")
+            record(1, "batch-single/a", "a", 4, selection="docker")
+            record(1, "run-unrelated", "a", 5)
+            record(13, "run-probe", "probe", 6)
+            text = round_report.render_round(root, "new", multi=True)
+            self.assertIn("**0/2** 条轨迹", text)
+            self.assertIn("`batch-current`", text)
+            self.assertIn("探针：准备异常", text)
+            for excluded in (
+                "excluded",
+                "batch-old",
+                "batch-other",
+                "batch-single",
+                "run-unrelated",
+            ):
+                self.assertNotIn(excluded, text)
+            record(1, "batch-current/b", "b", 7, binary="other")
+            with self.assertRaisesRegex(ValueError, "mixed binaries"):
+                round_report.render_round(root, "new", multi=True)
+
     def test_round_counts_only_latest_attempt_per_task_across_modes(self):
         import round_report
 
@@ -538,7 +632,8 @@ class ReplayTests(unittest.TestCase):
                 )
                 os.utime(path, (stamp, stamp))
             text = round_report.render_round(root, "new")
-            self.assertEqual(text.count("| 2 | `example`"), 1)
+            self.assertEqual(text.count("| 2 | `example__abc`"), 1)
+            self.assertNotIn("官方", text)
             self.assertIn("| 回放 | 准备异常 |", text)
             self.assertIn("本轮共 **1** 题，**0** 题三端执行完整", text)
 
@@ -557,9 +652,8 @@ class ReplayTests(unittest.TestCase):
                     "image",
                     Path(tmp),
                     Path(tmp),
-                    dict(trial="fixture", outputs=[], cpus="1", memory="2GiB"),
+                    dict(trial="fixture", outputs=[], cpus="1", memory="2GiB", wait=0),
                     [],
-                    solution=True,
                 )
             launch, cleanup = command.call_args_list
             self.assertEqual(cleanup.args[0], ["docker", "rm", "-f", launch.args[0][3]])

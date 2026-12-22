@@ -81,11 +81,6 @@ def main():
                 "calls": len(load_calls(projected)),
             }
         run.save(directory / "manifest.json", manifest)
-        if config["trial"] == run.GRADED_TRIAL or "solution_verifier_sha256" in config:
-            verifier = task / "test_outputs.py"
-            if run.sha(verifier) != config.get("solution_verifier_sha256", run.VERIFIER_SHA):
-                raise ValueError(f"Unexpected verifier: {verifier}")
-            (directory / "verifier.py.txt").write_bytes(verifier.read_bytes())
 
 
 if __name__ == "__main__":

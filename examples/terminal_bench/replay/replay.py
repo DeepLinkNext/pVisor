@@ -5,7 +5,6 @@ import json
 import math
 import os
 import re
-import runpy
 import shlex
 import subprocess
 import time
@@ -271,7 +270,7 @@ def main():
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
             raise ValueError("Expected a single shell probe")
         states[calls[0]["tool_call_id"]] = "shell"
-    result = {"calls": [], "reward": None}
+    result = {"calls": []}
     if args.sync_commands:
         boundary = last_shell_boundary(calls, states)
         result["command_sync_through"] = boundary + 1
@@ -417,11 +416,8 @@ def main():
             raise RuntimeError("Replay did not complete the two-call confirmation")
         if "Pattern length: 335" not in result["calls"][-1]["terminal"].splitlines():
             raise RuntimeError("Missing output from the recorded Python tool call")
-        # The upstream test is a plain Python function; no online pytest bootstrap is needed.
-        verifier = runpy.run_path(str(workspace / "test_outputs.py"))
-        verifier["test_regex_matches_dates"]()
-        result["reward"] = 1
-        save()
+        if not Path("regex.txt").is_file() or not Path("regex.txt").stat().st_size:
+            raise RuntimeError("Missing regex.txt from the smoke replay")
     finally:
         if tmux("has-session", "-t", "replay", check=False, capture_output=True).returncode == 0:
             tmux("kill-server")

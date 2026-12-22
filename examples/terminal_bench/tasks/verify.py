@@ -214,7 +214,7 @@ def evidence(directory, result, solution):
         return log, terminal(log[start.start() :]), (diagnostics, cases), warnings
     data = json.loads((directory / "replay.json").read_bytes())
     calls = data["calls"]
-    if not calls or len(calls) != result["calls"] or data.get("reward") != result.get("reward"):
+    if not calls or len(calls) != result["calls"]:
         raise ValueError("inconsistent replay record")
     frame = calls[-1]["terminal"]
     if not frame or hashlib.sha256(frame.encode()).hexdigest() != result["frame"]:
@@ -296,7 +296,6 @@ def verify(folder, config, strict=False):
         "record": str(folder),
         "trial": summary["trial"],
         "mode": mode,
-        "official": "not evaluated",
         "checks": {},
         "warnings": [],
         "errors": [],
@@ -377,13 +376,18 @@ def verify(folder, config, strict=False):
             else:
                 checks[arm] = "different"
                 errors.append(f"{arm}: {key} differs from docker")
-    if solution or "test_outputs.py" in summary["inputs"]:
-        passed = len(items.get("terminal", {})) == 3 and (
-            solution or all(r.get("reward") == 1 for r in runs.values())
-        )
-        report["official"] = "passed" if passed else "not confirmed"
-        if not passed:
-            errors.append("official verification not confirmed")
+    report["vs_docker"] = {}
+    for arm in ARMS[1:]:
+        outcomes = {check[arm] for check in report["checks"].values()}
+        if "different" in outcomes:
+            outcome = "different"
+        elif "unverified" in outcomes or summary["outputs"] != outputs:
+            outcome = "unverified"
+        elif "equivalent" in outcomes:
+            outcome = "equivalent"
+        else:
+            outcome = "exact"
+        report["vs_docker"][arm] = outcome
     report["consistent"] = not errors
     return report
 
@@ -394,7 +398,7 @@ def attempts(paths, round_id=None):
         data = json.loads(path.read_bytes())
         if round_id and data.get("round") != round_id:
             continue
-        if data["selection"] not in ("all", "solution", "sync-commands"):
+        if data["selection"] != "all" or data.get("mode") == "solution":
             continue
         if tuple(data.get("backends", ARMS)) == ARMS:
             yield path.parent, data

@@ -234,7 +234,7 @@
           "tool_call_id": "call_4_4",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "cat /app/merged_users.parquet | head\n",
+            "keystrokes": "od -An -tx1 -N 160 /app/merged_users.parquet\n",
             "duration": 0.1
           }
         }
@@ -288,7 +288,7 @@
           "tool_call_id": "call_5_6",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "head -20 /app/merged_users.parquet | head -10\n",
+            "keystrokes": "od -An -tx1 -N 160 /app/merged_users.parquet\n",
             "duration": 0.1
           }
         },
@@ -368,7 +368,7 @@
           "tool_call_id": "call_5_16",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Check that the conflict report matches the merging logic\npython3 -c \"import json; import pandas as pd\nwith open('/app/conflicts.json') as f: data = json.load(f)\nprint('Total conflicts reported:', data['total_conflicts'])\n# Load merged\nmerged = pd.read_parquet('/app/merged_users.parquet')\nfor c in data['conflicts']:\n    uid = c['user_id']\n    field = c['field']\n    val = merged[merged['user_id']==uid][field].iloc[0]\n    # Verify selected matches merged value\n    if val != c['selected']:\n        print(f'Conflict mismatch for user {uid} field {field}: selected {c[\"selected\"]} vs merged {val}')\n    # Check that at least two values differ\n    src_vals = [v for v in c['values'].values() if v is not None]\n    if len(set(src_vals)) < 2:\n        print('Conflict reported but values not distinct!')\"",
+            "keystrokes": "# Check that the conflict report matches the merging logic\npython3 - <<'PY'\nimport json; import pandas as pd\nwith open('/app/conflicts.json') as f: data = json.load(f)\nprint('Total conflicts reported:', data['total_conflicts'])\n# Load merged\nmerged = pd.read_parquet('/app/merged_users.parquet')\nfor c in data['conflicts']:\n    uid = c['user_id']\n    field = c['field']\n    val = merged[merged['user_id']==uid][field].iloc[0]\n    # Verify selected matches merged value\n    if val != c['selected']:\n        print(f'Conflict mismatch for user {uid} field {field}: selected {c[\"selected\"]} vs merged {val}')\n    # Check that at least two values differ\n    src_vals = [v for v in c['values'].values() if v is not None]\n    if len(set(src_vals)) < 2:\n        print('Conflict reported but values not distinct!')\nPY\n",
             "duration": 1.0
           }
         }

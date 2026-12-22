@@ -17,9 +17,8 @@ mise run build
 ```
 
 默认使用 `target/debug/pvisor`，可用 `PVISOR_BIN` 指定二进制。三端入口只构建一次
-镜像，依次启动 Docker、Linux FW、RNGK。#12 测试从数据学习贝叶斯网络、干预并采样。
-`verify.sh` 检查三端的边表、样本和 pytest 记录。成功的这轮会显示 `official: passed`，
-三个 CSV 均为 `exact`，仅耗时不同的终端为 `equivalent`。
+镜像，依次启动 Docker、Linux FW、RNGK。#12 回放学习贝叶斯网络、干预并采样的操作。
+`verify.sh` 比较三端的边表、样本、终端和调用记录，不判断解题正确性。
 
 ## 每题一种模式
 
@@ -29,12 +28,12 @@ mise run build
 ./examples/terminal_bench/tasks/7/test.sh rngk     # 单端调试，不计入三端报告
 ```
 
-- `test.sh [all|docker|linux-fw|rngk|prepare]` 自动选择一种模式。有 `solution.sh`
-  时运行独立验收，否则回放默认轨迹。#13 只做静态页面探针，不计为原题成绩。
+- `test.sh [all|docker|linux-fw|rngk|prepare]` 回放默认轨迹，不再按 `solution.sh`
+  分流。#13 只做静态页面探针，不计为原题成绩。
   #10、#26、#75 仅允许 `prepare`。底层回放工具见[执行器说明](../README.md)。
 - 每次运行打印结果目录。查看其中的 `summary.json` 和各端 `run.log`。
-  #7 修复版还保存 `artifact-0`（源码）与 `artifact-1`（计算结果和通过的用例）。
-  不要在宿主直接运行原题的 `solution.sh`。
+  `run.sh --trial <完整轨迹 ID>` 回放指定轨迹，`run.sh --all-trajectories` 执行整批。
+  轨迹仅在禁网容器中执行，不在宿主直接运行。
 
 ## 离线验证与排查
 
@@ -51,8 +50,9 @@ mise run build
 ./examples/terminal_bench/tasks/4/verify.sh --record "$record"
 ```
 
-`--record` 接受 `run-*`、`sync-*`、`solution-*`、整个 `batch-*` 或其中一个
-`<trial>` 子目录。整批逐条验证，不跨轨迹、轮次或模式拼接数据。默认按
+`--record` 接受 `run-*`、`sync-*`、历史 `solution-*`、整个 `batch-*` 或其中一个
+`<trial>` 子目录。整批逐条验证，不跨轨迹、轮次或模式拼接数据。独立解法和额外的
+A/B 同步记录必须显式指定 `--record`，默认仅从单轨迹回放中按
 `summary.json` 修改时间选择最新三端尝试，不回退到旧成功记录。设置 `TB_ROUND`
 后只选该轮，与报告一致；未设置时在所有轮次中选择。
 单端运行可用于调试，但不能替代三端验证。
@@ -70,9 +70,15 @@ mise run build
 | `1` | 结果不同、执行失败、文件缺失、校验失败或证据不足 |
 | `2` | 参数错误、记录不存在或没有完整三端记录 |
 
-**区分 `consistent` 和 `official`**：三端可能输出相同的错误。`official: passed`
-只在记录中有三端官方验收证据时出现（#1 评分、独立解法的本地官方用例）。
-`not evaluated` 表示未评分，`not confirmed` 表示未确认通过。验证器不在宿主重新运行验收代码。
+`vs_docker` 分别汇总两端与 Docker 的差异：有明确差异时标记 `different`，否则证据
+不足为 `unverified`，可比项目均通过时为 `exact` 或 `equivalent`。`consistent` 是
+整体对照结论，不代表解题正确。回放不读取参考答案，不运行评分器。#5 不再计算
+参考行匹配数，空数组仍报错。
+
+`./tasks/5/run.sh` 使用本地修订的 `Z334hMe`：第 40 次调用从 `trunc.db` 的叶页
+恢复数据，而不是直接写 `[]`，第 42 次调用读取实际行数。调用顺序和等待不变。
+`--all-trajectories` 也包含此修订版。`manifest.json` 的 `original_snapshot_sha256`
+标识修订前的快照；对比历史记录时按快照摘要区分，不把修订版计入原始轨迹成绩。
 
 ### 语义比较规则
 
@@ -82,7 +88,7 @@ mise run build
 | 检查项 | 忽略的差异 | 保留的差异 |
 |---|---|---|
 | 回放终端 | ANSI 颜色、行尾空格、`ls -l` 时间与 `.`/`..` 目录行、带级别的日志时间前缀、标明的耗时、Python 对象地址 | 末帧的答案、普通日期、文件大小、错误信息；逐调用 ID、类型、返回状态和仅发送标记 |
-| 独立解法终端 | 构建进度、临时路径和 pytest 耗时 | pytest 会话、用例名和状态、测试后的输出、构建错误诊断；严格模式对比整个日志 |
+| 历史独立解法终端 | 构建进度、临时路径和 pytest 耗时 | pytest 会话、用例名和状态、测试后的输出、构建错误诊断；严格模式对比整个日志 |
 | JSON、TOML、XML | 对象键顺序、XML 属性顺序、排版 | 数值、数组和子节点顺序；重复 JSON 键报错 |
 | CSV | 引号和换行形式；#12 边表的行序 | 普通行序、列序、边方向；#12 要求 10,000 行、数值有限且 Y 全为零；#67 无表头估计值分别为 1、1、3、3 个有限数 |
 | 日历与文本 | ICS 生成时间 `DTSTAMP`、`CREATED`、`LAST-MODIFIED`；文本 CRLF 和 UTF-8 BOM | 会议起止时间、日志统计日期、代码缩进、Python 语法和正文 |
@@ -97,10 +103,9 @@ mise run build
 后端的 `artifact-N`（按 `outputs` 从 0 编号）、`replay.json` 或 `run.log`。
 镜像准备失败时，在本轮根目录查看 `stages.json` 和 `pull.log`、`build.log`、`load.log`。
 每个已返回的阶段记录耗时、退出码和时限。拉取默认上限 900 秒，#60 和 #66 为
-1,800 秒；镜像准备不计入后端耗时。独立验收 `solution_timeout` 默认 600 秒，
-#16 按上游时限设置为 1,200 秒。其训练日志在语义比较时忽略迭代速率、计时和整行
+1,800 秒；镜像准备不计入后端耗时。#16 的训练日志在语义比较时忽略迭代速率、计时和整行
 `Waiting for data` 预取等待提示，保留步数、损失、准确率和错误。严格比较仍核对原始字节。
-例如 #7 原始回放三端即使取得相同文件，也会因第 50 行 Python 语法错误被拒绝；
+例如 #7 修订前的默认轨迹三端即使取得相同文件，也会因第 50 行 Python 语法错误被拒绝；
 #23 允许日历生成时间不同，但会议开始时间变化会被报告。
 
 ## 单独记录一次复测
@@ -127,18 +132,20 @@ python3 -B examples/terminal_bench/status.py --round "$TB_ROUND" --update
 - `manifest.json`：按回放顺序列出每条轨迹的原始摘要、快照摘要及调用数。
 - `<trial>/replay.json`：回放快照，保留全部工具调用、等待时间、轮次和同步边界。
   已将终端观察替换为相同类型的提示符，不包含完整终端输出或模型分析。
-- `verifier.py.txt`：已接入的[上游验收文件](https://github.com/harbor-framework/terminal-bench-2/tree/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c)，仅在容器中作为 `test_outputs.py` 使用。
+- `verifier.py.txt`：历史独立解法记录用的[上游文件](https://github.com/harbor-framework/terminal-bench-2/tree/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c)，不参与回放。
+- `task.json` 的 `shared_inputs` 按文件名和 SHA-256 声明回放所需的只读输入，
+  例如 [#7 的编译脚本](7/trajectories/build-pyknotid.sh)。修订版快照的原摘要见 `original_snapshot_sha256`。
 
 轨迹来自 [Terminus-2 固定版本](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/tree/572b2614be2c0cb2527e14f5b1e4026f1072e6c1/submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon)
-（Apache-2.0）。`snapshot.py` 仅用于维护：从本地 `<trial>/trajectory.json`、
-本题目录的 `test_outputs.py` 重新生成快照，校验源文件摘要、调用和同步边界。
+（Apache-2.0）。`snapshot.py` 仅用于维护：从本地 `<trial>/trajectory.json`
+重新生成原始快照，校验源文件摘要、调用和同步边界。重新生成会覆盖本地修订。
 原始文件不入库。日常使用只需校验随附快照，缺失或摘要不符会报错，不联网修复：
 
 ```bash
 for script in examples/terminal_bench/tasks/[0-9]*/test.sh; do "$script" prepare || exit 1; done
 ```
 
-回放只使用 `task.json` 中的 `trial`。
+默认轨迹取自 `task.json` 中的 `trial`。
 #54 默认使用 `e9WpQpF`，避开会终止 Python 回放器的 `DcSVG3z`；#55 使用
 `b4QvefW`，它在本地写入 `main.rs` 并尝试两种编译器，不依赖在线搜索。
 校验摘要只能确认来源，运行前仍需审阅每条轨迹。

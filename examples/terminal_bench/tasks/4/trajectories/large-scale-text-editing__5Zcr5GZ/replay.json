@@ -365,7 +365,7 @@
           "tool_call_id": "call_6_7",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "echo 'Verification complete: typo case's diff should be zero. Check exit codes above.'\n",
+            "keystrokes": "echo \"Verification complete: typo case's diff should be zero. Check exit codes above.\"\n",
             "duration": 0.1
           }
         }

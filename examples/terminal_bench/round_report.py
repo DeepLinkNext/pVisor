@@ -3,8 +3,10 @@
 import json
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
+from run import PREPARE_ONLY
 from status import ARMS, delta
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
@@ -36,24 +38,23 @@ def verdict(directory, config, runs):
     try:
         result = verify(directory, config)
     except (OSError, ValueError, KeyError, TypeError):
-        return "记录不可验证", ("—", "—"), ("—", "—"), "— / —", "未确认"
+        return "记录不可验证", ("—", "—"), ("—", "—"), "— / —", "未确认 / 未确认"
     checks = result["checks"]
     outputs = [key for key in checks if key.startswith("/")]
     files = tuple(file_verdict(checks, runs, outputs, a) for a in ARMS[1:])
     terminal = tuple(LABELS[checks["terminal"][a]] for a in ARMS[1:])
     checkpoints = " / ".join(LABELS[checks["checkpoints"][a]] for a in ARMS[1:])
-    official = {"passed": "通过", "not confirmed": "未确认", "not evaluated": "未评分"}[
-        result["official"]
-    ]
+    pairwise = " / ".join(LABELS[result["vs_docker"][a]] for a in ARMS[1:])
     state = "对照通过" if result["consistent"] else "需排查"
     if result["warnings"]:
         state += "（告警）"
-    return state, files, terminal, checkpoints, official
+    return state, files, terminal, checkpoints, pairwise
 
 
-def summary_table(groups):
+def summary_table(groups, *, multi=False):
+    unit = "轨迹" if multi else "题"
     lines = [
-        "| 模式 | 后端 | 完整/已运行 | 配对题数 | 配对总秒数 | 相对 Docker | 扣除规定等待（秒） | 文件同/可比 | 终端同/可比 |",
+        f"| 模式 | 后端 | 完整/已运行 | 配对{unit}数 | 配对总秒数 | 相对 Docker | 扣除规定等待（秒） | 文件同/可比 | 终端同/可比 |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for kind, records in groups.items():
@@ -79,22 +80,96 @@ def summary_table(groups):
     return lines
 
 
-def render_round(root, round_id):
+def multi_records(root, round_id):
+    """Select one batch per task, never falling back to earlier trials."""
+    plan = {}
+    records = {}
+    for path in root.glob("*/task.json"):
+        task = path.parent
+        if task.name in PREPARE_ONLY:
+            continue
+        cfg = json.loads(path.read_bytes())
+        number = cfg["number"]
+        probe = "image_trial" in cfg
+        manifest = json.loads((task / "trajectories/manifest.json").read_bytes())
+        plan[number] = (cfg["trial"].partition("__")[0], len(manifest), probe)
+        pattern = "run-*/summary.json" if probe else "batch-*/*/summary.json"
+        selected = None
+        for folder, data in attempts((task / ".work").glob(pattern), round_id):
+            batch = folder if probe else folder.parent
+            if selected is None:
+                selected = batch
+            if batch != selected:
+                continue
+            trial = data["trial"]
+            if (
+                data["number"] != number
+                or trial not in manifest
+                or (not probe and folder.name != trial)
+            ):
+                raise ValueError(f"unexpected trial in {folder}")
+            records[number, trial] = (folder, data)
+    return plan, records
+
+
+def progress_table(plan, records, completed, passed):
+    totals = Counter()
+    statuses = {}
+    batches = {}
+    for (n, _), (folder, data) in records.items():
+        batches[n] = folder.name if plan[n][2] else folder.parent.name
+        totals[n] += len(data["runs"])
+        if data.get("error") or any(not r["complete"] for r in data["runs"]):
+            statuses[n] = "执行异常" if data["runs"] or "manifest" in data else "准备异常"
+    lines = [
+        "### 逐题进度",
+        "",
+        "| # | 题目 | 三端完整/计划 | 对照通过/完整 | 已记录端次 | 状态 | 记录 |",
+        "|---:|---|---:|---:|---:|---|---|",
+    ]
+    for n, (name, count, probe) in sorted(plan.items()):
+        if n in statuses:
+            state = statuses[n]
+        elif n not in batches:
+            state = "未启动"
+        elif completed[n] == count:
+            state = "完成" if passed[n] == count else "完成，需排查"
+        else:
+            state = "未完成" if totals[n] else "准备或首端未完成"
+        if probe:
+            state = "探针：" + state
+        ratio = f"{passed[n]}/{completed[n]}" if completed[n] else "—"
+        record = f"`{batches[n]}`" if n in batches else "—"
+        lines.append(
+            f"| {n} | `{name}` | {completed[n]}/{count} | {ratio} | {totals[n]} | {state} | {record} |"
+        )
+    return lines
+
+
+def render_round(root, round_id, *, multi=False):
     latest = {}
-    builds = set()
-    for directory, data in attempts(root.glob("*/.work/*/summary.json"), round_id):
-        builds.add(data["binary_sha256"])
-        latest.setdefault(data["number"], (directory, data))
+    if multi:
+        plan, latest = multi_records(root, round_id)
+        builds = {data["binary_sha256"] for _, data in latest.values()}
+    else:
+        builds = set()
+        for directory, data in attempts(root.glob("*/.work/*/summary.json"), round_id):
+            builds.add(data["binary_sha256"])
+            latest.setdefault((data["number"], ""), (directory, data))
     if len(builds) > 1:
         raise ValueError("mixed binaries in TB_ROUND")
     rows = []
     groups = defaultdict(list)
-    finished = passed = 0
-    for number, (directory, data) in sorted(latest.items()):
+    if multi:
+        groups.update({"回放": [], "同步": [], "探针": []})
+    finished, passed = Counter(), Counter()
+    for (number, _), (directory, data) in sorted(latest.items()):
         mode = data["mode"]
-        task = directory.parents[1]
+        task = root / str(number)
         config = json.loads((task / "task.json").read_bytes())
         runs = {r["backend"]: r for r in data["runs"]}
+        if multi and not runs and not data.get("error"):
+            continue
         times = [
             f"{runs[a]['seconds']:.3f}" if a in runs and "seconds" in runs[a] else "—" for a in ARMS
         ]
@@ -104,41 +179,65 @@ def render_round(root, round_id):
         files = terminal = ("—", "—")
         checkpoints = "— / —"
         wait = None
-        official = "—"
+        pairwise = "— / —"
         if data.get("error") or any(not r["complete"] for r in runs.values()):
             state = "执行异常" if runs else "准备异常"
         elif set(runs) != set(ARMS):
             state = f"待完成 {len(runs)}/3"
         else:
-            finished += 1
+            finished[number] += 1
             wait = data.get("wait", 0)
-            state, files, terminal, checkpoints, official = verdict(directory, config, runs)
-            passed += official == "通过"
-        kind = {"solution": "独立验收", "--sync-commands": "同步", "checked-probe": "探针"}.get(
+            state, files, terminal, checkpoints, pairwise = verdict(directory, config, runs)
+            passed[number] += state.startswith("对照通过")
+        kind = {"--sync-commands": "同步", "checked-probe": "探针"}.get(
             mode, "探针" if "image_trial" in data else "回放"
         )
         groups[kind].append((runs, wait, files, terminal))
-        rows.append(
-            f"| {number} | `{config['trial'].partition('__')[0]}` | {kind} | {state} | "
-            + " | ".join(times)
-            + f" | {' / '.join(files)} | {' / '.join(terminal)} | {checkpoints} | {official} | `{directory.name}` |"
+        record = (
+            directory.parent.name if directory.parent.name.startswith("batch-") else directory.name
         )
+        rows.append(
+            f"| {number} | `{data.get('trial', config['trial'])}` | {kind} | {state} | "
+            + " | ".join(times)
+            + f" | {' / '.join(files)} | {' / '.join(terminal)} | {checkpoints} | {pairwise} | `{record}` |"
+        )
+    progress = []
+    if multi:
+        trials = {n: count for n, (_, count, probe) in plan.items() if not probe}
+        full = sum(finished[n] == count for n, count in trials.items())
+        paired = sum(finished[n] for n in trials)
+        matched = sum(passed[n] for n in trials)
+        summary = (
+            f"本轮计划 **{len(plan)}** 题，**{full}/{len(trials)}** 题完成全部轨迹，"
+            f"**{paired}/{sum(trials.values())}** 条轨迹三端完整，**{matched}** 条对照通过。探针单列。"
+        )
+        if latest:
+            stamp = max((folder / "summary.json").stat().st_mtime for folder, _ in latest.values())
+            summary += (
+                f"最近记录：{datetime.fromtimestamp(stamp).astimezone():%Y-%m-%d %H:%M:%S %z}。"
+            )
+        progress = [*progress_table(plan, latest, finished, passed), ""]
+        scope = "每题取本轮最新批次，不跨批次补齐。只列已有后端结果或已记录异常的轨迹。"
+    else:
+        summary = f"本轮共 **{len(rows)}** 题，**{finished.total()}** 题三端执行完整，**{passed.total()}** 题三端对照通过。"
+        scope = "每题只列最近一次三端尝试。"
     return "\n".join(
         [
             f"## 本轮结果：`{round_id}`",
             "",
-            f"本轮共 **{len(rows)}** 题，**{finished}** 题三端执行完整，**{passed}** 题三端官方验收通过。",
+            summary,
             "",
-            *summary_table(groups),
+            *summary_table(groups, multi=multi),
             "",
-            "仅三端执行完整的题参与配对。文件和终端的“同”包含一致和等价，缺失或未确认不计入可比数。",
+            "仅三端执行完整的记录参与配对。文件和终端的“同”包含一致和等价，缺失或未确认不计入可比数。",
             "",
+            *progress,
             "### 逐题结果",
             "",
-            "每题只列最近一次三端尝试。耗时单位为秒，不含镜像准备；正数表示比 Docker 慢。",
-            "文件、终端、调用/用例按 **Linux FW / RNGK** 对比 Docker。对照通过不代表官方验收通过。",
+            scope + "耗时单位为秒，不含镜像准备；正数表示比 Docker 慢。",
+            "文件、终端、调用和结论按 **Linux FW / RNGK** 对比 Docker。对照通过不代表解题正确。",
             "",
-            "| # | 题目 | 模式 | 对照 | Docker | Linux FW | RNGK | FW/Docker | RNGK/Docker | 文件 | 终端 | 调用/用例 | 官方 | 记录 |",
+            "| # | 轨迹 | 模式 | 对照 | Docker | Linux FW | RNGK | FW/Docker | RNGK/Docker | 文件 | 终端 | 调用 | 对比 Docker | 记录 |",
             "|---:|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|---|",
             *rows,
             "",

@@ -74,6 +74,8 @@ def test_linear(bias, world_size): pass
                 ("b", "current", verify.ARMS),
                 ("c", "current", ["docker"]),
                 ("d", "other", verify.ARMS),
+                ("e", "current", verify.ARMS),
+                ("f", "current", verify.ARMS),
             ):
                 folder = root / name
                 folder.mkdir()
@@ -81,7 +83,7 @@ def test_linear(bias, world_size): pass
                     json.dumps(
                         {
                             "round": tag,
-                            "selection": "solution",
+                            "selection": {"e": "solution", "f": "sync-commands"}.get(name, "all"),
                             "backends": arms,
                             "runs": [],
                         }
@@ -206,8 +208,40 @@ class RecordTests(unittest.TestCase):
     def test_equivalence_is_not_official_success(self):
         result = verify.verify(self.folder, self.config)
         self.assertTrue(result["consistent"])
-        self.assertEqual(result["official"], "not evaluated")
+        self.assertNotIn("official", result)
+        self.assertEqual(result["vs_docker"], {"linux-fw": "equivalent", "rngk": "equivalent"})
         self.assertFalse(verify.verify(self.folder, self.config, strict=True)["consistent"])
+
+    def test_sqlite_replay_needs_no_reference_data(self):
+        task = Path(__file__).resolve().parent / "5"
+        config = json.loads((task / "task.json").read_text())
+        del config["solution_verifier_sha256"]
+        self.summary.update(number=5, outputs=config["outputs"])
+        row = {"word": "testword02", "value": 10}
+
+        def record(rows):
+            raw = json.dumps(rows).encode()
+            for r in self.summary["runs"]:
+                (self.folder / r["backend"] / "artifact-0").write_bytes(raw)
+                r["files"] = {"/app/recover.json": hashlib.sha256(raw).hexdigest()}
+            (self.folder / "summary.json").write_text(json.dumps(self.summary))
+            return verify.verify(self.folder, config)
+
+        result = record([row, row, dict(row, value=11)])
+        self.assertTrue(result["consistent"])
+        self.assertNotIn("official", result)
+        self.assertNotIn("recovery", result)
+        self.assertEqual(
+            result["checks"]["/app/recover.json"], dict.fromkeys(verify.ARMS[1:], "exact")
+        )
+        self.assertEqual(result["vs_docker"], dict.fromkeys(verify.ARMS[1:], "equivalent"))
+        result = record([])
+        self.assertFalse(result["consistent"])
+        self.assertEqual(result["vs_docker"], dict.fromkeys(verify.ARMS[1:], "unverified"))
+        record([row])
+        (self.folder / "rngk/artifact-0").write_bytes(b"changed")
+        result = verify.verify(self.folder, config)
+        self.assertEqual(result["vs_docker"], {"linux-fw": "equivalent", "rngk": "unverified"})
 
     def test_pytest_warnings_do_not_hide_missing_or_failed_cases(self):
         log = self.folder / "run.log"
@@ -364,12 +398,14 @@ class RecordTests(unittest.TestCase):
 
         for arm in verify.ARMS:
             write_log(arm, names)
-        self.assertEqual(verify.verify(self.folder, config)["official"], "passed")
+        self.assertTrue(verify.verify(self.folder, config)["consistent"])
         names.remove("test_speedup[10]")
         write_log("rngk", names)
         result = verify.verify(self.folder, config)
         self.assertFalse(result["consistent"])
-        self.assertEqual(result["official"], "not confirmed")
+        self.assertIn(
+            "rngk: terminal: pytest cases do not match the task verifier", result["errors"]
+        )
 
 
 if __name__ == "__main__":

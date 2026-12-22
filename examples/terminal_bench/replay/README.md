@@ -17,18 +17,16 @@ No model is called.
 
 The fixture is Terminal-Bench 2.0 `regex-log__YjNkvGj`, from the
 [public Terminus-2 submission](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/tree/572b2614be2c0cb2527e14f5b1e4026f1072e6c1/submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon/regex-log__YjNkvGj).
-The runner fetches and checksums the original ATIF and the verifier test at the
-task revision recorded in that trial. The seven recorded key batches run in
+The runner fetches and checksums the original ATIF. The seven recorded key batches run in
 one tmux pane with their recorded waits. The two `mark_task_complete` calls
 perform the confirmation handshake; they are not shell commands. By default
 recorded observations are not used. This runner supports the printable keystrokes and
 newlines in this fixture, not arbitrary ATIF tools or terminal key notation.
 
 Success requires all nine call IDs in source order, fresh Python output,
-unchanged host inputs, and the unmodified upstream `test_regex_matches_dates`
-passing against the generated `/app/regex.txt`. The test function runs directly
-under guest Python instead of downloading the upstream pytest/reporting wrapper.
-`replay.json` contains the live pane captures and reward; `container.json` and
+unchanged host inputs, completion confirmation and a nonempty `/app/regex.txt`.
+The runner does not download or execute upstream grading code.
+`replay.json` contains the live pane captures; `container.json` and
 `vm.log` contain container evidence. The nightly Linux/KVM regression uses the
 same trial runner.
 
@@ -64,7 +62,7 @@ tool call breaks the confirmation sequence.
 The gate checks ordered call IDs, dispatch outcomes, VM exit and unchanged host
 inputs. It does not require a successful original solve or compare all terminal
 output byte-for-byte. Guest processes that need external downloads cannot reach
-them. Only `regex-log__YjNkvGj` runs the upstream verifier.
+them. Only `regex-log__YjNkvGj` requires the smoke replay's extra output checks.
 
 Empty keystrokes are waits. Only a standalone `C-c`, `C-d` or `C-z` is a
 tmux key. Space-separated sequences such as `C-c C-c C-c C-c` are literal

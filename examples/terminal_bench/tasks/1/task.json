@@ -1,6 +1,7 @@
 {
   "number": 1,
   "trial": "regex-log__YjNkvGj",
+  "solution_verifier_sha256": "345c3bd09ab6f6fe8c8361a58c0a47bf0a13b3fcb38a5ac7824e44ff855e8f72",
   "outputs": [
     "/app/regex.txt"
   ]

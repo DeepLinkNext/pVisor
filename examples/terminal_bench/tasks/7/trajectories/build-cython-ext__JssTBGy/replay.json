@@ -371,7 +371,7 @@
           "tool_call_id": "call_6_2",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "pip3 -m pip install cython\n",
+            "keystrokes": "python3 -m pip install cython setuptools wheel scipy\n",
             "duration": 5.0
           }
         },
@@ -619,7 +619,7 @@
           "tool_call_id": "call_9_4",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# patch torus.py\nsed -i '14i \\from math import gcd' pyknotid/make/torus.py\n# remove old import line\nsed -i 's/from fractions import gcd/# from fractions import gcd/' pyknotid/make/torus.py\n",
+            "keystrokes": "sed -i 's/^from fractions import gcd$/from math import gcd/' pyknotid/make/torus.py\n",
             "duration": 0.5
           }
         },
@@ -643,7 +643,7 @@
           "tool_call_id": "call_9_7",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# build extensions with setuptools\npython3 setup.py build_ext --inplace 2>&1 | tee /app/build_output_new.txt\n",
+            "keystrokes": "cd /app/pyknotid && bash /inputs/build-pyknotid.sh\n",
             "duration": 20.0
           }
         },
@@ -1287,7 +1287,7 @@
           "tool_call_id": "call_13_17",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "python3 setup.py build_ext --inplace\n",
+            "keystrokes": "python3 setup.py build_ext --inplace && cd /app/pyknotid && python3 -m pip install --no-build-isolation .\n",
             "duration": 30.0
           }
         },
@@ -1319,7 +1319,7 @@
           "tool_call_id": "call_13_21",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "python3 -c \"import pyknotid; from pyknotid.spacecurves import chelpers, ccomplexity; from pyknotid import cinvariants; import pyknotid.make as mk; import pyknotid.spacecurves as sp; k = sp.Knot(mk.three_twist(num_points=100)); out = k.alexander_polynomial(-1); print('Alexander polynomial:', out)\"\n",
+            "keystrokes": "cd /tmp && python3 -I - <<'PY'\nimport numpy\nfrom pyknotid import cinvariants\nfrom pyknotid.spacecurves import Knot, chelpers, ccomplexity\nfrom pyknotid.make import three_twist\nassert numpy.__version__ == '2.3.0'\nout = Knot(three_twist(num_points=100)).alexander_polynomial(-1)\nassert abs(out - 7) < 1e-6\nprint('Alexander polynomial:', out)\nPY\n",
             "duration": 10.0
           }
         }

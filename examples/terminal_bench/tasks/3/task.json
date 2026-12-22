@@ -1,6 +1,10 @@
 {
   "number": 3,
   "trial": "multi-source-data-merger__7MG37GK",
+  "sync_trials": [
+    "multi-source-data-merger__WF9KSVw",
+    "multi-source-data-merger__vP2XcBi"
+  ],
   "outputs": [
     "/app/merged_users.parquet",
     "/app/conflicts.json"

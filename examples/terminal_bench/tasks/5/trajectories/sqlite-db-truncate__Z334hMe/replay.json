@@ -428,7 +428,7 @@
           "tool_call_id": "call_8_3",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "echo '[]' > /app/recover.json && echo 'recover.json overwritten with empty JSON'\n",
+            "keystrokes": "python3 - <<'PY'\nimport json, sqlite3\nfrom pathlib import Path\npage = Path('/app/trunc.db').read_bytes()\nassert len(page) == 4096 and page[0] == 0x0d\ndb = sqlite3.connect(':memory:')\ndb.execute('PRAGMA page_size = 4096')\ndb.execute('CREATE TABLE recovered(id INTEGER PRIMARY KEY, word TEXT, value NUMERIC)')\ndb.deserialize(db.serialize()[:4096] + page)\nassert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]\ndb.row_factory = sqlite3.Row\nrows = [dict(row) for row in db.execute('SELECT word, value FROM recovered ORDER BY id')]\nassert len(rows) == int.from_bytes(page[3:5], 'big') > 0\nPath('/app/recover.json').write_text(json.dumps(rows, allow_nan=False) + '\\n')\nPY\n",
             "duration": 0.1
           }
         },
@@ -444,7 +444,7 @@
           "tool_call_id": "call_8_5",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "echo 'Task complete. recover.json contains an empty array.'\n",
+            "keystrokes": "python3 -c \"import json; print('Recovered rows:', len(json.load(open('/app/recover.json'))))\"\n",
             "duration": 0.1
           }
         },

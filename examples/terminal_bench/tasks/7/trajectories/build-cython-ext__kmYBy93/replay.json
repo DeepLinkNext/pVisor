@@ -405,7 +405,7 @@
           "tool_call_id": "call_8_1",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "cd /app/pyknotid && sed -i 's/n\\.float/float/g' pyknotid/spacecurves/spacecurve.py\n",
+            "keystrokes": "cd /app/pyknotid && sed -Ei 's/\\bn\\.float\\b/float/g' pyknotid/spacecurves/spacecurve.py\n",
             "duration": 0.5
           }
         },
@@ -673,7 +673,7 @@
           "tool_call_id": "call_12_10",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Now replace deprecated numpy aliases globally\n# We'll replace np.complex with complex, np.float with float, np.int with int, np.bool with bool, np.long with int, np.unicode with str\n# We'll create a script to do this, but for simplicity we use sed in-place with backup\n# Note: we need to be careful not to replace in strings or comments\n# We'll use a simple regex that matches word boundaries\nfind . -name '*.py' -o -name '*.pyx' | while read file; do \\\n    sed -i.bak -E \"s/\\bnp\\.complex\\b/complex/g\" \"${file}\"; \\\n    sed -i -E \"s/\\bnp\\.float\\b/float/g\" \"${file}\"; \\\n    sed -i -E \"s/\\bnp\\.int\\b/int/g\" \"${file}\"; \\\n    sed -i -E \"s/\\bnp\\.bool\\b/bool/g\" \"${file}\"; \\\n    sed -i -E \"s/\\bnp\\.long\\b/int/g\" \"${file}\"; \\\n    sed -i -E \"s/\\bnp\\.unicode\\b/str/g\" \"${file}\"; \\\n    rm \"${file}.bak\"; \\\n    echo \"Replaced in ${file}\"; \\\n    done\n",
+            "keystrokes": "cd /app/pyknotid && bash /inputs/build-pyknotid.sh\n",
             "duration": 3.0
           }
         },
@@ -697,7 +697,7 @@
           "tool_call_id": "call_12_13",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Install package (overwrite)\npip3 install .\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pip install --no-build-isolation .\n",
             "duration": 2.0
           }
         },
@@ -721,7 +721,7 @@
           "tool_call_id": "call_12_16",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Run pytest excluding dead tests\npytest -k \"not test_random_curves and not test_catalogue\" -vv 2>&1 | head -60\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 15.0
           }
         },
@@ -854,7 +854,7 @@
           "tool_call_id": "call_13_13",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Install the package again\npip3 install .\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pip install --no-build-isolation .\n",
             "duration": 2.0
           }
         },
@@ -878,7 +878,7 @@
           "tool_call_id": "call_13_16",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Run pytest excluding the two tests\npytest -k \"not test_random_curves and not test_catalogue\" -q 2>&1 | head -20\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 15.0
           }
         }
@@ -1048,7 +1048,7 @@
           "tool_call_id": "call_15_3",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Replace np.complex with complex\n sed -i \"s/np\\.complex/complex/g\" -n -l \"*.py\" *.pyx 2>/dev/null\n",
+            "keystrokes": "git grep -nE '\\b(n|np)\\.complex\\b' -- 'pyknotid/*.py'\n",
             "duration": 0.5
           }
         },
@@ -1056,7 +1056,7 @@
           "tool_call_id": "call_15_4",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Replace np.float with float\n sed -i \"s/np\\.float/float/g\" -n -l \"*.py\" *.pyx 2>/dev/null\n",
+            "keystrokes": "git grep -nE '\\b(n|np)\\.float\\b' -- 'pyknotid/*.py'\n",
             "duration": 0.5
           }
         },
@@ -1064,7 +1064,7 @@
           "tool_call_id": "call_15_5",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Replace other deprecated aliases\n for alias in \"np.int\" \"np.long\" \"np.bool\" \"np.unicode\" \"np.str\" \"np.object\"; do sed -i \"s/$alias/${alias#np.}/g\" -n -l \"*.py\" *.pyx 2>/dev/null; done\n",
+            "keystrokes": "git grep -nE '\\b(n|np)\\.int\\b' -- 'pyknotid/*.pyx'\n",
             "duration": 0.5
           }
         },
@@ -1088,7 +1088,7 @@
           "tool_call_id": "call_15_8",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 3. Reinstall package\n pip3 uninstall -y pyknotid && pip3 install .\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pip install --no-build-isolation .\n",
             "duration": 2.0
           }
         },
@@ -1112,7 +1112,7 @@
           "tool_call_id": "call_15_11",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 6. Run tests excluding the two\npytest -k \"not test_random_curves and not test_catalogue\" -q 2>&1 | wc -l\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 10.0
           }
         },
@@ -1197,7 +1197,7 @@
           "tool_call_id": "call_16_8",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 6. Reinstall package\n pip3 uninstall -y pyknotid && pip3 install .\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pip install --no-build-isolation .\n",
             "duration": 2.0
           }
         },
@@ -1205,7 +1205,7 @@
           "tool_call_id": "call_16_9",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 7. Run README example again\n python3 - << 'EOF'\nimport pyknotid\nfrom pyknotid.spacecurves import chelpers, ccomplexity\nfrom pyknotid import cinvariants\nimport pyknotid.make as mk\nimport pyknotid.spacecurves as sp\n\nk = sp.Knot(mk.three_twist(num_points=100))\nout = k.alexander_polynomial(-1)\nprint('Alexander polynomial:', out)\nEOF\n",
+            "keystrokes": "cd /tmp && python3 -I - <<'PY'\nimport numpy\nfrom pyknotid import cinvariants\nfrom pyknotid.spacecurves import Knot, chelpers, ccomplexity\nfrom pyknotid.make import three_twist\nassert numpy.__version__ == '2.3.0'\nout = Knot(three_twist(num_points=100)).alexander_polynomial(-1)\nassert abs(out - 7) < 1e-6\nprint('Alexander polynomial:', out)\nPY\n",
             "duration": 4.0
           }
         },
@@ -1213,7 +1213,7 @@
           "tool_call_id": "call_16_10",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 8. Check chelpers.max_stride again\n python3 - << 'EOF'\nimport sys\nsys.path.insert(0, '/app/pyknotid')\nimport pyknotid.spacecurves.chelpers as ch\nprint('max_stride exists?', hasattr(ch, 'max_stride'))\nif hasattr(ch, 'max_stride'):\n    import numpy as np\n    print('Executing max_stride:', ch.max_stride(np.array([0.0, 2.0, 1.0])))\nEOF\n",
+            "keystrokes": "cd /app/pyknotid && python3 -I -c 'from pyknotid.spacecurves import chelpers; print(chelpers.__file__)'\n",
             "duration": 1.0
           }
         },
@@ -1221,7 +1221,7 @@
           "tool_call_id": "call_16_11",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 9. Run remaining tests\npytest -k \"not test_random_curves and not test_catalogue\" -q\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 10.0
           }
         }
