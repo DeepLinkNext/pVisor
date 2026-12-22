@@ -9,7 +9,10 @@ use super::{
 use crate::fs::vfs::xattr::{XattrName, XattrSetFlags};
 use crate::{
     fs::{
-        file::{InodeMode, InodeType, MappableObject, StatusFlags, SyncMode},
+        file::{
+            AccessMode, InodeMode, InodeType, MappableObject, PerOpenFileOps, StatusFlags, SyncMode,
+        },
+        pipe::Pipe,
         utils::DirentVisitor,
         vfs::{
             file_system::FileSystem,
@@ -29,6 +32,7 @@ pub(super) enum WalNode {
     Directory,
     File(Mutex<WalPages>),
     Socket,
+    Fifo(Pipe),
     Symlink(String),
 }
 
@@ -60,7 +64,7 @@ impl WalInode {
         match &self.node {
             WalNode::File(pages) => Ok(pages),
             WalNode::Directory => Err(Error::new(Errno::EISDIR)),
-            WalNode::Whiteout | WalNode::Socket => Err(Error::new(Errno::ENXIO)),
+            WalNode::Whiteout | WalNode::Socket | WalNode::Fifo(_) => Err(Error::new(Errno::ENXIO)),
             WalNode::Symlink(_) => Err(Error::new(Errno::EINVAL)),
         }
     }
@@ -195,6 +199,7 @@ impl Inode for WalInode {
             WalNode::Directory => InodeType::Dir,
             WalNode::File(_) => InodeType::File,
             WalNode::Socket => InodeType::Socket,
+            WalNode::Fifo(_) => InodeType::NamedPipe,
             WalNode::Symlink(_) => InodeType::SymLink,
         }
     }
@@ -306,6 +311,18 @@ impl Inode for WalInode {
         )
     }
 
+    fn open(
+        &self,
+        _: &Dentry,
+        access: AccessMode,
+        flags: StatusFlags,
+    ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
+        match &self.node {
+            WalNode::Fifo(pipe) => Some(pipe.open_named(access, flags)),
+            _ => None,
+        }
+    }
+
     fn mknod(
         &self,
         _: &Dentry,
@@ -316,14 +333,16 @@ impl Inode for WalInode {
         if !matches!(self.node, WalNode::Directory) {
             return_errno!(Errno::ENOTDIR);
         }
-        if !matches!(kind, MknodType::CharDevice(0)) || !mode.is_empty() {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
+        let node = match kind {
+            MknodType::CharDevice(0) if mode.is_empty() => WalNode::Whiteout,
+            MknodType::NamedPipe if mode.bits() & !0o777 == 0 => WalNode::Fifo(Pipe::new()),
+            _ => return_errno!(Errno::EOPNOTSUPP),
+        };
         let fs = self.fs_ref();
         fs.wal_stage()
             .unwrap()
             .lock()
-            .create_node(&fs, self.ino(), name, mode, WalNode::Whiteout)
+            .create_node(&fs, self.ino(), name, mode, node)
     }
 
     fn read_link(&self) -> Result<SymbolicLink> {

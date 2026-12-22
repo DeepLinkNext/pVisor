@@ -475,6 +475,9 @@ impl Replica {
             | Socket {
                 directory, name, ..
             }
+            | Fifo {
+                directory, name, ..
+            }
             | Mkdir {
                 directory, name, ..
             }
@@ -511,7 +514,7 @@ impl Replica {
                 changes.dirs.insert(id + 1);
                 changes.owners.insert(id);
             }
-            (Create { .. } | Socket { .. }, Outcome::Created(id)) => {
+            (Create { .. } | Socket { .. } | Fifo { .. }, Outcome::Created(id)) => {
                 if let Some(file) = created {
                     changes.cache_file(id, file)?;
                 }
@@ -687,10 +690,13 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    #[case::private(false)]
-    #[case::shared(true)]
-    fn socket_checkpoint_preserves_identity_and_allows_rebind(
+    #[case::private_socket(false, false)]
+    #[case::shared_socket(true, false)]
+    #[case::private_fifo(false, true)]
+    #[case::shared_fifo(true, true)]
+    fn endpoint_checkpoint_preserves_identity_and_allows_rebind(
         #[case] shared: bool,
+        #[case] fifo: bool,
     ) -> io::Result<()> {
         use sha2::{Digest, Sha256};
         let (_temp, root, mut writer) = super::super::tests::fixture()?;
@@ -702,19 +708,35 @@ mod tests {
                 Ok(())
             })
         };
-        let socket = |mode| Operation::Socket {
-            directory: 2,
-            name: b"sock".to_vec(),
-            mode,
-            owner: (41, 42),
+        let endpoint = |mode| {
+            let directory = 2;
+            let name = b"endpoint".to_vec();
+            let owner = (41, 42);
+            if fifo {
+                Operation::Fifo {
+                    directory,
+                    name,
+                    mode,
+                    owner,
+                }
+            } else {
+                Operation::Socket {
+                    directory,
+                    name,
+                    mode,
+                    owner,
+                }
+            }
         };
-        let Outcome::Created(object) = writer.commit(socket(0o600)).unwrap() else {
+        let Outcome::Created(object) = writer.commit(endpoint(0o600)).unwrap() else {
             unreachable!()
         };
-        assert!(writer.commit(socket(0o600)).is_err());
-        assert!(writer
-            .commit(Operation::Resize { object, size: 1 })
-            .is_err());
+        assert!(writer.commit(endpoint(0o600)).is_err());
+        assert!(
+            writer
+                .commit(Operation::Resize { object, size: 1 })
+                .is_err()
+        );
         writer
             .commit(Operation::SetAttrs {
                 object,
@@ -739,9 +761,10 @@ mod tests {
             parent.fork(template)?
         };
         let check = |replica: &Replica, expected: (u32, u32, u16)| -> io::Result<()> {
-            let path = replica.upper().join("sock");
+            let path = replica.upper().join("endpoint");
             let attr = path.symlink_metadata()?;
-            assert!(attr.file_type().is_socket());
+            assert_eq!(attr.file_type().is_socket(), !fifo);
+            assert_eq!(attr.file_type().is_fifo(), fifo);
             assert_eq!(attr.mode() & 0o777, 0o600);
             #[cfg(target_os = "linux")]
             assert_eq!(
@@ -759,17 +782,19 @@ mod tests {
         writer
             .commit(Operation::Unlink {
                 directory: 2,
-                name: b"sock".to_vec(),
+                name: b"endpoint".to_vec(),
             })
             .unwrap();
-        assert!(writer
-            .commit(Operation::Chmod {
-                object,
-                mode: 0o600
-            })
-            .is_err());
+        assert!(
+            writer
+                .commit(Operation::Chmod {
+                    object,
+                    mode: 0o600
+                })
+                .is_err()
+        );
         assert_ne!(
-            writer.commit(socket(0o640)).unwrap(),
+            writer.commit(endpoint(0o640)).unwrap(),
             Outcome::Created(object)
         );
         advance(&mut child, writer.bytes())?;

@@ -2797,7 +2797,10 @@ impl OverlayFs {
                 };
                 attr.st_mode = mode as _;
             }
-            if matches!(attr.st_mode & libc::S_IFMT, libc::S_IFSOCK | libc::S_IFLNK) {
+            if matches!(
+                attr.st_mode & libc::S_IFMT,
+                libc::S_IFSOCK | libc::S_IFLNK | libc::S_IFIFO
+            ) {
                 if let Some(catalog) = &self.special_metadata {
                     let file = super::snapshot::pin_inode(path)?;
                     if let Some(identity) = catalog.attributes(&file, *attr)? {
@@ -2837,8 +2840,11 @@ impl OverlayFs {
 
     #[cfg(target_os = "linux")]
     fn store_private_identity(&self, path: &Path, attr: &bindings::stat64) -> io::Result<()> {
-        if matches!(attr.st_mode & libc::S_IFMT, libc::S_IFSOCK | libc::S_IFLNK) {
-            // Native symlinks and older host kernels' sockets reject user xattrs.
+        if matches!(
+            attr.st_mode & libc::S_IFMT,
+            libc::S_IFSOCK | libc::S_IFLNK | libc::S_IFIFO
+        ) {
+            // Symlinks, FIFOs and sockets cannot rely on user xattr support.
             // Never follow a link or chown a host inode to emulate guest ownership.
             // Persist the guest identity under Core's reserved
             // whiteout namespace, keyed by pinned device/inode/birth time.
@@ -4880,7 +4886,7 @@ impl FileSystem for OverlayFs {
         if let Some(previous) = previous {
             if valid.contains(SetattrValid::MODE) {
                 let owner_access = match previous.st_mode & libc::S_IFMT {
-                    libc::S_IFREG | libc::S_IFSOCK => Some(0o600),
+                    libc::S_IFREG | libc::S_IFSOCK | libc::S_IFIFO => Some(0o600),
                     libc::S_IFDIR => Some(0o700),
                     _ => None,
                 };
@@ -4900,7 +4906,10 @@ impl FileSystem for OverlayFs {
         #[cfg(target_os = "linux")]
         if let Some(previous) = previous {
             if valid.intersects(SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID)
-                || previous.st_mode & libc::S_IFMT == libc::S_IFSOCK
+                || matches!(
+                    previous.st_mode & libc::S_IFMT,
+                    libc::S_IFSOCK | libc::S_IFIFO
+                )
                 || pvisor_overlay_core::sys::get_xattr(
                     &self.core.upper_path(&path),
                     OsStr::new("user.containers.override_stat"),
@@ -4984,8 +4993,10 @@ impl FileSystem for OverlayFs {
         let (_operation, path) = self.write_child_operation(parent, name)?;
         #[cfg(target_os = "linux")]
         let virtual_parent = if self.virtual_metadata
-            && matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFSOCK)
-        {
+            && matches!(
+                mode & libc::S_IFMT,
+                libc::S_IFREG | libc::S_IFSOCK | libc::S_IFIFO
+            ) {
             Some(self.entry(ctx, &self.path(parent)?, parent)?.attr)
         } else {
             None
@@ -4994,8 +5005,6 @@ impl FileSystem for OverlayFs {
         let (native_ctx, native_mode, native_umask) = if virtual_parent.is_some() {
             // Like CREATE/MKDIR, unprivileged node types keep native backing
             // accessible to its host owner, with guest identity stored below.
-            // FIFO/device nodes retain the original checks: Linux does not
-            // support our user-xattr identity record on those native types.
             (
                 self.private_create_context(ctx),
                 (mode & libc::S_IFMT) | 0o600,
@@ -6436,7 +6445,12 @@ mod tests {
                 gid: 70,
                 pid: 123,
             };
-            for (name, kind) in [(c"socket", libc::S_IFSOCK), (c"regular", libc::S_IFREG)] {
+            let cases = [
+                (c"socket", libc::S_IFSOCK),
+                (c"regular", libc::S_IFREG),
+                (c"fifo", libc::S_IFIFO),
+            ];
+            for (name, kind) in cases {
                 let created = fs
                     .mknod(
                         guest,
@@ -6462,6 +6476,7 @@ mod tests {
                 assert_eq!(native.uid(), unsafe { libc::geteuid() });
                 assert_eq!(native.mode() & 0o7777, 0o600);
                 assert_eq!(native.file_type().is_socket(), kind == libc::S_IFSOCK);
+                assert_eq!(native.file_type().is_fifo(), kind == libc::S_IFIFO);
                 let observed = fs.getattr(guest, created.inode, None).unwrap().0;
                 assert_eq!(observed.st_uid, 70);
                 assert_eq!(observed.st_gid, 4242);
@@ -6481,7 +6496,7 @@ mod tests {
             }
             drop(fs);
             let reopened = parent_cache_fixture(temp.path());
-            for (name, kind) in [(c"socket", libc::S_IFSOCK), (c"regular", libc::S_IFREG)] {
+            for (name, kind) in cases {
                 let entry = reopened.lookup(root, fuse::ROOT_ID, name).unwrap();
                 assert_eq!(entry.attr.st_uid, 70);
                 assert_eq!(entry.attr.st_gid, 4242);

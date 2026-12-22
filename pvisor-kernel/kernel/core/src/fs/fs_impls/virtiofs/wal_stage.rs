@@ -887,6 +887,15 @@ impl WalStage {
                     },
                 )
             }
+            WalNode::Fifo(_) => (
+                mode,
+                Operation::Fifo {
+                    directory,
+                    name,
+                    mode: mode.bits(),
+                    owner: (owner.into(), group.into()),
+                },
+            ),
             WalNode::Socket => (
                 mode,
                 Operation::Socket {
@@ -951,6 +960,11 @@ impl WalStage {
                 Metadata::new_dir(ino, mode, PAGE_SIZE, fs.container_device_id())
             }
             WalNode::File(_) => Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id()),
+            WalNode::Fifo(_) => {
+                let mut attrs = Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id());
+                attrs.type_ = InodeType::NamedPipe;
+                attrs
+            }
             WalNode::Socket => {
                 let mut attrs = Metadata::new_file(ino, mode, PAGE_SIZE, fs.container_device_id());
                 attrs.type_ = InodeType::Socket;
@@ -1285,7 +1299,7 @@ impl WalStage {
         let attrs = self.metadata(ino)?;
         if !matches!(
             attrs.type_,
-            InodeType::File | InodeType::Dir | InodeType::Socket
+            InodeType::File | InodeType::Dir | InodeType::Socket | InodeType::NamedPipe
         ) {
             return_errno!(Errno::EOPNOTSUPP);
         }
@@ -1310,7 +1324,7 @@ impl WalStage {
         let attrs = self.metadata(ino)?;
         if !matches!(
             attrs.type_,
-            InodeType::File | InodeType::Dir | InodeType::Socket
+            InodeType::File | InodeType::Dir | InodeType::Socket | InodeType::NamedPipe
         ) {
             return_errno!(Errno::EOPNOTSUPP);
         }
@@ -1384,7 +1398,7 @@ impl WalStage {
         let attrs = self.metadata(ino)?;
         if !matches!(
             attrs.type_,
-            InodeType::File | InodeType::Dir | InodeType::Socket
+            InodeType::File | InodeType::Dir | InodeType::Socket | InodeType::NamedPipe
         ) {
             return_errno!(Errno::EINVAL);
         }
