@@ -7,7 +7,7 @@ from pathlib import Path
 
 from status import ARMS, delta
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "numbered"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "tasks"))
 from verify import attempts, verify
 
 LABELS = {"exact": "一致", "equivalent": "等价", "different": "不同", "unverified": "未确认"}
@@ -119,7 +119,7 @@ def render_round(root, round_id):
         )
         groups[kind].append((runs, wait, files, terminal))
         rows.append(
-            f"| {number} | `{task.name}` | {kind} | {state} | "
+            f"| {number} | `{config['trial'].partition('__')[0]}` | {kind} | {state} | "
             + " | ".join(times)
             + f" | {' / '.join(files)} | {' / '.join(terminal)} | {checkpoints} | {official} | `{directory.name}` |"
         )

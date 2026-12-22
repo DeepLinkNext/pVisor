@@ -48,16 +48,15 @@ def trials(task):
     first = config["trial"]
     if "image_trial" in config:
         return [first]
-    return [
-        first,
-        *(key for key in inventory() if key.startswith(task.name + "__") and key != first),
-    ]
+    prefix = first.partition("__")[0] + "__"
+    return [first, *(key for key in inventory() if key.startswith(prefix) and key != first)]
 
 
 def fixtures(task, config):
-    if type(config["number"]) is not int or config["number"] < 1:
-        raise ValueError("expected a positive task number")
-    return task.parent.parent / "numbered" / str(config["number"]) / "trajectories"
+    number = config["number"]
+    if type(number) is not int or number < 1 or task.name != str(number):
+        raise ValueError("task number does not match directory")
+    return task / "trajectories"
 
 
 def inputs(task, *, solution=False, trial=None):
@@ -70,7 +69,9 @@ def inputs(task, *, solution=False, trial=None):
     if trial != default:
         config.pop("pace_heredoc", None)
     spec = inventory()[config.get("image_trial", trial)]
-    if task.name != trial.split("__")[0] or ("image_trial" in config and trial != default):
+    if trial.partition("__")[0] != default.partition("__")[0] or (
+        "image_trial" in config and trial != default
+    ):
         raise ValueError("trial does not belong to this task")
     if solution:
         config["outputs"].extend(config.get("solution_outputs", []))

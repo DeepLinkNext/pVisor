@@ -32,7 +32,7 @@ OverlayFS 示例还需要 macFUSE 或 FUSE3。
 ## 工具执行接入示例
 
 [Terminal-Bench 三端复验](terminal_bench/) 在 Docker、Linux FW 和 RNGK 上运行同一输入。
-可[按题号测试](terminal_bench/numbered/)、[回放轨迹](terminal_bench/replay/)或查看
+可[按题号测试](terminal_bench/tasks/)、[回放轨迹](terminal_bench/replay/)或查看
 [三端报告](terminal_bench/terminal-bench-single.md)。独立运行，不加入 `mise run examples`。
 
 [07-vm-task](pvisor/07-vm-task) 以调用脚本和 CLI 适配函数执行 `qutebrowser-667` SWE 工具片段，

@@ -26,10 +26,11 @@ def latest(task):
 
 
 def row(task):
-    number = json.loads((task / "task.json").read_text())["number"]
+    config = json.loads((task / "task.json").read_text())
+    number, name = config["number"], config["trial"].partition("__")[0]
     data = latest(task)
     if not data:
-        return number, task.name, "—", "—", "—", "no run"
+        return number, name, "—", "—", "—", "no run"
     runs = data["runs"]
     cells = [
         f"{r['seconds']:.3f}" if r["complete"] else f"{r['calls']}/{data['expected']} incomplete"
@@ -38,7 +39,7 @@ def row(task):
     status = data.get("error") or (
         "unfinished" if len(runs) < 3 else " / ".join(r["comparison"] for r in runs[1:])
     )
-    return number, task.name, *cells, *(["—"] * (3 - len(cells))), status.replace("|", "\\|")
+    return number, name, *cells, *(["—"] * (3 - len(cells))), status.replace("|", "\\|")
 
 
 def comparison(ref, other, outputs):
@@ -166,7 +167,7 @@ def update(report=REPORT, root=ROOT, *, round_id=None):
             section = render_round(root, round_id)
         else:
             records = [
-                (d["number"], task.name, d)
+                (d["number"], d["trial"].partition("__")[0], d)
                 for task in root.iterdir()
                 if (task / "task.json").is_file() and (d := latest(task))
             ]

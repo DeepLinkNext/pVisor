@@ -19,6 +19,8 @@ class ReplayTests(unittest.TestCase):
             task = path.parent
             with self.subTest(task=task.name):
                 config = json.loads(path.read_text())
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(task.name, str(config["number"]))
                 self.assertNotIn(config["number"], numbers)
                 numbers.add(config["number"])
                 self.assertIn(config.get("image_trial", config["trial"]), inventory)
@@ -60,10 +62,14 @@ class ReplayTests(unittest.TestCase):
                 self.assertGreaterEqual(stage["seconds"], 0)
 
     def test_excluded_task_cannot_launch(self):
-        task = run.TASKS / "db-wal-recovery"
+        task = run.TASKS / "26"
         self.assertEqual(run.trials(task), [])
         with self.assertRaisesRegex(ValueError, "outside this replay suite"):
             run.inputs(task)
+
+    def test_numbered_task_rejects_another_tasks_trial(self):
+        with self.assertRaisesRegex(ValueError, "trial does not belong"):
+            run.inputs(run.TASKS / "7", trial=run.trials(run.TASKS / "1")[0])
 
     def test_local_input_is_never_silently_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,7 +82,7 @@ class ReplayTests(unittest.TestCase):
     def test_scheduling_paces_only_the_reviewed_trial_and_preserves_input(self):
         import replay
 
-        task = run.TASKS / "constraints-scheduling"
+        task = run.TASKS / "23"
         config, _, calls = run.inputs(task)
         for trial in run.trials(task):
             if trial != config["trial"]:
@@ -115,14 +121,14 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(status.latest(task)["selection"], "all")
 
     def test_solution_outputs_are_not_required_from_the_original_trace(self):
-        task = run.TASKS / "build-cython-ext"
+        task = run.TASKS / "7"
         original, _, _ = run.inputs(task)
         solution, _, _ = run.inputs(task, solution=True)
         self.assertEqual(original["outputs"], ["/app/pyknotid/pyknotid/make/torus.py"])
         self.assertEqual(solution["outputs"], original["outputs"] + ["/app/pyknotid-result.json"])
 
     def test_bn_verification_dependencies_do_not_change_replay(self):
-        task = run.TASKS / "bn-fit-modify"
+        task = run.TASKS / "12"
         original, spec, calls = run.inputs(task)
         solution, solution_spec, _ = run.inputs(task, solution=True)
         self.assertEqual(len(calls), 323)
@@ -140,7 +146,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(set(staged), {"solution.sh", "test_outputs.py"})
 
     def test_cancellation_verifier_uses_the_recorded_candidate(self):
-        task = run.TASKS / "cancel-async-tasks"
+        task = run.TASKS / "2"
         config, _, calls = run.inputs(task)
         source = (run.fixtures(task, config) / "candidate.py.txt").read_text()
         self.assertEqual(
@@ -160,7 +166,7 @@ class ReplayTests(unittest.TestCase):
                         **config.get("solution_inputs", {}),
                     },
                 )
-        task = run.TASKS / "large-scale-text-editing"
+        task = run.TASKS / "4"
         config, spec, _ = run.inputs(task, solution=True)
         config["solution_inputs"]["gen_large_csv.py"] = "0" * 64
         with (
@@ -171,7 +177,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_solution_runs_offline_and_requires_success_and_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "tasks" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "7"
             task.mkdir(parents=True)
             (task / "solution.sh").write_text("exit 0\n")
             config = dict(number=7, trial="fixture", outputs=["/target"], solution_timeout=1200)
@@ -222,7 +228,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_all_trajectories_default_first_isolated_and_not_in_single_report(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "tasks" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "7"
             task.mkdir(parents=True)
             names = ["fixture__b", "fixture__a", "fixture__c"]
             config = dict(number=7, trial=names[0], outputs=[])
@@ -264,7 +270,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(len(list(task.glob(".work/batch-*/*/summary.json"))), 3)
 
     def test_fix_git_only_checks_the_pinned_merge_trial(self):
-        task = run.TASKS / "fix-git"
+        task = run.TASKS / "9"
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             for trial in run.trials(task):
                 config, spec, calls = run.inputs(task, trial=trial)
@@ -310,7 +316,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_command_comparison_reuses_image_but_not_default_results(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "tasks" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "1"
             task.mkdir(parents=True)
             config = dict(number=1, trial="fixture", outputs=["/target"])
             run.save(task / "task.json", config)
@@ -404,7 +410,7 @@ class ReplayTests(unittest.TestCase):
             for n in (1, 2):
                 folder = root / str(n) / ".work/run-test"
                 folder.mkdir(parents=True)
-                run.save(root / str(n) / "task.json", {"number": n})
+                run.save(root / str(n) / "task.json", {"number": n, "trial": "example__abc"})
                 runs = [
                     dict(backend=a, calls=1, complete=True, seconds=n, files={})
                     for a in run.BACKENDS[: 3 if n == 1 else 1]
@@ -413,6 +419,7 @@ class ReplayTests(unittest.TestCase):
                     folder / "summary.json",
                     dict(
                         number=n,
+                        trial="example__abc",
                         outputs=["/x"],
                         binary_sha256="abc",
                         runs=runs,
@@ -425,7 +432,7 @@ class ReplayTests(unittest.TestCase):
             self.assertTrue(text.startswith("title\n") and text.endswith("\nhistory\n"))
             self.assertIn("| Docker | 1.000 | 基线 | 0.500 |", text)
             self.assertIn("均未取得 / 均未取得", text)
-            self.assertIn("| 2 | `2` | 待完成 | 2.000 (1/1)", text)
+            self.assertIn("| 2 | `example` | 待完成 | 2.000 (1/1)", text)
             status.update(report, root)
             self.assertEqual(text, report.read_text())
 
@@ -471,9 +478,11 @@ class ReplayTests(unittest.TestCase):
     def test_tagged_round_excludes_baseline_and_single_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            task = root / "example"
+            task = root / "2"
             task.mkdir()
-            run.save(task / "task.json", {"number": 2, "outputs": ["/out"]})
+            run.save(
+                task / "task.json", {"number": 2, "trial": "example__abc", "outputs": ["/out"]}
+            )
             report = root / "report.md"
             report.write_text("<!-- tb-round:start -->\n<!-- tb-round:end -->\noriginal\n")
             for name, tag, selection in (
@@ -507,9 +516,11 @@ class ReplayTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            task = root / "example"
+            task = root / "2"
             task.mkdir()
-            run.save(task / "task.json", {"number": 2, "outputs": ["/out"]})
+            run.save(
+                task / "task.json", {"number": 2, "trial": "example__abc", "outputs": ["/out"]}
+            )
             for stamp, mode in enumerate(("solution", "default"), 1):
                 path = task / ".work" / mode / "summary.json"
                 path.parent.mkdir(parents=True)

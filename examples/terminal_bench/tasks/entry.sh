@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+task=$(cd "$(dirname "$0")" && pwd -P)
+backend=${1-all}
+if [[ $# -gt 1 || ${0##*/} != test.sh ]]; then
+    echo "Usage: test.sh [all|docker|linux-fw|rngk|prepare]" >&2
+    exit 2
+fi
+case "$backend" in
+    prepare) exec python3 -Bu "$task/../../run.py" "$task" prepare --all-trajectories ;;
+    all|docker|linux-fw|rngk) ;;
+    *) echo "Expected all, docker, linux-fw, rngk or prepare" >&2; exit 2 ;;
+esac
+
+case "${task##*/}" in
+    10|26|75)
+        echo "Skipped by safety review: ${task##*/} (prepare only)" >&2
+        exit 2 ;;
+esac
+
+mode=()
+if [[ -f "$task/solution.sh" ]]; then
+    mode=(--solution)
+elif [[ -f "$task/probe.json" ]]; then
+    mode=(--check-probe)
+fi
+exec python3 -Bu "$task/../../run.py" "$task" "$backend" "${mode[@]}"
