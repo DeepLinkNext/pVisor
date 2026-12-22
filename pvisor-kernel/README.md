@@ -1036,7 +1036,14 @@ interruptible copy-up before its timestamps change.
 While timestamps are pending, reads and private mappings keep using the lower
 data. A writable open, rename or link promotion transfers the pending times
 to the upper. Removing the last name cancels pending writeback without changing
-what an existing handle can read.
+what an existing handle can read. Further timestamp changes on that handle
+remain private to the unlinked inode, even after the name is reused.
+
+Writeback copies ownership from the lower inode into the workdir temp even
+if the thread calling sync has dropped privileges. The internal rename keeps
+file ctime and parent directory times intact. For a non-root WAL destination,
+the rename and parent timestamp restoration share one journal admission.
+User timestamp changes and renames retain their ordinary checks and effects.
 
 File sync materializes a pending file before syncing it. Merged `syncfs`
 (including the pre-fork root sync) takes a snapshot of the dirty dentries,
@@ -1059,6 +1066,13 @@ disposable WAL guest with six different nonempty, single-link regular files
 from the immutable image. Pass the six paths as positional arguments to
 `python3 metadata_copyup.py`. The probe modifies or removes those files.
 Expect `METADATA_COPYUP_OK` and exit 0.
+
+Run [the sync probe](tests/metadata_sync.py) as root in a separate fresh WAL
+guest with three expendable single-link image files below the deferral budget.
+Use files owned by a UID other than 65534. It checks file and mount sync
+after dropping privileges, including parent timestamps and a subsequent
+rename, and checks an open descriptor after unlink and name reuse.
+Expect `METADATA_SYNC_OK` and exit zero.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the

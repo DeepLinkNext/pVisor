@@ -777,16 +777,16 @@ impl Namespace {
     }
 
     fn accept(&mut self, record: Record) -> Result<(), Error> {
-        self.reserve()?;
+        self.reserve(1)?;
         self.apply_reserved(record);
         Ok(())
     }
 
-    fn reserve(&mut self) -> Result<(), Error> {
-        if self.record_count() >= self.limit {
+    fn reserve(&mut self, count: usize) -> Result<(), Error> {
+        if count > self.limit.saturating_sub(self.record_count()) {
             return Err(Error::Full);
         }
-        self.commits.try_reserve(1).map_err(|_| Error::Full)
+        self.commits.try_reserve(count).map_err(|_| Error::Full)
     }
 
     fn apply_reserved(&mut self, record: Record) {
