@@ -1,5 +1,6 @@
 use super::*;
 
+/// Build from a Dockerfile with VM-isolated RUN steps.
 #[derive(Debug, Args)]
 pub(crate) struct Build {
     /// Local directory used as the build context.

@@ -245,7 +245,11 @@ fn parser_non_tty_and_json_errors_are_inert() {
         vec!["--all", "--output-dir", "removed-store"],
     ] {
         let out = f.run(&options);
-        assert_eq!(out.status.code(), Some(2), "{options:?}: {out:?}");
+        let expected = match options.get(1).copied() {
+            Some("--force" | "--yes" | "--export" | "--target" | "-o" | "--output-dir") => 125,
+            _ => 2,
+        };
+        assert_eq!(out.status.code(), Some(expected), "{options:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
     }
     for options in [
@@ -764,7 +768,7 @@ fn removed_target_and_storage_aliases_are_rejected_as_json_argument_errors() {
     let before = tree_snapshot(f.root.path());
     for flag in ["--target", "-o", "--output-dir"] {
         let output = f.run(&["--all", flag, f.target.to_str().unwrap(), "--json"]);
-        let value = object(&output, 2);
+        let value = object(&output, 125);
         assert_eq!(value["status"], "error");
         assert!(value["source"].is_null());
         assert!(

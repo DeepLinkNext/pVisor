@@ -4,10 +4,10 @@ use pvisor::docker::compose::{BuildPolicy, BuildSettings, Project, RecreatePolic
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct ComposeArgs {
-    /// One Compose YAML/JSON file; merging multiple files is unsupported.
+    /// Use a single Compose YAML or JSON file.
     #[arg(short, long)]
     file: Option<PathBuf>,
-    /// Override the project name (otherwise env, top-level name, then directory).
+    /// Override the project name.
     #[arg(short = 'p', long)]
     project_name: Option<String>,
     #[command(subcommand)]
@@ -15,59 +15,77 @@ pub(in crate::cli) struct ComposeArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 enum ComposeCommand {
     /// Validate and print resolved configuration (may contain secrets).
     Config {
+        /// Validate without printing the configuration.
         #[arg(short, long)]
         quiet: bool,
+        /// Print only service names.
         #[arg(long)]
         services: bool,
     },
-    /// Pull selected service images, without creating containers.
+    /// Pull service images without creating containers.
     Pull(Services),
-    /// Build selected local service images using the isolated builder.
+    /// Build local service images.
     Build {
+        /// Skip cached build steps.
         #[arg(long)]
         no_cache: bool,
+        /// Pull base images before building.
         #[arg(long)]
         pull: bool,
         services: Vec<String>,
     },
-    /// Create/start services and their dependencies in separate VMs.
+    /// Create and start services in the background.
     Up {
-        /// This initial profile requires detached mode.
+        /// Run in the background (required unless using --wait).
         #[arg(short, long, required_unless_present = "wait")]
         detach: bool,
-        /// Wait until services are running/healthy; implies detached mode.
+        /// Wait for running or healthy services in the background.
         #[arg(long)]
         wait: bool,
         /// Bound dependency/readiness waits in seconds (VM startup has its own bound).
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         wait_timeout: u64,
+        /// Build images before starting containers.
         #[arg(long, conflicts_with = "no_build")]
         build: bool,
+        /// Skip image builds.
         #[arg(long)]
         no_build: bool,
+        /// Replace containers even if unchanged.
         #[arg(long, conflicts_with = "no_recreate")]
         force_recreate: bool,
+        /// Keep existing containers even if configuration changes.
         #[arg(long)]
         no_recreate: bool,
+        /// Skip dependencies of the selected services.
         #[arg(long)]
         no_deps: bool,
+        /// Wait this many seconds before forcing a stop.
         #[arg(short = 't', long)]
         timeout: Option<u64>,
         services: Vec<String>,
     },
-    /// List project containers, including stopped containers with --all.
+    /// List project containers.
     Ps {
+        /// Include stopped containers.
         #[arg(short, long)]
         all: bool,
+        /// Print only container IDs.
         #[arg(short, long)]
         quiet: bool,
         services: Vec<String>,
     },
-    /// Fetch service output, prefixed by service name.
+    /// Show logs prefixed by service name.
     Logs {
+        /// Follow log output.
         #[arg(short, long)]
         follow: bool,
         services: Vec<String>,
@@ -77,32 +95,39 @@ enum ComposeCommand {
         /// Disable pseudo-TTY allocation, e.g. in scripts.
         #[arg(short = 'T', long)]
         no_tty: bool,
+        /// Keep standard input open.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         interactive: bool,
+        /// Set an environment variable (KEY or KEY=VALUE).
         #[arg(short = 'e', long = "env")]
         env: Vec<String>,
+        /// Set the working directory.
         #[arg(short = 'w', long = "workdir")]
         cwd: Option<PathBuf>,
+        /// Run as USER or USER:GROUP.
         #[arg(short = 'u', long)]
         user: Option<String>,
         #[arg(required = true, num_args = 2.., trailing_var_arg = true, value_names = ["SERVICE", "COMMAND"])]
         invocation: Vec<String>,
     },
-    /// Start existing selected containers without recreating them.
+    /// Start existing service containers.
     Start(Services),
-    /// Stop selected services, retaining their writable files.
+    /// Stop services and retain their writable files.
     Stop {
+        /// Wait this many seconds before forcing a stop.
         #[arg(short = 't', long)]
         timeout: Option<u64>,
         services: Vec<String>,
     },
-    /// Stop/remove project containers and their owned default network.
+    /// Remove project containers and the project network.
     Down {
         /// Remove recorded project containers and the owned default network by explicit project name.
         #[arg(long)]
         project_only: bool,
+        /// Wait this many seconds before forcing a stop.
         #[arg(short = 't', long)]
         timeout: Option<u64>,
+        /// Remove containers for services absent from the file.
         #[arg(long)]
         remove_orphans: bool,
         /// Explicitly remove owned named volumes and container anonymous volumes.

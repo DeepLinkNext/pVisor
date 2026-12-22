@@ -2,19 +2,29 @@
 use super::*;
 use pvisor_daemon::api::{PreparedCatalog, PreparedCatalogService};
 
+/// Publish a lazy image to a directory, S3 or GCS.
 #[derive(Debug, Args)]
+#[command(
+    after_help = "The JSON receipt contains source, image_handle, digest and platform.\nPass source to pull --from. OCI registry push is unsupported."
+)]
 pub(in crate::cli) struct Push {
+    /// Local image name, ID or prepared template name.
     image: String,
-    /// Publish to s3://BUCKET/PREFIX, gs://BUCKET/PREFIX or file:///ABSOLUTE/PATH.
-    #[arg(long)]
+    /// Required destination (file:///, s3:// or gs://).
+    #[arg(long, value_name = "URI")]
     to: Option<String>,
     /// Select an existing prepared template instead of an ordinary local image.
     #[arg(long)]
     images_dir: Option<PathBuf>,
 }
 
+/// Pull an OCI image or import a pinned lazy image.
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Lazy images\n  Set SOURCE to the source URL in the push receipt. Keep the publication\n  available for on-demand file reads. A failed refresh keeps the old image."
+)]
 pub(in crate::cli) struct Pull {
+    /// OCI reference or local name for the imported image.
     pub(super) image: String,
     /// Select the OCI platform; lazy imports retain the publication's platform.
     #[arg(long, value_parser = ["linux/amd64", "linux/arm64", "linux/arm64/v8"], conflicts_with_all = ["from", "images_dir"])]
@@ -28,10 +38,10 @@ pub(in crate::cli) struct Pull {
     /// Read the OCI registry password from stdin.
     #[arg(long, requires = "username", conflicts_with = "password")]
     pub(super) password_stdin: bool,
-    /// Import a fixed file:///, s3://, gs:// or HTTP(S) publication instead of pulling OCI.
-    #[arg(long)]
+    /// Import a fixed file:///, s3://, gs:// or HTTP(S) publication.
+    #[arg(long, value_name = "SOURCE")]
     from: Option<String>,
-    /// Allow an explicit lazy import to replace an existing local name.
+    /// Replace an existing name when using --from or --images-dir.
     #[arg(long)]
     refresh: bool,
     /// Import into the prepared-template catalog; without --from use its registries.

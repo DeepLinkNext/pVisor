@@ -39,64 +39,60 @@ impl DockerCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum DockerCommand {
-    /// Build a local Dockerfile using VM-isolated RUN instructions.
     Build(build::Build),
     /// Manage local build cache.
     Builder(builder::BuilderArgs),
-    /// Manage image-based Compose projects without a Docker daemon.
+    /// Run Compose projects in separate VMs without Docker.
     Compose(compose::ComposeArgs),
-    /// Run an image in its own VM, or use @root to run host-installed tools (Linux x86_64).
-    #[command(disable_help_flag = true)]
+    #[command(
+        disable_help_flag = true,
+        override_usage = "pvisor run [OPTIONS] IMAGE [COMMAND [ARG...]]"
+    )]
     Run(Box<Run>),
-    /// Manage containers using Docker's grouped command spelling.
+    /// Manage containers.
     Container {
         #[command(subcommand)]
         command: ContainerCommand,
     },
-    /// Manage images using Docker's grouped command spelling.
+    /// Manage local and lazy images.
+    #[command(
+        after_help = "Examples:\n  pvisor image pull alpine:3.20\n  SOURCE=$(pvisor image push alpine:3.20 --to file:///tmp/pv | jq -r .source)\n  pvisor image pull alpine:lazy --from \"$SOURCE\""
+    )]
     Image {
         #[command(subcommand)]
         command: ImageCommand,
     },
     /// Manage container networks.
     Network(network::NetworkArgs),
-    /// Manage persistent local volumes.
+    /// Manage local volumes.
     Volume(volume_cli::VolumeArgs),
-    /// Download an OCI image or import a pinned lazy publication.
     Pull(transfer::Pull),
-    /// Publish a local image to an explicit S3 or file destination.
     Push(transfer::Push),
-    /// List locally pulled images.
     Images(ListImages),
-    /// Remove one or more local image references.
     Rmi(RemoveImages),
-    /// Execute a command inside a running container VM.
     Exec(Exec),
-    /// List containers.
     Ps(List),
-    /// Start one or more stopped containers, retaining their writable files.
     Start(Start),
-    /// Stop one or more running containers.
     Stop(Stop),
-    /// Remove one or more containers.
     Rm(Remove),
-    /// Fetch container stdout and stderr.
     Logs(Logs),
-    /// Stop and restart containers, retaining their files and volumes.
     Restart(Restart),
-    /// Print the selected container generation's exit code.
+    /// Wait for containers to stop and print their exit codes.
     Wait(Select),
-    /// Copy files between a host and a container.
     Cp(Copy),
-    /// Inspect Session/container or image metadata; --files opens a task view.
+    /// Display details of containers, images or Sessions.
     Inspect(Inspect),
-    /// Signal the selected Session's main execution.
     Kill(Kill),
 }
 
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 pub(super) enum ContainerCommand {
-    /// Fork an idle running VM, sharing one immutable RAM image.
+    /// Fork an idle VM into containers sharing an immutable RAM image.
     Branch {
         source: String,
         /// Allow each child to offload private RAM to its own sparse backing.
@@ -108,55 +104,65 @@ pub(super) enum ContainerCommand {
         /// Physical page-sharing pool for post-fork private guest pages.
         #[arg(long, requires = "pressure_cgroup")]
         memory_pool: Option<PathBuf>,
+        /// Names for the new containers.
         #[arg(long, required=true, num_args=1..)]
         names: Vec<String>,
     },
-    /// Park a fork child and reclaim its RAM until an explicit resume.
+    /// Reclaim a forked container's RAM until it resumes.
     Offload {
         child: String,
     },
-    /// Resume an offloaded fork child.
+    /// Resume an offloaded container.
     Resume {
         child: String,
     },
-    #[command(disable_help_flag = true)]
+    #[command(
+        disable_help_flag = true,
+        override_usage = "pvisor container run [OPTIONS] IMAGE [COMMAND [ARG...]]"
+    )]
     Run(Box<Run>),
     Exec(Exec),
-    #[command(alias = "list", alias = "ps")]
+    #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
     Start(Start),
     Stop(Stop),
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm(Remove),
     Logs(Logs),
+    /// Display container details.
     Inspect(Inspect),
     Restart(Restart),
+    /// Wait for containers to stop and print their exit codes.
     Wait(Select),
     Cp(Copy),
     Kill(Kill),
 }
 
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 pub(super) enum ImageCommand {
     Build(Box<build::Build>),
-    /// Download an OCI image or import a pinned lazy publication.
     Pull(transfer::Pull),
-    /// Publish a local image to an explicit S3 or file destination.
     Push(transfer::Push),
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls(ListImages),
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm(RemoveImages),
-    /// Reclaim temporary work left by interrupted local image imports.
+    /// Clean up interrupted imports.
     PruneStaging,
-    /// Reclaim unreferenced local pool revisions and content objects.
+    /// Reclaim unreferenced image data.
     Prune(maintenance::PruneImages),
-    /// Report local image pool usage.
+    /// Show image pool disk usage.
     Df(maintenance::DfImages),
-    /// Verify local image metadata and content objects.
+    /// Verify image metadata and content.
     Verify(maintenance::VerifyImages),
-    /// Report local store usage or a cache server's request counters.
+    /// Show local or remote cache statistics.
     Stats(maintenance::StatsImages),
+    /// Show image metadata and pinned sources.
     Inspect(Inspect),
 }
 
@@ -200,6 +206,7 @@ impl DockerCommand {
     }
 }
 
+/// Run an image in its own VM or use @root for Linux x86_64 host tools.
 #[derive(Debug, Args)]
 pub(super) struct Run {
     /// Print help; -h is reserved for Docker's currently unsupported hostname option.
@@ -208,34 +215,46 @@ pub(super) struct Run {
     /// Select the image platform. Execution currently requires the native platform.
     #[arg(long, value_parser = ["linux/amd64", "linux/arm64", "linux/arm64/v8"])]
     platform: Option<String>,
+    /// Assign a name to the container.
     #[arg(long)]
     name: Option<String>,
+    /// Run in the background and print the container ID.
     #[arg(short, long)]
     detach: bool,
+    /// Remove the container and anonymous volumes on exit.
     #[arg(long)]
     rm: bool,
+    /// Keep standard input open.
     #[arg(short, long)]
     interactive: bool,
+    /// Allocate a pseudo-terminal.
     #[arg(short = 't', long)]
     tty: bool,
+    /// Set an environment variable (KEY or KEY=VALUE).
     #[arg(short = 'e', long = "env", action = clap::ArgAction::Append)]
     env: Vec<String>,
+    /// Read environment variables from a file.
     #[arg(long = "env-file")]
     env_files: Vec<PathBuf>,
+    /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
+    /// Run as USER or USER:GROUP.
     #[arg(short = 'u', long)]
     user: Option<String>,
+    /// Override the image entrypoint.
     #[arg(long)]
     entrypoint: Option<String>,
     /// Bind or volume: HOST:GUEST[:ro|rw|stage]; with @root, use PATH:/:stage for changeset storage.
     #[arg(short = 'v', long = "volume")]
     volumes: Vec<String>,
+    /// Publish a TCP port ([[HOST_IP:]HOST_PORT:]PORT).
     #[arg(short = 'p', long = "publish")]
     ports: Vec<String>,
     /// Native vCPU count; fractional Docker CPU quotas are unsupported.
     #[arg(long, default_value_t = 2)]
     cpus: u8,
+    /// Set total guest RAM.
     #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
     memory: u32,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
@@ -251,7 +270,7 @@ pub(super) struct Run {
     #[arg(long, value_name = "DIR")]
     shared_kernel_base: Option<PathBuf>,
     /// Network: bridge (image default), none (@root default), or a user-defined network (image only).
-    #[arg(long, alias = "net")]
+    #[arg(long, visible_alias = "net")]
     network: Option<String>,
     /// Static IPv4 in a user-defined network's configured subnet.
     #[arg(long)]
@@ -274,7 +293,7 @@ pub(super) struct Run {
     /// Permit a detached guest to fork into independent children.
     #[arg(long)]
     branchable: bool,
-    /// Image or @root, followed by the optional command and its literal arguments.
+    /// Image and optional command. Use @root for host tools on Linux x86_64.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_names = ["IMAGE", "COMMAND"])]
     invocation: Vec<String>,
 }
@@ -378,6 +397,8 @@ pub(super) struct Select {
     #[arg(required = true, num_args = 1..)]
     containers: Vec<String>,
 }
+
+/// Start one or more stopped containers.
 #[derive(Debug, Args)]
 pub(super) struct Start {
     /// Stream the new execution's output and return its exit status (one container).
@@ -386,65 +407,91 @@ pub(super) struct Start {
     #[command(flatten)]
     select: Select,
 }
+
+/// Stop one or more running containers.
 #[derive(Debug, Args)]
 pub(super) struct Stop {
     /// Seconds before force-stop; -1 waits indefinitely for graceful exit.
     #[arg(short = 't', long, allow_hyphen_values = true, value_parser = clap::value_parser!(i64).range(-1..))]
     timeout: Option<i64>,
+    /// Override the stop signal.
     #[arg(short = 's', long)]
     signal: Option<String>,
     #[arg(required = true, num_args = 1..)]
     containers: Vec<String>,
 }
+
+/// Remove one or more containers.
 #[derive(Debug, Args)]
 pub(super) struct Remove {
     /// Finish an interrupted directory cleanup by full container ID.
     #[arg(long, conflicts_with_all = ["force", "volumes"])]
     retired: bool,
+    /// Force removal of a running container.
     #[arg(short, long)]
     force: bool,
+    /// Remove associated anonymous volumes.
     #[arg(short, long)]
     volumes: bool,
     #[arg(required = true, num_args = 1..)]
     containers: Vec<String>,
 }
+
+/// Remove image references.
 #[derive(Debug, Args)]
 pub(super) struct RemoveImages {
+    /// Remove references even when containers use the image.
     #[arg(short, long)]
     force: bool,
     #[arg(required = true, num_args = 1..)]
     images: Vec<String>,
 }
+
+/// List containers.
 #[derive(Debug, Args)]
 pub(super) struct List {
+    /// Include stopped containers.
     #[arg(short, long)]
     all: bool,
+    /// Print only container IDs.
     #[arg(short, long)]
     quiet: bool,
+    /// Print full container IDs.
     #[arg(long)]
     no_trunc: bool,
+    /// Filter results by KEY=VALUE.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
+    /// Format each row as json or with a template.
     #[arg(long)]
     format: Option<String>,
 }
+
+/// List local images or prepared templates.
 #[derive(Debug, Args)]
 pub(super) struct ListImages {
     /// Query the prepared-template catalog instead of ordinary images.
     #[arg(long)]
     images_dir: Option<PathBuf>,
+    /// Print only image IDs.
     #[arg(short, long)]
     quiet: bool,
+    /// Print full image IDs.
     #[arg(long)]
     no_trunc: bool,
+    /// Filter results by KEY=VALUE.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
+    /// Format each row as json or with a template.
     #[arg(long)]
     format: Option<String>,
     repository: Option<String>,
 }
+
+/// Fetch the logs of a container.
 #[derive(Debug, Args)]
 pub(super) struct Logs {
+    /// Follow log output.
     #[arg(short, long)]
     follow: bool,
     container: String,
@@ -454,6 +501,7 @@ pub(super) struct Inspect {
     /// Query a prepared template without resolving or downloading it.
     #[arg(long, conflicts_with_all = ["files", "checkpoint", "command"])]
     images_dir: Option<PathBuf>,
+    /// Format each result as json or with a template.
     #[arg(short = 'f', long)]
     format: Option<String>,
     #[arg(required_unless_present_any = ["files", "checkpoint", "command"], num_args = 1..)]
@@ -464,11 +512,13 @@ pub(super) struct Inspect {
     /// Open a native task's read-only filesystem rather than metadata.
     #[arg(long, conflicts_with_all = ["format", "kind"])]
     files: bool,
+    /// Open the filesystem at a Session checkpoint.
     #[arg(long, conflicts_with_all = ["format", "kind"])]
     checkpoint: Option<String>,
+    /// Look up Sessions in this directory.
     #[arg(
         long = "store",
-        alias = "output-dir",
+        visible_alias = "output-dir",
         short = 'o',
         default_value = ".pvisor/capture"
     )]
@@ -477,8 +527,10 @@ pub(super) struct Inspect {
     command: Vec<String>,
 }
 
+/// Send a signal to containers or cancel a Session.
 #[derive(Debug, Args)]
 pub(super) struct Kill {
+    /// Signal to send to the container.
     #[arg(short = 's', long, default_value = "KILL")]
     signal: String,
     #[arg(required = true, num_args = 1..)]
@@ -486,39 +538,52 @@ pub(super) struct Kill {
     /// Native task cancellation response.
     #[arg(long)]
     json: bool,
+    /// Look up Sessions in this directory.
     #[arg(short = 'o', long, default_value = ".pvisor/capture")]
     output_dir: PathBuf,
 }
 
+/// Restart one or more containers.
 #[derive(Debug, Args)]
 pub(super) struct Restart {
+    /// Seconds before force-stop, or -1 to wait indefinitely.
     #[arg(short = 't', long, allow_hyphen_values = true, value_parser = clap::value_parser!(i64).range(-1..))]
     timeout: Option<i64>,
     #[arg(required = true, num_args = 1..)]
     containers: Vec<String>,
 }
 
+/// Copy files or directories between a container and the host.
 #[derive(Debug, Args)]
 pub(super) struct Copy {
+    /// Host path or CONTAINER:PATH.
     source: String,
+    /// Path on the other side of the copy.
     destination: String,
 }
 
+/// Run a command in a running container.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
     /// Interpret TARGET as a live Session selector (Linux Host sandbox only).
     #[arg(long)]
     session: bool,
+    /// Keep standard input open.
     #[arg(short, long)]
     interactive: bool,
+    /// Allocate a pseudo-terminal.
     #[arg(short = 't', long)]
     tty: bool,
+    /// Set an environment variable (KEY or KEY=VALUE).
     #[arg(short = 'e', long = "env")]
     env: Vec<String>,
+    /// Read environment variables from a file.
     #[arg(long = "env-file")]
     env_files: Vec<PathBuf>,
+    /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
+    /// Run as USER or USER:GROUP.
     #[arg(short = 'u', long)]
     user: Option<String>,
     /// Container (or --session selector), executable and literal arguments.

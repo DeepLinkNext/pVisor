@@ -46,22 +46,14 @@ fn fork_pressure_controls_require_delegation_and_exclude_manual_control() {
 }
 
 #[test]
-fn export_help_is_grouped_and_inert_and_stage_explains_both_network_choices() {
+fn export_help_is_listed_and_inert_and_stage_explains_both_network_choices() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["--help"]);
-    let (containers, rest) = text.split_once("Agent Commands:").unwrap();
-    assert!(
-        containers
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some("export"))
-    );
-    let agents = rest.split("Tools:").next().unwrap();
-    let names: Vec<_> = agents
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .collect();
-    let review = names.iter().position(|n| *n == "review").unwrap();
-    assert_eq!(&names[review..review + 2], &["review", "apply"]);
+    let (_, commands) = text.split_once("Docker-compatible Commands:\n").unwrap();
+    let (docker, agent) = commands.split_once("Agent Commands:\n").unwrap();
+    assert!(docker.contains("\n  export "));
+    assert!(!agent.contains("\n  export "));
+    assert!(agent.contains("\n  review ") && agent.starts_with("  apply "));
     let direct = help(root.path(), &["export", "--help"]);
     assert_eq!(direct, help(root.path(), &["help", "export"]));
     for text in [
@@ -145,12 +137,12 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
         (
             "run",
             // Includes the @root selector, storage and network defaults.
-            "2515bfd8d6ce7ec3e11763e9fa6cdc584ccd295c4ae49f37f99be145de0d4679",
+            "c15d19a4e7b1791c1fcf4aa8460555c07d1326ccf98028b9e8ca6771b43a3c45",
         ),
         (
             "spawn",
             // Includes the runc default and the deprecated OCI binary option.
-            "906ab5a3a633a503b6f2d5b582bb82124ee2b83c408120ed9d44210b5277e905",
+            "0b4a8ab345221f5faf436a784670ed1a57dbb62e7a2f9d525c433050eb4c9a7a",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);

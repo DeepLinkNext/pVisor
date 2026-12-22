@@ -115,12 +115,19 @@ durable stage preparation uses its `Persistence` and `DurableFiles` contracts.
 
 ## Command help and live VM controls
 
-Root help starts with **Commands** (container `run`, `build`, `pull`, `push`, `images`, `rmi`,
-`exec`, `ps`, `start`, `stop`, `rm`, `logs`), **Agent Commands** (Session `spawn`, `stage`,
-`status`, `kill`, `review`, `apply`, `drop`, `inspect`, `checkpoint`, `suspend`,
-`resume`, `fork`) and **Tools** (installed `daemon`/`replay` companions, `feature`,
-`help`). It includes the run-review-apply examples; use `pvisor help COMMAND`
-for command options.
+On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two groups,
+each sorted alphabetically. **Docker-compatible Commands** covers
+the container CLI, including `inspect`, `kill` and `export`. **Agent Commands**
+covers Session workflows and pVisor tools, including `feature`, `vm-check` and
+the installed `daemon` and `replay` companions.
+
+Use `pvisor container --help` to list commands and aliases. Both
+`pvisor help container run` and `pvisor container run --help` show the
+same options and examples. The same applies to nested companion commands
+such as `pvisor help daemon registry list`. Each option section is sorted by
+long name. Unknown CLI options exit with 125. Missing arguments and invalid
+values retain their command-specific exit codes. Options following the
+workload boundary are passed to the workload.
 
 ```bash
 pvisor spawn --safe -- claude
@@ -268,8 +275,7 @@ guidance remain visible. Enabled markers are emitted after command parsing and d
 not measure complete process entry.
 Stage arguments in printed next-step commands use POSIX shell quoting, so paths
 containing spaces, apostrophes or expansion characters remain one literal argument.
-Execution lets clap build the selected parsing path; grouped root help still
-builds the full tree. The generated `help` command never defaults to `spawn`.
+The generated `help` command never defaults to `spawn`.
 `PVISOR_STARTUP_PROFILE=1` additionally records `cli.entry_to_parsed`, measured
 from this frontend's `main` entry and emitted only after informational commands
 have returned. This includes internal dispatch checks and parsing, but excludes
@@ -418,7 +424,7 @@ procedure, and no new recovery CLI is provided. An execution error can leave
 partial target writes. Apply does not run tests automatically or provide a
 multi-file transaction; validate the result separately and stop concurrent
 writers. Exit codes are `0` success/no changes, `2` argument errors, `3` blocked,
-`1` execution/service errors and `130` cancellation.
+`1` execution/service errors, `125` unknown options and `130` cancellation.
 
 ### Applying system changes
 
@@ -628,10 +634,10 @@ escalation. Values below `-1` are rejected before contacting a container.
 
 | Command | Implemented options |
 | --- | --- |
-| `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--shared-kernel-base`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout` |
+| `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
-| `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed S3/HTTP(S) publication, `--refresh`, `--images-dir` |
-| `push`, `image push` | Local image, explicit `--to s3://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir` |
+| `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh`, `--images-dir` |
+| `push`, `image push` | Local image, explicit `--to` with `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir` |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--images-dir` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
@@ -650,14 +656,13 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `restart`, `wait` | Multiple container selectors; restart has `-t/--timeout` |
 | `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; files/directories in live or stopped containers, bounded below |
 
-Publish a local build or pulled image without another conversion command:
+Publish a local build or pulled image directly. This example uses `jq` to read the receipt.
 
 ```sh
 pvisor build -t app:local .
-pvisor push app:local --to s3://bucket/releases
-# Equivalent: pvisor image push app:local --to s3://bucket/releases
-pvisor image pull app:local --from https://mirror.example/releases/PUBLICATION_SHA256
-pvisor image inspect app:local
+SOURCE=$(pvisor push app:local --to s3://bucket/releases | jq -r .source)
+pvisor image pull app:lazy --from "$SOURCE"
+pvisor image inspect --format '{{.Pvisor.Source}}' app:lazy
 ```
 
 Push requires an explicit destination; ordinary OCI registry push is not

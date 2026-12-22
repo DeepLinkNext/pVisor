@@ -33,6 +33,9 @@ mod trajectory;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 
+const COMMAND_HELP: &str =
+    "{about-with-newline}\n{usage-heading}\n  {usage}\n\n{all-args}{after-help}";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pvisor",
@@ -55,7 +58,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Probe current-process virtualization access without booting a guest.
+    /// Check VM access and firmware availability.
     VmCheck {
         /// Emit bounded structured preflight evidence.
         #[arg(long)]
@@ -67,13 +70,13 @@ enum Command {
     Feature(crate::cli::features::FeatureArgs),
     #[command(about = run::RUN_COMMAND_ABOUT, long_about = run::RUN_COMMAND_LONG_ABOUT)]
     Spawn(Box<run::RunArgs>),
-    /// Run a command with all host-root filesystem changes staged for review (Linux only).
+    /// Stage changes to the host filesystem for review (Linux only).
     #[command(long_about = stage::STAGE_LONG_ABOUT)]
     Stage(stage::StageArgs),
 
-    /// Apply selected changes, preview them, or pick paths in a terminal.
+    /// Preview or apply selected staged changes.
     #[command(
-        long_about = "Apply selected staged changes. SOURCE is required: a Session id, stage directory, or workspace selector (including last). Upper directories and internal stage paths are not apply sources.\n\nExplicit --path, --include or --all executes without prompting. --all permits --exclude, but not --path or --include. Exclusions alone require --interactive. With no selection, a picker opens only when both stdin and stdout are terminals; otherwise selection is required.\n\nUse --dry-run for a read-only plan, optionally with --diff for bounded text diffs. --json requires an explicit positive selection and never opens a picker. --interactive conflicts with --dry-run and --json.\n\nOrdinary apply is project-scoped. --rootfs explicitly requests privileged system changes; it is not an atomic system upgrade. Exit codes: 0 success, 1 execution/service error, 2 arguments, 3 blocked, 130 quit."
+        long_about = "Apply selected staged changes. SOURCE is required: a Session id, stage directory, or workspace selector (including last). Upper directories and internal stage paths are not apply sources.\n\nExplicit --path, --include or --all executes without prompting. --all permits --exclude, but not --path or --include. Exclusions alone require --interactive. With no selection, a picker opens only when both stdin and stdout are terminals; otherwise selection is required.\n\nUse --dry-run for a read-only plan, optionally with --diff for bounded text diffs. --json requires an explicit positive selection and never opens a picker. --interactive conflicts with --dry-run and --json.\n\nOrdinary apply is project-scoped. --rootfs explicitly requests privileged system changes; it is not an atomic system upgrade. Exit codes: 0 success, 1 execution/service error, 2 invalid arguments, 3 blocked, 125 unknown option, 130 quit."
     )]
     Apply(runtime::ApplyArgs),
     /// Discard staged changes.
@@ -82,7 +85,7 @@ enum Command {
     Status(runtime::StatusCommandArgs),
     /// Review staged changes and execution evidence.
     Review(product::ReviewArgs),
-    /// Export a stopped rootfs tar or explicitly selected native project results.
+    /// Export a stopped container as tar or selected project results.
     #[command(long_about = handoff::EXPORT_LONG_ABOUT)]
     Export(handoff::ExportArgs),
     /// Manage Session checkpoints.
@@ -95,97 +98,58 @@ enum Command {
     Fork(run::ForkArgs),
 }
 
+const ROOT_EXAMPLES: &str = "Examples:
+  pvisor run --rm alpine:3.20 echo hello
+  pvisor run -it -v ../stage-review:/:stage @root /bin/sh
+  pvisor review ../stage-review --diff
+  pvisor apply ../stage-review --path src --dry-run
+  pvisor spawn --safe --stage ../stage-review -- claude
+
+Use pvisor -- COMMAND for default Session execution (spawn).
+Use pvisor help COMMAND for command details.";
+
+fn root_command_groups(command: &clap::Command) -> String {
+    let mut commands: Vec<_> = command
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set())
+        .collect();
+    commands.sort_unstable_by_key(|sub| sub.get_name());
+    let width = commands
+        .iter()
+        .map(|sub| sub.get_name().len())
+        .max()
+        .unwrap_or(0);
+    let mut docker = String::from("Docker-compatible Commands:");
+    let mut agent = String::from("Agent Commands:");
+    for sub in commands {
+        let name = sub.get_name();
+        let group =
+            if docker::DockerCommand::has_subcommand(name) || matches!(name, "export" | "help") {
+                &mut docker
+            } else {
+                &mut agent
+            };
+        let about = if name == "help" {
+            "Show help for a command".to_owned()
+        } else {
+            sub.get_about().map(ToString::to_string).unwrap_or_default()
+        };
+        group.push_str(&format!("\n  {name:width$}  {about}"));
+    }
+    format!("{docker}\n\n{agent}")
+}
+
 fn root_command() -> anyhow::Result<clap::Command> {
     let mut command = Cli::command();
     for (_, manifest) in companions::discover()? {
         command = command.subcommand(clap::Command::new(manifest.name).about(manifest.description));
     }
     command.build();
-    let groups = grouped_commands(&command);
+    let groups = root_command_groups(&command);
     Ok(command
-        .before_help(groups.trim_end().to_owned())
-        .after_help("Examples:\n  pvisor run --rm alpine:3.20 echo hello\n  pvisor run -it -v ../stage-review:/:stage @root /bin/sh\n  pvisor review ../stage-review --diff\n  pvisor apply ../stage-review --path src --dry-run\n  pvisor spawn --safe --stage ../stage-review -- claude\n\nUse pvisor -- COMMAND for default Session execution (spawn).\nUse pvisor help COMMAND for command details.")
-        .help_template("{about}\n\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}\n"))
-}
-
-/// Group registered command descriptions, including installed companions,
-/// for help display without modifying the parser.
-fn grouped_commands(command: &clap::Command) -> String {
-    const GROUPS: &[(&str, &[&str])] = &[
-        (
-            "Commands",
-            &[
-                "run",
-                "build",
-                "pull",
-                "push",
-                "images",
-                "rmi",
-                "exec",
-                "ps",
-                "start",
-                "stop",
-                "rm",
-                "logs",
-                "network",
-                "builder",
-                "container",
-                "image",
-                "compose",
-                "volume",
-                "restart",
-                "wait",
-                "cp",
-                "inspect",
-                "kill",
-                "export",
-            ],
-        ),
-        (
-            "Agent Commands",
-            &[
-                "spawn",
-                "stage",
-                "status",
-                "review",
-                "apply",
-                "drop",
-                "checkpoint",
-                "suspend",
-                "resume",
-                "fork",
-            ],
-        ),
-        ("Tools", &["daemon", "replay", "feature", "help"]),
-    ];
-    let width = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
-        .map(|sub| sub.get_name().len())
-        .max()
-        .unwrap_or(0);
-    let mut output = String::new();
-    for (heading, names) in GROUPS {
-        let members: Vec<_> = names
-            .iter()
-            .filter_map(|name| command.find_subcommand(name))
-            .filter(|sub| !sub.is_hide_set())
-            .collect();
-        if members.is_empty() {
-            continue;
-        }
-        output.push_str(&format!("{heading}:\n"));
-        for sub in members {
-            let name = sub.get_name();
-            let about = match name {
-                "spawn" => "Run an agent or command as a Session".to_owned(),
-                _ => sub.get_about().map(ToString::to_string).unwrap_or_default(),
-            };
-            output.push_str(&format!("  {name:width$}  {about}\n"));
-        }
-        output.push('\n');
-    }
-    output
+        .help_template("{about-with-newline}\n{usage-heading}\n  {usage}\n\n{before-help}Options:\n{options}{after-help}")
+        .before_help(groups)
+        .after_help(ROOT_EXAMPLES))
 }
 
 // Only consume leading root feature options. Never scan guest/extension arguments.
@@ -277,7 +241,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
     if pvisor::run_krun_internal_if_requested()? {
         return Ok(());
     }
-    let args: Vec<OsString> = std::env::args_os().collect();
+    let mut args: Vec<OsString> = std::env::args_os().collect();
     anyhow::ensure!(
         !args.get(1).is_some_and(|arg| arg == "ctrl")
             && !(args.get(1).is_some_and(|arg| arg == "help")
@@ -292,6 +256,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
                 && args.get(offset + 1).is_some_and(|arg| arg == "service")),
         "`pvisor service` has been retired; invoke pvisor-daemon directly; the daemon manages shared services and the memory pool"
     );
+    crate::help::normalize(&core_command, &mut args, offset);
     let mut routing_args = vec![args[0].clone()];
     routing_args.extend_from_slice(&args[offset..]);
     if offset > 1 {
@@ -338,27 +303,49 @@ pub(crate) fn main() -> anyhow::Result<()> {
             && let Some(target) = args.get(2).and_then(|arg| arg.to_str())
             && companions::is_root_command(target)
         {
-            return companions::dispatch(target, &["--help".into()]);
+            if args.len() == 3 {
+                return companions::dispatch(target, &["--help".into()]);
+            }
+            if target == "daemon" {
+                // Keep mutating subcommands in clap's help-only lookup.
+                let mut path = vec![OsString::from("help")];
+                path.extend_from_slice(&args[3..]);
+                return companions::dispatch(target, &path);
+            }
         }
     }
     let args = normalize_default_spawn(args, &core_command);
     if args.len() == 1 {
         root_command()?.print_help()?;
-        println!();
         return Ok(());
     }
+    let offset = command_offset(&args);
     let command = if args
-        .get(command_offset(&args))
+        .get(offset)
         .is_some_and(|arg| arg == "--help" || arg == "-h" || arg == "help")
     {
         root_command()?
     } else {
         core_command
     };
+    let bare_group = args.len() == offset + 1
+        && command
+            .find_subcommand(&args[offset])
+            .is_some_and(clap::Command::has_subcommands);
+    let command = if bare_group
+        || args[offset..]
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--help" || arg == "-h" || arg == "help")
+    {
+        crate::help::prepare(command)
+    } else {
+        command
+    };
     let matches = match command.try_get_matches_from(args.clone()) {
         Ok(matches) => matches,
         Err(error) => {
-            let offset = command_offset(&args);
+            let unknown = crate::help::unknown_option(&error);
             if error.use_stderr()
                 && args.get(offset).is_some_and(|arg| arg == "apply")
                 && args[offset + 1..].iter().any(|arg| arg == "--json")
@@ -368,11 +355,12 @@ pub(crate) fn main() -> anyhow::Result<()> {
                     args[offset + 1..].iter().any(|arg| arg == "--dry-run"),
                     &error.to_string(),
                 );
-                finish(2);
+                finish(if unknown { 125 } else { 2 });
                 return Ok(());
             }
             if error.use_stderr()
-                && (args.get(offset).is_some_and(|arg| arg == "run")
+                && (unknown
+                    || args.get(offset).is_some_and(|arg| arg == "run")
                     || (args.get(offset).is_some_and(|arg| arg == "container")
                         && args.get(offset + 1).is_some_and(|arg| arg == "run")))
             {
@@ -481,6 +469,50 @@ fn finish(code: i32) {
 #[cfg(test)]
 mod feature_parser_tests {
     use super::*;
+    #[test]
+    fn help_normalization_stops_at_the_workload_boundary() {
+        let command = Cli::command();
+        for words in [
+            "pvisor run alpine help --help",
+            "pvisor container exec web help -h",
+            "pvisor spawn -- help --help",
+            "pvisor -- help --help",
+        ] {
+            let mut args: Vec<_> = words.split_whitespace().map(OsString::from).collect();
+            let original = args.clone();
+            crate::help::normalize(&command, &mut args, 1);
+            assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn public_help_examples_parse_without_running_workloads() {
+        fn check(cmd: &clap::Command) {
+            for child in cmd
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+            {
+                let help = child
+                    .get_after_help()
+                    .unwrap_or_else(|| panic!("missing examples for {}", child.get_name()))
+                    .to_string();
+                let (_, examples) = help.split_once("Examples:\n").unwrap();
+                assert!(!examples.trim().is_empty());
+                for example in examples.lines() {
+                    let command = example
+                        .trim()
+                        .strip_prefix("SOURCE=$(")
+                        .map(|pipeline| pipeline.strip_suffix(" | jq -r .source)").unwrap())
+                        .unwrap_or(example);
+                    Cli::try_parse_from(command.split_whitespace())
+                        .unwrap_or_else(|err| panic!("{example}: {err}"));
+                }
+                check(child);
+            }
+        }
+        check(&crate::help::prepare(Cli::command()));
+    }
+
     fn parse(args: &[&str]) -> Cli {
         let command = Cli::command();
         let args = normalize_default_spawn(args.iter().map(OsString::from).collect(), &command);
@@ -630,23 +662,7 @@ mod feature_parser_tests {
     }
 
     #[test]
-    fn stage_is_an_agent_command_immediately_after_spawn() {
-        let mut command = Cli::command();
-        command.build();
-        let groups = grouped_commands(&command);
-        let agents = groups.split("Agent Commands:\n").nth(1).unwrap();
-        let names: Vec<_> = agents
-            .lines()
-            .take_while(|line| !line.is_empty())
-            .map(|line| line.split_whitespace().next().unwrap())
-            .collect();
-        assert_eq!(&names[..3], &["spawn", "stage", "status"]);
-        let containers = groups.split("Agent Commands:\n").next().unwrap();
-        assert!(
-            !containers
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some("stage"))
-        );
+    fn root_help_includes_the_host_root_example() {
         let help = root_command().unwrap().render_help().to_string();
         assert!(help.contains("pvisor run -it -v ../stage-review:/:stage @root /bin/sh"));
     }

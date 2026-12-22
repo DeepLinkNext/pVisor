@@ -11,32 +11,42 @@ pub(in crate::cli) struct NetworkArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 enum NetworkCommand {
     /// Create a user-defined IPv4 /24 network.
     Create {
+        /// Network driver.
         #[arg(short, long, default_value = "bridge", value_parser = ["bridge"])]
         driver: String,
+        /// IPv4 /24 subnet in CIDR notation.
         #[arg(long)]
         subnet: Option<String>,
+        /// IPv4 gateway address.
         #[arg(long)]
         gateway: Option<std::net::Ipv4Addr>,
         name: String,
     },
     /// List networks.
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls {
+        /// Print only network IDs.
         #[arg(short, long)]
         quiet: bool,
+        /// Print full network IDs.
         #[arg(long)]
         no_trunc: bool,
     },
-    /// Display network definitions and attached container addresses as JSON.
+    /// Show network settings and attached container addresses.
     Inspect {
         #[arg(required = true, num_args = 1..)]
         networks: Vec<String>,
     },
     /// Remove unused user-defined networks.
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm {
         /// Ignore missing networks; attached/built-in networks are still refused.
         #[arg(short, long)]

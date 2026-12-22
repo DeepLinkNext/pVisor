@@ -13,7 +13,8 @@ A workload can return `1`, `2`, or `125` itself, so a number alone is insufficie
 | Run cancelled | 130 |
 | Execution fails without a workload exit code | 1 |
 | Internal host sandbox setup fails | Launcher uses 125; outer errors may return 1, so inspect diagnostics |
-| Argument parsing error | clap returns 2 |
+| Unknown CLI option | 125, including options on `daemon` and `replay` |
+| Other argument parsing errors | Usually 2. On Unix, `run` and `container run` return 125 |
 | Successful `status`/`apply`/`drop`/`kill` | 0 |
 | Apply returns `blocked` during preflight or plan validation | 3; inspect blockers before retrying |
 | Quit the interactive apply picker | 130 |
@@ -25,7 +26,7 @@ Apply distinguishes a blocked plan (3) from an execution/service error (1). Miss
 
 ## Daemon process and API errors {#daemon}
 
-The standalone `pvisor-daemon` process returns 0 for successful `protocol` or normal server shutdown, 2 for clap argument errors, and 1 for startup/runtime errors reported on stderr. These are service process statuses, not sandbox workload exit codes. Companion dispatch preserves the companion's code when installed.
+The standalone `pvisor-daemon` process returns 0 for successful `protocol` or normal server shutdown, 125 for unknown options, 2 for other argument parsing errors, and 1 for startup/runtime errors reported on stderr. These are service process statuses, not sandbox workload exit codes. Companion dispatch preserves the companion's code when installed.
 
 Lifecycle clients must instead inspect HTTP status, `{code, message}` and `X-Request-ID`. Create returns 202 JSON; pause/resume return 202 with empty bodies; confirmed deletion returns 204. None establishes workload command success. Command results come from the prepared image's real execd data plane, not the native Session Run Bundle or retired Cluster aggregate result. Unsupported creation options are rejected rather than silently applied. See [daemon operations](../guides/daemon/index.md#operations).
 
