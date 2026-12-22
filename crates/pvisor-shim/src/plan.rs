@@ -2916,13 +2916,17 @@ mod tests {
     fn vm_kernel_resource_validation_matches_native_limits() {
         let shape = |cpus, ram_mib| VmConfig { cpus, ram_mib };
         assert!(validate_vm_kernel_shape(VmGuestKernel::Linux, shape(255, 1)).is_ok());
-        assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(2, 512)).is_ok());
         if cfg!(target_arch = "x86_64") {
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(2, 512)).is_ok());
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(64, 96)).is_ok());
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(64, 95)).is_err());
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(65, 512)).is_err());
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(11, 16)).is_err());
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(10, 16)).is_ok());
+        } else {
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(1, 256)).is_ok());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(2, 512)).is_err());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(1, 255)).is_err());
         }
     }
 
