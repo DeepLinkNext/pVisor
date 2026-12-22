@@ -406,6 +406,20 @@ impl Inode for WalInode {
         self.pages().ok().map(|pages| pages.lock().vmo())
     }
 
+    fn advise_dontneed(&self, range: core::ops::Range<usize>) {
+        let Ok(pages) = self.pages() else { return };
+        let pages = pages.lock();
+        let size = self.size();
+        let end = if range.end >= size {
+            size.div_ceil(PAGE_SIZE)
+        } else {
+            range.end / PAGE_SIZE
+        };
+        pages
+            .vmo()
+            .advise_dontneed(range.start.div_ceil(PAGE_SIZE)..end);
+    }
+
     fn fs(&self) -> Arc<dyn FileSystem> {
         self.fs_ref()
     }

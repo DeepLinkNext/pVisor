@@ -391,6 +391,10 @@ impl Inode for OverlayInode {
         self.page_cache_impl()
     }
 
+    fn advise_dontneed(&self, range: core::ops::Range<usize>) {
+        self.real_object().real_inode().advise_dontneed(range);
+    }
+
     fn set_mode(&self, self_dentry: &Dentry, mode: InodeMode) -> Result<()> {
         self.set_mode_impl(self_dentry, mode)
     }

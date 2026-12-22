@@ -429,11 +429,11 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 `/proc/net/tcp` exposes IPv4 listeners; it does not enumerate established
 connections or provide real queue and timer statistics.
 
-In a loopback-only guest (`--network none`), IPv4 TCP servers can bind
-`0.0.0.0`. The listener reports the wildcard address; accepted streams
-report the destination address. Port reservations and listener tables are
-per interface. Wildcard TCP binds with multiple interfaces return
-`EADDRNOTAVAIL`; UDP and IPv6 wildcard listeners are not implemented. IPv6
+In a loopback-only guest (`--network none`), IPv4 TCP and UDP sockets can
+bind `0.0.0.0`. TCP listeners and unconnected UDP sockets report the wildcard
+address; accepted streams report the destination address. Port reservations
+and listener tables are per interface. IPv4 wildcard binds with multiple
+interfaces return `EADDRNOTAVAIL`. IPv6 UDP wildcard binds are unsupported. IPv6
 wildcard TCP binds are normalized to IPv4 loopback so pvisor's guest relays
 and management paths can dial `127.0.0.1`.
 An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
@@ -883,6 +883,19 @@ paths, absolute link targets, magic links and `..` above the starting directory
 with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
 Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
 with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
+
+Build `tests/udp_wildcard.c` the same way and run with `--network none`.
+It checks conflicting UDP binds in both orders, local request/reply and
+exact address precedence with `SO_REUSEADDR`. Expect `UDP_WILDCARD_OK`.
+
+`tests/mincore.c` checks anonymous pages, holes and the write/evict/read
+cycle of a new file. Run with root WAL on RNGK or guest writeback enabled
+on Linux FW. Expect `MINCORE_OK`. RNGK queries present mappings and initialized
+VMO pages without faulting them in. `POSIX_FADV_DONTNEED` is best effort:
+new WAL files can discard clean pages covered by the range (including a
+partial last page at EOF); other backing types can ignore the hint.
+`/proc/meminfo` reports `Buffers` and `Cached` as zero rather than estimating
+reclaimable memory from the total allocated page count.
 
 `tests/exec_vectors.c` checks argument and environment boundaries and the
 ELF `AT_EXECFN` string. It retains the original invocation path across
