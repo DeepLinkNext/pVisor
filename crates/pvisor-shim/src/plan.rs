@@ -10,6 +10,8 @@ use pvisor_guest::api::GuestValidation;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "vm", test))]
+use crate::config::VmGuestKernel;
 use crate::inject::InjectionPlan;
 use crate::spec::ANNOTATION_PREFIX;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
@@ -358,6 +360,11 @@ pub(crate) struct ContainerPlan {
     #[cfg(any(feature = "vm", test))]
     #[serde(default)]
     pub(crate) vm_shape: VmConfig,
+    /// VM tier: embedded guest kernel resolved from the node config at
+    /// Create. The default is Linux for every non-VM plan.
+    #[cfg(any(feature = "vm", test))]
+    #[serde(default)]
+    pub(crate) vm_kernel: VmGuestKernel,
     /// VM tier: egress posture resolved once at Create from the
     /// `io.pvisor.vm.network` annotation or the node default (see
     /// [`ContainerPlan::vm_network_plan`]); serialized for the runner.
@@ -898,6 +905,38 @@ impl ContainerPlan {
     pub(crate) fn vm_config(&self) -> VmConfig {
         self.vm_shape
     }
+}
+
+/// Reject a VM shape that the selected embedded kernel cannot boot before
+/// creating task resources. The native kernel's limits mirror pvisor-vm.
+#[cfg(any(feature = "vm", test))]
+pub(crate) fn validate_vm_kernel_shape(
+    kernel: VmGuestKernel,
+    shape: VmConfig,
+) -> Result<(), PlanError> {
+    if kernel != VmGuestKernel::RustNative {
+        return Ok(());
+    }
+    let x86 = cfg!(target_arch = "x86_64");
+    let cpu_limit = if x86 { 64 } else { 1 };
+    if !(1..=cpu_limit).contains(&shape.cpus) {
+        return Err(PlanError::UnsupportedConstraint(format!(
+            "vm.guest_kernel=rust-native requires 1..={cpu_limit} vCPUs (requested {})",
+            shape.cpus
+        )));
+    }
+    let minimum_mib = if x86 {
+        16.max((3 * u32::from(shape.cpus)).div_ceil(2))
+    } else {
+        256
+    };
+    if shape.ram_mib < minimum_mib {
+        return Err(PlanError::UnsupportedConstraint(format!(
+            "vm.guest_kernel=rust-native requires at least {minimum_mib} MiB RAM for {} vCPUs (requested {} MiB)",
+            shape.cpus, shape.ram_mib
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve the VM egress posture: the `io.pvisor.vm.network` annotation
@@ -1739,6 +1778,8 @@ pub(crate) fn build_plan(
         synthetic,
         #[cfg(any(feature = "vm", test))]
         vm_shape,
+        #[cfg(any(feature = "vm", test))]
+        vm_kernel: VmGuestKernel::Linux,
         #[cfg(any(feature = "vm", test))]
         vm_network,
         #[cfg(any(feature = "vm", test))]
@@ -2869,6 +2910,20 @@ mod tests {
         assert_eq!(plan.process.capabilities.bounding.len(), 2);
         assert_eq!(plan.process.rlimits.len(), 1);
         assert_eq!(plan.process.rlimits[0].typ, "RLIMIT_NOFILE");
+    }
+
+    #[test]
+    fn vm_kernel_resource_validation_matches_native_limits() {
+        let shape = |cpus, ram_mib| VmConfig { cpus, ram_mib };
+        assert!(validate_vm_kernel_shape(VmGuestKernel::Linux, shape(255, 1)).is_ok());
+        assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(2, 512)).is_ok());
+        if cfg!(target_arch = "x86_64") {
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(64, 96)).is_ok());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(64, 95)).is_err());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(65, 512)).is_err());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(11, 16)).is_err());
+            assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(10, 16)).is_ok());
+        }
     }
 
     #[test]

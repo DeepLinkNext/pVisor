@@ -3,7 +3,7 @@
 //! An absent file keeps every default; a present-but-invalid file fails
 //! Create so a typo never silently widens or narrows a node's posture.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Default config location; `PVISOR_SHIM_CONFIG` overrides it (tests, staging).
@@ -27,13 +27,36 @@ pub(crate) struct NodeConfig {
 /// syntax (`off`, `public`, `allowlist=<entries>`) and only applies where
 /// the pod sets no `io.pvisor.vm.network` annotation; `auto_expose` lets
 /// the runner expose guest TCP listeners in the pod network namespace as
-/// the control channel reports them.
+/// the control channel reports them; `guest_kernel` selects the embedded
+/// guest kernel for VM tasks on this node.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct VmNodeConfig {
     pub(crate) default_network: Option<String>,
     pub(crate) auto_expose: bool,
     pub(crate) expose_budget: usize,
+    pub(crate) guest_kernel: VmGuestKernel,
+}
+
+/// Embedded guest kernel selected for one VM task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum VmGuestKernel {
+    /// The default Linux guest kernel embedded in the shim.
+    #[default]
+    Linux,
+    /// The trimmed Rust native kernel embedded in the shim.
+    RustNative,
+}
+
+impl VmGuestKernel {
+    /// Environment value consumed by pvisor-vm when the VM runner starts.
+    pub(crate) const fn as_env(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::RustNative => "rust-native",
+        }
+    }
 }
 
 impl Default for VmNodeConfig {
@@ -44,6 +67,7 @@ impl Default for VmNodeConfig {
             default_network: None,
             auto_expose: false,
             expose_budget: default_expose_budget(),
+            guest_kernel: VmGuestKernel::Linux,
         }
     }
 }
@@ -98,17 +122,29 @@ mod tests {
         assert_eq!(config.vm.default_network, None);
         assert!(!config.vm.auto_expose);
         assert_eq!(config.vm.expose_budget, 64);
+        assert_eq!(config.vm.guest_kernel, VmGuestKernel::Linux);
+    }
+
+    #[test]
+    fn legacy_config_without_guest_kernel_defaults_linux() {
+        let path = temporary_path(r#"{"vm":{"default_network":"public","auto_expose":true}}"#);
+        let config = load_from(&path).unwrap();
+        assert_eq!(config.vm.default_network.as_deref(), Some("public"));
+        assert!(config.vm.auto_expose);
+        assert_eq!(config.vm.expose_budget, 64);
+        assert_eq!(config.vm.guest_kernel, VmGuestKernel::Linux);
     }
 
     #[test]
     fn full_config_parses_with_documented_fields() {
         let path = temporary_path(
-            r#"{"vm":{"default_network":"public","auto_expose":true,"expose_budget":16}}"#,
+            r#"{"vm":{"default_network":"public","auto_expose":true,"expose_budget":16,"guest_kernel":"rust-native"}}"#,
         );
         let config = load_from(&path).unwrap();
         assert_eq!(config.vm.default_network.as_deref(), Some("public"));
         assert!(config.vm.auto_expose);
         assert_eq!(config.vm.expose_budget, 16);
+        assert_eq!(config.vm.guest_kernel, VmGuestKernel::RustNative);
     }
 
     #[test]
@@ -121,5 +157,12 @@ mod tests {
 
         let zero = temporary_path(r#"{"vm":{"expose_budget":0}}"#);
         assert!(load_from(&zero).unwrap_err().contains("expose_budget"));
+
+        let bad_kernel = temporary_path(r#"{"vm":{"guest_kernel":"rust"}}"#);
+        let error = load_from(&bad_kernel).unwrap_err();
+        assert!(
+            error.contains("unknown variant") && error.contains("rust-native"),
+            "{error}"
+        );
     }
 }

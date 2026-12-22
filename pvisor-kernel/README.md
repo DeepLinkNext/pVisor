@@ -432,7 +432,9 @@ In a loopback-only guest (`--network none`), IPv4 TCP servers can bind
 `0.0.0.0`. The listener reports the wildcard address; accepted streams
 report the destination address. Port reservations and listener tables are
 per interface. Wildcard TCP binds with multiple interfaces return
-`EADDRNOTAVAIL`; this does not implement UDP or IPv6 wildcard listeners.
+`EADDRNOTAVAIL`; UDP and IPv6 wildcard listeners are not implemented. IPv6
+wildcard TCP binds are normalized to IPv4 loopback so pvisor's guest relays
+and management paths can dial `127.0.0.1`.
 An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
 uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
 the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.

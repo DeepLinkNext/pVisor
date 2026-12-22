@@ -303,6 +303,14 @@ fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
         }
         return Ok(iface.bind_tcp(config)?);
     }
-    let (iface, config) = resolve_bind_iface_and_config(endpoint, can_reuse)?;
+    // RNGK has no IPv6 wildcard listener table; map IPv6 wildcard TCP binds to
+    // the IPv4 loopback that pvisor's guest relays and management paths dial.
+    let endpoint = match endpoint.addr {
+        IpAddress::Ipv6(address) if address.is_unspecified() => {
+            IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::LOCALHOST), endpoint.port)
+        }
+        _ => *endpoint,
+    };
+    let (iface, config) = resolve_bind_iface_and_config(&endpoint, can_reuse)?;
     Ok(iface.bind_tcp(config)?)
 }

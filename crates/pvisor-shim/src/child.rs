@@ -104,6 +104,8 @@ pub(crate) const ENV_STDIO_TERMINAL: &str = "PVISOR_SHIM_STDIO_TERMINAL";
 /// VM runner only: descriptor of the guest-side egress stream owned by the
 /// shim's `VmNetworkAttachment`. Absent when the task runs without egress.
 pub(crate) const ENV_VM_NET_FD: &str = "PVISOR_SHIM_VM_NET_FD";
+/// Embedded guest kernel selector read by pvisor-vm in the VM runner.
+pub(crate) const ENV_GUEST_KERNEL: &str = "PVISOR_GUEST_KERNEL";
 /// Pid of the shim process that spawned this internal child. The VM runner
 /// compares it against `getppid()` when arming `PR_SET_PDEATHSIG` to close
 /// the fork/prctl race (a parent that died in between never delivers the
@@ -380,6 +382,10 @@ pub(crate) struct SpawnExtras {
     /// the number of start-gate waiters (init child plus siblings), so
     /// `Start` writes one byte per entry and every waiter wakes.
     pub(crate) inject_fds: Option<Vec<RawFd>>,
+    /// VM runner only: explicit embedded guest kernel selection. The shim
+    /// always sets this for VM runners so an inherited process environment
+    /// cannot choose a different kernel.
+    pub(crate) guest_kernel: Option<crate::config::VmGuestKernel>,
 }
 
 /// Re-exec the shim binary as an internal parent and wait for its relay.
@@ -405,6 +411,7 @@ pub(crate) fn spawn_internal(
         SpawnExtras {
             vm_net_fd: None,
             inject_fds,
+            guest_kernel: None,
         },
     )
 }
@@ -507,6 +514,9 @@ pub(crate) fn spawn_internal_opts(
     }
     if let Some(fd) = extras.vm_net_fd {
         command.env(ENV_VM_NET_FD, fd.to_string());
+    }
+    if let Some(kernel) = extras.guest_kernel {
+        command.env(ENV_GUEST_KERNEL, kernel.as_env());
     }
     if let Some(fds) = &extras.inject_fds {
         let rendered = fds

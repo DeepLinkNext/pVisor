@@ -191,7 +191,18 @@ shape from `io.pvisor.vm.cpus` / `io.pvisor.vm.memory-mib` or, when an
 annotation is absent, derived from the workload's own OCI limits (memory
 limit minus a 256 MiB hypervisor reserve, floored at 256 MiB; cpu quota
 rounded up; default 2 vCPU / 512 MiB). Invalid annotation values fail the
-task instead of silently resizing the guest. The task rootfs is attached
+task instead of silently resizing the guest. The node config's
+`vm.guest_kernel` selects the embedded guest kernel: `linux` (default) or
+`rust-native`. The native
+kernel requires a shim built with the native payload (product builds embed
+both kernels; standalone builds set `PVISOR_BUILD_NATIVE_KERNEL_BUNDLE`),
+plain Linux x86_64/aarch64 KVM, 1–64 vCPUs on x86_64, and at least
+`max(16 MiB, 1.5 MiB per vCPU)` RAM (aarch64 requires one vCPU and
+256 MiB). Invalid kernel or shape values fail Create before task resources
+are created. Native-kernel guests mount shared injected payloads as an
+ordinary host-enforced read-only share; the Linux firmware path keeps its
+DAX share. The rootfs remains the snapshotter-provided mount in both modes
+(no root WAL or fork lifecycle). The task rootfs is attached
 with one-second entry/attribute validity because the shim owns it for the VM
 lifetime; shared volumes keep the default zero validity so cross-container
 updates remain immediately visible. The same exclusive root also negotiates
@@ -476,7 +487,8 @@ edits apply to the next task without a restart:
 {"vm": {
   "default_network": "public",
   "auto_expose": true,
-  "expose_budget": 64
+  "expose_budget": 64,
+  "guest_kernel": "linux"
 }}
 ```
 
@@ -488,6 +500,8 @@ edits apply to the next task without a restart:
   or the pod CIDR actually in use.
 - `vm.auto_expose` + `vm.expose_budget`: enable automatic port exposure and
   its per-task proxy budget (nonzero).
+- `vm.guest_kernel`: embedded guest kernel for VM tasks on this node:
+  `linux` (default) or `rust-native`.
 - An absent file is the all-defaults config (nothing enabled). A present
   but unreadable, malformed or zero-budget file **fails Create** with
   `INVALID_ARGUMENT` — a typo never silently widens or narrows a node's
