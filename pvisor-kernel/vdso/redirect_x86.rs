@@ -34,11 +34,9 @@ core::arch::global_asm!(
     or rax, rdx
     sub rax, qword ptr [rip + .Lstart - 0x4f30 + 0x88]
     jb .Lagain
-    // Include the fractional boot epoch, which is absent from VVAR basetime.
+    // CLOCK_REALTIME basetime already includes the fractional boot epoch.
     mul qword ptr [rip + .Lstart - 0x4f30 + 0x300]
     add rax, qword ptr [rip + .Lstart - 0x4f30 + 0xa8]
-    adc rdx, 0
-    add rax, qword ptr [rip + .Lstart - 0x4f30 + 0x310]
     adc rdx, 0
     div qword ptr [rip + .Lstart - 0x4f30 + 0x308]
     add rax, qword ptr [rip + .Lstart - 0x4f30 + 0xa0]
