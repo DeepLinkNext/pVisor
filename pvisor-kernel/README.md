@@ -1075,6 +1075,13 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+A journal write to a page dirtied by a shared overlay mapping keeps the
+page dirty. Replaying just the logged bytes cannot reconstruct unrelated
+mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable
+native guest with a WAL upper and a temporary directory on that overlay.
+It checks the live guest's file contents after cache pressure and reopen.
+It does not test recovery of mapped stores after VM shutdown.
+
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
 same bounded DMA wait as the transfer worker. A fatal signal may have to wait
