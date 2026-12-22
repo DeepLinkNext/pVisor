@@ -526,6 +526,11 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 
 ### Filesystem transport
 
+The immutable Image Pack index accounts regular files in 4 KiB units and
+reports zero data sectors for directories and inline symlinks, matching the
+host projection. A live merged overlay directory reports one link rather
+than exposing the upper layer's partial subdirectory count.
+
 Linux Rust native writable passthrough devices can negotiate two independent
 optimizations. Neither changes queue topology, mutation ordering requirements
 or the caller's metadata TTL. Managed filesystems, shared memory windows,

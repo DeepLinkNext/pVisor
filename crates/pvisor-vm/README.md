@@ -1578,6 +1578,9 @@ live stage 不因此获得长期缓存。source/projection 的私有存储仍由
 
 符合上述会话条件的 Linux RNGK（允许 journal）或设置了
 `PVISOR_VM_FS_DIRECTORY_NAMES_CACHE=1` 的 Linux 固件为物理 lower 全部
+Overlay 通过 FUSE INIT 第 48 位与 Linux 固件协商由客体生成 `.` 和 `..`。
+这两项不进入宿主名称快照，不获取 LOOKUP 引用；原生透传目录不协商该标志。
+
 Immutable 的 overlay 保留最近一个目录的名称/类型快照，供分页 READINDEX
 复用。缓存不含属性、授权或 lookup 引用，
 保留的名称数组、类型数组和路径按分配容量限制为约 4 MiB，超限不缓存。

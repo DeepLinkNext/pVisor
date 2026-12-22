@@ -481,15 +481,21 @@ impl ImageIndex {
             return_errno!(Errno::EIO);
         }
         let time = Duration::new(record.wide(8), nanos);
+        let type_ = record.type_()?;
         Ok(Metadata {
             ino: id,
             size,
             optimal_block_size: PAGE_SIZE,
-            nr_sectors_allocated: size.div_ceil(512),
+            // Match the host Image Pack projection, independent of guest page size.
+            nr_sectors_allocated: if type_ == InodeType::File {
+                size.div_ceil(4096) * 8
+            } else {
+                0
+            },
             last_access_at: time,
             last_modify_at: time,
             last_meta_change_at: time,
-            type_: record.type_()?,
+            type_,
             mode: InodeMode::from_bits_truncate(record.word(20) as _),
             nr_hard_links: record.word(32) as usize,
             uid: record.word(24).into(),

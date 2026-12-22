@@ -503,6 +503,37 @@ fn auto_probe_distinguishes_absence_from_explicit_failure() {
     );
 }
 
+#[rstest::rstest]
+#[case::empty("file", 0, 0)]
+#[case::small("file", 217, 8)]
+#[case::full_block("file", 4096, 8)]
+#[case::partial_tail("file", 4097, 16)]
+#[case::directory("directory", 436, 0)]
+#[case::inline_link("symlink", 5, 0)]
+fn image_pack_allocation(#[case] kind: &str, #[case] size: u64, #[case] sectors: u64) {
+    let (_temp, _server, client, digest) = fixture();
+    let cache = tempfile::tempdir().unwrap();
+    let mut fs = RemoteFs::new(client, digest, cache.path().to_path_buf(), None, false).unwrap();
+    let node = fs
+        .insert_node(
+            b"entry".to_vec(),
+            Response::Metadata {
+                kind: kind.into(),
+                size,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                inode: u64::MAX,
+                nlink: 1,
+                mtime: 0,
+                mtime_nsec: 0,
+                target: None,
+            },
+        )
+        .unwrap();
+    assert_eq!((node.attr.size, node.attr.blocks), (size, sectors));
+}
+
 #[test]
 fn remote_linux_identity_reaches_the_override_stat_contract() {
     let (_temp, _server, client, digest) = fixture();

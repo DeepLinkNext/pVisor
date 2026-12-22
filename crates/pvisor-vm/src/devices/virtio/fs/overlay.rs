@@ -4517,6 +4517,7 @@ impl FileSystem for OverlayFs {
         // layers. macOS passthrough does not advertise these capabilities.
         let directory_options = FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO;
         options.remove(directory_options);
+        options |= capable & FsOptions::PVISOR_DOTS;
         if capable.contains(FsOptions::DO_READDIRPLUS) {
             options |= capable & directory_options;
         }
@@ -7891,6 +7892,21 @@ mod tests {
         // Returned and cached snapshots share the allocations, rather than
         // duplicating name payload for every open directory.
         assert_eq!(Arc::strong_count(&snapshot.names), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::legacy(false)]
+    #[case::guest_dots(true)]
+    fn overlay_dot_entries_require_guest_support(#[case] offered: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let fs = negative_entry_fixture(temp.path());
+        let mut capable = FsOptions::empty();
+        capable.set(FsOptions::PVISOR_DOTS, offered);
+        assert_eq!(
+            fs.init(capable).unwrap().contains(FsOptions::PVISOR_DOTS),
+            offered
+        );
     }
 
     #[cfg(target_os = "linux")]

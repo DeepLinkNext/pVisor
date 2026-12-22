@@ -233,6 +233,8 @@ const PVISOR_DATA_OBJECT: u64 = 1 << 44;
 const PVISOR_SYNC_KILLPRIV: u64 = 1 << 46;
 /// An extended OPEN may append attributes of its opened handle.
 const PVISOR_OPEN_ATTR: u64 = 1 << 47;
+/// The guest emits dot entries before the overlay's bounded child cookies.
+const PVISOR_DOTS: u64 = 1 << 48;
 
 /// `ReadIndexOut.flags`: no further directory pages exist.
 pub const READINDEX_COMPLETE: u32 = 1;
@@ -518,6 +520,7 @@ bitflags! {
         /// with HANDLE_KILLPRIV_V2 and without writeback.
         const PVISOR_SYNC_KILLPRIV = PVISOR_SYNC_KILLPRIV;
         const PVISOR_OPEN_ATTR = PVISOR_OPEN_ATTR;
+        const PVISOR_DOTS = PVISOR_DOTS;
     }
 }
 
