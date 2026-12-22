@@ -3,10 +3,13 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,16 +26,55 @@ static void put(char *array, size_t index, char *value) {
     memcpy(array + index * sizeof(value), &value, sizeof(value));
 }
 
-static void check_exec(void *args, void *vars, int expected_exit) {
+static void check_exec_at(int fd, const char *path, int flags, void *args,
+                          void *vars, int expected_exit) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
-        syscall(SYS_execve, "/probe", args, vars);
+        if (fd == AT_FDCWD)
+            syscall(SYS_execve, path, args, vars);
+        else
+            syscall(SYS_execveat, fd, path, args, vars, flags);
         _exit(127);
     }
     int status;
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == expected_exit);
+}
+
+static void check_exec(void *args, void *vars, int expected_exit) {
+    check_exec_at(AT_FDCWD, "/probe", 0, args, vars, expected_exit);
+}
+
+static void check_execfn(void) {
+    char *args[] = {"not-the-filename", NULL};
+    char *vars[] = {"EXPECTED_EXECFN=./probe", NULL};
+    assert(chdir("/") == 0);
+    check_exec_at(AT_FDCWD, "./probe", 0, args, vars, 0);
+
+    char script[] = "/tmp/execfn-XXXXXX";
+    int script_fd = mkstemp(script);
+    assert(script_fd >= 0);
+    assert(write(script_fd, "#!/probe\n", 9) == 9);
+    assert(fchmod(script_fd, 0700) == 0);
+    assert(close(script_fd) == 0);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "EXPECTED_EXECFN=%s", script);
+    vars[0] = expected;
+    check_exec_at(AT_FDCWD, script, 0, args, vars, 0);
+    assert(unlink(script) == 0);
+
+    int fd = open("/probe", O_PATH | O_CLOEXEC);
+    assert(fd >= 0);
+    snprintf(expected, sizeof(expected), "EXPECTED_EXECFN=/dev/fd/%d", fd);
+    check_exec_at(fd, "", AT_EMPTY_PATH, args, vars, 0);
+    assert(close(fd) == 0);
+
+    fd = open("/", O_DIRECTORY | O_RDONLY);
+    assert(fd >= 0);
+    snprintf(expected, sizeof(expected), "EXPECTED_EXECFN=/dev/fd/%d/probe", fd);
+    check_exec_at(fd, "probe", 0, args, vars, 0);
+    assert(close(fd) == 0);
 }
 
 static void check_error(void *args, void *vars, int expected_errno) {
@@ -41,7 +83,16 @@ static void check_error(void *args, void *vars, int expected_errno) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    const char *execfn = (const char *)getauxval(AT_EXECFN);
+    assert(execfn && *execfn);
+    const char *expected = getenv("EXPECTED_EXECFN");
+    if (expected) {
+        assert(strcmp(execfn, expected) == 0);
+        assert(argc > 0 && strcmp(argv[0], expected) != 0);
+        return 0;
+    }
     if (argc > 0 && strcmp(argv[0], "check-vectors") == 0) {
+        assert(strcmp(execfn, "/probe") == 0);
         for (int i = 0; i < argc; ++i) {
             assert(strcmp(argv[i], arg(i)) == 0);
             assert(envp[i] && strcmp(envp[i], env(i)) == 0);
@@ -51,9 +102,12 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc > 0 && strcmp(argv[0], "empty-env") == 0)
         return envp[0] == NULL ? 0 : 1;
-    if (envp[0] && strcmp(envp[0], "CHECK_EMPTY_ARGV=1") == 0)
+    if (envp[0] && strcmp(envp[0], "CHECK_EMPTY_ARGV=1") == 0) {
+        assert(strcmp(execfn, "/probe") == 0);
         return argc == 0 || (argc == 1 && argv[0][0] == '\0') ? 0 : 1;
+    }
 
+    check_execfn();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     size_t width = sizeof(char *);
     char *base = mmap(NULL, 6 * page, PROT_READ | PROT_WRITE,
@@ -97,9 +151,11 @@ int main(int argc, char **argv, char **envp) {
     assert(long_arg);
     memset(long_arg, 'x', limit);
     long_arg[limit] = '\0';
-    put(guard - width, 0, long_arg);
-    check_error(guard - width, NULL, E2BIG);
-    check_error(empty_args, guard - width, E2BIG);
+    // Terminate the vector before the guard so only the string exceeds its limit.
+    put(guard - 2 * width, 0, long_arg);
+    put(guard - 2 * width, 1, NULL);
+    check_error(guard - 2 * width, NULL, E2BIG);
+    check_error(empty_args, guard - 2 * width, E2BIG);
     free(long_arg);
     assert(munmap(base, 6 * page) == 0);
     puts("EXEC_VECTORS_OK");
