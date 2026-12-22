@@ -55,6 +55,11 @@ int main(void) {
     assert(stat("root/sub/data", &st) == 0 && st.st_size == 1);
     fd = beneath(root, "absolute", O_PATH | O_NOFOLLOW, 0);
     assert(fstat(fd, &st) == 0 && S_ISLNK(st.st_mode) && close(fd) == 0);
+#ifdef SYS_fchmodat2
+    assert(syscall(SYS_fchmodat2, root, "inside", 0777, AT_SYMLINK_NOFOLLOW) == -1);
+    assert(errno == EOPNOTSUPP);
+    assert(fstat(sub, &st) == 0 && (st.st_mode & 0777) == 0700);
+#endif
     int proc = open("/proc/self/fd", O_PATH | O_DIRECTORY);
     assert(proc >= 0);
     char number[32];
