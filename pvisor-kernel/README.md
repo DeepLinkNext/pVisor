@@ -174,8 +174,9 @@ There are 170 records per 4 KiB page. When exhausted, new queries needing
 a record use normal dispatch until exec; existing records remain usable.
 Neither PID nor TID is restricted to 16 bits.
 
-`time(NULL)` computes seconds
-from the sequence-protected VVAR clock base, TSC and fractional boot epoch.
+`time(NULL)` computes seconds from the sequence-protected VVAR clock base
+and TSC. Both realtime bases include the full fractional boot epoch, just
+like the kernel clocks used for file timestamps. Monotonic bases exclude it.
 Non-null pointers keep kernel copyout and `EFAULT`. The prototype requires
 long-mode SAHF, a low canonical continuation and a clean return context.
 Traced callers and pending signals use normal dispatch. VMAR
@@ -876,6 +877,20 @@ It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU us
 
 ## Tests and hardware acceptance
 
+`openat2` supports `resolve=0` and `RESOLVE_BENEATH`. Other resolution flags
+return `EINVAL`, never an unrestricted lookup. Scoped walks reject absolute
+paths, absolute link targets, magic links and `..` above the starting directory
+with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
+Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
+with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
+
+`tests/exec_vectors.c` checks argument and environment boundaries and the
+ELF `AT_EXECFN` string. It retains the original invocation path across
+shebang handling, independent of `argv[0]`. Descriptor-relative `execveat`
+uses `/dev/fd/N` with the relative path appended when nonempty. Compile with
+`cc -static -O2 -Wall -Wextra -Werror` and run as `/probe` in a disposable
+guest with writable executable `/tmp`. Expect `EXEC_VECTORS_OK`.
+
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
 back its write, rejects forged exit ioctls, and exits with code 7.
@@ -1100,7 +1115,14 @@ A read DMA timeout still stalls the generation. SIGKILL interrupts the
 wait without freeing queue-owned buffers. An outstanding release hint blocks
 further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 8 adds pathname Unix sockets to the root upper. The guest owns the
+WAL ABI 9 adds named pipes to the root upper. The guest owns the pipe and
+its data; only the FIFO inode and permissions are journaled. Modes are limited
+to `0777` and hard links to FIFOs are unsupported. Compile `tests/fifo.c` with
+`cc -static -O2 -Wall -Wextra -Werror` and run with `PVISOR_REQUIRE_ROOT_WAL=1`
+and writable `/tmp`. Expect `FIFO_OK` after fork, token exchange, rename,
+unlink and reuse of a path while the old descriptor remains open.
+
+WAL ABI 8 added pathname Unix sockets to the root upper. The guest owns the
 endpoint; only the socket inode and guest metadata are published. Unlinking
 the path permits a new bind without disconnecting existing peers. To check
 this, build `tests/socket_path.rs` like `tests/guest.rs` and run the static

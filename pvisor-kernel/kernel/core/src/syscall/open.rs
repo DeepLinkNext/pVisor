@@ -10,18 +10,85 @@ use crate::{
         },
         vfs::{
             inode::HardLinkability,
-            path::{AT_FDCWD, EmptyPathStr, FsPath, LookupResult, PathResolver},
+            path::{AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver},
         },
     },
     prelude::*,
     syscall::constants::MAX_FILENAME_LEN,
+    util::CopyCompat,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+pub(super) fn sys_openat2(
+    dirfd: RawFileDesc,
+    path_addr: Vaddr,
+    how_addr: Vaddr,
+    size: usize,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    const RESOLVE_BENEATH: u64 = 0x08;
+    if size < size_of::<OpenHow>() {
+        return_errno!(Errno::EINVAL);
+    }
+    if size > PAGE_SIZE {
+        return_errno!(Errno::E2BIG);
+    }
+    let how = ctx
+        .user_space()
+        .read_val_compat::<OpenHow>(how_addr, size)?;
+    // Unlike openat, openat2 rejects unknown bits rather than silently dropping them.
+    let largefile = if cfg!(target_arch = "aarch64") {
+        1 << 17
+    } else {
+        1 << 15
+    };
+    let flags = u32::try_from(how.flags).map_err(|_| Errno::EINVAL)?;
+    let valid = if flags & StatusFlags::O_PATH.bits() != 0 {
+        StatusFlags::O_PATH.bits()
+            | (CreationFlags::O_CLOEXEC | CreationFlags::O_DIRECTORY | CreationFlags::O_NOFOLLOW)
+                .bits()
+    } else {
+        3 | largefile | CreationFlags::all().bits() | StatusFlags::all().bits()
+    };
+    if flags & !valid != 0 || how.resolve & !RESOLVE_BENEATH != 0 || how.mode & !0o7777 != 0 {
+        return_errno!(Errno::EINVAL);
+    }
+    if how.mode != 0 && flags & (CreationFlags::O_CREAT | CreationFlags::O_TMPFILE).bits() == 0 {
+        return_errno!(Errno::EINVAL);
+    }
+    open_at(
+        dirfd,
+        path_addr,
+        flags,
+        how.mode as u16,
+        how.resolve == RESOLVE_BENEATH,
+        ctx,
+    )
+}
 
 pub(super) fn sys_openat(
     dirfd: RawFileDesc,
     path_addr: Vaddr,
     flags: u32,
     mode: u16,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    open_at(dirfd, path_addr, flags, mode, false, ctx)
+}
+
+fn open_at(
+    dirfd: RawFileDesc,
+    path_addr: Vaddr,
+    flags: u32,
+    mode: u16,
+    beneath: bool,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
@@ -43,6 +110,7 @@ pub(super) fn sys_openat(
             &fs_path,
             flags,
             InodeMode::from_bits_truncate(mask_mode),
+            beneath,
         )
         .map_err(|err| match err.error() {
             Errno::EINTR => Error::new(Errno::ERESTARTSYS),
@@ -85,14 +153,14 @@ fn do_open(
     fs_path: &FsPath,
     flags: u32,
     mode: InodeMode,
+    beneath: bool,
 ) -> Result<Arc<dyn FileLike>> {
     let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
+    let (lookup_res, observed) = path_resolver.lookup_for_open(fs_path, &open_args, beneath)?;
 
     if open_args.is_tmpfile() {
-        return do_open_tmpfile(path_resolver, fs_path, &open_args);
+        return do_open_tmpfile(lookup_res.into_path()?, &open_args);
     }
-
-    let (lookup_res, observed) = path_resolver.lookup_for_open(fs_path, &open_args)?;
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
         LookupResult::Resolved(path) => Arc::new(path.open_observed(open_args, observed)?),
@@ -116,17 +184,7 @@ fn do_open(
     Ok(file_handle)
 }
 
-fn do_open_tmpfile(
-    path_resolver: &PathResolver,
-    fs_path: &FsPath,
-    open_args: &OpenArgs,
-) -> Result<Arc<dyn FileLike>> {
-    let dir_path = if open_args.follow_tail_link() {
-        path_resolver.lookup(fs_path)?
-    } else {
-        path_resolver.lookup_no_follow(fs_path)?
-    };
-
+fn do_open_tmpfile(dir_path: Path, open_args: &OpenArgs) -> Result<Arc<dyn FileLike>> {
     // `O_EXCL` with `O_TMPFILE` is allowed by Linux, but it prevents the tmpfile
     // from being linked later by `linkat(..., AT_EMPTY_PATH)`.
     // Reference: <https://man7.org/linux/man-pages/man2/open.2.html>.
