@@ -20,6 +20,27 @@ class SystemBenchTests(unittest.TestCase):
             self.assertRegex(spec["sha256"], "^[0-9a-f]{64}$")
             self.assertTrue(spec["url"].startswith("https://"))
 
+    def test_separate_test_archive(self):
+        self.assertEqual([name for name, _ in run.archives(["lua"])], ["lua", "lua-tests"])
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp)
+            inputs = {"lua": run.SOURCES["lua"]["sha256"]}
+            for missing in (True, False):
+                if not missing:
+                    inputs["lua-tests"] = "0" * 64
+                run.save(record / "summary.json", dict(suites=["lua"], inputs=inputs))
+                with self.assertRaisesRegex(ValueError, "source mismatch: lua-tests"):
+                    run.verify(record)
+
+    def test_writeback_profile(self):
+        key = "PVISOR_VM_FS_WRITEBACK"
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertNotIn(key, run.backend_env("linux-fw", ["git"]))
+            self.assertNotIn(key, run.backend_env("rngk", ["redis"]))
+            self.assertEqual(run.backend_env("linux-fw", ["git", "redis"])[key], "1")
+        with patch.dict("os.environ", {key: "0"}):
+            self.assertEqual(run.backend_env("linux-fw", ["redis"])[key], "0")
+
     def test_test_counts(self):
         for name, output, expected in [
             ("fmt", "1/3 Test #1: base-test ...... Passed 0.02 sec", 1),
@@ -35,6 +56,11 @@ class SystemBenchTests(unittest.TestCase):
             ("sqlite", "0 errors out of 12 tests\n" * 3, 36),
             ("sqlite", "0 errors out of 12 tests\n" * 2, 0),
             ("git", "ok 1 - strvec::pop_empty_array\nok 2 - strvec::split", 2),
+            ("libuv", "ok 1 - timer\n" * 11, 0),
+            ("libuv", "".join(f"ok 1 - test_{i}\n" for i in range(11)), 11),
+            ("lua", "final OK !!!", 1),
+            ("redis", "15 tests, 15 passed, 0 failed", 15),
+            ("redis", "15 tests, 14 passed, 1 failed", 0),
         ]:
             with self.subTest(name=name):
                 self.assertEqual(guest.checks(name, output), expected)

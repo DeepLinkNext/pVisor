@@ -17,7 +17,7 @@ cd examples/system-bench
 ./run.sh all zlib                 # 只测 C / zlib，三端分别执行
 ./run.sh all fmt xxhash           # 两个独立测试，各有一个记录目录
 ./run.sh docker junit             # 单端排查，也可选 linux-fw 或 rngk
-./run.sh all                      # 9 个独立测试，各运行三端
+./run.sh all                      # 12 个独立测试，各运行三端
 ./run.sh all --resident itoa nanoid zlib
 ./run.sh verify .work/run-XXXXXX  # 替换成打印的记录目录，只读已有结果
 ```
@@ -43,6 +43,9 @@ APT 软件源随时间更新；不同机器重新构建不保证逐字节相同�
 | [nanoid](tasks/nanoid.sh) | Node.js · Nano ID 5.1.5 | esbuild 打包 ESM | `node --test` 对构建产物执行 index、non-secure 测试 |
 | [sqlite](tasks/sqlite.sh) | C · SQLite 3.49.1 | configure、Make、Tcl testfixture | `select1`、`trans`、`lock` 三组断言 |
 | [git](tasks/git.sh) | C · Git 2.49.1 | Make，关闭网络、翻译、GUI 等可选依赖 | `make unit-tests` 的 TAP 通过项，不是完整集成套件 |
+| [libuv](tasks/libuv.sh) | C · libuv 1.51.0 | CMake，`uv_run_tests` | 11 项独立测试，覆盖事件循环、线程、子进程、文件监视、TCP 和 UDP 绑定 |
+| [redis](tasks/redis.sh) | C · Redis 7.4.5 | Make，libc 分配器、`REDIS_TEST` | `redis-server test all` 的 15 个内置测试组，不含 Tcl 集成套件 |
+| [lua](tasks/lua.sh) | C · Lua 5.4.8 | Make，Linux 目标 | 另行校验同版本官方测试包，`_U=true` 运行 `all.lua` 的便携子集，整套计 1 |
 
 `tasks/*.sh` 只在容器内运行，不要在宿主机直接执行。源码包是外部代码，使用隔离测试机。
 运行时只读挂载输入副本，`--network none`，不挂载工作树、Docker socket 或凭据。
@@ -51,6 +54,13 @@ APT 软件源随时间更新；不同机器重新构建不保证逐字节相同�
 tar 包直接使用 Ubuntu 自带的 GNU tar 解包，覆盖 `openat2(RESOLVE_BENEATH)`；
 SQLite 使用 `unzip`。
 常驻模式共享实例内的环境与缓存，不适用于要求软件间互相隔离的场景。
+
+Redis 的 `util` 测试要求短写后 `mincore` 能观察到文件页，再用
+`POSIX_FADV_DONTNEED` 回收。Linux FW 默认的 FUSE 写穿模式不保证部分页驻留；
+包含 Redis 的 Linux FW 实例因此启用 `PVISOR_VM_FS_WRITEBACK=1`，并在
+`summary.json` 记录 `linux_fw_writeback`。常驻模式下这会影响同一实例内的所有项目。
+用 `PVISOR_VM_FS_WRITEBACK=0 ./run.sh linux-fw redis` 可复现写穿模式的断言失败。
+不改变产品默认值、RNGK 的 WAL 或上游测试。
 
 ## 结果
 

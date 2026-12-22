@@ -21,6 +21,9 @@ PATTERNS = {
     "nanoid": r"^# pass ([1-9]\d*)$",
     "sqlite": r"^0 errors out of ([1-9]\d*) tests",
     "git": r"^ok \d+ - ",
+    "libuv": r"^ok 1 - \w+$",
+    "redis": r"^15 tests, (15) passed, 0 failed$",
+    "lua": r"^final OK !!!$",
 }
 
 
@@ -28,6 +31,8 @@ def checks(name, output):
     pattern = re.compile(PATTERNS[name], re.MULTILINE)
     matches = pattern.findall(output)
     if name == "sqlite" and len(matches) != 3:
+        return 0
+    if name == "libuv" and len(set(matches)) != 11:
         return 0
     return sum(map(int, matches)) if pattern.groups else len(matches)
 
@@ -69,6 +74,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix=f"{name}-", dir="/tmp") as tmp:
             archive = "/inputs/" + name
             extract = ["unzip", "-q", archive] if name == "sqlite" else ["tar", "xf", archive]
+            if "tests" in sources[name]:
+                extract = ["bash", "-ec", 'tar xf "$1"; tar xf "$1-tests"', "--", archive]
             if not stage(name, "extract", extract, tmp):
                 failed = True
                 continue

@@ -26,11 +26,18 @@ def save(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def archives(names):
+    for name in names:
+        spec = SOURCES[name]
+        yield name, spec
+        if "tests" in spec:
+            yield name + "-tests", spec["tests"]
+
+
 def check_sources(names, download=False):
     directory = WORK / "sources"
     directory.mkdir(exist_ok=True)
-    for name in names:
-        spec = SOURCES[name]
+    for name, spec in archives(names):
         archive = directory / name
         if not archive.exists() and download:
             temp = directory / (name + ".part")
@@ -131,8 +138,8 @@ def verify(record):
     names = summary["suites"]
     if not names or set(names) - set(SUITES) or len(names) != len(set(names)):
         raise ValueError("invalid suite list")
-    for name in names:
-        if summary["inputs"][name] != SOURCES[name]["sha256"]:
+    for name, spec in archives(names):
+        if summary["inputs"].get(name) != spec["sha256"]:
             raise ValueError(f"source mismatch: {name}")
     if summary["backends"] != list(BACKENDS):
         raise ValueError("verification requires a three-backend record")
@@ -145,6 +152,14 @@ def verify(record):
     if any(v != counts["docker"] for v in counts.values()):
         raise ValueError(f"test counts differ: {counts}")
     print("PASS", dict(zip(names, counts["docker"], strict=True)))
+
+
+def backend_env(backend, names):
+    kernel = "rust-native" if backend == "rngk" else "linux"
+    env = dict(os.environ, PVISOR_GUEST_KERNEL=kernel)
+    if backend == "linux-fw" and any(SOURCES[n].get("requires_writeback") for n in names):
+        env.setdefault("PVISOR_VM_FS_WRITEBACK", "1")
+    return env
 
 
 def run(names, backends):
@@ -161,17 +176,23 @@ def run(names, backends):
         inputs = Path(tmp)
         for source in [HERE / "guest.py", HERE / "sources.json"]:
             shutil.copyfile(source, inputs / source.name)
-        for name in names:
+        for name, _ in archives(names):
             shutil.copyfile(WORK / "sources" / name, inputs / name)
+        for name in names:
             shutil.copyfile(HERE / "tasks" / f"{name}.sh", inputs / f"{name}.sh")
         summary["inputs"] = {p.name: digest(p) for p in inputs.iterdir()}
+        for name, spec in archives(names):
+            if summary["inputs"][name] != spec["sha256"]:
+                raise ValueError(f"staged source mismatch: {name}")
         save(record / "summary.json", summary)
         for backend in backends:
             print(backend, flush=True)
             exe = "docker" if backend == "docker" else str(CLI)
             if image_info(exe, receipt["tag"]) != receipt["image"]:
                 raise ValueError("prepared image changed; run prepare")
-            kernel = "rust-native" if backend == "rngk" else "linux"
+            env = backend_env(backend, names)
+            if backend == "linux-fw":
+                summary["linux_fw_writeback"] = env.get("PVISOR_VM_FS_WRITEBACK", "0") != "0"
             name = "sb-" + secrets.token_hex(8)
             log = record / f"{backend}.log"
             args = [
@@ -200,7 +221,7 @@ def run(names, backends):
                 try:
                     code = subprocess.run(
                         args,
-                        env=dict(os.environ, PVISOR_GUEST_KERNEL=kernel),
+                        env=env,
                         stdout=stream,
                         stderr=subprocess.STDOUT,
                         timeout=120 + 5460 * len(names),
