@@ -14,12 +14,13 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pvisor/09-trajectory-replay"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "replay"))
 from corpus import GRADED_TRIAL, inventory
 from replay import COMMAND_BUDGET, load_calls
 
 HERE = Path(__file__).resolve().parent
-REPLAY = HERE.parent / "pvisor/09-trajectory-replay"
+REPLAY = HERE / "replay"
+TASKS = HERE / "tasks"
 BACKENDS = ("docker", "linux-fw", "rngk")
 VERIFIER_SHA = "345c3bd09ab6f6fe8c8361a58c0a47bf0a13b3fcb38a5ac7824e44ff855e8f72"
 
@@ -56,7 +57,7 @@ def trials(task):
 def fixtures(task, config):
     if type(config["number"]) is not int or config["number"] < 1:
         raise ValueError("expected a positive task number")
-    return task.parent.parent / "tb" / str(config["number"]) / "trajectories"
+    return task.parent.parent / "numbered" / str(config["number"]) / "trajectories"
 
 
 def inputs(task, *, solution=False, trial=None):

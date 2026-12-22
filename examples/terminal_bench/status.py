@@ -7,8 +7,8 @@ import os
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-REPORT = ROOT.parents[1] / "terminal-bench-single.md"
+ROOT = Path(__file__).resolve().parent / "tasks"
+REPORT = ROOT.parent / "terminal-bench-single.md"
 START = "<!-- default-replay:start -->"
 END = "<!-- default-replay:end -->"
 ARMS = ("docker", "linux-fw", "rngk")

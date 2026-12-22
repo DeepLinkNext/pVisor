@@ -7,7 +7,7 @@ from pathlib import Path
 
 from status import ARMS, delta
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tb"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "numbered"))
 from verify import attempts, verify
 
 LABELS = {"exact": "一致", "equivalent": "等价", "different": "不同", "unverified": "未确认"}

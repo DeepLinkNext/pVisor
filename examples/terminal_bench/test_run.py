@@ -15,7 +15,7 @@ class ReplayTests(unittest.TestCase):
     def test_task_inventory_and_entrypoints(self):
         inventory = run.inventory()
         numbers = set()
-        for path in run.HERE.glob("*/task.json"):
+        for path in run.TASKS.glob("*/task.json"):
             task = path.parent
             with self.subTest(task=task.name):
                 config = json.loads(path.read_text())
@@ -24,7 +24,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertIn(config.get("image_trial", config["trial"]), inventory)
                 for mode in ("run", "prepare", *run.BACKENDS):
                     self.assertEqual(
-                        (task / (mode + ".sh")).resolve(strict=True), run.HERE / "run.sh"
+                        (task / (mode + ".sh")).resolve(strict=True), run.TASKS / "run.sh"
                     )
                 with patch.object(
                     run.subprocess, "run", side_effect=AssertionError("unexpected download")
@@ -60,7 +60,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertGreaterEqual(stage["seconds"], 0)
 
     def test_excluded_task_cannot_launch(self):
-        task = run.HERE / "db-wal-recovery"
+        task = run.TASKS / "db-wal-recovery"
         self.assertEqual(run.trials(task), [])
         with self.assertRaisesRegex(ValueError, "outside this replay suite"):
             run.inputs(task)
@@ -76,7 +76,7 @@ class ReplayTests(unittest.TestCase):
     def test_scheduling_paces_only_the_reviewed_trial_and_preserves_input(self):
         import replay
 
-        task = run.HERE / "constraints-scheduling"
+        task = run.TASKS / "constraints-scheduling"
         config, _, calls = run.inputs(task)
         for trial in run.trials(task):
             if trial != config["trial"]:
@@ -115,14 +115,14 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(status.latest(task)["selection"], "all")
 
     def test_solution_outputs_are_not_required_from_the_original_trace(self):
-        task = run.HERE / "build-cython-ext"
+        task = run.TASKS / "build-cython-ext"
         original, _, _ = run.inputs(task)
         solution, _, _ = run.inputs(task, solution=True)
         self.assertEqual(original["outputs"], ["/app/pyknotid/pyknotid/make/torus.py"])
         self.assertEqual(solution["outputs"], original["outputs"] + ["/app/pyknotid-result.json"])
 
     def test_bn_verification_dependencies_do_not_change_replay(self):
-        task = run.HERE / "bn-fit-modify"
+        task = run.TASKS / "bn-fit-modify"
         original, spec, calls = run.inputs(task)
         solution, solution_spec, _ = run.inputs(task, solution=True)
         self.assertEqual(len(calls), 323)
@@ -140,7 +140,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(set(staged), {"solution.sh", "test_outputs.py"})
 
     def test_cancellation_verifier_uses_the_recorded_candidate(self):
-        task = run.HERE / "cancel-async-tasks"
+        task = run.TASKS / "cancel-async-tasks"
         config, _, calls = run.inputs(task)
         source = (run.fixtures(task, config) / "candidate.py.txt").read_text()
         self.assertEqual(
@@ -148,7 +148,7 @@ class ReplayTests(unittest.TestCase):
         )
 
     def test_solution_staging_checks_all_auxiliary_inputs(self):
-        for script in run.HERE.glob("*/solution.sh"):
+        for script in run.TASKS.glob("*/solution.sh"):
             with self.subTest(task=script.parent.name), tempfile.TemporaryDirectory() as tmp:
                 config, spec, _ = run.inputs(script.parent, solution=True)
                 staged = run.stage(script.parent, config, spec, Path(tmp) / "inputs", True)
@@ -160,7 +160,7 @@ class ReplayTests(unittest.TestCase):
                         **config.get("solution_inputs", {}),
                     },
                 )
-        task = run.HERE / "large-scale-text-editing"
+        task = run.TASKS / "large-scale-text-editing"
         config, spec, _ = run.inputs(task, solution=True)
         config["solution_inputs"]["gen_large_csv.py"] = "0" * 64
         with (
@@ -171,7 +171,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_solution_runs_offline_and_requires_success_and_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "terminal_bench" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "fixture"
             task.mkdir(parents=True)
             (task / "solution.sh").write_text("exit 0\n")
             config = dict(number=7, trial="fixture", outputs=["/target"], solution_timeout=1200)
@@ -222,7 +222,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_all_trajectories_default_first_isolated_and_not_in_single_report(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "terminal_bench" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "fixture"
             task.mkdir(parents=True)
             names = ["fixture__b", "fixture__a", "fixture__c"]
             config = dict(number=7, trial=names[0], outputs=[])
@@ -264,7 +264,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(len(list(task.glob(".work/batch-*/*/summary.json"))), 3)
 
     def test_fix_git_only_checks_the_pinned_merge_trial(self):
-        task = run.HERE / "fix-git"
+        task = run.TASKS / "fix-git"
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             for trial in run.trials(task):
                 config, spec, calls = run.inputs(task, trial=trial)
@@ -310,7 +310,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_command_comparison_reuses_image_but_not_default_results(self):
         with tempfile.TemporaryDirectory() as tmp:
-            task = Path(tmp).resolve() / "terminal_bench" / "fixture"
+            task = Path(tmp).resolve() / "tasks" / "fixture"
             task.mkdir(parents=True)
             config = dict(number=1, trial="fixture", outputs=["/target"])
             run.save(task / "task.json", config)

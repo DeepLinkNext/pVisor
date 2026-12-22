@@ -1,31 +1,37 @@
 # Terminal-Bench 三端复验
 
+[三端报告](terminal-bench-single.md) · [按题号测试与验证](numbered/) · [题目实现](tasks/) · [轨迹回放](replay/)
+
+日常复测用 `numbered/<题号>/test.sh`，它会选择该题的回放、独立验收或探针。
+需要指定执行模式时，使用 `tasks/<题名>/` 下的脚本。两个入口共用同一份配置和结果。
+
 在 Linux x86-64/KVM 上使用 Python 3.11+、Bash、GNU `timeout`、Docker
 和 `skopeo`。从仓库根目录开始：
 
 ```bash
 mise run build
 cd examples/terminal_bench
-./regex-log/prepare.sh
-./regex-log/run.sh
+./numbered/1/test.sh prepare
+./numbered/1/test.sh
+./numbered/1/verify.sh
 python3 -B status.py
 ```
 
-`run.sh` 默认使用本次构建的 `target/debug/pvisor`，可用 `PVISOR_BIN` 指定其他
+执行器默认使用本次构建的 `target/debug/pvisor`，可用 `PVISOR_BIN` 指定其他
 可执行文件。每题单独构建一次 OCI 镜像，导入 Docker，核对层、工作目录、用户和
 环境变量，然后按 Docker → Linux FW → RNGK 顺序运行。没有全局强制 WAL、提示符同步、
-缩短等待或性能调优。单独运行 `./regex-log/docker.sh`、`./regex-log/linux-fw.sh`、
-`./regex-log/rngk.sh` 时各自准备镜像，不应把不同构建当作同一轮。
+缩短等待或性能调优。单独运行 `./tasks/regex-log/docker.sh`、`./tasks/regex-log/linux-fw.sh`、
+`./tasks/regex-log/rngk.sh` 时各自准备镜像，不应把不同构建当作同一轮。
 
 ## 输入和隔离
 
 - 目录按题名组织，题号见 `task.json`。收录轨迹不代表已完成测试，实测情况见
-  [三端报告](../../terminal-bench-single.md)。#13 `browser-startup` 只执行自编的本地静态页验证，
+  [三端报告](terminal-bench-single.md)。#13 `browser-startup` 只执行自编的本地静态页验证，
   使用原镜像，不包含或执行过滤绕过轨迹，也不作为原题成绩。
 - `task.json` 标明题号、固定 trial 和待提取的绝对路径。镜像摘要、内存、CPU 和
-  轨迹 SHA-256 来自 [cohort.txt](../pvisor/09-trajectory-replay/cohort.txt)。
+  轨迹 SHA-256 来自 [cohort.txt](replay/cohort.txt)。
   `prepare.sh` 只准备并检查默认输入；`prepare.sh --all-trajectories` 准备本题全部轨迹。
-  [按题号保存的快照](../tb/README.md#本地题面与轨迹)位于 `../tb/<编号>/trajectories/<trial>/replay.json`。
+  [按题号保存的快照](numbered/README.md#本地题面与轨迹)位于 `numbered/<编号>/trajectories/<trial>/replay.json`。
   轨迹和验收文件仅从仓库读取，缺失或校验失败不会自动下载。
   `summary.json` 的 `source_sha256` 是原始记录摘要，`sha256` 是本地回放快照摘要。
 - 运行前审阅输入。准备阶段需要网络；`tools.Dockerfile` 补齐回放工具，部分题目
@@ -36,14 +42,14 @@ python3 -B status.py
 
 ## 结果
 
-每次运行独立保存在 `<题目>/.work/run-*/`。`summary.json` 记录构建、输入摘要、
+每次运行独立保存在 `tasks/<题名>/.work/` 下。`summary.json` 记录构建、输入摘要、
 实测秒数、调用数、退出码、目标文件摘要和复制错误。后端目录保留运行日志、
 容器状态、`replay.json` 和未超过 `artifact_limit_mib` 的产物（默认 1 MiB，
 #52 为渲染结果保留 64 MiB，#60 为模型保留 32 MiB，#72 为带覆盖率的可执行文件保留 16 MiB）。`status.py` 只展示每题最近
 一次三端尝试，`unfinished` 可能是运行中或被中断，不能视为通过。
 
 测试前设置 `export TB_ROUND=tb-v1`，用 `python3 -B status.py --round tb-v1 --update`
-刷新仓库根目录的 `terminal-bench-single.md`。仅统计指定轮次每题最近一次三端尝试，
+刷新本目录的 `terminal-bench-single.md`。仅统计指定轮次每题最近一次三端尝试，
 不使用未标记或其他轮次的记录。`--watch` 可替代 `--update` 持续监听（需 `watchfiles`）。
 两者均要求指定 `--round` 或设置 `TB_ROUND`，并拒绝混合不同的 pVisor 二进制摘要。
 
@@ -67,7 +73,7 @@ python3 -B status.py
 这不是上游评分。其他四条轨迹不运行此检查。
 
 ```bash
-./large-scale-text-editing/run.sh --compare-sync-commands
+./tasks/large-scale-text-editing/run.sh --compare-sync-commands
 ```
 
 仅三端入口支持。至少预留 16 GiB；构建一次镜像，先按默认参数跑完三端，
@@ -76,7 +82,7 @@ python3 -B status.py
 不参与 `status.py` 默认计时。比较每轮自己的 `artifact-*`、`state.json` 和
 `replay.json`，不要把两轮的耗时相加。
 
-此模式保留按键和原始等待，在[记录的最后一个 Shell 边界](../pvisor/09-trajectory-replay/README.md#prompt-checks-and-offline-tools)
+此模式保留按键和原始等待，在[记录的最后一个 Shell 边界](replay/README.md#prompt-checks-and-offline-tools)
 之前及该边界处，额外检查 Bash 是否已处理提交的行。`command_sync_through` 是
 记录的边界，`last_shell_call` 是最后实际取得退出状态的调用序号（从 1 起），
 `shell_checkpoints` 包括非零状态，`shell_nonzero` 单列其中返回非零的检查点数
@@ -93,7 +99,7 @@ python3 -B status.py
 ## 第 7 题：独立编译和验收
 
 ```bash
-./build-cython-ext/run.sh --solution
+./tasks/build-cython-ext/run.sh --solution
 ```
 
 原始轨迹第 78 次调用用 `__EOF>` 而非 `EOF` 结束 heredoc，后续输入被写入
@@ -110,9 +116,9 @@ SHA-256，不计入默认回放统计。默认回放只采集原轨迹写出的 
 ## 第 12 题：贝叶斯网络干预与验收
 
 ```bash
-../tb/12/test.sh prepare  # 离线校验五条输入
-../tb/12/test.sh          # 三端独立解法及官方验收
-../tb/12/verify.sh        # 检查结果
+./numbered/12/test.sh prepare  # 离线校验五条输入
+./numbered/12/test.sh          # 三端独立解法及官方验收
+./numbered/12/verify.sh        # 检查结果
 ```
 
 默认轨迹尝试在线安装依赖，且第 302 次调用的 `Let's` 打断了单引号字符串。
