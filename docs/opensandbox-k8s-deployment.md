@@ -86,6 +86,8 @@ ctr -n k8s.io image unmount "$mnt"
 {"vm": {"default_network": "public", "auto_expose": true}}
 ```
 
+可选：节点配置写为 `{"vm": {"guest_kernel": "rust-native"}}` 可启用 RNGK（默认 `"linux"`）。
+
 ## 6. server 模板切 VM 档（集群，一次）
 
 ① 保存 `tpl-vm.yaml`：
