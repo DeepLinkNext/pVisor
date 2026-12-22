@@ -24,7 +24,29 @@ fn create_socket_node(path: &Path) -> io::Result<()> {
         }
     }
     #[cfg(target_os = "macos")]
-    drop(std::os::unix::net::UnixDatagram::bind(path)?);
+    {
+        use std::os::unix::{fs::symlink, net::UnixDatagram};
+
+        match UnixDatagram::bind(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                // A private alias keeps bind within sun_path even on another volume.
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| invalid("missing socket parent"))?;
+                let short = tempfile::Builder::new()
+                    .permissions(Permissions::from_mode(0o700))
+                    .tempdir_in("/tmp")?;
+                let alias = short.path().join("dir");
+                symlink(std::path::absolute(parent)?, &alias)?;
+                tempfile::Builder::new()
+                    .make_in(alias, |name| UnixDatagram::bind(name))?
+                    .into_temp_path()
+                    .persist_noclobber(path)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
     fs::set_permissions(path, Permissions::from_mode(0o600))
 }
 
