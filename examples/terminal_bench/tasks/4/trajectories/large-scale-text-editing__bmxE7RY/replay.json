@@ -1,0 +1,380 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /app/expected.csv\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Applying script to first 20 lines to test...\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input.csv /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /tmp/test_input.csv > /tmp/test_input_head.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /tmp/test_input_head.csv /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/test_input.csv -S /app/apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff /tmp/test_input.csv /app/expected.csv | head -20\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Testing completed, now testing full file...\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input.csv /app/input.csv.backup\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sed -n '1,20p' /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sed -n '1,20p' /app/expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff /app/input.csv /app/expected.csv | head -20\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/input.csv | head -10\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/input.csv | head -10 | cut -d',' -f1-3\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Current State ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sed -E 's/^\\s*([^,\\s]*?)\\s*,\\s*([^,\\s]*?)\\s*,\\s*([^,\\s]*?)\\s*$/\\3;\\2;\\1/' /tmp/test.csv\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat -v /tmp/test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "perl -pe 's/^\\s*([^,\\s]*?)\\s*,\\s*([^,\\s]*?)\\s*,\\s*([^,\\s]*?)\\s*$/\\3;\\2;\\1/' /tmp/test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo Test\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo Output should appear after above command\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "killall vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo test\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "reset\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    }
+  ]
+}

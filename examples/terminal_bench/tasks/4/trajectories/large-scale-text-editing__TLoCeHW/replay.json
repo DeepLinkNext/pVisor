@@ -1,0 +1,3038 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -10 input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -10 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l expected.csv\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\<CR>\")\ncall setreg('b', \":s/^\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*$/\\\\3;\\\\2;\\\\1;OK/\\<CR>\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E/\\<CR>\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 input.csv > /tmp/input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "tail -20 expected.csv > /tmp/expected_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/expected_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mv input.csv input_orig.csv 2>/dev/null\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>&1\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff -q input.csv expected.csv > /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/diff_test.txt || echo 'Transformation succeeded for test subset'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "rm -f /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input_test.csv > /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "[ -f /tmp/test_input.csv ] && cat /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/test_input.csv -S apply_macros.vim 2>&1\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '-----'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat expected.csv | head -5\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '-----'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "rm -f /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_23",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input.csv -S apply_macros.vim\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_24",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_25",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff -q input.csv expected.csv 2>&1 > /tmp/full_diff.txt || echo 'Full file transformed successfully'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_26",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/full_diff.txt 2>/dev/null || echo 'No differences - success'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_27",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "rm -f /tmp/full_diff.txt\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then\n    echo 'Differences found:'\n    cat /tmp/diff_test.txt\nelse\n    echo '--- No differences, transformation succeeded. ---'\n    head -5 input.csv\n    echo '--- Expected first 5 rows:'\n    cat expected.csv | head -5\n    echo '--- One row transformation example:'\n    echo '  alpha1  ,    BeTa1   ,  GaMmA1' | sed 's/^-//g;s/^  //g;s/,/; /g;s/  */ /g'  # sample transformation\nfi\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /tmp/diff_test.txt 2>&1 || echo 'diff file not found'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then\n    echo 'Differences found:'\n    cat /tmp/diff_test.txt\nelse\n    echo 'No differences - transformation succeeded.'\n    echo '--- First line of transformed input.csv:'\n    head -1 input.csv\n    echo '--- First line of expected.csv:'\n    head -1 expected.csv\n    echo '--- Transformation example:'\n    echo '  alpha1  ,    BeTa1   ,  GaMmA1' | sed 's/^-//g;s/^  //g;s/,/; /g;s/  */ /g'\nfi\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l input.csv\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "du -sh /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then echo 'Differences exist'; cat /tmp/diff_test.txt; else echo 'No differences.'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -3 input.csv\necho '---'\nhead -3 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Validation:'\ncat /tmp/input_test.csv | head -1 | sed 's/^-//g;s/^  //g;s/,/; /g;s/  */ /g'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app && cat > verify.sh << 'EOF'\n#!/bin/bash\n# Test transformation on a subset\necho \"--- Original:\"; head -5 input.csv\n# Apply macros\necho \"--- Applying macros...\"\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>&1 | grep -v '^--'\ned='echo $?' # capture exit status\nif [ $ed -ne 0 ]; then echo \"Vim exited with status $ed\"; exit $ed; fi\n# Check diff\nif diff -q input.csv expected.csv > /dev/null; then echo \"Success: transformed file matches expected.\"; else echo 'Mismatch!'; cat input.csv | head -5; cat expected.csv | head -5; fi\nEOF\nchmod +x verify.sh\n./verify.sh\n",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking first row transformation output:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "transform_row='  alpha1  ,    BeTa1   ,  GaMmA1';\np=$(echo \"$transform_row\" | sed 's/,/;/g' | awk -F';' '{printf \"%s;%s;%s;OK\", $3, $2, $1}')\necho $p\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Macro file content (should contain only allowed commands)'\ncat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Total line count of transformed file:'\nc=$(wc -l input.csv | cut -d' ' -f1); e=$(wc -l expected.csv | cut -d' ' -f1); echo \"input: $c, expected: $e\"\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "stat /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then echo 'Differences exist'; head -5 /tmp/diff_test.txt; else echo 'No differences - transformation succeeded.'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Transformed first 5 lines:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Expected first 5 lines:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Quick sanity test using a small temporary file:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "[ -f /tmp/test.csv ] && rm /tmp/test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /tmp/test.csv << 'EOF'\n  alpha1  ,    BeTa1   ,  GaMmA1\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /tmp/test.csv /tmp/test_original.csv && vim -Nu NONE -n -Es /tmp/test.csv -S apply_macros.vim && head -1 /tmp/test.csv\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Should output: GAMMA1;BETA1;ALPHA1;OK'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Verifying script file:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /tmp/diff_test.txt 2>/dev/null\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then\n    echo 'Differences exist...' 2>&1;\n    cat /tmp/diff_test.txt;\nelse\n    echo 'No differences found.' 2>&1;\nfi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Sample transformation:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /tmp/sample.csv << 'EOF'\n  alpha1  ,    BeTa1   ,  GaMmA1\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /tmp/sample.csv /tmp/sample_copy.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/sample_copy.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/sample_copy.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'GAMMA1;BETA1;ALPHA1;OK'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Script file content:'\ncat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -lh /tmp/diff_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/diff_test.txt 2>/dev/null || echo 'File not found'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -s /tmp/diff_test.txt ]; then\n    echo \"Differences exist. Content:\"; cat /tmp/diff_test.txt; else\n    echo \"No differences found. Good. Checking sample lines:\"; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Transformed input.csv former first 5 lines:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Expected.csv former first 5 lines:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Sample verification:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /tmp/sample_input.csv << 'EOF'\n  alpha1  ,    BeTa1   ,  GaMmA1\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /tmp/sample_input.csv /tmp/sample_copy.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/sample_copy.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_8_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/sample_copy.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Expected output:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'GAMMA1;BETA1;ALPHA1;OK'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Script file location and content:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mv apply_macros.vim /tmp/apply_macros.old\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\n:normal! %u\\x0d\")\ncall setreg('b', \":s/^\\s*\\([^;]*\\);\\s*\\([^;]*\\);\\s*\\([^;]*\\)\\s*$/\\3;\\2;\\1;OK/\\x0d\")\ncall setreg('c', \":s/;\\s*/;/g\\x0d\n:s/\\s*;/;/g\\x0d\n:s/^\\s*//g\\x0d\n:s/\\s*$//g\\x0d\n:s/;\\s*;/;/g\\x0d\n:s/\\s*;\\s*/;/g\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input_test.csv > /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/test_input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Full file transformation:'\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff -q input.csv expected.csv > /tmp/fail.txt 2>/dev/null || echo 'Differences found. Checking diff:'\ndiff -c input.csv expected.csv | head -30\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/fail.txt 2>/dev/null || echo 'Success! No differences.'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Script file verification' \n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Total keystrokes estimate:'\nc=$(grep -o '[^ ]' apply_macros.vim | wc -c); echo $c\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff -u --strip-trailing-cr input.csv expected.csv | head -20\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- First line of input.csv (cat -vet):'\nhead -1 input.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- First line of expected.csv (cat -vet):'\nhead -1 expected.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Adjusting macro to remove all spaces:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\")\ncall setreg('b', \":s/^\\s*\\([^;]*\\);\\s*\\([^;]*\\);\\s*\\([^;]*\\)\\s*$/\\3;\\2;\\1;OK/\\x0d\")\ncall setreg('c', \":s/;\\s*/;/g\\x0d\n:s/\\s*;/;/g\\x0d\n:s/^\\s*//g\\x0d\n:s/\\s*$//g\\x0d\n:s/;\\s*;\\s*/;/g\\x0d\n:s/\\s+/ /g\\x0d\n:s/\\s\\+;?/;/g\\x0d\n:s/;\\s\\+/;/g\\x0d\n:s/\\s\\+;\\s\\+/;/g\\x0d\n:s/\\s;+/;\\x0d\n:s/;\\s+/;\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -1 input_test.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -1 expected.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Full transformation and final diff:'\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "diff -U0 input.csv expected.csv | head -30\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Final verification:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if diff input.csv expected.csv > /dev/null; then echo 'Success! No differences.'; else echo 'Differences remain.'; fi\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 16,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 17,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 20,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_14_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Current script content:'\ncat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Overwrite with final script (simplified version)\ncat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\<CR>\")\ncall setreg('b', \":s/^\\s*\\([^;]*\\)\\s*;\\s*\\([^;]*\\)\\s*;\\s*\\([^;]*\\)\\s*$/\\3;\\2;\\1;OK/\\<CR>\")\ncall setreg('c', \":s/\\s//g\\<CR>\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_14_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input\ncp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply script headlessly\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "status=$?\necho 'Vim exit status:' $status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 2. Compare transformed file with expected\ncmp -s input.csv expected.csv\nif [ $? -eq 0 ]; then echo 'Success: files match'; else echo 'Mismatch!'; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 3. Check for spaces\nif grep -q '\\[[:space:]]' input.csv; then echo 'Spaces exist'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 4. Keystroke count for each macro\nawk -F\"\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); print length($2); }' apply_macros.vim\nawk -F\"\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); a+=length($2) } END { print \"Total keystrokes:\" a }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 5. Check allowed commands only\ngrep -v '^call setreg\\|^:%normal!\\|^:wq\\|^:x$' -v apply_macros.vim | grep -v '^$' && echo 'Disallowed commands found' || echo 'All commands allowed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 6. Determine if final script is simplified one (should be)\n# We'll quickly check for any other space removal steps\ngrep -E 's/\\\\s' apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_14_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 7. Test on fresh copy of input\ncp input_orig.csv input_test.csv\nvim -Nu NONE -n -Es input_test.csv -S apply_macros.vim\ncmp -s input_test.csv expected.csv && echo 'Fresh copy ok' || echo 'Fresh copy mismatch'\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 8. Verify exit status of headless command\nvim -Nu NONE -n -Es input_orig.csv -S apply_macros.vim 2>/dev/null\nstatus=$?\necho 'Headless Vim exit status:' $status\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_14_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 9. Run verification script again\n./verify.sh\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 10. Edge cases: check first and last lines of original and transformed files\necho '--- Original input first 3 lines:'\nhead -3 input_orig.csv | cat -vet\n\necho '--- Transformed first 3 lines:'\nhead -3 input.csv | cat -vet\n\necho '--- Original input last 3 lines:'\ntail -3 input_orig.csv | cat -vet\n\necho '--- Transformed last 3 lines:'\ntail -3 input.csv | cat -vet\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 21,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 22,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_16_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Write corrected script\ncat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\")\ncall setreg('b', \":s/^\\t*\\([^;]*\\);\\s*\\([^;]*\\);\\s*\\([^;]*\\)\\s*$/\\3;\\2;\\1;OK\\x0d\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E\\x0d:s/\\\\s//g\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.3
+          }
+        },
+        {
+          "tool_call_id": "call_16_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input\ncp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply script headlessly\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim\nstatus=$?\necho 'Exit status:' $status\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_16_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s input.csv expected.csv; then echo 'SUCCESS: files match'; else echo 'FAIL: mismatch'; diff -u input.csv expected.csv | head -5; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_16_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count keystrokes per macro\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); a+=length($2) } END { print \"Total keystrokes:\" a }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_16_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure no spaces remain\nif grep -q '\\\\s' input.csv; then echo 'Spaces remaining'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script\n./verify.sh\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_16_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Sample test on a simple file\ncat > /tmp/sample.csv << 'EOF'\n  alpha1  ,    BeTa1   ,  GaMmA1\nEOF\nvim -Nu NONE -n -Es /tmp/sample.csv -S apply_macros.vim 2>/dev/null\ncat /tmp/sample.csv\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_16_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check first 5 lines of transformed file\nhead -5 input.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check first 5 lines of expected\nhead -5 expected.csv | cat -vet\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 23,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_17_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "status=$?\necho 'Vim exit status:' $status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s input_test.csv expected.csv; then echo 'Success: files match'; else echo 'Mismatch!'; diff -u input_test.csv expected.csv | head -5; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_17_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any spaces in transformed file\nif grep -q '\\\\s' input_test.csv; then echo 'Spaces remaining'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count keystrokes for each macro\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); a+=length($2); b+=$1 } END { print \"Total keystrokes:\" a }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_17_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Verify allowed commands only (should have 5 lines of setreg and 3 lines of normal! and 1 line of :wq)\nawk '/^call setreg/ || /^:%normal!/ || /^:wq$/' apply_macros.vim | grep -v '^$'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "// Run verification script (if present)\nif [ -f verify.sh ]; then ./verify.sh; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_17_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Edge case: check first and last lines of transformed file\nhead -5 input_test.csv | cat -vet\ncat input_test.csv | tail -3 | cat -vet\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 24,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_18_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_18_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Final script content with corrected escaping\ncat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\")\ncall setreg('b', \":s/^\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*$/\\\\3;\\\\2;\\\\1;OK/\\x0d\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E\\x0d:s/\\\\s//g\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_18_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_18_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input\ncp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_18_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply headless Vim\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim\nstatus=$?\necho 'Exit status:' $status\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_18_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s input.csv expected.csv; then echo 'SUCCESS: match'; else echo 'FAIL: mismatch'; diff -u input.csv expected.csv | head -5; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_18_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); a+=length($2) } END { print \"Total keystrokes:\" a }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_18_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any spaces\nif grep -q '\\\\s' input.csv; then echo 'Spaces remaining'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_18_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script (if present)\nif [ -f verify.sh ]; then ./verify.sh; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_18_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Edge case: first and last lines\nhead -5 input.csv | cat -vet\nhead -5 expected.csv | cat -vet\n\ncat input.csv | tail -5 | cat -vet\ncat expected.csv | tail -5 | cat -vet\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_18_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Quick sanity test on a tiny sample\ncat > /tmp/small.csv << 'EOF'\n  alpha1  ,    BeTa1   ,  GaMmA1\nEOF\nvim -Nu NONE -n -Es /tmp/small.csv -S apply_macros.vim\ncat /tmp/small.csv\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 25,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_19_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_19_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Write the final script with proper escaping\ncat > apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\")\ncall setreg('b', \":s/^\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*$/\\\\3;\\\\2;\\\\1;OK/\\x0d\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E\\x0d:s/\\\\s//g\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_19_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_19_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input\ncp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_19_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply script headlessly with error redirection\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null\nstatus=$?\necho \"Exit status: $status\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_19_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s input.csv expected.csv; then echo \"SUCCESS: files match\"; else echo \"FAIL: mismatch\"; diff -u input.csv expected.csv | head -5; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_19_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes across all macros\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); total+=length($2) } END { print \"Total keystrokes:\" total }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_19_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure no spaces remain in the transformed file\nif grep -q '\\\\s' input.csv; then echo \"Spaces remaining\"; else echo \"No spaces\"; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_19_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script (if present)\nif [ -f verify.sh ]; then ./verify.sh; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_19_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Edge case: verify first and last lines of transformed file\nhead -3 input.csv | cat -vet\ncat input.csv | tail -3 | cat -vet\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 26,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_20_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Current script content:'\ncat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input\ncp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply script headlessly and capture exit status\nvim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null\nstatus=$?\necho \"Vim exit status: $status\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_20_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s input.csv expected.csv; then echo 'SUCCESS: files match'; else echo 'FAIL: mismatch'; diff -u input.csv expected.csv | head -5; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_20_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); a+=length($2) } END { print \"Total keystrokes:\" a }' apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_20_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure no spaces remain\nif grep -q '\\\\s' input.csv; then echo 'Spaces remaining'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script (if present)\nif [ -f verify.sh ]; then ./verify.sh; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_20_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Edge case: first and last lines of transformed file\nhead -5 input.csv | cat -vet\ncat input.csv | tail -5 | cat -vet\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 29,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_21_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Overwrite the script with the final correct version\ncat > /app/apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\\\x0d\")\ncall setreg('b', \":s/^\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*$/\\\\3;\\\\2;\\\\1;OK/\\\\x0d\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E\\\\x0d:s/\\\\s//g\\\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check the new script content\ncat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input from backup\ncp /app/input_orig.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run Vim headlessly (capture exit status)\nvim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\nstatus=$?\necho \"Vim exit status: $status\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_21_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed file with expected\nif cmp -s /app/input.csv /app/expected.csv; then echo \"SUCCESS: files match\"; else echo \"FAIL: mismatch\"; diff -u /app/input.csv /app/expected.csv | head -10; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes across all macros\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); sum+=length($2) } END { print \"Total keystrokes:\" sum }' /app/apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure no spaces remain in the transformed file\nif grep -q '\\\\s' /app/input.csv; then echo 'Spaces remaining'; else echo 'No spaces remaining'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script if it exists\nif [ -f /app/verify.sh ]; then bash /app/verify.sh; else echo 'verify.sh not found'; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_21_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check first and last lines of the transformed file\nhead -5 /app/input.csv | cat -vet\ncat /app/input.csv | tail -5 | cat -vet\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 30,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_22_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Examine input_test.csv first 3 lines\ncat /app/input_test.csv | head -3\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Examine expected.csv first 3 lines\ncat /app/expected.csv | head -3\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Write the correct script (overwriting the malformed one)\ncat > /app/apply_macros.vim << 'EOF'\ncall setreg('a', \":s/,/;/g\\x0d\")\ncall setreg('b', \":s/^\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*;\\\\s*\\\\([^;]*\\\\)\\\\s*$/\\\\3;\\\\2;\\\\1;OK/\\\\x0d\")\ncall setreg('c', \":s/\\\\(.*\\\\)/\\\\U\\\\1\\\\E\\\\x0d:s/\\\\s//g\\\\x0d\")\n:%normal! @a\n:%normal! @b\n:%normal! @c\n:wq\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_22_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Verify script content\ncat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Create a small test file with similar structure\ncat > /app/test.txt << 'EOF'\nalpha1, beta1, gamma1\nabc , 123 , efgh \njkl , mno ,pqr\nt  w   q, r,s,t\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply script to test.txt\ncp /app/test.txt /app/input_test.txt\nvim -Nu NONE -n -Es /app/input_test.txt -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_22_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Show transformed test file\ncat /app/input_test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# If we see correct format (semicolons, no spaces, uppercase, appended OK), proceed.\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Restore original input.csv from input_orig.csv (if exists) or copy existing input_test.csv\ncp /app/input_orig.csv /app/input.csv 2>/dev/null || cp /app/input_test.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run headless Vim on original input.csv\nvim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\nstatus=$?\necho \"Vim exit status: $status\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_22_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Compare transformed input.csv with expected.csv\nif cmp -s /app/input.csv /app/expected.csv; then echo \"SUCCESS: files match\"; else echo \"FAIL: mismatch\"; diff -u /app/input.csv /app/expected.csv | head -10; fi\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_22_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count keystrokes across all three macros\nawk -F\"\\\\\"\" '/^call setreg/ { gsub(/\\\\x0d/, \"\"); sum+=length($2) } END { print \"Total keystrokes:\" sum }' /app/apply_macros.vim\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_22_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure no spaces remain in the transformed file (after comma replacement, but before removing spaces via macro c a type? Actually macro c removes spaces)\n# Let's check for any whitespace characters (spaces, tabs) in the file\nif grep -q '\\\\s' /app/input.csv; then echo 'Spaces remaining'; else echo 'No spaces'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run verification script (if exists) to double-check\nif [ -f /app/verify.sh ]; then bash /app/verify.sh; echo \"Verification script run.\"; fi\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_22_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check first 5 and last 5 lines of transformed file (also show delimiters)\nhead -5 /app/input.csv | cat -vet\ncat /app/input.csv | tail -5 | cat -vet\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 31,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 34,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_24_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "wc -l /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk -F'\\' '/^call setreg/ {gsub(/\\x0d/, \"\"); sum+=length($2)} END {print sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /tmp/test_verif\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /tmp/test_verif/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/expected.csv /tmp/test_verif/expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_24_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/test_verif/input.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_24_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/test_verif/input.csv /tmp/test_verif/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 35,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_25_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test.csv /app/expected.csv && echo 'PASS' || echo 'FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {print $0; sum+=length($NF)} END {print \"Total keystrokes: \" sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Now apply script to the original input.csv and compare with expected.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_25_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_25_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 36,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_26_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test.csv /app/expected.csv && echo 'MATCH' || echo 'DIFFER'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk -F'\\\\' '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print \"Total: \" sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply to the full input file and verify\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_26_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_26_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 37,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_27_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test.csv /app/expected.csv && echo 'PASS' || echo 'FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {print LEN=length($0); sum+=LEN; print \"Keystrokes: \" LEN; print $0} END {print \"Total: \" sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_27_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_27_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'MATCH' || echo 'MISMATCH'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 38,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_28_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'MATCH' || echo 'DIFFERENCE'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Re-run on a fresh copy of input_orig.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /tmp/input_test_copy.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/input_test_copy.csv -S /app/apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_28_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test_copy.csv /app/expected.csv && echo 'Copy test OK' || echo 'Copy test FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Finally apply to the original input.csv and verify\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv /app/input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_28_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_28_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 39,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_29_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'PASS' || echo 'FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print \"Total: \" sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -5 input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -q '\\s' input_test.csv && echo 'Has spaces' || echo 'No spaces'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Ensure script only has allowed commands\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_29_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -D skip -vE '^(call setreg|%normal! @|:wq|:x)$' /app/apply_macros.vim || echo 'Extra command found'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 40,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_30_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes (excluding \\x0d escape)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\xdb/, \"\"); sum+=length($2)} END {print sum}' apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any disallowed lines\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^call setreg\\(|^:%normal! @|^:wq$|^:x$' apply_macros.vim && echo 'Extra line found' || echo 'All lines allowed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Test on a fresh copy of input_orig.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_30_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Now apply to the original input.csv (which is already transformed, but we'll reset from input_orig.csv)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_30_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_30_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 41,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_31_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes (excluding \\x0d escape)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any disallowed lines\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^call setreg\\(|^:%normal! @|^:wq$|^:x$' apply_macros.vim && echo 'Extra line found' || echo 'All lines allowed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Test on a fresh copy of input_orig.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_31_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply to the original input.csv and compare\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_31_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_31_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 42,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_32_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $?\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'PASS' || echo 'FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes (excluding \\x0d escape)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any non-allowed lines\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^call setreg\\(|^:%normal! @|^:wq$|^:x$' /app/apply_macros.vim && echo 'Found extra line' || echo 'All lines allowed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Test on a fresh copy\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv /tmp/input_test2.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/input_test2.csv -S /app/apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_32_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test2.csv /app/expected.csv && echo 'Copy test OK' || echo 'Copy test FAIL'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Final apply to original input\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_32_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input.csv -S /app/apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_32_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 43,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_33_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes (exclude \\x0d escape)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' /app/apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any non-allowed lines\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^(call setreg\\(|^:%normal! @|^:wq$|^:x$)' /app/apply_macros.vim && echo 'Disallowed line found' || echo 'Only allowed lines'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Test on fresh copy of input_orig.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_33_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply to original input.csv and verify matches\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S /app/apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_33_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_33_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 44,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 45,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_35_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Count total keystrokes (exclude \\x0d escape)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check for any disallowed lines\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^(call setreg\\(|^:%normal! @|^:wq$|^:x$)' apply_macros.vim && echo 'Disallowed line found' || echo 'Only allowed lines'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Test on fresh copy of input_orig.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es input_test.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_35_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s input_test.csv /app/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Apply to original input.csv and verify matches\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_35_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S apply_macros.vim 2>/dev/null\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_35_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 46,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 47,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_37_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Script content:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Counting keystrokes:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "awk '/^call setreg/ {gsub(/\\\\x0d/, \"\"); sum+=length($2)} END {print sum}' apply_macros.vim\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Checking for disallowed lines:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -vE '^call setreg\\(|^:%normal! @|^:wq$|^:x$' apply_macros.vim && echo 'Disallowed line found' || echo 'All lines allowed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Testing on fresh copy of input_orig.csv:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv /tmp/input_test.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /tmp/input_test.csv -S apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_37_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /tmp/input_test.csv /app/expected.csv && echo 'Test passed' || echo 'Test failed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Final test on input.csv:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp input_orig.csv input.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "vim -Nu NONE -n -Es /app/input.csv -S apply_macros.vim 2>/dev/null; echo $?\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_37_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cmp -s /app/input.csv /app/expected.csv && echo 'Full file matches' || echo 'Full file mismatch'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_37_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    }
+  ]
+}

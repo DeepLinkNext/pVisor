@@ -39,17 +39,20 @@ impl Replica {
                     let src = entry.path();
                     let dest = dest.join(entry.file_name());
                     let info = src.symlink_metadata()?;
-                    if info.is_symlink() {
-                        std::os::unix::fs::symlink(fs::read_link(&src)?, &dest)?;
-                        // The Linux catalog is keyed by the inode of the link. Rebuild
-                        // each entry instead of copying the source catalog directory.
+                    if info.is_symlink() || info.file_type().is_socket() {
+                        if info.is_symlink() {
+                            std::os::unix::fs::symlink(fs::read_link(&src)?, &dest)?;
+                        } else {
+                            create_socket_node(&dest)?;
+                        }
+                        // The catalog is keyed by inode, not by path.
                         #[cfg(target_os = "linux")]
                         {
                             use crate::devices::virtio::fs::{
-                                record_wal_symlink, wal_symlink_owner,
+                                record_wal_special, wal_special_attrs,
                             };
-                            let owner = wal_symlink_owner(&self.upper(), &src)?;
-                            record_wal_symlink(&target.join("upper"), &dest, owner)?;
+                            let (uid, gid, mode) = wal_special_attrs(&self.upper(), &src)?;
+                            record_wal_special(&target.join("upper"), &dest, (uid, gid), mode)?;
                         }
                         #[cfg(target_os = "macos")]
                         if let Some(value) = guest_stat::read(&src)? {

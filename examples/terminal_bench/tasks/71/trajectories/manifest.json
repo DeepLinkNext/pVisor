@@ -1,0 +1,27 @@
+{
+  "sparql-university__Cberr9R": {
+    "source_sha256": "b13241d9d0e4f72c8ba99972a6c9d48883342cdb9bcb58f141b122691ba6e515",
+    "sha256": "f6338d891ee7c982f5642a48251e15e12a61dfa4000b6b55a0574a786d27ad8b",
+    "calls": 30
+  },
+  "sparql-university__HS3hLGg": {
+    "source_sha256": "2f082e70df8b78716adf691d1b0052eef79d23127850118dd9dc2d61153bef19",
+    "sha256": "809c4ee4f585dffec084f439d59598df0a74313da3322458d599af0c661b5946",
+    "calls": 35
+  },
+  "sparql-university__KUBRKyW": {
+    "source_sha256": "1b5efdd40c32efb86e5b685ecd387d68940a98ec4291ff8c8b87f3496bb44ad7",
+    "sha256": "835600ce58c458008afe3e25e07f626542bc1c26b2d738561581d573ee1d0657",
+    "calls": 19
+  },
+  "sparql-university__xvCrwyx": {
+    "source_sha256": "3e33b7f4aaa46b76bcb1e82e55123955d1b23298fd0abd9cf207aba3a2a54b5a",
+    "sha256": "fd1b274b5f327c7a8b8dc2fc49f0e2b2a5b0248c9680cec07d787f5cb067da7f",
+    "calls": 32
+  },
+  "sparql-university__yzkjjjD": {
+    "source_sha256": "1f917bce57a426c6805130833d7365e3aa4cddb6bb2ebea21239bc4c93946500",
+    "sha256": "e79e008a26df8e8e790224de964610361e3a7c0611d9e8e48047998d6309ca34",
+    "calls": 20
+  }
+}

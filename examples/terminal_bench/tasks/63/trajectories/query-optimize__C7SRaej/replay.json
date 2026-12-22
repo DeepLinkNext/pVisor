@@ -1,0 +1,164 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /app/\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/my-sql-query.sql\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sqlite3 /app/oewn.sqlite <<EOF\n.schema\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sqlite3 /app/oewn.sqlite <<EOF\n.header on\n.mode column\nselect count(*) from <table_name_placeholder>;\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -n 20 /app/my-sql-query.sql\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sqlite3 /app/oewn.sqlite <<'EOF'\nEXPLAIN QUERY PLAN\nSELECT\n  w.wordid AS word_id,\n  w.word AS word,\n  total_synsets,\n  total_senses,\n  distinct_domains,\n  distinct_posids,\n  (SELECT s.synsetid FROM senses s\n   WHERE s.wordid = w.wordid\n   GROUP BY s.synsetid\n   ORDER BY COUNT(*) DESC, s.synsetid ASC\n   LIMIT 1) AS top_synsetid,\n  (SELECT COUNT(*) FROM senses s\n   WHERE s.wordid = w.wordid\n   AND s.synsetid = (SELECT s2.synsetid FROM senses s2\n                     WHERE s2.wordid = w.wordid\n                     GROUP BY s2.synsetid\n                     ORDER BY COUNT(*) DESC, s2.synsetid ASC\n                     LIMIT 1)) AS top_synset_sense_count\nFROM (\n  SELECT\n    w.wordid,\n    w.word,\n    COUNT(DISTINCT s.synsetid) AS total_synsets,\n    COUNT(*) AS total_senses,\n    COUNT(DISTINCT syn.domainid) AS distinct_domains,\n    COUNT(DISTINCT syn.posid) AS distinct_posids\n  FROM words w\n  JOIN senses s ON w.wordid = s.wordid\n  JOIN synsets syn ON s.synsetid = syn.synsetid\n  GROUP BY w.wordid, w.word\n  HAVING total_synsets >= 2\n    AND distinct_domains >= 2\n    AND total_senses >= 2\n) w\nORDER BY\n  total_senses DESC,\n  total_synsets DESC,\n  distinct_domains DESC,\n  word_id ASC\nLIMIT 500;\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sqlite3 /app/oewn.sqlite <<'EOF'\n.headers on\n.mode column\nSELECT wordid, word FROM words LIMIT 5;\nEOF\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sqlite3 /app/oewn.sqlite <<'EOF'\nSELECT sqlite_version();\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/sol.sql <<'EOF'\nWITH word_data AS (\n  SELECT\n    w.wordid,\n    w.word,\n    COUNT(DISTINCT s.synsetid) OVER (PARTITION BY w.wordid) AS total_synsets,\n    COUNT(*) OVER (PARTITION BY w.wordid) AS total_senses,\n    COUNT(DISTINCT syn.domainid) OVER (PARTITION BY w.wordid) AS distinct_domains,\n    COUNT(DISTINCT syn.posid) OVER (PARTITION BY w.wordid) AS distinct_posids,\n    s.synsetid,\n    COUNT(*) OVER (PARTITION BY w.wordid, s.synsetid) AS sense_count\n  FROM words w\n  JOIN senses s ON w.wordid = s.wordid\n  JOIN synsets syn ON s.synsetid = syn.synsetid\n)\nSELECT\n  wordid AS word_id,\n  word,\n  total_synsets,\n  total_senses,\n  distinct_domains,\n  distinct_posids,\n  synsetid AS top_synsetid,\n  sense_count AS top_synset_sense_count\nFROM (\n  SELECT\n    wordid,\n    word,\n    total_synsets,\n    total_senses,\n    distinct_domains,\n    distinct_posids,\n    synsetid,\n    sense_count,\n    ROW_NUMBER() OVER (PARTITION BY wordid ORDER BY sense_count DESC, synsetid ASC) AS rn\n  FROM word_data\n)\nWHERE rn = 1\n  AND total_synsets >= 2\n  AND distinct_domains >= 2\n  AND total_senses >= 2\nORDER BY\n  total_senses DESC,\n  total_synsets DESC,\n  distinct_domains DESC,\n  wordid ASC\nLIMIT 500;\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/sol.sql\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

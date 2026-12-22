@@ -1,0 +1,645 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pwd\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline --graph --decorate -5\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git reflog --date=short\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git stash list\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -av\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git reflog --date=iso\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git show 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git fsck --lost-found\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --author='Your Name' --oneline --graph\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch --contains 650dba4\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick 650dba4\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick 650dba4\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_7_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff master 650dba4\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_8_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_8_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick 650dba4\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_8_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat _includes/about.md\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git show 650dba4:_includes/about.md > _includes/about.md\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git add _includes/about.md\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick --continue\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick --continue -m \"Move to Stanford changes\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_10_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git cherry-pick --continue\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_11_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_11_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_11_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -2\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_11_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 14,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_12_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "GIT_EDITOR=true git cherry-pick --continue\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_12_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_13_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_13_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -2\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_13_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 16,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_14_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

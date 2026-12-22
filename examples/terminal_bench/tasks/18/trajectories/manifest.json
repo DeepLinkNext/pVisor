@@ -1,0 +1,27 @@
+{
+  "circuit-fibsqrt__A8xQfWB": {
+    "source_sha256": "fcd41b393f6597096b1bfef4f8030b0ff07466433105986a2ef81996e70f035a",
+    "sha256": "89b037c1a7cddf72dc011266cc1251fd1aa2ae835f5802f6e14d1e26713b3529",
+    "calls": 592
+  },
+  "circuit-fibsqrt__AXMPRXB": {
+    "source_sha256": "c1b97e1aa0b0846c7a41aec710e9668df3bdaf841df9e837bea86a3960283634",
+    "sha256": "51e95c066c5411dc32034d6a9457f0cacdd9479d2470ef91e82eebfcf9f35cd6",
+    "calls": 329
+  },
+  "circuit-fibsqrt__AyryrNh": {
+    "source_sha256": "6aef7ba3c271a00603c55be243f6b0658ec7eabbe2f97a0bf1623a522ba3f9cf",
+    "sha256": "a80c36f96f4a7d1ca9107e9fe20a5bd5229d440e4bcb3f0433a5d26c6e530c14",
+    "calls": 511
+  },
+  "circuit-fibsqrt__JJiauhY": {
+    "source_sha256": "aea205bda310d8d6aecccc6caf4d7e645c9b05d61cf455accd659f06123054d1",
+    "sha256": "67ccc28506d03e0b91232184b5c1469e2802791002a9199f384db9a6bac84a22",
+    "calls": 417
+  },
+  "circuit-fibsqrt__RpMGWf4": {
+    "source_sha256": "a41c45aded741ea00146dd1719e2af8e6fb8dd7faa6c2dedd7bc66617638ebe4",
+    "sha256": "bc2b59cbfb652d4801be7a3f8e75b222d9824e86a4a5326a4e21d43f9a1f6994",
+    "calls": 540
+  }
+}

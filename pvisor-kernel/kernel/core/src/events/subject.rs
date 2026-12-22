@@ -89,14 +89,26 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
     /// If the given observer has already been registered, then its registered events
     /// filter will be updated.
     pub(crate) fn register_observer(&self, observer: Weak<dyn Observer<E>>, filter: F) {
+        self.register_observer_with(observer, filter, |old, new| *old = new);
+    }
+
+    /// Combines repeated registrations under the observer lock.
+    pub(crate) fn register_observer_with(
+        &self,
+        observer: Weak<dyn Observer<E>>,
+        filter: F,
+        update: impl FnOnce(&mut F, F),
+    ) {
+        use alloc::collections::btree_map::Entry;
+
         let mut observers = self.observers.lock();
-        let is_new = {
-            let observer: KeyableWeak<dyn Observer<E>> = observer.into();
-            observers.insert(observer, filter).is_none()
-        };
-        if is_new {
-            // This `Acquire` pairs with the `Release` in `notify_observers`.
-            self.num_observers.fetch_add(1, Ordering::Acquire);
+        match observers.entry(observer.into()) {
+            Entry::Occupied(mut entry) => update(entry.get_mut(), filter),
+            Entry::Vacant(entry) => {
+                entry.insert(filter);
+                // This `Acquire` pairs with the `Release` in `notify_observers`.
+                self.num_observers.fetch_add(1, Ordering::Acquire);
+            }
         }
     }
 

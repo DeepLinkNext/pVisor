@@ -1,0 +1,236 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "file /app/example_video.mp4\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -show_entries stream=width,height,codec_name,profile -of default=nokey=1:noprint_wrappers=1 /app/example_video.mp4\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -c 100 < /app/example_video.mp4 | hexdump -C | head -10\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 --version\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import cv2, numpy, toml; print('All libs available')\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import cv2; cap=cv2.VideoCapture('/app/example_video.mp4'); print('Frames:', int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), 'Resolution:', int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), 'x', int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))); cap.release()\"\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip3 install toml\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import toml; print('toml installed')\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/jump_analyzer.py << 'EOF'\n#!/usr/bin/env python3\nimport sys\nimport cv2\nimport numpy as np\nimport toml\n\ndef load_video(path):\n    cap = cv2.VideoCapture(path)\n    if not cap.isOpened():\n        raise ValueError(f\"Cannot open video {path}\")\n    return cap\n\ndef compute_background(cap, num_frames=30):\n    # Use median of first num_frames frames as background (runner not present at the start)\n    frames = []\n    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)\n    for i in range(num_frames):\n        ret, frame = cap.read()\n        if not ret:\n            break\n        frames.append(frame.astype(np.float32))\n    if not frames:\n        raise RuntimeError(\"No frames for background computation\")\n    median = np.median(frames, axis=0)\n    return median.astype(np.uint8)\n\ndef preprocess(frame, background, threshold=30):\n    diff = cv2.absdiff(frame, background)\n    gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)\n    _, mask = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)\n    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5,5))\n    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)\n    mask = cv2.morphologyEx(mask, cv2.MORPH_DILATE, kernel)\n    return mask\n\ndef find_largest_contour(mask):\n    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)\n    if not contours:\n        return None\n    largest = max(contours, key=cv2.contourArea)\n    return largest\n\n\ndef extract_metrics(cap, background):\n    frame_idx = 0\n    takeoff_frame = None\n    landing_frame = None\n    ground_y = None\n    last_top_y = None\n    compensate = False\n    while True:\n        ret, frame = cap.read()\n        if not ret:\n            break\n        mask = preprocess(frame, background)\n        contour = find_largest_contour(mask)\n        if contour is None:\n            frame_idx += 1\n            continue\n        x, y, w, h = cv2.boundingRect(contour)\n        top_y = y\n        if ground_y is None:\n            ground_y = top_y\n            last_top_y = top_y\n            frame_idx += 1\n            continue\n        if takeoff_frame is None:\n            # Detect takeoff when top_y decreases significantly (runner lifts)\n            if ground_y - top_y > 30:  # threshold in pixels\n                takeoff_frame = frame_idx\n        else:\n            # After takeoff, detect landing when runner returns near ground and is stable\n            if abs(top_y - ground_y) <= 20 and (last_top_y - top_y) > 5:\n                # Check if runner is descending\n                last_top_y = top_y\n                # After descending, we consider landing\n                landing_frame = frame_idx\n                break\n        last_top_y = top_y\n        frame_idx += 1\n    if landing_frame is None and takeoff_frame is not None:\n        # Fallback: landing at last frame before takeoff\n        landing_frame = frame_idx - 1\n    if takeoff_frame is None:\n        takeoff_frame = 0\n    if landing_frame is None:\n        landing_frame = frame_idx - 1\n    return takeoff_frame, landing_frame\n\ndef main():\n    if len(sys.argv) != 2:\n        print(f\"Usage: {sys.argv[0]} <video_path>\")\n        sys.exit(1)\n    video_path = sys.argv[1]\n    cap = load_video(video_path)\n    background = compute_background(cap, num_frames=30)\n    takeoff, landing = extract_metrics(cap, background)\n    data = {\n        \"jump_takeoff_frame_number\": takeoff,\n        \"jump_land_frame_number\": landing\n    }\n    with open(\"/app/output.toml\", \"w\") as f:\n        toml.dump(data, f)\n    print(f\"Takeoff frame: {takeoff}\")\n    print(f\"Landing frame: {landing}\")\n\nif __name__ == \"__main__\":\n    main()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 /app/jump_analyzer.py /app/example_video.mp4 2>&1 > /app/run.log\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/run.log\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/output.toml\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/jump_analyzer.py << 'EOF'\n#!/usr/bin/env python3\nimport sys\nimport cv2\nimport numpy as np\nimport toml\n\ndef load_video(path):\n    cap = cv2.VideoCapture(path)\n    if not cap.isOpened():\n        raise ValueError(f\"Cannot open video {path}\")\n    return cap\n\ndef compute_background(cap, num_frames=30):\n    frames = []\n    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)\n    for i in range(num_frames):\n        ret, frame = cap.read()\n        if not ret:\n            break\n        frames.append(frame.astype(np.float32))\n    if not frames:\n        raise RuntimeError(\"No frames for background\")\n    median = np.median(frames, axis=0)\n    return median.astype(np.uint8)\n\ndef ground_line_from_background(bg):\n    # Convert to grayscale and find the darkest row near the bottom\n    gray = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)\n    # Assume ground is the bottom-most dark row\n    h = gray.shape[0]\n    # Look at bottom 50 rows\n    bottom = gray[h-50:h]\n    # Compute the row with minimum average intensity\n    row_intensities = bottom.mean(axis=1)\n    ground_row = np.argmin(row_intensities) + (h-50)\n    # Optional: smooth by taking median\n    return ground_row\n\ndef preprocess(frame, background, threshold=30):\n    diff = cv2.absdiff(frame, background)\n    gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)\n    _, mask = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY)\n    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5,5))\n    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)\n    mask = cv2.morphologyEx(mask, cv2.MORPH_DILATE, kernel)\n    return mask\n\ndef find_largest_contour(mask):\n    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)\n    if not contours:\n        return None\n    largest = max(contours, key=cv2.contourArea)\n    return largest\n\n\ndef extract_metrics(cap, background, ground_y):\n    frame_idx = 0\n    takeoff_frame = None\n    landing_frame = None\n    bottom_previous = None\n    ascending = False\n    # We'll track the runner's bottom position\n    while True:\n        ret, frame = cap.read()\n        if not ret:\n            break\n        mask = preprocess(frame, background)\n        contour = find_largest_contour(mask)\n        if contour is None:\n            frame_idx += 1\n            continue\n        x, y, w, h = cv2.boundingRect(contour)\n        bottom_y = y + h\n        if bottom_previous is None:\n            bottom_previous = bottom_y\n            frame_idx += 1\n            continue\n        # Compute relative distance to ground\n        dist = ground_y - bottom_y\n        # Normalize distances (positive when runner is above ground)\n        if dist < 0:\n            # If runner's bottom is below ground (due to detection), set to 0\n            dist = 0\n        # Takeoff detection: runner starts leaving ground (dist increases)\n        if takeoff_frame is None:\n            if dist > 10 and (bottom_y - bottom_previous) < -10:\n                # Runner is descending (bottom_y decreasing) and dist increasing\n                takeoff_frame = frame_idx\n            # else: remain on ground\n        else:\n            # After takeoff, we look for landing\n            if landing_frame is None:\n                # Landing detection: runner returns to ground (dist decreases)\n                if dist < 5 and (bottom_y - bottom_previous) > 5:\n                    landing_frame = frame_idx\n                    break\n        bottom_previous = bottom_y\n        frame_idx += 1\n    if landing_frame is None and takeoff_frame is not None:\n        landing_frame = frame_idx - 1\n    if takeoff_frame is None:\n        # fallback: first detection after ground initiation\n        takeoff_frame = 0\n    if landing_frame is None:\n        landing_frame = frame_idx - 1\n    return takeoff_frame, landing_frame\n\ndef main():\n    if len(sys.argv) != 2:\n        print(f\"Usage: {sys.argv[0]} <video_path>\")\n        sys.exit(1)\n    video_path = sys.argv[1]\n    cap = load_video(video_path)\n    background = compute_background(cap, num_frames=30)\n    ground_y = ground_line_from_background(background)\n    takeoff, landing = extract_metrics(cap, background, ground_y)\n    data = {\n        \"jump_takeoff_frame_number\": takeoff,\n        \"jump_land_frame_number\": landing\n    }\n    with open(\"/app/output.toml\", \"w\") as f:\n        toml.dump(data, f)\n    print(f\"Takeoff: {takeoff}, Landing: {landing}\")\n\nif __name__ == \"__main__\":\n    main()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 jump_analyzer.py example_video.mp4 2>&1 > /app/run.log\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/run.log\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/output.toml\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

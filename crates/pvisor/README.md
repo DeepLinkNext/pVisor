@@ -1449,6 +1449,14 @@ success/failure. Docker pull still resolves manifest/config, then reuses a
 matching shared pool revision without downloading layers. Local pool tags remain
 available offline until an explicit pull/refresh or another publication replaces
 them. Build tags also publish Image Pack references usable by Sessions without a registry.
+On Linux, OCI imports keep numeric owners and full modes for directories and
+regular files in `user.containers.override_stat`, not host ownership or set-ID
+bits. The import filesystem must support user xattrs. For images pulled before
+this change, run `pvisor image pull IMAGE` with the registry available and
+recreate containers. The first explicit pull reimports legacy local pool
+entries even for an unchanged digest. Offline tags and pinned containers are
+not rewritten. Rebuild derived images and refresh separately published caches
+from their original OCI layers.
 Short and fully qualified Docker Hub aliases use the OCI parser's canonical
 registry/repository/tag identity for catalog lookup, replacement and removal.
 Equivalent build tags publish once; distinct tags remain independent. Catalogs

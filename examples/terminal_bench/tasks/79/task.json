@@ -1,0 +1,8 @@
+{
+  "number": 79,
+  "trial": "write-compressor__LQRQdbx",
+  "solution_verifier_sha256": "809f486053e3ffbce852111dee1f63d80ab31297bd33172389e50278bed384e2",
+  "outputs": [
+    "/app/data.comp"
+  ]
+}

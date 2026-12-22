@@ -1,0 +1,27 @@
+{
+  "torch-pipeline-parallelism__DpG5Vmz": {
+    "source_sha256": "9e6ef356883b93938f012e6f4b44399b7be885b6efb91b20770e915d3742a6b7",
+    "sha256": "6ce9829ceb1142a514b8b3416c76c55d7cd3f3e30654c0e274c591b46cd0a38a",
+    "calls": 17
+  },
+  "torch-pipeline-parallelism__EqHmXpd": {
+    "source_sha256": "0fbe2c72010959ecf8f68ff94b8be9bc5609ce9f9ca6c661f614537ae6ec51a3",
+    "sha256": "4d9ccaadc3414e25c6d8271cfa01c45589cb0c4666a1d24feafc231c6b5d4fa9",
+    "calls": 16
+  },
+  "torch-pipeline-parallelism__Ln5a3MU": {
+    "source_sha256": "e69a57ca54771c1f0d6bf4bb26c8739019efcd52e2d7ae280cc8f2985213ae11",
+    "sha256": "b6a832f8d0a4633b0b8d7705d008a9c66df11235b98f1a77a8811585a035e2bb",
+    "calls": 19
+  },
+  "torch-pipeline-parallelism__fDXuKKt": {
+    "source_sha256": "a10e8e2b5c2030057bdb5e5e5ba4ea44dcf75f6c041b8a63943e5cdb9edce01e",
+    "sha256": "05c0a4873de18359943f6a7c46d026ca1107661ef0294fa0bc55d5eef39c224a",
+    "calls": 32
+  },
+  "torch-pipeline-parallelism__pMKUMAA": {
+    "source_sha256": "4cdc57f6c0fda78091facc84c7562e8264ef8478044ab959e714fe793f2bfbd1",
+    "sha256": "e49971815b76c11f4175efa4cde6ae75e88b20774abee4d44960efe825aa15aa",
+    "calls": 27
+  }
+}

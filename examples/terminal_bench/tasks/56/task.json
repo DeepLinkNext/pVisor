@@ -1,0 +1,12 @@
+{
+  "number": 56,
+  "trial": "portfolio-optimization__Qdmv9tW",
+  "solution_verifier_sha256": "800fc762b0a107b197d17cc2c094858490f02f09f47af4e3ee84253594f97fa7",
+  "solution_inputs": {
+    "portfolio_baseline_protected.py": "ff86bf940cb78cfc212c6788a04e81ab0a33ce995591608d114004b96b17d174"
+  },
+  "outputs": [
+    "/app/portfolio_optimized.py",
+    "/app/portfolio_optimized.c"
+  ]
+}

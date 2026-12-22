@@ -74,11 +74,24 @@ impl DatagramSocket {
         })
     }
 
+    fn take_error(&self) -> Option<Error> {
+        let inner = self.inner.read();
+        let Inner::Bound(bound) = &*inner else {
+            return None;
+        };
+        let error = bound.take_error()?;
+        self.pollee.invalidate();
+        Some(error)
+    }
+
     fn try_recv(
         &self,
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, SocketAddr)> {
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
         let result = self
             .inner
             .read()
@@ -95,6 +108,9 @@ impl DatagramSocket {
         remote: Option<&IpEndpoint>,
         flags: SendFlags,
     ) -> Result<usize> {
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
         let (sent_bytes, iface_to_poll) = select_remote_and_bind(
             &self.inner,
             remote,
@@ -236,10 +252,9 @@ impl Socket for DatagramSocket {
             warn!("unsupported flags: {:?}", flags);
         }
 
-        let (output, peer_addr) =
-            self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
-                self.try_recv(writer, flags)
-            })?;
+        let (output, peer_addr) = self.receive(flags, self.timeouts.recv_timeout(), || {
+            self.try_recv(writer, flags)
+        })?;
 
         // TODO: Receive control message
 
@@ -251,8 +266,7 @@ impl Socket for DatagramSocket {
     fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {
         sock_option_mut!(match option {
             socket_errors @ SocketError => {
-                // TODO: Support socket errors for UDP sockets
-                socket_errors.set(None);
+                socket_errors.set(self.take_error());
                 return Ok(());
             }
             _ => (),

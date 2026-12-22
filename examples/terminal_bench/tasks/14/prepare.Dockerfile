@@ -1,0 +1,1 @@
+RUN set -eu; echo 'deb-src http://deb.debian.org/debian trixie main' >/etc/apt/sources.list.d/trixie.list; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y build-essential libncurses-dev; cd /app; apt-get source --download-only pmars; ls -l pmars_*

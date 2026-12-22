@@ -1,0 +1,27 @@
+{
+  "torch-tensor-parallelism__FoxZxFL": {
+    "source_sha256": "62a994c28561ccd4eda1531a9b840de0b837ce70aa06008e66316b8b0ed1c3be",
+    "sha256": "29ec524cd9d949cfabb52d628a0e84538d68fc9adc5a9e3b00b5e23b02e8a859",
+    "calls": 16
+  },
+  "torch-tensor-parallelism__aNETpSt": {
+    "source_sha256": "59f1b0b6b7eccd4a0f1b4112c0207b8edf1de97297e3cb79228d89f71887d43a",
+    "sha256": "eecc73b471c94e2b033e5f2a9dd040ae16b44e5b106d6cbc136d09570cbaee49",
+    "calls": 58
+  },
+  "torch-tensor-parallelism__gpmRrRD": {
+    "source_sha256": "b69d94eaf70cfc4f2b8686dc5b71880eaec83ade7a6dd1e910a6453ba710f82b",
+    "sha256": "f5731c063fb348c248e4dbe53db11d0e232058c640b9c94f2d1c63f7e54fc3de",
+    "calls": 14
+  },
+  "torch-tensor-parallelism__iQop3k6": {
+    "source_sha256": "451a07a03583543c181cdc3c8bdc2e30f8f5416dc25e00d5a6b6f07b51bb44a6",
+    "sha256": "1b868f73b2cb319ac43be7fd2b72b3d3535b9c9c0e2c73e84dcc612fbff6a697",
+    "calls": 62
+  },
+  "torch-tensor-parallelism__m6PFMqY": {
+    "source_sha256": "00088b13465577bc7854c5c3d241db84aa8ec7e5d0db35c981a3059ce8d21b43",
+    "sha256": "b2e81c0c8c6698fa320d7e23b7b530862abeb65dfd6f02aedc7f0aa0720927ef",
+    "calls": 58
+  }
+}

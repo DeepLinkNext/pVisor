@@ -3,7 +3,7 @@
 use aster_bigtcp::{
     socket::{NeedIfacePoll, RawTcpOption, RawTcpSetOption},
     time::Duration,
-    wire::IpEndpoint,
+    wire::{IpAddress, IpEndpoint},
 };
 use connected::{ConnectedStream, close_and_linger};
 use connecting::{ConnResult, ConnectingStream};
@@ -114,6 +114,16 @@ impl OptionSet {
 }
 
 impl StreamSocket {
+    fn socket_addr(&self, endpoint: IpEndpoint) -> SocketAddr {
+        // A mapped connection uses IPv4 on the wire but sockaddr_in6 at the ABI.
+        match (self.family, endpoint.addr) {
+            (IpAddressFamily::IPv6, IpAddress::Ipv4(addr)) => {
+                SocketAddr::IPv6(addr.to_ipv6_mapped(), endpoint.port)
+            }
+            _ => endpoint.into(),
+        }
+    }
+
     pub(crate) fn new(is_nonblocking: bool, family: IpAddressFamily) -> Arc<Self> {
         let init_stream = InitStream::new();
         Arc::new(Self {
@@ -158,6 +168,10 @@ impl StreamSocket {
             if !raw_tcp_socket.nagle_enabled() {
                 options.tcp.set_no_delay(true);
             }
+
+            options
+                .socket
+                .set_reuse_addr(connected_stream.bound_port().can_reuse());
 
             // TODO: Update other options for a newly-accepted socket
 
@@ -443,7 +457,7 @@ impl StreamSocket {
                 &self.timeouts,
                 is_nonblocking,
             );
-            (accepted_socket as _, remote_endpoint.into())
+            (accepted_socket as _, self.socket_addr(remote_endpoint))
         });
         let iface_to_poll = listen_stream.iface().clone();
 
@@ -494,7 +508,7 @@ impl StreamSocket {
             iface.poll();
         }
 
-        Ok((recv_bytes, remote_endpoint.into()))
+        Ok((recv_bytes, self.socket_addr(remote_endpoint)))
     }
 
     fn try_send(&self, reader: &mut dyn MultiRead, flags: SendFlags) -> Result<usize> {
@@ -713,7 +727,7 @@ impl Socket for StreamSocket {
             State::ConnectingDirect(route, ..) => route.local,
             State::Direct(stream) => stream.route.local,
         };
-        Ok(local_endpoint.into())
+        Ok(self.socket_addr(local_endpoint))
     }
 
     fn peer_addr(&self) -> Result<SocketAddr> {
@@ -739,7 +753,7 @@ impl Socket for StreamSocket {
                 connected_stream.remote_endpoint()
             }
         };
-        Ok(remote_endpoint.into())
+        Ok(self.socket_addr(remote_endpoint))
     }
 
     fn sendmsg(
@@ -783,10 +797,9 @@ impl Socket for StreamSocket {
             warn!("unsupported flags: {:?}", flags);
         }
 
-        let (received_bytes, _) =
-            self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
-                self.try_recv(writer, flags)
-            })?;
+        let (received_bytes, _) = self.receive(flags, self.timeouts.recv_timeout(), || {
+            self.try_recv(writer, flags)
+        })?;
 
         // TODO: Receive control message
 
@@ -1094,9 +1107,7 @@ impl State {
                 };
                 bound
             }
-            // Setting a listening address as reusable has no effect,
-            // since no other sockets can bind to a listening port.
-            State::Listen(_) => return,
+            State::Listen(listener) => listener.bound_port(),
         };
 
         bound_port.set_can_reuse(reuse_addr);

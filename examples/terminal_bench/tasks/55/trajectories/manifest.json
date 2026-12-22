@@ -1,0 +1,27 @@
+{
+  "polyglot-rust-c__b4QvefW": {
+    "source_sha256": "60989676f0e4ed099f936398fcbdcd52b198144dff7ed990c6ff1128f79b8d72",
+    "sha256": "477b4e2a50810f6bef3a52d9df002bc83de3a8a83653943d3862390600f84f6b",
+    "calls": 34
+  },
+  "polyglot-rust-c__6MkLTVX": {
+    "source_sha256": "74a6f8f1ce99f3a677d7e00984f4f77a842070b7001a9bc0a0984e893f208186",
+    "sha256": "45fe056bcd489ac5be80ceab9fa67b16839dc00f8ac202bed525c410a74c9605",
+    "calls": 25
+  },
+  "polyglot-rust-c__B4X4cV4": {
+    "source_sha256": "304ecf0749eb4dccd5860fe930a88fc3b7c5c15403bde133dcafb7ae2cb32a98",
+    "sha256": "a4310a66c431e61b627f9d7e3fe6aad4f3dbcb8825334d88bef6a4c671a2e87b",
+    "calls": 73
+  },
+  "polyglot-rust-c__fSyavwK": {
+    "source_sha256": "9976d5a021becf0d32c95227e3baa56e9151657274f7785f3de59171d6698834",
+    "sha256": "380e6a4ffadbcdaedfbff42de747c5ae5a487615d90870a2ed1374d2523eecd8",
+    "calls": 23
+  },
+  "polyglot-rust-c__jEEKPvr": {
+    "source_sha256": "9c6266181eee350946f1a0cb9220003e166e235cf0ebf4cb3e61bf60de067031",
+    "sha256": "8fa584ec252b75100c65e14433e69a807a9d79ee8fc157163414c56e98e57f5a",
+    "calls": 54
+  }
+}

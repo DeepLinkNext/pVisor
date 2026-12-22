@@ -1,0 +1,27 @@
+{
+  "caffe-cifar-10__fSA8tZD": {
+    "source_sha256": "d687812aea5797e9047652a378b7352ff38d77240ab9455256a9c120525b5a48",
+    "sha256": "47c9904266cdcd75f55be9834fbe15f456a6d45a2b94083ae311e0c8f4939ab5",
+    "calls": 79
+  },
+  "caffe-cifar-10__gmL4rYT": {
+    "source_sha256": "43e03e1f6009e4c1318882d9956cf647e9273651d6e836dcb198147500a35a0c",
+    "sha256": "9f9c39da291e4afa1fe3d1700ef09a96d4e67ae6857940a8a212bcddedeba145",
+    "calls": 235
+  },
+  "caffe-cifar-10__ju37xVb": {
+    "source_sha256": "56e8900853690fa2448ba05ca9a14a2a2535578578525897f66961bcb2715ef8",
+    "sha256": "d6e76ede01c21a8537039527021f29a2f2a0442e533524a98960d21e51cb8912",
+    "calls": 92
+  },
+  "caffe-cifar-10__pS9dBrN": {
+    "source_sha256": "7346f3e921fe31373aee1a4d1a911675ad96c0d413477f244d5b562c32a669a7",
+    "sha256": "1fc1879a574417f23e9f1cf7381a86d5583d749d959af0ec17e5fb958e0862c4",
+    "calls": 113
+  },
+  "caffe-cifar-10__vuy2bkA": {
+    "source_sha256": "e3f1f3c61608593fd55c97b4ad38dbb274a661ddf4ae145021141a983de3c15e",
+    "sha256": "1dcb376bae6ddfa84fc96e65c7693912fa2b77c7a9c04f6e14c787972519bfbb",
+    "calls": 93
+  }
+}

@@ -219,7 +219,10 @@ and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 
-Root WAL ABI 7 uses boot-local, monotonically increasing logical offsets.
+Root WAL ABI 8 adds a socket creation record (opcode 20) with guest ownership
+and mode. Private and shared checkpoints restore the socket inode, not a host
+listener. Socket objects admit metadata changes but not regular file data.
+Logical offsets remain boot-local and monotonically increasing.
 Bytes 16 through 47 of the window hold a private restore seed. Capture
 zeros this slot in the shared history. After validating the checkpoint,
 each restore fills the private slot from the host OS before running vCPUs.

@@ -8,7 +8,7 @@ use ostd::sync::SpinLock;
 use smoltcp::{
     iface::Context,
     socket::udp::UdpMetadata,
-    wire::{IpRepr, UdpRepr},
+    wire::{IpEndpoint, IpRepr, UdpRepr},
 };
 
 use super::{
@@ -28,6 +28,8 @@ pub type UdpSocket<E> = Socket<UdpSocketInner, E>;
 pub struct UdpSocketInner {
     socket: SpinLock<Box<RawUdpSocket>, BottomHalfDisabled>,
     need_dispatch: AtomicBool,
+    peer: SpinLock<Option<IpEndpoint>, BottomHalfDisabled>,
+    port_unreachable: AtomicBool,
 }
 
 impl<E: Ext> Inner<E> for UdpSocketInner {
@@ -45,6 +47,14 @@ impl<E: Ext> Inner<E> for UdpSocketInner {
 pub(crate) type UdpSocketBg<E> = SocketBg<UdpSocketInner, E>;
 
 impl<E: Ext> UdpSocketBg<E> {
+    pub(crate) fn local_port_unreachable(&self, ip: &IpRepr, udp: &UdpRepr) {
+        let destination = IpEndpoint::new(ip.dst_addr(), udp.dst_port);
+        if *self.inner.peer.lock() == Some(destination) {
+            self.inner.port_unreachable.store(true, Ordering::Release);
+            self.notify_events(SocketEvents::PORT_UNREACHABLE);
+        }
+    }
+
     /// Tries to process an incoming packet and returns whether the packet is processed.
     pub(crate) fn process(
         &self,
@@ -143,6 +153,8 @@ impl<E: Ext> UdpSocket<E> {
         let inner = UdpSocketInner {
             socket: SpinLock::new(socket),
             need_dispatch: AtomicBool::new(false),
+            peer: SpinLock::new(None),
+            port_unreachable: AtomicBool::new(false),
         };
 
         let socket = Self::new(bound, inner);
@@ -153,6 +165,21 @@ impl<E: Ext> UdpSocket<E> {
             .register_udp_socket(socket.inner().clone());
 
         Ok(socket)
+    }
+
+    /// Sets the peer whose local delivery failures belong to this connected socket.
+    pub fn set_peer(&self, peer: IpEndpoint) {
+        *self.0.inner.peer.lock() = Some(peer);
+    }
+
+    /// Checks the pending error without consuming it for poll.
+    pub fn has_port_unreachable(&self) -> bool {
+        self.0.inner.port_unreachable.load(Ordering::Acquire)
+    }
+
+    /// Consumes a pending port error once, shared by send, receive and SO_ERROR.
+    pub fn take_port_unreachable(&self) -> bool {
+        self.0.inner.port_unreachable.swap(false, Ordering::AcqRel)
     }
 
     /// Sends some data.

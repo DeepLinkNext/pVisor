@@ -44,13 +44,6 @@ impl ConnectingStream {
                     ));
                 }
                 Err((bound_port, _)) => {
-                    // The only reason this method might go to this branch is because
-                    // we're trying to connect to an unspecified address (i.e. 0.0.0.0).
-                    // We currently have no support for binding to,
-                    // listening on, or connecting to the unspecified address.
-                    //
-                    // We assume the remote will just refuse to connect,
-                    // so we return `ECONNREFUSED`.
                     return Err((
                         Error::with_message(
                             Errno::ECONNREFUSED,

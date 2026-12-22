@@ -1,0 +1,11 @@
+{
+  "number": 63,
+  "trial": "query-optimize__C7SRaej",
+  "solution_verifier_sha256": "2068ae80c57af8d52a7ae510f0666732c057806e556b480970f36f14bae683f6",
+  "solution_inputs": {
+    "golden.sql": "4da1885d56b3ffa7b7b22b422996d018795611f6963499d551582881b74b84fd"
+  },
+  "outputs": [
+    "/app/sol.sql"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "large-scale-text-editing__5Zcr5GZ": {
+    "source_sha256": "66891100dd974f4dbad856913e136e63b383bc00ad6384eb89fd9fb4c6dbd4c7",
+    "sha256": "447036c8c322a536732cba0e5646dc1b569ce7f2fba63b2ba4b279a60a93112e",
+    "calls": 179
+  },
+  "large-scale-text-editing__SJ2SMBi": {
+    "source_sha256": "586261546bb756e9ac67827c5fdcf418d45128e270166dc046ca8fc4952be39f",
+    "sha256": "7cf5def5f7c32cde363765c6c44cd344062cf007c7c9587903e9747118933419",
+    "calls": 427
+  },
+  "large-scale-text-editing__TLoCeHW": {
+    "source_sha256": "ace6f8ffa1262c1657d6952706a0ea6072dfeff7ac91d7d2225d0f407950ddb2",
+    "sha256": "eb11cc835dc43c1e67b16768b77769ae2ec634999b2d65112fd3cbced69caaee",
+    "calls": 351
+  },
+  "large-scale-text-editing__bmxE7RY": {
+    "source_sha256": "dbbfe1106e1875f2c2e3ea8f9a731668d4b1255d3ad405007c9561ac57f7b2d3",
+    "sha256": "3d44c4f92992d3e74d0a2bc7a86c3534a3c69bd3256180b640f54832b0454b64",
+    "calls": 39
+  },
+  "large-scale-text-editing__utMRiLn": {
+    "source_sha256": "b9c7730b7f2729f58118039ea574229f457434d438916af9353c2d5677e79249",
+    "sha256": "99d08d46a630aa8966d7dbd3e80a0540beb86945bb1c1444af0f962b317ec3ce",
+    "calls": 152
+  }
+}

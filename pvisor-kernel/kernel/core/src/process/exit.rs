@@ -4,8 +4,16 @@ use core::sync::atomic::Ordering;
 
 use super::{INIT_PROCESS_PID, Pid, Process, pid_table};
 use crate::{
-    events::IoEvents, fs::cgroupfs::CgroupMembership, prelude::*,
-    process::signal::signals::kernel::KernelSignal,
+    events::IoEvents,
+    fs::cgroupfs::CgroupMembership,
+    prelude::*,
+    process::{
+        posix_thread::AsPosixThread,
+        signal::{
+            c_types::siginfo_t,
+            signals::{kernel::KernelSignal, raw::RawSignal},
+        },
+    },
 };
 
 /// Exits the current POSIX process.
@@ -27,6 +35,17 @@ pub(super) fn exit_process(current_process: &Process) {
     send_parent_death_signal(&children);
     drop(children);
 
+    let signal = current_process.exit_signal().map(|num| {
+        let main = current_process.main_thread();
+        let uid = main.as_posix_thread().unwrap().credentials().ruid();
+        RawSignal::new(siginfo_t::child_exit(
+            num,
+            current_process.pid(),
+            uid,
+            current_process.status().exit_code(),
+        ))
+    });
+
     // Mark the current process as a zombie. After this point, it may be reaped concurrently and
     // removed from the process tree. For example, the process may no longer have a live parent if
     // the parent exits after reaping the process.
@@ -37,7 +56,7 @@ pub(super) fn exit_process(current_process: &Process) {
 
     current_process.pidfile_pollee.notify(IoEvents::IN);
 
-    send_child_death_signal(current_process);
+    send_child_death_signal(current_process, signal);
 
     // Remove the process from the cgroup.
     let mut cgroup_guard = CgroupMembership::write_lock();
@@ -175,12 +194,12 @@ fn send_parent_death_signal(children: &BTreeMap<Pid, Arc<Process>>) {
 }
 
 /// Sends a child-death signal to the parent.
-fn send_child_death_signal(current_process: &Process) {
+fn send_child_death_signal(current_process: &Process, signal: Option<RawSignal>) {
     let Some(parent) = current_process.parent().lock().process().upgrade() else {
         return;
     };
 
-    if let Some(signal) = current_process.exit_signal().map(KernelSignal::new) {
+    if let Some(signal) = signal {
         parent.enqueue_signal(Box::new(signal));
     };
     parent.children_wait_queue().wake_all();

@@ -1,0 +1,12 @@
+{
+  "number": 39,
+  "trial": "llm-inference-batching-scheduler__2mFgcQr",
+  "solution_verifier_sha256": "80b06b7c4ba0db28832b767d48be74bb462d7f5df5798d9cb58c4f1160d96ffa",
+  "solution_inputs": {
+    "cost_model_for_tests.py": "d3e810a99d40327fb8317f6512d879c52c6aeebdf5dcdc0c5e117c7df61c9ab9"
+  },
+  "outputs": [
+    "/app/task_file/output_data/plan_b1.jsonl",
+    "/app/task_file/output_data/plan_b2.jsonl"
+  ]
+}

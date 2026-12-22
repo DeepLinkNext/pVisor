@@ -1,0 +1,27 @@
+{
+  "cancel-async-tasks__MY9kodC": {
+    "source_sha256": "1bc17c2ebcfd76545a9ad19c000f1e34a3aed1b239c4b800f5e7ce7f94b9bc00",
+    "sha256": "4a4d4d5646dab7a114b8a3704a961d8edce585a687e0507981c885b4a7026dca",
+    "calls": 10
+  },
+  "cancel-async-tasks__XuXFxBs": {
+    "source_sha256": "fadbe7a22a2dac1534812fb91401241be88f569dc7592d3e9bdad1f8ec11fc6f",
+    "sha256": "2047b121551a50de2a47a0fae0c7e1c965b6958a42f1a92392cd83ecf3c7e35a",
+    "calls": 43
+  },
+  "cancel-async-tasks__ausW9LF": {
+    "source_sha256": "c10e8496ec7f6035dd45a164ec948fd5747fa4ebddfe11444b428a1fdab6c0ee",
+    "sha256": "abebd76f79dae5418210b29c58e390c81b723cf025202b386ae20b2727a1f7e0",
+    "calls": 18
+  },
+  "cancel-async-tasks__bcnQyYb": {
+    "source_sha256": "f563538c68b5999e2b29867302c138cdd1011765b0040c54463094277925b7bd",
+    "sha256": "e8d8b3ee02ae465c43cdc74910887ef1ea137979ed795a90c709d10c4fe99228",
+    "calls": 16
+  },
+  "cancel-async-tasks__kzZaW2s": {
+    "source_sha256": "a99899121ef3927bd7a0d2858ceceb9e00431760fcfdd765d246847c30fde4cc",
+    "sha256": "28499f23cae482ba4373f66853b1f47ad130c52fe811bbe7810b6c332007ced8",
+    "calls": 13
+  }
+}

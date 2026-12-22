@@ -1,0 +1,12 @@
+{
+  "number": 77,
+  "trial": "video-processing__JVAgih5",
+  "solution_verifier_sha256": "09b32dd6eb55db1ca024f63b4bb7ddc8b81dbd6003408892c175c0b3ffd17d30",
+  "solution_inputs": {
+    "test_video.mp4": "46b237abcaff81c7d3817f2943da1b913f4ab0106d62afb4be73f67259f09c7a"
+  },
+  "outputs": [
+    "/app/jump_analyzer.py",
+    "/app/output.toml"
+  ]
+}

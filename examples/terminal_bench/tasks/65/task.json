@@ -1,0 +1,12 @@
+{
+  "number": 65,
+  "trial": "regex-chess__5pFSSoj",
+  "solution_verifier_sha256": "4983c44d21c56dd8191381eff0304afc8b87bb714527ea9036b3319c015a30b4",
+  "solution_inputs": {
+    "generate.py": "94f8ed6608b23b5d7f6ca0553895d2745c46cba0c541f07e3d5b916bfb5e4059"
+  },
+  "artifact_limit_mib": 10,
+  "outputs": [
+    "/app/re.json"
+  ]
+}

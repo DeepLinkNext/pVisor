@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const CACHE: &str = "oci-prefix-v1";
+const CACHE: &str = "oci-prefix-v2";
 const CUT_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) struct Prefix {

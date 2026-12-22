@@ -41,27 +41,29 @@ pub use self::filesystem::ExportTable;
 pub use self::overlay::Config as OverlayConfig;
 
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
-pub(crate) fn record_wal_symlink(
+pub(crate) fn record_wal_special(
     upper: &std::path::Path,
     path: &std::path::Path,
     owner: (u32, u32),
+    mode: u16,
 ) -> std::io::Result<()> {
-    let (file, attr) = wal_symlink_stat(path)?;
+    let (file, attr) = wal_special_stat(path)?;
     let catalog = linux::inode_metadata::Catalog::new(upper, c".wh..pvisor-socket-metadata")?;
     catalog.update(&file, attr, |stored| {
         stored.st_uid = owner.0;
         stored.st_gid = owner.1;
+        stored.st_mode = (stored.st_mode & libc::S_IFMT) | u32::from(mode & 0o777);
         Ok(())
     })?;
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
-fn wal_symlink_stat(path: &std::path::Path) -> std::io::Result<(std::fs::File, libc::stat64)> {
+fn wal_special_stat(path: &std::path::Path) -> std::io::Result<(std::fs::File, libc::stat64)> {
     use std::os::fd::AsRawFd;
     let file = snapshot::pin_inode(path)?;
     let mut attr = std::mem::MaybeUninit::<libc::stat64>::uninit();
-    // SAFETY: file pins the link itself and fstat initializes attr on success.
+    // SAFETY: file pins the inode itself and fstat initializes attr on success.
     if unsafe { libc::fstat64(file.as_raw_fd(), attr.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -70,16 +72,23 @@ fn wal_symlink_stat(path: &std::path::Path) -> std::io::Result<(std::fs::File, l
 }
 
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
-pub(crate) fn wal_symlink_owner(
+pub(crate) fn wal_special_attrs(
     upper: &std::path::Path,
     path: &std::path::Path,
-) -> std::io::Result<(u32, u32)> {
-    let (file, attr) = wal_symlink_stat(path)?;
+) -> std::io::Result<(u32, u32, u16)> {
+    let (file, attr) = wal_special_stat(path)?;
     let catalog = linux::inode_metadata::Catalog::new(upper, c".wh..pvisor-socket-metadata")?;
     let stored = catalog.attributes(&file, attr)?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing WAL symlink owner")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing WAL inode metadata",
+        )
     })?;
-    Ok((stored.st_uid, stored.st_gid))
+    Ok((
+        stored.st_uid,
+        stored.st_gid,
+        (stored.st_mode & 0o777) as u16,
+    ))
 }
 
 mod defs {

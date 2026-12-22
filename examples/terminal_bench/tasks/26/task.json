@@ -1,0 +1,8 @@
+{
+  "number": 26,
+  "skip_reason": "Encrypted WAL recovery is outside this replay suite; no trajectories are bundled.",
+  "trial": "db-wal-recovery__2SZrnrz",
+  "outputs": [
+    "/app/recovered.json"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "number": 6,
+  "trial": "largest-eigenval__C5hVgA6",
+  "solution_verifier_sha256": "cdc58e3aa0960dac2e12a12b1cfa4131237d697762a6a78ebf33f80d2eb168ce",
+  "solution_parameters": [2, 3, 4, 5, 6, 7, 8, 9, 10],
+  "outputs": [
+    "/app/eigen.py"
+  ]
+}

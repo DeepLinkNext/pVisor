@@ -33,7 +33,7 @@ use crate::{
     iface::ScheduleNextPoll,
     packet::{FreshTxPacket, LinkLayer, NetworkLayer, RxPacket, TxPacket},
     socket::{TcpListenerBg, UdpSocketBg},
-    socket_table::SocketTable,
+    socket_table::{ListenerKey, SocketTable},
 };
 
 pub struct IfaceCommon<E: Ext> {
@@ -184,6 +184,18 @@ impl<E: Ext> IfaceCommon<E> {
         iface: Arc<dyn Iface<E>>,
         config: BindPortConfig,
     ) -> Result<BoundTcpPort<E>, BindError> {
+        // Serialize reusable binds with listen(). Backlog allocation already holds sockets.
+        let sockets;
+        if config.can_reuse()
+            && !config.is_backlog()
+            && let Some(port) = config.port()
+        {
+            sockets = self.sockets();
+            let key = ListenerKey::new(config.addr(), port);
+            if sockets.lookup_listener(&key).is_some() {
+                return Err(BindError::InUse);
+            }
+        }
         self.bind(iface, config, PortProtocol::Tcp)
             .map(BoundTcpPort)
     }
@@ -314,6 +326,11 @@ impl<E: Ext> BoundPort<E> {
         IpEndpoint::new(self.addr, self.port)
     }
 
+    /// Returns this socket's address reuse flag, not the aggregate port state.
+    pub fn can_reuse(&self) -> bool {
+        self.can_reuse.load(Ordering::Relaxed)
+    }
+
     /// Sets whether the port can be reused.
     pub fn set_can_reuse(&self, can_reuse: bool) {
         let iface_common = self.iface.common();
@@ -339,9 +356,16 @@ impl<E: Ext> BoundTcpPort<E> {
     /// Ensures that the bound address is a unicast address.
     ///
     /// The bound address will be converted to a unicast address belonging to the local interface if
-    /// it is a broadcast address.
+    /// it is a broadcast or wildcard address.
     pub(crate) fn ensure_unicast(&mut self, interface: &PollableIface<E>) {
-        let new_addr = interface.map_broadcast_to_local(self.addr);
+        let new_addr = if self.addr == IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED) {
+            let Some(cidr) = interface.ipv4_cidr() else {
+                return;
+            };
+            IpAddress::Ipv4(cidr.address())
+        } else {
+            interface.map_broadcast_to_local(self.addr)
+        };
         if new_addr == self.addr {
             return;
         }
@@ -389,9 +413,9 @@ impl<E: Ext> Deref for BoundUdpPort<E> {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PortKey {
-    addr: NormalizedAddress,
     port: u16,
     protocol: PortProtocol,
+    addr: NormalizedAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -423,6 +447,29 @@ struct PortTable {
 }
 
 impl PortTable {
+    fn overlaps_wildcard(&self, key: PortKey, reuse: bool) -> bool {
+        if key.protocol != PortProtocol::Tcp || key.addr.0.to_ipv4_mapped().is_none() {
+            return false;
+        }
+        let any = PortKey {
+            addr: NormalizedAddress(core::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()),
+            ..key
+        };
+        if key != any {
+            return self
+                .used_ports
+                .get(&any)
+                .is_some_and(|s| !reuse || !s.can_reuse());
+        }
+        let last = PortKey {
+            addr: NormalizedAddress(core::net::Ipv4Addr::BROADCAST.to_ipv6_mapped()),
+            ..key
+        };
+        self.used_ports
+            .range(any..=last)
+            .any(|(_, s)| !reuse || !s.can_reuse())
+    }
+
     fn new() -> Self {
         Self {
             used_ports: BTreeMap::new(),
@@ -452,13 +499,13 @@ impl PortTable {
             port,
             protocol,
         };
+        if !config.is_backlog() && self.overlaps_wildcard(key, config_can_reuse) {
+            return Err(BindError::InUse);
+        }
         let entry = self.used_ports.entry(key);
         match entry {
             Entry::Occupied(mut occupied) => {
                 let port_state = occupied.get_mut();
-                // FIXME: If the socket is not a backlog socket,
-                // we should check whether there is a listening socket on the port.
-                // If there is, the socket cannot be bound to that port.
                 let can_reuse = config.is_backlog() || (port_state.can_reuse() & config_can_reuse);
                 if can_reuse {
                     port_state.nsocket += 1;
@@ -511,7 +558,7 @@ impl PortTable {
         let mut port = start_port;
         loop {
             key.port = port;
-            if !self.used_ports.contains_key(&key) {
+            if !self.used_ports.contains_key(&key) && !self.overlaps_wildcard(key, false) {
                 self.next_ephemeral_port = next_ephemeral_port_after(port);
                 return Some(port);
             }

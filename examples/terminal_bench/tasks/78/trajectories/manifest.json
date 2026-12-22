@@ -1,0 +1,27 @@
+{
+  "winning-avg-corewars__KsF5dHH": {
+    "source_sha256": "21e6b531101c1ae287b629c1accd36874916c792616147787402319e11e3910d",
+    "sha256": "151fb339f426a4e45ecdfdab5f56fff5e805dc23bcca8f58a1c53b817c157a1b",
+    "calls": 404
+  },
+  "winning-avg-corewars__Wfwz52Q": {
+    "source_sha256": "860b396eff2e646a4d4598874f79b8e10bc3fdb63368b066ca0eda0a93691e32",
+    "sha256": "ad8e55f8b650e0d1f87b9ddfd3e93b206b0355f4a846182021857d1b1673023e",
+    "calls": 400
+  },
+  "winning-avg-corewars__WqyeVod": {
+    "source_sha256": "4ff7bfee44dadea25e60c00f8461627f1c822f566e2c6dfd3050850144164055",
+    "sha256": "022207a407e54a249ec3b3125bc8610262fd65bd080f3f781cd569e24858712b",
+    "calls": 351
+  },
+  "winning-avg-corewars__YTVSkDg": {
+    "source_sha256": "3268dee0a8aae5133a3834efd37d14aa2ec4d49983a3e59fc52c679a625d38a2",
+    "sha256": "df9bfc3cc54808759046d0098744d38bdf22ea2398a71d58536df5688eb50fef",
+    "calls": 150
+  },
+  "winning-avg-corewars__x9bZnxc": {
+    "source_sha256": "bcda6bfab5b2c7bb08d049d3fff8a6fe95e0d0ed834daa6af124fd0db905e59e",
+    "sha256": "749d497e1615b19a52aef503f431d1f658e8777c24f361daf31a8596fd45514b",
+    "calls": 523
+  }
+}

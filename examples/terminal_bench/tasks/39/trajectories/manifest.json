@@ -1,0 +1,27 @@
+{
+  "llm-inference-batching-scheduler__2mFgcQr": {
+    "source_sha256": "04260255bc4eb011d3f929e1deda8fadda71ebb1cbc4ae10523f8d1527aca390",
+    "sha256": "9d5485086ad047b21b512311610a3d46eb3999d4d60723f552df402b9292bd77",
+    "calls": 141
+  },
+  "llm-inference-batching-scheduler__99js3cS": {
+    "source_sha256": "f55c2367945880ca3ebe22ff425d1993ee0a81b5b0ea1416ce074a1f6025edc6",
+    "sha256": "5a88bf12ec99250f16fba14ef29ef405335270b98716fcc3cda76604da2063bb",
+    "calls": 177
+  },
+  "llm-inference-batching-scheduler__PYtKxE3": {
+    "source_sha256": "5757bed7a92c656ed7048ecf163cb07e29c98503d860ff64aad11aca0a1a8ddb",
+    "sha256": "83cb3042d83602f42eb7c7d2d2c95fe4c0f6a6510d91084ae09f410fd1ac5605",
+    "calls": 191
+  },
+  "llm-inference-batching-scheduler__d7PmNfA": {
+    "source_sha256": "cbc12b0f73499ef1303debb26a86adead73fa1dfb60d849d2bdf727090bac6e6",
+    "sha256": "6fc5d27bab264543e97fa057c4fb15096db5b8b2597a18fd7d36b74e65006b1d",
+    "calls": 30
+  },
+  "llm-inference-batching-scheduler__d9koeVb": {
+    "source_sha256": "3fc792c3793effa827f3557ddf7d611a48aba7f1f3312b343b9f76975ae8482a",
+    "sha256": "91819bf92e414ffe483a2f1358b7c6809f520d7c0e508b614c155c6eb3832da8",
+    "calls": 58
+  }
+}

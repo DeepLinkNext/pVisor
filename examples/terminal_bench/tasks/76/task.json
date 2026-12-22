@@ -1,0 +1,11 @@
+{
+  "number": 76,
+  "trial": "tune-mjcf__ArgctRV",
+  "solution_verifier_sha256": "3f20e17eb16bb51e236a9321ddc1331345838467473c5a6faf7e1c762af10bbc",
+  "solution_inputs": {
+    "model_ref.xml": "f3561cbea5bb024886e9627e795c8f60a3984bd749853073bbd433d0e49bf0b7"
+  },
+  "outputs": [
+    "/app/model.xml"
+  ]
+}

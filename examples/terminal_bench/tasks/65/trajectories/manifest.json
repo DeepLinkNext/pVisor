@@ -1,0 +1,27 @@
+{
+  "regex-chess__5pFSSoj": {
+    "source_sha256": "7217d6a4c3559e9acd60112ddc9c62565363203bf0d4bdf3c01c3901ae11cc79",
+    "sha256": "983c9c8fe53a0529d9ca223aefc5c054983f5a6df37ba4b74ebbcda0ae4d95aa",
+    "calls": 62
+  },
+  "regex-chess__8pk4XPB": {
+    "source_sha256": "175d6e736aae0a5be70ae12884b78f7d4444a83b5a734483e7bebbe328b3e5d7",
+    "sha256": "1e915b463e8b78d9cfffa573088fe34177ee424a1073c78abf90c012c8f09596",
+    "calls": 41
+  },
+  "regex-chess__GaTXJy6": {
+    "source_sha256": "4ecbbca4728117dc382f2a97a6d62b84e187cd1f2168c630d91ab2e0160eddf0",
+    "sha256": "97e69c1a97ed8884a7389fd6ac783396d586d46e0aa481da6dbc72896f8c42a1",
+    "calls": 274
+  },
+  "regex-chess__Yxm6pwh": {
+    "source_sha256": "aaa949242b27d8f95085c211bf0de70475d317cbee95657719bd1b15cd29e80a",
+    "sha256": "f495caa323a276a812d959515b1f48125609a09a10f99733c5ac76017f0901cc",
+    "calls": 69
+  },
+  "regex-chess__Z58vW7z": {
+    "source_sha256": "a3b80dae6a853a96c02c20e7a19adbcfd6ba199332089778a4bb1706bc3c4f11",
+    "sha256": "3024272e3fb1c6bc84f2d2099dd21b4a7eed499fc0aa2723c602f0f09d20c4df",
+    "calls": 12
+  }
+}
