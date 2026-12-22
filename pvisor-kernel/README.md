@@ -1075,6 +1075,24 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+OverlayFS logs the workdir file's data and metadata before the rename that
+publishes it. A WAL prefix containing the rename therefore includes the
+copied contents. Copy-up on this upper does not issue its own root sync.
+Other uppers still sync the temporary regular file before rename.
+
+In a disposable native WAL guest, run
+`python3 tests/wal_copyup.py FILE1 FILE2 FILE3` with three distinct, writable,
+single-link regular files from the image (1 to 65536 bytes each). The
+[probe](tests/wal_copyup.py) overwrites them. It checks truncation, partial
+writes, `fsync`, `fdatasync` and `O_SYNC`. Expect `WAL_COPYUP_OK`.
+
+To reproduce a slow host, use a test build that delays the first call to
+`finish` in [barrier.rs](../crates/pvisor-vm/src/root_stage/barrier.rs)
+by 34 seconds after the guest is ready. Arm the delay once immediately
+before running the probe with `--delayed-barrier` in an idle guest. Both
+ordinary opens must succeed. The first explicit `fsync` must return
+`ETIMEDOUT` and a retry must succeed.
+
 A journal write to a page dirtied by a shared overlay mapping keeps the
 page dirty. Replaying just the logged bytes cannot reconstruct unrelated
 mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable
