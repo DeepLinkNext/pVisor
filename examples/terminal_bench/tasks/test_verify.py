@@ -127,6 +127,15 @@ def test_linear(bias, world_size): pass
         )
         self.assertNotEqual(verify.terminal("1 passed in 1s"), verify.terminal("1 failed in 1s"))
 
+    def test_unittest_summary_ignores_only_duration(self):
+        text = "-" * 70 + "\nRan 1 test in 0.022s\n\nOK"
+        normal = verify.terminal(text)
+        self.assertEqual(normal, verify.terminal(text.replace("0.022", "0.033")))
+        for change in ("2 tests", "1 failure"):
+            self.assertNotEqual(normal, verify.terminal(text.replace("1 test", change)))
+        self.assertNotEqual(normal, verify.terminal(text.replace("OK", "FAILED (failures=1)")))
+        self.assertEqual(verify.terminal("Ran 1 test in 0.022s"), "Ran 1 test in 0.022s")
+
     def test_structured_files(self):
         parse = verify.content
         self.assertEqual(parse("x.json", b'{"a":1,"b":2}'), parse("x.json", b'{ "b":2, "a":1 }'))

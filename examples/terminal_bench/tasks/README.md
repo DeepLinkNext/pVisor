@@ -94,6 +94,7 @@ A/B 同步记录必须显式指定 `--record`，默认仅从单轨迹回放中�
 | 日历与文本 | ICS 生成时间 `DTSTAMP`、`CREATED`、`LAST-MODIFIED`；文本 CRLF 和 UTF-8 BOM | 会议起止时间、日志统计日期、代码缩进、Python 语法和正文 |
 | 二进制及未知格式 | 无 | 完整字节 |
 
+`unittest` 标准摘要只忽略分隔线与 `OK` / `FAILED` 之间的运行秒数，保留用例数与结果。
 检查器先核对保留文件的 SHA-256，再解析内容；三个后端都缺文件不算一致。
 超过 `artifact_limit_mib`（默认 1 MiB，#52 为 64 MiB，#60 为 32 MiB，#72 为 16 MiB）而仅保留摘要的产物会标为 `unverified`。终端比较使用 `replay.json`
 的**最后一帧**和全部调用的状态，不要求异步中间画面帧帧相同。没有 Shell 状态时

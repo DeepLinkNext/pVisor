@@ -71,7 +71,11 @@ def terminal(text):
         )
         line = re.sub(r" object at 0x[0-9a-fA-F]+>", " object at <address>>", line)
         lines.append(line)
-    return "\n".join(lines)
+    return re.sub(
+        r"(?m)^(-{70}\nRan \d+ tests? in )\d+\.\d+s(?=\n\n(?:OK|FAILED)\b)",
+        r"\1<time>",
+        "\n".join(lines),
+    )
 
 
 def json_object(pairs):
