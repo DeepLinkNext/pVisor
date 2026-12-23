@@ -99,10 +99,13 @@
         "pytorch-model-recovery__uwHBw5u": "#293 三端 78/78，均缺 torch，未取得模型"
       }
     },
-    "batch-7ywdrraa": {
-      "status": "#293 重试构建成功，三端完整 5/5；1 条对照通过",
+    "batch-_4np6m21": {
+      "status": "原轮重试与 #293 均三端完整 5/5；1 条通过，2 条缺 SQL，1 条无效，1 条末帧不同",
       "trials": {
-        "query-optimize__C7SRaej": "#293 三端 13/13，SQLite 不支持窗口函数内 DISTINCT；另四条见批次结论"
+        "query-optimize__C7SRaej": "三端 13/13，SQLite 不支持窗口函数内 DISTINCT",
+        "query-optimize__Teohmbc": "三端均未取得 sol.sql，末帧一致",
+        "query-optimize__ar6pbTY": "SQL 文件一致，RNGK 末帧停在命令回显",
+        "query-optimize__wQbesZ5": "三端均未取得 sol.sql，末帧不同"
       }
     },
     "batch-gc16jq1o": {
