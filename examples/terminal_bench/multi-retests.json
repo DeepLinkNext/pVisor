@@ -269,12 +269,12 @@
       }
     },
     "batch-l1v7zp28": {
-      "status": "#293 已消除 FW 退出 137；修订搜索范围后三端仍有输入积压、文件缺失",
+      "status": "#293 三条修订轨迹均完整，未再退出 137；两条末帧恢复一致，三条均缺验证脚本",
       "trials": {
         "sam-cell-seg__jAof3Dy": "原轮未确认：三端均报 SyntaxError，两个脚本均未取得",
         "sam-cell-seg__RgSkj2T": "#293 三端 550/550，修订搜索范围后均停在 sleep 1800 相关回显，第 312 帧后无变化，均缺两脚本",
-        "sam-cell-seg__Pn43XLb": "原轮未确认：三端均缺 verify_conversion.py，RNGK 末帧停在补丁文本",
-        "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
+        "sam-cell-seg__Pn43XLb": "#293 三端 652/652，convert_masks.py、末帧和调用一致；均缺 verify_conversion.py，末帧报 CSV 不存在",
+        "sam-cell-seg__Fhdup8t": "#293 三端 684/684，convert_masks.py、末帧和调用一致；均缺 verify_conversion.py"
       }
     },
     "batch-0dug_eb7": {
