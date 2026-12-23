@@ -63,6 +63,12 @@
         "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致"
       }
     },
+    "batch-7mvq__ml": {
+      "status": "原轮镜像拉取超时，未进入回放",
+      "trials": {
+        "pytorch-model-recovery__DtBxbS6": "原轮 1800 秒到限时仅下载 5.1/5.6 GiB，非后端执行故障"
+      }
+    },
     "batch-7ywdrraa": {
       "status": "#293 重试构建成功，三端完整 5/5；1 条对照通过",
       "trials": {
@@ -221,7 +227,8 @@
     },
     "batch-z4r2mzbe": {
       "trials": {
-        "rstan-to-pystan__6VcRPBL": "原轮未确认：终端停在续行提示符"
+        "rstan-to-pystan__6VcRPBL": "原轮未确认：终端停在续行提示符",
+        "rstan-to-pystan__dMbPTRL": "原轮：venv 目录链接数/大小 Docker 1/56 B、RNGK 5/2 B，文件一致"
       }
     },
     "batch-l1v7zp28": {
