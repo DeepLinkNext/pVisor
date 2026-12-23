@@ -102,6 +102,9 @@ python3 examples/terminal_bench/replay/corpus.py \
 ```
 
 This includes `--sync-prompts` and keeps the original keys and delays.
+Since completion handshakes send no keys, a shell observation on a
+`mark_task_complete` turn can confirm the preceding Bash batch in command
+mode. It does not replace an observed interactive prompt.
 Through the last recorded shell boundary, when a newline-terminated batch
 starts at a marked Bash prompt, the runner waits
 for Bash to process the submitted lines before pasting another batch. Both
@@ -126,9 +129,11 @@ This is not inferred for upstream trajectories or interactive commands.
 `--pace-heredoc CALL_ID` is for one reviewed `cat > file << 'TAG'` batch
 of printable lines. It enables numbered continuation prompts and waits for
 a fresh one before each body line and delimiter, so a long paste cannot
-echo ahead of Bash between Readline calls. A missing prompt stops dispatch.
-The original keys and recorded delay are retained; pacing adds wall time,
-not an exit-status check.
+echo ahead of Bash between Readline calls. A missing continuation, a change
+of shell, or a skipped line number stops dispatch before the next line.
+After the original delay, the next numbered primary prompt must arrive
+within 10 additional seconds. The replay records the writer's `shell_status`
+before the next input or teardown. A nonzero exit is not a successful write.
 
 Use `--sync-prompts` instead for interactive programs, input consumed by a
 foreground process, or traces that change Bash prompts. Such inputs need not

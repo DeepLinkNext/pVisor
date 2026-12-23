@@ -1,5 +1,6 @@
 """Prompt synchronization tests. Integration cases need a disposable guest."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -12,6 +13,21 @@ import replay
 
 
 class PromptTests(unittest.TestCase):
+    def test_completion_cannot_replace_a_recorded_interactive_prompt(self):
+        trace = {
+            "steps": [
+                {
+                    "tool_calls": [{"function_name": "bash_command", "tool_call_id": "cmd"}],
+                    "observation": {"results": [{"content": "Password:"}]},
+                },
+                {
+                    "tool_calls": [{"function_name": "mark_task_complete", "tool_call_id": "end"}],
+                    "observation": {"results": [{"content": "root@guest:/#"}]},
+                },
+            ]
+        }
+        self.assertEqual(replay.sync_turns(trace, include_confirmation=True), {"cmd": "password"})
+
     def test_recorded_environment_prompt_must_end_the_turn(self):
         for text, expected in [
             ("output\n(.venv) root@modal:/app# \n", "shell"),
@@ -63,8 +79,21 @@ class PromptTests(unittest.TestCase):
             patch.object(replay, "pane_dead", return_value=False),
             patch.object(replay.time, "sleep"),
         ):
-            replay.send_heredoc(keys, "pvisor-replay>")
+            target = replay.send_heredoc(keys, "pvisor-replay>")
+        self.assertEqual(target, ("replay", 5))
         self.assertEqual(sent, keys.splitlines(keepends=True))
+
+    def test_heredoc_cannot_skip_a_line_or_switch_shells(self):
+        for prompt in ("pvisor-outer-more[87]>", "pvisor-replay-more[88]>"):
+            with (
+                self.subTest(prompt=prompt),
+                patch.object(replay, "send_keys") as send,
+                patch.object(replay, "capture", return_value=prompt),
+                patch.object(replay, "pane_dead", return_value=False),
+                self.assertRaises(replay.PromptMismatch),
+            ):
+                replay.send_heredoc("cat > file << 'EOF'\nbody\nEOF\n", "pvisor-replay[23:0:86]>")
+            send.assert_called_once_with("cat > file << 'EOF'\n")
 
     def test_paced_heredoc_rejects_ambiguous_or_incomplete_input(self):
         for keys in (
@@ -120,7 +149,7 @@ class PromptTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("REPLAY_GUEST_TEST") == "1", "requires a disposable guest")
 class GuestTests(unittest.TestCase):
-    def replay_turns(self, turns, mode="--sync-prompts"):
+    def replay_turns(self, turns, mode="--sync-prompts", *options):
         with tempfile.TemporaryDirectory() as tmp:
             steps = [
                 {
@@ -145,6 +174,7 @@ class GuestTests(unittest.TestCase):
                     str(Path(replay.__file__).with_name("guest-replay.sh")),
                     "--calls-only",
                     mode,
+                    *options,
                 ],
                 cwd=tmp,
                 capture_output=True,
@@ -152,6 +182,33 @@ class GuestTests(unittest.TestCase):
                 timeout=20,
             )
             return run, json.loads(Path(tmp, "replay.json").read_text())
+
+    def test_long_heredoc_has_one_echo_per_line_and_exact_file(self):
+        body = "".join(f"row-{i:03d}-{'a' * 72}\n" for i in range(64))
+        keys = f"cat > data << 'END'\n{body}END\n"
+        run, result = self.replay_turns(
+            [(keys, "root@guest:/#"), ("sha256sum data\n", "root@guest:/#")],
+            "--sync-commands",
+            "--pace-heredoc",
+            "1",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        write, check = result["calls"]
+        self.assertEqual(write["shell_status"], 0)
+        for line in body.splitlines():
+            self.assertEqual(write["terminal"].count(line), 1)
+        self.assertIn(hashlib.sha256(body.encode()).hexdigest(), check["terminal"])
+
+    def test_pacing_alone_confirms_the_writer_not_the_echoed_delimiter(self):
+        run, result = self.replay_turns(
+            [("cat > missing/dir/data << 'END'\nbody\nEND\n", "")],
+            "--pace-heredoc",
+            "1",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        (write,) = result["calls"]
+        self.assertNotEqual(write["shell_status"], 0)
+        self.assertEqual(write["prompt"], "shell")
 
     def test_single_probe_waits_for_exit_without_recorded_prompt(self):
         for status in (0, 7):
