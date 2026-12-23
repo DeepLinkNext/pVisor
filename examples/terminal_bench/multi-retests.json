@@ -73,9 +73,9 @@
       }
     },
     "batch-7mvq__ml": {
-      "status": "原轮镜像拉取超时，未进入回放",
+      "status": "重试拉取成功，构建超时；未进入回放",
       "trials": {
-        "pytorch-model-recovery__DtBxbS6": "原轮 1800 秒到限时仅下载 5.1/5.6 GiB，非后端执行故障"
+        "pytorch-model-recovery__DtBxbS6": "原轮拉取超时；重试 2059 秒拉取成功，但镜像构建达到 900 秒上限"
       }
     },
     "batch-7ywdrraa": {

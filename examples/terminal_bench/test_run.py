@@ -62,6 +62,34 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(stage["outcome"], reason)
                 self.assertGreaterEqual(stage["seconds"], 0)
 
+    def test_large_image_build_budget_does_not_extend_guest_run(self):
+        cfg, spec, _ = run.inputs(run.TASKS / "60")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(run, "command", side_effect=[0, 124]) as command,
+        ):
+            path = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "build timeout"):
+                run.prepare(
+                    path,
+                    spec,
+                    path,
+                    path,
+                    "tag",
+                    "cli",
+                    True,
+                    pull_timeout=cfg["pull_timeout"],
+                    build_timeout=cfg["build_timeout"],
+                )
+            pull, build = command.call_args_list
+            self.assertEqual(pull.args[-1], 3600)
+            self.assertEqual(build.args[-1], 2400)
+            argv = build.args[0]
+            self.assertEqual(argv[argv.index("--timeout") + 1], "600")
+            stages = json.loads((path / "stages.json").read_text())
+            self.assertEqual(stages["build"]["limit"], 2400)
+            self.assertNotIn("load", stages)
+
     def test_excluded_task_cannot_launch(self):
         task = run.TASKS / "26"
         self.assertEqual(run.trials(task), [])
