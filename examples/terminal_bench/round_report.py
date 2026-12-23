@@ -112,7 +112,7 @@ def multi_records(root, round_id):
     return plan, records
 
 
-def progress_table(plan, records, completed, passed):
+def progress_table(plan, records, completed, passed, retests):
     totals = Counter()
     statuses = {}
     batches = {}
@@ -138,6 +138,8 @@ def progress_table(plan, records, completed, passed):
             state = "未完成" if totals[n] else "准备或首端未完成"
         if probe:
             state = "探针：" + state
+        if batches.get(n) in retests:
+            state = retests[batches[n]]["status"]
         ratio = f"{passed[n]}/{completed[n]}" if completed[n] else "—"
         record = f"`{batches[n]}`" if n in batches else "—"
         lines.append(
@@ -148,9 +150,13 @@ def progress_table(plan, records, completed, passed):
 
 def render_round(root, round_id, *, multi=False):
     latest = {}
+    retests = {}
     if multi:
         plan, latest = multi_records(root, round_id)
         builds = {data["binary_sha256"] for _, data in latest.values()}
+        notes = root.parent / "multi-retests.json"
+        if notes.exists():
+            retests = json.loads(notes.read_bytes()).get(round_id, {})
     else:
         builds = set()
         for directory, data in attempts(root.glob("*/.work/*/summary.json"), round_id):
@@ -196,8 +202,11 @@ def render_round(root, round_id, *, multi=False):
         record = (
             directory.parent.name if directory.parent.name.startswith("batch-") else directory.name
         )
+        trial = data.get("trial", config["trial"])
+        if conclusion := retests.get(record, {}).get("trials", {}).get(trial):
+            state = conclusion
         rows.append(
-            f"| {number} | `{data.get('trial', config['trial'])}` | {kind} | {state} | "
+            f"| {number} | `{trial}` | {kind} | {state} | "
             + " | ".join(times)
             + f" | {' / '.join(files)} | {' / '.join(terminal)} | {checkpoints} | {pairwise} | `{record}` |"
         )
@@ -216,7 +225,7 @@ def render_round(root, round_id, *, multi=False):
             summary += (
                 f"最近记录：{datetime.fromtimestamp(stamp).astimezone():%Y-%m-%d %H:%M:%S %z}。"
             )
-        progress = [*progress_table(plan, latest, finished, passed), ""]
+        progress = [*progress_table(plan, latest, finished, passed, retests), ""]
         scope = "每题取本轮最新批次，不跨批次补齐。只列已有后端结果或已记录异常的轨迹。"
     else:
         summary = f"本轮共 **{len(rows)}** 题，**{finished.total()}** 题三端执行完整，**{passed.total()}** 题三端对照通过。"

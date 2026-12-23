@@ -59,6 +59,7 @@ python3 -B status.py
 `python3 -B status.py --multi --round tb-multi-256adde0 --update` 从每题最新的三端
 `batch-*` 和 #13 的 `run-*` 更新 `terminal-bench-multi.md`。`--watch` 持续刷新。
 不从旧批次补齐缺失轨迹；单独执行某条轨迹不会覆盖整批结果。
+`multi-retests.json` 按轮次和批次保存人工核对的复测结论；仅更新逐题状态和对应轨迹的对照文字，不改原始指标。
 
 计时包括容器启动和轨迹中的原始等待，不含准备及复制结果。`complete` 只检查
 回放器退出、容器状态、调用顺序；带额外检查的回放还要求检查通过并取得指定产物。

@@ -1,0 +1,38 @@
+{
+  "tb-multi-256adde0": {
+    "batch-ipldkrf6": {
+      "status": "#293 FW：1 条恢复一致，2 条仅末帧不同",
+      "trials": {
+        "multi-source-data-merger__7MG37GK": "#293 FW 一致，断言通过（23.13s）",
+        "multi-source-data-merger__fAZhDQV": "#293 FW 仅末帧不同，同报语法错误（12.89s）",
+        "multi-source-data-merger__oNJpd5d": "#293 FW 仅末帧不同（99.09s）"
+      }
+    },
+    "batch-qessfdlq": {
+      "status": "#293 片段诊断：轨迹关闭终端",
+      "trials": {
+        "compile-compcert__KzQggf6": "#293 FW、RNGK 片段复现：第 197 次 Ctrl-D 退出外层 Shell"
+      }
+    },
+    "batch-7rw2c80z": {
+      "status": "#293 RNGK：长 heredoc 间歇性未写完",
+      "trials": {
+        "custom-memory-heap-crash__EeNF35C": "#293 RNGK 文件 2/3 一致，1 次停在 EOF；末帧均不同"
+      }
+    },
+    "batch-gc16jq1o": {
+      "status": "#293 RNGK 两条中断均恢复；FW 文件恢复，仍有末帧差异",
+      "trials": {
+        "reshard-c4-data__7KaB7bC": "#293 FW 两脚本恢复一致，末帧不同（108.10s）",
+        "reshard-c4-data__AgZaHJY": "#293 RNGK 1061/1061，文件一致，末帧不同",
+        "reshard-c4-data__jB6V5mg": "#293 RNGK 两轮均 716/716，文件、末帧、调用一致（本次 415.50s）"
+      }
+    },
+    "batch-gfc7q2kv": {
+      "status": "#293 FW：采集时机影响 XML 版本",
+      "trials": {
+        "tune-mjcf__ArgctRV": "#293 FW 文件和末帧 2/3 一致，均无最终提示符；另补采 229 ms 后 XML 从 1254 B 变为 1237 B"
+      }
+    }
+  }
+}

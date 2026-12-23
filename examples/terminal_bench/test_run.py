@@ -554,7 +554,7 @@ class ReplayTests(unittest.TestCase):
         import round_report
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "tasks"
             for n, trials in [(1, ["a", "b"]), (13, ["probe"]), (10, ["excluded"])]:
                 task = root / str(n)
                 (task / "trajectories").mkdir(parents=True)
@@ -601,7 +601,18 @@ class ReplayTests(unittest.TestCase):
                 "run-unrelated",
             ):
                 self.assertNotIn(excluded, text)
-            record(1, "batch-current/b", "b", 7, binary="other")
+            notes = {"batch-current": {"status": "新版状态", "trials": {"a": "新版结论"}}}
+            path = root.parent / "multi-retests.json"
+            run.save(path, {"other": notes})
+            self.assertEqual(round_report.render_round(root, "new", multi=True), text)
+            run.save(path, {"new": notes})
+            updated = round_report.render_round(root, "new", multi=True)
+            self.assertIn("新版状态", updated)
+            self.assertIn("新版结论", updated)
+            self.assertIn("**0/2** 条轨迹", updated)
+            record(1, "batch-next/a", "a", 7)
+            self.assertNotIn("新版", round_report.render_round(root, "new", multi=True))
+            record(1, "batch-current/b", "b", 8, binary="other")
             with self.assertRaisesRegex(ValueError, "mixed binaries"):
                 round_report.render_round(root, "new", multi=True)
 
