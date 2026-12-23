@@ -52,6 +52,8 @@ pub(crate) const MAX_LEN_STRING_ARG: usize = PAGE_SIZE * 32;
  *  +---------------------+ <------+ Highest address
  *  |                     |          Random stack paddings
  *  +---------------------+ <------+ The base of stack (stack grows down)
+ *  | AT_EXECFN string    |
+ *  +---------------------+
  *  |                     |
  *  | Null-terminated     |
  *  | strings referenced  |
@@ -177,6 +179,7 @@ impl InitStack {
     pub(super) fn map_and_write(
         &self,
         vmar: &Vmar,
+        execfn: &CString,
         argv: Vec<CString>,
         envp: Vec<CString>,
         auxvec: AuxVec,
@@ -205,7 +208,7 @@ impl InitStack {
             auxvec,
             map_addr: self.initial_top - self.max_size,
         };
-        let (auxv_range, argv_range, envp_range) = writer.write()?;
+        let (auxv_range, argv_range, envp_range) = writer.write(execfn)?;
 
         *self.auxv_range.lock() = auxv_range;
         *self.argv_range.lock() = argv_range;
@@ -256,9 +259,9 @@ impl InitStackWriter<'_> {
     /// Writes the content to the init stack.
     ///
     /// Returns the range of auxv, argv and envp in the init stack.
-    fn write(mut self) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
-        // FIXME: Some OSes may put the first page of the executable file here
-        // for interpreting ELF headers.
+    fn write(mut self, execfn: &CString) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
+        let execfn_ptr = self.write_cstring(execfn)?;
+        self.auxvec.set(AuxKey::AT_EXECFN, execfn_ptr);
 
         // Write envp strings.
         let envp_end = self.pos();

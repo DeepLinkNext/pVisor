@@ -285,7 +285,15 @@ impl Inode for OverlayInode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        let mut metadata = self.real_object().real_inode().metadata()?;
+        let real = self.real_object();
+        let mut metadata = real.real_inode().metadata()?;
+        // A single layer's subdirectory count is not the merged link count.
+        if metadata.type_ == InodeType::Dir
+            && metadata.nr_hard_links != 0
+            && self.lowers.len() + usize::from(self.upper.get().is_some()) > 1
+        {
+            metadata.nr_hard_links = 1;
+        }
         metadata.ino = self.object_id.ino;
         metadata.container_dev_id = self.object_id.dev;
         Ok(metadata)
@@ -381,6 +389,10 @@ impl Inode for OverlayInode {
 
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         self.page_cache_impl()
+    }
+
+    fn advise_dontneed(&self, range: core::ops::Range<usize>) {
+        self.real_object().real_inode().advise_dontneed(range);
     }
 
     fn set_mode(&self, self_dentry: &Dentry, mode: InodeMode) -> Result<()> {

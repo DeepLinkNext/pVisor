@@ -53,6 +53,9 @@ enum Leaf {
     Socket {
         times: [(i64, i64); 2],
     },
+    Fifo {
+        times: [(i64, i64); 2],
+    },
 }
 
 pub(in crate::root_stage) struct Checkpoint {
@@ -515,6 +518,10 @@ impl Replica {
                         Leaf::Socket {
                             times: times(&info),
                         }
+                    } else if info.file_type().is_fifo() {
+                        Leaf::Fifo {
+                            times: times(&info),
+                        }
                     } else if info.is_symlink() {
                         #[cfg(target_os = "linux")]
                         let (uid, gid, _) =
@@ -772,16 +779,20 @@ impl Checkpoint {
                         .ok_or_else(|| invalid("bad checkpoint hard link"))?,
                     &path,
                 )?,
-                Leaf::Socket { times } => {
+                Leaf::Socket { times } | Leaf::Fifo { times } => {
                     let attrs = index
                         .view
                         .lookup(*dir, name.as_bytes())
                         .ok()
                         .flatten()
                         .and_then(|id| index.guest_attrs.get(&id))
-                        .ok_or_else(|| invalid("missing checkpoint socket attributes"))?;
-                    create_socket_node(&path)?;
-                    record_socket_attrs(&directories[&2], &path, *attrs)?;
+                        .ok_or_else(|| invalid("missing checkpoint endpoint attributes"))?;
+                    if matches!(leaf, Leaf::Fifo { .. }) {
+                        create_fifo_node(&path)?;
+                    } else {
+                        create_socket_node(&path)?;
+                    }
+                    record_endpoint_attrs(&directories[&2], &path, *attrs)?;
                     stamp(&path, *times)?;
                 }
                 Leaf::Symlink {

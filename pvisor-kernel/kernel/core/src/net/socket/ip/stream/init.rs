@@ -14,13 +14,13 @@ use super::{connecting::ConnectingStream, listen::ListenStream, observer::Stream
 use crate::{
     events::IoEvents,
     net::{
-        iface::{BoundTcpPort, iter_all_ifaces},
+        iface::BoundTcpPort,
         route::is_broadcast_endpoint,
         socket::{
             ip::{
                 addr::IpAddressFamily,
                 common::{
-                    bind_config, get_ephemeral_endpoint, map_unspecified_to_localhost,
+                    get_ephemeral_endpoint, map_unspecified_to_localhost,
                     resolve_bind_iface_and_config,
                 },
             },
@@ -293,16 +293,6 @@ impl InitStream {
 }
 
 fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
-    if endpoint.addr == IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED) {
-        let config = bind_config(endpoint, can_reuse)?;
-        // Port reservations and listener tables are per interface.
-        let mut ifaces = iter_all_ifaces();
-        let iface = ifaces.next().unwrap();
-        if ifaces.next().is_some() {
-            return_errno!(Errno::EADDRNOTAVAIL);
-        }
-        return Ok(iface.bind_tcp(config)?);
-    }
     // RNGK has no IPv6 wildcard listener table; map IPv6 wildcard TCP binds to
     // the IPv4 loopback that pvisor's guest relays and management paths dial.
     let endpoint = match endpoint.addr {

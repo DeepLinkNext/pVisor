@@ -299,9 +299,15 @@ impl<E: Ext> PollContext<'_, E> {
     ) -> bool {
         let mut processed = false;
         let is_unicast = self.iface.context().is_unicast(ip_repr.dst_addr());
+        let mut wildcard = None;
 
         for socket in self.sockets.udp_socket_iter() {
             if !socket.can_process(udp_repr.dst_port) {
+                continue;
+            }
+            // With SO_REUSEADDR an exact unicast bind wins in either bind order.
+            if is_unicast && socket.is_ipv4_wildcard() {
+                wildcard = Some(socket);
                 continue;
             }
 
@@ -312,10 +318,13 @@ impl<E: Ext> PollContext<'_, E> {
                 udp_payload.clone(),
             );
             if processed && is_unicast {
-                break;
+                return true;
             }
         }
 
+        if let Some(socket) = wildcard {
+            return socket.process(self.iface.context_mut(), ip_repr, udp_repr, udp_payload);
+        }
         processed
     }
 

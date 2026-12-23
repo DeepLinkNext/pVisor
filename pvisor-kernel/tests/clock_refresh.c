@@ -55,6 +55,10 @@ static int64_t sample(read_clock vdso, clockid_t clock) {
 static void check_pair(read_clock vdso, clockid_t fine, clockid_t coarse) {
     struct timespec before, after;
     assert(syscall(SYS_clock_gettime, fine, &before) == 0);
+    int64_t precise = sample(vdso, fine);
+    assert(syscall(SYS_clock_gettime, fine, &after) == 0);
+    assert(nanos(before) <= precise && precise <= nanos(after));
+    assert(syscall(SYS_clock_gettime, fine, &before) == 0);
     int64_t value = sample(vdso, coarse);
     assert(syscall(SYS_clock_gettime, fine, &after) == 0);
 #ifdef __x86_64__

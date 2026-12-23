@@ -39,9 +39,14 @@ impl Replica {
                     let src = entry.path();
                     let dest = dest.join(entry.file_name());
                     let info = src.symlink_metadata()?;
-                    if info.is_symlink() || info.file_type().is_socket() {
+                    if info.is_symlink()
+                        || info.file_type().is_socket()
+                        || info.file_type().is_fifo()
+                    {
                         if info.is_symlink() {
                             std::os::unix::fs::symlink(fs::read_link(&src)?, &dest)?;
+                        } else if info.file_type().is_fifo() {
+                            create_fifo_node(&dest)?;
                         } else {
                             create_socket_node(&dest)?;
                         }

@@ -398,7 +398,12 @@ impl RemoteFs {
             attr: FileAttr {
                 ino,
                 size,
-                blocks: size.div_ceil(512),
+                // Image Pack stores dense file data; directory sizes describe names, not extents.
+                blocks: if kind == FileType::RegularFile {
+                    size.div_ceil(4096) * 8
+                } else {
+                    0
+                },
                 atime: time,
                 mtime: time,
                 ctime: time,

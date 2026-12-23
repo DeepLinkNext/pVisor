@@ -50,7 +50,16 @@ fn create_socket_node(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, Permissions::from_mode(0o600))
 }
 
-fn record_socket_attrs(
+fn create_fifo_node(path: &Path) -> io::Result<()> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: name is NUL-terminated and valid throughout mkfifo.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o600))
+}
+
+fn record_endpoint_attrs(
     upper: &Path,
     path: &Path,
     (uid, gid, mode): (u32, u32, u16),
@@ -401,8 +410,8 @@ impl StageTree {
             guest_stat::write(directory, value.as_bytes())?;
         } else if let Some(file) = self.file_path(object) {
             let attrs = file.symlink_metadata()?;
-            if attrs.file_type().is_socket() {
-                return record_socket_attrs(&self.directories[&2], &file, (uid, gid, mode));
+            if attrs.file_type().is_socket() || attrs.file_type().is_fifo() {
+                return record_endpoint_attrs(&self.directories[&2], &file, (uid, gid, mode));
             }
             if !attrs.is_file() {
                 return Err(invalid("ownership requires a regular file"));
@@ -482,11 +491,22 @@ impl StageTree {
                 name,
                 mode,
                 owner,
+            }
+            | Operation::Fifo {
+                directory,
+                name,
+                mode,
+                owner,
             } => {
                 let Outcome::Created(object) = record.result() else {
-                    return Err(invalid("missing socket object"));
+                    return Err(invalid("missing endpoint object"));
                 };
-                create_socket_node(&self.path(*directory, name))?;
+                let path = self.path(*directory, name);
+                if matches!(record.operation(), Operation::Fifo { .. }) {
+                    create_fifo_node(&path)?;
+                } else {
+                    create_socket_node(&path)?;
+                }
                 self.guest_attrs.insert(object, (owner.0, owner.1, *mode));
                 self.add_name(object, *directory, name);
                 Ok(())
@@ -590,7 +610,8 @@ impl StageTree {
                 if let Some(mode) = self.directory_modes.get_mut(&(object + 1)) {
                     *mode = permissions;
                 } else if let Some(path) = self.file_path(*object) {
-                    if !path.symlink_metadata()?.file_type().is_socket() {
+                    let kind = path.symlink_metadata()?.file_type();
+                    if !kind.is_socket() && !kind.is_fifo() {
                         fs::set_permissions(path, permissions)?;
                     }
                 }

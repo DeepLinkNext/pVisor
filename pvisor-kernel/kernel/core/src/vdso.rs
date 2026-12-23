@@ -26,7 +26,7 @@ use spin::Once;
 
 use crate::{
     syscall::ClockId,
-    time::{START_TIME, SystemTime},
+    time::START_TIME_AS_DURATION,
     vm::page_cache::{Vmo, VmoMapMode, VmoOptions},
 };
 
@@ -37,7 +37,6 @@ const RAW_OFFSET: usize = size_of::<VdsoData>();
 const_assert!(RAW_OFFSET == 0xf0);
 const DEFAULT_CLOCK_MODE: VdsoClockMode = VdsoClockMode::Tsc;
 
-static START_SECS_COUNT: Once<u64> = Once::new();
 static VDSO: Once<Arc<Vdso>> = Once::new();
 
 #[cfg(target_arch = "x86_64")]
@@ -83,16 +82,7 @@ pub(crate) mod redirect {
         if !ostd::arch::cpu::cpuid::cpuid(0x8000_0001, 0).is_some_and(|leaf| leaf.ecx & 1 != 0) {
             return;
         }
-        let start = START_TIME
-            .get()
-            .unwrap()
-            .duration_since(&SystemTime::UNIX_EPOCH)
-            .unwrap();
-        let factors = [
-            u64::from(data.mult),
-            1_000_000_000u64 << data.shift,
-            u64::from(start.subsec_nanos()) << data.shift,
-        ];
+        let factors = [u64::from(data.mult), 1_000_000_000u64 << data.shift];
         for (offset, bytes) in [(0x300, factors.as_bytes()), (0x4f30, CODE)] {
             vmo.write(offset, &mut VmReader::from(bytes).to_fallible())
                 .unwrap();
@@ -289,28 +279,28 @@ impl VdsoData {
     fn update_high_res_instant(&mut self, instant: Instant, instant_cycles: u64) {
         self.last_cycles = instant_cycles;
         for clock_id in HIGH_RES_CLOCK_IDS {
-            let secs = if clock_id == ClockId::CLOCK_REALTIME {
-                instant.secs() + START_SECS_COUNT.get().unwrap()
+            let base = if clock_id == ClockId::CLOCK_REALTIME {
+                instant + *START_TIME_AS_DURATION.get().unwrap()
             } else {
-                instant.secs()
+                instant
             };
 
             self.update_clock_instant(
                 clock_id as usize,
-                secs,
-                (instant.nanos() as u64) << self.shift as u64,
+                base.secs(),
+                (base.nanos() as u64) << self.shift as u64,
             );
         }
     }
 
     fn update_coarse_res_instant(&mut self, instant: Instant) {
         for clock_id in COARSE_RES_CLOCK_IDS {
-            let secs = if clock_id == ClockId::CLOCK_REALTIME_COARSE {
-                instant.secs() + START_SECS_COUNT.get().unwrap()
+            let base = if clock_id == ClockId::CLOCK_REALTIME_COARSE {
+                instant + *START_TIME_AS_DURATION.get().unwrap()
             } else {
-                instant.secs()
+                instant
             };
-            self.update_clock_instant(clock_id as usize, secs, instant.nanos() as u64);
+            self.update_clock_instant(clock_id as usize, base.secs(), base.nanos() as u64);
         }
     }
 }
@@ -491,16 +481,6 @@ pub(crate) fn refresh_on_timer_event() {
     vdso.update_instant(instant, cycles);
 }
 
-/// Initializes the time duration from 1970-01-01 00:00:00 to the start time.
-fn init_start_secs_count() {
-    let time_duration = START_TIME
-        .get()
-        .unwrap()
-        .duration_since(&SystemTime::UNIX_EPOCH)
-        .unwrap();
-    START_SECS_COUNT.call_once(|| time_duration.as_secs());
-}
-
 /// Initializes the vDSO singleton.
 fn init_vdso() {
     let vdso = Vdso::new();
@@ -508,7 +488,6 @@ fn init_vdso() {
 }
 
 pub(super) fn init_in_first_kthread() {
-    init_start_secs_count();
     init_vdso();
 }
 

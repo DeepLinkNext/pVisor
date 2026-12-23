@@ -527,6 +527,35 @@ impl Vmo {
         true
     }
 
+    pub(crate) fn is_resident(&self, index: usize) -> bool {
+        self.pages.lock().load(index as u64).is_some_and(|page| {
+            let state = page.state();
+            state.is_up_to_date() || state.is_dirty()
+        })
+    }
+
+    /// Reclaim only populated slots. Caller excludes buffered writes and resizing.
+    pub(crate) fn advise_dontneed(&self, mut range: Range<usize>) {
+        while range.start < range.end {
+            let index = {
+                let pages = self.pages.lock();
+                let mut cursor = pages.cursor(range.start as u64);
+                if cursor.load().is_some() {
+                    range.start
+                } else if let Some(next) = cursor.next_present() {
+                    next as usize
+                } else {
+                    break;
+                }
+            };
+            if index >= range.end {
+                break;
+            }
+            self.reclaim_clean_page(index);
+            range.start = index + 1;
+        }
+    }
+
     /// Counts populated slots (including uninitialized pages) up to a retention limit.
     pub(crate) fn resident_pages_up_to(&self, limit: usize) -> usize {
         let pages = self.pages.lock();

@@ -144,7 +144,7 @@ impl Catalog {
         }
         if !matches!(
             u32::from(st.stx_mode) & libc::S_IFMT,
-            libc::S_IFLNK | libc::S_IFSOCK
+            libc::S_IFLNK | libc::S_IFSOCK | libc::S_IFIFO
         ) {
             return Err(invalid());
         }

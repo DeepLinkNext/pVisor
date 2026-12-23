@@ -1619,6 +1619,9 @@ consumers call `Store::open_image`, retain the returned
 That path is a temporary metadata/sparse-file projection: native host reads must
 not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
+Image Pack metadata reports regular file allocation in 4 KiB units expressed
+as 512-byte sectors. Directories and inline symlinks have no file data blocks.
+This is logical allocation, not the compressed storage cost or a sparse extent map.
 The Rust guest can reuse pages for eligible immutable Image Pack files through
 the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
 Cold faults still fetch decoded data over virtio-fs; the compressed pack is not

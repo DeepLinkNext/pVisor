@@ -898,6 +898,10 @@ impl Path {
     ) -> Result<usize>;
 
     pub(crate) fn set_mode(&self, mode: InodeMode) -> Result<()> {
+        // Linux rejects chmod on the link itself; following it is a lookup decision.
+        if self.type_() == InodeType::SymLink {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
         self.inode().set_mode(&self.dentry, mode)
     }
 

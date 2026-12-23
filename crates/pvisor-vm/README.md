@@ -219,9 +219,10 @@ and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 
-Root WAL ABI 8 adds a socket creation record (opcode 20) with guest ownership
-and mode. Private and shared checkpoints restore the socket inode, not a host
-listener. Socket objects admit metadata changes but not regular file data.
+Root WAL ABI 9 adds FIFO creation (opcode 21) alongside pathname sockets
+(opcode 20). Both carry guest ownership and mode. Private and shared
+checkpoints restore the inode, not buffered pipe bytes or a host listener.
+These objects admit metadata changes but not regular file data or hard links.
 Logical offsets remain boot-local and monotonically increasing.
 Bytes 16 through 47 of the window hold a private restore seed. Capture
 zeros this slot in the shared history. After validating the checkpoint,
@@ -1007,13 +1008,13 @@ shared access. Ordinary LOOKUP misses and RELEASE do not take the virtual
 namespace write lock. A one-shot LOOKUP rechecks and removes its name under
 exclusive access, and the flat snapshot representation is unchanged.
 
-On Linux private/virtual-metadata overlays, MKNOD for ordinary files and Unix
-socket nodes uses the same host-owner backing policy as CREATE/MKDIR. It records
+On Linux private/virtual-metadata overlays, MKNOD for ordinary files, FIFOs and
+Unix socket nodes uses the same host-owner backing policy as CREATE/MKDIR. It records
 the guest creator, parent setgid inheritance, type and masked mode in the existing
-private identity xattr; guest lookup/access/chmod continue to see that identity,
-including after reopening the overlay. Native socket nodes stay real socket
-nodes, not regular-file stand-ins. Essential metadata failures fail creation
-and attempt to remove the unpublished node. FIFO and character/block-device
+private identity xattr or special-inode catalog; guest lookup/access/chmod
+continue to see that identity, including after reopening the overlay.
+FIFOs and sockets retain their native types. Essential metadata failures fail
+creation and attempt to remove the unpublished node. Character/block-device
 creation retain their existing native credential/capability checks; no host
 setuid privilege or additional guest capability is granted by this rule.
 
@@ -1484,8 +1485,8 @@ Linux symlink 不能存储 user xattr，因此其 guest UID/GID 保存在卷内�
 birth time 查询与 passthrough 共用 Linux statx wire layout，并直接调用 syscall，
 不依赖 glibc 专有的 libc 绑定；GNU 和静态 musl 使用同一实现与布局测试。
 目录内记录兼容原有的 UID:GID 编码，新记录同时保留 mode。这个私有 inode
-catalog 也用于 Linux 私有 rootfs 的 Unix socket：较旧宿主内核不允许 socket
-上的 `user.*` xattr，因此 socket 保持原生类型和宿主 owner/0600，guest 身份及
+catalog 也用于 Linux 私有 rootfs 的 Unix socket 和 FIFO：这些节点不能依赖
+`user.*` xattr，因此保持原生类型和宿主 owner/0600，guest 身份及
 权限存放在 upper 的 `.wh..pvisor-socket-metadata` 控制目录。该目录使用 Core
 已有的保留 whiteout 命名空间，guest lookup、创建和目录遍历不能访问它。
 socket 记录以 device/inode/birth time 标识，重命名、硬链接和重开保留；
@@ -1578,6 +1579,9 @@ live stage 不因此获得长期缓存。source/projection 的私有存储仍由
 
 符合上述会话条件的 Linux RNGK（允许 journal）或设置了
 `PVISOR_VM_FS_DIRECTORY_NAMES_CACHE=1` 的 Linux 固件为物理 lower 全部
+Overlay 通过 FUSE INIT 第 48 位与 Linux 固件协商由客体生成 `.` 和 `..`。
+这两项不进入宿主名称快照，不获取 LOOKUP 引用；原生透传目录不协商该标志。
+
 Immutable 的 overlay 保留最近一个目录的名称/类型快照，供分页 READINDEX
 复用。缓存不含属性、授权或 lookup 引用，
 保留的名称数组、类型数组和路径按分配容量限制为约 4 MiB，超限不缓存。
