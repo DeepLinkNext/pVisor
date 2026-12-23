@@ -8,6 +8,14 @@
         "multi-source-data-merger__oNJpd5d": "#293 FW 仅末帧不同（99.09s）"
       }
     },
+    "batch-x8u9_6iu": {
+      "status": "#293 同步后三条回显差异消失，仍有未确认输入",
+      "trials": {
+        "fix-git__Zv9SyGw": "#293 三端严格一致（49/49），末命令未确认",
+        "fix-git__aSftkeF": "#293 三端严格一致（50/50），4 次输入未确认",
+        "fix-git__oYhpA39": "#293 三端严格一致（47/47），5 次输入未确认"
+      }
+    },
     "batch-qessfdlq": {
       "status": "离线环境缺 Git，交互分叉；三端均中断",
       "trials": {
