@@ -44,15 +44,23 @@ def prompt_kind(text):
     return None
 
 
-def sync_turns(trajectory):
+def sync_turns(trajectory, *, include_confirmation=False):
     """Map the last call of each turn to its observed terminal state."""
     states = {}
+    last_input = None
     for step in trajectory["steps"]:
         calls = step.get("tool_calls")
-        if calls and calls[-1]["function_name"] == "bash_command":
-            kind = recorded_prompt(step)
-            if kind:
-                states[calls[-1]["tool_call_id"]] = kind
+        if not calls:
+            continue
+        for call in calls:
+            if call["function_name"] == "bash_command":
+                last_input = call["tool_call_id"]
+        kind = recorded_prompt(step)
+        if calls[-1]["function_name"] == "bash_command" and kind:
+            states[last_input] = kind
+        elif include_confirmation and kind == "shell" and last_input:
+            # Completion calls send no keys. Preserve any earlier interactive boundary.
+            states.setdefault(last_input, kind)
     return states
 
 
@@ -194,8 +202,10 @@ def send_heredoc(keys, previous):
         or any(not line.endswith("\n") or not line[:-1].isprintable() for line in lines)
     ):
         raise ValueError("Expected one complete quoted cat heredoc")
-    if previous.split("\n")[-1] != "pvisor-replay>" and not SHELL.search(previous):
+    shell = SHELL.search(previous)
+    if not shell and previous.rsplit("\n", 1)[-1] != "pvisor-replay>":
         raise PromptMismatch("shell", previous)
+    label = shell[1] if shell else "replay"
     deadline = time.monotonic() + PROMPT_BUDGET
     for line in lines[:-1]:
         if time.monotonic() >= deadline:
@@ -203,7 +213,12 @@ def send_heredoc(keys, previous):
         target = command_target(previous, line, None)
         send_keys(line)
         previous, _ = await_state("continuation", previous, deadline - time.monotonic(), target)
+        # Unlike a command batch, one heredoc line cannot advance to another shell.
+        position = prompt_position(previous)
+        if not position or position[0] != label or (target and position != target):
+            raise PromptMismatch("next continuation", previous)
     send_keys(lines[-1])
+    return command_target(previous, lines[-1], None)
 
 
 def pane_dead():
@@ -266,7 +281,9 @@ def main():
         for c in calls
     ):
         raise ValueError("Unknown heredoc call")
-    states = sync_turns(trajectory) if args.sync_prompts else {}
+    states = (
+        sync_turns(trajectory, include_confirmation=args.sync_commands) if args.sync_prompts else {}
+    )
     if args.require_probe_exit:
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
             raise ValueError("Expected a single shell probe")
@@ -294,13 +311,14 @@ def main():
         raise RuntimeError("Replay requires a pristine task workspace")
     save()
     suffix = r"[\#:$?]> " if args.sync_prompts else "> "
-    if args.sync_commands:
+    numbered = args.sync_commands or bool(args.pace_heredoc)
+    if numbered:
         # Counting PS2 as well prevents accepting a prompt mid-paste or inside a heredoc.
         suffix = r"[\#:$?:$((++__pvisor_line))]> "
 
     def shell(label):
         env = ["env", "PS1=pvisor-" + label + suffix]
-        if args.sync_commands or args.pace_heredoc:
+        if numbered:
             env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
         return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])
 
@@ -326,7 +344,7 @@ def main():
         f"script -q -c {shlex.quote(shell('replay'))} /dev/null; exec {shell('outer')}",
     )
     try:
-        terminal = wait_for_prompt(args.sync_prompts)
+        terminal = wait_for_prompt(args.sync_prompts or numbered)
         budget = COMMAND_BUDGET if args.sync_commands else PROMPT_BUDGET
         expected_reply = None
         last_confirmation_turn = None
@@ -362,7 +380,8 @@ def main():
                         kind = kind or "command"
                 if call_id == args.pace_heredoc:
                     try:
-                        send_heredoc(keys, terminal)
+                        target = send_heredoc(keys, terminal)
+                        kind = "shell"
                     except PromptMismatch as error:
                         divergence(call_id, "heredoc", error)
                         raise
@@ -378,8 +397,13 @@ def main():
             if kind:
                 try:
                     terminal, elapsed = await_state(
-                        kind, terminal if keys else None, budget, target
+                        kind,
+                        terminal if keys else None,
+                        min(10, budget) if call_id == args.pace_heredoc else budget,
+                        target,
                     )
+                    if call_id == args.pace_heredoc and prompt_position(terminal) != target:
+                        raise PromptMismatch(f"shell at {target}", terminal)
                 except PromptMismatch as error:
                     divergence(call_id, kind, error)
                     raise

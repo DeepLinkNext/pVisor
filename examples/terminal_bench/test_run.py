@@ -79,25 +79,42 @@ class ReplayTests(unittest.TestCase):
                 run.checked_input(path, "0" * 64)
             self.assertEqual(path.read_text(), "changed")
 
-    def test_scheduling_paces_only_the_reviewed_trial_and_preserves_input(self):
+    def test_heredocs_pace_only_reviewed_trials_and_preserve_input(self):
         import replay
 
-        task = run.TASKS / "23"
+        for number, call_id in [(3, "call_6_2"), (23, "call_2_2"), (25, "call_28_2")]:
+            with self.subTest(number=number):
+                task = run.TASKS / str(number)
+                config, _, calls = run.inputs(task)
+                self.assertEqual(config["pace_heredoc"], call_id)
+                for trial in run.trials(task):
+                    if trial != config["trial"]:
+                        self.assertNotIn("pace_heredoc", run.inputs(task, trial=trial)[0])
+                (call,) = (c for c in calls if c["tool_call_id"] == call_id)
+                keys = call["arguments"]["keystrokes"]
+                self.assertGreater(len(keys), 4096)
+                frames = (f"pvisor-replay-more[{i}]>" for i in range(1, keys.count("\n")))
+                with (
+                    patch.object(replay, "capture", side_effect=frames),
+                    patch.object(replay, "pane_dead", return_value=False),
+                    patch.object(replay, "send_keys") as send,
+                ):
+                    replay.send_heredoc(keys, "pvisor-replay>")
+                self.assertEqual(
+                    [c.args[0] for c in send.call_args_list], keys.splitlines(keepends=True)
+                )
+
+    def test_merger_confirms_last_assertion_not_completion_handshake(self):
+        import replay
+
+        task = run.TASKS / "3"
         config, _, calls = run.inputs(task)
-        for trial in run.trials(task):
-            if trial != config["trial"]:
-                self.assertNotIn("pace_heredoc", run.inputs(task, trial=trial)[0])
-        (call,) = (c for c in calls if c["tool_call_id"] == config["pace_heredoc"])
-        keys = call["arguments"]["keystrokes"]
-        self.assertGreater(len(keys), 4096)
-        frames = (f"pvisor-replay-more[{i}]>" for i in range(1, keys.count("\n")))
-        with (
-            patch.object(replay, "capture", side_effect=frames),
-            patch.object(replay, "pane_dead", return_value=False),
-            patch.object(replay, "send_keys") as send,
-        ):
-            replay.send_heredoc(keys, "pvisor-replay>")
-        self.assertEqual([c.args[0] for c in send.call_args_list], keys.splitlines(keepends=True))
+        self.assertEqual(config["sync_trials"], [config["trial"]])
+        trace = json.loads((task / "trajectories" / config["trial"] / "replay.json").read_bytes())
+        states = replay.sync_turns(trace, include_confirmation=True)
+        self.assertEqual(replay.last_shell_boundary(calls, states), 28)
+        self.assertIn("Conflict count matches.", calls[28]["arguments"]["keystrokes"])
+        self.assertNotIn(calls[-1]["tool_call_id"], states)
 
     def test_missing_files_are_not_successful_comparisons(self):
         outputs = ["/a", "/b"]

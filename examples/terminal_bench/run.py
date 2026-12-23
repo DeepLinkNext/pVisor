@@ -455,6 +455,12 @@ def main():
                 summary.update(selection="solution", mode="solution", backends=arms)
             if args.check_probe:
                 summary["mode"] = "checked-probe"
+            elif (
+                not args.solution
+                and not args.compare_sync_commands
+                and config["trial"] in config.get("sync_trials", [])
+            ):
+                summary["mode"] = "--sync-commands"
             save(folder / "summary.json", summary)
             attempts.append((folder, summary, workspace, calls))
         folder, attempt, workspace, calls = attempts[0]
