@@ -746,6 +746,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         true
     }
 
+    /// Finds data or a hole from `offset < eof`. Without an extent map,
+    /// Linux permits reporting all bytes as data and only EOF as a hole.
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        Ok(if data { offset } else { eof })
+    }
+
     /// Returns the end position for [`SeekFrom::End`].
     ///
     /// [`SeekFrom::End`]: crate::fs::file::SeekFrom::End

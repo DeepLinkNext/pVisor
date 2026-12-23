@@ -9,9 +9,42 @@ use core::{
 use super::process_vm::INIT_STACK_SIZE;
 use crate::{
     prelude::*,
-    process::{UserNamespace, credentials::capabilities::CapSet},
+    process::{
+        UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::AsPosixThread,
+        signal::{constants::SIGXFSZ, signals::kernel::KernelSignal},
+    },
     security::lsm::hooks as lsm_hooks,
 };
+
+/// A write crossing the soft limit is short. Only an operation starting
+/// at or beyond it fails and signals the calling thread.
+pub(crate) fn file_write_budget(start: usize) -> Result<usize> {
+    let Some(thread) = crate::thread::Thread::current() else {
+        return Ok(usize::MAX - start);
+    };
+    let Some(task) = thread.as_posix_thread() else {
+        return Ok(usize::MAX - start);
+    };
+    let limit = task
+        .process()
+        .resource_limits()
+        .get_rlimit(ResourceType::RLIMIT_FSIZE)
+        .get_cur() as usize;
+    if start >= limit {
+        task.enqueue_signal(Box::new(KernelSignal::new(SIGXFSZ)));
+        return_errno!(Errno::EFBIG);
+    }
+    Ok(limit - start)
+}
+
+pub(crate) fn check_file_size(size: usize) -> Result<()> {
+    if size != 0 {
+        file_write_budget(size - 1)?;
+    }
+    Ok(())
+}
 
 // Constants for the boot-time rlimit defaults
 // See https://github.com/torvalds/linux/blob/fac04efc5c793dccbd07e2d59af9f90b7fc0dca4/include/asm-generic/resource.h#L11

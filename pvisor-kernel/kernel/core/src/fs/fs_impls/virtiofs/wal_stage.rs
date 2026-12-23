@@ -563,6 +563,31 @@ impl WalPages {
         self.cache.as_vmo().clone()
     }
 
+    /// A page is data if covered by the retained baseline or any live write.
+    /// Cache residency is unrelated: WAL pages can be reclaimed and refaulted.
+    pub(super) fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        let first = offset / PAGE_SIZE * PAGE_SIZE;
+        let baseline = self.baseline.end.load(Ordering::Acquire);
+        let edits = self.baseline.edits.lock();
+        let mut ranges = edits.parts(first..eof).map(|(range, _)| range);
+        if data {
+            if first < baseline {
+                return Ok(offset);
+            }
+            let next = ranges.next().ok_or(Errno::ENXIO)?;
+            return Ok(offset.max(next.start / PAGE_SIZE * PAGE_SIZE));
+        }
+
+        let mut end = first.max(baseline.div_ceil(PAGE_SIZE) * PAGE_SIZE);
+        for range in ranges {
+            if range.start / PAGE_SIZE * PAGE_SIZE > end {
+                break;
+            }
+            end = end.max(range.end.div_ceil(PAGE_SIZE) * PAGE_SIZE);
+        }
+        Ok(end.clamp(offset, eof))
+    }
+
     pub(super) fn read(&self, size: usize, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let length = size.saturating_sub(offset).min(writer.avail());
         let mut limited = writer.clone_exclusive();

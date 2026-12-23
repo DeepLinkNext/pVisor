@@ -117,6 +117,10 @@ impl FileOps for WalInode {
 }
 
 impl Inode for WalInode {
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.pages()?.lock().seek_extent(offset, eof, data)
+    }
+
     fn size(&self) -> usize {
         self.metadata().unwrap().size
     }

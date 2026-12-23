@@ -127,6 +127,36 @@ fn copy_iovs_and_convert<'a, T: 'a>(
     Ok(v.into_boxed_slice())
 }
 
+bitflags! {
+    pub(crate) struct RwfFlags: u32 {
+        const HIPRI = 0x01;
+        const DSYNC = 0x02;
+        const SYNC = 0x04;
+        const NOWAIT = 0x08;
+        const APPEND = 0x10;
+        const NOAPPEND = 0x20;
+    }
+}
+
+impl RwfFlags {
+    pub(crate) fn parse(raw: u32) -> Result<Self> {
+        let flags = Self::from_bits(raw).ok_or(Errno::EOPNOTSUPP)?;
+        if flags.contains(Self::APPEND | Self::NOAPPEND) {
+            return_errno!(Errno::EINVAL);
+        }
+        // No backend guarantees that page faults, metadata and I/O cannot block.
+        if flags.contains(Self::NOWAIT) {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        Ok(flags)
+    }
+
+    pub(crate) fn append_override(&self) -> Option<bool> {
+        self.intersects(Self::APPEND | Self::NOAPPEND)
+            .then(|| self.contains(Self::APPEND))
+    }
+}
+
 /// A collection of [`VmReader`]s.
 ///
 /// Such readers are built from user-provided buffer, so it's always fallible.
@@ -196,6 +226,28 @@ pub(crate) fn read_segments(
             Ok(n) => {
                 done += n;
                 if n < capacity {
+                    break;
+                }
+            }
+            Err(_) if done != 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(done)
+}
+
+/// Stops at a short write and preserves progress on a later error.
+pub(crate) fn write_segments(
+    readers: &mut [VmReader],
+    mut write: impl FnMut(usize, &mut VmReader) -> Result<usize>,
+) -> Result<usize> {
+    let mut done = 0;
+    for reader in readers {
+        let requested = reader.remain();
+        match write(done, reader) {
+            Ok(n) => {
+                done += n;
+                if n < requested {
                     break;
                 }
             }

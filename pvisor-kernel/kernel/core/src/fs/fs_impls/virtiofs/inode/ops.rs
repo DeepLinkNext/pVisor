@@ -320,14 +320,16 @@ impl VirtioFsInode {
         &self,
         access_mode: AccessMode,
     ) -> Result<Arc<VirtioFsOpenHandle>> {
-        self.open_handle(
-            access_mode,
-            StatusFlags::empty(),
-            ReleaseFlags::empty(),
-            None,
-            false,
-        )
-        .map(|(handle, _, _)| handle)
+        self.open_io_handle(access_mode, StatusFlags::empty())
+    }
+
+    pub(in virtiofs) fn open_io_handle(
+        &self,
+        access_mode: AccessMode,
+        flags: StatusFlags,
+    ) -> Result<Arc<VirtioFsOpenHandle>> {
+        self.open_handle(access_mode, flags, ReleaseFlags::empty(), None, false)
+            .map(|(handle, _, _)| handle)
     }
 
     fn do_direct_write(

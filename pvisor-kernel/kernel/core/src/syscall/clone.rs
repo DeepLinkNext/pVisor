@@ -2,12 +2,13 @@
 
 use core::num::NonZeroU64;
 
-use ostd::{arch::cpu::context::UserContext, mm::VmIo};
+use ostd::arch::cpu::context::UserContext;
 
 use super::SyscallReturn;
 use crate::{
     prelude::*,
     process::{CloneArgs, CloneFlags, clone_child, signal::sig_num::SigNum},
+    util::CopyCompat,
     vm::vmar::is_userspace_vaddr,
 };
 
@@ -34,21 +35,25 @@ pub(super) fn sys_clone(
 }
 
 pub(super) fn sys_clone3(
-    clong_args_addr: Vaddr,
+    clone_args_addr: Vaddr,
     size: usize,
     ctx: &Context,
     parent_context: &UserContext,
 ) -> Result<SyscallReturn> {
     debug!(
         "clone args addr = 0x{:x}, size = 0x{:x}",
-        clong_args_addr, size
+        clone_args_addr, size
     );
-    if size != size_of::<Clone3Args>() {
-        return_errno_with_message!(Errno::EINVAL, "invalid size");
+    const CLONE_ARGS_SIZE_VER0: usize = 64;
+    if size < CLONE_ARGS_SIZE_VER0 {
+        return_errno!(Errno::EINVAL);
+    }
+    if size > PAGE_SIZE {
+        return_errno!(Errno::E2BIG);
     }
 
     let clone_args = {
-        let args: Clone3Args = ctx.user_space().read_val(clong_args_addr)?;
+        let args: Clone3Args = ctx.user_space().read_val_compat(clone_args_addr, size)?;
         debug!("clone3 args = {:x?}", args);
         CloneArgs::try_from(args)?
     };

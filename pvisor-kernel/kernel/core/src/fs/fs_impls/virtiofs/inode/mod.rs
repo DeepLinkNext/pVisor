@@ -406,6 +406,19 @@ mod tests {
 }
 
 impl Inode for VirtioFsInode {
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let state = stage.lock();
+            if state.can_write_baseline(self.ino()) {
+                let (_, pages) = state.baseline_pages(self)?;
+                drop(state);
+                return pages.lock().seek_extent(offset, eof, data);
+            }
+        }
+        Ok(if data { offset } else { eof })
+    }
+
     fn size(&self) -> usize {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage()

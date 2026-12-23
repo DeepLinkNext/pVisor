@@ -25,6 +25,7 @@ use crate::{
         },
     },
     util::{
+        MultiRead, MultiWrite,
         ioctl::RawIoctl,
         ring_buffer::{ByteConsumer, ByteProducer, byte_ring},
     },
@@ -40,22 +41,66 @@ pub(in crate::fs) struct PipeHandle {
 }
 
 impl PipeHandle {
-    fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
-        // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
+    pub(in crate::fs) fn read_stream(
+        &self,
+        writer: &mut dyn MultiWrite,
+        flags: StatusFlags,
+    ) -> Result<usize> {
         debug_assert!(self.access_mode.is_readable());
-
-        self.inner.reader.try_read(writer)
+        if writer.is_empty() {
+            return Ok(0);
+        }
+        if flags.contains(StatusFlags::O_NONBLOCK) {
+            self.inner.reader.try_read(writer)
+        } else {
+            self.wait_events(IoEvents::IN, None, || self.inner.reader.try_read(writer))
+        }
     }
 
-    fn try_write(&self, reader: &mut VmReader) -> Result<usize> {
-        // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
+    pub(in crate::fs) fn write_stream(
+        &self,
+        reader: &mut dyn MultiRead,
+        flags: StatusFlags,
+    ) -> Result<usize> {
         debug_assert!(self.access_mode.is_writable());
-
-        self.inner.writer.try_write(reader)
+        if reader.is_empty() {
+            return Ok(0);
+        }
+        if flags.contains(StatusFlags::O_NONBLOCK) {
+            self.inner.writer.try_write(reader)
+        } else {
+            self.wait_events(IoEvents::OUT, None, || self.inner.writer.try_write(reader))
+        }
     }
 
     fn bytes_to_read(&self) -> usize {
         self.inner.reader.buffer_len()
+    }
+
+    pub(super) fn capacity(&self, requested: Option<u32>, ctx: &Context) -> Result<usize> {
+        use crate::{process::credentials::capabilities::CapSet, security::lsm::hooks};
+
+        let mut producer = self.inner.writer.producer.lock();
+        let Some(size) = requested else {
+            return Ok(producer.capacity());
+        };
+        let size = (size as usize).max(PAGE_SIZE).next_power_of_two();
+        if size > i32::MAX as usize {
+            return_errno!(Errno::EINVAL);
+        }
+        if size > producer.capacity() && size > 1024 * 1024 {
+            hooks::on_capable(hooks::CapableContext::new(
+                ctx.thread_local.borrow_user_ns().as_ref(),
+                ctx.posix_thread,
+                CapSet::SYS_RESOURCE,
+            ))?;
+        }
+        let mut consumer = self.inner.reader.consumer.lock();
+        producer.resize(&mut consumer, size)?;
+        drop(consumer);
+        drop(producer);
+        self.inner.reader.state.notify_read();
+        Ok(size)
     }
 }
 
@@ -100,17 +145,7 @@ impl FileOps for PipeHandle {
         writer: &mut VmWriter,
         status_flags: StatusFlags,
     ) -> Result<usize> {
-        if !writer.has_avail() {
-            // Even the peer endpoint has been closed, reading an empty buffer is
-            // still fine.
-            return Ok(0);
-        }
-
-        if status_flags.contains(StatusFlags::O_NONBLOCK) {
-            self.try_read(writer)
-        } else {
-            self.wait_events(IoEvents::IN, None, || self.try_read(writer))
-        }
+        self.read_stream(writer, status_flags)
     }
 
     fn write_at(
@@ -119,17 +154,7 @@ impl FileOps for PipeHandle {
         reader: &mut VmReader,
         status_flags: StatusFlags,
     ) -> Result<usize> {
-        if !reader.has_remain() {
-            // Even the peer endpoint has been closed, writing an empty buffer is
-            // still fine.
-            return Ok(0);
-        }
-
-        if status_flags.contains(StatusFlags::O_NONBLOCK) {
-            self.try_write(reader)
-        } else {
-            self.wait_events(IoEvents::OUT, None, || self.try_write(reader))
-        }
+        self.write_stream(reader, status_flags)
     }
 }
 
@@ -400,7 +425,7 @@ impl PipeReader {
         }
     }
 
-    fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
+    fn try_read(&self, writer: &mut dyn MultiWrite) -> Result<usize> {
         let read = || {
             let mut consumer = self.consumer.lock();
             consumer.read_fallible(writer)
@@ -458,10 +483,11 @@ impl PipeWriter {
         }
     }
 
-    fn try_write(&self, reader: &mut VmReader) -> Result<usize> {
+    fn try_write(&self, reader: &mut dyn MultiRead) -> Result<usize> {
+        let total = reader.sum_lens();
         let write = || {
             let mut producer = self.producer.lock();
-            if reader.remain() <= PIPE_BUF && producer.free_len() < reader.remain() {
+            if total <= PIPE_BUF && producer.free_len() < total {
                 // No sufficient space for an atomic write
                 return Ok(0);
             }

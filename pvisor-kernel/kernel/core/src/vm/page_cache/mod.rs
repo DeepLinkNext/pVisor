@@ -461,6 +461,22 @@ impl PageCache {
         vmo.evict_up_to_date_pages(&range)
     }
 
+    /// Discard complete anonymous pages, preserving bytes around partial pages.
+    /// The caller holds the same exclusive file lock as for resizing.
+    pub(crate) fn punch_anonymous_hole(&self, range: Range<usize>) -> Result<()> {
+        let start = range.start.align_up(PAGE_SIZE);
+        let end = range.end.align_down(PAGE_SIZE);
+        if start >= end {
+            return self.fill_zeros(range);
+        }
+        self.fill_zeros(range.start..start)?;
+        self.fill_zeros(end..range.end)?;
+        let vmo = &self.0;
+        let mappings = vmo.rmap.lock();
+        let pages = vmo.pages.lock();
+        vmo.decommit_anon_pages(mappings, pages, start..end)
+    }
+
     /// Fills the specified range of the page cache with zeros.
     ///
     /// Callers must hold the filesystem-level lock that serializes operations in
