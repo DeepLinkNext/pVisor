@@ -182,6 +182,9 @@ class ReplayTests(unittest.TestCase):
         for call in ("call_4_4", "call_5_6"):
             self.assertTrue(merge[call].startswith("od -An -tx1"))
         self.assertTrue(merge["call_5_16"].endswith("\nPY\n"))
+        eigen = keys(6, "largest-eigenval__xdGdW5W")
+        for call in ("call_3_2", "call_6_2", "call_7_1"):
+            self.assertTrue(eigen[call].endswith('\n"\n'))
         cobol = keys(19, "cobol-modernization__EKj8wrJ")
         self.assertTrue(cobol["call_20_2"].endswith("\nEOF\n"))
         edit = keys(4, "large-scale-text-editing__5Zcr5GZ")

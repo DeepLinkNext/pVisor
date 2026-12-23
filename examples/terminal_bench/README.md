@@ -116,6 +116,8 @@ python3 -B status.py
 
 - #3 `WF9KSVw` 使用十六进制预览 Parquet，并明确结束第 41 次 Python 输入。
 - #4 `5Zcr5GZ` 修正第 38 次输入的引号，避免把后续命令当成多行字符串。
+- #6 `xdGdW5W` 在第 11、14、15 次多行 `python -c` 的闭引号后补换行，
+  避免与下一段 Python 或 heredoc 拼接；不固定随机初值，也不修改原计算和断言。
 - #7 回放由轨迹调用只读 `build-pyknotid.sh`，修正 `math.gcd`、NumPy 旧别名和
   Planarity 接口，编译并检查三个原生扩展。`3pJT6Uf` 不再用占位实现覆盖 `torus.py`。
 - #11、#12、#17 分别在镜像准备阶段预装 R、Python 科学计算包、chess 和无界面 OpenCV。

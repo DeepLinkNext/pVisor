@@ -8,6 +8,16 @@
         "multi-source-data-merger__oNJpd5d": "#293 三端严格一致，确认至第 145 次；9 次输入未单独确认"
       }
     },
+    "batch-9ahmpnn6": {
+      "status": "#293 补齐输入后检查点完整；数值、耗时和退出状态仍有差异",
+      "trials": {
+        "largest-eigenval__C5hVgA6": "原轮：随机初始化，断言失败的矩阵尺寸与残差不同",
+        "largest-eigenval__gzmae2P": "原轮：微基准耗时和速度比不同",
+        "largest-eigenval__ogheLsT": "原轮：同为 1j、残差为 0，复向量不同；均报语法错误",
+        "largest-eigenval__voJ7f9P": "原轮：目录大小和中位耗时不同",
+        "largest-eigenval__xdGdW5W": "#293 修订后三端 51/51 有退出码，第 17 次均为 0；第 12 次 eval.py 为 1/0/1"
+      }
+    },
     "batch-x8u9_6iu": {
       "status": "#293 同步后三条回显差异消失，仍有未确认输入",
       "trials": {
