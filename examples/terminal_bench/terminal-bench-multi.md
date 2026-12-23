@@ -4,7 +4,7 @@
 
 本轮使用合入 #291 的 pVisor（`256adde0`），5 组并行、组内串行。仅比较 Docker、Linux FW 与 RNGK 的回放行为，不执行独立解法或官方评分。历史轮次、单独复验和 A/B 实验不计入本轮。
 
-**主表读法：**「状态」「对照」中标注 #293 的是最新复测结论（CLI `59a76676…`，对比原 Docker）。其余列和汇总保留原轮实测，不将单端复测算作新三端配对。
+**主表读法：**「状态」「对照」中标注 #293 的是最新复测结论（CLI `59a76676…`）。标明“三端”的复测使用同一准备镜像重跑 Docker、Linux FW 和 RNGK；单端复测对比原 Docker。其余列和汇总保留原轮实测。
 
 <!-- tb-round:start -->
 ## 本轮结果：`tb-multi-256adde0`
@@ -31,7 +31,7 @@
 |---:|---|---:|---:|---:|---|---|
 | 1 | `regex-log` | 5/5 | 4/5 | 15 | 完成，需排查 | `batch-52lhhbeu` |
 | 2 | `cancel-async-tasks` | 5/5 | 4/5 | 15 | 完成，需排查 | `batch-z426app1` |
-| 3 | `multi-source-data-merger` | 5/5 | 2/5 | 15 | #293 FW：1 条恢复一致，2 条仅末帧不同 | `batch-ipldkrf6` |
+| 3 | `multi-source-data-merger` | 5/5 | 2/5 | 15 | #293 FW 1 条恢复一致；另 1 条同步后三端一致，1 条末帧不同 | `batch-ipldkrf6` |
 | 4 | `large-scale-text-editing` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-mjhxd1rj` |
 | 5 | `sqlite-db-truncate` | 5/5 | 3/5 | 15 | 完成，需排查 | `batch-1thoo02y` |
 | 6 | `largest-eigenval` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-9ahmpnn6` |
@@ -101,7 +101,7 @@
 | 2 | `cancel-async-tasks__kzZaW2s` | 回放 | 对照通过（告警） | 14.894 | 16.933 | 15.483 | +13.7% | +4.0% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-z426app1` |
 | 3 | `multi-source-data-merger__7MG37GK` | 回放 | #293 FW 一致，断言通过（23.13s） | 22.097 | 32.363 | 21.470 | +46.5% | -2.8% | 一致 / 一致 | 不同 / 等价 | 一致 / 一致 | 不同 / 等价 | `batch-ipldkrf6` |
 | 3 | `multi-source-data-merger__WF9KSVw` | 同步 | 对照通过（告警） | 33.387 | 95.244 | 35.902 | +185.3% | +7.5% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-ipldkrf6` |
-| 3 | `multi-source-data-merger__fAZhDQV` | 回放 | #293 FW 仅末帧不同，同报语法错误（12.89s） | 10.268 | 19.084 | 10.181 | +85.9% | -0.8% | 一致 / 一致 | 不同 / 一致 | 一致 / 一致 | 不同 / 一致 | `batch-ipldkrf6` |
+| 3 | `multi-source-data-merger__fAZhDQV` | 回放 | #293 同步后三端一致（18/18），均报同一语法错误 | 10.268 | 19.084 | 10.181 | +85.9% | -0.8% | 一致 / 一致 | 不同 / 一致 | 一致 / 一致 | 不同 / 一致 | `batch-ipldkrf6` |
 | 3 | `multi-source-data-merger__oNJpd5d` | 回放 | #293 FW 仅末帧不同（99.09s） | 89.726 | 146.196 | 91.610 | +62.9% | +2.1% | 一致 / 一致 | 不同 / 一致 | 一致 / 一致 | 不同 / 一致 | `batch-ipldkrf6` |
 | 3 | `multi-source-data-merger__vP2XcBi` | 同步 | 对照通过（告警） | 15.213 | 42.257 | 20.323 | +177.8% | +33.6% | 一致 / 一致 | 等价 / 等价 | 一致 / 一致 | 等价 / 等价 | `batch-ipldkrf6` |
 | 4 | `large-scale-text-editing__5Zcr5GZ` | 同步 | 需排查（告警） | 101.293 | 130.952 | 106.436 | +29.3% | +5.1% | 一致 / 一致 | 一致 / 不同 | 一致 / 一致 | 一致 / 不同 | `batch-mjhxd1rj` |

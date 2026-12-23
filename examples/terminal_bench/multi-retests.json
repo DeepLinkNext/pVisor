@@ -1,10 +1,10 @@
 {
   "tb-multi-256adde0": {
     "batch-ipldkrf6": {
-      "status": "#293 FW：1 条恢复一致，2 条仅末帧不同",
+      "status": "#293 FW 1 条恢复一致；另 1 条同步后三端一致，1 条末帧不同",
       "trials": {
         "multi-source-data-merger__7MG37GK": "#293 FW 一致，断言通过（23.13s）",
-        "multi-source-data-merger__fAZhDQV": "#293 FW 仅末帧不同，同报语法错误（12.89s）",
+        "multi-source-data-merger__fAZhDQV": "#293 同步后三端一致（18/18），均报同一语法错误",
         "multi-source-data-merger__oNJpd5d": "#293 FW 仅末帧不同（99.09s）"
       }
     },
