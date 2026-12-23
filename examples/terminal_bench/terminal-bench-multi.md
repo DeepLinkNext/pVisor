@@ -55,7 +55,7 @@
 | 33 | `gcode-to-text` | 5/5 | 5/5 | 15 | 完成 | `batch-5cp0gy6e` |
 | 39 | `llm-inference-batching-scheduler` | 5/5 | 5/5 | 15 | 完成 | `batch-xt2i2axy` |
 | 44 | `merge-diff-arc-agi-task` | 5/5 | 3/5 | 15 | 完成，需排查 | `batch-z46urd6q` |
-| 46 | `modernize-scientific-stack` | 0/5 | — | 0 | 准备异常 | `batch-slqny_9h` |
+| 46 | `modernize-scientific-stack` | 0/5 | — | 0 | #293 重拉成功，三端完整 5/5；同步后 4 条通过，H2ZzZC8 三端缺文件 | `batch-slqny_9h` |
 | 51 | `overfull-hbox` | 5/5 | 5/5 | 15 | 完成 | `batch-lpofapci` |
 | 52 | `path-tracing` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-2ph8qf7q` |
 | 53 | `path-tracing-reverse` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-grq1e4lk` |
@@ -207,7 +207,7 @@
 | 44 | `merge-diff-arc-agi-task__ZBouMuQ` | 回放 | 对照通过（告警） | 102.531 | 121.558 | 103.290 | +18.6% | +0.7% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-z46urd6q` |
 | 44 | `merge-diff-arc-agi-task__bj6NPf8` | 回放 | 对照通过（告警） | 152.487 | 172.598 | 154.512 | +13.2% | +1.3% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-z46urd6q` |
 | 44 | `merge-diff-arc-agi-task__rwF7iQB` | 回放 | 对照通过（告警） | 97.516 | 121.437 | 97.768 | +24.5% | +0.3% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-z46urd6q` |
-| 46 | `modernize-scientific-stack__FbS3VhD` | 回放 | 准备异常 | — | — | — | — | — | — / — | — / — | — / — | — / — | `batch-slqny_9h` |
+| 46 | `modernize-scientific-stack__FbS3VhD` | 回放 | #293 三端 17/17，脚本、依赖、站点统计与终端一致 | — | — | — | — | — | — / — | — / — | — / — | — / — | `batch-slqny_9h` |
 | 51 | `overfull-hbox__2TTfPQ4` | 回放 | 对照通过（告警） | 13.902 | 30.091 | 15.585 | +116.4% | +12.1% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-lpofapci` |
 | 51 | `overfull-hbox__2zrNQSQ` | 回放 | 对照通过（告警） | 29.186 | 49.700 | 30.916 | +70.3% | +5.9% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-lpofapci` |
 | 51 | `overfull-hbox__BExuxq4` | 回放 | 对照通过（告警） | 14.602 | 30.729 | 15.120 | +110.4% | +3.5% | 一致 / 一致 | 等价 / 等价 | 一致 / 一致 | 等价 / 等价 | `batch-lpofapci` |

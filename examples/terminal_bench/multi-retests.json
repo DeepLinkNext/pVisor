@@ -37,6 +37,12 @@
         "custom-memory-heap-crash__rXtUMXp": "#293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同"
       }
     },
+    "batch-slqny_9h": {
+      "status": "#293 重拉成功，三端完整 5/5；同步后 4 条通过，H2ZzZC8 三端缺文件",
+      "trials": {
+        "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致"
+      }
+    },
     "batch-7ywdrraa": {
       "status": "#293 重试构建成功，三端完整 5/5；1 条对照通过",
       "trials": {

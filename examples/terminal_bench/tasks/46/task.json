@@ -1,6 +1,11 @@
 {
   "number": 46,
   "trial": "modernize-scientific-stack__FbS3VhD",
+  "sync_trials": [
+    "modernize-scientific-stack__HqMqPYd",
+    "modernize-scientific-stack__YhKDUsL",
+    "modernize-scientific-stack__rCZwUEf"
+  ],
   "checked_replay": {
     "modernize-scientific-stack__FbS3VhD": ["/tmp/station-means.txt"]
   },
