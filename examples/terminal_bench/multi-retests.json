@@ -198,7 +198,10 @@
       }
     },
     "batch-g93awflr": {
+      "status": "#293 修订后两条回放完整，文件一致；仍有回显及离线下载日志差异",
       "trials": {
+        "polyglot-rust-c__fSyavwK": "#293 三端 23/23，末条 echo 已执行；FW 多一行回显，RNGK 等价",
+        "polyglot-rust-c__jEEKPvr": "#293 三端从同步超时 41/54 恢复至 54/54；APT 报错顺序不同",
         "polyglot-rust-c__6MkLTVX": "原轮未确认：缺少 wget",
         "polyglot-rust-c__B4X4cV4": "原轮未确认：缺少 curl"
       }

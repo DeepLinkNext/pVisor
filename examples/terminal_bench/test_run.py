@@ -185,6 +185,9 @@ class ReplayTests(unittest.TestCase):
         eigen = keys(6, "largest-eigenval__xdGdW5W")
         for call in ("call_3_2", "call_6_2", "call_7_1"):
             self.assertTrue(eigen[call].endswith('\n"\n'))
+        polyglot = keys(55, "polyglot-rust-c__jEEKPvr")
+        self.assertEqual(polyglot["call_16_1"], "od -An -tx1 -N64 main_cpp\n")
+        self.assertTrue(keys(55, "polyglot-rust-c__fSyavwK")["call_4_5"].endswith("\n"))
         cobol = keys(19, "cobol-modernization__EKj8wrJ")
         self.assertTrue(cobol["call_20_2"].endswith("\nEOF\n"))
         edit = keys(4, "large-scale-text-editing__5Zcr5GZ")

@@ -123,3 +123,5 @@ python3 -B status.py
 - #11、#12、#17 分别在镜像准备阶段预装 R、Python 科学计算包、chess 和无界面 OpenCV。
   #12 `VidtAsZ` 还修正第 302、304、312 次输入的引号、Python 语法和命令边界。
 - #19 `EKj8wrJ` 在第 107 次调用的 heredoc 结束符后补换行，避免拼接下一条 `chmod`。
+- #55 `jEEKPvr` 第 42 次用十六进制预览 `main_cpp` 的前 64 字节，避免 ELF 控制字节干扰终端；
+  `fSyavwK` 第 21 次在最后的 `echo` 后补换行，保留原有未完成解题的说明。

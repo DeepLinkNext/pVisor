@@ -60,7 +60,7 @@
 | 52 | `path-tracing` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-2ph8qf7q` |
 | 53 | `path-tracing-reverse` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-grq1e4lk` |
 | 54 | `polyglot-c-py` | 5/5 | 4/5 | 15 | 完成，需排查 | `batch-0bdsadc6` |
-| 55 | `polyglot-rust-c` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-g93awflr` |
+| 55 | `polyglot-rust-c` | 5/5 | 1/5 | 15 | #293 修订后两条回放完整，文件一致；仍有回显及离线下载日志差异 | `batch-g93awflr` |
 | 56 | `portfolio-optimization` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-e3ul7ehu` |
 | 57 | `prove-plus-comm` | 5/5 | 1/5 | 15 | #293 四条同步后三端对照通过，三条保留错误告警 | `batch-b19fbzyj` |
 | 58 | `pypi-server` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-v7f1hry8` |
@@ -232,8 +232,8 @@
 | 55 | `polyglot-rust-c__6MkLTVX` | 回放 | 原轮未确认：缺少 wget | 81.865 | 92.473 | 82.525 | +13.0% | +0.8% | 均缺失 / 均缺失 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-g93awflr` |
 | 55 | `polyglot-rust-c__B4X4cV4` | 回放 | 原轮未确认：缺少 curl | 83.520 | 101.363 | 82.642 | +21.4% | -1.1% | 均缺失 / 均缺失 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-g93awflr` |
 | 55 | `polyglot-rust-c__b4QvefW` | 回放 | 对照通过（告警） | 12.352 | 20.886 | 12.517 | +69.1% | +1.3% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-g93awflr` |
-| 55 | `polyglot-rust-c__fSyavwK` | 回放 | 需排查（告警） | 8.428 | 15.362 | 9.067 | +82.3% | +7.6% | 一致 / 一致 | 等价 / 不同 | 一致 / 一致 | 等价 / 不同 | `batch-g93awflr` |
-| 55 | `polyglot-rust-c__jEEKPvr` | 回放 | 需排查（告警） | 72.976 | 91.518 | 73.740 | +25.4% | +1.0% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-g93awflr` |
+| 55 | `polyglot-rust-c__fSyavwK` | 回放 | #293 三端 23/23，末条 echo 已执行；FW 多一行回显，RNGK 等价 | 8.428 | 15.362 | 9.067 | +82.3% | +7.6% | 一致 / 一致 | 等价 / 不同 | 一致 / 一致 | 等价 / 不同 | `batch-g93awflr` |
+| 55 | `polyglot-rust-c__jEEKPvr` | 回放 | #293 三端从同步超时 41/54 恢复至 54/54；APT 报错顺序不同 | 72.976 | 91.518 | 73.740 | +25.4% | +1.0% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-g93awflr` |
 | 56 | `portfolio-optimization__Qdmv9tW` | 回放 | 对照通过（告警） | 274.706 | 296.902 | 275.882 | +8.1% | +0.4% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-e3ul7ehu` |
 | 56 | `portfolio-optimization__o2aTUnM` | 回放 | 原轮：实测性能数值不同，不作等价处理 | 155.749 | 160.528 | 157.167 | +3.1% | +0.9% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-e3ul7ehu` |
 | 56 | `portfolio-optimization__t6mGUhr` | 回放 | 原轮：Python 和 C 文件查看命令回显交错 | 82.246 | 89.656 | 82.912 | +9.0% | +0.8% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-e3ul7ehu` |
