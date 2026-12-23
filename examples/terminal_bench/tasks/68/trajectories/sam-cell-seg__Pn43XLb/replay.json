@@ -1368,7 +1368,7 @@
           "tool_call_id": "call_17_9",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "grep -R \"MobileSAM\" -n .. | head -20\n",
+            "keystrokes": "grep -r \"MobileSAM\" -n /app | head -20\n",
             "duration": 0.5
           }
         },

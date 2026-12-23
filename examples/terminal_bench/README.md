@@ -125,3 +125,6 @@ python3 -B status.py
 - #19 `EKj8wrJ` 在第 107 次调用的 heredoc 结束符后补换行，避免拼接下一条 `chmod`。
 - #55 `jEEKPvr` 第 42 次用十六进制预览 `main_cpp` 的前 64 字节，避免 ELF 控制字节干扰终端；
   `fSyavwK` 第 21 次在最后的 `echo` 后补换行，保留原有未完成解题的说明。
+- #68 `RgSkj2T`、`Fhdup8t`、`Pn43XLb` 在离线环境中进入 `/app/MobileSAM` 失败后仍停在
+  `/app`。把后续 `grep -R ... ..` 限定为 `grep -r ... /app`，保留预期搜索根且不跟随子目录符号链接，
+  避免意外递归到 `/` 和设备文件。按修订快照单独复测。

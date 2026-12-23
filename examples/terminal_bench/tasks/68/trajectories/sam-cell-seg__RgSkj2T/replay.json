@@ -1062,7 +1062,7 @@
           "tool_call_id": "call_12_9",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "grep -R \"download\" -n .. | head -20\n",
+            "keystrokes": "grep -r \"download\" -n /app | head -20\n",
             "duration": 0.5
           }
         },

@@ -216,6 +216,14 @@ class ReplayTests(unittest.TestCase):
         polyglot = keys(55, "polyglot-rust-c__jEEKPvr")
         self.assertEqual(polyglot["call_16_1"], "od -An -tx1 -N64 main_cpp\n")
         self.assertTrue(keys(55, "polyglot-rust-c__fSyavwK")["call_4_5"].endswith("\n"))
+        for trial, call, term in (
+            ("RgSkj2T", "call_12_9", "download"),
+            ("Fhdup8t", "call_113_2", "sam_model_registry"),
+            ("Pn43XLb", "call_17_9", "MobileSAM"),
+        ):
+            self.assertEqual(
+                keys(68, f"sam-cell-seg__{trial}")[call], f'grep -r "{term}" -n /app | head -20\n'
+            )
         cobol = keys(19, "cobol-modernization__EKj8wrJ")
         self.assertTrue(cobol["call_20_2"].endswith("\nEOF\n"))
         edit = keys(4, "large-scale-text-editing__5Zcr5GZ")
