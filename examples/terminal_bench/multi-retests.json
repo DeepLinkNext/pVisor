@@ -251,6 +251,7 @@
     },
     "batch-l1v7zp28": {
       "trials": {
+        "sam-cell-seg__RgSkj2T": "#293 片段复验：修复 pkill 误杀后，三端均完成第 371–375 次输入；未计整轨通过",
         "sam-cell-seg__Pn43XLb": "原轮未确认：三端均缺 verify_conversion.py，RNGK 末帧停在补丁文本",
         "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
       }

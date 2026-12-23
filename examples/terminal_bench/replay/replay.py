@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -494,4 +495,12 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        # Unlike pkill -f, plain pkill matches the kernel thread name, not argv[0].
+        import ctypes
+
+        PR_SET_NAME = 15
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_NAME, b"pvisor-replay", 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "cannot name the replay controller")
     main()

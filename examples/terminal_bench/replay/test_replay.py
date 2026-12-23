@@ -319,6 +319,19 @@ class GuestTests(unittest.TestCase):
         self.assertIn("\nworker_status=143\n", result["calls"][1]["terminal"])
         self.assertIn("\nresumed\n", result["calls"][2]["terminal"])
 
+    def test_cleanup_by_process_name_keeps_controller_alive(self):
+        run, result = self.replay_turns(
+            [
+                ("python3 -c 'import time; time.sleep(30)' & worker=$!\n", "root@guest:/#"),
+                ('pkill -9 -P "$$" python || true\n', "root@guest:/#"),
+                ("pgrep -x pvisor-replay && echo controller_named\n", "root@guest:/#"),
+                ('wait "$worker"; echo worker_status=$?\n', "root@guest:/#"),
+            ]
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("\ncontroller_named\n", result["calls"][-1]["terminal"])
+        self.assertIn("\nworker_status=137\n", result["calls"][-1]["terminal"])
+
     def test_command_mode_waits_when_recording_ends_busy(self):
         run, result = self.replay_turns(
             [

@@ -173,9 +173,10 @@ Package versions other than the pinned
 inputs may vary; the generated Dockerfile is retained with the trial.
 Do not pool these measurements with default timed replay.
 
-The guest launcher sets the controller's `argv[0]` to `pvisor-replay`
-so `pkill -f python3` in a trace targets Python workers rather than the
-replay controller. It does not change signal handling or isolate processes.
+The launcher sets `argv[0]` and the Linux controller sets its kernel thread
+name to `pvisor-replay`. This keeps the controller out of both `pkill -f python3`
+and `pkill -9 python` in recorded input, without filtering signals or changing
+worker process names.
 
 Run `python3 -B test_replay.py` in this directory for prompt unit tests.
 Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools
