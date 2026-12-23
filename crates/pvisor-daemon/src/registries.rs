@@ -15,6 +15,11 @@ pub(super) struct Registry {
 }
 
 #[derive(Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::COMMAND_HELP
+)]
 enum Action {
     /// Append a trusted registry. Earlier entries have higher priority.
     Add {

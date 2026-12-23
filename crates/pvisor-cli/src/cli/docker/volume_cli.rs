@@ -9,26 +9,39 @@ pub(in crate::cli) struct VolumeArgs {
     command: VolumeCommand,
 }
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 enum VolumeCommand {
+    /// Create a local volume.
     Create {
+        /// Volume driver.
         #[arg(short = 'd', long, default_value = "local", value_parser = ["local"])]
         driver: String,
         name: Option<String>,
     },
-    #[command(alias = "list")]
+    /// List volumes.
+    #[command(visible_alias = "list")]
     Ls {
+        /// Print only volume names.
         #[arg(short, long)]
         quiet: bool,
+        /// Format each result as json or with a template.
         #[arg(long)]
         format: Option<String>,
     },
+    /// Display volume details.
     Inspect {
+        /// Format each result as json or with a template.
         #[arg(short = 'f', long)]
         format: Option<String>,
         #[arg(required = true, num_args = 1.., value_name = "VOLUME")]
         volumes: Vec<String>,
     },
-    #[command(alias = "remove")]
+    /// Remove one or more unused volumes.
+    #[command(visible_alias = "remove")]
     Rm {
         #[arg(required = true, num_args = 1.., value_name = "VOLUME")]
         volumes: Vec<String>,

@@ -12,18 +12,21 @@ fn entries_have_uniform_process_signatures() {
 #[test]
 #[cfg(unix)]
 fn executable_entries_preserve_help_and_parser_exit_codes() -> anyhow::Result<()> {
-    for (binary, name) in [
-        (env!("CARGO_BIN_EXE_pvisor"), "pvisor"),
-        (env!("CARGO_BIN_EXE_pvisor-replay"), "pvisor-replay"),
+    for (binary, usage) in [
+        (
+            env!("CARGO_BIN_EXE_pvisor"),
+            "Usage:\n  pvisor [OPTIONS] <COMMAND>",
+        ),
+        (env!("CARGO_BIN_EXE_pvisor-replay"), "Usage: pvisor-replay"),
     ] {
         let output = Command::new(binary).arg("--help").output()?;
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let help = std::str::from_utf8(&output.stdout)?;
-        assert!(help.contains(&format!("Usage: {name}")));
+        assert!(help.contains(usage));
 
         let output = Command::new(binary).arg("--not-a-pvisor-option").output()?;
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert!(std::str::from_utf8(&output.stderr)?.contains("unexpected argument"));
     }

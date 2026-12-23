@@ -1,7 +1,7 @@
 # `pvisor` command reference
 
 `pvisor run` creates a container-profile Session in its own Linux VM on Unix.
-Windows has a [separate WHP profile](platforms.md). `pvisor spawn` creates a task Session; omitting the subcommand also selects `spawn`. Session lifecycle and
+Windows has a [separate WHP profile](platforms.md). `pvisor spawn` creates a task Session. You can also use `pvisor -- COMMAND`. Session lifecycle and
 change-review commands operate directly on Sessions without a `session` subcommand, and
 `replay` creates a Session from a trajectory. See the
 [execution model](../design/execution-model.md) for how Session, Run and Execution
@@ -11,11 +11,18 @@ Full command examples for Host, OCI VM and transparent host-rootfs VM
 are in
 [Run workloads with pVisor](../guides/executors/index.md).
 
-Root help (`pvisor` or `pvisor --help`) groups commands under **Commands**
-(Docker-compatible container commands), **Agent Commands** (`spawn`, `status`,
-`kill`, `review`, `apply`, `drop`, `inspect`, `checkpoint`, `suspend`, `resume`, `fork`) and **Tools**
-(installed `daemon` and `replay` companions, `feature`, `help`). It shows a short
-run-review-apply example; use `pvisor help COMMAND` for detailed options.
+On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two
+groups, each sorted alphabetically. **Docker-compatible Commands** lists
+container and image commands such as `run` and `inspect`. **Agent Commands**
+lists Session workflows such as `spawn` and `review`, along with pVisor tools
+such as `vm-check` and the installed `daemon` and `replay` companions.
+Examples after the options show how to run a container and review staged changes.
+
+Use `pvisor container --help` to list commands and aliases. Both
+`pvisor help container run` and `pvisor container run --help` show examples
+and options sorted by long name within each section. The same lookup works
+for nested commands such as `pvisor help daemon registry list`.
+An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
 pvisor spawn --safe -- claude
@@ -263,13 +270,23 @@ acceptance coverage; Linux/KVM needs separate runtime acceptance.
 
 ### Publish lazy images {#image-publication}
 
-Use `pvisor push IMAGE --to URI` or `pvisor image push` to publish a local
-image to S3 or an absolute `file:///` directory. The JSON receipt contains a
-pinned `source`. Import it with `pvisor image pull IMAGE --from SOURCE` using
-S3 or HTTP(S). Use explicit `--refresh` to replace an existing local name.
-Use `--images-dir DIR` to select prepared daemon templates. These commands
-access the catalog directly. See the [shared image cache guide](shared-image-cache.md)
-for an example.
+Publish a local image with `pvisor push IMAGE --to URI` or `pvisor image push`.
+Destinations can be an absolute `file:///` directory, S3 or GCS. Import with
+`pvisor pull IMAGE --from SOURCE` or `pvisor image pull`. Imports also support
+HTTP(S). This example uses `jq` to read the pinned source URL from the receipt.
+
+```bash
+pvisor image pull alpine:3.20
+SOURCE=$(pvisor image push alpine:3.20 --to file:///tmp/pv | jq -r .source)
+pvisor image pull alpine:lazy --from "$SOURCE"
+pvisor image inspect --format '{{.Pvisor.Source}}' alpine:lazy
+```
+
+Import fetches metadata first. Keep the publication available for on-demand file reads.
+To replace an existing local name, specify `--refresh`. A failed refresh preserves
+the previous binding. Use `--images-dir DIR` to select the prepared template catalog.
+Without `--from`, a pull into this catalog uses its configured registries.
+See the [shared image cache guide](shared-image-cache.md).
 
 ### Maintain the local image pool {#image-maintenance}
 
@@ -428,44 +445,6 @@ The `:read` access action is rejected; use `:warn`, or
 Configure static file and network boundaries before launch. Review staged files after execution
 with `review`, accept selected paths with `apply`, and discard the rest with `drop`.
 Proxy networking is a cooperative boundary: direct connections can bypass it.
-
-```text
-Commands:
-  run         Create and run a container in its own VM
-  pull        Download an OCI image
-  images      List local images
-  rmi         Remove image references
-  prune-staging  Reclaim interrupted local imports
-  prune       Reclaim unreferenced local pool data
-  df          Report local image pool usage
-  verify      Verify local image content objects
-  stats       Report local usage or cache server counters
-  exec        Execute a command in a container VM
-  ps          List containers
-  start       Start stopped containers
-  stop        Stop containers
-  rm          Remove containers
-  logs        Fetch container output
-
-Agent Commands:
-  spawn       Start a Session
-  status      Show Session status
-  kill        Terminate a Session
-  review      Review staged changes and execution evidence
-  apply       Accept selected staged changes
-  drop        Discard staged changes
-  inspect     Open a read-only Session filesystem view
-  checkpoint  create, list, show, delete, verify, import-base, verify-base, gc
-  suspend     Save execution state and suspend a Session
-  resume      Continue a suspended Session
-  fork        Branch from staged files or VM execution state
-
-Tools:
-  cache       Build, publish and query caches
-  replay      Replay an Agent trajectory (when installed)
-  feature     List runtime experiments
-  help        Show command details
-```
 
 ## Safe first run {#安全的第一次运行}
 
@@ -636,7 +615,8 @@ confirmed committed intent. Errors before source resolution may have null
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Ready preview, successful apply, or no matching changes. |
-| `2` | Invalid arguments or selection/terminal requirements. |
+| `2` | Missing arguments, invalid values or unmet selection/terminal requirements. |
+| `125` | Unknown option. |
 | `3` | Blocked preflight, including conflicts, missing authority/locks, unsupported changes or pending apply. |
 | `1` | Execution or service error. |
 | `130` | Interactive cancellation. |

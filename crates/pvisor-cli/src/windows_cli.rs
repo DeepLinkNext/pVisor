@@ -58,11 +58,11 @@ enum ContainerCommand {
     #[command(disable_help_flag = true)]
     Run(Run),
     Exec(Exec),
-    #[command(alias = "list", alias = "ps")]
+    #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
     Start(Select),
     Stop(Stop),
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm(Remove),
     Logs(Logs),
 }
@@ -71,9 +71,9 @@ enum ImageCommand {
     Pull {
         image: String,
     },
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls(Images),
-    #[command(alias = "remove")]
+    #[command(visible_alias = "remove")]
     Rm(RemoveImages),
 }
 impl Command {
@@ -198,7 +198,7 @@ struct Run {
     #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
     memory: u32,
     /// Default userspace bridge, or an explicitly offline guest.
-    #[arg(long, alias = "net", default_value = "bridge", value_parser = ["bridge", "none"])]
+    #[arg(long, visible_alias = "net", default_value = "bridge", value_parser = ["bridge", "none"])]
     network: String,
     #[arg(required=true,num_args=1..,trailing_var_arg=true,value_names=["IMAGE","COMMAND"])]
     invocation: Vec<String>,
@@ -215,7 +215,15 @@ pub(crate) fn main() -> anyhow::Result<()> {
             std::process::exit(125);
         }
     }
-    let command = Cli::parse().command.ungroup();
+    use clap::{CommandFactory, FromArgMatches};
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let command = Cli::command();
+    crate::help::normalize(&command, &mut args, 1);
+    let command = crate::help::prepare(command);
+    let matches = command
+        .try_get_matches_from(args)
+        .unwrap_or_else(|error| crate::help::exit(error));
+    let command = Cli::from_arg_matches(&matches)?.command.ungroup();
     let failure = if matches!(&command, Command::Run(_)) {
         125
     } else {

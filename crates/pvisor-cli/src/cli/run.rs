@@ -127,22 +127,15 @@ use lifecycle::execution_store_location;
 pub(super) use lifecycle::{fork, resume_execution};
 
 #[cfg(target_os = "linux")]
-pub(super) const RUN_COMMAND_ABOUT: &str =
-    "Start one Agent Session with independent filesystem, staging, and network policies";
-#[cfg(target_os = "linux")]
 pub(super) const RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host execution preserves the host filesystem view by default; use --filesystem sandbox for filesystem access restrictions, --stage for change staging, and --overlaynet for network policy.";
 
-#[cfg(target_os = "macos")]
-pub(super) const RUN_COMMAND_ABOUT: &str =
-    "Start one Agent Session with independent filesystem, staging, and network policies";
 #[cfg(target_os = "macos")]
 pub(super) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 
 #[cfg(any(target_os = "macos", test))]
 const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host execution preserves the host filesystem view by default. Use --filesystem sandbox for filesystem access restrictions, --stage for change staging, and --overlaynet for network policy.\n\nOn macOS, staged workspace views use macFUSE when requested, and Seatbelt is used for requested filesystem sandboxing or deny-all network isolation. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) const RUN_COMMAND_ABOUT: &str = "Start one Agent Session under pVisor management";
+pub(super) const RUN_COMMAND_ABOUT: &str = "Run an agent or command as a Session";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 

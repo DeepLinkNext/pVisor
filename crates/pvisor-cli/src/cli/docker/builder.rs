@@ -8,6 +8,11 @@ pub(in crate::cli) struct BuilderArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 enum BuilderCommand {
     /// Remove unused build cache, waiting for active builds to finish.
     Prune {

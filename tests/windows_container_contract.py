@@ -484,12 +484,11 @@ def main():
         assert json.loads(run("images", "--json")[0]) == []
 
         # Unsupported host capabilities fail at parsing, before pulling/creation.
-        for words in [
-            ["run", "-p", "8080:80", args.image],
-            ["run", "-v", "C:\\data:/data", args.image],
-            ["run", "--network", "host", args.image],
-        ]:
-            run(*words, code=2)
+        for flag, value in [("-p", "8080:80"), ("-v", "C:\\data:/data")]:
+            stdout, stderr = run("run", flag, value, args.image, code=125)
+            assert not stdout and f"unexpected argument '{flag}'".encode() in stderr
+        run("run", "--network", "host", args.image, code=2)
+        assert json.loads(run("images", "--json")[0]) == []
         assert listing() == []
         report["passed"] = True
     except Exception as error:

@@ -134,19 +134,19 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
         String::from_utf8_lossy(&list.stderr)
     );
     let help = String::from_utf8_lossy(&list.stdout);
-    let extensions = help
-        .split("Tools:\n")
-        .nth(1)
-        .unwrap()
-        .split("Options:\n")
-        .next()
-        .unwrap();
     assert!(
-        extensions.lines().any(|line| line.starts_with("  replay ")),
+        command_names(&help, "Agent Commands").contains(&"replay"),
         "{help}"
     );
     assert!(!help.contains("\n  extensions "), "{help}");
     assert!(!marker.exists(), "discovery executed the extension");
+    let invalid = Command::new(&kernel)
+        .args(["help", "replay", "missing"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unrecognized subcommand 'missing'"));
+    assert!(!marker.exists(), "invalid help started replay");
     let output = Command::new(&kernel)
         .args(["replay", "space argument", "--literal", ""])
         .env("PATH", format!("{}:/bin", temporary.path().display()))
@@ -175,7 +175,9 @@ fn daemon_companion_is_discovered_inertly_and_forwards_management_commands() {
     fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
     let help = Command::new(&kernel).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("  daemon "));
+    assert!(
+        command_names(&String::from_utf8_lossy(&help.stdout), "Agent Commands").contains(&"daemon")
+    );
     assert!(!marker.exists());
     for (args, expected) in [
         (
@@ -189,6 +191,11 @@ fn daemon_companion_is_discovered_inertly_and_forwards_management_commands() {
             "start\n--memory-pool\n--state\nspace argument\n",
         ),
         (vec!["help", "daemon"], "--help\n"),
+        (
+            vec!["help", "daemon", "registry", "list"],
+            "help\nregistry\nlist\n",
+        ),
+        (vec!["help", "daemon", "stop"], "help\nstop\n"),
         (vec!["daemon", "status"], "status\n"),
         (vec!["daemon", "stop"], "stop\n"),
     ] {
@@ -347,6 +354,185 @@ fn session_pool_startup_remains_cancellable_while_the_companion_waits() {
     );
 }
 
+fn command_names<'a>(help: &'a str, heading: &str) -> Vec<&'a str> {
+    let (_, commands) = help.split_once(&format!("{heading}:\n")).expect(help);
+    let (commands, _) = commands.split_once("\n\n").expect(help);
+    let names: Vec<_> = commands
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next().expect(help);
+            assert!(
+                fields.next().is_some(),
+                "missing description for {name}: {help}"
+            );
+            name
+        })
+        .collect();
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{help}");
+    names
+}
+
+#[test]
+fn help_exposes_aliases_examples_and_sorted_long_options() {
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (group, action, aliases) in [
+        ("container", "ls", "list, ps"),
+        ("container", "rm", "remove"),
+        ("image", "ls", "list"),
+        ("image", "rm", "remove"),
+        ("network", "ls", "list"),
+        ("network", "rm", "remove"),
+        ("volume", "ls", "list"),
+        ("volume", "rm", "remove"),
+    ] {
+        let group_help = invoke(&[group, "--help"]);
+        assert!(
+            group_help.lines().any(|line| line
+                .trim_start()
+                .starts_with(&format!("{action} ({aliases}) "))),
+            "{group_help}"
+        );
+        assert!(!group_help.contains("[aliases:"));
+        let help = invoke(&[group, action, "--help"]);
+        assert!(help.contains(&format!("\nAliases:\n  {aliases}\n")));
+        assert!(help.contains(&format!("\nExamples:\n  pvisor {group} {action}")));
+        for alias in aliases.split(", ") {
+            assert_eq!(invoke(&["help", group, alias]), help);
+        }
+    }
+    assert_eq!(
+        invoke(&["help", "container", "run", "--help"]),
+        invoke(&["container", "run", "--help"])
+    );
+    let help = invoke(&["run", "--help"]);
+    assert!(help.contains("[aliases: --net]"));
+    let options: Vec<_> = help
+        .split_once("\nOptions:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().find(|s| s.starts_with("--")))
+        .collect();
+    assert!(options.contains(&"--workdir") && options.contains(&"--help"));
+    assert!(options.windows(2).all(|p| p[0] < p[1]), "{options:?}");
+    assert_eq!(invoke(&["help", "--help"]), invoke(&["help", "help"]));
+    assert_eq!(
+        invoke(&["container", "help", "--help"]),
+        invoke(&["help", "container", "help"])
+    );
+}
+
+#[test]
+fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
+    let help = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let group = help(&["image", "--help"]);
+    assert!(group.lines().all(|line| line.len() < 80), "{group}");
+    assert!(!group.contains("\n\n\n"), "{group}");
+    assert!(group.contains("pinned lazy image") && !group.contains("--feature"));
+    assert!(group.contains("pvisor image push alpine:3.20 --to file:///tmp/pv"));
+    assert!(group.contains("pvisor image pull alpine:lazy --from \"$SOURCE\""));
+    for prefix in [vec![], vec!["image"]] {
+        let pull = help(&[prefix.as_slice(), &["pull", "--help"]].concat());
+        let push = help(&[prefix.as_slice(), &["push", "--help"]].concat());
+        assert!(pull.contains("on-demand file reads"));
+        assert!(pull.contains("--from \"$SOURCE\" --refresh"));
+        assert!(pull.contains("base --images-dir ./templates"));
+        assert!(push.contains("<IMAGE> --to <URI>"));
+        assert!(push.contains("source, image_handle, digest and platform"));
+    }
+    let inspect = help(&["image", "inspect", "--help"]);
+    assert!(inspect.contains("{{.Pvisor.Source}}"));
+    assert!(inspect.contains("--images-dir") && !inspect.contains("--files"));
+    assert!(help(&["inspect", "--help"]).contains("--files"));
+}
+
+#[test]
+fn unknown_flags_and_invalid_values_have_distinct_exit_codes() {
+    for (args, expected) in [
+        (vec!["ps", "--unknown"], 125),
+        (vec!["volume", "list", "-Z"], 125),
+        (vec!["help", "--unknown"], 125),
+        (vec!["container", "stop", "-t", "-2", "web"], 2),
+        (vec!["logs"], 2),
+        (vec!["logs", "one", "two"], 2),
+        (vec!["help", "container", "unknown"], 2),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
+    for (group, expected) in [
+        ("builder", "help prune"),
+        (
+            "checkpoint",
+            "create delete gc help import-base list show verify verify-base",
+        ),
+        (
+            "compose",
+            "build config down exec help logs ps pull start stop up",
+        ),
+        (
+            "container",
+            "branch cp exec help inspect kill logs ls offload restart resume rm run start stop wait",
+        ),
+        (
+            "image",
+            "build df help inspect ls prune prune-staging pull push rm stats verify",
+        ),
+        ("network", "create help inspect ls rm"),
+        ("volume", "create help inspect ls rm"),
+    ] {
+        let read = |args: [&str; 2]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let help = read([group, "--help"]);
+        assert_eq!(help, read(["help", group]));
+        let options = if group == "compose" { " [OPTIONS]" } else { "" };
+        assert!(
+            help.contains(&format!("Usage:\n  pvisor {group}{options} <COMMAND>")),
+            "{help}"
+        );
+        assert_eq!(help.contains("\nOptions:\n"), group == "compose", "{help}");
+        assert_eq!(
+            command_names(&help, "Available Commands").join(" "),
+            expected,
+            "{group}"
+        );
+    }
+}
+
 #[test]
 fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -359,61 +545,34 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     assert!(help.contains("Run containers and agents in independent environments"));
     assert!(output.stderr.is_empty());
     assert!(!help.contains("--vm-"), "{help}");
-    let headings = [
-        "Commands:",
+    let docker = command_names(&help, "Docker-compatible Commands");
+    let agent = command_names(&help, "Agent Commands");
+    assert_eq!(
+        docker.join(" "),
+        "build builder compose container cp exec export help image images inspect kill logs network ps pull push restart rm rmi run start stop volume wait"
+    );
+    let core: Vec<_> = agent
+        .into_iter()
+        .filter(|name| !matches!(*name, "daemon" | "replay"))
+        .collect();
+    assert_eq!(
+        core.join(" "),
+        "apply checkpoint drop feature fork resume review spawn stage status suspend vm-check"
+    );
+    let positions = [
+        "Docker-compatible Commands:",
         "Agent Commands:",
-        "Tools:",
         "Options:",
         "Examples:",
-    ];
-    let positions: Vec<_> = headings
-        .iter()
-        .map(|heading| {
-            help.find(heading)
-                .unwrap_or_else(|| panic!("missing {heading}: {help}"))
-        })
-        .collect();
+    ]
+    .map(|heading| help.find(heading).expect(&help));
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{help}");
-    assert!(help.contains("\nCommands:"));
-    assert!(!help.contains("\n  extensions "));
-    for (start, end, names) in [
-        (
-            "Commands:\n",
-            "Agent Commands:\n",
-            &[
-                "run", "build", "pull", "push", "images", "rmi", "exec", "ps", "start", "stop",
-                "rm", "logs", "inspect", "kill",
-            ][..],
-        ),
-        (
-            "Agent Commands:\n",
-            "Tools:\n",
-            &[
-                "spawn",
-                "status",
-                "review",
-                "apply",
-                "drop",
-                "checkpoint",
-                "suspend",
-                "resume",
-                "fork",
-            ][..],
-        ),
-        ("Tools:\n", "Options:\n", &["feature", "help"][..]),
-    ] {
-        let section = help.split(start).nth(1).unwrap().split(end).next().unwrap();
-        for name in names {
-            assert!(section.contains(&format!("  {name} ")), "{section}");
-        }
-        if start != "Tools:\n" {
-            assert!(!section.contains("  tui "), "{section}");
-        }
-    }
     for name in ["service", "memory-pool", "cache"] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
     for heading in [
+        "Available Commands:",
+        "Tools:",
         "Changes:",
         "Checkpoints:",
         "Sessions:",
@@ -431,10 +590,7 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
         assert!(output.status.success());
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(!text.contains("--vm-"), "{text}");
-        for heading in headings {
-            assert!(text.contains(heading), "{text}");
-        }
+        assert_eq!(text, help);
     }
 
     for option in ["--gateway-stream-markdown", "--unknown-pvisor-option"] {
@@ -442,7 +598,7 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
             .args(["spawn", option, "--", "/bin/true"])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(125));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
     }
 
@@ -453,11 +609,6 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     assert!(help_command.status.success());
     assert!(String::from_utf8_lossy(&help_command.stdout).contains("Usage: pvisor help"));
 
-    for name in [
-        "run", "spawn", "apply", "drop", "status", "kill", "fork", "inspect",
-    ] {
-        assert!(help.contains(&format!("  {name} ")), "{help}");
-    }
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .args(["--", "/bin/sh", "-c", "printf kernel-dispatched"])
         .output()
