@@ -50,7 +50,7 @@
     "batch-7rw2c80z": {
       "status": "#293 RNGK：Valgrind FIFO 故障未再现，尾同步后长脚本写完",
       "trials": {
-        "custom-memory-heap-crash__EeNF35C": "#293 尾同步后三端 77/77，末次退出 0，main.cpp 均 6045 B；末帧不同",
+        "custom-memory-heap-crash__EeNF35C": "#293 尾同步后三端 77/77，main.cpp 均 6045 B，RNGK 另两次复验一致；末帧不同",
         "custom-memory-heap-crash__H4g5g8F": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
         "custom-memory-heap-crash__zbpfBR6": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
         "custom-memory-heap-crash__iYE8R78": "#293 RNGK 文件一致，未见 FIFO 错误，末次 Valgrind 仅见回显",
@@ -74,13 +74,18 @@
       "trials": {
         "reshard-c4-data__7KaB7bC": "#293 FW 两脚本恢复一致，末帧不同（108.10s）",
         "reshard-c4-data__AgZaHJY": "#293 RNGK 两轮均 1061/1061，文件和调用一致，末帧不同（本次 681.00s）",
-        "reshard-c4-data__jB6V5mg": "#293 RNGK 两轮均 716/716，文件、末帧、调用一致（本次 415.50s）"
+        "reshard-c4-data__jB6V5mg": "#293 RNGK 两轮均 716/716，文件、末帧、调用一致（本次 415.50s）",
+        "reshard-c4-data__qMtSwwh": "原轮：三端缺指定脚本；轨迹写入并调用 /app/app 下脚本而非 /app",
+        "reshard-c4-data__wHJ9Xwz": "原轮：后台压缩尚未结束时统计分片；均报 done 语法错误"
       }
     },
     "batch-gfc7q2kv": {
       "status": "#293 尾同步后 XML 一致，仍有计时差异和共同脚本错误",
       "trials": {
-        "tune-mjcf__ArgctRV": "#293 尾同步后三端 XML 均为 1237 B，均报 general 元素无效；末帧不同"
+        "tune-mjcf__ArgctRV": "#293 尾同步后三端 XML 均为 1237 B，FW 另两次相同；均报 general 元素无效，末帧不同",
+        "tune-mjcf__LL5Nkwo": "原轮：前序命令回显范围不同，末尾同报语法错误",
+        "tune-mjcf__w6kYeyw": "原轮：前序命令回显范围不同，末尾同报语法错误",
+        "tune-mjcf__Y2PMpn9": "原轮：RNGK 多出 ps 输入回显，末尾同报 pgrep 缺失"
       }
     },
     "batch-52lhhbeu": {
@@ -90,7 +95,11 @@
     },
     "batch-mjhxd1rj": {
       "trials": {
-        "large-scale-text-editing__bmxE7RY": "原轮未确认：未确认 Vim 已退出"
+        "large-scale-text-editing__bmxE7RY": "原轮未确认：未确认 Vim 已退出",
+        "large-scale-text-editing__5Zcr5GZ": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__SJ2SMBi": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__TLoCeHW": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__utMRiLn": "原轮：引号未闭合的 Bash 报错与输入回显顺序不同"
       }
     },
     "batch-s0x9fa4p": {
@@ -131,12 +140,14 @@
     },
     "batch-bo1h1bfe": {
       "trials": {
-        "cobol-modernization__2wWcBPV": "原轮未确认：cobc 参数冲突"
+        "cobol-modernization__2wWcBPV": "原轮未确认：cobc 参数冲突",
+        "cobol-modernization__EKj8wrJ": "原轮：主机名、根目录块数和目录元数据不同"
       }
     },
     "batch-opguuq89": {
       "trials": {
-        "constraints-scheduling__nKg7Kmp": "原轮未确认：echo 输出不能证明日历已生成"
+        "constraints-scheduling__nKg7Kmp": "原轮未确认：echo 输出不能证明日历已生成",
+        "constraints-scheduling__NS6kQza": "原轮：终端时间戳不同，日历对照一致"
       }
     },
     "batch-kbf61anh": {
@@ -151,19 +162,24 @@
     "batch-jop_vpms": {
       "trials": {
         "financial-document-processor__P2kwf22": "原轮未确认：未取得汇总结果",
-        "financial-document-processor__jQMQPyf": "原轮未确认：CSV 无效"
+        "financial-document-processor__jQMQPyf": "原轮未确认：CSV 无效",
+        "financial-document-processor__EDBpBJM": "原轮：awk 语法错误回显位置不同"
       }
     },
     "batch-2ph8qf7q": {
       "trials": {
         "path-tracing__95RFSgi": "原轮未确认：fit.c 编译失败",
-        "path-tracing__XLbur25": "原轮未确认：缺少 numpy"
+        "path-tracing__XLbur25": "原轮未确认：缺少 numpy",
+        "path-tracing__5djVicA": "原轮：像素比较和压缩检查输入回显进度不同",
+        "path-tracing__CcVfQJf": "原轮：编译与重建命令回显进度不同"
       }
     },
     "batch-grq1e4lk": {
       "trials": {
         "path-tracing-reverse__69yBSPq": "原轮未确认：反汇编后未见源文件",
-        "path-tracing-reverse__rrmnoLd": "原轮未确认：反汇编后未见源文件"
+        "path-tracing-reverse__rrmnoLd": "原轮未确认：反汇编后未见源文件",
+        "path-tracing-reverse__ATLpqoW": "原轮：stat 时间及 Birth 元数据不同",
+        "path-tracing-reverse__tMJoGPJ": "原轮：像素输出片段不同，未确认是否仅由滚屏引起"
       }
     },
     "batch-g93awflr": {
@@ -174,7 +190,11 @@
     },
     "batch-v7f1hry8": {
       "trials": {
-        "pypi-server__EtSpRs5": "原轮未确认：未安装 vectorops"
+        "pypi-server__EtSpRs5": "原轮未确认：未安装 vectorops",
+        "pypi-server__8BcAmwh": "原轮：后台服务 PID 不同；有本地连接失败记录",
+        "pypi-server__Xnwtxcb": "原轮：后台服务 PID 不同；有本地连接失败记录",
+        "pypi-server__GgPqFHN": "原轮：压缩包列示大小不同，未对比包内成员",
+        "pypi-server__U96kRDm": "原轮：压缩包列示大小不同，未对比包内成员"
       }
     },
     "batch-w3llsc_o": {
@@ -211,7 +231,8 @@
     },
     "batch-0dug_eb7": {
       "trials": {
-        "schemelike-metacircular-eval__oVs2vvh": "原轮未确认：heredoc 输入仍在排队"
+        "schemelike-metacircular-eval__oVs2vvh": "原轮未确认：heredoc 输入仍在排队",
+        "schemelike-metacircular-eval__Yt95zAv": "原轮：目录列示和输出范围不同"
       }
     },
     "batch-h0elpwf8": {
@@ -225,7 +246,9 @@
     },
     "batch-zoa3cayb": {
       "trials": {
-        "torch-pipeline-parallelism__fDXuKKt": "原轮未确认：未确认脚本已写完"
+        "torch-pipeline-parallelism__fDXuKKt": "原轮未确认：未确认脚本已写完",
+        "torch-pipeline-parallelism__DpG5Vmz": "原轮：多行 Python 输入与终端回显进度不同",
+        "torch-pipeline-parallelism__EqHmXpd": "原轮：多行 Python 输入与终端回显进度不同"
       }
     },
     "batch-1zihh_va": {
@@ -241,7 +264,73 @@
         "write-compressor__LQRQdbx": "原轮未确认：Docker 触发栈保护并终止，FW 和 RNGK 均报段错误",
         "write-compressor__MePw3ds": "原轮未确认：integers.c 编译报错",
         "write-compressor__W8QMRwP": "原轮未确认：decomp 后的输入仍在排队",
-        "write-compressor__ju8VbLW": "原轮未确认：search.c 编译报错"
+        "write-compressor__ju8VbLW": "原轮未确认：search.c 编译报错",
+        "write-compressor__vMymoQV": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件"
+      }
+    },
+    "batch-1thoo02y": {
+      "trials": {
+        "sqlite-db-truncate__Z334hMe": "原轮：数据库列示和 recover.json 命令回显位置不同",
+        "sqlite-db-truncate__e2GoSU4": "原轮：数据库报错与 grep 输入交错，末帧不同"
+      }
+    },
+    "batch-srn_p0q1": {
+      "trials": {
+        "build-cython-ext__3pJT6Uf": "原轮：构建日志和 Python 输入回显范围不同",
+        "build-cython-ext__7atWsKd": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__JssTBGy": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__kmYBy93": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__ZSkFoM9": "原轮：构建目录搜索输出顺序不同"
+      }
+    },
+    "batch-2kv_074a": {
+      "trials": {
+        "log-summary-date-ranges__gkJr4QK": "原轮：diff 文件时间不同；logs 目录 Docker 20 B、RNGK 2 B"
+      }
+    },
+    "batch-0ojs45yf": {
+      "trials": {
+        "circuit-fibsqrt__A8xQfWB": "原轮：FW 末帧未出现 Docker 最后的 grep 提示符",
+        "circuit-fibsqrt__AyryrNh": "原轮：目录列示和 constants.txt 大小不同，非指定产物",
+        "circuit-fibsqrt__JJiauhY": "原轮：RNGK 输入回显截断，末条完成未确认",
+        "circuit-fibsqrt__RpMGWf4": "原轮：RNGK 输入回显截断，末条完成未确认"
+      }
+    },
+    "batch-z46urd6q": {
+      "trials": {
+        "merge-diff-arc-agi-task__A5RTsnJ": "原轮：Git 更新的提交 ID 不同，均曾缺提交身份",
+        "merge-diff-arc-agi-task__BPFiAtJ": "原轮：Git 身份报错中的主机名不同"
+      }
+    },
+    "batch-tbfvb0qw": {
+      "trials": {
+        "sparql-university__yzkjjjD": "原轮：stat 时间及 Birth 元数据不同"
+      }
+    },
+    "batch-0bdsadc6": {
+      "trials": {
+        "polyglot-c-py__g2qw2tn": "原轮：根挂载设备标识不同：overlay 与 /dev/root"
+      }
+    },
+    "batch-e3ul7ehu": {
+      "trials": {
+        "portfolio-optimization__o2aTUnM": "原轮：实测性能数值不同，不作等价处理",
+        "portfolio-optimization__tsDrJDu": "原轮：实测性能数值不同，不作等价处理",
+        "portfolio-optimization__t6mGUhr": "原轮：Python 和 C 文件查看命令回显交错",
+        "portfolio-optimization__yU8yt7M": "原轮：正确性检查输出进度不同"
+      }
+    },
+    "batch-bive1w9r": {
+      "trials": {
+        "torch-tensor-parallelism__aNETpSt": "原轮：多行 Python 输入与终端回显进度不同",
+        "torch-tensor-parallelism__m6PFMqY": "原轮：多行 Python 输入与终端回显进度不同"
+      }
+    },
+    "batch-3htp8fqk": {
+      "trials": {
+        "winning-avg-corewars__YTVSkDg": "原轮：heredoc 结束和 script.red 查看命令回显位置不同",
+        "winning-avg-corewars__Wfwz52Q": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件",
+        "winning-avg-corewars__WqyeVod": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件"
       }
     }
   }
