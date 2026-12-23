@@ -42,12 +42,16 @@
     },
     "batch-1ubebifu": {
       "trials": {
+        "caffe-cifar-10__gmL4rYT": "原轮未确认：三端均未取得训练日志，末帧仍为构建配置",
+        "caffe-cifar-10__ju37xVb": "原轮未确认：三端均缺 python2 和训练日志",
+        "caffe-cifar-10__pS9dBrN": "原轮未确认：三端均报 caffe 可执行文件不存在",
         "caffe-cifar-10__fSA8tZD": "原轮未确认：三端均找不到 CIFAR-10 示例目录，未取得训练日志"
       }
     },
     "batch-qessfdlq": {
       "status": "KzQggf6 缺 Git，交互分叉；其余已完成轨迹未取得 ccomp",
       "trials": {
+        "compile-compcert__ZCze9LD": "原轮未确认：三端缺 ccomp，末帧均未找到 test.out",
         "compile-compcert__RPeywtN": "原轮未确认：三端均报克隆后仓库不存在，未取得 ccomp",
         "compile-compcert__7fR3a5t": "原轮未确认：未取得 ccomp，Docker 报 opam 未找到",
         "compile-compcert__KzQggf6": "三端均 197/316：原密码提示未出现，Ctrl-D 关闭外层 Shell；#293 片段复现"
@@ -249,12 +253,14 @@
     },
     "batch-z4r2mzbe": {
       "trials": {
+        "rstan-to-pystan__vspEGz9": "原轮：文件和调用一致，末帧回显不同，三端均停在续行",
         "rstan-to-pystan__6VcRPBL": "原轮未确认：终端停在续行提示符",
         "rstan-to-pystan__dMbPTRL": "原轮：venv 目录链接数/大小 Docker 1/56 B、RNGK 5/2 B，文件一致"
       }
     },
     "batch-l1v7zp28": {
       "trials": {
+        "sam-cell-seg__jAof3Dy": "原轮未确认：三端均报 SyntaxError，两个脚本均未取得",
         "sam-cell-seg__RgSkj2T": "#293 片段复验：修复 pkill 误杀后，三端均完成第 371–375 次输入；未计整轨通过",
         "sam-cell-seg__Pn43XLb": "原轮未确认：三端均缺 verify_conversion.py，RNGK 末帧停在补丁文本",
         "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
