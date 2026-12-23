@@ -21,10 +21,10 @@
       }
     },
     "batch-gc16jq1o": {
-      "status": "#293 RNGK 两条中断均恢复；FW 文件恢复，仍有末帧差异",
+      "status": "#293 RNGK 两条连续两轮无 151；FW 文件恢复，仍有末帧差异",
       "trials": {
         "reshard-c4-data__7KaB7bC": "#293 FW 两脚本恢复一致，末帧不同（108.10s）",
-        "reshard-c4-data__AgZaHJY": "#293 RNGK 1061/1061，文件一致，末帧不同",
+        "reshard-c4-data__AgZaHJY": "#293 RNGK 两轮均 1061/1061，文件和调用一致，末帧不同（本次 681.00s）",
         "reshard-c4-data__jB6V5mg": "#293 RNGK 两轮均 716/716，文件、末帧、调用一致（本次 415.50s）"
       }
     },
