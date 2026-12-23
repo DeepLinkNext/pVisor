@@ -43,6 +43,7 @@
     },
     "batch-1ubebifu": {
       "trials": {
+        "caffe-cifar-10__vuy2bkA": "原轮未确认：三端均缺训练日志，末帧均找不到 check_output.txt",
         "caffe-cifar-10__gmL4rYT": "原轮未确认：三端均未取得训练日志，末帧仍为构建配置",
         "caffe-cifar-10__ju37xVb": "原轮未确认：三端均缺 python2 和训练日志",
         "caffe-cifar-10__pS9dBrN": "原轮未确认：三端均报 caffe 可执行文件不存在",
@@ -69,10 +70,14 @@
         "custom-memory-heap-crash__rXtUMXp": "#293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同"
       }
     },
-    "batch-slqny_9h": {
+    "batch-41v3tox7": {
       "status": "#293 重拉成功，三端完整 5/5；同步后 4 条通过，H2ZzZC8 三端缺文件",
       "trials": {
-        "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致"
+        "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致",
+        "modernize-scientific-stack__H2ZzZC8": "#293 三端均未取得脚本和依赖文件",
+        "modernize-scientific-stack__HqMqPYd": "#293 同步后三端严格一致（17/17）",
+        "modernize-scientific-stack__YhKDUsL": "#293 同步后三端严格一致（17/17），RNGK 脚本差异消失",
+        "modernize-scientific-stack__rCZwUEf": "#293 同步后三端严格一致（12/12）"
       }
     },
     "batch-b19fbzyj": {
@@ -261,9 +266,10 @@
       }
     },
     "batch-l1v7zp28": {
+      "status": "#293 已消除 FW 退出 137；RNGK 末帧停滞、文件缺失",
       "trials": {
         "sam-cell-seg__jAof3Dy": "原轮未确认：三端均报 SyntaxError，两个脚本均未取得",
-        "sam-cell-seg__RgSkj2T": "#293 片段复验：修复 pkill 误杀后，三端均完成第 371–375 次输入；未计整轨通过",
+        "sam-cell-seg__RgSkj2T": "#293 三端 550/550，FW 脚本与 Docker 一致；RNGK 自第 203 帧起不变且缺两个脚本，三端均缺验证脚本",
         "sam-cell-seg__Pn43XLb": "原轮未确认：三端均缺 verify_conversion.py，RNGK 末帧停在补丁文本",
         "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
       }
