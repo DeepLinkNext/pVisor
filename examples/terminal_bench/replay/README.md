@@ -81,6 +81,9 @@ python3 examples/terminal_bench/replay/corpus.py \
 `--sync-prompts` keeps recorded delays and additionally checks recognizable
 turn-ending prompts against the live pane. A recorded root prompt can
 include an environment name, e.g. `(.venv) root@modal:/app#`.
+In `--sync-commands` mode, `mark_task_complete` sends no keys, so a shell observation on that
+handshake can confirm the preceding Bash batch unless the batch already
+has a recorded prompt of its own.
 Only the prompt kind is derived
 from the recording, not the output or command result. A missing Bash, SSH
 host-key or password prompt stops replay with `divergence` in `replay.json`
@@ -91,6 +94,27 @@ reports that status, not the status of every command in a batch. Nonzero
 statuses during agent debugging are not replay failures. Unrecognized
 prompts and inputs within a turn retain recorded timing. `executed` means
 keys were sent, not that a task was solved. Prompt matching is not authentication.
+
+For a reviewed trace whose last input is a noninteractive Bash batch,
+`guest-replay.sh --sync-final-shell` checks only that batch, before any
+`mark_task_complete` calls or tmux teardown. It requires a newline and a
+recorded shell prompt on the final `bash_command` turn. Confirmation alone
+is not evidence. Do not use it for Vim or other foreground input, or combine
+it with `--sync-prompts` or `--sync-commands`.
+
+This mode numbers both Bash prompts but keeps all original keys and waits.
+After the final delay it allows up to 10 extra seconds for a new primary
+prompt. The final Bash entry in `replay.json` records `sync_seconds`,
+`shell_status` and `final_shell_check`:
+
+- `command_echo`: for a unique printable single line, require its numbered
+  primary prompt and echo followed by the next primary prompt in the pane
+  excerpt. Bare queued input or the preceding command's prompt isn't enough.
+- `line_count`: otherwise start at a visible numbered primary prompt and
+  count the submitted lines, including heredoc continuation prompts.
+
+An unavailable boundary or timeout produces `divergence`, not successful
+dispatch. Nonzero exit statuses remain visible and do not fail replay.
 
 For shell-only traces with long foreground jobs, use `--sync-commands`:
 

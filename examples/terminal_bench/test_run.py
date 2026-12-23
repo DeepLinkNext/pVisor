@@ -192,6 +192,40 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(body[-1], delimiter)
             ast.parse("\n".join(body[1:-1]))
 
+    def test_final_shell_requires_evidence_before_accepting_a_full_replay(self):
+        task = run.TASKS / "76"
+        cfg, spec, calls = run.inputs(task)
+        self.assertEqual(cfg["final_shell_trials"], [cfg["trial"]])
+        cfg.update(spec, wait=0, mode="--sync-final-shell")
+        state = json.dumps([{"State": {"Status": "exited", "ExitCode": 0}}])
+        for confirmed in (False, True):
+            actual = [dict(c, terminal="") for c in calls]
+            if confirmed:
+                actual[-3].update(
+                    final_shell_check="command_echo", shell_status=1, sync_seconds=0.4
+                )
+
+            def copy_file(exe, name, remote, local):
+                if remote == "/tmp/replay.json":
+                    run.save(local, {"calls": actual})
+                else:
+                    local.write_bytes(b"file")
+
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ),
+                patch.object(run, "command", return_value=0) as command,
+                patch.object(run, "copy_file", copy_file),
+                patch.object(run.subprocess, "check_output", return_value=state),
+            ):
+                result = run.replay("rngk", "cli", "image", tmp, Path(tmp), cfg, calls)
+                args = command.call_args_list[0].args[0]
+                self.assertIn("--sync-final-shell", args)
+                self.assertNotIn("--sync-commands", args)
+                self.assertEqual(result["complete"], confirmed)
+                if confirmed:
+                    self.assertEqual(result["shell_status"], 1)
+
     def test_trial_selection_is_scoped_and_safety_skips_apply_to_run_sh(self):
         for number, args in (
             (3, ["--trial", "regex-log__YjNkvGj"]),

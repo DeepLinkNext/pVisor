@@ -243,6 +243,9 @@ def replay(backend, cli, tag, workspace, record, config, calls, *, sync_commands
     elif sync_commands or checked:
         args.append("--sync-commands")
         timeout += COMMAND_BUDGET
+    elif config.get("mode") == "--sync-final-shell":
+        args.append("--sync-final-shell")
+        timeout += 10
     result = {"backend": backend, "complete": False, "calls": 0, "files": {}, "copy_errors": {}}
     print(config["trial"], backend, "start", flush=True)
     try:
@@ -259,6 +262,17 @@ def replay(backend, cli, tag, workspace, record, config, calls, *, sync_commands
         data = json.loads((dest / "replay.json").read_bytes())
         actual = data["calls"]
         result["calls"] = len(actual)
+        if config.get("mode") == "--sync-final-shell":
+            final = next(
+                (c for c in reversed(actual) if c["function_name"] == "bash_command"), None
+            )
+            if not final or not final.get("final_shell_check"):
+                raise ValueError("missing final shell confirmation")
+            result.update(
+                final_shell_check=final["final_shell_check"],
+                shell_status=final["shell_status"],
+                sync_seconds=final["sync_seconds"],
+            )
         if sync_commands or checked or config.get("mode") == "checked-probe":
             result.update(
                 command_sync_through=data["command_sync_through"],
@@ -446,6 +460,10 @@ def main():
                 summary["round"] = os.environ["TB_ROUND"]
             if "image_trial" in config:
                 summary["mode"] = "checked-probe"
+            elif not args.compare_sync_commands and config["trial"] in config.get(
+                "final_shell_trials", []
+            ):
+                summary["mode"] = "--sync-final-shell"
             elif not args.compare_sync_commands and config["trial"] in config.get(
                 "sync_trials", []
             ):

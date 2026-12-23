@@ -1,19 +1,19 @@
 {
   "tb-multi-256adde0": {
     "batch-ipldkrf6": {
-      "status": "#293 FW 1 条恢复一致；另 1 条同步后三端一致，1 条末帧不同",
+      "status": "#293 三条差异轨迹同步后三端严格一致",
       "trials": {
-        "multi-source-data-merger__7MG37GK": "#293 FW 一致，断言通过（23.13s）",
+        "multi-source-data-merger__7MG37GK": "#293 三端严格一致，确认第 29 次断言返回",
         "multi-source-data-merger__fAZhDQV": "#293 同步后三端一致（18/18），均报同一语法错误",
-        "multi-source-data-merger__oNJpd5d": "#293 FW 仅末帧不同（99.09s）"
+        "multi-source-data-merger__oNJpd5d": "#293 三端严格一致，确认至第 145 次；9 次输入未单独确认"
       }
     },
     "batch-x8u9_6iu": {
       "status": "#293 同步后三条回显差异消失，仍有未确认输入",
       "trials": {
         "fix-git__Zv9SyGw": "#293 三端严格一致（49/49），末命令未确认",
-        "fix-git__aSftkeF": "#293 三端严格一致（50/50），4 次输入未确认",
-        "fix-git__oYhpA39": "#293 三端严格一致（47/47），5 次输入未确认"
+        "fix-git__aSftkeF": "#293 三端严格一致（50/50），已确认至第 49 次",
+        "fix-git__oYhpA39": "#293 三端严格一致（47/47），已确认至第 45 次"
       }
     },
     "batch-7xk43h4r": {
@@ -58,9 +58,9 @@
       }
     },
     "batch-gfc7q2kv": {
-      "status": "#293 FW：采集时机影响 XML 版本",
+      "status": "#293 尾同步后 XML 一致，仍有计时差异和共同脚本错误",
       "trials": {
-        "tune-mjcf__ArgctRV": "#293 FW 文件和末帧 2/3 一致，均无最终提示符；另补采 229 ms 后 XML 从 1254 B 变为 1237 B"
+        "tune-mjcf__ArgctRV": "#293 尾同步后三端 XML 均为 1237 B，均报 general 元素无效；末帧不同"
       }
     }
   }
