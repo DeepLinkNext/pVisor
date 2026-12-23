@@ -245,6 +245,12 @@ impl MessageReceiver {
         &self.queue.pollee
     }
 
+    pub(super) fn next_message_len(&self) -> usize {
+        let inner = self.queue.inner.lock();
+        let inner = inner.as_ref().unwrap();
+        inner.messages.front().map_or(0, |msg| msg.bytes.len())
+    }
+
     pub(super) fn check_io_events(&self) -> IoEvents {
         let inner = self.queue.inner.lock();
         let inner = inner.as_ref().unwrap();
