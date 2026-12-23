@@ -3,12 +3,51 @@
 use spin::Once;
 
 use crate::{
-    fs::{cgroupfs::CgroupNamespace, vfs::path::MountNamespace},
+    fs::{
+        cgroupfs::CgroupNamespace,
+        pseudofs::{NsCommonOps, NsType, StashedDentry},
+        vfs::path::MountNamespace,
+    },
     ipc::IpcNamespace,
     net::uts_ns::UtsNamespace,
     prelude::*,
-    process::{CloneFlags, Process, UserNamespace, posix_thread::PosixThread},
+    process::{
+        CloneFlags, Process, UserNamespace, credentials::capabilities::CapSet,
+        posix_thread::PosixThread,
+    },
+    security::lsm::hooks as lsm_hooks,
 };
+
+/// Time namespaces currently retain the initial zero clock offsets.
+pub(crate) struct TimeNamespace {
+    owner: Arc<UserNamespace>,
+    dentry: StashedDentry,
+}
+
+impl TimeNamespace {
+    fn new(owner: Arc<UserNamespace>) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            dentry: StashedDentry::new(),
+        })
+    }
+}
+
+impl NsCommonOps for TimeNamespace {
+    const TYPE: NsType = NsType::Time;
+
+    fn owner_user_ns(&self) -> Option<&Arc<UserNamespace>> {
+        Some(&self.owner)
+    }
+
+    fn parent(&self) -> Result<&Arc<Self>> {
+        return_errno!(Errno::EINVAL);
+    }
+
+    fn stashed_dentry(&self) -> &StashedDentry {
+        &self.dentry
+    }
+}
 
 /// A struct that acts as a per-thread proxy to give access to most namespaces.
 ///
@@ -22,6 +61,8 @@ pub(crate) struct NsProxy {
     ipc_ns: Arc<IpcNamespace>,
     mnt_ns: Arc<MountNamespace>,
     uts_ns: Arc<UtsNamespace>,
+    time_ns: Arc<TimeNamespace>,
+    time_for_children: Arc<TimeNamespace>,
 }
 
 impl NsProxy {
@@ -29,7 +70,10 @@ impl NsProxy {
     pub(in crate::process) fn get_init_singleton() -> &'static Arc<Self> {
         static INIT: Once<Arc<NsProxy>> = Once::new();
         INIT.call_once(|| {
+            let time_ns = TimeNamespace::new(UserNamespace::get_init_singleton().clone());
             Arc::new(NsProxy {
+                time_for_children: time_ns.clone(),
+                time_ns,
                 cgroup_ns: CgroupNamespace::get_init_singleton().clone(),
                 ipc_ns: IpcNamespace::get_init_singleton().clone(),
                 mnt_ns: MountNamespace::get_init_singleton().clone(),
@@ -43,10 +87,6 @@ impl NsProxy {
     /// If no namespaces need to be cloned, this method simply clones `self` and returns.
     /// Otherwise, a new `NsProxy` will be created
     /// by selectively cloning fields from the proxy and newly created namespaces.
-    //
-    // FIXME: This method is currently used by both `unshare()` and `clone()`.
-    // Once we support PID and time namespaces, their semantics diverge.
-    // We will need to refactor (or split) this method accordingly.
     pub(in crate::process) fn new_clone(
         self: &Arc<Self>,
         user_ns: &Arc<UserNamespace>,
@@ -91,9 +131,34 @@ impl NsProxy {
             builder.uts_ns(new_uts_ns);
         }
 
-        // TODO: Support other namespaces.
+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWTIME) {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                user_ns.as_ref(),
+                posix_thread,
+                CapSet::SYS_ADMIN,
+            ))?;
+            builder.time_for_children = TimeNamespace::new(user_ns.clone());
+        }
 
         Ok(Arc::new(builder.build()))
+    }
+
+    /// Fork without CLONE_VM and exec enter the pending time namespace.
+    pub(in crate::process) fn for_new_vm(&self) -> Option<Arc<Self>> {
+        if Arc::ptr_eq(&self.time_ns, &self.time_for_children) {
+            return None;
+        }
+        let mut builder = NsProxyBuilder::new(self);
+        builder.time_ns(self.time_for_children.clone());
+        Some(Arc::new(builder.build()))
+    }
+
+    pub(crate) fn time_ns(&self) -> &Arc<TimeNamespace> {
+        &self.time_ns
+    }
+
+    pub(crate) fn time_for_children(&self) -> &Arc<TimeNamespace> {
+        &self.time_for_children
     }
 
     /// Returns the associated cgroup namespace.
@@ -127,6 +192,8 @@ pub(crate) struct NsProxyBuilder<'a> {
     ipc_ns: Option<Arc<IpcNamespace>>,
     mnt_ns: Option<Arc<MountNamespace>>,
     uts_ns: Option<Arc<UtsNamespace>>,
+    time_ns: Arc<TimeNamespace>,
+    time_for_children: Arc<TimeNamespace>,
 }
 
 impl<'a> NsProxyBuilder<'a> {
@@ -138,6 +205,8 @@ impl<'a> NsProxyBuilder<'a> {
             ipc_ns: None,
             mnt_ns: None,
             uts_ns: None,
+            time_ns: old_proxy.time_ns.clone(),
+            time_for_children: old_proxy.time_for_children.clone(),
         }
     }
 
@@ -165,6 +234,12 @@ impl<'a> NsProxyBuilder<'a> {
         self
     }
 
+    /// A setns transition replaces both time namespace references.
+    pub(crate) fn time_ns(&mut self, ns: Arc<TimeNamespace>) {
+        self.time_ns = ns.clone();
+        self.time_for_children = ns;
+    }
+
     /// Builds the new `NsProxy`.
     pub(crate) fn build(self) -> NsProxy {
         let Self {
@@ -173,6 +248,8 @@ impl<'a> NsProxyBuilder<'a> {
             ipc_ns: new_ipc,
             mnt_ns: new_mnt,
             uts_ns: new_uts,
+            time_ns,
+            time_for_children,
         } = self;
 
         let new_cgroup = new_cgroup.unwrap_or_else(|| old_proxy.cgroup_ns.clone());
@@ -185,6 +262,8 @@ impl<'a> NsProxyBuilder<'a> {
             ipc_ns: new_ipc,
             mnt_ns: new_mnt,
             uts_ns: new_uts,
+            time_ns,
+            time_for_children,
         }
     }
 }
@@ -196,6 +275,7 @@ pub(crate) fn check_unsupported_ns_flags(flags: CloneFlags) -> Result<()> {
     const SUPPORTED_FLAGS: CloneFlags = CloneFlags::CLONE_NEWCGROUP
         .union(CloneFlags::CLONE_NEWIPC)
         .union(CloneFlags::CLONE_NEWNS)
+        .union(CloneFlags::CLONE_NEWTIME)
         .union(CloneFlags::CLONE_NEWUTS);
 
     let unsupported_flags =

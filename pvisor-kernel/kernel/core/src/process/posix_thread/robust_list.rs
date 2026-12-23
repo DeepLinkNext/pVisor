@@ -39,8 +39,8 @@ impl RobustListHead {
     ///
     /// The futex referred to by `list_op_pending`, if any, will be returned as
     /// the last item.
-    pub(crate) fn futexes(&self) -> FutexIter<'_> {
-        FutexIter::new(self)
+    pub(crate) fn futexes(&self, head_addr: Vaddr) -> FutexIter<'_> {
+        FutexIter::new(self, head_addr)
     }
 
     /// Return the pending futex address if exist
@@ -62,14 +62,16 @@ impl RobustListHead {
 
 pub(crate) struct FutexIter<'a> {
     robust_list: &'a RobustListHead,
+    head_addr: Vaddr,
     entry_ptr: Vaddr,
     count: isize,
 }
 
 impl<'a> FutexIter<'a> {
-    pub(crate) fn new(robust_list: &'a RobustListHead) -> Self {
+    pub(crate) fn new(robust_list: &'a RobustListHead, head_addr: Vaddr) -> Self {
         Self {
             robust_list,
+            head_addr,
             entry_ptr: robust_list.list.next,
             count: 0,
         }
@@ -97,8 +99,7 @@ impl Iterator for FutexIter<'_> {
             return None;
         }
 
-        let end_ptr = self.robust_list.list.next;
-        while self.entry_ptr != end_ptr || self.count == 0 {
+        while self.entry_ptr != self.head_addr {
             if self.count == ROBUST_LIST_LIMIT {
                 break;
             }

@@ -7,7 +7,7 @@ use crate::{
     net::socket::{Socket, util::SendFlags},
     prelude::*,
     syscall::{SyscallReturn, sendmsg::send_one_message},
-    util::net::CUserMsgHdr,
+    util::net::CMmsgHdr,
 };
 
 pub(super) fn sys_sendmmsg(
@@ -44,14 +44,6 @@ pub(super) fn sys_sendmmsg(
         Err(e) if sent_msgs == 0 => Err(e),
         _ => Ok(SyscallReturn::Return(sent_msgs as _)),
     }
-}
-
-#[padding_struct]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod)]
-struct CMmsgHdr {
-    msg_hdr: CUserMsgHdr,
-    msg_len: u32,
 }
 
 fn send_mmsg_hdrs(

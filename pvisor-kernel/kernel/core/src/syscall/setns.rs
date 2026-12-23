@@ -21,7 +21,7 @@ use crate::{
     net::uts_ns::UtsNamespace,
     prelude::*,
     process::{
-        CloneFlags, ContextSetNsAdminApi, NsProxy, NsProxyBuilder, PidFile,
+        CloneFlags, ContextSetNsAdminApi, NsProxy, NsProxyBuilder, PidFile, TimeNamespace,
         check_unsupported_ns_flags, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
     },
     security::lsm::hooks as lsm_hooks,
@@ -100,6 +100,10 @@ fn build_proxy_from_pid_file(
         set_mnt_ns(&mut builder, target_ns, ctx)?;
     }
 
+    if flags.contains(CloneFlags::CLONE_NEWTIME) {
+        set_time_ns(&mut builder, target_proxy.time_ns(), ctx)?;
+    }
+
     if flags.contains(CloneFlags::CLONE_NEWUTS) {
         let target_ns = target_proxy.uts_ns();
         set_uts_ns(&mut builder, target_ns, ctx)?;
@@ -140,6 +144,9 @@ fn build_proxy_from_ns_file(
         })?
         || try_apply_ns_from_inode::<MountNamespace>(inode_handle, flags, |ns| {
             set_mnt_ns(&mut builder, &ns, ctx)
+        })?
+        || try_apply_ns_from_inode::<TimeNamespace>(inode_handle, flags, |ns| {
+            set_time_ns(&mut builder, &ns, ctx)
         })?
         || try_apply_ns_from_inode::<UtsNamespace>(inode_handle, flags, |ns| {
             set_uts_ns(&mut builder, &ns, ctx)
@@ -215,6 +222,21 @@ fn set_mnt_ns(
 
     builder.mnt_ns(target_ns.clone());
 
+    Ok(())
+}
+
+fn set_time_ns(
+    builder: &mut NsProxyBuilder,
+    target_ns: &Arc<TimeNamespace>,
+    ctx: &Context,
+) -> Result<()> {
+    if ctx.process.tasks().lock().as_slice().len() != 1
+        || ctx.user_space().vmar().has_multiple_handles()
+    {
+        return_errno!(Errno::EUSERS);
+    }
+    check_set_ns_perms(target_ns, ctx)?;
+    builder.time_ns(target_ns.clone());
     Ok(())
 }
 

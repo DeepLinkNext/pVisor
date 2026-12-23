@@ -17,7 +17,7 @@ use ostd::{
     },
 };
 
-use super::{CurrentRuntime, SchedAttr, SchedClassRq, time::base_slice_clocks};
+use super::{CurrentRuntime, SchedAttr, SchedClassRq, time::BASE_SLICE_NS};
 use crate::thread::AsThread;
 
 pub(crate) type RealTimePriority = RangedU8<1, 99>;
@@ -39,15 +39,18 @@ impl Default for RealTimePolicy {
 }
 
 impl RealTimePolicy {
-    fn to_time_slice(self) -> u64 {
+    pub(crate) fn interval_ns(self) -> u64 {
         match self {
-            RealTimePolicy::RoundRobin { base_slice_factor } => {
-                base_slice_clocks()
-                    * base_slice_factor
-                        .map_or(DEFAULT_BASE_SLICE_FACTOR, |factor| u64::from(factor.get()))
-            }
+            RealTimePolicy::RoundRobin { base_slice_factor } => base_slice_factor
+                .map_or(100_000_000, |factor| {
+                    BASE_SLICE_NS * u64::from(factor.get())
+                }),
             RealTimePolicy::Fifo => 0,
         }
+    }
+
+    fn to_time_slice(self) -> u64 {
+        (self.interval_ns() as u128 * ostd::arch::tsc_freq() as u128 / 1_000_000_000) as u64
     }
 }
 
@@ -57,8 +60,6 @@ pub(crate) struct RealTimeAttr {
     prio: AtomicU8,
     time_slice: AtomicU64, // 0 for SCHED_FIFO; other for SCHED_RR
 }
-
-const DEFAULT_BASE_SLICE_FACTOR: u64 = 20;
 
 impl RealTimeAttr {
     pub(crate) fn new(prio: u8, policy: RealTimePolicy) -> Self {
