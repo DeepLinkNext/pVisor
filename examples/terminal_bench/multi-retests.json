@@ -90,10 +90,10 @@
       }
     },
     "batch-8hhppm1i": {
-      "status": "#293 独立复测三端完整 5/5；3 条模型字节不同，2 条均缺失，0 条通过",
+      "status": "原限时超时；延长准备后与 #293 独立复测均完整 5/5、通过 0/5",
       "trials": {
         "pytorch-model-recovery__DtBxbS6": "#293 三端 116/116，调用一致；model.pt 的 data/57、data/58 数值不同，末帧不同",
-        "pytorch-model-recovery__qhwnPXL": "#293 三端 51/51，模型 data/57、data/58 数值不同，末帧不同",
+        "pytorch-model-recovery__qhwnPXL": "原轮重试 FW 未取得模型；#293 三端 51/51，模型 data/57、data/58 数值不同",
         "pytorch-model-recovery__o6XSNEh": "#293 三端 111/111，张量数据相同，生成代码行序和序列化 ID 不同",
         "pytorch-model-recovery__ibxGKgM": "#293 三端 76/76，均停在续行，未取得模型",
         "pytorch-model-recovery__uwHBw5u": "#293 三端 78/78，均缺 torch，未取得模型"
@@ -269,10 +269,10 @@
       }
     },
     "batch-l1v7zp28": {
-      "status": "#293 已消除 FW 退出 137；RNGK 末帧停滞、文件缺失",
+      "status": "#293 已消除 FW 退出 137；修订搜索范围后三端仍有输入积压、文件缺失",
       "trials": {
         "sam-cell-seg__jAof3Dy": "原轮未确认：三端均报 SyntaxError，两个脚本均未取得",
-        "sam-cell-seg__RgSkj2T": "#293 三端 550/550，FW 脚本与 Docker 一致；RNGK 自第 203 帧起不变且缺两个脚本，三端均缺验证脚本",
+        "sam-cell-seg__RgSkj2T": "#293 三端 550/550，修订搜索范围后均停在 sleep 1800 相关回显，第 312 帧后无变化，均缺两脚本",
         "sam-cell-seg__Pn43XLb": "原轮未确认：三端均缺 verify_conversion.py，RNGK 末帧停在补丁文本",
         "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
       }
