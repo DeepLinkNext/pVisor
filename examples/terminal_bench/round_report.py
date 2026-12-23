@@ -138,8 +138,7 @@ def progress_table(plan, records, completed, passed, retests):
             state = "未完成" if totals[n] else "准备或首端未完成"
         if probe:
             state = "探针：" + state
-        if batches.get(n) in retests:
-            state = retests[batches[n]]["status"]
+        state = retests.get(batches.get(n), {}).get("status", state)
         ratio = f"{passed[n]}/{completed[n]}" if completed[n] else "—"
         record = f"`{batches[n]}`" if n in batches else "—"
         lines.append(
@@ -195,9 +194,11 @@ def render_round(root, round_id, *, multi=False):
             wait = data.get("wait", 0)
             state, files, terminal, checkpoints, pairwise = verdict(directory, config, runs)
             passed[number] += state.startswith("对照通过")
-        kind = {"--sync-commands": "同步", "checked-probe": "探针"}.get(
-            mode, "探针" if "image_trial" in data else "回放"
-        )
+        kind = {
+            "--sync-commands": "同步",
+            "--sync-final-shell": "尾同步",
+            "checked-probe": "探针",
+        }.get(mode, "探针" if "image_trial" in data else "回放")
         groups[kind].append((runs, wait, files, terminal))
         record = (
             directory.parent.name if directory.parent.name.startswith("batch-") else directory.name

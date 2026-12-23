@@ -16,6 +16,11 @@
         "fix-git__oYhpA39": "#293 三端严格一致（47/47），5 次输入未确认"
       }
     },
+    "batch-7xk43h4r": {
+      "trials": {
+        "build-pov-ray__EeZTGwE": "RNGK lscpu 缺 CPU 列表已修复（3805d8b0，1/2/3 核探针）；三端 povray 缺失未解决"
+      }
+    },
     "batch-qessfdlq": {
       "status": "离线环境缺 Git，交互分叉；三端均中断",
       "trials": {
@@ -30,6 +35,12 @@
         "custom-memory-heap-crash__zbpfBR6": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
         "custom-memory-heap-crash__iYE8R78": "#293 RNGK 文件一致，未见 FIFO 错误，末次 Valgrind 仅见回显",
         "custom-memory-heap-crash__rXtUMXp": "#293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同"
+      }
+    },
+    "batch-7ywdrraa": {
+      "status": "#293 重试构建成功，三端完整 5/5；1 条对照通过",
+      "trials": {
+        "query-optimize__C7SRaej": "#293 三端 13/13，SQLite 不支持窗口函数内 DISTINCT；另四条见批次结论"
       }
     },
     "batch-gc16jq1o": {
