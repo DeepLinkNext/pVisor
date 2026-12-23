@@ -65,7 +65,7 @@
 | 57 | `prove-plus-comm` | 5/5 | 1/5 | 15 | #293 四条同步后三端对照通过，三条保留错误告警 | `batch-b19fbzyj` |
 | 58 | `pypi-server` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-v7f1hry8` |
 | 59 | `pytorch-model-cli` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-w3llsc_o` |
-| 60 | `pytorch-model-recovery` | 0/5 | — | 0 | 准备或首端未完成 | `batch-8hhppm1i` |
+| 60 | `pytorch-model-recovery` | 0/5 | — | 0 | #293 独立复测三端完整 5/5；3 条模型字节不同，2 条均缺失，0 条通过 | `batch-8hhppm1i` |
 | 63 | `query-optimize` | 0/5 | — | 0 | #293 重试构建成功，三端完整 5/5；1 条对照通过 | `batch-7ywdrraa` |
 | 64 | `raman-fitting` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-1vfj2y_y` |
 | 65 | `regex-chess` | 5/5 | 4/5 | 15 | 完成，需排查 | `batch-l2u7zm8s` |
@@ -337,7 +337,7 @@ CLI SHA-256：`555fc614ce00175669bf1c1e5a2af9cb9d1ea58faf0166eb7b7ef8131f1cb00e`
 **#60 重新构建后：** 首次拉取用时 2,059 秒，首次构建在 900 秒超时；重试命中本地镜像，构建 840 秒、导入 Docker 61 秒。
 三端各完成 432 次调用，检查点一致。对比 `model.pt` 的 ZIP 成员，`DtBxbS6` 和 `qhwnPXL` 的
 `data/57`、`data/58` 浮点值不同，不能仅归为打包差异。`o6XSNEh` 的数据成员相同，但生成代码行序和序列化 ID 不同，仍保留字节差异。
-`ibxGKgM` 三端均停在续行提示符，`uwHBw5u` 三端均报缺 `torch`，两条均未取得模型。原轮只留下首条准备失败记录。
+`ibxGKgM` 三端均停在续行提示符，`uwHBw5u` 三端均报缺 `torch`，两条均未取得模型。以上为 #293 独立复测，主轮另以 `batch-8hhppm1i` 重试。
 
 **#63 重新构建后：** `o3sUeNr` 三端对照通过，`ar6pbTY` 文件一致但 RNGK 末帧不同；
 `Teohmbc`、`wQbesZ5` 三端均未取得 `sol.sql`，`C7SRaej` 三端 SQL 无效。原轮未生成其余四条的执行记录。

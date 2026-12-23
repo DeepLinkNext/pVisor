@@ -78,10 +78,14 @@
         "prove-plus-comm__XrXetKY": "#293 三端 59/59，末帧一致，均有错误告警"
       }
     },
-    "batch-7mvq__ml": {
-      "status": "#293 三端完整 5/5；3 条模型字节不同，2 条均缺失，0 条通过",
+    "batch-8hhppm1i": {
+      "status": "#293 独立复测三端完整 5/5；3 条模型字节不同，2 条均缺失，0 条通过",
       "trials": {
-        "pytorch-model-recovery__DtBxbS6": "#293 三端 116/116，调用一致；model.pt 的 data/57、data/58 数值不同，末帧不同"
+        "pytorch-model-recovery__DtBxbS6": "#293 三端 116/116，调用一致；model.pt 的 data/57、data/58 数值不同，末帧不同",
+        "pytorch-model-recovery__qhwnPXL": "#293 三端 51/51，模型 data/57、data/58 数值不同，末帧不同",
+        "pytorch-model-recovery__o6XSNEh": "#293 三端 111/111，张量数据相同，生成代码行序和序列化 ID 不同",
+        "pytorch-model-recovery__ibxGKgM": "#293 三端 76/76，均停在续行，未取得模型",
+        "pytorch-model-recovery__uwHBw5u": "#293 三端 78/78，均缺 torch，未取得模型"
       }
     },
     "batch-7ywdrraa": {
