@@ -16,7 +16,8 @@ use super::{
     open_handle::OpenHandles,
     wal_file::{LOCAL_INO, WalInode, WalNode},
     wal_namespace::{
-        CHUNK_BYTES, Error as NamespaceError, MAX_FILE_BYTES, Namespace, Operation, Outcome,
+        CHUNK_BYTES, Error as NamespaceError, FILE_XATTR_MAX, FileXattrs, MAX_FILE_BYTES,
+        Namespace, Operation, Outcome,
         wire::{PRIVATE_DATA_PAYLOAD_OFFSET, WRITE_PAYLOAD_OFFSET, WireError, Writer},
     },
     wal_stream::{Extents, Journal, Payload, TRANSFER, WriteReservation},
@@ -97,7 +98,42 @@ struct ReaddirHint {
     name: Vec<u8>,
 }
 
-pub(super) type DetachedInodes = SpinLock<BTreeMap<u64, (Metadata, Option<Directory>)>>;
+pub(super) type DetachedInodes = SpinLock<BTreeMap<u64, DetachedInode>>;
+
+pub(super) struct DetachedInode {
+    attrs: Metadata,
+    directory: Option<Directory>,
+    xattrs: Option<Arc<FileXattrs>>,
+}
+
+enum XattrTarget {
+    Directory(u64),
+    File(u64),
+    Detached(Option<Arc<FileXattrs>>),
+}
+
+impl XattrTarget {
+    fn entries<'a>(&'a self, view: &'a Namespace) -> &'a FileXattrs {
+        static EMPTY: FileXattrs = FileXattrs::new();
+        match self {
+            Self::Directory(dir) => view.directory_attrs(*dir),
+            Self::File(object) => view.file_xattrs(*object),
+            Self::Detached(attrs) => attrs.as_deref(),
+        }
+        .unwrap_or(&EMPTY)
+    }
+
+    fn check_name(&self, name: &[u8]) -> Result<()> {
+        let supported = match self {
+            Self::Directory(_) => Namespace::supported_directory_xattr(name),
+            Self::File(_) | Self::Detached(_) => Namespace::supported_file_xattr(name),
+        };
+        if !supported {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Directory {
@@ -760,7 +796,12 @@ impl WalStage {
         self.directories
             .get(&ino)
             .copied()
-            .or_else(|| self.detached.lock().get(&ino).and_then(|entry| entry.1))
+            .or_else(|| {
+                self.detached
+                    .lock()
+                    .get(&ino)
+                    .and_then(|entry| entry.directory)
+            })
             .ok_or_else(|| Error::new(Errno::ENOTDIR))
     }
 
@@ -779,7 +820,7 @@ impl WalStage {
         self.metadata
             .get(&ino)
             .copied()
-            .or_else(|| self.detached.lock().get(&ino).map(|entry| entry.0))
+            .or_else(|| self.detached.lock().get(&ino).map(|entry| entry.attrs))
             .ok_or_else(|| Error::new(Errno::EIO))
     }
 
@@ -787,7 +828,7 @@ impl WalStage {
         if let Some(attrs) = self.metadata.get_mut(&ino) {
             edit(attrs);
         } else {
-            edit(&mut self.detached.lock().get_mut(&ino).unwrap().0);
+            edit(&mut self.detached.lock().get_mut(&ino).unwrap().attrs);
         }
     }
 
@@ -1299,7 +1340,11 @@ impl WalStage {
         let attrs = self.metadata(ino)?;
         if !matches!(
             attrs.type_,
-            InodeType::File | InodeType::Dir | InodeType::Socket | InodeType::NamedPipe
+            InodeType::File
+                | InodeType::Dir
+                | InodeType::Socket
+                | InodeType::NamedPipe
+                | InodeType::SymLink
         ) {
             return_errno!(Errno::EOPNOTSUPP);
         }
@@ -1335,9 +1380,7 @@ impl WalStage {
         let creds = posix.credentials();
         if creds.fsuid() != attrs.uid
             || uid.is_some_and(|id| id != attrs.uid)
-            || gid.is_some_and(|id| {
-                id != attrs.gid && id != creds.fsgid() && !creds.groups().contains(&id)
-            })
+            || gid.is_some_and(|id| id != attrs.gid && !creds.in_group(id))
         {
             lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
                 UserNamespace::get_init_singleton().as_ref(),
@@ -1375,8 +1418,7 @@ impl WalStage {
             capable(CapSet::FOWNER)?;
         }
         if mode.contains(InodeMode::S_ISGID)
-            && creds.fsgid() != attrs.gid
-            && !creds.groups().contains(&attrs.gid)
+            && !creds.in_group(attrs.gid)
             && capable(CapSet::FSETID).is_err()
         {
             mode.remove(InodeMode::S_ISGID);
@@ -1510,55 +1552,59 @@ impl WalStage {
         Ok(())
     }
 
-    pub(super) fn get_dir_xattr(&self, ino: u64, name: &str, out: &mut VmWriter) -> Result<usize> {
-        if !Namespace::supported_directory_xattr(name.as_bytes()) {
-            return_errno!(Errno::EOPNOTSUPP);
+    fn xattr_target(&self, ino: u64) -> Result<XattrTarget> {
+        let attrs = self.metadata(ino)?;
+        match attrs.type_ {
+            InodeType::Dir => Ok(XattrTarget::Directory(self.directory(ino)?.id)),
+            InodeType::File if attrs.nr_hard_links == 0 => {
+                let detached = self.detached.lock();
+                Ok(XattrTarget::Detached(
+                    detached.get(&ino).ok_or(Errno::ENOENT)?.xattrs.clone(),
+                ))
+            }
+            InodeType::File if ino & LOCAL_INO != 0 => Ok(XattrTarget::File(ino & !LOCAL_INO)),
+            InodeType::File => Ok(XattrTarget::File(self.baseline_object(ino)?)),
+            _ => return_errno!(Errno::EOPNOTSUPP),
         }
-        let dir = self.directory(ino)?.id;
-        let (_, value) = self
-            .writer
-            .view()
-            .directory_xattrs(dir)
-            .find(|(key, _)| *key == name.as_bytes())
+    }
+
+    pub(super) fn get_xattr(&self, ino: u64, name: &str, out: &mut VmWriter) -> Result<usize> {
+        let target = self.xattr_target(ino)?;
+        target.check_name(name.as_bytes())?;
+        let value = target
+            .entries(self.writer.view())
+            .get(name.as_bytes())
             .ok_or(Errno::ENODATA)?;
         if out.avail() != 0 {
             if out.avail() < value.len() {
                 return_errno!(Errno::ERANGE);
             }
-            out.write_fallible(&mut VmReader::from(value))?;
+            out.write_fallible(&mut VmReader::from(value.as_slice()))?;
         }
         Ok(value.len())
     }
 
-    pub(super) fn list_dir_xattr(
-        &self,
-        ino: u64,
-        ns: crate::fs::vfs::xattr::XattrNamespace,
-        out: &mut VmWriter,
-    ) -> Result<usize> {
-        if !ns.is_user() {
+    pub(super) fn list_xattr(&self, ino: u64, out: &mut VmWriter) -> Result<usize> {
+        if self.metadata(ino)?.type_ == InodeType::SymLink {
             return Ok(0);
         }
-        let directory = self.directory(ino)?.id;
-        let view = self.writer.view();
-        let len = view
-            .directory_xattrs(directory)
-            .map(|(k, _)| k.len() + 1)
-            .sum();
+        let target = self.xattr_target(ino)?;
+        let attrs = target.entries(self.writer.view());
+        let len = attrs.keys().map(|k| k.len() + 1).sum();
         if out.avail() == 0 {
             return Ok(len);
         }
         if out.avail() < len {
             return_errno!(Errno::ERANGE);
         }
-        for (key, _) in view.directory_xattrs(directory) {
-            out.write_fallible(&mut VmReader::from(key))?;
+        for key in attrs.keys() {
+            out.write_fallible(&mut VmReader::from(key.as_slice()))?;
             out.write_fallible(&mut VmReader::from(&[0][..]))?;
         }
         Ok(len)
     }
 
-    pub(super) fn set_dir_xattr(
+    pub(super) fn set_xattr(
         &mut self,
         ino: u64,
         name: &str,
@@ -1566,15 +1612,11 @@ impl WalStage {
         flags: crate::fs::vfs::xattr::XattrSetFlags,
     ) -> Result<()> {
         use crate::fs::vfs::xattr::XattrSetFlags;
-        if !Namespace::supported_directory_xattr(name.as_bytes()) {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        let directory = self.directory(ino)?.id;
-        let exists = self
-            .writer
-            .view()
-            .directory_xattrs(directory)
-            .any(|(key, _)| key == name.as_bytes());
+        let target = self.xattr_target(ino)?;
+        target.check_name(name.as_bytes())?;
+        let exists = target
+            .entries(self.writer.view())
+            .contains_key(name.as_bytes());
         if exists && flags.contains(XattrSetFlags::CREATE_ONLY) {
             return_errno!(Errno::EEXIST);
         }
@@ -1582,7 +1624,12 @@ impl WalStage {
             return_errno!(Errno::ENODATA);
         }
         let value = if let Some(input) = input {
-            if input.remain() > 256 {
+            let limit = if matches!(target, XattrTarget::Directory(_)) {
+                256
+            } else {
+                FILE_XATTR_MAX
+            };
+            if input.remain() > limit {
                 return_errno!(Errno::E2BIG);
             }
             let mut bytes = vec![0; input.remain()];
@@ -1591,11 +1638,34 @@ impl WalStage {
         } else {
             None
         };
-        self.commit(Operation::DirectoryXattr {
-            directory,
-            name: name.as_bytes().to_vec(),
-            value,
-        })?;
+        let name = name.as_bytes().to_vec();
+        match target {
+            XattrTarget::Directory(directory) => {
+                self.commit(Operation::DirectoryXattr {
+                    directory,
+                    name,
+                    value,
+                })?;
+            }
+            XattrTarget::File(object) => {
+                self.commit(Operation::FileXattr {
+                    object,
+                    name,
+                    value,
+                })?;
+            }
+            XattrTarget::Detached(attrs) => {
+                let mut attrs = attrs.as_deref().cloned().unwrap_or_default();
+                if let Some(value) = value {
+                    attrs.insert(name, value);
+                } else {
+                    attrs.remove(&name);
+                }
+                self.detached.lock().get_mut(&ino).unwrap().xattrs = Some(Arc::new(attrs));
+            }
+        }
+        let now = RealTimeCoarseClock::get().read_time();
+        self.edit_metadata(ino, |attrs| attrs.last_meta_change_at = now);
         Ok(())
     }
 
@@ -1657,7 +1727,15 @@ impl WalStage {
                 let ino = inode.ino();
                 let attrs = self.metadata.remove(&ino).unwrap();
                 let directory = self.directories.remove(&ino);
-                self.detached.lock().insert(ino, (attrs, directory));
+                let xattrs = self.writer.take_unlinked_xattrs(object).map(Arc::new);
+                self.detached.lock().insert(
+                    ino,
+                    DetachedInode {
+                        attrs,
+                        directory,
+                        xattrs,
+                    },
+                );
                 self.objects.remove(&object);
             }
         }

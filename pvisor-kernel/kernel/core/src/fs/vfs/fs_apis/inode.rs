@@ -664,6 +664,14 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Ok(())
     }
 
+    /// Waits for outstanding writeback and optionally submits dirty data in the byte range.
+    fn sync_range(&self, range: core::ops::Range<usize>, write: bool) -> Result<()> {
+        if write {
+            self.sync(SyncMode::Data)?;
+        }
+        Ok(())
+    }
+
     /// Manipulates a range of space of the file according to the specified allocate mode,
     /// the manipulated range starts at `offset` and continues for `len` bytes.
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {

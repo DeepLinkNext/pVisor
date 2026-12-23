@@ -22,7 +22,10 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    util::{ioctl::RawIoctl, read_segments},
+    util::{
+        ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
+        read_segments,
+    },
     vm::vmar::FileMmapRequest,
 };
 
@@ -409,6 +412,15 @@ impl FileLike for InodeHandle {
             return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
         }
 
+        if let Some(cmd) = GetNumBytesToRead::try_from_raw(raw_ioctl)
+            && self.path().type_() == InodeType::File
+        {
+            // Linux returns the signed distance to EOF, even after a seek past it.
+            let remaining = self.path().size().wrapping_sub(self.offset()) as i32;
+            cmd.write(&remaining)?;
+            return Ok(0);
+        }
+
         if let Some(ref open_file) = self.open_file {
             return open_file.ioctl(self.common.path(), raw_ioctl);
         }
@@ -438,10 +450,6 @@ impl FileLike for InodeHandle {
             return_errno_with_message!(Errno::EINVAL, "the file is not opened writable");
         }
 
-        if self.status_flags().contains(StatusFlags::O_APPEND) {
-            // FIXME: It's allowed to `ftruncate` an append-only file on Linux.
-            return_errno_with_message!(Errno::EPERM, "can not resize append-only file");
-        }
         // `ftruncate` uses the descriptor's write mode and must not recheck current inode
         // permissions. See <https://man7.org/linux/man-pages/man2/truncate.2.html>.
         self.path().resize_unchecked_access(new_size)

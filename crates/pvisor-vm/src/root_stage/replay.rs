@@ -258,8 +258,15 @@ mod guest_stat {
     }
 
     pub(super) fn read_named(path: &Path, key: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+        read_bounded(path, key, &mut [0u8; 128])
+    }
+
+    pub(super) fn read_bounded(
+        path: &Path,
+        key: &std::ffi::CStr,
+        buf: &mut [u8],
+    ) -> io::Result<Option<Vec<u8>>> {
         let path = CString::new(path.as_os_str().as_bytes())?;
-        let mut buf = [0u8; 128];
         // SAFETY: both C strings and the bounded output buffer live across get.
         let n = unsafe {
             get(
@@ -312,6 +319,15 @@ mod guest_stat {
             Ok(())
         }
     }
+}
+
+fn restore_file_xattrs(view: &Namespace, object: u64, path: &Path) -> io::Result<()> {
+    if let Some(attrs) = view.file_xattrs(object) {
+        for (key, value) in attrs {
+            guest_stat::write_named(path, &std::ffi::CString::new(key.as_slice())?, value)?;
+        }
+    }
+    Ok(())
 }
 
 fn exchange(source: &Path, target: &Path) -> io::Result<()> {
@@ -445,7 +461,7 @@ impl StageTree {
 
     fn apply(&mut self, record: &Record) -> io::Result<Option<File>> {
         match record.operation() {
-            Operation::DirectoryXattr { .. } => Ok(()),
+            Operation::DirectoryXattr { .. } | Operation::FileXattr { .. } => Ok(()),
             Operation::Exchange {
                 from_directory,
                 from,
@@ -517,6 +533,9 @@ impl StageTree {
                 target,
                 owner,
             } => {
+                let Outcome::Created(object) = record.result() else {
+                    return Err(invalid("missing symlink object"));
+                };
                 let path = self.path(*directory, name);
                 std::os::unix::fs::symlink(target, &path)?;
                 #[cfg(target_os = "linux")]
@@ -528,6 +547,7 @@ impl StageTree {
                 )?;
                 #[cfg(target_os = "macos")]
                 guest_stat::write(&path, format!("{}:{}:0777", owner.0, owner.1).as_bytes())?;
+                self.add_name(object, *directory, name);
                 Ok(())
             }
             Operation::Link {
