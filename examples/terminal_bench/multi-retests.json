@@ -28,12 +28,16 @@
     },
     "batch-7xk43h4r": {
       "trials": {
-        "build-pov-ray__EeZTGwE": "RNGK lscpu 缺 CPU 列表已修复（3805d8b0，1/2/3 核探针）；三端 povray 缺失未解决"
+        "build-pov-ray__EeZTGwE": "RNGK lscpu 缺 CPU 列表已修复（3805d8b0，1/2/3 核探针）；三端 povray 缺失未解决",
+        "build-pov-ray__5EYC4qg": "原轮未确认：povray 路径不存在",
+        "build-pov-ray__PLcWTGm": "原轮未确认：缺少源码归档",
+        "build-pov-ray__b3hhJtp": "原轮未确认：缺少对比图"
       }
     },
     "batch-qessfdlq": {
       "status": "离线环境缺 Git，交互分叉；三端均中断",
       "trials": {
+        "compile-compcert__7fR3a5t": "原轮未确认：未取得 ccomp，Docker 报 opam 未找到",
         "compile-compcert__KzQggf6": "三端均 197/316：原密码提示未出现，Ctrl-D 关闭外层 Shell；#293 片段复现"
       }
     },
@@ -71,6 +75,167 @@
       "status": "#293 尾同步后 XML 一致，仍有计时差异和共同脚本错误",
       "trials": {
         "tune-mjcf__ArgctRV": "#293 尾同步后三端 XML 均为 1237 B，均报 general 元素无效；末帧不同"
+      }
+    },
+    "batch-52lhhbeu": {
+      "trials": {
+        "regex-log__JBpvgVW": "原轮未确认：正则测试报语法错误"
+      }
+    },
+    "batch-mjhxd1rj": {
+      "trials": {
+        "large-scale-text-editing__bmxE7RY": "原轮未确认：未确认 Vim 已退出"
+      }
+    },
+    "batch-s0x9fa4p": {
+      "trials": {
+        "adaptive-rejection-sampler__EMX8c79": "原轮未确认：两个样本文件均缺失",
+        "adaptive-rejection-sampler__KMuuWe7": "原轮未确认：终端停在续行提示符，三个文件均缺失",
+        "adaptive-rejection-sampler__WrfZcAs": "原轮未确认：无法打开指数分布样本文件",
+        "adaptive-rejection-sampler__iZ5Vv5F": "原轮未确认：未找到正态分布样本文件",
+        "adaptive-rejection-sampler__okfLA8R": "原轮未确认：未见最终完成确认"
+      }
+    },
+    "batch-bh2d8fqo": {
+      "trials": {
+        "bn-fit-modify__VidtAsZ": "原轮未确认：干预 DAG 无效，样本缺失",
+        "bn-fit-modify__Yp523oU": "原轮未确认：干预 DAG 和样本均不满足契约",
+        "bn-fit-modify__Ywzx39g": "原轮未确认：缺少 pandas",
+        "bn-fit-modify__phbaZnW": "原轮未确认：报语法错误",
+        "bn-fit-modify__xqDLphJ": "原轮未确认：缺少 pgmpy"
+      }
+    },
+    "batch-beksak2k": {
+      "trials": {
+        "build-pmars__4WxGLrz": "原轮未确认：AB_Value 未声明",
+        "build-pmars__BggmSva": "原轮未确认：包源下载未完成",
+        "build-pmars__V6D7kE5": "原轮未确认：下载进度停在 0%",
+        "build-pmars__eSXYAnt": "原轮未确认：下载进度停在 0%",
+        "build-pmars__uGttJgF": "原轮未确认：缺少 X11/Xlib.h"
+      }
+    },
+    "batch-uiqfqx2l": {
+      "trials": {
+        "chess-best-move__E64nVAX": "原轮未确认：Board 没有 pins 属性",
+        "chess-best-move__cfdMqgX": "原轮未确认：缺少 git",
+        "chess-best-move__p3EvZjp": "原轮未确认：缺少 pytesseract",
+        "chess-best-move__xKYKrfo": "原轮未确认：终端停在续行提示符",
+        "chess-best-move__yi4o33U": "原轮未确认：move.txt 为空"
+      }
+    },
+    "batch-bo1h1bfe": {
+      "trials": {
+        "cobol-modernization__2wWcBPV": "原轮未确认：cobc 参数冲突"
+      }
+    },
+    "batch-opguuq89": {
+      "trials": {
+        "constraints-scheduling__nKg7Kmp": "原轮未确认：echo 输出不能证明日历已生成"
+      }
+    },
+    "batch-kbf61anh": {
+      "trials": {
+        "count-dataset-tokens__4uwDRWf": "原轮未确认：缺少 ps 和 pgrep",
+        "count-dataset-tokens__5MkqJLX": "原轮未确认：Python 代码被 shell 解析",
+        "count-dataset-tokens__GdZ6iJr": "原轮未确认：缺少 datasets",
+        "count-dataset-tokens__ZAPGjHm": "原轮未确认：报 FileNotFoundError",
+        "count-dataset-tokens__kx5mYHz": "原轮未确认：缺少 huggingface_hub"
+      }
+    },
+    "batch-jop_vpms": {
+      "trials": {
+        "financial-document-processor__P2kwf22": "原轮未确认：未取得汇总结果",
+        "financial-document-processor__jQMQPyf": "原轮未确认：CSV 无效"
+      }
+    },
+    "batch-2ph8qf7q": {
+      "trials": {
+        "path-tracing__95RFSgi": "原轮未确认：fit.c 编译失败",
+        "path-tracing__XLbur25": "原轮未确认：缺少 numpy"
+      }
+    },
+    "batch-grq1e4lk": {
+      "trials": {
+        "path-tracing-reverse__69yBSPq": "原轮未确认：反汇编后未见源文件",
+        "path-tracing-reverse__rrmnoLd": "原轮未确认：反汇编后未见源文件"
+      }
+    },
+    "batch-g93awflr": {
+      "trials": {
+        "polyglot-rust-c__6MkLTVX": "原轮未确认：缺少 wget",
+        "polyglot-rust-c__B4X4cV4": "原轮未确认：缺少 curl"
+      }
+    },
+    "batch-v7f1hry8": {
+      "trials": {
+        "pypi-server__EtSpRs5": "原轮未确认：未安装 vectorops"
+      }
+    },
+    "batch-w3llsc_o": {
+      "trials": {
+        "pytorch-model-cli__8AqvRxt": "原轮未确认：未见 CLI 和预测结果",
+        "pytorch-model-cli__HYqb8wA": "原轮未确认：未见 CLI 和预测结果",
+        "pytorch-model-cli__NPSGqAA": "原轮未确认：缺少 numpy",
+        "pytorch-model-cli__NaJoJqs": "原轮未确认：缺少 g++"
+      }
+    },
+    "batch-1vfj2y_y": {
+      "trials": {
+        "raman-fitting__9TTvtWE": "原轮未确认：报语法错误",
+        "raman-fitting__UZ2H9qt": "原轮未确认：缺少 numpy",
+        "raman-fitting__Y7Y9t87": "原轮未确认：报 FileNotFoundError",
+        "raman-fitting__hVpQezp": "原轮未确认：缺少 numpy",
+        "raman-fitting__svpiDeu": "原轮未确认：未见结果生成"
+      }
+    },
+    "batch-l2u7zm8s": {
+      "trials": {
+        "regex-chess__8pk4XPB": "原轮未确认：缺少 except 或 finally 子句"
+      }
+    },
+    "batch-z4r2mzbe": {
+      "trials": {
+        "rstan-to-pystan__6VcRPBL": "原轮未确认：终端停在续行提示符"
+      }
+    },
+    "batch-l1v7zp28": {
+      "trials": {
+        "sam-cell-seg__Fhdup8t": "原轮未确认：未确认脚本已写完"
+      }
+    },
+    "batch-0dug_eb7": {
+      "trials": {
+        "schemelike-metacircular-eval__oVs2vvh": "原轮未确认：heredoc 输入仍在排队"
+      }
+    },
+    "batch-h0elpwf8": {
+      "trials": {
+        "sqlite-with-gcov__JpdmNRA": "原轮未确认：echo 输出不能证明安装已完成",
+        "sqlite-with-gcov__LRkXF6Q": "原轮未确认：采集器拒绝非普通文件，未找到 sqlite3 命令",
+        "sqlite-with-gcov__czoPU67": "原轮未确认：echo 输出不能证明安装已完成",
+        "sqlite-with-gcov__fTqRoAb": "原轮未确认：采集器拒绝非普通文件，未找到 sqlite3 命令",
+        "sqlite-with-gcov__pKbqxTk": "原轮未确认：仍在等待 make 完成"
+      }
+    },
+    "batch-zoa3cayb": {
+      "trials": {
+        "torch-pipeline-parallelism__fDXuKKt": "原轮未确认：未确认脚本已写完"
+      }
+    },
+    "batch-1zihh_va": {
+      "trials": {
+        "video-processing__UCSeF7j": "原轮未确认：代码输入未完成，DNS 解析失败",
+        "video-processing__XBuia2w": "原轮未确认：未找到 output.toml",
+        "video-processing__sP9otFt": "原轮未确认：未见输出生成",
+        "video-processing__xVToyYh": "原轮未确认：heredoc 输入未完成"
+      }
+    },
+    "batch-47p0uue1": {
+      "trials": {
+        "write-compressor__LQRQdbx": "原轮未确认：Docker 触发栈保护并终止，FW 和 RNGK 均报段错误",
+        "write-compressor__MePw3ds": "原轮未确认：integers.c 编译报错",
+        "write-compressor__W8QMRwP": "原轮未确认：decomp 后的输入仍在排队",
+        "write-compressor__ju8VbLW": "原轮未确认：search.c 编译报错"
       }
     }
   }
