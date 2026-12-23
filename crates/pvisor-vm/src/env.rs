@@ -112,8 +112,18 @@ pub(crate) mod fs {
             if !self.native() || (snapshot && vcpus != Some(1)) {
                 self.queue_handoff = QueueHandoff::Off;
             }
-            if snapshot && self.native() {
-                self.cache = CachePolicy::NativeSnapshot;
+            if snapshot {
+                match &mut self.cache {
+                    CachePolicy::Firmware {
+                        logical_directory,
+                        logical_data,
+                        ..
+                    } => {
+                        *logical_directory = false;
+                        *logical_data = false;
+                    }
+                    _ => self.cache = CachePolicy::NativeSnapshot,
+                }
             }
             self
         }
@@ -161,7 +171,7 @@ pub(crate) mod fs {
                     logical_data: boolean(
                         get(LOGICAL_DATA_CACHE).as_deref(),
                         LOGICAL_DATA_CACHE,
-                        false,
+                        true,
                     )?,
                     directory_names: directory_names_cache_enabled(
                         get(DIRECTORY_NAMES_CACHE).as_deref(),
@@ -285,7 +295,7 @@ pub(crate) mod fs {
     boolean_parser!(
         logical_directory_cache_enabled,
         LOGICAL_DIRECTORY_CACHE,
-        false
+        true
     );
     boolean_parser!(
         shared_open_qualification_enabled,

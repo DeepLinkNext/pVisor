@@ -1,6 +1,7 @@
 {
   "number": 9,
   "trial": "fix-git__Cfsbvzb",
+  "sync_trials": ["fix-git__Zv9SyGw", "fix-git__aSftkeF", "fix-git__oYhpA39"],
   "checked_replay": {
     "fix-git__Cfsbvzb": ["/tmp/merge.txt"]
   },

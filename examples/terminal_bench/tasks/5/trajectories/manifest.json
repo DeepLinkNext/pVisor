@@ -1,7 +1,8 @@
 {
   "sqlite-db-truncate__Z334hMe": {
     "source_sha256": "04ae57400c473c5acb12a0af8c797353fad47760750f452967a5058784b0d16c",
-    "sha256": "9dcc47d399c60e4b2c8ec230bd7c0ce3ab96ea1cdb86d7080b534f6b1822f76c",
+    "original_snapshot_sha256": "9dcc47d399c60e4b2c8ec230bd7c0ce3ab96ea1cdb86d7080b534f6b1822f76c",
+    "sha256": "001d4d22916b11e06cb5cc568c4744a9c9eba5c9c8e896712485db350ee89fe6",
     "calls": 44
   },
   "sqlite-db-truncate__cWEvrdG": {

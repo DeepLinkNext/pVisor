@@ -209,7 +209,7 @@
           "tool_call_id": "call_4_5",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "echo \"Now we have two separate files. We cannot produce a true polyglot.\"",
+            "keystrokes": "echo \"Now we have two separate files. We cannot produce a true polyglot.\"\n",
             "duration": 0.1
           }
         },

@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "tasks"
 REPORT = ROOT.parent / "terminal-bench-single.md"
+MULTI_REPORT = ROOT.parent / "terminal-bench-multi.md"
 START = "<!-- default-replay:start -->"
 END = "<!-- default-replay:end -->"
 ARMS = ("docker", "linux-fw", "rngk")
@@ -20,7 +21,11 @@ def latest(task):
     )
     for path in attempts:
         data = json.loads(path.read_text())
-        if not data.get("round") and data.get("selection", "all") == "all":
+        if (
+            not data.get("round")
+            and data.get("selection", "all") == "all"
+            and data.get("mode") != "solution"
+        ):
             return data
     return None
 
@@ -132,8 +137,8 @@ def render(records):
             lines.append(f"| {label} | {value:.3f} | {relative} | {value - wait:.3f} |")
         lines.append("")
     lines += [
-        "按原始等待回放，不额外同步提示符。耗时含启动与等待，不含镜像准备和产物提取。"
-        "完整仅表示回放器完成调用，不代表命令全部执行或上游验收通过。仅汇总同轮三端完整的原题，不含独立探针。",
+        "保留原始等待，部分轨迹额外同步提示符。耗时含启动与等待，不含镜像准备和产物提取。"
+        "完整仅表示回放器完成调用，不代表命令全部执行或解题正确。仅汇总同轮三端完整的原题，不含独立探针。",
         "",
         "下表各端为秒数（已记录调用/预期调用）。文件与末帧按 Linux FW / RNGK 对 Docker 分列。"
         "“均未取得”包含文件不存在或复制失败，不代表文件一致。“待完成”包括正在运行或中断的尝试。",
@@ -147,7 +152,7 @@ def render(records):
     return "\n".join(lines)
 
 
-def update(report=REPORT, root=ROOT, *, round_id=None):
+def update(report=REPORT, root=ROOT, *, round_id=None, multi=False):
     (root / ".work").mkdir(exist_ok=True)
     with (root / ".work/report.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -164,7 +169,7 @@ def update(report=REPORT, root=ROOT, *, round_id=None):
         if round_id:
             from round_report import render_round
 
-            section = render_round(root, round_id)
+            section = render_round(root, round_id, multi=multi)
         else:
             records = [
                 (d["number"], d["trial"].partition("__")[0], d)
@@ -192,16 +197,18 @@ def update(report=REPORT, root=ROOT, *, round_id=None):
         print(section.splitlines()[2], flush=True)
 
 
-def watch_results(round_id=None):
+def watch_results(round_id=None, *, multi=False):
     # Watch only the task, run list and run directories, never the unpacked rootfs.
     from watchfiles import watch
 
+    report = MULTI_REPORT if multi else REPORT
     while True:
         paths = {f.parent for f in ROOT.glob("*/task.json")}
         paths.update(ROOT.glob("*/.work"))
-        for prefix in ("run-", "solution-", "sync-"):
-            paths.update(ROOT.glob(f"*/.work/{prefix}*"))
-        update(round_id=round_id)
+        paths.update(ROOT.glob("*/.work/run-*"))
+        if multi:
+            paths.update(p.parent for p in ROOT.glob("*/.work/batch-*/*/summary.json"))
+        update(report, round_id=round_id, multi=multi)
         for changes in watch(
             *paths, recursive=False, watch_filter=None, yield_on_timeout=True, rust_timeout=60000
         ):
@@ -209,32 +216,33 @@ def watch_results(round_id=None):
             if (
                 not changes
                 or ".work" in names
-                or any(n.startswith(("run-", "solution-", "sync-")) for n in names)
+                or any(n.startswith(("run-", "batch-")) for n in names)
             ):
                 break
             if "summary.json" in names:
-                update(round_id=round_id)
+                update(report, round_id=round_id, multi=multi)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--update", action="store_true", help="refresh terminal-bench-single.md")
+    mode.add_argument("--update", action="store_true", help="refresh the selected Markdown report")
     mode.add_argument(
         "--watch", action="store_true", help="refresh as results arrive (needs watchfiles)"
     )
     parser.add_argument("--round", help="select the TB_ROUND shown in the report")
+    parser.add_argument("--multi", action="store_true", help="report multi-trajectory batches")
     args = parser.parse_args()
-    if args.round and not (args.watch or args.update):
-        parser.error("--round requires --watch or --update")
+    if (args.round or args.multi) and not (args.watch or args.update):
+        parser.error("--round and --multi require --watch or --update")
     if args.watch or args.update:
         args.round = args.round or os.getenv("TB_ROUND")
         if not args.round:
             parser.error("select the report round with --round or TB_ROUND")
     if args.watch:
-        watch_results(args.round)
+        watch_results(args.round, multi=args.multi)
     if args.update:
-        update(round_id=args.round)
+        update(MULTI_REPORT if args.multi else REPORT, round_id=args.round, multi=args.multi)
         raise SystemExit
     print("| # | Task | Docker s | Linux FW s | RNGK s | FW / RNGK vs Docker |")
     print("|---:|---|---:|---:|---:|---|")

@@ -573,8 +573,9 @@ impl Drop for RequestPool {
 
 #[cfg(test)]
 #[rstest::rstest]
-#[case::default(None, None, false)]
-#[case::disabled(Some("0"), None, false)]
+#[case::default(None, None, true)]
+#[case::physical_disabled(Some("0"), None, true)]
+#[case::disabled(None, Some("0"), false)]
 #[case::physical(Some("1"), Some("0"), false)]
 #[case::logical(Some("0"), Some("1"), true)]
 fn firmware_logical_data_control(
@@ -622,9 +623,9 @@ fn prepared_copy_up_setting_defaults_off_and_is_strict() {
 
 #[cfg(test)]
 #[test]
-fn logical_directory_cache_setting_defaults_off_and_is_strict() {
+fn logical_directory_cache_setting_defaults_on_and_is_strict() {
     use std::ffi::OsStr;
-    assert!(!logical_directory_cache_enabled(None).unwrap());
+    assert!(logical_directory_cache_enabled(None).unwrap());
     assert!(!logical_directory_cache_enabled(Some(OsStr::new("0"))).unwrap());
     assert!(logical_directory_cache_enabled(Some(OsStr::new("1"))).unwrap());
     assert!(logical_directory_cache_enabled(Some(OsStr::new("true"))).is_err());
@@ -1137,9 +1138,9 @@ mod tests {
             env::CachePolicy::Firmware {
                 root_data: true,
                 physical_data: false,
-                logical_data: false,
+                logical_data: true,
                 directory_names: false,
-                logical_directory: false,
+                logical_directory: true,
                 readonly_flush: false,
             }
         ));

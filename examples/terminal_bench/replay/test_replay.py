@@ -11,7 +11,146 @@ from unittest.mock import patch
 import replay
 
 
+def trajectory(turns, duration=0.01):
+    steps = []
+    for index, (keys, prompt) in enumerate(turns, 1):
+        call = {
+            "tool_call_id": str(index),
+            "function_name": "bash_command" if keys is not None else "mark_task_complete",
+            "arguments": {"keystrokes": keys, "duration": duration} if keys is not None else {},
+        }
+        steps.append(
+            {
+                "source": "agent",
+                "step_id": index,
+                "tool_calls": [call],
+                "observation": {"results": [{"content": prompt}]},
+            }
+        )
+    return {"schema_version": "ATIF-v1.6", "agent": {"name": "terminus-2"}, "steps": steps}
+
+
+class FinalShellTests(unittest.TestCase):
+    def run_trace(self, batches, captures, *, mode=True, mismatch=False):
+        argv = ["replay.py", "--calls-only"]
+        initial = "pvisor-replay[1:0:1]>" if mode else "pvisor-replay>"
+        if mode:
+            argv.append("--sync-final-shell")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("sys.argv", argv),
+            patch.object(replay, "tmux"),
+            patch.object(replay, "pane_dead", return_value=False),
+            patch.object(replay, "capture", side_effect=[initial, *captures]),
+            patch.object(replay, "send_keys") as send,
+            patch.object(replay.time, "sleep") as sleep,
+        ):
+            argv.extend(["--workspace", tmp])
+            Path(tmp, "trajectory.json").write_text(json.dumps(trajectory(batches, 0.1)))
+            if mismatch:
+                with self.assertRaises(replay.PromptMismatch):
+                    replay.main()
+            else:
+                replay.main()
+            self.assertEqual(
+                [c.args[0] for c in send.call_args_list],
+                [keys for keys, _ in batches if keys is not None],
+            )
+            result = json.loads(Path(tmp, "replay.json").read_text())
+            return result, [c.args[0] for c in sleep.call_args_list]
+
+    def test_final_heredoc_waits_past_old_prompt_and_delimiter(self):
+        result, delays = self.run_trace(
+            [("cat > file << 'EOF'\nbody\nEOF\n", "root@guest:/#")],
+            ["pvisor-replay[1:0:1]>", "pvisor-replay-more[3]> EOF", "pvisor-replay[2:0:4]>"],
+        )
+        self.assertEqual(delays, [0.1, 0.05, 0.1])
+        self.assertEqual(result["calls"][0]["final_shell_check"], "line_count")
+        self.assertEqual(result["calls"][0]["shell_status"], 0)
+
+    def test_queued_command_must_return_before_confirmation(self):
+        pending = "pvisor-replay[1:0:1]> sleep 1\ncat result"
+        done = "pvisor-replay[2:0:2]> cat result\nerror\npvisor-replay[3:1:3]>"
+        result, delays = self.run_trace(
+            [
+                ("sleep 1\n", "root@guest:/#"),
+                ("cat result\n", "root@guest:/#"),
+                (None, ""),
+                (None, "root@guest:/#"),
+            ],
+            [pending, pending + "\npvisor-replay[2:0:2]>", done, done, done],
+        )
+        self.assertEqual(delays, [0.1, 0.1, 0.05])
+        first, last, request, confirmation = result["calls"]
+        self.assertNotIn("sync_seconds", first)
+        self.assertEqual(last["final_shell_check"], "command_echo")
+        self.assertEqual(last["shell_status"], 1)
+        self.assertEqual(last["terminal"], done)
+        self.assertEqual(request["outcome"], "confirmation_requested")
+        self.assertEqual(confirmation["outcome"], "completed")
+
+    def test_no_shell_inference_from_confirmation_or_vim(self):
+        for keys, prompt in [(":w\n", "-- INSERT --"), ("vim", "root@guest:/#"), ("", "")]:
+            with self.subTest(keys=keys), self.assertRaises(ValueError):
+                self.run_trace([(keys, prompt), (None, "root@guest:/#")], [])
+
+    def test_default_replay_keeps_dispatch_timing(self):
+        result, delays = self.run_trace([("vim\n", "root@guest:/#")], ["busy"], mode=False)
+        self.assertEqual(delays, [0.1])
+        self.assertNotIn("sync_seconds", result["calls"][0])
+
+    def test_old_echo_in_scrollback_is_not_a_fresh_shell(self):
+        old = "pvisor-replay[1:0:1]> cat result\npvisor-replay[2:0:2]>"
+        with (
+            patch.object(replay, "capture", return_value="new output\n" + old),
+            patch.object(replay, "pane_dead", return_value=False),
+            self.assertRaises(replay.PromptMismatch),
+        ):
+            replay.await_state("shell", old, 0, echo="cat result")
+
+    def test_repeated_input_without_a_live_boundary_reports_divergence(self):
+        result, delays = self.run_trace(
+            [("echo same\n", "busy"), ("echo same\n", "root@guest:/#")],
+            ["busy"],
+            mismatch=True,
+        )
+        self.assertEqual(delays, [0.1, 0.1])
+        self.assertEqual(result["divergence"]["tool_call_id"], "2")
+        self.assertEqual(result["divergence"]["terminal"], "busy")
+
+    def test_outer_shell_cannot_complete_inner_heredoc(self):
+        result, _ = self.run_trace(
+            [("cat <<END\nEND\n", "root@guest:/#")],
+            ["pvisor-outer[1:0:1]>"],
+            mismatch=True,
+        )
+        self.assertEqual(result["divergence"]["terminal"], "pvisor-outer[1:0:1]>")
+
+
 class PromptTests(unittest.TestCase):
+    def test_completion_observation_belongs_to_last_input(self):
+        command = {"tool_call_id": "cmd", "function_name": "bash_command"}
+        mark = {"tool_call_id": "done", "function_name": "mark_task_complete"}
+        shell = {"results": [{"content": "root@guest:/#"}]}
+        first = {"tool_calls": [command]}
+        last = {"tool_calls": [mark]}
+        trajectory = {"steps": [first, last]}
+        self.assertEqual(replay.sync_turns(trajectory), {})
+        last["observation"] = shell
+        self.assertEqual(replay.sync_turns(trajectory), {})
+        self.assertEqual(replay.sync_turns(trajectory, include_confirmation=True), {"cmd": "shell"})
+        first["observation"] = {"results": [{"content": "Password:"}]}
+        self.assertEqual(
+            replay.sync_turns(trajectory, include_confirmation=True), {"cmd": "password"}
+        )
+        self.assertEqual(
+            replay.sync_turns(
+                {"steps": [{"tool_calls": [command, mark], "observation": shell}]},
+                include_confirmation=True,
+            ),
+            {"cmd": "shell"},
+        )
+
     def test_recorded_environment_prompt_must_end_the_turn(self):
         for text, expected in [
             ("output\n(.venv) root@modal:/app# \n", "shell"),
@@ -122,23 +261,7 @@ class PromptTests(unittest.TestCase):
 class GuestTests(unittest.TestCase):
     def replay_turns(self, turns, mode="--sync-prompts"):
         with tempfile.TemporaryDirectory() as tmp:
-            steps = [
-                {
-                    "source": "agent",
-                    "step_id": index,
-                    "tool_calls": [
-                        {
-                            "tool_call_id": str(index),
-                            "function_name": "bash_command",
-                            "arguments": {"keystrokes": keys, "duration": 0.01},
-                        }
-                    ],
-                    "observation": {"results": [{"content": prompt}]},
-                }
-                for index, (keys, prompt) in enumerate(turns, 1)
-            ]
-            trace = {"schema_version": "ATIF-v1.6", "agent": {"name": "terminus-2"}, "steps": steps}
-            Path(tmp, "trajectory.json").write_text(json.dumps(trace))
+            Path(tmp, "trajectory.json").write_text(json.dumps(trajectory(turns)))
             run = subprocess.run(
                 [
                     "/bin/bash",
@@ -162,6 +285,21 @@ class GuestTests(unittest.TestCase):
                 self.assertEqual(run.returncode == 0, status == 0)
                 self.assertEqual(result["calls"][0]["shell_status"], status)
 
+    def test_final_shell_waits_for_queued_input_only(self):
+        run, result = self.replay_turns(
+            [
+                ("sleep 0.3\n", "root@guest:/#"),
+                ("echo finished\n", "root@guest:/#"),
+                (None, ""),
+                (None, ""),
+            ],
+            "--sync-final-shell",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("sync_seconds", result["calls"][0])
+        self.assertIn("\nfinished\n", result["calls"][1]["terminal"])
+        self.assertEqual(result["calls"][-1]["outcome"], "completed")
+
     def test_cleanup_targets_python_worker_not_controller(self):
         run, result = self.replay_turns(
             [
@@ -180,6 +318,19 @@ class GuestTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("\nworker_status=143\n", result["calls"][1]["terminal"])
         self.assertIn("\nresumed\n", result["calls"][2]["terminal"])
+
+    def test_cleanup_by_process_name_keeps_controller_alive(self):
+        run, result = self.replay_turns(
+            [
+                ("python3 -c 'import time; time.sleep(30)' & worker=$!\n", "root@guest:/#"),
+                ('pkill -9 -P "$$" python || true\n', "root@guest:/#"),
+                ("pgrep -x pvisor-replay && echo controller_named\n", "root@guest:/#"),
+                ('wait "$worker"; echo worker_status=$?\n', "root@guest:/#"),
+            ]
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("\ncontroller_named\n", result["calls"][-1]["terminal"])
+        self.assertIn("\nworker_status=137\n", result["calls"][-1]["terminal"])
 
     def test_command_mode_waits_when_recording_ends_busy(self):
         run, result = self.replay_turns(

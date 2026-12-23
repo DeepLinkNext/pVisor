@@ -20,9 +20,7 @@ case "${task##*/}" in
 esac
 
 mode=()
-if [[ -f "$task/solution.sh" ]]; then
-    mode=(--solution)
-elif [[ -f "$task/probe.json" ]]; then
+if [[ -f "$task/probe.json" ]]; then
     mode=(--check-probe)
 fi
 exec python3 -Bu "$task/../../run.py" "$task" "$backend" "${mode[@]}"

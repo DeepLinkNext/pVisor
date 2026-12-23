@@ -15,7 +15,7 @@ SHARD_COUNT = 10
 # Balance the recorded waits across the ten hosted runner slots.
 SHARD_SEED = "130"
 PILOT = {"regex-log__3u3r6Mx", "cancel-async-tasks__ausW9LF", "multi-source-data-merger__7MG37GK"}
-GRADED_TRIAL = "regex-log__YjNkvGj"
+SMOKE_TRIAL = "regex-log__YjNkvGj"
 
 
 def inventory():
@@ -59,7 +59,7 @@ def inventory():
         or set(r["shard"] for r in rows.values()) != set(range(SHARD_COUNT))
     ):
         raise ValueError("Expected 445 distinct trials across 89 tasks and ten nonempty shards")
-    if not (PILOT | {GRADED_TRIAL}).issubset(rows):
+    if not (PILOT | {SMOKE_TRIAL}).issubset(rows):
         raise ValueError("Required reference trials are missing")
     return rows
 
@@ -113,7 +113,7 @@ def main():
                 row["image"],
                 row["cpus"],
                 row["memory"],
-                "grade" if trial == GRADED_TRIAL else "calls-only",
+                "smoke" if trial == SMOKE_TRIAL else "calls-only",
                 *(["--sync-prompts"] if args.sync_prompts else []),
                 *(["--sync-commands"] if args.sync_commands else []),
                 *(["--prepare-tools"] if args.prepare_tools else []),

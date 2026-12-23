@@ -333,6 +333,16 @@ fn check_keep_cache_copy_up() {
 
 fn check_smp(cpus: usize) {
     assert!((1..=64).contains(&cpus));
+    let cpu_list = if cpus == 1 {
+        "0\n".to_owned()
+    } else {
+        format!("0-{}\n", cpus - 1)
+    };
+    for name in ["possible", "present", "online"] {
+        let path = format!("/sys/devices/system/cpu/{name}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), cpu_list, "{path}");
+    }
+
     let expected = u64::MAX >> (64 - cpus);
     let mut affinity = [0u64; 16];
     assert_eq!(

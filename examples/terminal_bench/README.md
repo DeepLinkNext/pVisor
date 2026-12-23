@@ -1,9 +1,11 @@
 # Terminal-Bench 三端复验
 
-[三端报告](terminal-bench-single.md) · [按题号测试与验证](tasks/) · [轨迹回放](replay/)
+[单轨迹报告](terminal-bench-single.md) · [多轨迹报告](terminal-bench-multi.md) · [按题号测试与验证](tasks/) · [轨迹回放](replay/)
 
-每题只有一个目录 `tasks/<题号>/`，包含配置、轨迹、解法和测试入口。
-日常复测用 `test.sh`，它会选择该题的回放、独立验收或探针。用 `verify.sh` 检查已有结果。
+每题只有一个目录 `tasks/<题号>/`，包含配置、轨迹和测试入口。
+日常复测用 `test.sh` 回放默认轨迹，#13 仅运行本地探针。`verify.sh` 分别对比 Linux FW、RNGK
+与 Docker 的产物、末帧和调用状态。编号题不运行独立解法或官方评分，不向容器提供参考答案。
+历史报告保留原统计口径。`replay/` 上游语料 nightly 同样不评分，保留冒烟轨迹的完成确认和输出检查。
 
 在 Linux x86-64/KVM 上使用 Python 3.11+、Bash、GNU `timeout`、Docker
 和 `skopeo`。从仓库根目录开始：
@@ -32,7 +34,7 @@ python3 -B status.py
   轨迹 SHA-256 来自 [cohort.txt](replay/cohort.txt)。
   `prepare.sh` 只准备并检查默认输入；`prepare.sh --all-trajectories` 准备本题全部轨迹。
   [按题号保存的快照](tasks/README.md#本地题面与轨迹)位于 `tasks/<题号>/trajectories/<trial>/replay.json`。
-  轨迹和验收文件仅从仓库读取，缺失或校验失败不会自动下载。
+  轨迹及辅助输入仅从仓库读取，缺失或校验失败不会自动下载。
   `summary.json` 的 `source_sha256` 是原始记录摘要，`sha256` 是本地回放快照摘要。
 - 运行前审阅输入。准备阶段需要网络；`tools.Dockerfile` 补齐回放工具，部分题目
   还会执行本题的 `prepare.Dockerfile`。不在镜像构建上下文中放入轨迹。
@@ -52,12 +54,21 @@ python3 -B status.py
 刷新本目录的 `terminal-bench-single.md`。仅统计指定轮次每题最近一次三端尝试，
 不使用未标记或其他轮次的记录。`--watch` 可替代 `--update` 持续监听（需 `watchfiles`）。
 两者均要求指定 `--round` 或设置 `TB_ROUND`，并拒绝混合不同的 pVisor 二进制摘要。
+独立解法、批量回放与 A/B 实验的额外同步记录不参与单轨迹汇总。批次用 `verify.sh --record` 核对。
+
+`python3 -B status.py --multi --round tb-multi-256adde0 --update` 从每题最新的三端
+`batch-*` 和 #13 的 `run-*` 更新 `terminal-bench-multi.md`。`--watch` 持续刷新。
+不从旧批次补齐缺失轨迹；单独执行某条轨迹不会覆盖整批结果。
+`multi-retests.json` 按轮次和批次保存人工核对的复测结论；仅更新逐题状态和对应轨迹的对照文字，不改原始指标。
 
 计时包括容器启动和轨迹中的原始等待，不含准备及复制结果。`complete` 只检查
-回放器退出、容器状态、调用顺序以及 #1 的上游评分；其他题目的原始回放不做上游验收。
-文件未取得和文件内容不同分列，末帧单独比较。未配置 `checked_replay` 的默认回放不等待额外的 Shell
-提示符，输入完整不保证命令都执行结束。#23 的默认轨迹通过 `pace_heredoc`
+回放器退出、容器状态、调用顺序；带额外检查的回放还要求检查通过并取得指定产物。
+文件未取得和文件内容不同分列，末帧单独比较。仅 `sync_trials` 指定的轨迹、
+`checked_replay` 和探针默认启用命令同步。输入完整不保证命令都执行结束。#23 的默认轨迹通过 `pace_heredoc`
 仅对长 heredoc 按行等候 Bash 续行提示符，避免粘贴回显串入提示符前。
+`final_shell_trials` 仅在末批 Bash 输入后等待可验证的新提示符（最多 10 秒），
+不在中间的交互程序中等待 Shell；按「尾同步」单独计时。#25 `EeNF35C` 中途 GDB
+需要后续输入，不能逐条等待。#76 `ArgctRV` 的最终状态对应 `cat`，不代表被查看的评估脚本成功。
 原按键和等待不变，额外耗时计入运行时间。不同任务可并发，单题结果不会覆盖旧轮次。
 
 运行 `python3 -B test_run.py` 检查题目入口、全部本地轨迹和报告逻辑，不启动容器。
@@ -74,10 +85,12 @@ python3 -B status.py
 
 ```bash
 ./tasks/4/run.sh --compare-sync-commands
+./tasks/3/run.sh --trial multi-source-data-merger__WF9KSVw
 ```
 
 仅三端入口支持。至少预留 16 GiB；构建一次镜像，先按默认参数跑完三端，
-再在新容器中用同一镜像和输入跑三端 `--sync-commands`。第二轮写到独立的
+再在新容器中用同一镜像和输入跑三端 `--sync-commands`。A/B 对照第一轮不使用 `sync_trials`。
+第二轮写到独立的
 `.work/sync-*/summary.json`，`baseline` 指向第一轮 `run-*`，`selection=sync-commands`
 不参与 `status.py` 默认计时。比较每轮自己的 `artifact-*`、`state.json` 和
 `replay.json`，不要把两轮的耗时相加。
@@ -91,40 +104,27 @@ python3 -B status.py
 需要给前台程序继续输入的交互轨迹不适合这种模式。
 
 #4 中第 8 和 77 次调用的 heredoc 分别写入 182 B 和 195 B 的 `apply_macros.vim`。
-默认回放可能在 Vim 或 `diff` 尚未退出时继续粘贴，终端回显不是写入证据。
+固定等待回放可能在 Vim 或 `diff` 尚未退出时继续粘贴，终端回显不是写入证据。
 核对实际文件字节与 heredoc 内容，并检查第 77 次调用后的 Shell 状态。
 原轨迹最后一个 Shell 边界是第 101 次调用，之后的输入不能据此认定已执行。
 脚本相同也不能证明 `input.csv` 已转换为 `expected.csv`。
 
-## 第 7 题：独立编译和验收
+## 回放修订
 
-```bash
-./tasks/7/run.sh --solution
-```
+修订按键时保留调用 ID、顺序和等待，`manifest.json` 中 `original_snapshot_sha256`
+标识修订前快照。变更轨迹、镜像准备或同步方式后请使用新轮次，不与旧数据合并。
 
-原始轨迹第 78 次调用用 `__EOF>` 而非 `EOF` 结束 heredoc，后续输入被写入
-`/app/pyknotid/pyknotid/make/torus.py`。默认回放保留这个错误。`--solution`
-不回放或改写轨迹，而是在同样的离线容器中运行本题的 `solution.sh`，不要在宿主直接执行。
-它从固定提交编译并全局安装 pyknotid 0.5.3，在源码目录外检查 NumPy 2.3.0、
-三个原生扩展和 `three_twist` 的 Alexander 多项式，再运行项目测试（按题意排除
-`test_random_curves.py` 和 `test_catalogue.py`）。任一步失败或目标文件缺失均返回非零。
-每端在 `.work/solution-*/<后端>/` 保存 `run.log`、`artifact-0`（修复后的 `torus.py`）
-和 `artifact-1`（`pyknotid-result.json`）。后者记录实际包版本、两项计算结果和通过的
-官方用例名；只有 11 项全部通过且无跳过时才写入。`summary.json` 比较两个文件的
-SHA-256，不计入默认回放统计。默认回放只采集原轨迹写出的 `torus.py`，文件一致不代表可执行。
-
-## 第 12 题：贝叶斯网络干预与验收
-
-```bash
-./tasks/12/test.sh prepare  # 离线校验五条输入
-./tasks/12/test.sh          # 三端独立解法及官方验收
-./tasks/12/verify.sh        # 检查结果
-```
-
-默认轨迹尝试在线安装依赖，且第 302 次调用的 `Let's` 打断了单引号字符串。
-独立解法仅在构建验收镜像时追加 `solution.Dockerfile`，不改变默认回放环境。
-它在 U 无父节点、六条边的约束下枚举拓扑序和候选边，用线性高斯模型的似然选择
-结构。对等价方向优先采用字母序靠后的父节点。干预时只切断 Y 的入边，固定
-`Y=0`，用固定随机种子按拓扑序采样一万行。三个 `artifact-0/1/2` 依次对应
-`learned_dag.csv`、`intervened_dag.csv`、`final_bn_sample.csv`。
-官方测试检查两张图、样本形状和 D 的分布，脚本额外检查有限值和 Y 全为零。
+- #3 `WF9KSVw` 使用十六进制预览 Parquet，并明确结束第 41 次 Python 输入。
+- #4 `5Zcr5GZ` 修正第 38 次输入的引号，避免把后续命令当成多行字符串。
+- #6 `xdGdW5W` 在第 11、14、15 次多行 `python -c` 的闭引号后补换行，
+  避免与下一段 Python 或 heredoc 拼接；不固定随机初值，也不修改原计算和断言。
+- #7 回放由轨迹调用只读 `build-pyknotid.sh`，修正 `math.gcd`、NumPy 旧别名和
+  Planarity 接口，编译并检查三个原生扩展。`3pJT6Uf` 不再用占位实现覆盖 `torus.py`。
+- #11、#12、#17 分别在镜像准备阶段预装 R、Python 科学计算包、chess 和无界面 OpenCV。
+  #12 `VidtAsZ` 还修正第 302、304、312 次输入的引号、Python 语法和命令边界。
+- #19 `EKj8wrJ` 在第 107 次调用的 heredoc 结束符后补换行，避免拼接下一条 `chmod`。
+- #55 `jEEKPvr` 第 42 次用十六进制预览 `main_cpp` 的前 64 字节，避免 ELF 控制字节干扰终端；
+  `fSyavwK` 第 21 次在最后的 `echo` 后补换行，保留原有未完成解题的说明。
+- #68 `RgSkj2T`、`Fhdup8t`、`Pn43XLb` 在离线环境中进入 `/app/MobileSAM` 失败后仍停在
+  `/app`。把后续 `grep -R ... ..` 限定为 `grep -r ... /app`，保留预期搜索根且不跟随子目录符号链接，
+  避免意外递归到 `/` 和设备文件。按修订快照单独复测。

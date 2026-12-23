@@ -1,7 +1,8 @@
 {
   "number": 60,
   "trial": "pytorch-model-recovery__DtBxbS6",
-  "pull_timeout": 1800,
+  "pull_timeout": 3600,
+  "build_timeout": 2400,
   "artifact_limit_mib": 32,
   "solution_verifier_sha256": "5d4d57c43e6913bf3d0081da764ad36d1b7275e3bb114a05abda529afe563905",
   "outputs": [

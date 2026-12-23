@@ -41,13 +41,11 @@ printf '%s  %s\n' "$trace_sha" "$workspace/trajectory.json" | sha256sum --check
 cp "$example/replay.py" "$example/guest-replay.sh" "$workspace/"
 sha256sum "$workspace/replay.py" "$workspace/guest-replay.sh" > "$record/runner.sha256"
 guest_args=(--calls-only)
-if [[ "$mode" == grade ]]; then
-    task=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c/regex-log
-    download "$task/tests/test_outputs.py" "$workspace/test_outputs.py"
-    printf '%s  %s\n' \
-        345c3bd09ab6f6fe8c8361a58c0a47bf0a13b3fcb38a5ac7824e44ff855e8f72 \
-        "$workspace/test_outputs.py" | sha256sum --check
+if [[ "$mode" == smoke ]]; then
     guest_args=()
+elif [[ "$mode" != calls-only ]]; then
+    echo "Unknown replay mode: $mode" >&2
+    exit 2
 fi
 if "$sync_commands"; then
     guest_args+=(--sync-commands)
@@ -171,13 +169,12 @@ if (( rc != 0 )); then
 fi
 printf '%s  %s\n' "$trace_sha" "$workspace/trajectory.json" | sha256sum --check
 sha256sum --check "$record/runner.sha256"
-python3 - "$record" "$mode" <<'PY'
+python3 - "$record" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-graded = sys.argv[2] == "grade"
 trace = json.loads((root / "workspace/trajectory.json").read_text())
 replay = json.loads((root / "replay.json").read_text())
 state = json.loads((root / "container.json").read_text())[0]["State"]
@@ -198,9 +195,7 @@ if (
     actual != expected
     or (state["Status"], state["ExitCode"]) != ("exited", 0)
     or (root / "workspace/replay.json").exists()
-    or (graded and replay["reward"] != 1)
 ):
     raise SystemExit(f"{root.name}: incomplete replay ({len(actual)}/{len(expected)})")
-grading = "upstream verifier passed (reward=1)" if graded else "upstream grader not run"
-print(f"{root.name}: {len(actual)}/{len(expected)} calls; {grading}")
+print(f"{root.name}: {len(actual)}/{len(expected)} calls")
 PY

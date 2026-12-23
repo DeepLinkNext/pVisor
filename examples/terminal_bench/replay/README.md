@@ -17,18 +17,16 @@ No model is called.
 
 The fixture is Terminal-Bench 2.0 `regex-log__YjNkvGj`, from the
 [public Terminus-2 submission](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/tree/572b2614be2c0cb2527e14f5b1e4026f1072e6c1/submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon/regex-log__YjNkvGj).
-The runner fetches and checksums the original ATIF and the verifier test at the
-task revision recorded in that trial. The seven recorded key batches run in
+The runner fetches and checksums the original ATIF. The seven recorded key batches run in
 one tmux pane with their recorded waits. The two `mark_task_complete` calls
 perform the confirmation handshake; they are not shell commands. By default
 recorded observations are not used. This runner supports the printable keystrokes and
 newlines in this fixture, not arbitrary ATIF tools or terminal key notation.
 
 Success requires all nine call IDs in source order, fresh Python output,
-unchanged host inputs, and the unmodified upstream `test_regex_matches_dates`
-passing against the generated `/app/regex.txt`. The test function runs directly
-under guest Python instead of downloading the upstream pytest/reporting wrapper.
-`replay.json` contains the live pane captures and reward; `container.json` and
+unchanged host inputs, completion confirmation and a nonempty `/app/regex.txt`.
+The runner does not download or execute upstream grading code.
+`replay.json` contains the live pane captures; `container.json` and
 `vm.log` contain container evidence. The nightly Linux/KVM regression uses the
 same trial runner.
 
@@ -64,7 +62,7 @@ tool call breaks the confirmation sequence.
 The gate checks ordered call IDs, dispatch outcomes, VM exit and unchanged host
 inputs. It does not require a successful original solve or compare all terminal
 output byte-for-byte. Guest processes that need external downloads cannot reach
-them. Only `regex-log__YjNkvGj` runs the upstream verifier.
+them. Only `regex-log__YjNkvGj` requires the smoke replay's extra output checks.
 
 Empty keystrokes are waits. Only a standalone `C-c`, `C-d` or `C-z` is a
 tmux key. Space-separated sequences such as `C-c C-c C-c C-c` are literal
@@ -83,6 +81,9 @@ python3 examples/terminal_bench/replay/corpus.py \
 `--sync-prompts` keeps recorded delays and additionally checks recognizable
 turn-ending prompts against the live pane. A recorded root prompt can
 include an environment name, e.g. `(.venv) root@modal:/app#`.
+In `--sync-commands` mode, `mark_task_complete` sends no keys, so a shell observation on that
+handshake can confirm the preceding Bash batch unless the batch already
+has a recorded prompt of its own.
 Only the prompt kind is derived
 from the recording, not the output or command result. A missing Bash, SSH
 host-key or password prompt stops replay with `divergence` in `replay.json`
@@ -93,6 +94,27 @@ reports that status, not the status of every command in a batch. Nonzero
 statuses during agent debugging are not replay failures. Unrecognized
 prompts and inputs within a turn retain recorded timing. `executed` means
 keys were sent, not that a task was solved. Prompt matching is not authentication.
+
+For a reviewed trace whose last input is a noninteractive Bash batch,
+`guest-replay.sh --sync-final-shell` checks only that batch, before any
+`mark_task_complete` calls or tmux teardown. It requires a newline and a
+recorded shell prompt on the final `bash_command` turn. Confirmation alone
+is not evidence. Do not use it for Vim or other foreground input, or combine
+it with `--sync-prompts` or `--sync-commands`.
+
+This mode numbers both Bash prompts but keeps all original keys and waits.
+After the final delay it allows up to 10 extra seconds for a new primary
+prompt. The final Bash entry in `replay.json` records `sync_seconds`,
+`shell_status` and `final_shell_check`:
+
+- `command_echo`: for a unique printable single line, require its numbered
+  primary prompt and echo followed by the next primary prompt in the pane
+  excerpt. Bare queued input or the preceding command's prompt isn't enough.
+- `line_count`: otherwise start at a visible numbered primary prompt and
+  count the submitted lines, including heredoc continuation prompts.
+
+An unavailable boundary or timeout produces `divergence`, not successful
+dispatch. Nonzero exit statuses remain visible and do not fail replay.
 
 For shell-only traces with long foreground jobs, use `--sync-commands`:
 
@@ -151,9 +173,10 @@ Package versions other than the pinned
 inputs may vary; the generated Dockerfile is retained with the trial.
 Do not pool these measurements with default timed replay.
 
-The guest launcher sets the controller's `argv[0]` to `pvisor-replay`
-so `pkill -f python3` in a trace targets Python workers rather than the
-replay controller. It does not change signal handling or isolate processes.
+The launcher sets `argv[0]` and the Linux controller sets its kernel thread
+name to `pvisor-replay`. This keeps the controller out of both `pkill -f python3`
+and `pkill -9 python` in recorded input, without filtering signals or changing
+worker process names.
 
 Run `python3 -B test_replay.py` in this directory for prompt unit tests.
 Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools

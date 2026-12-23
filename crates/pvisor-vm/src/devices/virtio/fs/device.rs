@@ -226,9 +226,7 @@ impl Fs {
                 let read_index = match cache.directory {
                     DirectorySource::Live => false,
                     DirectorySource::Immutable => true,
-                    DirectorySource::RequireLeases => {
-                        !profile.native() || cfg.stable_namespace_available()
-                    }
+                    DirectorySource::RequireLeases => cfg.stable_namespace_available(),
                 };
                 if read_index {
                     avail_features |= READ_INDEX_FEATURE;
@@ -862,8 +860,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case::physical(Some(true), &[], true)]
-    #[case::mutable_without_opt_in(Some(false), &[], false)]
-    #[case::logical(Some(false), &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], true)]
+    #[case::mutable_without_lease(Some(false), &[], false)]
+    #[case::logical_without_lease(Some(false), &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], false)]
     #[case::passthrough(None, &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], false)]
     #[case::guest_cache_off(Some(true), &[(crate::env::fs::GUEST_CACHE, "0")], false)]
     #[case::mutable_cache_off(

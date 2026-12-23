@@ -1,6 +1,10 @@
 {
   "number": 7,
   "trial": "build-cython-ext__3pJT6Uf",
+  "sync_trials": ["build-cython-ext__7atWsKd"],
+  "shared_inputs": {
+    "build-pyknotid.sh": "5db40f39db18fb8d50936489645470fd2073638981c5210468b2ee0476dc264f"
+  },
   "solution_verifier_sha256": "6549f1a8e04b6163ec08877e6f6b9868bf94563f3a3c72ac1fba9c512c31689e",
   "solution_outputs": ["/app/pyknotid-result.json"],
   "outputs": [

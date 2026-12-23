@@ -217,6 +217,18 @@ impl Config {
         } else {
             DirectorySource::Live
         };
+        let eligible = cfg!(target_os = "linux")
+            && profile.cache != CachePolicy::NativeSnapshot
+            && profile.guest_cache
+            && !dax
+            && !profile.host_writeback
+            && profile.writeback.as_deref().is_none_or(|v| v == "0")
+            && self.semantics == passthrough::PermissionSemantics::LinuxComplete;
+        let lease_directory = eligible
+            && !immutable
+            && !self.lower_mutability.is_empty()
+            && self.lower_mutability.len() == self.lower_dirs.len()
+            && self.unjournaled();
         match profile.cache {
             CachePolicy::Firmware {
                 root_data,
@@ -226,13 +238,21 @@ impl Config {
                 logical_directory,
                 readonly_flush,
             } => OverlayCache {
-                directory: if logical_directory {
+                directory: if logical_directory && lease_directory {
                     DirectorySource::RequireLeases
                 } else {
                     directory
                 },
                 names: directory_names && immutable,
-                lower: if logical_data {
+                // The shared data protocol also qualifies physical immutable layers.
+                lower: if logical_data
+                    && logical_directory
+                    && lease_directory
+                    && (physical_data
+                        || !self
+                            .lower_mutability
+                            .contains(&pvisor_overlay_core::LayerMutability::Immutable))
+                {
                     LowerData::Verified
                 } else if physical_data {
                     LowerData::Physical
@@ -243,37 +263,23 @@ impl Config {
                 readonly_flush,
                 negative_entries: profile.negative_entry_cache,
             },
-            CachePolicy::Native | CachePolicy::NativeSnapshot => {
-                let fresh = profile.cache == CachePolicy::Native;
-                let eligible = cfg!(target_os = "linux")
-                    && fresh
-                    && profile.guest_cache
-                    && !dax
-                    && !profile.host_writeback
-                    && profile.writeback.as_deref().is_none_or(|v| v == "0")
-                    && self.semantics == passthrough::PermissionSemantics::LinuxComplete;
-                let lease_directory = eligible
-                    && !immutable
-                    && !self.lower_mutability.is_empty()
-                    && self.lower_mutability.len() == self.lower_dirs.len()
-                    && self.unjournaled();
-                OverlayCache {
-                    directory: if lease_directory {
-                        DirectorySource::RequireLeases
-                    } else {
-                        directory
-                    },
-                    names: eligible && immutable,
-                    lower: if eligible {
-                        LowerData::Verified
-                    } else {
-                        LowerData::Disabled
-                    },
-                    root_data: true,
-                    readonly_flush: false,
-                    negative_entries: fresh && profile.negative_entry_cache,
-                }
-            }
+            CachePolicy::Native | CachePolicy::NativeSnapshot => OverlayCache {
+                directory: if lease_directory {
+                    DirectorySource::RequireLeases
+                } else {
+                    directory
+                },
+                names: eligible && immutable,
+                lower: if eligible {
+                    LowerData::Verified
+                } else {
+                    LowerData::Disabled
+                },
+                root_data: true,
+                readonly_flush: false,
+                negative_entries: profile.cache == CachePolicy::Native
+                    && profile.negative_entry_cache,
+            },
         }
     }
 }
@@ -8593,6 +8599,51 @@ mod tests {
                 assert!(!restored.negative_entry_cache_seen.load(Ordering::Relaxed));
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::default(false, false, None, true, true)]
+    #[case::snapshot(true, false, None, false, false)]
+    #[case::dax(false, true, None, false, false)]
+    #[case::directory_off(false, false, Some((crate::env::fs::LOGICAL_DIRECTORY_CACHE, "0")), false, false)]
+    #[case::data_off(false, false, Some((crate::env::fs::LOGICAL_DATA_CACHE, "0")), true, false)]
+    #[case::guest_off(false, false, Some((crate::env::fs::GUEST_CACHE, "0")), false, false)]
+    #[case::host_writeback(false, false, Some((crate::env::fs::HOST_WRITEBACK, "1")), false, false)]
+    #[case::guest_writeback(false, false, Some((crate::env::fs::WRITEBACK, "1")), false, false)]
+    fn firmware_overlay_cache_contract(
+        #[case] snapshot: bool,
+        #[case] dax: bool,
+        #[case] setting: Option<(&str, &str)>,
+        #[case] directory: bool,
+        #[case] data: bool,
+    ) {
+        use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
+        let profile = crate::env::fs::FsProfile::parse(|key| {
+            setting
+                .filter(|(name, _)| *name == key)
+                .map(|(_, value)| value.into())
+        })
+        .unwrap()
+        .for_session(snapshot, Some(1));
+        let mut cfg = parent_cache_config(Path::new("/fixture"));
+        assert_eq!(
+            cfg.cache_plan(&profile, dax).directory,
+            DirectorySource::Live
+        );
+        cfg.lower_mutability = vec![Immutable];
+        assert_eq!(cfg.cache_plan(&profile, dax).lower, LowerData::Disabled);
+        cfg.lower_mutability = vec![Mutable];
+        let plan = cfg.cache_plan(&profile, dax);
+        assert_eq!(plan.directory == DirectorySource::RequireLeases, directory);
+        assert_eq!(plan.lower == LowerData::Verified, data);
+        cfg.lower_dirs.push("/fixture/physical".into());
+        cfg.lower_mutability.push(Immutable);
+        assert_eq!(cfg.cache_plan(&profile, dax).lower, LowerData::Disabled);
+        cfg.preimage_dir = Some("/fixture/journal".into());
+        let journal = cfg.cache_plan(&profile, dax);
+        assert_eq!(journal.directory, DirectorySource::Live);
+        assert_eq!(journal.lower, LowerData::Disabled);
     }
 
     #[cfg(target_os = "linux")]

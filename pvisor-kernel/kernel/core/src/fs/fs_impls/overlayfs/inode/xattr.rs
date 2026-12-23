@@ -215,11 +215,10 @@ impl OverlayInode {
         list_writer: &mut VmWriter,
     ) -> Result<usize> {
         let real = self.real_object();
-        let mut raw_list = vec![0u8; XATTR_LIST_MAX_LEN];
-        let mut raw_writer = VmWriter::from(&mut raw_list[..]).to_fallible();
-        let list_len = real.real_inode().list_xattr(namespace, &mut raw_writer)?;
+        let raw_list = self.probe_source_xattr_names(real.real_inode(), namespace)?;
+        let size_only = list_writer.avail() == 0;
         let mut bytes_written = 0;
-        for name_bytes in raw_list[..list_len].split(|&byte| byte == 0) {
+        for name_bytes in raw_list.split(|&byte| byte == 0) {
             if name_bytes.is_empty() {
                 continue;
             }
@@ -233,7 +232,7 @@ impl OverlayInode {
             };
             let entry_len = presented.len() + 1;
             // A zero-length buffer is the size probe: entries are counted, not written.
-            if list_writer.avail() == 0 {
+            if size_only {
                 bytes_written += entry_len;
                 continue;
             }
@@ -404,11 +403,24 @@ impl OverlayInode {
             let mut probe = VmWriter::from(&mut [] as &mut [u8]).to_fallible();
             source.list_xattr(namespace, &mut probe)?
         };
-        let mut names = vec![0u8; list_len];
+        if list_len == 0 {
+            return Ok(Vec::new());
+        }
+        if list_len > XATTR_LIST_MAX_LEN {
+            return_errno!(Errno::E2BIG);
+        }
+        let mut names = Vec::new();
+        names
+            .try_reserve_exact(list_len)
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
+        names.resize(list_len, 0);
         let written_len = {
             let mut list_writer = VmWriter::from(names.as_mut_slice()).to_fallible();
             source.list_xattr(namespace, &mut list_writer)?
         };
+        if written_len > list_len {
+            return_errno!(Errno::ERANGE);
+        }
         names.truncate(written_len);
         Ok(names)
     }

@@ -82,7 +82,7 @@ class NumberedEntries(unittest.TestCase):
         for backend in ("all", "docker", "linux-fw", "rngk"):
             with self.subTest(backend=backend):
                 self.dispatch(1, "test.sh", backend, expected=(backend,))
-                self.dispatch(7, "test.sh", backend, expected=(backend, "--solution"))
+                self.dispatch(7, "test.sh", backend, expected=(backend,))
                 self.dispatch(13, "test.sh", backend, expected=(backend, "--check-probe"))
         self.dispatch(1, "test.sh", expected=("all",))
         self.dispatch(7, "test.sh", "prepare", expected=("prepare", "--all-trajectories"))

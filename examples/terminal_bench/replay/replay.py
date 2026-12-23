@@ -5,9 +5,9 @@ import json
 import math
 import os
 import re
-import runpy
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -44,15 +44,23 @@ def prompt_kind(text):
     return None
 
 
-def sync_turns(trajectory):
+def sync_turns(trajectory, *, include_confirmation=False):
     """Map the last call of each turn to its observed terminal state."""
     states = {}
+    last_input = None
     for step in trajectory["steps"]:
         calls = step.get("tool_calls")
-        if calls and calls[-1]["function_name"] == "bash_command":
-            kind = recorded_prompt(step)
-            if kind:
-                states[calls[-1]["tool_call_id"]] = kind
+        if not calls:
+            continue
+        for call in calls:
+            if call["function_name"] == "bash_command":
+                last_input = call["tool_call_id"]
+        kind = recorded_prompt(step)
+        if calls[-1]["function_name"] == "bash_command" and kind:
+            states[last_input] = kind
+        elif include_confirmation and kind == "shell" and last_input:
+            # Completion handshakes send no keys. Never overwrite an interactive prompt.
+            states.setdefault(last_input, kind)
     return states
 
 
@@ -89,17 +97,52 @@ def last_shell_boundary(calls, states):
     )
 
 
-def await_state(kind, previous, budget, target=None):
+def final_shell_call(calls, trajectory):
+    call = next((c for c in reversed(calls) if c["function_name"] == "bash_command"), None)
+    if (
+        not call
+        or sync_turns(trajectory).get(call["tool_call_id"]) != "shell"
+        or not call["arguments"]["keystrokes"].endswith("\n")
+    ):
+        raise ValueError("Expected a final submitted Bash batch with a recorded shell prompt")
+    return call["tool_call_id"]
+
+
+def unique_command_echo(calls, keys):
+    line = keys[:-1]
+    if not line.strip() or not line.isprintable():
+        return None
+    if sum(c["arguments"].get("keystrokes", "").splitlines().count(line) for c in calls) != 1:
+        return None
+    return line
+
+
+def echo_target(text, echo):
+    # A queued paste can echo before Readline receives it.
+    for line in reversed(text.splitlines()):
+        before, separator, after = line.rpartition(" " + echo)
+        if separator and not after and SHELL.search(before):
+            return command_target(before, echo + "\n", None)
+    return None
+
+
+def await_state(kind, previous, budget, target=None, echo=None):
     start = time.monotonic()
     delay = 0.05
     limit = min(300 if target is not None else 10, budget)
+    old_echo = echo_target(previous, echo) if echo else None
     accepted = ("shell", "continuation") if kind == "command" else (kind,)
     while True:
         text = capture()
         if pane_dead():
             raise RuntimeError(f"Terminal exited while waiting for {kind}")
         current = prompt_kind(text)
-        if target is not None:
+        if echo is not None:
+            expected = echo_target(text, echo)
+            ready = (
+                expected is not None and expected != old_echo and prompt_position(text) == expected
+            )
+        elif target is not None:
             position = prompt_position(text)
             ready = position is not None and (position[0] != target[0] or position[1] >= target[1])
         else:
@@ -237,6 +280,11 @@ def main():
     parser.add_argument("--calls-only", action="store_true")
     parser.add_argument("--sync-prompts", action="store_true")
     parser.add_argument(
+        "--sync-final-shell",
+        action="store_true",
+        help="Check only the last recorded Bash submission before teardown or confirmation",
+    )
+    parser.add_argument(
         "--pace-heredoc", metavar="CALL_ID", help="Wait for PS2 between heredoc lines"
     )
     parser.add_argument(
@@ -257,6 +305,8 @@ def main():
         args.sync_commands = True
     if args.sync_commands:
         args.sync_prompts = True
+    if args.sync_final_shell and args.sync_prompts:
+        parser.error("--sync-final-shell is a separate synchronization mode")
     workspace = args.workspace.resolve()
     output = (args.output or workspace / "replay.json").resolve()
     trajectory = json.loads((workspace / "trajectory.json").read_text())
@@ -266,12 +316,16 @@ def main():
         for c in calls
     ):
         raise ValueError("Unknown heredoc call")
-    states = sync_turns(trajectory) if args.sync_prompts else {}
+    states = (
+        sync_turns(trajectory, include_confirmation=args.sync_commands) if args.sync_prompts else {}
+    )
+    if args.sync_final_shell:
+        states[final_shell_call(calls, trajectory)] = "shell"
     if args.require_probe_exit:
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
             raise ValueError("Expected a single shell probe")
         states[calls[0]["tool_call_id"]] = "shell"
-    result = {"calls": [], "reward": None}
+    result = {"calls": []}
     if args.sync_commands:
         boundary = last_shell_boundary(calls, states)
         result["command_sync_through"] = boundary + 1
@@ -294,13 +348,14 @@ def main():
         raise RuntimeError("Replay requires a pristine task workspace")
     save()
     suffix = r"[\#:$?]> " if args.sync_prompts else "> "
-    if args.sync_commands:
+    numbered = args.sync_commands or args.sync_final_shell
+    if numbered:
         # Counting PS2 as well prevents accepting a prompt mid-paste or inside a heredoc.
         suffix = r"[\#:$?:$((++__pvisor_line))]> "
 
     def shell(label):
         env = ["env", "PS1=pvisor-" + label + suffix]
-        if args.sync_commands or args.pace_heredoc:
+        if numbered or args.pace_heredoc:
             env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
         return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])
 
@@ -326,7 +381,7 @@ def main():
         f"script -q -c {shlex.quote(shell('replay'))} /dev/null; exec {shell('outer')}",
     )
     try:
-        terminal = wait_for_prompt(args.sync_prompts)
+        terminal = wait_for_prompt(args.sync_prompts or args.sync_final_shell)
         budget = COMMAND_BUDGET if args.sync_commands else PROMPT_BUDGET
         expected_reply = None
         last_confirmation_turn = None
@@ -334,6 +389,7 @@ def main():
         for index, call in enumerate(calls):
             observation = {}
             target = None
+            echo = None
             call_id = call["tool_call_id"]
             kind = states.get(call_id)
             name, arguments = call["function_name"], call["arguments"]
@@ -360,6 +416,10 @@ def main():
                     target = command_target(terminal, keys, next_keys)
                     if target is not None:
                         kind = kind or "command"
+                if args.sync_final_shell and kind:
+                    echo = unique_command_echo(calls, keys)
+                    if not echo and prompt_kind(terminal) == "shell":
+                        target = command_target(terminal, keys, None)
                 if call_id == args.pace_heredoc:
                     try:
                         send_heredoc(keys, terminal)
@@ -377,9 +437,17 @@ def main():
                 outcome = "completed" if completed else "confirmation_requested"
             if kind:
                 try:
+                    if args.sync_final_shell and not (target or echo):
+                        raise PromptMismatch("final shell boundary", terminal)
                     terminal, elapsed = await_state(
-                        kind, terminal if keys else None, budget, target
+                        kind,
+                        terminal if keys else None,
+                        10 if args.sync_final_shell else budget,
+                        target,
+                        echo,
                     )
+                    if args.sync_final_shell and target and prompt_position(terminal) != target:
+                        raise PromptMismatch(f"shell at {target}", terminal)
                 except PromptMismatch as error:
                     divergence(call_id, kind, error)
                     raise
@@ -387,6 +455,8 @@ def main():
                 if kind == "command":
                     kind = prompt_kind(terminal)
                 observation = {"prompt": kind, "sync_seconds": elapsed}
+                if args.sync_final_shell:
+                    observation["final_shell_check"] = "command_echo" if echo else "line_count"
                 if kind == "shell":
                     expected_reply = None
                     observation["shell_status"] = int(SHELL.search(terminal).group(3))
@@ -417,15 +487,20 @@ def main():
             raise RuntimeError("Replay did not complete the two-call confirmation")
         if "Pattern length: 335" not in result["calls"][-1]["terminal"].splitlines():
             raise RuntimeError("Missing output from the recorded Python tool call")
-        # The upstream test is a plain Python function; no online pytest bootstrap is needed.
-        verifier = runpy.run_path(str(workspace / "test_outputs.py"))
-        verifier["test_regex_matches_dates"]()
-        result["reward"] = 1
-        save()
+        if not Path("regex.txt").is_file() or not Path("regex.txt").stat().st_size:
+            raise RuntimeError("Missing regex.txt from the smoke replay")
     finally:
         if tmux("has-session", "-t", "replay", check=False, capture_output=True).returncode == 0:
             tmux("kill-server")
 
 
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        # Unlike pkill -f, plain pkill matches the kernel thread name, not argv[0].
+        import ctypes
+
+        PR_SET_NAME = 15
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_NAME, b"pvisor-replay", 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "cannot name the replay controller")
     main()

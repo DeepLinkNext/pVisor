@@ -1,0 +1,385 @@
+{
+  "tb-multi-256adde0": {
+    "batch-z426app1": {
+      "status": "#293 同步后剩余一条差异消失",
+      "trials": {
+        "cancel-async-tasks__ausW9LF": "#293 同步后三端严格一致（18/18）"
+      }
+    },
+    "batch-ipldkrf6": {
+      "status": "#293 三条差异轨迹同步后三端严格一致",
+      "trials": {
+        "multi-source-data-merger__7MG37GK": "#293 三端严格一致，确认第 29 次断言返回",
+        "multi-source-data-merger__fAZhDQV": "#293 同步后三端一致（18/18），均报同一语法错误",
+        "multi-source-data-merger__oNJpd5d": "#293 三端严格一致，确认至第 145 次；9 次输入未单独确认"
+      }
+    },
+    "batch-9ahmpnn6": {
+      "status": "#293 补齐输入后检查点完整；数值、耗时和退出状态仍有差异",
+      "trials": {
+        "largest-eigenval__C5hVgA6": "原轮：随机初始化，断言失败的矩阵尺寸与残差不同",
+        "largest-eigenval__gzmae2P": "原轮：微基准耗时和速度比不同",
+        "largest-eigenval__ogheLsT": "原轮：同为 1j、残差为 0，复向量不同；均报语法错误",
+        "largest-eigenval__voJ7f9P": "原轮：目录大小和中位耗时不同",
+        "largest-eigenval__xdGdW5W": "#293 修订后三端 51/51 有退出码，第 17 次均为 0；第 12 次 eval.py 为 1/0/1"
+      }
+    },
+    "batch-x8u9_6iu": {
+      "status": "#293 同步后三条回显差异消失，仍有未确认输入",
+      "trials": {
+        "fix-git__Zv9SyGw": "#293 三端严格一致（49/49），末命令未确认",
+        "fix-git__aSftkeF": "#293 三端严格一致（50/50），已确认至第 49 次",
+        "fix-git__oYhpA39": "#293 三端严格一致（47/47），已确认至第 45 次"
+      }
+    },
+    "batch-7xk43h4r": {
+      "trials": {
+        "build-pov-ray__gvWpm3D": "原轮未确认：三端未取得 povray，测试脚本明确因二进制缺失而跳过",
+        "build-pov-ray__EeZTGwE": "RNGK lscpu 缺 CPU 列表已修复（3805d8b0，1/2/3 核探针）；三端 povray 缺失未解决",
+        "build-pov-ray__5EYC4qg": "原轮未确认：povray 路径不存在",
+        "build-pov-ray__PLcWTGm": "原轮未确认：缺少源码归档",
+        "build-pov-ray__b3hhJtp": "原轮未确认：缺少对比图"
+      }
+    },
+    "batch-1ubebifu": {
+      "trials": {
+        "caffe-cifar-10__vuy2bkA": "原轮未确认：三端均缺训练日志，末帧均找不到 check_output.txt",
+        "caffe-cifar-10__gmL4rYT": "原轮未确认：三端均未取得训练日志，末帧仍为构建配置",
+        "caffe-cifar-10__ju37xVb": "原轮未确认：三端均缺 python2 和训练日志",
+        "caffe-cifar-10__pS9dBrN": "原轮未确认：三端均报 caffe 可执行文件不存在",
+        "caffe-cifar-10__fSA8tZD": "原轮未确认：三端均找不到 CIFAR-10 示例目录，未取得训练日志"
+      }
+    },
+    "batch-qessfdlq": {
+      "status": "KzQggf6 缺 Git，交互分叉；其余已完成轨迹未取得 ccomp",
+      "trials": {
+        "compile-compcert__aBGkvzK": "原轮未确认：三端缺 ccomp，末帧显示 opam 不存在",
+        "compile-compcert__ZCze9LD": "原轮未确认：三端缺 ccomp，末帧均未找到 test.out",
+        "compile-compcert__RPeywtN": "原轮未确认：三端均报克隆后仓库不存在，未取得 ccomp",
+        "compile-compcert__7fR3a5t": "原轮未确认：未取得 ccomp，Docker 报 opam 未找到",
+        "compile-compcert__KzQggf6": "三端均 197/316：原密码提示未出现，Ctrl-D 关闭外层 Shell；#293 片段复现"
+      }
+    },
+    "batch-7rw2c80z": {
+      "status": "#293 RNGK：Valgrind FIFO 故障未再现，尾同步后长脚本写完",
+      "trials": {
+        "custom-memory-heap-crash__EeNF35C": "#293 尾同步后三端 77/77，main.cpp 均 6045 B，RNGK 另两次复验一致；末帧不同",
+        "custom-memory-heap-crash__H4g5g8F": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
+        "custom-memory-heap-crash__zbpfBR6": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
+        "custom-memory-heap-crash__iYE8R78": "#293 RNGK 文件一致，未见 FIFO 错误，末次 Valgrind 仅见回显",
+        "custom-memory-heap-crash__rXtUMXp": "#293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同"
+      }
+    },
+    "batch-41v3tox7": {
+      "status": "#293 重拉成功，三端完整 5/5；同步后 4 条通过，H2ZzZC8 三端缺文件",
+      "trials": {
+        "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致",
+        "modernize-scientific-stack__H2ZzZC8": "#293 三端均未取得脚本和依赖文件",
+        "modernize-scientific-stack__HqMqPYd": "#293 同步后三端严格一致（17/17）",
+        "modernize-scientific-stack__YhKDUsL": "#293 同步后三端严格一致（17/17），RNGK 脚本差异消失",
+        "modernize-scientific-stack__rCZwUEf": "#293 同步后三端严格一致（12/12）"
+      }
+    },
+    "batch-b19fbzyj": {
+      "status": "#293 四条同步后三端对照通过，三条保留错误告警",
+      "trials": {
+        "prove-plus-comm__2dvzqw4": "#293 三端 8/8，末帧等价，均有错误告警",
+        "prove-plus-comm__3RQd2AN": "#293 三端 14/14，末帧等价，均有错误告警",
+        "prove-plus-comm__FzFykUJ": "#293 三端 55/55，末帧一致；FW 遍历 /proc 时权限差异仍在",
+        "prove-plus-comm__XrXetKY": "#293 三端 59/59，末帧一致，均有错误告警"
+      }
+    },
+    "batch-8hhppm1i": {
+      "status": "原限时超时；延长准备后与 #293 独立复测均完整 5/5、通过 0/5",
+      "trials": {
+        "pytorch-model-recovery__DtBxbS6": "#293 三端 116/116，调用一致；model.pt 的 data/57、data/58 数值不同，末帧不同",
+        "pytorch-model-recovery__qhwnPXL": "原轮重试 FW 未取得模型；#293 三端 51/51，模型 data/57、data/58 数值不同",
+        "pytorch-model-recovery__o6XSNEh": "#293 三端 111/111，张量数据相同，生成代码行序和序列化 ID 不同",
+        "pytorch-model-recovery__ibxGKgM": "#293 三端 76/76，均停在续行，未取得模型",
+        "pytorch-model-recovery__uwHBw5u": "#293 三端 78/78，均缺 torch，未取得模型"
+      }
+    },
+    "batch-_4np6m21": {
+      "status": "原轮重试与 #293 均三端完整 5/5；1 条通过，2 条缺 SQL，1 条无效，1 条末帧不同",
+      "trials": {
+        "query-optimize__C7SRaej": "三端 13/13，SQLite 不支持窗口函数内 DISTINCT",
+        "query-optimize__Teohmbc": "三端均未取得 sol.sql，末帧一致",
+        "query-optimize__ar6pbTY": "SQL 文件一致，RNGK 末帧停在命令回显",
+        "query-optimize__wQbesZ5": "三端均未取得 sol.sql，末帧不同"
+      }
+    },
+    "batch-gc16jq1o": {
+      "status": "#293 RNGK 两条连续两轮无 151；FW 文件恢复，仍有末帧差异",
+      "trials": {
+        "reshard-c4-data__7KaB7bC": "#293 FW 两脚本恢复一致，末帧不同（108.10s）",
+        "reshard-c4-data__AgZaHJY": "#293 RNGK 两轮均 1061/1061，文件和调用一致，末帧不同（本次 681.00s）",
+        "reshard-c4-data__jB6V5mg": "#293 RNGK 两轮均 716/716，文件、末帧、调用一致（本次 415.50s）",
+        "reshard-c4-data__qMtSwwh": "原轮：三端缺指定脚本；轨迹写入并调用 /app/app 下脚本而非 /app",
+        "reshard-c4-data__wHJ9Xwz": "原轮：后台压缩尚未结束时统计分片；均报 done 语法错误"
+      }
+    },
+    "batch-gfc7q2kv": {
+      "status": "#293 尾同步后 XML 一致，仍有计时差异和共同脚本错误",
+      "trials": {
+        "tune-mjcf__ArgctRV": "#293 尾同步后三端 XML 均为 1237 B，FW 另两次相同；均报 general 元素无效，末帧不同",
+        "tune-mjcf__LL5Nkwo": "原轮：前序命令回显范围不同，末尾同报语法错误",
+        "tune-mjcf__w6kYeyw": "原轮：前序命令回显范围不同，末尾同报语法错误",
+        "tune-mjcf__Y2PMpn9": "原轮：RNGK 多出 ps 输入回显，末尾同报 pgrep 缺失"
+      }
+    },
+    "batch-52lhhbeu": {
+      "trials": {
+        "regex-log__JBpvgVW": "原轮未确认：正则测试报语法错误"
+      }
+    },
+    "batch-mjhxd1rj": {
+      "trials": {
+        "large-scale-text-editing__bmxE7RY": "原轮未确认：未确认 Vim 已退出",
+        "large-scale-text-editing__5Zcr5GZ": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__SJ2SMBi": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__TLoCeHW": "原轮：Vim 交互后输入回显进度不同，未确认执行到末条",
+        "large-scale-text-editing__utMRiLn": "原轮：引号未闭合的 Bash 报错与输入回显顺序不同"
+      }
+    },
+    "batch-s0x9fa4p": {
+      "trials": {
+        "adaptive-rejection-sampler__EMX8c79": "原轮未确认：两个样本文件均缺失",
+        "adaptive-rejection-sampler__KMuuWe7": "原轮未确认：终端停在续行提示符，三个文件均缺失",
+        "adaptive-rejection-sampler__WrfZcAs": "原轮未确认：无法打开指数分布样本文件",
+        "adaptive-rejection-sampler__iZ5Vv5F": "原轮未确认：未找到正态分布样本文件",
+        "adaptive-rejection-sampler__okfLA8R": "原轮未确认：未见最终完成确认"
+      }
+    },
+    "batch-bh2d8fqo": {
+      "trials": {
+        "bn-fit-modify__VidtAsZ": "原轮未确认：干预 DAG 无效，样本缺失",
+        "bn-fit-modify__Yp523oU": "原轮未确认：干预 DAG 和样本均不满足契约",
+        "bn-fit-modify__Ywzx39g": "原轮未确认：缺少 pandas",
+        "bn-fit-modify__phbaZnW": "原轮未确认：报语法错误",
+        "bn-fit-modify__xqDLphJ": "原轮未确认：缺少 pgmpy"
+      }
+    },
+    "batch-beksak2k": {
+      "trials": {
+        "build-pmars__4WxGLrz": "原轮未确认：AB_Value 未声明",
+        "build-pmars__BggmSva": "原轮未确认：包源下载未完成",
+        "build-pmars__V6D7kE5": "原轮未确认：下载进度停在 0%",
+        "build-pmars__eSXYAnt": "原轮未确认：下载进度停在 0%",
+        "build-pmars__uGttJgF": "原轮未确认：缺少 X11/Xlib.h"
+      }
+    },
+    "batch-uiqfqx2l": {
+      "trials": {
+        "chess-best-move__E64nVAX": "原轮未确认：Board 没有 pins 属性",
+        "chess-best-move__cfdMqgX": "原轮未确认：缺少 git",
+        "chess-best-move__p3EvZjp": "原轮未确认：缺少 pytesseract",
+        "chess-best-move__xKYKrfo": "原轮未确认：终端停在续行提示符",
+        "chess-best-move__yi4o33U": "原轮未确认：move.txt 为空"
+      }
+    },
+    "batch-bo1h1bfe": {
+      "trials": {
+        "cobol-modernization__2wWcBPV": "原轮未确认：cobc 参数冲突",
+        "cobol-modernization__EKj8wrJ": "原轮：主机名、根目录块数和目录元数据不同"
+      }
+    },
+    "batch-opguuq89": {
+      "trials": {
+        "constraints-scheduling__nKg7Kmp": "原轮未确认：echo 输出不能证明日历已生成",
+        "constraints-scheduling__NS6kQza": "原轮：终端时间戳不同，日历对照一致"
+      }
+    },
+    "batch-kbf61anh": {
+      "trials": {
+        "count-dataset-tokens__4uwDRWf": "原轮未确认：缺少 ps 和 pgrep",
+        "count-dataset-tokens__5MkqJLX": "原轮未确认：Python 代码被 shell 解析",
+        "count-dataset-tokens__GdZ6iJr": "原轮未确认：缺少 datasets",
+        "count-dataset-tokens__ZAPGjHm": "原轮未确认：报 FileNotFoundError",
+        "count-dataset-tokens__kx5mYHz": "原轮未确认：缺少 huggingface_hub"
+      }
+    },
+    "batch-jop_vpms": {
+      "trials": {
+        "financial-document-processor__P2kwf22": "原轮未确认：未取得汇总结果",
+        "financial-document-processor__jQMQPyf": "原轮未确认：CSV 无效",
+        "financial-document-processor__EDBpBJM": "原轮：awk 语法错误回显位置不同"
+      }
+    },
+    "batch-2ph8qf7q": {
+      "trials": {
+        "path-tracing__95RFSgi": "原轮未确认：fit.c 编译失败",
+        "path-tracing__XLbur25": "原轮未确认：缺少 numpy",
+        "path-tracing__5djVicA": "原轮：像素比较和压缩检查输入回显进度不同",
+        "path-tracing__CcVfQJf": "原轮：编译与重建命令回显进度不同"
+      }
+    },
+    "batch-grq1e4lk": {
+      "trials": {
+        "path-tracing-reverse__69yBSPq": "原轮未确认：反汇编后未见源文件",
+        "path-tracing-reverse__rrmnoLd": "原轮未确认：反汇编后未见源文件",
+        "path-tracing-reverse__ATLpqoW": "原轮：stat 时间及 Birth 元数据不同",
+        "path-tracing-reverse__tMJoGPJ": "原轮：像素输出片段不同，未确认是否仅由滚屏引起"
+      }
+    },
+    "batch-g93awflr": {
+      "status": "#293 修订后两条回放完整，文件一致；仍有回显及离线下载日志差异",
+      "trials": {
+        "polyglot-rust-c__fSyavwK": "#293 三端 23/23，末条 echo 已执行；FW 多一行回显，RNGK 等价",
+        "polyglot-rust-c__jEEKPvr": "#293 三端从同步超时 41/54 恢复至 54/54；APT 报错顺序不同",
+        "polyglot-rust-c__6MkLTVX": "原轮未确认：缺少 wget",
+        "polyglot-rust-c__B4X4cV4": "原轮未确认：缺少 curl"
+      }
+    },
+    "batch-v7f1hry8": {
+      "trials": {
+        "pypi-server__EtSpRs5": "原轮未确认：未安装 vectorops",
+        "pypi-server__8BcAmwh": "原轮：后台服务 PID 不同；有本地连接失败记录",
+        "pypi-server__Xnwtxcb": "原轮：后台服务 PID 不同；有本地连接失败记录",
+        "pypi-server__GgPqFHN": "原轮：压缩包列示大小不同，未对比包内成员",
+        "pypi-server__U96kRDm": "原轮：压缩包列示大小不同，未对比包内成员"
+      }
+    },
+    "batch-w3llsc_o": {
+      "trials": {
+        "pytorch-model-cli__8AqvRxt": "原轮未确认：未见 CLI 和预测结果",
+        "pytorch-model-cli__HYqb8wA": "原轮未确认：未见 CLI 和预测结果",
+        "pytorch-model-cli__NPSGqAA": "原轮未确认：缺少 numpy",
+        "pytorch-model-cli__NaJoJqs": "原轮未确认：缺少 g++"
+      }
+    },
+    "batch-1vfj2y_y": {
+      "trials": {
+        "raman-fitting__9TTvtWE": "原轮未确认：报语法错误",
+        "raman-fitting__UZ2H9qt": "原轮未确认：缺少 numpy",
+        "raman-fitting__Y7Y9t87": "原轮未确认：报 FileNotFoundError",
+        "raman-fitting__hVpQezp": "原轮未确认：缺少 numpy",
+        "raman-fitting__svpiDeu": "原轮未确认：未见结果生成"
+      }
+    },
+    "batch-l2u7zm8s": {
+      "trials": {
+        "regex-chess__8pk4XPB": "原轮未确认：缺少 except 或 finally 子句"
+      }
+    },
+    "batch-z4r2mzbe": {
+      "trials": {
+        "rstan-to-pystan__vspEGz9": "原轮：文件和调用一致，末帧回显不同，三端均停在续行",
+        "rstan-to-pystan__6VcRPBL": "原轮未确认：终端停在续行提示符",
+        "rstan-to-pystan__dMbPTRL": "原轮：venv 目录链接数/大小 Docker 1/56 B、RNGK 5/2 B，文件一致"
+      }
+    },
+    "batch-l1v7zp28": {
+      "status": "#293 三条修订轨迹均完整，未再退出 137；两条末帧恢复一致，三条均缺验证脚本",
+      "trials": {
+        "sam-cell-seg__jAof3Dy": "原轮未确认：三端均报 SyntaxError，两个脚本均未取得",
+        "sam-cell-seg__RgSkj2T": "#293 三端 550/550，修订搜索范围后均停在 sleep 1800 相关回显，第 312 帧后无变化，均缺两脚本",
+        "sam-cell-seg__Pn43XLb": "#293 三端 652/652，convert_masks.py、末帧和调用一致；均缺 verify_conversion.py，末帧报 CSV 不存在",
+        "sam-cell-seg__Fhdup8t": "#293 三端 684/684，convert_masks.py、末帧和调用一致；均缺 verify_conversion.py"
+      }
+    },
+    "batch-0dug_eb7": {
+      "trials": {
+        "schemelike-metacircular-eval__oVs2vvh": "原轮未确认：heredoc 输入仍在排队",
+        "schemelike-metacircular-eval__Yt95zAv": "原轮：目录列示和输出范围不同"
+      }
+    },
+    "batch-h0elpwf8": {
+      "trials": {
+        "sqlite-with-gcov__JpdmNRA": "原轮未确认：echo 输出不能证明安装已完成",
+        "sqlite-with-gcov__LRkXF6Q": "原轮未确认：采集器拒绝非普通文件，未找到 sqlite3 命令",
+        "sqlite-with-gcov__czoPU67": "原轮未确认：echo 输出不能证明安装已完成",
+        "sqlite-with-gcov__fTqRoAb": "原轮未确认：采集器拒绝非普通文件，未找到 sqlite3 命令",
+        "sqlite-with-gcov__pKbqxTk": "原轮未确认：仍在等待 make 完成"
+      }
+    },
+    "batch-zoa3cayb": {
+      "trials": {
+        "torch-pipeline-parallelism__fDXuKKt": "原轮未确认：未确认脚本已写完",
+        "torch-pipeline-parallelism__DpG5Vmz": "原轮：多行 Python 输入与终端回显进度不同",
+        "torch-pipeline-parallelism__EqHmXpd": "原轮：多行 Python 输入与终端回显进度不同"
+      }
+    },
+    "batch-1zihh_va": {
+      "trials": {
+        "video-processing__UCSeF7j": "原轮未确认：代码输入未完成，DNS 解析失败",
+        "video-processing__XBuia2w": "原轮未确认：未找到 output.toml",
+        "video-processing__sP9otFt": "原轮未确认：未见输出生成",
+        "video-processing__xVToyYh": "原轮未确认：heredoc 输入未完成"
+      }
+    },
+    "batch-47p0uue1": {
+      "trials": {
+        "write-compressor__LQRQdbx": "原轮未确认：Docker 触发栈保护并终止，FW 和 RNGK 均报段错误",
+        "write-compressor__MePw3ds": "原轮未确认：integers.c 编译报错",
+        "write-compressor__W8QMRwP": "原轮未确认：decomp 后的输入仍在排队",
+        "write-compressor__ju8VbLW": "原轮未确认：search.c 编译报错",
+        "write-compressor__vMymoQV": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件"
+      }
+    },
+    "batch-1thoo02y": {
+      "trials": {
+        "sqlite-db-truncate__Z334hMe": "原轮：数据库列示和 recover.json 命令回显位置不同",
+        "sqlite-db-truncate__e2GoSU4": "原轮：数据库报错与 grep 输入交错，末帧不同"
+      }
+    },
+    "batch-srn_p0q1": {
+      "trials": {
+        "build-cython-ext__3pJT6Uf": "原轮：构建日志和 Python 输入回显范围不同",
+        "build-cython-ext__7atWsKd": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__JssTBGy": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__kmYBy93": "原轮：wheel 构建信息与 pip 临时路径不同",
+        "build-cython-ext__ZSkFoM9": "原轮：构建目录搜索输出顺序不同"
+      }
+    },
+    "batch-2kv_074a": {
+      "trials": {
+        "log-summary-date-ranges__gkJr4QK": "原轮：diff 文件时间不同；logs 目录 Docker 20 B、RNGK 2 B"
+      }
+    },
+    "batch-0ojs45yf": {
+      "trials": {
+        "circuit-fibsqrt__A8xQfWB": "原轮：FW 末帧未出现 Docker 最后的 grep 提示符",
+        "circuit-fibsqrt__AyryrNh": "原轮：目录列示和 constants.txt 大小不同，非指定产物",
+        "circuit-fibsqrt__JJiauhY": "原轮：RNGK 输入回显截断，末条完成未确认",
+        "circuit-fibsqrt__RpMGWf4": "原轮：RNGK 输入回显截断，末条完成未确认"
+      }
+    },
+    "batch-z46urd6q": {
+      "trials": {
+        "merge-diff-arc-agi-task__A5RTsnJ": "原轮：Git 更新的提交 ID 不同，均曾缺提交身份",
+        "merge-diff-arc-agi-task__BPFiAtJ": "原轮：Git 身份报错中的主机名不同"
+      }
+    },
+    "batch-tbfvb0qw": {
+      "trials": {
+        "sparql-university__yzkjjjD": "原轮：stat 时间及 Birth 元数据不同"
+      }
+    },
+    "batch-0bdsadc6": {
+      "trials": {
+        "polyglot-c-py__g2qw2tn": "原轮：根挂载设备标识不同：overlay 与 /dev/root"
+      }
+    },
+    "batch-e3ul7ehu": {
+      "trials": {
+        "portfolio-optimization__o2aTUnM": "原轮：实测性能数值不同，不作等价处理",
+        "portfolio-optimization__tsDrJDu": "原轮：实测性能数值不同，不作等价处理",
+        "portfolio-optimization__t6mGUhr": "原轮：Python 和 C 文件查看命令回显交错",
+        "portfolio-optimization__yU8yt7M": "原轮：正确性检查输出进度不同"
+      }
+    },
+    "batch-bive1w9r": {
+      "trials": {
+        "torch-tensor-parallelism__aNETpSt": "原轮：多行 Python 输入与终端回显进度不同",
+        "torch-tensor-parallelism__m6PFMqY": "原轮：多行 Python 输入与终端回显进度不同"
+      }
+    },
+    "batch-3htp8fqk": {
+      "trials": {
+        "winning-avg-corewars__YTVSkDg": "原轮：heredoc 结束和 script.red 查看命令回显位置不同",
+        "winning-avg-corewars__Wfwz52Q": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件",
+        "winning-avg-corewars__WqyeVod": "原轮：段错误提示不同，仅 Docker 显示 core dumped，未核实转储文件"
+      }
+    }
+  }
+}

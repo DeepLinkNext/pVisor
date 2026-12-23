@@ -5877,7 +5877,7 @@
           "tool_call_id": "call_113_2",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "grep -R \"sam_model_registry\" -n .. | head -20\n",
+            "keystrokes": "grep -r \"sam_model_registry\" -n /app | head -20\n",
             "duration": 0.1
           }
         },

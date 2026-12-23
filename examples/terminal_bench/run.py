@@ -15,14 +15,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "replay"))
-from corpus import GRADED_TRIAL, inventory
+from corpus import inventory
 from replay import COMMAND_BUDGET, load_calls
 
 HERE = Path(__file__).resolve().parent
 REPLAY = HERE / "replay"
 TASKS = HERE / "tasks"
 BACKENDS = ("docker", "linux-fw", "rngk")
-VERIFIER_SHA = "345c3bd09ab6f6fe8c8361a58c0a47bf0a13b3fcb38a5ac7824e44ff855e8f72"
+PREPARE_ONLY = {"10", "26", "75"}
 
 
 def sha(path):
@@ -59,8 +59,9 @@ def fixtures(task, config):
     return task / "trajectories"
 
 
-def inputs(task, *, solution=False, trial=None):
+def inputs(task, *, trial=None):
     config = json.loads((task / "task.json").read_text())
+    config = {k: v for k, v in config.items() if not k.startswith("solution_")}
     if "skip_reason" in config:
         raise ValueError(config["skip_reason"])
     default = config["trial"]
@@ -73,19 +74,14 @@ def inputs(task, *, solution=False, trial=None):
         "image_trial" in config and trial != default
     ):
         raise ValueError("trial does not belong to this task")
-    if solution:
-        config["outputs"].extend(config.get("solution_outputs", []))
-    elif trial in config.get("checked_replay", {}):
+    if trial in config.get("checked_replay", {}):
         config["outputs"].extend(config["checked_replay"][trial])
     for name in config["outputs"]:
         if not name.startswith("/") or ".." in Path(name).parts:
             raise ValueError(f"expected an absolute guest file path: {name}")
     directory = fixtures(task, config)
-    if solution or trial == GRADED_TRIAL:
-        digest = config["solution_verifier_sha256"] if solution else VERIFIER_SHA
-        checked_input(directory / "verifier.py.txt", digest)
-    if solution:
-        return config, spec, []
+    for name, digest in auxiliary_inputs(config):
+        checked_input(directory / name, digest)
     entry = json.loads((directory / "manifest.json").read_text())[trial]
     if entry["source_sha256"] != config.get("probe_sha256", spec["sha256"]):
         raise ValueError(f"snapshot source mismatch: {trial}")
@@ -105,21 +101,18 @@ def command(args, log, seconds):
         ).returncode
 
 
-def image_recipe(task, spec, *, solution):
+def image_recipe(task, spec):
     recipe = "FROM " + spec["image"] + "\n" + (HERE / "tools.Dockerfile").read_text()
     extra = task / "prepare.Dockerfile"
     if extra.exists():
         recipe += "\n" + extra.read_text()
-    dependencies = task / "solution.Dockerfile"
-    if solution and dependencies.exists():
-        recipe += "\n" + dependencies.read_text()
     return recipe
 
 
-def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pull_timeout=900):
+def prepare(task, spec, runtime, record, tag, cli, docker, *, pull_timeout=900, build_timeout=900):
     context = runtime / "context"
     context.mkdir()
-    recipe = image_recipe(task, spec, solution=solution)
+    recipe = image_recipe(task, spec)
     (context / "Dockerfile").write_text(recipe)
     (record / "Dockerfile").write_text(recipe)
     archive = runtime / "image.tar"
@@ -144,7 +137,7 @@ def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pu
                 str(context),
             ],
             "build",
-            900,
+            build_timeout,
         ),
     ]
     if docker:
@@ -205,15 +198,12 @@ def copy_file(exe, container, remote, local):
         raise ValueError("not a regular file")
 
 
-def replay(
-    backend, cli, tag, workspace, record, config, calls, *, sync_commands=False, solution=False
-):
+def replay(backend, cli, tag, workspace, record, config, calls, *, sync_commands=False):
     dest = record / backend
     dest.mkdir()
     exe = "docker" if backend == "docker" else cli
     name = f"tb-{secrets.token_hex(8)}"
     os.environ["PVISOR_GUEST_KERNEL"] = "rust-native" if backend == "rngk" else "linux"
-    graded = config["trial"] == GRADED_TRIAL
     args = [
         exe,
         "run",
@@ -232,26 +222,30 @@ def replay(
         "/bin/bash",
         tag,
     ]
-    checked = not solution and config["trial"] in config.get("checked_replay", {})
-    if solution:
-        args.append("/inputs/solution.sh")
-        timeout = config.get("solution_timeout", 600)
-        if type(timeout) is not int or timeout <= 0:
-            raise ValueError("solution_timeout must be a positive integer in seconds")
-    else:
-        script = "checked-replay.sh" if checked else "guest-replay.sh"
-        args.extend([f"/inputs/{script}", "--workspace", "/inputs", "--output", "/tmp/replay.json"])
-        if not graded:
-            args.append("--calls-only")
-        timeout = math.ceil(config["wait"]) + 180 + len(calls)
-        if config.get("pace_heredoc"):
-            args.extend(["--pace-heredoc", config["pace_heredoc"]])
-        if config.get("mode") == "checked-probe":
-            args.append("--require-probe-exit")
-            timeout += COMMAND_BUDGET
-        elif sync_commands or checked:
-            args.append("--sync-commands")
-            timeout += COMMAND_BUDGET
+    checked = config["trial"] in config.get("checked_replay", {})
+    script = "checked-replay.sh" if checked else "guest-replay.sh"
+    args.extend(
+        [
+            f"/inputs/{script}",
+            "--workspace",
+            "/inputs",
+            "--output",
+            "/tmp/replay.json",
+            "--calls-only",
+        ]
+    )
+    timeout = math.ceil(config["wait"]) + 180 + len(calls)
+    if config.get("pace_heredoc"):
+        args.extend(["--pace-heredoc", config["pace_heredoc"]])
+    if config.get("mode") == "checked-probe":
+        args.append("--require-probe-exit")
+        timeout += COMMAND_BUDGET
+    elif sync_commands or checked:
+        args.append("--sync-commands")
+        timeout += COMMAND_BUDGET
+    elif config.get("mode") == "--sync-final-shell":
+        args.append("--sync-final-shell")
+        timeout += 10
     result = {"backend": backend, "complete": False, "calls": 0, "files": {}, "copy_errors": {}}
     print(config["trial"], backend, "start", flush=True)
     try:
@@ -264,12 +258,21 @@ def replay(
             )
         )[0]["State"]
         save(dest / "state.json", state)
-        actual = []
-        if not solution:
-            copy_file(exe, name, "/tmp/replay.json", dest / "replay.json")
-            data = json.loads((dest / "replay.json").read_bytes())
-            actual = data["calls"]
-            result.update(calls=len(actual), reward=data.get("reward"))
+        copy_file(exe, name, "/tmp/replay.json", dest / "replay.json")
+        data = json.loads((dest / "replay.json").read_bytes())
+        actual = data["calls"]
+        result["calls"] = len(actual)
+        if config.get("mode") == "--sync-final-shell":
+            final = next(
+                (c for c in reversed(actual) if c["function_name"] == "bash_command"), None
+            )
+            if not final or not final.get("final_shell_check"):
+                raise ValueError("missing final shell confirmation")
+            result.update(
+                final_shell_check=final["final_shell_check"],
+                shell_status=final["shell_status"],
+                sync_seconds=final["sync_seconds"],
+            )
         if sync_commands or checked or config.get("mode") == "checked-probe":
             result.update(
                 command_sync_through=data["command_sync_through"],
@@ -292,7 +295,6 @@ def replay(
                 for x, y in zip(actual, calls)
                 for k in ("step_id", "tool_call_id", "function_name")
             )
-            and (solution or not graded or result["reward"] == 1)
         )
         for index, path in enumerate(config["outputs"]):
             local = dest / f"artifact-{index}"
@@ -306,7 +308,7 @@ def replay(
                 result["copy_errors"][path] = (getattr(exc, "stderr", None) or b"").decode(
                     errors="replace"
                 )[-240:] or str(exc)
-        if (solution or checked or config.get("mode") == "checked-probe") and result["copy_errors"]:
+        if (checked or config.get("mode") == "checked-probe") and result["copy_errors"]:
             result["complete"] = False
     except (OSError, KeyError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         result["complete"] = False
@@ -317,7 +319,7 @@ def replay(
         finally:
             if command([exe, "rm", "-f", name], dest / "cleanup.log", 60):
                 raise RuntimeError(f"failed to remove {name}; see {dest}")
-    progress = "solution" if solution else f"{result['calls']}/{len(calls)}"
+    progress = f"{result['calls']}/{len(calls)}"
     print(backend, progress, result.get("seconds"), result["complete"])
     return result
 
@@ -335,33 +337,40 @@ def compare(ref, run, outputs):
     return "no target files"
 
 
-def stage(task, config, spec, workspace, solution):
+def auxiliary_inputs(config):
+    for name, digest in config.get("shared_inputs", {}).items():
+        if (
+            not name
+            or Path(name).name != name
+            or name
+            in (
+                "..",
+                "solution.sh",
+                "test_outputs.py",
+                "verifier.py.txt",
+                "trajectory.json",
+                "replay.py",
+                "guest-replay.sh",
+                "checked-replay.sh",
+            )
+        ):
+            raise ValueError(f"invalid auxiliary input: {name}")
+        yield name, digest
+
+
+def stage(task, config, spec, workspace):
     workspace.mkdir()
     directory = fixtures(task, config)
-    if solution:
-        shutil.copyfile(task / "solution.sh", workspace / "solution.sh")
-        for name, digest in config.get("solution_inputs", {}).items():
-            if (
-                not name
-                or Path(name).name != name
-                or name in ("..", "solution.sh", "test_outputs.py")
-            ):
-                raise ValueError(f"invalid solution input: {name}")
-            shutil.copyfile(directory / name, workspace / name)
-            checked_input(workspace / name, digest)
-    else:
-        for path in [REPLAY / "replay.py", REPLAY / "guest-replay.sh"]:
-            shutil.copyfile(path, workspace / path.name)
-        if config["trial"] in config.get("checked_replay", {}):
-            shutil.copyfile(task / "checked-replay.sh", workspace / "checked-replay.sh")
-        shutil.copyfile(directory / config["trial"] / "replay.json", workspace / "trajectory.json")
-        if sha(workspace / "trajectory.json") != spec["sha256"]:
-            raise ValueError("trajectory changed during staging")
-    if solution or config["trial"] == GRADED_TRIAL:
-        digest = config["solution_verifier_sha256"] if solution else VERIFIER_SHA
-        shutil.copyfile(directory / "verifier.py.txt", workspace / "test_outputs.py")
-        if sha(workspace / "test_outputs.py") != digest:
-            raise ValueError("verifier changed during staging")
+    for path in [REPLAY / "replay.py", REPLAY / "guest-replay.sh"]:
+        shutil.copyfile(path, workspace / path.name)
+    if config["trial"] in config.get("checked_replay", {}):
+        shutil.copyfile(task / "checked-replay.sh", workspace / "checked-replay.sh")
+    shutil.copyfile(directory / config["trial"] / "replay.json", workspace / "trajectory.json")
+    if sha(workspace / "trajectory.json") != spec["sha256"]:
+        raise ValueError("trajectory changed during staging")
+    for name, digest in auxiliary_inputs(config):
+        shutil.copyfile(directory / name, workspace / name)
+        checked_input(workspace / name, digest)
     return {p.name: sha(p) for p in workspace.iterdir()}
 
 
@@ -375,11 +384,7 @@ def main():
         action="store_true",
         help="Run a separate --sync-commands comparison on the same image",
     )
-    mode.add_argument(
-        "--solution",
-        action="store_true",
-        help="Run this task's solution.sh instead of replaying the agent",
-    )
+    parser.add_argument("--trial", help="Replay one of this task's pinned trial IDs")
     mode.add_argument(
         "--all-trajectories",
         action="store_true",
@@ -392,8 +397,8 @@ def main():
     if args.compare_sync_commands and args.backend != "all":
         parser.error("--compare-sync-commands requires run.sh")
     task = args.task.resolve()
-    if args.solution and (args.backend == "prepare" or not (task / "solution.sh").is_file()):
-        parser.error("--solution requires a runnable task with solution.sh")
+    if args.backend != "prepare" and task.name in PREPARE_ONLY:
+        parser.error("Skipped by safety review: prepare only")
     available = trials(task)
     if not available:
         reason = json.loads((task / "task.json").read_text())["skip_reason"]
@@ -401,8 +406,10 @@ def main():
             print(f"Skipped: {reason}")
             return
         parser.error(reason)
-    selected = available if args.all_trajectories else [None]
-    batches = [inputs(task, solution=args.solution, trial=trial) for trial in selected]
+    if args.trial is not None and (args.all_trajectories or args.trial not in available):
+        parser.error("--trial requires a single pinned trial for this task")
+    selected = available if args.all_trajectories else [args.trial]
+    batches = [inputs(task, trial=trial) for trial in selected]
     if args.check_probe and "image_trial" not in batches[0][0]:
         parser.error("--check-probe requires a local probe")
     if args.backend == "prepare":
@@ -417,7 +424,7 @@ def main():
     minimum = 16 if args.compare_sync_commands else 12
     if shutil.disk_usage(work).free < minimum * 2**30:
         raise SystemExit(f"At least {minimum} GiB of free space required")
-    prefix = "solution-" if args.solution else "batch-" if args.all_trajectories else "run-"
+    prefix = "batch-" if args.all_trajectories else "run-"
     record = Path(tempfile.mkdtemp(prefix=prefix, dir=work))
     print(record, flush=True)
     binary_sha = sha(Path(cli))
@@ -446,15 +453,21 @@ def main():
                 expected=len(calls),
                 wait=round(wait, 3),
                 binary_sha256=binary_sha,
-                inputs=stage(task, config, spec, workspace, args.solution),
+                inputs=stage(task, config, spec, workspace),
                 runs=[],
             )
             if os.getenv("TB_ROUND"):
                 summary["round"] = os.environ["TB_ROUND"]
-            if args.solution:
-                summary.update(selection="solution", mode="solution", backends=arms)
-            if args.check_probe:
+            if "image_trial" in config:
                 summary["mode"] = "checked-probe"
+            elif not args.compare_sync_commands and config["trial"] in config.get(
+                "final_shell_trials", []
+            ):
+                summary["mode"] = "--sync-final-shell"
+            elif not args.compare_sync_commands and config["trial"] in config.get(
+                "sync_trials", []
+            ):
+                summary["mode"] = "--sync-commands"
             save(folder / "summary.json", summary)
             attempts.append((folder, summary, workspace, calls))
         folder, attempt, workspace, calls = attempts[0]
@@ -467,8 +480,8 @@ def main():
                 tag,
                 cli,
                 "docker" in arms,
-                solution=args.solution,
                 pull_timeout=attempt.get("pull_timeout", 900),
+                build_timeout=attempt.get("build_timeout", 900),
             )
             if args.compare_sync_commands:
                 diagnostic = Path(tempfile.mkdtemp(prefix="sync-", dir=work))
@@ -502,14 +515,13 @@ def main():
                         attempt,
                         calls,
                         sync_commands=attempt["mode"] == "--sync-commands",
-                        solution=args.solution,
                     )
                     if attempt["inputs"] != {p.name: sha(p) for p in workspace.iterdir()}:
                         raise RuntimeError("replay inputs changed")
                     if attempt["runs"]:
                         ref = attempt["runs"][0]
                         run["comparison"] = compare(ref, run, attempt["outputs"])
-                        if not args.solution and ref["complete"] and run["complete"]:
+                        if ref["complete"] and run["complete"]:
                             run["frame_matches"] = ref["frame"] == run["frame"]
                     attempt["runs"].append(run)
                     save(folder / "summary.json", attempt)

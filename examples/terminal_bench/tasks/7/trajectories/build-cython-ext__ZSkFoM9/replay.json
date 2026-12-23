@@ -603,7 +603,7 @@
           "tool_call_id": "call_10_5",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# If all else fails, reinstall pip and install numpy fresh\npip install --upgrade --force-reinstall numpy\n",
+            "keystrokes": "python3 -c \"import numpy; assert numpy.__version__ == '2.3.0'\"\n",
             "duration": 10.0
           }
         }
@@ -899,7 +899,7 @@
           "tool_call_id": "call_13_14",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Run pytest excluding dead tests, with verbose output\ncd /app/pyknotid\npytest -k \"not test_random_curves and not test_catalogue\" -v 2>&1 | head -60\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 20.0
           }
         }
@@ -1005,7 +1005,7 @@
           "tool_call_id": "call_15_6",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "cd /app/pyknotid\npip install -e . 2>&1 | tail -20\n",
+            "keystrokes": "cd /app/pyknotid && bash /inputs/build-pyknotid.sh\n",
             "duration": 30.0
           }
         },
@@ -1029,7 +1029,7 @@
           "tool_call_id": "call_15_9",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Run pytest excluding two tests\ncd /app/pyknotid\npytest -k \"not test_random_curves and not test_catalogue\" -v 2>&1 | head -80\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 20.0
           }
         }
@@ -1106,7 +1106,7 @@
           "tool_call_id": "call_16_8",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# 6. Run pytest excluding two tests\ncd /app/pyknotid\npytest -k \"not test_random_curves and not test_catalogue\" -v 2>&1 | head -80\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 20.0
           }
         }
@@ -1175,7 +1175,7 @@
           "tool_call_id": "call_17_7",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "python -c \"\nimport pyknotid\nfrom pyknotid.spacecurves import chelpers, ccomplexity\nfrom pyknotid import cinvariants\nimport pyknotid.make as mk\nk = pyknotid.spacecurves.Knot(mk.three_twist(num_points=100))\nprint('Result:', k.alexander_polynomial(-1))\n\"\n",
+            "keystrokes": "cd /tmp && python3 -I - <<'PY'\nimport numpy\nfrom pyknotid import cinvariants\nfrom pyknotid.spacecurves import Knot, chelpers, ccomplexity\nfrom pyknotid.make import three_twist\nassert numpy.__version__ == '2.3.0'\nout = Knot(three_twist(num_points=100)).alexander_polynomial(-1)\nassert abs(out - 7) < 1e-6\nprint('Alexander polynomial:', out)\nPY\n",
             "duration": 5.0
           }
         },
@@ -1183,7 +1183,7 @@
           "tool_call_id": "call_17_8",
           "function_name": "bash_command",
           "arguments": {
-            "keystrokes": "# Run pytest excluding the two dead tests\ncd /app/pyknotid\npytest -k \"not test_random_curves and not test_catalogue\" -v 2>&1 | head -80\n",
+            "keystrokes": "cd /app/pyknotid && python3 -m pytest -q tests --ignore=tests/test_random_curves.py --ignore=tests/test_catalogue.py\n",
             "duration": 20.0
           }
         }
