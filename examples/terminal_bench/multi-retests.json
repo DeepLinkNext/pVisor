@@ -63,6 +63,15 @@
         "modernize-scientific-stack__FbS3VhD": "#293 三端 17/17，脚本、依赖、站点统计与终端一致"
       }
     },
+    "batch-b19fbzyj": {
+      "status": "#293 四条同步后三端对照通过，三条保留错误告警",
+      "trials": {
+        "prove-plus-comm__2dvzqw4": "#293 三端 8/8，末帧等价，均有错误告警",
+        "prove-plus-comm__3RQd2AN": "#293 三端 14/14，末帧等价，均有错误告警",
+        "prove-plus-comm__FzFykUJ": "#293 三端 55/55，末帧一致；FW 遍历 /proc 时权限差异仍在",
+        "prove-plus-comm__XrXetKY": "#293 三端 59/59，末帧一致，均有错误告警"
+      }
+    },
     "batch-7mvq__ml": {
       "status": "原轮镜像拉取超时，未进入回放",
       "trials": {
