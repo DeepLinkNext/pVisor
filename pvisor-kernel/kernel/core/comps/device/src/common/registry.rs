@@ -5,15 +5,16 @@
 //! [`init`] creates the sysfs roots, and [`get`] provides access to them through [`Registry`].
 //! The registry also keeps registered buses and classes alive.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::fmt::Write;
 
-use aster_systree::SysObj;
+use aster_systree::{SysObj, SysPerms};
 use ostd::sync::Mutex;
 use spin::Once;
 
 use crate::common::{
-    DevKind, Result, SysStr,
-    node::{Dir, GlueDirs, SysTreeEdit},
+    DevKind, Error, Result, SysStr,
+    node::{Dir, DirAttrOps, GlueDirs, SysTreeEdit},
     subsystem::SubsystemOps,
 };
 
@@ -94,6 +95,14 @@ impl Registry {
         let dev_char = Dir::new(SysStr::from("char"));
         let dev_block = Dir::new(SysStr::from("block"));
 
+        let system = Dir::new(SysStr::from("system"));
+        let cpu = Dir::with_attrs(
+            SysStr::from("cpu"),
+            &CPU_LISTS.map(|name| (name, SysPerms::DEFAULT_RO_ATTR_PERMS)),
+        )?;
+        cpu.set_ops(Box::new(CpuListOps));
+        system.attach_child(cpu)?;
+        devices.attach_child(system)?;
         devices.attach_child(virtual_dir.clone())?;
         dev.attach_child(dev_char.clone())?;
         dev.attach_child(dev_block.clone())?;
@@ -117,3 +126,21 @@ impl Registry {
 }
 
 static REGISTRY: Once<Registry> = Once::new();
+
+const CPU_LISTS: [&str; 3] = ["possible", "present", "online"];
+
+struct CpuListOps;
+
+impl DirAttrOps for CpuListOps {
+    fn show(&self, name: &str, w: &mut dyn Write) -> Result<()> {
+        if !CPU_LISTS.contains(&name) {
+            return Err(Error::NotFound);
+        }
+        // All guest CPUs start at boot and cannot be hot-unplugged.
+        match ostd::cpu::num_cpus() {
+            1 => writeln!(w, "0")?,
+            n => writeln!(w, "0-{}", n - 1)?,
+        }
+        Ok(())
+    }
+}

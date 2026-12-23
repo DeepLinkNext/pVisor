@@ -1483,8 +1483,10 @@ python3 pvisor-kernel/tests/resource_matrix.py \
 ```
 
 The matrix covers odd CPU counts, the 16→17 MiB admission step, and up to
-64 vCPUs. Each case checks that the initial affinity mask contains exactly the
-configured CPUs and that concurrent userspace threads actually execute on
+64 vCPUs. Each case checks that the initial affinity mask and the read-only
+`possible`, `present` and `online` lists under `/sys/devices/system/cpu/`
+match the configured guest CPUs (`0` or `0-N` for last CPU ID N),
+and that concurrent userspace threads actually execute on
 every vCPU. It also checks named stdio, shared-rootfs contents and authenticated
 exit status. Use `--case VCPUS:MIB` (repeatable) to target particular pairs.
 Each run gets a fresh rootfs and has a 30-second deadline; increase `--timeout`
