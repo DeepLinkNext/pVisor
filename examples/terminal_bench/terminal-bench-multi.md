@@ -50,7 +50,7 @@
 | 21 | `compile-compcert` | 1/5 | 0/1 | 6 | 离线环境缺 Git，交互分叉；三端均中断 | `batch-qessfdlq` |
 | 23 | `constraints-scheduling` | 5/5 | 3/5 | 15 | 完成，需排查 | `batch-opguuq89` |
 | 24 | `count-dataset-tokens` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-kbf61anh` |
-| 25 | `custom-memory-heap-crash` | 5/5 | 0/5 | 15 | #293 RNGK：长 heredoc 间歇性未写完 | `batch-7rw2c80z` |
+| 25 | `custom-memory-heap-crash` | 5/5 | 0/5 | 15 | #293 RNGK：Valgrind FIFO 故障未再现，长 heredoc 间歇性未写完 | `batch-7rw2c80z` |
 | 31 | `financial-document-processor` | 5/5 | 2/5 | 15 | 完成，需排查 | `batch-jop_vpms` |
 | 33 | `gcode-to-text` | 5/5 | 5/5 | 15 | 完成 | `batch-5cp0gy6e` |
 | 39 | `llm-inference-batching-scheduler` | 5/5 | 5/5 | 15 | 完成 | `batch-xt2i2axy` |
@@ -182,10 +182,10 @@
 | 24 | `count-dataset-tokens__ZAPGjHm` | 回放 | 需排查（告警） | 125.449 | 133.191 | 126.539 | +6.2% | +0.9% | 均缺失 / 均缺失 | 等价 / 等价 | 一致 / 一致 | 未确认 / 未确认 | `batch-kbf61anh` |
 | 24 | `count-dataset-tokens__kx5mYHz` | 回放 | 需排查（告警） | 358.060 | 366.324 | 358.481 | +2.3% | +0.1% | 均缺失 / 均缺失 | 一致 / 一致 | 一致 / 一致 | 未确认 / 未确认 | `batch-kbf61anh` |
 | 25 | `custom-memory-heap-crash__EeNF35C` | 回放 | #293 RNGK 文件 2/3 一致，1 次停在 EOF；末帧均不同 | 95.890 | 112.836 | 99.744 | +17.7% | +4.0% | 一致 / 不同 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
-| 25 | `custom-memory-heap-crash__H4g5g8F` | 回放 | 需排查（告警） | 48.737 | 53.589 | 48.711 | +10.0% | -0.1% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
-| 25 | `custom-memory-heap-crash__iYE8R78` | 回放 | 需排查（告警） | 105.079 | 121.819 | 105.733 | +15.9% | +0.6% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
-| 25 | `custom-memory-heap-crash__rXtUMXp` | 回放 | 需排查（告警） | 131.924 | 152.675 | 132.630 | +15.7% | +0.5% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
-| 25 | `custom-memory-heap-crash__zbpfBR6` | 回放 | 需排查（告警） | 40.433 | 58.119 | 41.307 | +43.7% | +2.2% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
+| 25 | `custom-memory-heap-crash__H4g5g8F` | 回放 | #293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同 | 48.737 | 53.589 | 48.711 | +10.0% | -0.1% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
+| 25 | `custom-memory-heap-crash__iYE8R78` | 回放 | #293 RNGK 文件一致，未见 FIFO 错误，末次 Valgrind 仅见回显 | 105.079 | 121.819 | 105.733 | +15.9% | +0.6% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
+| 25 | `custom-memory-heap-crash__rXtUMXp` | 回放 | #293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同 | 131.924 | 152.675 | 132.630 | +15.7% | +0.5% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
+| 25 | `custom-memory-heap-crash__zbpfBR6` | 回放 | #293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同 | 40.433 | 58.119 | 41.307 | +43.7% | +2.2% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-7rw2c80z` |
 | 31 | `financial-document-processor__EDBpBJM` | 回放 | 需排查（告警） | 335.236 | 376.482 | 336.353 | +12.3% | +0.3% | 一致 / 一致 | 等价 / 不同 | 一致 / 一致 | 等价 / 不同 | `batch-jop_vpms` |
 | 31 | `financial-document-processor__JxxHpUQ` | 回放 | 对照通过 | 106.238 | 111.004 | 106.848 | +4.5% | +0.6% | 一致 / 一致 | 等价 / 等价 | 一致 / 一致 | 等价 / 等价 | `batch-jop_vpms` |
 | 31 | `financial-document-processor__P2kwf22` | 回放 | 需排查 | 440.914 | 448.670 | 441.951 | +1.8% | +0.2% | 均缺失 / 均缺失 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-jop_vpms` |

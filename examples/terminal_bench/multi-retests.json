@@ -15,9 +15,13 @@
       }
     },
     "batch-7rw2c80z": {
-      "status": "#293 RNGK：长 heredoc 间歇性未写完",
+      "status": "#293 RNGK：Valgrind FIFO 故障未再现，长 heredoc 间歇性未写完",
       "trials": {
-        "custom-memory-heap-crash__EeNF35C": "#293 RNGK 文件 2/3 一致，1 次停在 EOF；末帧均不同"
+        "custom-memory-heap-crash__EeNF35C": "#293 RNGK 文件 2/3 一致，1 次停在 EOF；末帧均不同",
+        "custom-memory-heap-crash__H4g5g8F": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
+        "custom-memory-heap-crash__zbpfBR6": "#293 RNGK 文件一致，Valgrind 0 errors；末帧仍不同",
+        "custom-memory-heap-crash__iYE8R78": "#293 RNGK 文件一致，未见 FIFO 错误，末次 Valgrind 仅见回显",
+        "custom-memory-heap-crash__rXtUMXp": "#293 RNGK 文件一致，Valgrind 明确泄漏 0 B；末帧仍不同"
       }
     },
     "batch-gc16jq1o": {
