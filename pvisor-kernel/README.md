@@ -528,6 +528,12 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 
 ### Filesystem transport
 
+Each VirtioFS instance holds its anonymous device ID until the filesystem
+is dropped. This keeps WAL upper files distinct from lower files even when
+their published inode numbers overlap. Compile `tests/virtiofs_device_ids.c`
+with `cc -static -O2 -Wall -Wextra -Werror` and pass two independent virtio-fs
+volume roots, not two paths on the same filesystem. Expect `VIRTIOFS_DEVICE_IDS_OK`.
+
 The immutable Image Pack index accounts regular files in 4 KiB units and
 reports zero data sectors for directories and inline symlinks, matching the
 host projection. A live merged overlay directory reports one link rather
