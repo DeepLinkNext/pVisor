@@ -34,6 +34,7 @@
     },
     "batch-7xk43h4r": {
       "trials": {
+        "build-pov-ray__gvWpm3D": "原轮未确认：三端未取得 povray，测试脚本明确因二进制缺失而跳过",
         "build-pov-ray__EeZTGwE": "RNGK lscpu 缺 CPU 列表已修复（3805d8b0，1/2/3 核探针）；三端 povray 缺失未解决",
         "build-pov-ray__5EYC4qg": "原轮未确认：povray 路径不存在",
         "build-pov-ray__PLcWTGm": "原轮未确认：缺少源码归档",
@@ -51,6 +52,7 @@
     "batch-qessfdlq": {
       "status": "KzQggf6 缺 Git，交互分叉；其余已完成轨迹未取得 ccomp",
       "trials": {
+        "compile-compcert__aBGkvzK": "原轮未确认：三端缺 ccomp，末帧显示 opam 不存在",
         "compile-compcert__ZCze9LD": "原轮未确认：三端缺 ccomp，末帧均未找到 test.out",
         "compile-compcert__RPeywtN": "原轮未确认：三端均报克隆后仓库不存在，未取得 ccomp",
         "compile-compcert__7fR3a5t": "原轮未确认：未取得 ccomp，Docker 报 opam 未找到",
