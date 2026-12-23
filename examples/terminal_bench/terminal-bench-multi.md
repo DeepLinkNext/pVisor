@@ -9,13 +9,13 @@
 <!-- tb-round:start -->
 ## 本轮结果：`tb-multi-256adde0`
 
-本轮计划 **52** 题，**41/51** 题完成全部轨迹，**220/255** 条轨迹三端完整，**75** 条对照通过。探针单列。最近记录：2026-12-23 08:27:04 +0800。
+本轮计划 **52** 题，**41/51** 题完成全部轨迹，**220/255** 条轨迹三端完整，**75** 条对照通过。探针单列。最近记录：2026-12-23 08:33:47 +0800。
 
 | 模式 | 后端 | 完整/已运行 | 配对轨迹数 | 配对总秒数 | 相对 Docker | 扣除规定等待（秒） | 文件同/可比 | 终端同/可比 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 回放 | Docker | 220/221 | 215 | 39667.164 | — | 429.054 | — | — |
 | 回放 | Linux FW | 217/218 | 215 | 44236.603 | +11.5% | 4998.493 | 142/143 | 126/215 |
-| 回放 | RNGK | 215/217 | 215 | 39877.541 | +0.5% | 639.431 | 143/144 | 133/215 |
+| 回放 | RNGK | 215/218 | 215 | 39877.541 | +0.5% | 639.431 | 143/144 | 133/215 |
 | 同步 | Docker | 5/5 | 5 | 527.836 | — | 89.936 | — | — |
 | 同步 | Linux FW | 5/5 | 5 | 749.648 | +42.0% | 311.748 | 5/5 | 3/5 |
 | 同步 | RNGK | 5/5 | 5 | 556.887 | +5.5% | 118.987 | 5/5 | 2/5 |
@@ -47,7 +47,7 @@
 | 17 | `chess-best-move` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-uiqfqx2l` |
 | 18 | `circuit-fibsqrt` | 5/5 | 1/5 | 15 | 完成，需排查 | `batch-0ojs45yf` |
 | 19 | `cobol-modernization` | 5/5 | 3/5 | 15 | 完成，需排查 | `batch-bo1h1bfe` |
-| 21 | `compile-compcert` | 1/5 | 0/1 | 5 | #293 片段诊断：轨迹关闭终端 | `batch-qessfdlq` |
+| 21 | `compile-compcert` | 1/5 | 0/1 | 6 | 离线环境缺 Git，交互分叉；三端均中断 | `batch-qessfdlq` |
 | 23 | `constraints-scheduling` | 5/5 | 3/5 | 15 | 完成，需排查 | `batch-opguuq89` |
 | 24 | `count-dataset-tokens` | 5/5 | 0/5 | 15 | 完成，需排查 | `batch-kbf61anh` |
 | 25 | `custom-memory-heap-crash` | 5/5 | 0/5 | 15 | #293 RNGK：长 heredoc 间歇性未写完 | `batch-7rw2c80z` |
@@ -170,7 +170,7 @@
 | 19 | `cobol-modernization__axYj8Wi` | 回放 | 对照通过 | 67.242 | 108.260 | 67.264 | +61.0% | 0.0% | 一致 / 一致 | 等价 / 等价 | 一致 / 一致 | 等价 / 等价 | `batch-bo1h1bfe` |
 | 19 | `cobol-modernization__cxRpyYY` | 回放 | 对照通过 | 36.651 | 57.256 | 38.087 | +56.2% | +3.9% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-bo1h1bfe` |
 | 21 | `compile-compcert__7fR3a5t` | 回放 | 需排查 | 1659.031 | 1696.132 | 1660.451 | +2.2% | +0.1% | 均缺失 / 均缺失 | 一致 / 一致 | 一致 / 一致 | 未确认 / 未确认 | `batch-qessfdlq` |
-| 21 | `compile-compcert__KzQggf6` | 回放 | #293 FW、RNGK 片段复现：第 197 次 Ctrl-D 退出外层 Shell | 1132.328 | 1172.347 | — | — | — | — / — | — / — | — / — | — / — | `batch-qessfdlq` |
+| 21 | `compile-compcert__KzQggf6` | 回放 | 三端均 197/316：原密码提示未出现，Ctrl-D 关闭外层 Shell；#293 片段复现 | 1132.328 | 1172.347 | 1132.419 | — | — | — / — | — / — | — / — | — / — | `batch-qessfdlq` |
 | 23 | `constraints-scheduling__JMn9jnq` | 回放 | 对照通过 | 3.417 | 20.890 | 3.806 | +511.3% | +11.4% | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | 一致 / 一致 | `batch-opguuq89` |
 | 23 | `constraints-scheduling__NS6kQza` | 回放 | 需排查 | 13.261 | 20.682 | 14.300 | +56.0% | +7.8% | 一致 / 一致 | 不同 / 不同 | 一致 / 一致 | 不同 / 不同 | `batch-opguuq89` |
 | 23 | `constraints-scheduling__YoLPNoY` | 回放 | 对照通过（告警） | 1.220 | 3.901 | 1.707 | +219.7% | +39.9% | 一致 / 一致 | 一致 / 等价 | 一致 / 一致 | 一致 / 等价 | `batch-opguuq89` |
@@ -386,7 +386,8 @@ CLI SHA-256：`555fc614ce00175669bf1c1e5a2af9cb9d1ea58faf0166eb7b7ef8131f1cb00e`
 | [512 MiB 回归用例](../../pvisor-kernel/tests/copy_xattr.py)，生成 1 万文件再复制两轮 | 151 | `COPY_XATTR_OK`，0 |
 | 2 GiB，生成 1 万文件再用 `shutil.copy2` 复制八轮 | 约 5.1 万文件时 151 | 9 万文件完成，抽查内容一致，0 |
 
-**另查 #21 `KzQggf6`（片段诊断，不计为整轨复测）。** 主轮 Docker、Linux FW 均在第 197/316 次调用后退出。
+**另查 #21 `KzQggf6`（片段诊断，不计为整轨复测）。** 主轮三端均在第 197/316 次调用后退出。
+核对[上游轨迹](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/resolve/572b2614be2c0cb2527e14f5b1e4026f1072e6c1/submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon/compile-compcert__KzQggf6/agent/trajectory.json)摘要后发现，`call_7_5` 所在步骤及第 36、40 步的原始末帧均为 Git 密码提示；本地三端却是 `git: command not found`，随后按键落到了 Shell。
 新版在同一任务镜像上只回放第 187–198 次调用，Linux FW 和 RNGK 均记录 11/12 次，回放器退出码为 1。
 第 187 次 `exit` 退出内层 Shell，第 197 次 `Ctrl-D` 关闭外层 Shell，两个后端均记录 `pane_dead=true`，
-在第 198 次 `call_35_1` 前报 `Guest terminal exited`。这是轨迹按键导致终端关闭，不能归为后端崩溃。
+在第 198 次 `call_35_1` 前报 `Guest terminal exited`。这是离线回放的交互状态分叉，不是后端崩溃，也不代表上游运行退出了两层 Shell。

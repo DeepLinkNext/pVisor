@@ -9,9 +9,9 @@
       }
     },
     "batch-qessfdlq": {
-      "status": "#293 片段诊断：轨迹关闭终端",
+      "status": "离线环境缺 Git，交互分叉；三端均中断",
       "trials": {
-        "compile-compcert__KzQggf6": "#293 FW、RNGK 片段复现：第 197 次 Ctrl-D 退出外层 Shell"
+        "compile-compcert__KzQggf6": "三端均 197/316：原密码提示未出现，Ctrl-D 关闭外层 Shell；#293 片段复现"
       }
     },
     "batch-7rw2c80z": {
