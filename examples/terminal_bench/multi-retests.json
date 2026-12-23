@@ -1,5 +1,11 @@
 {
   "tb-multi-256adde0": {
+    "batch-z426app1": {
+      "status": "#293 同步后剩余一条差异消失",
+      "trials": {
+        "cancel-async-tasks__ausW9LF": "#293 同步后三端严格一致（18/18）"
+      }
+    },
     "batch-ipldkrf6": {
       "status": "#293 三条差异轨迹同步后三端严格一致",
       "trials": {
