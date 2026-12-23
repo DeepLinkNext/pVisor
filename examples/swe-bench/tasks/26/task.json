@@ -1,6 +1,0 @@
-{
-  "number": 26,
-  "instance": "sympy__sympy-12489",
-  "image": "docker.io/swebench/sweb.eval.x86_64.sympy_1776_sympy-12489@sha256:97d5e3120174bd85719c4e96148c9a1fefc3360f9c276fbea417f9167d0ee8f9",
-  "replay_sha256": "903b445208b70ae6ecf5da2513dfdeacd03694a524c30202e0a159276148a720"
-}

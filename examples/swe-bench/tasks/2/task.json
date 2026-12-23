@@ -1,6 +1,0 @@
-{
-  "number": 2,
-  "instance": "mwaskom__seaborn-3187",
-  "image": "docker.io/swebench/sweb.eval.x86_64.mwaskom_1776_seaborn-3187@sha256:6c0cd3296b90a84889796531ab87a0ed8779015b2bbd2e8d99adbdef95397b03",
-  "replay_sha256": "f2982f17fa76d35bac6ba6d64a5c5850cc20e388143da9428308b1d5f3b1ce58"
-}

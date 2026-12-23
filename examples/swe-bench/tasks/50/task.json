@@ -1,6 +1,0 @@
-{
-  "number": 50,
-  "instance": "pydata__xarray-4687",
-  "image": "docker.io/swebench/sweb.eval.x86_64.pydata_1776_xarray-4687@sha256:530359b318941f6a3649f33c204f8426cf7ebf4b097f9770b114498020dc2458",
-  "replay_sha256": "f864ae01adb221a08bfb21f069c9abbce0fb369bafb6d67a31ed1952fa748254"
-}
