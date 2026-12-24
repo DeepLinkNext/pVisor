@@ -18,7 +18,7 @@ from tests.fixtures import ROOT
 
 def _make_budget():
     spec = importlib.util.spec_from_file_location(
-        "check_core_budget", ROOT / "scripts/ci/check_core_budget.py"
+        "check_application_boundaries", ROOT / "scripts/ci/check_application_boundaries.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -155,7 +155,9 @@ class ApplicationBoundaryTests(unittest.TestCase):
             )
             binary = tmp_path / "pvisor"
             binary.write_bytes(b"")
-            resources.enter_context(mock.patch("sys.argv", ["check_core_budget.py", str(binary)]))
+            resources.enter_context(
+                mock.patch("sys.argv", ["check_application_boundaries.py", str(binary)])
+            )
             for size in (1, 1000):
                 captured_stdout.seek(0)
                 captured_stdout.truncate()

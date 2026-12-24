@@ -81,7 +81,7 @@ main() {
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
 
-    releases=https://github.com/DeepLink-org/pvisor/releases
+    releases=https://github.com/DeepLinkNext/pVisor/releases
     release_path=${tag:+download/$tag}
     index="$releases/${release_path:-latest/download}/SHA256SUMS"
     download "$index" "$work/SHA256SUMS"
@@ -114,13 +114,15 @@ EOF
     actual=$("$@" < "$work/$asset") || fail "could not hash $asset"
     [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $asset"
 
-    files='LICENSE NOTICE bin/libkrunfw.SOURCE bin/pvisor bin/pvisor-replay bin/pvisor-daemon'
+    binaries='pvisor pvisor-replay pvisor-daemon'
+    files='LICENSE NOTICE bin/libkrunfw.SOURCE'
+    for binary in $binaries; do files="$files bin/$binary"; done
     mkdir -p "$work/payload/bin"
     for file in $files; do
         tar -xOzf "$work/$asset" "$file" > "$work/payload/$file" &&
             [ -s "$work/payload/$file" ] || fail "archive is missing a nonempty $file"
     done
-    chmod 755 "$work/payload/bin/pvisor" "$work/payload/bin/pvisor-replay" "$work/payload/bin/pvisor-daemon"
+    for binary in $binaries; do chmod 755 "$work/payload/bin/$binary"; done
 
     mkdir "$install_dir/.install-lock" 2>/dev/null ||
         fail "could not lock $install_dir; check for an active installer"
@@ -138,7 +140,7 @@ EOF
                 cmp -s "$work/payload/$file" "$release/$file" ||
                 fail "installed $release differs from the verified archive; choose a new --install-dir"
         done
-        for binary in pvisor pvisor-replay pvisor-daemon; do
+        for binary in $binaries; do
             [ -x "$release/bin/$binary" ] || fail "installed $release/bin/$binary is not executable"
         done
     else

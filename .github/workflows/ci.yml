@@ -733,8 +733,10 @@ jobs:
           destination = Path("target/x86_64-unknown-linux-musl/debug/libkrunfw.so.5")
           shutil.copyfile(resolved.path, destination)
           PY
+          binaries=()
+          while read -r _ name; do binaries+=("$name"); done < scripts/packaging/product-binaries.txt
           tar -C target/x86_64-unknown-linux-musl/debug -czf "$RUNNER_TEMP/podman-runtime.tgz" \
-            pvisor pvisor-replay pvisor-daemon libkrunfw.so.5 libkrunfw.SOURCE
+            "${binaries[@]}" libkrunfw.so.5 libkrunfw.SOURCE
       - uses: actions/upload-artifact@v4
         with:
           name: podman-runtime
@@ -928,12 +930,12 @@ jobs:
           mise run build -- release
           # Size/count metrics are informational; forbidden dependency edges
           # remain enforced independently of source growth.
-          mise run check-core-budget -- target/release/pvisor > target/pvisor-core-budget.json
+          mise run check-application-boundaries -- target/release/pvisor > target/pvisor-application-boundaries.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pvisor-core-budget-linux
-          path: target/pvisor-core-budget.json
+          name: pvisor-application-boundaries-linux
+          path: target/pvisor-application-boundaries.json
           if-no-files-found: ignore
 
       - name: Run strict pVisor isolation regressions

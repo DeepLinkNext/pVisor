@@ -57,10 +57,12 @@ def dependency_closure(package):
 def check_boundaries(runtime_packages, app_packages):
     runtime_names = {package.split()[0] for package in runtime_packages}
     app_names = {package.split()[0] for package in app_packages}
-    assert not RUNTIME_FORBIDDEN & runtime_names, "application tools entered the runtime closure"
-    assert not APP_FORBIDDEN & app_names, (
-        "optional Gateway or terminal UI dependency entered the default app closure"
-    )
+    if forbidden := RUNTIME_FORBIDDEN & runtime_names:
+        raise AssertionError(f"application tools entered the runtime closure: {sorted(forbidden)}")
+    if forbidden := APP_FORBIDDEN & app_names:
+        raise AssertionError(
+            f"optional Gateway or terminal UI dependency entered the default app closure: {sorted(forbidden)}"
+        )
 
 
 def source_lines(path):

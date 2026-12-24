@@ -129,13 +129,17 @@ if [[ $# -eq 0 ]]; then set -- -p pvisor-cli; fi
 cargo check --locked "$@"
 '''
 
-[tasks.check-core-budget]
+[tasks.check-application-boundaries]
 description = "报告运行时规模并检查应用依赖边界；不限制指标增长"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-python3 scripts/ci/check_core_budget.py "$@"
+python3 scripts/ci/check_application_boundaries.py "$@"
 '''
+
+[tasks.check-core-budget]
+hide = true
+run = 'mise run check-application-boundaries -- "$@"'
 
 [tasks.check-release-artifacts]
 description = "检查双平台发行制品的完整性与元数据；其余参数传给校验器"
@@ -476,7 +480,7 @@ cargo fmt --all -- "$@"
 '''
 
 [tasks.fw]
-description = "action: build / test；其余参数传给对应操作"
+description = "action: build / extract / test；其余参数传给对应操作"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -485,8 +489,9 @@ action="$1"
 shift
 case "$action" in
   build) uv run --locked --only-group dev python scripts/packaging/firmware.py --target-dir "$CARGO_TARGET_DIR" "$@" ;;
+  extract) python3 scripts/packaging/extract_kernel.py "$@" ;;
   test) uv run --locked --only-group dev python -m unittest discover -s fw/tests -v "$@" ;;
-  *) echo "expected build or test, got: $action" >&2; exit 2 ;;
+  *) echo "expected build, extract or test, got: $action" >&2; exit 2 ;;
 esac
 '''
 
@@ -544,10 +549,9 @@ if [[ $# -gt 0 ]]; then echo "too many arguments for install-cli" >&2; exit 2; f
 mise run build -- release
 install_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
 mkdir -p "$install_root/bin"
-binaries=(pvisor pvisor-replay pvisor-daemon)
-for binary in "${binaries[@]}"; do
+while read -r _ binary; do
   install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$install_root/bin/$binary"
-done
+done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
 if [[ "$(uname -s)" == Darwin ]]; then
   install -m 644 "$CARGO_TARGET_DIR/release/libkrunfw.SOURCE" "$install_root/bin/libkrunfw.SOURCE"
 fi

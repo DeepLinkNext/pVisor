@@ -2,6 +2,7 @@ include Cargo.toml Cargo.lock rust-toolchain.toml mise.toml mise.lock uv.lock .c
 recursive-include crates *
 recursive-include vendor *
 recursive-include scripts *.py *.sh
+include scripts/packaging/product-binaries.txt
 include fw/Makefile fw/README.md fw/IMPORT.md fw/LICENSE-* fw/config-libkrunfw* fw/build_on_krunvm*.sh fw/bin2cbundle.py
 recursive-include fw/patches *.patch
 recursive-include fw/patches-tee *.patch

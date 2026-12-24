@@ -10,15 +10,18 @@ case "$1" in
   *) echo "expected debug, release or performance, got: $1" >&2; exit 2 ;;
 esac
 component_args=()
+names=()
 case "$2" in
-  all|product)
-    names=(pvisor pvisor-replay pvisor-daemon)
+  all|product|daemon)
+    while read -r component name; do
+      if [[ "$2" != daemon || "$component" == daemon ]]; then names+=("$name"); fi
+    done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
+    if [[ "$2" == daemon ]]; then component_args=(--daemon); fi
     if [[ "$2" == all ]]; then
       component_args=(--all)
       if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then names+=(containerd-shim-pvisor-v2 pvisor-guest); fi
     fi
     ;;
-  daemon) component_args=(--daemon); names=(pvisor-daemon) ;;
   shim|shim-vm) component_args=("--$2"); names=(containerd-shim-pvisor-v2) ;;
   *) echo "expected all, product, daemon, shim or shim-vm, got: $2" >&2; exit 2 ;;
 esac

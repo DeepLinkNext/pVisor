@@ -10,12 +10,6 @@ from setuptools.command.bdist_wheel import bdist_wheel
 
 ROOT = Path(__file__).resolve().parent
 WHEEL_SCRIPTS = ROOT / "target" / "wheel-data" / "scripts"
-WHEEL_PAYLOADS = {
-    "pvisor",
-    "pvisor-replay",
-    "pvisor-daemon",
-    "libkrunfw.SOURCE",
-}
 
 
 class PlatformWheel(bdist_wheel):
@@ -75,10 +69,13 @@ def wheel_scripts() -> list[str]:
         return []
     if not WHEEL_SCRIPTS.is_dir():
         return []
+    inventory = ROOT / "scripts/packaging/product-binaries.txt"
+    payloads = {line.split()[1] for line in inventory.read_text().splitlines()}
+    payloads.add("libkrunfw.SOURCE")
     return [
         path.relative_to(ROOT).as_posix()
         for path in sorted(WHEEL_SCRIPTS.iterdir())
-        if path.is_file() and path.name in WHEEL_PAYLOADS
+        if path.is_file() and path.name in payloads
     ]
 
 

@@ -15,6 +15,44 @@ from tests.packaging_fixtures import release_version, wheel_stage
 
 
 class ReleasePackagingTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc") and os.name == "posix", "requires a C compiler")
+    def test_export_firmware_bundle_without_overwriting_an_existing_export(self):
+        with workspace() as (root, _):
+            library = root / "fixture.so"
+            subprocess.run(
+                ["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
+                input=b"""
+                #include <stddef.h>
+                const char *krunfw_get_kernel(size_t *base, size_t *entry, size_t *size) {
+                    *base = 0x1000000;
+                    *entry = 0x1000010;
+                    *size = 4;
+                    return "a\\0bc";
+                }
+                """,
+                check=True,
+                timeout=30,
+            )
+            bundle = root / "raw bundle"
+            command = [
+                sys.executable,
+                ROOT / "scripts/packaging/extract_kernel.py",
+                library,
+                bundle,
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+            self.assertEqual(result.stdout.strip(), str(bundle))
+            self.assertEqual((bundle / "kernel.bin").read_bytes(), b"a\0bc")
+            self.assertEqual(
+                json.loads((bundle / "kernel.json").read_text()),
+                {"guest_addr": 0x1000000, "entry_addr": 0x1000010, "size": 4},
+            )
+            (bundle / "kernel.bin").write_bytes(b"preserve")
+            retry = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn("empty bundle directory", retry.stderr)
+            self.assertEqual((bundle / "kernel.bin").read_bytes(), b"preserve")
+
     def test_wheel_contains_version_marker_but_not_kernel_build_inputs(self):
         with workspace() as (root, _):
             for name in (

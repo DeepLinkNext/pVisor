@@ -176,13 +176,13 @@ Python、Cargo 或 `sudo`。如需先审阅脚本，可以去掉管道，下载�
 安装最新稳定版：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
 安装 `main` 的最新 Nightly 构建：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh -s -- --nightly
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh -s -- --nightly
 ```
 
 不改 `PATH` 也可以检查安装后的版本：
@@ -214,7 +214,7 @@ brew install DeepLink-org/formula/pvisor
 
 tap 仓库名为 `Formula`，而不是 `homebrew-formula`，因此添加时需要指定完整 URL。tap 只包含软件包元数据，二进制从 GitHub Releases 下载。升级时运行 `brew update` 和 `brew upgrade DeepLink-org/formula/pvisor`。
 
-不使用 Python 安装时，可从 [GitHub Releases](https://github.com/DeepLink-org/pvisor/releases) 下载对应平台的原生归档及 `SHA256SUMS`。用 `sha256sum`（Linux）或 `shasum -a 256`（macOS）计算归档摘要，与 `SHA256SUMS` 中对应条目核对。匹配后解压，将 `bin` 加入 `PATH`，并保持其中的文件在一起；升级时替换完整目录。
+不使用 Python 安装时，可从 [GitHub Releases](https://github.com/DeepLinkNext/pVisor/releases) 下载对应平台的原生归档及 `SHA256SUMS`。用 `sha256sum`（Linux）或 `shasum -a 256`（macOS）计算归档摘要，与 `SHA256SUMS` 中对应条目核对。匹配后解压，将 `bin` 加入 `PATH`，并保持其中的文件在一起；升级时替换完整目录。
 
 Homebrew tap 的发布条件与配置见[发布指南](../community/releasing.md#one-time-setup)。
 
@@ -241,8 +241,11 @@ brew test DeepLink-org/formula/pvisor
 如需安装 nightly wheel，则在已激活的 Python 环境中运行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install-nightly.sh | bash
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install-wheel-nightly.sh | bash
 ```
+
+脚本用同一次发布的 `SHA256SUMS` 校验下载的 wheel，通过后才将本地文件交给 pip 安装。
+校验失败时脚本会停止，不会修改 Python 环境。
 
 需要修改或构建原生程序时，按[开发环境说明](../community/development.md)获取源码、准备工具链并构建 CLI。
 

@@ -1,0 +1,3 @@
+cli pvisor
+cli pvisor-replay
+daemon pvisor-daemon
