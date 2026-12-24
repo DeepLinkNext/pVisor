@@ -198,6 +198,11 @@ pub(super) async fn resume(args: ResumeArgs) -> anyhow::Result<i32> {
 }
 #[derive(Debug, Subcommand, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = crate::cli::COMMAND_HELP
+)]
 enum CheckpointCommand {
     /// Save staged files, or capture a live VM's execution and continue it.
     Create {

@@ -323,6 +323,15 @@ impl Dentry {
         self.flags().contains(DentryFlags::MOUNTED)
     }
 
+    pub(super) fn is_unlinked(&self) -> bool {
+        self.flags().contains(DentryFlags::UNLINKED)
+    }
+
+    fn mark_unlinked(&self) {
+        self.flags
+            .fetch_or(DentryFlags::UNLINKED.bits(), Ordering::Relaxed);
+    }
+
     pub(super) fn inc_mount_count(&self) {
         // FIXME: Theoretically, an overflow could occur. In the future,
         // we could prevent this by implementing a global maximum mount limit.
@@ -781,6 +790,7 @@ impl DirDentry<'_> {
         };
 
         remove_child_fn(dir_inode.as_ref(), &child_dentry)?;
+        child_dentry.mark_unlinked();
         if cached_child.is_some() {
             children.upgrade().delete(name);
         }
@@ -860,6 +870,9 @@ impl DirDentry<'_> {
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace | RenameMode::Whiteout => {
+                    if let Some(replaced) = new_dentry {
+                        replaced.mark_unlinked();
+                    }
                     children.retire_rename_source(old_name, mode);
                     old_dentry
                         .name_and_parent
@@ -917,6 +930,9 @@ impl DirDentry<'_> {
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace | RenameMode::Whiteout => {
+                    if let Some(replaced) = new_dentry {
+                        replaced.mark_unlinked();
+                    }
                     old_children.retire_rename_source(old_name, mode);
                     old_dentry
                         .name_and_parent
@@ -1074,6 +1090,8 @@ impl DentryKey {
 bitflags! {
     struct DentryFlags: u32 {
         const MOUNTED = 1 << 0;
+        // Removing a name is distinct from evicting its cached lookup.
+        const UNLINKED = 1 << 1;
     }
 }
 

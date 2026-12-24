@@ -15,7 +15,7 @@ use crate::{
         },
         signal::{constants::SIGKILL, sig_num::SigNum, signals::user::UserSignal},
     },
-    thread::{Thread, Tid},
+    thread::Tid,
 };
 
 pub(super) fn sys_ptrace(
@@ -34,11 +34,7 @@ pub(super) fn sys_ptrace(
 
     match request {
         PtraceRequest::PTRACE_TRACEME => {
-            let current_thread = current_thread!();
-            let parent_guard = ctx.process.parent().lock();
-            let parent_main_thread = parent_guard.process().upgrade().unwrap().main_thread();
-
-            do_ptrace_attach(&parent_main_thread, current_thread)?;
+            trace_me(ctx)?;
         }
         PtraceRequest::PTRACE_PEEKTEXT | PtraceRequest::PTRACE_PEEKDATA => {
             let tracee = ctx.posix_thread.get_tracee(tid)?;
@@ -145,15 +141,18 @@ pub(super) fn sys_ptrace(
     Ok(SyscallReturn::Return(0))
 }
 
-fn do_ptrace_attach(tracer_thread: &Arc<Thread>, tracee_thread: Arc<Thread>) -> Result<()> {
+fn trace_me(ctx: &Context) -> Result<()> {
+    // Yama walks the parent chain during the access check, taking this same lock.
+    let parent = ctx
+        .process
+        .parent()
+        .lock()
+        .process()
+        .upgrade()
+        .ok_or(Errno::ESRCH)?;
+    let tracer_thread = parent.main_thread();
     let tracer = tracer_thread.as_posix_thread().unwrap();
-    let tracee = tracee_thread.as_posix_thread().unwrap();
-    if !Arc::ptr_eq(&tracer.process().main_thread(), tracer_thread) {
-        return_errno_with_message!(
-            Errno::EOPNOTSUPP,
-            "using a non-main thread as a tracer is not supported currently"
-        );
-    }
+    let tracee = ctx.posix_thread;
 
     if Weak::ptr_eq(tracer.weak_process(), tracee.weak_process()) {
         return_errno_with_message!(
@@ -164,7 +163,14 @@ fn do_ptrace_attach(tracer_thread: &Arc<Thread>, tracee_thread: Arc<Thread>) -> 
 
     tracee.check_alien_access_from(tracer, AlienAccessMode::ATTACH_WITH_REAL_CREDS)?;
 
-    tracer.attach_to(tracer_thread, tracee_thread)
+    // Do not attach to a former parent if the child was reparented during the check.
+    let parent_guard = ctx.process.parent().lock();
+    if !parent_guard.process().ptr_eq(tracer.weak_process())
+        || !Arc::ptr_eq(&parent.main_thread(), &tracer_thread)
+    {
+        return_errno!(Errno::ESRCH);
+    }
+    tracer.attach_to(&tracer_thread, current_thread!())
 }
 
 fn parse_ptrace_injected_signal(data: usize) -> Result<Option<SigNum>> {

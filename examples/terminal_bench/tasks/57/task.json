@@ -1,0 +1,9 @@
+{
+  "number": 57,
+  "trial": "prove-plus-comm__2dvzqw4",
+  "solution_verifier_sha256": "02df5d8f2ab15eb9ec39493c5ce57b8699853304cd8dd5b853e1dcb8c4a13327",
+  "solution_outputs": ["/workspace/plus_comm.vo"],
+  "outputs": [
+    "/workspace/plus_comm.v"
+  ]
+}

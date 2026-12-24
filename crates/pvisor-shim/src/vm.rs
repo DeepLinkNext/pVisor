@@ -10,6 +10,7 @@
 //! from the host. `VmRuntime::run` enters the VMM and terminates the runner
 //! with the workload exit code reported by the guest.
 
+use crate::config::VmGuestKernel;
 use crate::plan::{ContainerPlan, guest_config, vm_exec_enabled, vm_ram_dedup_enabled};
 use crate::sockets::{bridge_socket_path, control_socket_path};
 use anyhow::{Context, Result};
@@ -212,11 +213,17 @@ pub(crate) fn boot_vm(
     // virtiofsd --cache=auto metadata validity. Shared volumes below keep the
     // default zero validity.
     vm.filesystem_with_metadata_ttl("/dev/root", &plan.rootfs, 0, Duration::from_secs(1))?;
-    // One read-only DAX share serves every VM's staged payloads from a
-    // single host copy; targets inside the rootfs symlink into it.
+    // One read-only share serves every VM's staged payloads from a single
+    // host copy; targets inside the rootfs symlink into it. The native
+    // kernel does not negotiate inode DAX, so it uses ordinary read-only
+    // passthrough without reserving an unused DAX window.
     if let Some(injection) = plan.injections.iter().find(|i| i.share.is_some()) {
         let share_dir = injection.share.as_ref().expect("checked above");
-        vm.immutable_filesystem(PAYLOADS_TAG, share_dir, PAYLOADS_DAX_WINDOW)?;
+        if plan.vm_kernel == VmGuestKernel::RustNative {
+            vm.read_only_filesystem(PAYLOADS_TAG, share_dir)?;
+        } else {
+            vm.immutable_filesystem(PAYLOADS_TAG, share_dir, PAYLOADS_DAX_WINDOW)?;
+        }
     }
     for (index, (source, _, read_only)) in volume_shares.iter().enumerate() {
         let tag = format!("pvisor-vol-{index}");

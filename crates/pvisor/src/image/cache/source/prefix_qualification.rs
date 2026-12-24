@@ -36,6 +36,14 @@ fn check_attributes(file: &File, stat: &fs::Metadata, upper: bool) -> Result<()>
         }
         return Err(e.into());
     }
+    // metadata_at already parsed the image identity on this entry.
+    let mut attrs = names[..n as usize]
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty() && *s != pvisor_overlay_core::OVERRIDE_STAT_XATTR.as_bytes())
+        .peekable();
+    if attrs.peek().is_none() {
+        return Ok(());
+    }
     ensure!(upper && stat.is_dir(), "backing has extended attributes");
     let backing = ResolvedMetadata {
         // The trailing dot addresses the pinned directory itself, including for
@@ -47,10 +55,7 @@ fn check_attributes(file: &File, stat: &fs::Metadata, upper: bool) -> Result<()>
         metadata: stat.clone(),
         layer: 0,
     };
-    for name in names[..n as usize]
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-    {
+    for name in attrs {
         ensure!(
             backing.is_upper_opacity_hint(OsStr::from_bytes(name))?,
             "visible upper xattr"
@@ -241,6 +246,10 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o100))?;
         assert!(!supports_private_view(&base, &upper, 100, 100));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let identity = OsStr::new(pvisor_overlay_core::OVERRIDE_STAT_XATTR);
+        pvisor_overlay_core::sys::set_xattr(&path, identity, b"123:456:0100400", 0)?;
+        assert!(supports_private_view(&base, &upper, 100, 100));
+        assert!(supports_private_view(&upper, &base, 100, 100));
         pvisor_overlay_core::sys::set_xattr(&path, OsStr::new("user.real"), b"required", 0)?;
         assert!(!supports_private_view(&base, &upper, 100, 100));
         Ok(())

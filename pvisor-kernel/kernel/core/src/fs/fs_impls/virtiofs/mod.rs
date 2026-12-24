@@ -20,6 +20,7 @@ mod wal_namespace;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use wal_namespace::{FORK_SEED_OFFSET, ROOT_MASK_OFFSET};
 mod wal_stage;
+pub(super) use wal_stage::copy_up_image_directory;
 mod wal_stream;
 
 use core::time::Duration;

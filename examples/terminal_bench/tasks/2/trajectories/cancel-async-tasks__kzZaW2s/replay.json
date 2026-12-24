@@ -1,0 +1,151 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > run.py << 'EOF'\nimport asyncio\nfrom typing import Callable, Awaitable, List\n\nasync def run_tasks(tasks: List[Callable[[], Awaitable[None]]], max_concurrent: int) -> None:\n    \"\"\"\n    Run a list of async tasks with a maximum number of concurrent tasks.\n    Each task is a callable that when awaited runs to completion.\n    If the run is cancelled (e.g., via KeyboardInterrupt or task cancellation),\n    ensure that each task's cleanup (finally blocks) are executed.\n    \"\"\"\n    semaphore = asyncio.Semaphore(max_concurrent)\n\n    async def do_task(task, idx):\n        \"\"\"Wrapper to run a single task with semaphore and proper cancellation.\"\"\"\n        try:\n            async with semaphore:\n                await task()\n        except asyncio.CancelledError:\n            # Re-raise so that cancellation propagates, but cleanup runs\n            raise\n        except Exception as e:\n            # Log or handle other exceptions if desired\n            raise\n\n    # Create a list of tasks and start them\n    wrapped_tasks = [asyncio.create_task(do_task(task, i)) for i, task in enumerate(tasks)]\n\n    # Wait for all tasks to complete or cancel\n    try:\n        await asyncio.gather(*wrapped_tasks, return_exceptions=False)\n    except asyncio.CancelledError:\n        # If the coroutine itself is cancelled, cancel all running tasks\n        for t in wrapped_tasks:\n            t.cancel()\n        # Wait for them to finish cleanup\n        await asyncio.gather(*wrapped_tasks, return_exceptions=True)\n        # Re-raise the cancellation\n        raise\n\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile run.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from run import run_tasks; import asyncio, sys; async def test():\n    print('Test')\n    raise NotImplementedError\ntry:\n    asyncio.run(test())\nexcept NotImplementedError:\n    print('run_tasks exists')\nexcept Exception as e:\n    print('other error', e)\n\" \n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test.py << 'EOF'\nimport asyncio\nfrom run import run_tasks\n\ndef make_task(name, duration):\n    async def task():\n        print(f\"{name}: starting\")\n        try:\n            await asyncio.sleep(duration)\n            print(f\"{name}: finished\")\n        finally:\n            print(f\"{name}: cleanup\")\n    return task\n\nasync def main():\n    tasks = [make_task(f\"Task{i}\", 2) for i in range(5)]\n    await run_tasks(tasks, max_concurrent=2)\n\nasyncio.run(main())\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile test.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test.py\n",
+            "duration": 6.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > cancel_test.py << 'EOF'\nimport asyncio\nimport sys\nfrom run import run_tasks\n\ndef make_task(name):\n    async def task():\n        print(f\"{name}: starting\")\n        try:\n            await asyncio.sleep(10)\n        finally:\n            print(f\"{name}: cleanup\")\n    return task\n\nasync def main():\n    tasks = [make_task(f\"Task{i}\") for i in range(3)]\n    # Start run_tasks as a task\n    outer_task = asyncio.create_task(run_tasks(tasks, max_concurrent=2))\n    await asyncio.sleep(1)  # let tasks start\n    print(\"-- cancelling outer task\")\n    outer_task.cancel()\n    try:\n        await outer_task\n    except asyncio.CancelledError:\n        print(\"outer task cancelled\")\n\nasyncio.run(main())\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile cancel_test.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 cancel_test.py\n",
+            "duration": 6.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

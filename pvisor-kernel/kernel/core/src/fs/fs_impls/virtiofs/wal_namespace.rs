@@ -46,6 +46,18 @@ pub enum Operation {
         directory: Directory,
         name: Name,
     },
+    Socket {
+        directory: Directory,
+        name: Name,
+        mode: u16,
+        owner: (u32, u32),
+    },
+    Fifo {
+        directory: Directory,
+        name: Name,
+        mode: u16,
+        owner: (u32, u32),
+    },
     Symlink {
         directory: Directory,
         name: Name,
@@ -185,6 +197,8 @@ pub struct Namespace {
     delta: Entries<Option<Object>>,
     next_object: Object,
     links: BTreeMap<Object, ObjectLinks>,
+    // Socket and FIFO paths accept attributes but never journal endpoint data.
+    endpoints: BTreeSet<Object>,
     xattrs: Entries<Vec<u8>>,
     discarded: usize,
     // The host checkpoints a fully drained view and resumes at `discarded`.
@@ -216,6 +230,7 @@ impl Namespace {
             delta: BTreeMap::new(),
             next_object: 1,
             links: BTreeMap::new(),
+            endpoints: BTreeSet::new(),
             xattrs: BTreeMap::new(),
             discarded: 0,
             commits: Vec::new(),
@@ -282,7 +297,7 @@ impl Namespace {
             .is_some_and(|dir| self.directories.contains(&dir))
         {
             Ok(true)
-        } else if self.links.contains_key(&id) {
+        } else if self.links.contains_key(&id) || self.endpoints.contains(&id) {
             Ok(false)
         } else {
             Err(Error::InvalidData)
@@ -481,6 +496,12 @@ impl Namespace {
             | Operation::Symlink {
                 directory, name, ..
             }
+            | Operation::Socket {
+                directory, name, ..
+            }
+            | Operation::Fifo {
+                directory, name, ..
+            }
             | Operation::Whiteout { directory, name } => Some((*directory, name)),
             _ => None,
         };
@@ -533,7 +554,18 @@ impl Namespace {
                     replaced: Some(other),
                 })
             }
-            Operation::Whiteout { directory, name } => {
+            Operation::Socket { mode, owner, .. } | Operation::Fifo { mode, owner, .. }
+                if mode & !0o777 != 0 || owner.0 == u32::MAX || owner.1 == u32::MAX =>
+            {
+                Err(Error::InvalidData)
+            }
+            Operation::Socket {
+                directory, name, ..
+            }
+            | Operation::Fifo {
+                directory, name, ..
+            }
+            | Operation::Whiteout { directory, name } => {
                 if self.lookup(*directory, name)?.is_some() {
                     return Err(Error::Exists);
                 }
@@ -639,6 +671,7 @@ impl Namespace {
             } => {
                 let directory = self.is_directory_for_attrs(*object)?;
                 if *mode & !0o7777 != 0
+                    || (self.endpoints.contains(object) && *mode & !0o777 != 0)
                     || (!directory && (*mode & 0o4000 != 0 || *mode & 0o2010 == 0o2010))
                     || *uid == u32::MAX
                     || *gid == u32::MAX
@@ -801,6 +834,12 @@ impl Namespace {
                 | Operation::Symlink {
                     directory, name, ..
                 }
+                | Operation::Socket {
+                    directory, name, ..
+                }
+                | Operation::Fifo {
+                    directory, name, ..
+                }
                 | Operation::Whiteout { directory, name },
                 Outcome::Created(object),
             ) => {
@@ -808,6 +847,11 @@ impl Namespace {
                 if matches!(record.operation, Operation::Mkdir { .. }) {
                     self.directories.insert(object + 1);
                     self.parents.insert(object + 1, (*directory, name.clone()));
+                } else if matches!(
+                    record.operation,
+                    Operation::Socket { .. } | Operation::Fifo { .. }
+                ) {
+                    self.endpoints.insert(object);
                 } else if matches!(record.operation, Operation::Create { .. }) {
                     self.links.insert(
                         object,
@@ -923,6 +967,7 @@ impl Namespace {
             return;
         }
         self.links.remove(&object);
+        self.endpoints.remove(&object);
     }
 
     fn set_delta(&mut self, directory: Directory, name: &[u8], object: Option<Object>) {

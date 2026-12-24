@@ -1,0 +1,27 @@
+{
+  "chess-best-move__E64nVAX": {
+    "source_sha256": "d4e12ec0aaad414e26f3e14b2c9038910fa6d2cceab006a53443f958f79524dc",
+    "sha256": "8c6ad34d2f664ed78435f106f1aa3d5d59468de33c46f9ab4ca9098bd3b4dcd5",
+    "calls": 140
+  },
+  "chess-best-move__cfdMqgX": {
+    "source_sha256": "f8a4826c125cced1d844cf5f7650942093b4b9312adc37eb684516e04e689060",
+    "sha256": "825afa676b415a88d6d51a80961ea6c29349f56824d56f5f41d13b5bb68fb113",
+    "calls": 101
+  },
+  "chess-best-move__p3EvZjp": {
+    "source_sha256": "9444433fae940417cff6fcdf59fb4f208e31ef2e6f10c9fab614a05893a174b1",
+    "sha256": "fd0613083782e82a4b1a4dec15c81c18ff32d36ce747575b3cdf8a8e346bb234",
+    "calls": 76
+  },
+  "chess-best-move__xKYKrfo": {
+    "source_sha256": "ddfef595a62c36a3b6edff6953d346f59376926cbb3a37ea6a8234fa039143d4",
+    "sha256": "25866922101229d64c7c2fe0a2cddbb62a0f9f0e49dfbf315d96029118a7dd38",
+    "calls": 96
+  },
+  "chess-best-move__yi4o33U": {
+    "source_sha256": "613d4fe12eaec9bc3e7efb368c472a52041061bbc031838920ff3002a6f0306d",
+    "sha256": "3ce0550f5a2bdacccb2e578546d64d40e71cacfcf52c81c8741b87660248225a",
+    "calls": 139
+  }
+}

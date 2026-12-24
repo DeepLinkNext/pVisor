@@ -1,0 +1,9 @@
+"""vectorops package"""
+from typing import List, Union
+Number = Union[int, float]
+
+def dotproduct(a: List[Number], b: List[Number]) -> Number:
+    """Return the dot product of two numeric lists of equal length."""
+    if len(a) != len(b):
+        raise ValueError("Lists must be of equal length")
+    return sum(x * y for x, y in zip(a, b))

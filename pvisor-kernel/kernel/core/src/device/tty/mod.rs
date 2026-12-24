@@ -188,10 +188,17 @@ impl<D: TtyDriver> Tty<D> {
         // TODO: Add support for timeout.
         let mut buf = vec![0u8; writer.avail().min(IO_CAPACITY)];
         let is_nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
+        let mut try_read = || {
+            // A hangup during a read returns EIO; a new read after hangup sees EOF.
+            if self.tty_flags.is_other_closed() {
+                return_errno!(Errno::EIO);
+            }
+            self.ldisc.lock().try_read(&mut buf)
+        };
         let read_len = if is_nonblocking {
-            self.ldisc.lock().try_read(&mut buf)?
+            try_read()?
         } else {
-            self.wait_events(IoEvents::IN, None, || self.ldisc.lock().try_read(&mut buf))?
+            self.wait_events(IoEvents::IN, None, try_read)?
         };
         self.pollee.invalidate();
         self.driver.notify_input();
@@ -211,12 +218,16 @@ impl<D: TtyDriver> Tty<D> {
 
         // TODO: Add support for timeout.
         let is_nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
+        let try_write = || {
+            if self.tty_flags.is_other_closed() {
+                return_errno_with_message!(Errno::EIO, "the TTY is closed");
+            }
+            self.driver.push_output(&buf[..write_len])
+        };
         let len = if is_nonblocking {
-            self.driver.push_output(&buf[..write_len])?
+            try_write()?
         } else {
-            self.wait_events(IoEvents::OUT, None, || {
-                self.driver.push_output(&buf[..write_len])
-            })?
+            self.wait_events(IoEvents::OUT, None, try_write)?
         };
         self.pollee.invalidate();
         Ok(len)

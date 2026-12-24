@@ -1,0 +1,7 @@
+extend = "../../../pyproject.toml"
+# These upstream inputs are verified byte-for-byte before staging.
+extend-exclude = [
+    "39/trajectories/cost_model_for_tests.py",
+    "56/trajectories/portfolio_baseline_protected.py",
+    "67/trajectories/pystan_analysis.py",
+]

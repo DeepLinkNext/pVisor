@@ -92,7 +92,11 @@ impl<E: Ext> TcpListener<E> {
 
             option.apply(&mut socket);
 
-            if let Err(err) = socket.listen(local_endpoint) {
+            let listen = smoltcp::wire::IpListenEndpoint {
+                addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
+                port: local_endpoint.port,
+            };
+            if let Err(err) = socket.listen(listen) {
                 return Err((bound, err.into()));
             }
 
@@ -243,7 +247,10 @@ impl<E: Ext> TcpListenerBg<E> {
         let conn = TcpConnection::new_cyclic(
             self.bound
                 .iface()
-                .bind_tcp(BindPortConfig::new_backlog(self.bound.endpoint()))
+                .bind_tcp(BindPortConfig::new_backlog(
+                    backlog.socket.local_endpoint().unwrap(),
+                    self.bound.can_reuse(),
+                ))
                 .unwrap(),
             |weak| {
                 TcpConnectionInner::new(

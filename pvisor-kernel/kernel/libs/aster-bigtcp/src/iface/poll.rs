@@ -299,9 +299,15 @@ impl<E: Ext> PollContext<'_, E> {
     ) -> bool {
         let mut processed = false;
         let is_unicast = self.iface.context().is_unicast(ip_repr.dst_addr());
+        let mut wildcard = None;
 
         for socket in self.sockets.udp_socket_iter() {
             if !socket.can_process(udp_repr.dst_port) {
+                continue;
+            }
+            // With SO_REUSEADDR an exact unicast bind wins in either bind order.
+            if is_unicast && socket.is_ipv4_wildcard() {
+                wildcard = Some(socket);
                 continue;
             }
 
@@ -312,10 +318,13 @@ impl<E: Ext> PollContext<'_, E> {
                 udp_payload.clone(),
             );
             if processed && is_unicast {
-                break;
+                return true;
             }
         }
 
+        if let Some(socket) = wildcard {
+            return socket.process(self.iface.context_mut(), ip_repr, udp_repr, udp_payload);
+        }
         processed
     }
 
@@ -592,9 +601,11 @@ impl<E: Ext> PollContext<'_, E> {
                 }
 
                 if !socket.can_process(udp_repr.dst_port) {
-                    // TODO: Generate the ICMP message here once we're able to handle incoming ICMP
-                    // messages.
-                    let _ = this.process_udp(ip_repr, udp_repr, PacketSlice::from(udp_payload));
+                    if !this.process_udp(ip_repr, udp_repr, PacketSlice::from(udp_payload))
+                        && !is_broadcast
+                    {
+                        socket.local_port_unreachable(ip_repr, udp_repr);
+                    }
                     return;
                 }
 
@@ -604,8 +615,11 @@ impl<E: Ext> PollContext<'_, E> {
             });
 
             if let Some((ip_repr, udp_repr, payload)) = deferred {
-                let _ =
-                    self.process_udp(&ip_repr, &udp_repr, PacketSlice::from(payload.as_slice()));
+                if !self.process_udp(&ip_repr, &udp_repr, PacketSlice::from(payload.as_slice()))
+                    && !self.iface.context().is_broadcast(&ip_repr.dst_addr())
+                {
+                    socket.local_port_unreachable(&ip_repr, &udp_repr);
+                }
             }
 
             if tx_packet.is_some() {

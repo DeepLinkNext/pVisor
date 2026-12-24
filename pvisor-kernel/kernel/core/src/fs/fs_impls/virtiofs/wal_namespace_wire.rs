@@ -13,6 +13,8 @@ pub const PRIVATE_DATA_PAYLOAD_OFFSET: usize = HEADER + 1;
 pub const WRITE_PAYLOAD_OFFSET: usize = PRIVATE_DATA_PAYLOAD_OFFSET + 8 + 8;
 const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
 const WRITE: u8 = 4;
+const SOCKET: u8 = 20;
+const FIFO: u8 = 21;
 pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -246,6 +248,7 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             9 + name.len() + 8 + 2 + 8 * usize::from(owner.is_some())
         }
         Operation::Whiteout { name, .. } => 9 + name.len() + 8,
+        Operation::Socket { name, .. } | Operation::Fifo { name, .. } => 9 + name.len() + 8 + 2 + 8,
         Operation::SetAttrs { .. } => 18,
         Operation::SetTimes { .. } => 32,
         Operation::Symlink { name, target, .. } => 9 + name.len() + 16 + target.len(),
@@ -316,6 +319,32 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
             put_key(bytes, *to_directory, to)?;
             bytes.extend(object.to_le_bytes());
             bytes.extend(other.to_le_bytes());
+        }
+        (
+            Operation::Socket {
+                directory,
+                name,
+                mode,
+                owner,
+            }
+            | Operation::Fifo {
+                directory,
+                name,
+                mode,
+                owner,
+            },
+            Outcome::Created(object),
+        ) => {
+            bytes.push(if matches!(record.operation, Operation::Fifo { .. }) {
+                FIFO
+            } else {
+                SOCKET
+            });
+            put_key(bytes, *directory, name)?;
+            bytes.extend(object.to_le_bytes());
+            bytes.extend(mode.to_le_bytes());
+            bytes.extend(owner.0.to_le_bytes());
+            bytes.extend(owner.1.to_le_bytes());
         }
         (Operation::Whiteout { directory, name }, Outcome::Created(object)) => {
             bytes.push(14);
@@ -586,17 +615,31 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
             },
             Outcome::Data,
         ),
-        1 | 6 | 12 | 13 => {
+        1 | 6 | 12 | 13 | SOCKET | FIFO => {
             let (directory, name) = key(&mut data)?;
             let object = word(&mut data)?;
             let mode = u16::from_le_bytes(take(&mut data, 2)?.try_into().unwrap());
-            let owner = if matches!(opcode, 12 | 13) {
+            let owner = if matches!(opcode, 12 | 13 | SOCKET | FIFO) {
                 Some((id(&mut data)?, id(&mut data)?))
             } else {
                 None
             };
             (
-                if matches!(opcode, 6 | 13) {
+                if opcode == FIFO {
+                    Operation::Fifo {
+                        directory,
+                        name,
+                        mode,
+                        owner: owner.ok_or(WireError::Invalid)?,
+                    }
+                } else if opcode == SOCKET {
+                    Operation::Socket {
+                        directory,
+                        name,
+                        mode,
+                        owner: owner.ok_or(WireError::Invalid)?,
+                    }
+                } else if matches!(opcode, 6 | 13) {
                     Operation::Mkdir {
                         directory,
                         name,
@@ -758,6 +801,62 @@ mod tests {
             replace: true,
             whiteout: None,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::socket(20)]
+    #[case::fifo(21)]
+    fn endpoint_frame_is_metadata_only(#[case] opcode: u8) {
+        let endpoint = |mode, owner| match opcode {
+            20 => Operation::Socket {
+                directory: 2,
+                name: b"s".to_vec(),
+                mode,
+                owner,
+            },
+            21 => Operation::Fifo {
+                directory: 2,
+                name: b"s".to_vec(),
+                mode,
+                owner,
+            },
+            _ => unreachable!(),
+        };
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        for invalid in [endpoint(0o4600, (1, 2)), endpoint(0o600, (u32::MAX, 2))] {
+            assert_eq!(
+                writer.commit(invalid),
+                Err(WireError::State(Error::InvalidData))
+            );
+        }
+        assert!(writer.bytes().is_empty());
+        let op = endpoint(0o660, (41, 42));
+        assert_eq!(writer.commit(op.clone()), Ok(Outcome::Created(21)));
+        let frame = writer.bytes().to_vec();
+        assert_eq!(
+            &frame[HEADER..frame.len() - FOOTER],
+            &[
+                opcode, 2, 0, 0, 0, 0, 0, 0, 0, 1, b's', 21, 0, 0, 0, 0, 0, 0, 0, 0xb0, 1, 41, 0,
+                0, 0, 42, 0, 0, 0,
+            ]
+        );
+        assert_eq!(decode(&frame, true).unwrap().0.operation(), &op);
+        for invalid in [
+            Operation::Write {
+                object: 21,
+                offset: 0,
+                data: vec![1],
+            },
+            Operation::Link {
+                directory: 2,
+                name: b"alias".to_vec(),
+                object: 21,
+            },
+        ] {
+            assert!(writer.commit(invalid).is_err());
+        }
+        assert_eq!(writer.bytes(), frame);
+        assert_eq!(writer.view().lookup(2, b"alias"), Ok(None));
     }
 
     #[test]

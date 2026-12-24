@@ -1,0 +1,27 @@
+{
+  "sqlite-db-truncate__Z334hMe": {
+    "source_sha256": "04ae57400c473c5acb12a0af8c797353fad47760750f452967a5058784b0d16c",
+    "sha256": "9dcc47d399c60e4b2c8ec230bd7c0ce3ab96ea1cdb86d7080b534f6b1822f76c",
+    "calls": 44
+  },
+  "sqlite-db-truncate__cWEvrdG": {
+    "source_sha256": "c85bbc255ced03fa89d4ce8fcc64e7b3992dfa0f17a4c097af3ec002f5a85858",
+    "sha256": "11ea9a288a9d6248d32c9139846bbe895f9564c16a9e6cb84edd182715748f9b",
+    "calls": 97
+  },
+  "sqlite-db-truncate__e2GoSU4": {
+    "source_sha256": "919bd4e4bbf8ec230b1730da268520fd107a2fcacdfe5351b51bcbe5968b62d5",
+    "sha256": "8b72748e1b6c95ae17d7fa05ebb5051a991b6c1582d468102fe94b209908a8a6",
+    "calls": 38
+  },
+  "sqlite-db-truncate__qpVRQT3": {
+    "source_sha256": "c560859832c3673129837febb1e86ee0ba0a708476034020a9fec4abdc50d7ba",
+    "sha256": "6d5fd67460b3266b83f30d117b3bce1fa6adcc5d91405e885a46a9b1aa69fe87",
+    "calls": 38
+  },
+  "sqlite-db-truncate__yjRxGZu": {
+    "source_sha256": "f216c2a91828bfb2186d648e6bf2526f95c45f3176f84e0d861e8753580c1f66",
+    "sha256": "14f97639997d62cb616db5f4d5836b5769e2bf6438fdf3d447044b0df0ed50ef",
+    "calls": 93
+  }
+}

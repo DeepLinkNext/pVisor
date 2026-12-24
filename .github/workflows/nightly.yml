@@ -136,7 +136,7 @@ jobs:
           mkdir -p "$WORK_ROOT"
           args=(--shard "$SHARD")
           if [[ "$SHARD" == rngk-pilot ]]; then args=(--pilot); fi
-          python3 examples/pvisor/09-trajectory-replay/corpus.py "${args[@]}" 2>&1 | tee "$WORK_ROOT/runner.log"
+          python3 examples/terminal_bench/replay/corpus.py "${args[@]}" 2>&1 | tee "$WORK_ROOT/runner.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

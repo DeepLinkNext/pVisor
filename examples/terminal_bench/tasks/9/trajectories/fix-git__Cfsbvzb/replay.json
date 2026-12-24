@@ -1,0 +1,644 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline -5\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git reflog -5 --date=local\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git log --oneline 650dba4^..650dba4\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git fsck --lost-found 2>&1 | head -20\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch recover 650dba4\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout recover\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git diff HEAD~1 HEAD\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat ./README.md 2>/dev/null || ls -la\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git pull origin master 2>&1 | head -10\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_7_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app/personal-site\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "q\nC-c\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout master\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_10_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git merge recover\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git ls-files -u\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 14,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_12_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout --theirs _includes/about.md\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_12_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git add _includes/about.md\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_13_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git checkout --theirs _layouts/default.html\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_13_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git add _layouts/default.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_13_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 16,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_14_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_14_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git commit -m 'Merge recover branch (containing recent changes) into master'\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 17,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_15_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git status\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_15_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -d recover\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_15_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git branch -a\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 18,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_16_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 19,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_17_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

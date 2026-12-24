@@ -176,7 +176,9 @@ impl<D: ProcDirOps + 'static> Inode for ProcDir<D> {
 
     fn metadata(&self) -> Result<Metadata> {
         let owner_thread = self.inner.owner_thread();
-        Ok(self.common.metadata_with_owner(owner_thread))
+        let mut metadata = self.common.metadata_with_owner(owner_thread);
+        metadata.nr_hard_links += self.inner.subdirectory_links();
+        Ok(metadata)
     }
 
     fn resize(&self, _self_dentry: &Dentry, _new_size: usize) -> Result<()> {
@@ -260,6 +262,11 @@ impl<D: ProcDirOps + 'static> Inode for ProcDir<D> {
 }
 
 pub(in procfs) trait ProcDirOps: Sync + Send + Sized {
+    /// Additional links from dynamic child directories.
+    fn subdirectory_links(&self) -> usize {
+        0
+    }
+
     /// Returns the thread whose credentials own this procfs inode.
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         None

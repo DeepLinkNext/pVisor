@@ -448,7 +448,7 @@ impl Socket for VsockStreamSocket {
             warn!("unsupported flags: {:?}", flags);
         }
 
-        let received_bytes = self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
+        let received_bytes = self.receive(flags, self.timeouts.recv_timeout(), || {
             self.try_recv(writer, flags)
         })?;
 

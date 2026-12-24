@@ -10,9 +10,7 @@ use crate::{
         posix_thread::AsPosixThread,
         signal::{
             c_types::siginfo_t,
-            constants::{
-                CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, SIGCHLD, SIGCONT,
-            },
+            constants::{CLD_CONTINUED, CLD_STOPPED, CLD_TRAPPED, SIGCHLD, SIGCONT},
         },
     },
 };
@@ -48,15 +46,7 @@ pub(super) fn sys_waitid(
 
     if infoq_addr != 0 {
         let siginfo = if let Some(wait_status) = wait_status {
-            let (si_code, si_status) = calculate_si_code_and_si_status(&wait_status);
-            let pid = wait_status.pid();
-            let uid = wait_status.uid();
-
-            let mut siginfo = siginfo_t::new(SIGCHLD, si_code);
-            siginfo.set_pid_uid(pid, uid);
-            siginfo.set_status(si_status);
-
-            siginfo
+            child_info(&wait_status)
         } else {
             // WNOHANG with no matching event must clear si_pid and si_signo.
             siginfo_t::default()
@@ -68,32 +58,23 @@ pub(super) fn sys_waitid(
     Ok(SyscallReturn::Return(0))
 }
 
-fn calculate_si_code_and_si_status(wait_status: &WaitStatus) -> (i32, i32) {
-    let parse_exit_code = |exit_code: u32| {
-        const NORMAL_EXIT_MASK: u32 = 0xff;
-
-        // If the process exits normally, the lowest 8 bits of `status_code`
-        // will be zero. In this case, we return the actual exit code by
-        // shifting the `status_code` right by 8 bits.
-        if (exit_code & NORMAL_EXIT_MASK) == 0 {
-            (CLD_EXITED, (exit_code >> 8) as i32)
-        } else {
-            (CLD_KILLED, exit_code as i32)
-        }
-    };
-
-    // TODO: Add supports for `CLD_DUMPED`.
-    match wait_status {
+fn child_info(wait_status: &WaitStatus) -> siginfo_t {
+    let pid = wait_status.pid();
+    let uid = wait_status.uid();
+    let (code, status) = match wait_status {
         WaitStatus::Zombie(process) => {
-            let exit_code = process.status().exit_code();
-            parse_exit_code(exit_code)
+            return siginfo_t::child_exit(SIGCHLD, pid, uid, process.status().exit_code());
         }
         WaitStatus::Stop(_process, signum) => (CLD_STOPPED, signum.as_u8() as i32),
         WaitStatus::Continue(_) => (CLD_CONTINUED, SIGCONT.as_u8() as i32),
         WaitStatus::TraceeExit(thread) => {
             let exit_code = thread.as_posix_thread().unwrap().exit_code();
-            parse_exit_code(exit_code)
+            return siginfo_t::child_exit(SIGCHLD, pid, uid, exit_code);
         }
         WaitStatus::TraceeStop(_, status) => (CLD_TRAPPED, status.to_waitid_si_status()),
-    }
+    };
+    let mut info = siginfo_t::new(SIGCHLD, code);
+    info.set_pid_uid(pid, uid);
+    info.set_status(status);
+    info
 }

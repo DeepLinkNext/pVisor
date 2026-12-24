@@ -188,6 +188,13 @@ impl VmMapping {
         self.inode()
     }
 
+    pub(crate) fn is_cached(&self, addr: Vaddr) -> bool {
+        self.vmo().is_some_and(|mapped| {
+            let offset = mapped.offset() + (addr - self.map_to_addr());
+            mapped.vmo().is_resident(offset / PAGE_SIZE)
+        })
+    }
+
     /// Returns a reference to the VMO if this mapping is VMO-backed.
     pub(super) fn vmo(&self) -> Option<&MappedVmo> {
         match &self.mapped_mem {

@@ -9,7 +9,11 @@ pub(super) fn sys_getcwd(buf: Vaddr, len: usize, ctx: &Context) -> Result<Syscal
     let abs_path = {
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();
-        path_resolver.make_abs_path(path_resolver.cwd())
+        let cwd = path_resolver.cwd();
+        if cwd.is_unlinked() {
+            return_errno_with_message!(Errno::ENOENT, "the working directory was removed");
+        }
+        path_resolver.make_abs_path(cwd)
     };
 
     debug!("getcwd: {:?}", abs_path);

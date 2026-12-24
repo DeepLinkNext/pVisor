@@ -487,6 +487,7 @@ impl PortableCache {
         let loaded = self.load(&handle)?;
         let head = Head {
             format_version: version.record(),
+            oci_identity: cfg!(target_os = "linux") && matches!(self.storage, Storage::Pool(_)),
             image_key: handle.image_key.clone(),
             platform: platform.into(),
             revision,

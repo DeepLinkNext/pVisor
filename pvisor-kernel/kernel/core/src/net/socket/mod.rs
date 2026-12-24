@@ -28,6 +28,7 @@ pub(crate) mod vsock;
 mod private {
     use core::time::Duration;
 
+    use super::util::RecvFlags;
     use crate::{events::IoEvents, prelude::*, process::signal::Pollable, util::ioctl::RawIoctl};
 
     /// Common methods for sockets, but private to the network module.
@@ -37,6 +38,23 @@ mod private {
     pub(crate) trait SocketPrivate: Pollable {
         /// Returns whether the socket is in non-blocking mode.
         fn is_nonblocking(&self) -> bool;
+
+        /// MSG_DONTWAIT affects only this receive, not the shared file status.
+        fn receive<R>(
+            &self,
+            flags: RecvFlags,
+            timeout: Option<Duration>,
+            mut try_recv: impl FnMut() -> Result<R>,
+        ) -> Result<R>
+        where
+            Self: Sized,
+        {
+            if flags.contains(RecvFlags::MSG_DONTWAIT) {
+                try_recv()
+            } else {
+                self.block_on(IoEvents::IN, timeout, try_recv)
+            }
+        }
 
         /// Blocks until some events occur to complete I/O operations.
         ///

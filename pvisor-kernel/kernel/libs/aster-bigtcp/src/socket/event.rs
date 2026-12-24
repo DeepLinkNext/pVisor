@@ -19,5 +19,7 @@ bitflags::bitflags! {
         const CLOSED_RECV = 4;
         /// Sending data isn't possible anymore.
         const CLOSED_SEND = 8;
+        /// A connected UDP peer has no listener on its local port.
+        const PORT_UNREACHABLE = 16;
     }
 }

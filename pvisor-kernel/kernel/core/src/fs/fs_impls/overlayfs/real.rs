@@ -110,6 +110,12 @@ impl RealObject {
     pub(super) fn copy_metadata_to(&self, temp_dentry: &Dentry) -> Result<()> {
         let source_inode = self.real_inode();
         let temp_inode = temp_dentry.inode();
+        if crate::fs::fs_impls::virtiofs::copy_up_image_directory(
+            source_inode.as_ref(),
+            temp_inode.as_ref(),
+        )? {
+            return Ok(());
+        }
         temp_inode.set_owner(temp_dentry, source_inode.owner()?)?;
         temp_inode.set_group(temp_dentry, source_inode.group()?)?;
         if !matches!(source_inode.type_(), InodeType::SymLink) {

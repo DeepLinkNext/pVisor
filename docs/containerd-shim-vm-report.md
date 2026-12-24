@@ -277,3 +277,57 @@ OpenSandbox server v0.2.2（execd v1.1.0）配合 BatchSandbox 模板验证 VM �
 | 容器出网 | ✅ 容器→docker0→NAT→guest→overlaynet→集群 echo 全链路 |
 | 端口发布 | ✅ `-p 18080:80` DNAT 可访问 |
 | DNS | ✅ 内嵌 DNS 解析正常（`nslookup` 返回结果） |
+
+## 十一、RNGK（Rust native kernel）路径实测
+
+| 项目 | 内容 |
+| --- | --- |
+| 被测组件 | `containerd-shim-pvisor-v2`（x86_64-musl 静态构建，`--features vm`，SHA-256 `34fbae6a698b12357189590a8d19ae5efcfe4ae040528087575d93ec0ad23ce9`；内嵌 Linux 6.12.109 与 RNGK 内核） |
+| 测试环境 | 节点 58（255 vCPU / 503GiB，Ubuntu 24.04 / containerd v2.2.5 / Kubernetes v1.36.2 / Cilium 1.20.0-dev） |
+| 内核选择 | 节点配置 `vm.guest_kernel=rust-native`；guest `uname -r` 为 `5.13.0`，`/proc/version` 为 Rust native kernel |
+| 测试方式 | 与 Linux 内核 VM 路径使用同一套功能用例、脚本、guest 规格（1 vCPU / 256 MiB，网络关闭）、节点条件和 80GiB 可用内存安全线 |
+
+### 1. 功能回归
+
+| 维度 | 结果 |
+| --- | --- |
+| VM 核心功能（生命周期、KVM/netns/计划、payload 注入、execd HTTP、stdout/stderr、CRI stats、VM 参数/日志/exec=off、非法注解、RAM dedup、同 Pod 多 VM、container tier、退出码、CrashLoop/hostPath、删除清理、auto-expose） | 16/16 通过 |
+| 网络（N1–N8、public/allowlist/DNS、ClusterIP/Service DNS、审计快照、NetworkPolicy 入站、非法网络注解） | 10/10 通过 |
+| 额外回归（信号/rlimit/env/并发 exec、只读卷、旧网络语法、60s 稳定性、task events、清理） | 6/6 通过 |
+| OpenSandbox SDK 全参数回归 | 27/27 通过（4 项 known upstream 与 native/container 基线一致） |
+| DinD | RNGK 裁剪内核不包含 netfilter/iptables，`docker:28-dind` 启动失败（`iptables: Failed to initialize nft`）；不属于 RNGK 已支持范围 |
+
+兼容性说明：RNGK 支持 loopback-only 网卡下的 IPv4 wildcard TCP 监听（绑定 `0.0.0.0`）；IPv6 wildcard TCP bind 归一化到 IPv4 loopback，以适配 pvisor guest relay 与管理路径通过 `127.0.0.1` 访问 guest 服务。RNGK 路径下共享注入 payload 使用普通只读挂载，不保留 DAX 窗口；rootfs 为 snapshotter 直接挂载，不启用 root WAL/COW fork。
+
+### 2. 性能对比（节点 58，实测）
+
+| 指标 | Linux 内核 VM 路径 | RNGK 路径 | 变化 |
+| --- | --- | --- | --- |
+| 最小 VM 本体（VMM 起 → guest init 读取配置；5 次中位） | 63.3ms（62.1–73.2ms） | 49.8ms（48.2–54.7ms） | 约 -21% |
+| 内核激活 → guest init | 10.0ms | 2.5ms | 约 -75% |
+| Pod API→Running（1C/256MiB，无注入） | 0.407s（0.387–0.433s） | 0.438s（0.412–0.486s） | +7.6% |
+| Pod API→Running（2C/1024MiB + execd 注入 + 探针；10 次中位） | 0.764s（0.757–0.773s） | 0.762s（0.751–0.769s） | 基本持平（-0.3%） |
+| SDK 创建→就绪（9 轮中位 / p95） | 2.047s / 2.051s | 2.048s / 2.056s | 基本持平 |
+| SDK 单次命令往返（9 轮中位） | 1.080s | 1.051s | 约 -2.7% |
+| SDK 销毁（9 轮中位） | 0.013s | 0.012s | 持平 |
+| 并发 exec 1 客户端（中位 / 吞吐） | 0.114s / 8.7 次/秒 | 0.111s / 9.0 次/秒 | 约 -2.6% / +3.4% |
+| 并发 exec 8 客户端（中位 / 吞吐） | 0.142s / 52.4 次/秒 | 0.144s / 54.8 次/秒 | 基本持平 |
+| 并发 exec 32 客户端（中位 / 吞吐） | 0.292s / 102.9 次/秒 | 0.256s / 119.5 次/秒 | 约 -12% / +16% |
+| 自动端口暴露（4 次，listener→reachable） | 0.021–0.195s | 0.076–0.193s | 同一量级 |
+
+### 3. 密度对比（80GiB 可用内存安全线）
+
+| 指标 | Linux 内核 VM 路径 | RNGK 路径 | 变化 |
+| --- | --- | --- | --- |
+| 空载密度 | 6,000 VM/节点（4,079 Pod） | 9,212 VM/节点（2,303 Pod，4 VM 容器/Pod） | +53.5% |
+| 空载节点可用内存 | 98.0GiB | 80.1GiB | — |
+| 空载单沙盒开销（全栈 / runner） | 约 58MB / 51.7MB | 约 40.1MB / 37.2MB（min 28.9 / max 40.8MB） | 约 -30.9% / -28.0% |
+| 空载归一化密度 | 约 11,930 沙盒/TB DRAM | 约 18,310 沙盒/TB DRAM | +53.5% |
+| 128MB 触页负载密度 | 1,839 VM/节点 | 2,160 VM/节点 | +17.5% |
+| 负载节点可用内存 | 79.5GiB | 80.1GiB | — |
+| 负载单沙盒开销（全栈 / runner） | 约 200MB / 188.1MB | 约 190.1MB / 176.5MB（min 151.4 / max 183.8MB） | 约 -5.0% / -6.2% |
+| 负载归一化密度 | 约 3,660 沙盒/TB DRAM | 约 4,290 沙盒/TB DRAM | +17.3% |
+
+注：负载测试以节点可用内存降至约 80GiB 为停止条件；RNGK 测试节点基线可用内存为 481.2GiB，Linux 路径为 438.7GiB。单沙盒内存开销为同口径指标，按该开销折算负载容量提升约 5%。
+
+结论：RNGK 路径在功能面覆盖标准 Agent/OpenSandbox 用例，空载单沙盒内存下降约 31%、80.1GiB 安全线下实测 9,212 VM；128MB 触页负载单沙盒内存下降约 5%~6%，80.1GiB 安全线下实测 2,160 VM。启动、exec 并发、SDK 控制链路与 Linux 内核路径同量级或略优；rootfs 直接挂载路径未启用 root WAL/COW fork，RNGK 裁剪内核也不支持 DinD 所需的 netfilter/iptables。

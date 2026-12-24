@@ -168,27 +168,21 @@ fn success(output: &Output) {
 }
 
 #[test]
-fn help_groups_stage_with_sessions_and_is_inert() {
+fn help_lists_stage_after_spawn_and_is_inert() {
     let fixture = Fixture::new();
     let output = fixture.run(fixture.command().arg("--help"));
     success(&output);
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout).unwrap();
-    let (containers, agents) = help
-        .split_once("Agent Commands:")
-        .expect("Session help group");
-    assert!(
-        !containers
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some("stage"))
-    );
-    let agents = agents.split("Tools:").next().unwrap();
-    let names: Vec<_> = agents
+    let (docker, commands) = help.split_once("Agent Commands:\n").unwrap();
+    assert!(!docker.contains("\n  stage "));
+    let names: Vec<_> = commands
         .lines()
-        .filter_map(|line| line.split_whitespace().next())
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    let spawn = names.iter().position(|name| *name == "spawn").unwrap();
-    assert_eq!(names[spawn + 1], "stage");
+    assert_eq!(names.iter().filter(|&&name| name == "stage").count(), 1);
+    assert!(names.windows(2).any(|pair| pair == ["spawn", "stage"]));
     for args in [vec!["stage", "--help"], vec!["help", "stage"]] {
         let output = fixture.run(fixture.command().args(args));
         success(&output);
@@ -242,7 +236,11 @@ fn invalid_options_and_resource_boundaries_have_no_side_effects() {
                 .arg(fixture.path("stage"))
                 .args(&args),
         );
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let expected = match args[0] {
+            "-v" | "--volume" | "-d" | "--detach" | "--rm" | "--rootfs" => 125,
+            _ => 2,
+        };
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("error:"));
         fixture.assert_inert();
     }

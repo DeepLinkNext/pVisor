@@ -25,7 +25,7 @@ impl MemInfoFileOps {
         // Reference:
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/meminfo.c#L178>
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/generic.c#L549-L550>
-        ProcFile::new(Self, parent, mkmod!(a+r))
+        ProcFile::new(Self, parent, mkmod!(a + r))
     }
 }
 
@@ -43,12 +43,13 @@ impl ProcFileOps for MemInfoFileOps {
         let total = total / 1024;
         let available = available / 1024;
 
-        // Available memory should include both free memory and cached pages that can be
-        // immediately evicted from main memory. Currently, no pages can be evicted when memory is
-        // allocated, resulting in the two values being reported as the same.
+        // No block cache or global reclaimable page count. Don't advertise
+        // unaccounted pages as available to userspace.
         writeln!(printer, "MemTotal:\t{} kB", total)?;
         writeln!(printer, "MemFree:\t{} kB", available)?;
         writeln!(printer, "MemAvailable:\t{} kB", available)?;
+        writeln!(printer, "Buffers:\t0 kB")?;
+        writeln!(printer, "Cached:\t0 kB")?;
         writeln!(printer, "SwapTotal:\t0 kB")?;
         writeln!(printer, "SwapFree:\t0 kB")?;
 

@@ -1,0 +1,8 @@
+{
+  "number": 10,
+  "trial": "git-multibranch__382YS6K",
+  "outputs": [
+    "/etc/nginx/sites-available/project",
+    "/var/lib/git/project.git/hooks/post-receive"
+  ]
+}

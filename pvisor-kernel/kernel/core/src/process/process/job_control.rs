@@ -20,6 +20,7 @@ pub(crate) struct JobControl {
 struct Inner {
     session: Weak<Session>,
     foreground: Weak<ProcessGroup>,
+    hung_up: bool,
 }
 
 impl JobControl {
@@ -56,6 +57,9 @@ impl JobControl {
     ) -> Result<()> {
         let mut inner = self.inner.lock();
 
+        if inner.hung_up {
+            return_errno!(Errno::EIO);
+        }
         if inner.session.upgrade().is_some() {
             return_errno_with_message!(
                 Errno::EPERM,
@@ -63,10 +67,8 @@ impl JobControl {
             );
         }
 
-        *inner = Inner {
-            session: Arc::downgrade(session),
-            foreground: Arc::downgrade(foreground),
-        };
+        inner.session = Arc::downgrade(session);
+        inner.foreground = Arc::downgrade(foreground);
 
         Ok(())
     }
@@ -85,9 +87,42 @@ impl JobControl {
         debug_assert!(inner.session.upgrade().is_some());
 
         let foreground = inner.foreground.upgrade();
-        *inner = Inner::default();
+        inner.session = Weak::new();
+        inner.foreground = Weak::new();
+        drop(inner);
+        self.wait_queue.wake_all();
 
         foreground
+    }
+
+    /// Detach the controlling terminal on the last PTY master close.
+    pub(crate) fn hangup(&self) {
+        use crate::process::signal::{
+            constants::{SIGCONT, SIGHUP},
+            signals::kernel::KernelSignal,
+        };
+
+        let session = {
+            let mut inner = self.inner.lock();
+            inner.hung_up = true;
+            inner.session.upgrade()
+        };
+        let Some(session) = session else { return };
+        // Recheck after acquiring the locks in session -> job control order.
+        let mut guard = session.lock();
+        if !guard
+            .terminal()
+            .is_some_and(|tty| core::ptr::eq(tty.job_control(), self))
+        {
+            return;
+        }
+        guard.set_terminal(None);
+        self.unset_session();
+        drop(guard);
+        if let Some(leader) = session.leader() {
+            leader.enqueue_signal(Box::new(KernelSignal::new(SIGHUP)));
+            leader.enqueue_signal(Box::new(KernelSignal::new(SIGCONT)));
+        }
     }
 
     // *************** Foreground process group ***************

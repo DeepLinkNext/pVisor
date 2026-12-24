@@ -1,0 +1,29 @@
+import asyncio
+from typing import Callable, Awaitable, List
+
+async def run_tasks(tasks: List[Callable[[], Awaitable[None]]], max_concurrent: int) -> None:
+    """Run async tasks concurrently but limit the number of concurrent tasks.
+
+    Args:
+        tasks: List of callables returning awaitables.
+        max_concurrent: Maximum number of tasks to run at the same time.
+    """
+    semaphore = asyncio.Semaphore(max_concurrent)
+
+    async def limited(task):
+        async with semaphore:
+            return await task()
+
+    coros = [limited(task) for task in tasks]
+    tasks_objs = [asyncio.create_task(coroutine) for coroutine in coros]
+
+    try:
+        await asyncio.gather(*tasks_objs)
+    except KeyboardInterrupt:
+        # If interrupted, cancel all tasks and let them finish cleanup
+        for t in tasks_objs:
+            t.cancel()
+        # Await all cancelled tasks to ensure cleanup runs
+        await asyncio.gather(*tasks_objs, return_exceptions=True)
+        # Re-raise to propagate the interrupt
+        raise

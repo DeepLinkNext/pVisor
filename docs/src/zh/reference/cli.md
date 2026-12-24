@@ -1,16 +1,22 @@
 # `pvisor` 命令参考
 
-在 Unix 上，`pvisor run` 在独立的 Linux VM 中创建容器型 Session。Windows 有[独立的 WHP profile](platforms.md)。`pvisor spawn` 创建任务型 Session，省略子命令也默认进入 `spawn`。
+在 Unix 上，`pvisor run` 在独立的 Linux VM 中创建容器型 Session。Windows 有[独立的 WHP profile](platforms.md)。`pvisor spawn` 创建任务型 Session，也可以写成 `pvisor -- COMMAND`。
 Session 生命周期和变更审查命令直接操作 Session，不新增 `session` 子命令，
 `replay` 从轨迹创建 Session。Session、Run 与 Execution 的关系见[执行模型](../design/execution-model.md)；现有 Session ID 和磁盘记录仍保留
 `run-*`、`Run Bundle` 等名称。
 Host、OCI VM 和透明 host-rootfs VM 的完整命令示例见
 [使用 pVisor 运行工作负载](../guides/executors/index.md)。
 
-根帮助（`pvisor` 或 `pvisor --help`）按 **Commands**（兼容 Docker 的容器命令）、
-**Agent Commands**（`spawn`、`status`、`kill`、`review`、`apply`、`drop`、`inspect`、`checkpoint`、`suspend`、`resume`、`fork`）和 **Tools**
-（已安装的 `daemon` 和 `replay` 伴随程序、`feature`、`help`）分组。帮助提供简短的
-run-review-apply 示例；用 `pvisor help COMMAND` 查看详细选项。
+在 Unix 上运行 `pvisor`、`pvisor --help`、`pvisor -h` 或 `pvisor help`，
+可查看两组命令，每组按字母排序。**Docker-compatible Commands** 列出 `run`、`inspect`
+等容器和镜像命令。**Agent Commands** 列出 `spawn`、`review` 等 Session 操作，
+以及 `vm-check` 等 pVisor 工具和已安装的 `daemon`、`replay` 伴随程序。
+选项后的示例展示了如何运行容器和审查暂存改动。
+
+用 `pvisor container --help` 查看容器子命令和别名。
+用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
+每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
+例如 `pvisor help daemon registry list`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
 pvisor spawn --safe -- claude
@@ -228,11 +234,21 @@ Linux/KVM 需要单独进行运行时验收。
 
 ### 发布懒加载镜像 {#image-publication}
 
-用 `pvisor push IMAGE --to URI` 或 `pvisor image push` 将本地镜像发布到 S3
-或绝对 `file:///` 目录。JSON 回执包含固定的 `source`。接收端用
-`pvisor image pull IMAGE --from SOURCE` 从 S3 或 HTTP(S) 导入，显式指定
-`--refresh` 才能替换已有本地名称。使用 `--images-dir DIR` 直接访问 daemon 的预制模板目录。
-操作示例见[共享镜像缓存指南](shared-image-cache.md)。
+用 `pvisor push IMAGE --to URI` 或 `pvisor image push` 将本地镜像发布到
+绝对路径的 `file:///` 目录、S3 或 GCS。用 `pvisor pull IMAGE --from SOURCE`
+或 `pvisor image pull` 导入。导入还支持 HTTP(S)。下面用 `jq` 从发布回执中读取固定版本的源地址。
+
+```bash
+pvisor image pull alpine:3.20
+SOURCE=$(pvisor image push alpine:3.20 --to file:///tmp/pv | jq -r .source)
+pvisor image pull alpine:lazy --from "$SOURCE"
+pvisor image inspect --format '{{.Pvisor.Source}}' alpine:lazy
+```
+
+导入时只获取元数据，文件内容按需读取，因此需要保留发布目录或让远程源保持可用。
+替换已有本地名称时需要指定 `--refresh`，刷新失败会保留原来的绑定。
+用 `--images-dir DIR` 选择预制模板目录。向这个目录拉取时若未指定 `--from`，则使用目录中配置的镜像源。
+详见[共享镜像缓存指南](shared-image-cache.md)。
 
 ### 维护本地镜像池 {#image-maintenance}
 
@@ -369,44 +385,6 @@ Linux 的私有 `/tmp` 内不能使用只读共享。不要共享含秘密的目
 执行后用 `review` 审查暂存文件，用 `apply` 接受选定路径，再用 `drop` 丢弃剩余改动。
 代理网络属于协作式边界：直接连接可能绕过代理。
 
-```text
-Commands:
-  run         在独立 VM 中创建并运行容器
-  pull        下载 OCI 镜像
-  images      列出本地镜像
-  rmi         删除镜像引用
-  prune-staging 清理中断的本地导入
-  prune       回收未引用的本地池数据
-  df          查看本地镜像池占用
-  verify      校验本地镜像内容对象
-  stats       查看本地占用或缓存服务计数
-  exec        在容器 VM 中执行命令
-  ps          列出容器
-  start       启动已停止的容器
-  stop        停止容器
-  rm          删除容器
-  logs        查看容器输出
-
-Agent Commands:
-  spawn       启动 Session
-  status      查看 Session 状态
-  kill        终止 Session
-  review      审查暂存变化与执行证据
-  apply       接受选定的暂存变化
-  drop        丢弃暂存变化
-  inspect     只读查看 Session 文件系统
-  checkpoint  create, list, show, delete, verify, import-base, verify-base, gc
-  suspend     保存执行状态并暂停 Session
-  resume      继续暂停的 Session
-  fork        从暂存文件或 VM 执行状态创建分支
-
-Tools:
-  cache       构建、发布与查询缓存
-  replay      回放 Agent 轨迹（安装后可见）
-  feature     查询运行时实验特性
-  help        查看命令详细选项
-```
-
 ## 安全的第一次运行 {#安全的第一次运行}
 
 ```bash
@@ -539,7 +517,8 @@ Source 标识固定的 Session、stage、Execution 和 generation；scope 标识
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 预览就绪、应用成功或没有匹配改动。 |
-| `2` | 参数错误，或不满足选择、终端要求。 |
+| `2` | 缺少参数、参数值无效，或不满足选择、终端要求。 |
+| `125` | 未知选项。 |
 | `3` | 预检阻塞，包括冲突、缺少授权或锁、不支持的改动、pending apply。 |
 | `1` | 执行或服务错误。 |
 | `130` | 交互取消。 |

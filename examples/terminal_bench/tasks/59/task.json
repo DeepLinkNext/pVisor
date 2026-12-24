@@ -1,0 +1,9 @@
+{
+  "number": 59,
+  "trial": "pytorch-model-cli__8AqvRxt",
+  "solution_verifier_sha256": "370702c57a4e0c85f70ee37a5c357ae3a5df8480a275bb6263b0376f2f6c093b",
+  "solution_outputs": ["/app/weights.json", "/app/prediction.txt"],
+  "outputs": [
+    "/app/cli_tool"
+  ]
+}

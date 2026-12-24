@@ -1,0 +1,27 @@
+{
+  "rstan-to-pystan__6VcRPBL": {
+    "source_sha256": "93576f7d9226ee34b932ee9938d04c9ce9455532e09972047eb13b77b3de8690",
+    "sha256": "9801c598c857ae7ec45d11d2e0c08682e8e2f24c3a08dd02f6f642d5b13f8b6c",
+    "calls": 220
+  },
+  "rstan-to-pystan__dMbPTRL": {
+    "source_sha256": "54da44963df02aeae5e6284bb609bf941fa89dbb7174bbb18dd48ab4a4e1cf4f",
+    "sha256": "1e0e14c452100ed496f31c3f1d09bb7ca6a2a56e33888add56ccbf3b4644181c",
+    "calls": 251
+  },
+  "rstan-to-pystan__hKAbXK7": {
+    "source_sha256": "f55ffe536abb4a8fb6b3c4e8c5efe5116697e480793fef5184485137f19123e2",
+    "sha256": "c4f5b16821095f5965cb230a37c07742fc8207a2f5cce88b0bcabebc6b965745",
+    "calls": 239
+  },
+  "rstan-to-pystan__ixH9E85": {
+    "source_sha256": "92eca323876e676aefa443ca9ab089c9da3be8217619490907907e0c005e05eb",
+    "sha256": "2f4f0b1ccc169db4b73833384d1c8d14b6b777fe9fd27dc574a1cab1d047f9ba",
+    "calls": 168
+  },
+  "rstan-to-pystan__vspEGz9": {
+    "source_sha256": "64a5272001a304646205f6aec44a08fa5ff8b3823e2ff3833e577e4d09e817c4",
+    "sha256": "010a2a63b4a9b0ff7a657e4b77f2fff274bc0749599d12f372733c66ece3659c",
+    "calls": 170
+  }
+}

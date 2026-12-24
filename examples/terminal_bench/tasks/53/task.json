@@ -1,0 +1,13 @@
+{
+  "number": 53,
+  "trial": "path-tracing-reverse__69yBSPq",
+  "solution_verifier_sha256": "c4477b901887dcbc788eed138f30e32675a8c14710410733009071c11aa783c7",
+  "artifact_limit_mib": 8,
+  "solution_outputs": [
+    "/app/original.ppm",
+    "/app/image2.ppm"
+  ],
+  "outputs": [
+    "/app/mystery.c"
+  ]
+}

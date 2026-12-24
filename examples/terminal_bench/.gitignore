@@ -1,0 +1,3 @@
+tasks/*/trajectory.json
+tasks/*/test_outputs.py
+__pycache__/

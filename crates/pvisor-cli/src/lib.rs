@@ -12,6 +12,7 @@ mod cli;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companions;
 mod container_args;
+mod help;
 #[cfg(unix)]
 mod replay;
 #[cfg(any(windows, test))]

@@ -52,11 +52,16 @@ pub(crate) const MAX_LEN_STRING_ARG: usize = PAGE_SIZE * 32;
  *  +---------------------+ <------+ Highest address
  *  |                     |          Random stack paddings
  *  +---------------------+ <------+ The base of stack (stack grows down)
+ *  | AT_EXECFN string    |
+ *  +---------------------+
  *  |                     |
  *  | Null-terminated     |
  *  | strings referenced  |
  *  | by variables below  |
  *  |                     |
+ *  +---------------------+
+ *  | x86-64 random gap   |
+ *  | AT_RANDOM bytes     |
  *  +---------------------+
  *  | AT_NULL             |
  *  +---------------------+
@@ -174,6 +179,7 @@ impl InitStack {
     pub(super) fn map_and_write(
         &self,
         vmar: &Vmar,
+        execfn: &CString,
         argv: Vec<CString>,
         envp: Vec<CString>,
         auxvec: AuxVec,
@@ -202,7 +208,7 @@ impl InitStack {
             auxvec,
             map_addr: self.initial_top - self.max_size,
         };
-        let (auxv_range, argv_range, envp_range) = writer.write()?;
+        let (auxv_range, argv_range, envp_range) = writer.write(execfn)?;
 
         *self.auxv_range.lock() = auxv_range;
         *self.argv_range.lock() = argv_range;
@@ -253,9 +259,9 @@ impl InitStackWriter<'_> {
     /// Writes the content to the init stack.
     ///
     /// Returns the range of auxv, argv and envp in the init stack.
-    fn write(mut self) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
-        // FIXME: Some OSes may put the first page of the executable file here
-        // for interpreting ELF headers.
+    fn write(mut self, execfn: &CString) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
+        let execfn_ptr = self.write_cstring(execfn)?;
+        self.auxvec.set(AuxKey::AT_EXECFN, execfn_ptr);
 
         // Write envp strings.
         let envp_end = self.pos();
@@ -266,6 +272,15 @@ impl InitStackWriter<'_> {
         let argv_end = self.pos();
         let argv_pointers = self.write_argv_strings()?;
         let argv_start = self.pos();
+
+        // Linux x86 arch_align_stack shuffles the tables independently of the
+        // page-aligned mapping. Keep the gap outside the argv and envp ranges.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut random = 0u16;
+            getrandom(random.as_mut_bytes());
+            self.reserve_pos(usize::from(random) % 8192, 16)?;
+        }
 
         // Generate random values for the auxiliary vector.
         let random_value_pointer = {

@@ -138,11 +138,13 @@ impl ProcessVm {
     pub(super) fn map_and_write_init_stack(
         &self,
         vmar: &Vmar,
+        execfn: &CString,
         argv: Vec<CString>,
         envp: Vec<CString>,
         aux_vec: AuxVec,
     ) -> Result<()> {
-        self.init_stack().map_and_write(vmar, argv, envp, aux_vec)
+        self.init_stack()
+            .map_and_write(vmar, execfn, argv, envp, aux_vec)
     }
 
     /// Maps and initializes the heap virtual memory.

@@ -174,8 +174,9 @@ There are 170 records per 4 KiB page. When exhausted, new queries needing
 a record use normal dispatch until exec; existing records remain usable.
 Neither PID nor TID is restricted to 16 bits.
 
-`time(NULL)` computes seconds
-from the sequence-protected VVAR clock base, TSC and fractional boot epoch.
+`time(NULL)` computes seconds from the sequence-protected VVAR clock base
+and TSC. Both realtime bases include the full fractional boot epoch, just
+like the kernel clocks used for file timestamps. Monotonic bases exclude it.
 Non-null pointers keep kernel copyout and `EFAULT`. The prototype requires
 long-mode SAHF, a low canonical continuation and a clean return context.
 Traced callers and pending signals use normal dispatch. VMAR
@@ -427,7 +428,55 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 `SIOCADDRT` are unsupported.
 `/proc/net/tcp` exposes IPv4 listeners; it does not enumerate established
 connections or provide real queue and timer statistics.
-Do not treat this as Linux syscall or workload compatibility.
+
+In a loopback-only guest (`--network none`), IPv4 TCP and UDP sockets can
+bind `0.0.0.0`. TCP listeners and unconnected UDP sockets report the wildcard
+address; accepted streams report the destination address. Port reservations
+and listener tables are per interface. IPv4 wildcard binds with multiple
+interfaces return `EADDRNOTAVAIL`. IPv6 UDP wildcard binds are unsupported. IPv6
+wildcard TCP binds are normalized to IPv4 loopback so pvisor's guest relays
+and management paths can dial `127.0.0.1`.
+An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
+uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
+the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
+This does not enable mapped destinations outside loopback.
+TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
+After the listener closes, a new reusable bind can coexist with reusable
+accepted connections, including those in TIME_WAIT. Address reuse does not
+allow a second bind over a live listener or overlapping listeners.
+TCP and UDP port zero request an ephemeral port without requiring
+`CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
+If local unicast delivery finds no receiver for a connected UDP peer, the
+send succeeds and `poll` reports `POLLERR`. The next `SO_ERROR`, receive
+or send consumes `ECONNREFUSED`. This lets resolvers fail promptly when
+no local DNS server exists. This path does not process remote ICMP errors.
+
+Child exit notifications carry PID, real UID, `CLD_EXITED` or `CLD_KILLED`,
+and exit status or signal number through `SIGCHLD` and `signalfd`. This lets
+util-linux `script` reap the inner shell and return control to its caller.
+Closing the last PTY master reference detaches the controlling session
+and sends its leader `SIGHUP` and `SIGCONT`. A blocked slave read wakes
+with `EIO`; subsequent reads see EOF. This lets PTY wrappers finish when
+the child is still waiting for terminal input.
+`poll` and `ppoll` combine wakeup interests for repeated references to
+one endpoint, including duplicated descriptors. Each entry still returns
+only its own requested events and mandatory error or hangup flags.
+Connected UNIX stream and sequenced-packet pairs support unprivileged
+`SCM_RIGHTS` handoff to a different pair. A pair holding socket rights
+cannot itself be in flight. Nested transfers, unconnected sockets and
+datagram carriers still require `CAP_SYS_ADMIN` for passing these sockets.
+Set `RNGK_RIGHTS_TEST=1` in a native guest without that capability to
+include the cycle and `MSG_PEEK` checks in `terminal_compat.py`.
+UNIX sockets expose `SO_DOMAIN` and `SO_PROTOCOL` for applications
+reconstructing a socket from a received descriptor. `/proc/<pid>/task`
+reports two directory links plus one per thread, so applications can
+check for a single thread before forking.
+`MSG_DONTWAIT` on receive makes one attempt without changing the
+descriptor's blocking mode, including when draining route netlink events.
+Run `python3 -B /probes/terminal_compat.py -v` as root in a fresh offline
+guest with `tests/` mounted read-only at `/probes`, Bash, tmux and util-linux
+`script`, under a 35-second host timeout. It checks port conflicts, TCP
+round trips, unprivileged binds, `signalfd` versus `waitid` and PTY handoff.
 
 The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
 exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
@@ -477,6 +526,11 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 ```
 
 ### Filesystem transport
+
+The immutable Image Pack index accounts regular files in 4 KiB units and
+reports zero data sectors for directories and inline symlinks, matching the
+host projection. A live merged overlay directory reports one link rather
+than exposing the upper layer's partial subdirectory count.
 
 Linux Rust native writable passthrough devices can negotiate two independent
 optimizations. Neither changes queue topology, mutation ordering requirements
@@ -585,6 +639,11 @@ release immediately and groups pending releases into batches of up to 128.
 The [directory-cache
 comparison](../benchmark/evidence/native-guest-wide-directory.md) separates
 first traversal from repeated scans of a working set larger than the cache.
+
+`getcwd()` follows a renamed working directory. Removing it or replacing
+it with another directory makes `getcwd()` return `ENOENT`, even if the
+same name is recreated. The VFS records removal on the directory entry
+without a new lookup or metadata request on each `getcwd()`.
 
 With explicitly immutable lowers and a guest-exclusive upper, virtio-fs can
 import positive entries with `READINDEX` when DAX and host writeback are off.
@@ -817,6 +876,33 @@ The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.
 It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU usage.
 
 ## Tests and hardware acceptance
+
+`openat2` supports `resolve=0` and `RESOLVE_BENEATH`. Other resolution flags
+return `EINVAL`, never an unrestricted lookup. Scoped walks reject absolute
+paths, absolute link targets, magic links and `..` above the starting directory
+with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
+Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
+with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
+
+Build `tests/udp_wildcard.c` the same way and run with `--network none`.
+It checks conflicting UDP binds in both orders, local request/reply and
+exact address precedence with `SO_REUSEADDR`. Expect `UDP_WILDCARD_OK`.
+
+`tests/mincore.c` checks anonymous pages, holes and the write/evict/read
+cycle of a new file. Run with root WAL on RNGK or guest writeback enabled
+on Linux FW. Expect `MINCORE_OK`. RNGK queries present mappings and initialized
+VMO pages without faulting them in. `POSIX_FADV_DONTNEED` is best effort:
+new WAL files can discard clean pages covered by the range (including a
+partial last page at EOF); other backing types can ignore the hint.
+`/proc/meminfo` reports `Buffers` and `Cached` as zero rather than estimating
+reclaimable memory from the total allocated page count.
+
+`tests/exec_vectors.c` checks argument and environment boundaries and the
+ELF `AT_EXECFN` string. It retains the original invocation path across
+shebang handling, independent of `argv[0]`. Descriptor-relative `execveat`
+uses `/dev/fd/N` with the relative path appended when nonempty. Compile with
+`cc -static -O2 -Wall -Wextra -Werror` and run as `/probe` in a disposable
+guest with writable executable `/tmp`. Expect `EXEC_VECTORS_OK`.
 
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
@@ -1102,12 +1188,27 @@ A read DMA timeout still stalls the generation. SIGKILL interrupts the
 wait without freeing queue-owned buffers. An outstanding release hint blocks
 further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 7 reserves window bytes 16 through 47 for a private restore seed
+WAL ABI 9 adds named pipes to the root upper. The guest owns the pipe and
+its data; only the FIFO inode and permissions are journaled. Modes are limited
+to `0777` and hard links to FIFOs are unsupported. Compile `tests/fifo.c` with
+`cc -static -O2 -Wall -Wextra -Werror` and run with `PVISOR_REQUIRE_ROOT_WAL=1`
+and writable `/tmp`. Expect `FIFO_OK` after fork, token exchange, rename,
+unlink and reuse of a path while the old descriptor remains open.
+
+WAL ABI 8 added pathname Unix sockets to the root upper. The guest owns the
+endpoint; only the socket inode and guest metadata are published. Unlinking
+the path permits a new bind without disconnecting existing peers. To check
+this, build `tests/socket_path.rs` like `tests/guest.rs` and run the static
+probe under a 30-second deadline in a fresh image with writable `/tmp` and
+`/app`. Set `PVISOR_GUEST_KERNEL=rust-native` and `PVISOR_REQUIRE_ROOT_WAL=1`
+on the host. Expect `SOCKET_PATH_OK` and exit zero.
+
+As in ABI 7, the window reserves bytes 16 through 47 for a private restore seed
 and moves the root mask length to byte 48. On x86-64 WAL fork boots,
 the first random request after restore consumes and clears this seed
 under the kernel generator lock. It mixes the seed with prior generator
 output before serving the request. This does not alter userspace state
-inherited in RAM. ABI 7 retains the block release hints from ABI 6. The VMM supplies the launch epoch on WAL boots.
+inherited in RAM. The block release hints from ABI 6 remain available. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
@@ -1169,6 +1270,10 @@ Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
 copy-up returns `ENOMEM` before publishing the temporary file.
+When an unprivileged process first writes to an image directory such as
+`/tmp`, the private WAL workdir copy inherits the pinned directory's UID,
+GID and mode. The new child uses normal creation credentials; user-initiated
+ownership changes still require the usual permissions.
 Wait queues track FIFO registrations by slot and ticket. Dropping a
 registration removes its unconsumed entry without waiting for a wake.
 Timer queues use a tree keyed by deadline and callback identity. Cancelling
@@ -1302,6 +1407,13 @@ and exit stops, the original syscall number and the returned PID. It edits
 RCX and R11 at the exit stop and checks that the child observes both edits
 via the IRET fallback. The task checks for tracing on both sides of the
 syscall, including after blocking.
+The `test_unprivileged_traceme_exec` case in `tests/terminal_compat.py`
+checks that a child without `CAP_SYS_PTRACE` can request tracing by
+its parent, stop on exec and resume to exit under relational Yama policy.
+On x86-64, exec also randomizes the position of the initial stack tables
+below the argument strings, independently of the page-aligned mapping.
+`test_exec_stack_subpage_randomization` checks repeated execs with identical
+arguments and environment in guests with address randomization enabled.
 See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
 ### KVM metadata acceptance

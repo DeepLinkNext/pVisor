@@ -7,7 +7,7 @@ use core::{
 
 use aster_bigtcp::{
     socket::RawTcpOption,
-    wire::{IpAddress, IpEndpoint, Ipv6Address},
+    wire::{IpAddress, IpEndpoint},
 };
 
 use super::{connecting::ConnectingStream, listen::ListenStream, observer::StreamObserver};
@@ -137,21 +137,15 @@ impl InitStream {
             ));
         }
 
-        // FIXME: This is a temporary compatibility workaround for some gVisor test cases.
-        // Remove it once IPv4-mapped IPv6 TCP is supported.
-        // gVisor expects that connecting to `::ffff:0.0.0.0` returns `ECONNREFUSED`
-        // when there's no listener on that address.
-        // Linux handles `::ffff:0.0.0.0` via the IPv4 TCP path and routes it to `127.0.0.1`.
-        // IPv4-mapped loopback addresses also use the IPv4 TCP path.
-        let is_ipv4_mapped_localhost = matches!(
-            remote_endpoint.addr,
-            IpAddress::Ipv6(address)
-                if address
-                    .to_ipv4_mapped()
-                    .is_some_and(|address| address.is_unspecified() || address.is_loopback())
-        );
-
-        let remote_endpoint = map_unspecified_to_localhost(*remote_endpoint);
+        // Select the IPv4 transport before routing and reserving the source port.
+        let mut remote_endpoint = *remote_endpoint;
+        if let IpAddress::Ipv6(address) = remote_endpoint.addr
+            && let Some(mapped) = address.to_ipv4_mapped()
+            && (mapped.is_loopback() || mapped.is_unspecified())
+        {
+            remote_endpoint.addr = IpAddress::Ipv4(mapped);
+        }
+        let remote_endpoint = map_unspecified_to_localhost(remote_endpoint);
         if is_broadcast_endpoint(&remote_endpoint) {
             return Err((
                 Error::with_message(
@@ -161,16 +155,15 @@ impl InitStream {
                 self,
             ));
         }
-        let route_endpoint = if is_ipv4_mapped_localhost {
-            IpEndpoint::new(Ipv6Address::LOCALHOST.into(), remote_endpoint.port)
-        } else {
-            remote_endpoint
-        };
-
         let bound_port = if let Some(bound_port) = self.bound_port {
+            if IpAddressFamily::from(bound_port.endpoint().addr)
+                != IpAddressFamily::from(remote_endpoint.addr)
+            {
+                return Err((Errno::ENETUNREACH.into(), Self::new_bound(bound_port)));
+            }
             bound_port
         } else {
-            let endpoint = match get_ephemeral_endpoint(&route_endpoint) {
+            let endpoint = match get_ephemeral_endpoint(&remote_endpoint) {
                 Ok(endpoint) => endpoint,
                 Err(err) => return Err((err, self)),
             };
@@ -179,16 +172,6 @@ impl InitStream {
                 Err(err) => return Err((err, self)),
             }
         };
-
-        if is_ipv4_mapped_localhost {
-            return Err((
-                Error::with_message(
-                    Errno::ECONNREFUSED,
-                    "IPv4-mapped IPv6 connections are not supported",
-                ),
-                InitStream::new_refused(bound_port),
-            ));
-        }
 
         ConnectingStream::new(bound_port, remote_endpoint, option, observer).map_err(
             |(err, bound_port)| {
@@ -240,8 +223,6 @@ impl InitStream {
         }
 
         let Some(bound_port) = self.bound_port else {
-            // FIXME: The socket should be bound to INADDR_ANY (i.e., 0.0.0.0) with an ephemeral
-            // port. However, INADDR_ANY is not yet supported, so we need to return an error first.
             warn!("listen() without bind() is not implemented");
             return Err((
                 Error::with_message(Errno::EINVAL, "listen() without bind() is not implemented"),
@@ -312,6 +293,14 @@ impl InitStream {
 }
 
 fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
-    let (iface, config) = resolve_bind_iface_and_config(endpoint, can_reuse)?;
+    // RNGK has no IPv6 wildcard listener table; map IPv6 wildcard TCP binds to
+    // the IPv4 loopback that pvisor's guest relays and management paths dial.
+    let endpoint = match endpoint.addr {
+        IpAddress::Ipv6(address) if address.is_unspecified() => {
+            IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::LOCALHOST), endpoint.port)
+        }
+        _ => *endpoint,
+    };
+    let (iface, config) = resolve_bind_iface_and_config(&endpoint, can_reuse)?;
     Ok(iface.bind_tcp(config)?)
 }

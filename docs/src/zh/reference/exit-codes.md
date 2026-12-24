@@ -13,7 +13,8 @@
 | Run 取消 | 返回 130 |
 | 执行失败但没有命令退出码 | 返回 1 |
 | 内部 host sandbox 安装失败 | 启动器使用 125；外层错误也可能以 1 返回，需结合诊断 |
-| 参数解析错误 | clap 返回 2 |
+| 未知 CLI 选项 | 返回 125，包括 `daemon` 和 `replay` 的未知选项 |
+| 其他参数解析错误 | 通常返回 2。Unix 上的 `run` 和 `container run` 返回 125 |
 | `status` / `apply` / `drop` / `kill` 成功 | 返回 0 |
 | apply 在预检或计划校验中返回 `blocked` | 返回 3；重试前检查阻断原因 |
 | 退出交互式 apply 选择器 | 返回 130 |
@@ -25,7 +26,7 @@ apply 区分计划被阻断（3）与执行或服务错误（1）。Session 未�
 
 ## Daemon 进程与 API 错误 {#daemon}
 
-独立 `pvisor-daemon` 的 `protocol` 成功或服务正常停止返回 0；clap 参数错误返回 2；启动/运行错误在 stderr 报告并返回 1。这些是服务进程状态，不是沙箱工作负载退出码。安装 companion 后，伴随派发保留其退出码。
+独立 `pvisor-daemon` 的 `protocol` 成功或服务正常停止返回 0；未知选项返回 125，其他参数解析错误返回 2；启动/运行错误在 stderr 报告并返回 1。这些是服务进程状态，不是沙箱工作负载退出码。安装 companion 后，伴随派发保留其退出码。
 
 生命周期客户端应检查 HTTP status、`{code, message}` 与 `X-Request-ID`。创建返回 202 JSON；pause/resume 返回 202 空响应体；确认删除返回 204。这些都不证明工作负载命令成功。命令结果来自 prepared image 的真实 execd 数据面，不是原生 Session Run Bundle 或已退役 Cluster 的聚合结果。不支持的创建选项会被拒绝，不会静默生效。见 [daemon 运维](../guides/daemon/index.md#operations)。
 

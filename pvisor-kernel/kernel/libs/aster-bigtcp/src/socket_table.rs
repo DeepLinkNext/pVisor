@@ -32,8 +32,6 @@ pub(crate) struct ListenerKey {
 
 impl ListenerKey {
     pub(crate) const fn new(addr: IpAddress, port: PortNum) -> Self {
-        // FIXME: If the socket is listening on an unspecified address (0.0.0.0),
-        // Linux will get the hash value by port only.
         let hash = hash_addr_port(addr, port);
         Self { addr, port, hash }
     }
@@ -136,7 +134,8 @@ const fn hash_local_remote(
 
 const fn hash_addr_port(addr: IpAddress, port: PortNum) -> SocketHash {
     match addr {
-        IpAddress::Ipv4(ipv4_addr) => jhash_1vals(ipv4_addr.to_bits(), NET_HASHMIX) ^ (port as u32),
+        // All addresses overlapping an IPv4 wildcard share one listener bucket.
+        IpAddress::Ipv4(_) => jhash_1vals(port as u32, NET_HASHMIX),
         IpAddress::Ipv6(ipv6_addr) => {
             let bits = ipv6_addr.to_bits();
             let hash_keys = &[
@@ -156,14 +155,7 @@ const fn hash_addr_port(addr: IpAddress, port: PortNum) -> SocketHash {
 /// Unlike the Linux inet hashtable, which is shared across a single network namespace,
 /// this table is currently limited to a single interface.
 ///
-// TODO: Modify the table to be shared across a single network namespace
-// to support INADDR_ANY (0.0.0.0).
 pub(crate) struct SocketTable<E: Ext> {
-    // TODO: Linux has two hashtables for listeners:
-    // the first is hashed by local address and port,
-    // the second is hashed by local port only.
-    // The second table is the only place where sockets listening on INADDR_ANY (0.0.0.0) can exist.
-    // Since we do not yet support INADDR_ANY, we only have the first table here.
     listener_buckets: Box<[ListenerHashBucket<E>]>,
     connection_buckets: Box<[ConnectionHashBucket<E>]>,
     // Linux does not include UDP sockets in the inet hashtable.
@@ -283,10 +275,16 @@ impl<E: Ext> SocketTable<E> {
             &self.listener_buckets[bucket_index as usize]
         };
 
-        bucket
-            .listeners
-            .iter()
-            .find(|listener| listener.listener_key() == key)
+        bucket.listeners.iter().find(|listener| {
+            let other = listener.listener_key();
+            other.port == key.port
+                && match (key.addr, other.addr) {
+                    (IpAddress::Ipv4(a), IpAddress::Ipv4(b)) => {
+                        a == b || a.is_unspecified() || b.is_unspecified()
+                    }
+                    _ => key.addr == other.addr,
+                }
+        })
     }
 
     pub(crate) fn lookup_connection(

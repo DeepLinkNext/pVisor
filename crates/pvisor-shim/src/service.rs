@@ -1054,6 +1054,9 @@ impl Task for PvisorTask {
                     node.vm.default_network.as_deref(),
                 )
                 .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
+                plan.vm_kernel = node.vm.guest_kernel;
+                crate::plan::validate_vm_kernel_shape(plan.vm_kernel, plan.vm_shape)
+                    .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
                 plan.expose = node.vm.auto_expose.then_some(node.vm.expose_budget);
                 if plan.egress_gate.is_none()
                     && plan.vm_network.mode == crate::plan::VmNetworkMode::Off
@@ -1164,6 +1167,16 @@ impl Task for PvisorTask {
             None
         };
 
+        let guest_kernel: Option<crate::config::VmGuestKernel> = {
+            #[cfg(feature = "vm")]
+            {
+                Some(plan.vm_kernel)
+            }
+            #[cfg(not(feature = "vm"))]
+            {
+                None
+            }
+        };
         let spawned = tokio::task::spawn_blocking({
             let plan_path = plan_path.clone();
             let inject_fds = inject_fds.clone();
@@ -1182,6 +1195,7 @@ impl Task for PvisorTask {
                         child::SpawnExtras {
                             vm_net_fd,
                             inject_fds: None,
+                            guest_kernel,
                         },
                     );
                     // The runner owns its descriptor now; closing the

@@ -1,0 +1,11 @@
+{
+  "number": 2,
+  "trial": "cancel-async-tasks__MY9kodC",
+  "solution_verifier_sha256": "d6f510b51fafc81b4e9b5cc95535aa13491c8753e0e4171db42c45f4de460ee7",
+  "solution_inputs": {
+    "driver.py": "f533c0a64db068f582b4733c5b81f2e66b8fa52fcd3efa65752e6bd6d24780aa"
+  },
+  "outputs": [
+    "/app/run.py"
+  ]
+}

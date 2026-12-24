@@ -167,9 +167,17 @@ impl Pollee {
     /// the same poller. Unlike [`Self::poll_with`], this method performs poller registration
     /// without checking (and perhaps caching) the current events.
     pub(crate) fn register_poller(&self, poller: &mut PollHandle, mask: IoEvents) {
-        self.inner
-            .subject
-            .register_observer(poller.observer.clone(), mask);
+        // A single poll can list one endpoint several times, including via dup().
+        // Persistent observers instead replace their mask on EPOLL_CTL_MOD.
+        if poller.merge_interests {
+            self.inner
+                .subject
+                .register_observer_with(poller.observer.clone(), mask, |old, new| *old |= new);
+        } else {
+            self.inner
+                .subject
+                .register_observer(poller.observer.clone(), mask);
+        }
 
         // EPOLL_CTL_MOD updates the filter but needs no second teardown entry.
         if poller
@@ -214,6 +222,7 @@ impl Pollee {
 /// When this handle is dropped or reset (via [`PollHandle::reset`]), the entity will no longer be
 /// notified of the events from the pollee.
 pub struct PollHandle {
+    merge_interests: bool,
     // The event observer.
     observer: Weak<dyn Observer<IoEvents>>,
     // Blocking I/O normally registers just one endpoint.
@@ -228,6 +237,7 @@ impl PollHandle {
     /// instead.
     pub(crate) fn new(observer: Weak<dyn Observer<IoEvents>>) -> Self {
         Self {
+            merge_interests: false,
             observer,
             pollees: SmallVec::new(),
         }
@@ -306,8 +316,10 @@ impl Poller {
         let mut timeout_ext = TimeoutExt::from(timeout);
         timeout_ext.freeze();
 
+        let mut poller = PollHandle::new(Arc::downgrade(&waker) as Weak<_>);
+        poller.merge_interests = true;
         Self {
-            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),
+            poller,
             waiter,
             timeout: timeout_ext,
         }

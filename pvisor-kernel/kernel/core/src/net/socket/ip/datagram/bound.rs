@@ -35,6 +35,12 @@ impl BoundDatagram {
     pub(super) fn bound_port(&self) -> &BoundUdpPort {
         self.bound_socket.bound_port()
     }
+
+    pub(super) fn take_error(&self) -> Option<Error> {
+        self.bound_socket
+            .take_port_unreachable()
+            .then(|| Error::new(Errno::ECONNREFUSED))
+    }
 }
 
 impl datagram_common::Bound for BoundDatagram {
@@ -49,7 +55,8 @@ impl datagram_common::Bound for BoundDatagram {
     }
 
     fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint) {
-        self.remote_endpoint = Some(*endpoint)
+        self.bound_socket.set_peer(*endpoint);
+        self.remote_endpoint = Some(*endpoint);
     }
 
     fn try_recv(
@@ -126,6 +133,10 @@ impl datagram_common::Bound for BoundDatagram {
 
             if socket.can_send() {
                 events |= IoEvents::OUT;
+            }
+
+            if self.bound_socket.has_port_unreachable() {
+                events |= IoEvents::ERR;
             }
 
             events

@@ -1,0 +1,8 @@
+{
+  "number": 5,
+  "trial": "sqlite-db-truncate__Z334hMe",
+  "solution_verifier_sha256": "8f5bc11018687d8c5894ebf1b4ec6fad004828e5ce442d3cc04d925ef53ef881",
+  "outputs": [
+    "/app/recover.json"
+  ]
+}

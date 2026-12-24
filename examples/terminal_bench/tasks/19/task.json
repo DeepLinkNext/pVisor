@@ -1,0 +1,9 @@
+{
+  "number": 19,
+  "trial": "cobol-modernization__2wWcBPV",
+  "solution_verifier_sha256": "009180a7092583fc8143bb3ffc3957923aa0d61d0aac3a471f76eeb4aae54a88",
+  "solution_outputs": ["/app/data/ACCOUNTS.DAT", "/app/data/BOOKS.DAT", "/app/data/TRANSACTIONS.DAT"],
+  "outputs": [
+    "/app/program.py"
+  ]
+}

@@ -7,19 +7,39 @@ use aster_bigtcp::{
 };
 
 use crate::{
-    net::{iface::Iface, route, socket::util::check_port_privilege},
+    net::{
+        iface::{Iface, iter_all_ifaces},
+        route,
+        socket::util::check_port_privilege,
+    },
     prelude::*,
 };
+
+fn bind_config(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BindPortConfig> {
+    // Port zero asks the IP port allocator for an unprivileged ephemeral port.
+    if endpoint.port != 0 {
+        check_port_privilege(endpoint.port)?;
+    }
+    Ok(BindPortConfig::new(*endpoint, can_reuse))
+}
 
 pub(super) fn resolve_bind_iface_and_config(
     endpoint: &IpEndpoint,
     can_reuse: bool,
 ) -> Result<(Arc<Iface>, BindPortConfig)> {
-    check_port_privilege(endpoint.port)?;
-
-    let iface = route::lookup_local_iface(endpoint.addr)?;
-
-    let bind_port_config = BindPortConfig::new(*endpoint, can_reuse);
+    let bind_port_config = bind_config(endpoint, can_reuse)?;
+    let iface = if endpoint.addr == IpAddress::Ipv4(Ipv4Address::UNSPECIFIED) {
+        // Port reservations are per interface. Only a single interface can
+        // provide the full wildcard reservation without a cross-interface table.
+        let mut ifaces = iter_all_ifaces();
+        let iface = ifaces.next().ok_or(Errno::EADDRNOTAVAIL)?;
+        if ifaces.next().is_some() {
+            return_errno!(Errno::EADDRNOTAVAIL);
+        }
+        iface.clone()
+    } else {
+        route::lookup_local_iface(endpoint.addr)?
+    };
 
     Ok((iface, bind_port_config))
 }

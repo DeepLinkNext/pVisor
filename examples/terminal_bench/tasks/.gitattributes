@@ -1,0 +1,9 @@
+# Keep upstream verifier bytes intact for SHA-256 validation.
+*/trajectories/verifier.py.txt -text whitespace=-blank-at-eol
+*/trajectories/*/replay.json text eol=lf linguist-generated=true
+*/trajectories/gen_large_csv.py text eol=lf
+39/trajectories/cost_model_for_tests.py -text whitespace=-blank-at-eol
+56/trajectories/portfolio_baseline_protected.py -text whitespace=-blank-at-eol
+65/trajectories/verifier.py.txt -text whitespace=-blank-at-eol,-blank-at-eof
+67/trajectories/pystan_analysis.py -text
+71/trajectories/university_graph_test.ttl -text whitespace=-blank-at-eol,-blank-at-eof

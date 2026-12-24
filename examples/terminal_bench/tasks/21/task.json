@@ -1,0 +1,13 @@
+{
+  "number": 21,
+  "trial": "compile-compcert__7fR3a5t",
+  "solution_verifier_sha256": "f4cf5200a8011eef5bd74aa776f3f68bc13a053345de581a3b30ccad073e2e96",
+  "solution_inputs": {
+    "positive_probe.c": "64db5167769099bc3f9ed65478a137b0919981970183618049619dea3ef9f6ad",
+    "negative_probe.c": "c62d75fac93adf043086c99deef9badf534d436fb40b96e9fbf11a2a97c5bbf6"
+  },
+  "artifact_limit_mib": 32,
+  "outputs": [
+    "/tmp/CompCert/ccomp"
+  ]
+}

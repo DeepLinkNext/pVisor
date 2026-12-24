@@ -1,0 +1,27 @@
+{
+  "pytorch-model-cli__8AqvRxt": {
+    "source_sha256": "504792c1bfae8211ca8903180e96c88393cd90e7a1a6fd8db02db4ac3a3892d0",
+    "sha256": "c6a5446f7dc73ad84f7eaf8d5eff4efe91c52eb6aa5eb4ce50eaa56be6cb8e86",
+    "calls": 132
+  },
+  "pytorch-model-cli__HYqb8wA": {
+    "source_sha256": "954b2de1cbbb1236163eb799a54378740a78ec637a41116aa3ad56e5c045f613",
+    "sha256": "14b2e8ce17939db15da979621e29b25e4f5f391f7782716dc8faa402b5d42468",
+    "calls": 17
+  },
+  "pytorch-model-cli__NPSGqAA": {
+    "source_sha256": "5a37d52e9857ace766bf9751b0cb338c101fcf4ac1228d9687522139c356d518",
+    "sha256": "91e2c858223b2cd882b2fc6587a1c4eb12bb86f0a01f9b7e1dfbb33c83bb71ef",
+    "calls": 105
+  },
+  "pytorch-model-cli__NaJoJqs": {
+    "source_sha256": "cffcccdaa59c5d27b2e70c4c78e42fb9c2cc8c059afca02350d6bd9b5ab4e036",
+    "sha256": "5e30a7fc120c36a8d614ccef137334965085e39f387b6dc01470d7c9e6ae572c",
+    "calls": 201
+  },
+  "pytorch-model-cli__XMtLZpx": {
+    "source_sha256": "134c72c70b5951b2edbf37071af90fda694470c0821df7888b98b205ca3538e1",
+    "sha256": "fd4169d350c55e848c8a2f4c33a83fdcf2b7a0292e87e774798f1cd66c6c7a0f",
+    "calls": 86
+  }
+}

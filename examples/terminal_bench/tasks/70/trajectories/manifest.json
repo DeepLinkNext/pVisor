@@ -1,0 +1,27 @@
+{
+  "schemelike-metacircular-eval__MW3v3Rn": {
+    "source_sha256": "9b7836b73657a0e0b645cd637c01da1c382e02e67b4ca1f46a56adfa02c09591",
+    "sha256": "3759d3d0f33aee608b2445590647fcc70e6316abf81d55beeefeaac294f3b9b6",
+    "calls": 409
+  },
+  "schemelike-metacircular-eval__Yt95zAv": {
+    "source_sha256": "d87a216df54290f0b34d7be82bbd717cb1e96d6da321a9ea73d6d318641a3ca8",
+    "sha256": "7fb652006b33e61e6890d800390c52ed8eba500dc1c818dcdeee82ba28434c50",
+    "calls": 189
+  },
+  "schemelike-metacircular-eval__oVs2vvh": {
+    "source_sha256": "8a0b1c477c463efc08ec24e02a06a9835df4ae3e0014951fee49e23f923511f5",
+    "sha256": "fdbb4da6cd291b32457748ed05334a89d491aaf2bb8d404c5d373d7b6faf8c05",
+    "calls": 373
+  },
+  "schemelike-metacircular-eval__sq4suhr": {
+    "source_sha256": "1edef1d235084535090c7a359cf4335eef086a35b99ba79bb6f8e97d29e60208",
+    "sha256": "88640876a65756d7ef3849c140baa04938a9094a2c94c0d699b725a6086d0ac5",
+    "calls": 250
+  },
+  "schemelike-metacircular-eval__yBVXg7p": {
+    "source_sha256": "8443698de30ab35f4a86aa97134df48bc51dc149c5d7cde9627f5852d84b0f98",
+    "sha256": "126ad00ed11e932e7e858fc22785a77b392fbee35d23e7c1f93956187598063f",
+    "calls": 190
+  }
+}

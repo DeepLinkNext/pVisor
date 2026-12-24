@@ -472,6 +472,12 @@ impl Replica {
             Create {
                 directory, name, ..
             }
+            | Socket {
+                directory, name, ..
+            }
+            | Fifo {
+                directory, name, ..
+            }
             | Mkdir {
                 directory, name, ..
             }
@@ -508,7 +514,7 @@ impl Replica {
                 changes.dirs.insert(id + 1);
                 changes.owners.insert(id);
             }
-            (Create { .. }, Outcome::Created(id)) => {
+            (Create { .. } | Socket { .. } | Fifo { .. }, Outcome::Created(id)) => {
                 if let Some(file) = created {
                     changes.cache_file(id, file)?;
                 }
@@ -682,6 +688,119 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::private_socket(false, false)]
+    #[case::shared_socket(true, false)]
+    #[case::private_fifo(false, true)]
+    #[case::shared_fifo(true, true)]
+    fn endpoint_checkpoint_preserves_identity_and_allows_rebind(
+        #[case] shared: bool,
+        #[case] fifo: bool,
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let template = &root.template;
+        let mut parent = Replica::new(template)?;
+        let advance = |replica: &mut Replica, bytes: &[u8]| {
+            replica.advance(bytes.len(), 0, Versions::None, |buf, at| {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                Ok(())
+            })
+        };
+        let endpoint = |mode| {
+            let directory = 2;
+            let name = b"endpoint".to_vec();
+            let owner = (41, 42);
+            if fifo {
+                Operation::Fifo {
+                    directory,
+                    name,
+                    mode,
+                    owner,
+                }
+            } else {
+                Operation::Socket {
+                    directory,
+                    name,
+                    mode,
+                    owner,
+                }
+            }
+        };
+        let Outcome::Created(object) = writer.commit(endpoint(0o600)).unwrap() else {
+            unreachable!()
+        };
+        assert!(writer.commit(endpoint(0o600)).is_err());
+        assert!(
+            writer
+                .commit(Operation::Resize { object, size: 1 })
+                .is_err()
+        );
+        writer
+            .commit(Operation::SetAttrs {
+                object,
+                uid: 123,
+                gid: 456,
+                mode: 0o660,
+            })
+            .unwrap();
+        advance(&mut parent, writer.bytes())?;
+        let mut child = if shared {
+            let dir = template.scratch.path();
+            let digest = parent.export(dir)?;
+            Checkpoint::open(
+                dir,
+                parent.end,
+                Sha256::new(),
+                Sha256::digest(digest).into(),
+                None,
+            )?
+            .materialize(template)?
+        } else {
+            parent.fork(template)?
+        };
+        let check = |replica: &Replica, expected: (u32, u32, u16)| -> io::Result<()> {
+            let path = replica.upper().join("endpoint");
+            let attr = path.symlink_metadata()?;
+            assert_eq!(attr.file_type().is_socket(), !fifo);
+            assert_eq!(attr.file_type().is_fifo(), fifo);
+            assert_eq!(attr.mode() & 0o777, 0o600);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                crate::devices::virtio::fs::wal_special_attrs(&replica.upper(), &path)?,
+                expected
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                guest_stat::read(&path)?.unwrap(),
+                format!("{}:{}:0{:o}", expected.0, expected.1, expected.2).as_bytes()
+            );
+            Ok(())
+        };
+        check(&child, (123, 456, 0o660))?;
+        writer
+            .commit(Operation::Unlink {
+                directory: 2,
+                name: b"endpoint".to_vec(),
+            })
+            .unwrap();
+        assert!(
+            writer
+                .commit(Operation::Chmod {
+                    object,
+                    mode: 0o600
+                })
+                .is_err()
+        );
+        assert_ne!(
+            writer.commit(endpoint(0o640)).unwrap(),
+            Outcome::Created(object)
+        );
+        advance(&mut child, writer.bytes())?;
+        check(&child, (41, 42, 0o640))?;
+        check(&parent, (123, 456, 0o660))
+    }
 
     #[rstest::rstest]
     fn replay_flushes_a_full_64_kib_run_before_buffering_the_tail() -> io::Result<()> {

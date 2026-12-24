@@ -1,0 +1,8 @@
+{
+  "number": 73,
+  "trial": "torch-pipeline-parallelism__DpG5Vmz",
+  "solution_verifier_sha256": "23574246a407163a8e6581c84287cc2f1eb745efbaad2a317a5a28c39958c64f",
+  "outputs": [
+    "/app/pipeline_parallel.py"
+  ]
+}

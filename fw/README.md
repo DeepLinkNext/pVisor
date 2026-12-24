@@ -166,6 +166,12 @@ PVISOR_GUEST_KERNEL=linux "$CASE" "$ROOTFS" "$FIRMWARE" "$METADATA_GUEST" pinned
 
 ### FUSE cache and writeback contracts
 
+Patch 0062 negotiates FUSE INIT bit 48 for overlay directories. Linux emits
+`.` and `..` from the guest dentry and reserves positions 1 and 2 for them.
+Ordinary READDIR, READDIRPLUS and directory-image cookies remain unchanged
+inside FUSE; userspace sees those positions offset by two. Passthrough
+filesystems with opaque host cookies do not negotiate this flag.
+
 The virtio-fs directory image preserves zero-validity lookup-only entries for
 one-shot injected files. Even after a COMPLETE import, these names use host
 LOOKUP and stay hidden from readdir. READINDEX rejects replies beyond its page

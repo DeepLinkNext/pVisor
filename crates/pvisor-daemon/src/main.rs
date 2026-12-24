@@ -4,13 +4,15 @@ mod prepared_image;
 mod registries;
 mod user_service;
 use axum::serve::ListenerExt;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use pvisor_daemon::api::{
     self, Config, Daemon, DaemonService, MemoryPoolService, NativeRuntime, NativeRuntimeConfig,
     NativeRuntimeService,
 };
 use std::{net::SocketAddr, path::PathBuf};
 
+const COMMAND_HELP: &str =
+    "{about-with-newline}\n{usage-heading}\n  {usage}\n\n{all-args}{after-help}";
 const DEFAULT_IMAGES: &str = ".pvisor/images";
 
 #[derive(Parser)]
@@ -24,8 +26,13 @@ struct Args {
 }
 
 #[derive(Subcommand)]
+#[command(
+    next_display_order = None,
+    subcommand_help_heading = "Available Commands",
+    help_template = COMMAND_HELP
+)]
 enum Command {
-    /// Schedule explicitly enrolled ordinary OCI executions; never prepares images.
+    /// Schedule enrolled OCI executions.
     PressureServe {
         /// Fresh private state directory, retained on uncertainty.
         #[arg(long)]
@@ -34,24 +41,24 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Send a api::PressureEnvelope JSON file to the same-user scheduler.
+    /// Send a JSON request to the local pressure scheduler.
     PressureRequest {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
         request: PathBuf,
     },
-    /// Start or reuse a detached same-user daemon; configuration is fixed until stopped.
+    /// Start or reuse a background daemon for the current user.
     Start {
         #[command(flatten)]
         options: user_service::StartOptions,
     },
-    /// Query the same-user daemon without starting it (JSON output).
+    /// Show daemon status as JSON without starting it.
     Status {
         #[command(flatten)]
         location: user_service::Location,
     },
-    /// Stop the manager, preserving the pool and live VMs (JSON output).
+    /// Stop the manager and keep the pool and live VMs.
     Stop {
         #[command(flatten)]
         location: user_service::Location,
@@ -66,9 +73,9 @@ enum Command {
         #[command(flatten)]
         location: user_service::Location,
     },
-    /// Prepare a pooled native template or an explicitly supplied upstream service.
+    /// Prepare a native template or an upstream service image.
     PrepareImage(prepared_image::PrepareImage),
-    /// Configure ordered V2 image registries (not OCI/Docker registry endpoints).
+    /// Manage pVisor V2 image registries in priority order.
     Registry(registries::Registry),
     #[command(hide = true)]
     CacheWorker {
@@ -77,7 +84,7 @@ enum Command {
         #[arg(long)]
         image_store: Option<PathBuf>,
     },
-    /// Run the selected shared-service components under one daemon lifecycle.
+    /// Run the selected services in the foreground.
     #[command(group(clap::ArgGroup::new("state_service").args(["sandbox", "memory_pool"]).multiple(true)))]
     Serve {
         /// Enable the cache component (disabled by default).
@@ -133,7 +140,7 @@ enum Command {
         #[arg(long, requires = "sandbox", value_parser = warm_profile)]
         warm_pool: Vec<api::WarmPoolProfile>,
     },
-    /// Print the fixed protocol baseline, not a claim of full API support.
+    /// Show the protocol baseline.
     Protocol,
     #[command(hide = true)]
     MemoryPool {
@@ -147,20 +154,103 @@ enum Command {
     },
 }
 
+fn command_help(command: clap::Command) -> clap::Command {
+    let name = command.get_bin_name().unwrap_or(command.get_name());
+    let example = match name {
+        "pvisor-daemon" => "status",
+        "pvisor-daemon start" | "pvisor-daemon stop" | "pvisor-daemon status" => {
+            "--state .pvisor/daemon"
+        }
+        "pvisor-daemon serve" => "--cache --cache-listen unix:///tmp/pvisor-cache.sock",
+        "pvisor-daemon protocol" | "pvisor-daemon registry list" => "",
+        "pvisor-daemon prepare-image" => "--name ubuntu --image ubuntu:24.04",
+        "pvisor-daemon pressure-serve" => "--state ./pressure --config pressure.json",
+        "pvisor-daemon pressure-request" => {
+            "--socket ./pressure/pressure.sock --request request.json"
+        }
+        "pvisor-daemon registry" => "list",
+        "pvisor-daemon registry add" => "mirror https://mirror.example/pvisor --download-only",
+        "pvisor-daemon registry move" => "mirror 1",
+        "pvisor-daemon registry remove" => "mirror",
+        "pvisor-daemon help" | "pvisor-daemon registry help" => {
+            let child = if name == "pvisor-daemon help" {
+                "registry list"
+            } else {
+                "list"
+            };
+            let text = format!(
+                "Show help for a command\n\nUsage: {name} [COMMAND...]\n\nExamples:\n  {name} {child}\n"
+            );
+            return command.override_help(text);
+        }
+        _ => return command,
+    };
+    let examples = format!("Examples:\n  {name} {example}");
+    let mut names: Vec<_> = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_long().map(str::to_owned))
+        .collect();
+    names.sort_unstable();
+    command
+        .after_help(examples.trim_end().to_owned())
+        .mut_args(|arg| {
+            match arg
+                .get_long()
+                .and_then(|long| names.binary_search_by(|s| s.as_str().cmp(long)).ok())
+            {
+                Some(order) => arg.display_order(order),
+                None => arg,
+            }
+        })
+        .mut_subcommands(command_help)
+}
+
 fn main() -> anyhow::Result<()> {
     // The re-executed VM runner enters namespaces before any Tokio threads exist.
     if pvisor::run_krun_internal_if_requested()? {
         return Ok(());
     }
-    let args = Args::try_parse().unwrap_or_else(|error| {
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    let mut command = Args::command();
+    command.build();
+    let mut group = &command;
+    for index in 1..argv.len() {
+        if argv[index] == "help" && group.has_subcommands() {
+            if argv
+                .last()
+                .is_some_and(|flag| flag == "--help" || flag == "-h")
+            {
+                if argv.len() == index + 2 {
+                    argv[index + 1] = "help".into();
+                } else {
+                    argv.pop();
+                }
+            }
+            break;
+        }
+        let Some(child) = group.find_subcommand(&argv[index]) else {
+            break;
+        };
+        group = child;
+    }
+    let matches = command_help(command).try_get_matches_from(argv).unwrap_or_else(|error| {
         use clap::error::{ContextKind, ContextValue, ErrorKind};
         if error.kind() == ErrorKind::InvalidSubcommand
             && matches!(error.get(ContextKind::InvalidSubcommand), Some(ContextValue::String(name)) if name == "image")
         {
             eprintln!("Use pvisor image --help for image commands.");
         }
+        if matches!(error.kind(), ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand)
+            && [ContextKind::InvalidArg, ContextKind::InvalidSubcommand].iter().any(|key| {
+                matches!(error.get(*key), Some(ContextValue::String(arg)) if arg.starts_with('-') && arg != "-")
+            })
+        {
+            let _ = error.print();
+            std::process::exit(125);
+        }
         error.exit()
     });
+    let args = Args::from_arg_matches(&matches)?;
     match &args.command {
         Command::Start { options } => {
             return user_service::print(&user_service::start(options)?);
@@ -733,6 +823,52 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(!help.contains("--api-key"));
+    }
+
+    #[test]
+    fn help_lists_only_public_commands_in_alphabetical_order() {
+        for (args, expected) in [
+            (
+                vec!["pvisor-daemon", "--help"],
+                "help prepare-image pressure-request pressure-serve protocol registry serve start status stop",
+            ),
+            (
+                vec!["pvisor-daemon", "registry", "--help"],
+                "add help list move remove",
+            ),
+        ] {
+            let error = Args::try_parse_from(args).err().unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+            let help = error.to_string();
+            let (_, commands) = help.split_once("Available Commands:\n").unwrap();
+            let names = commands
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.split_whitespace().next().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names.join(" "), expected);
+        }
+    }
+
+    #[test]
+    fn public_daemon_help_examples_parse() {
+        fn check(command: &clap::Command) {
+            let help = command.get_after_help().unwrap().to_string();
+            let (_, examples) = help.split_once("Examples:\n").unwrap();
+            for example in examples.lines() {
+                Args::try_parse_from(example.split_whitespace())
+                    .unwrap_or_else(|err| panic!("{example}: {err}"));
+            }
+            for sub in command
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+            {
+                check(sub);
+            }
+        }
+        let mut command = Args::command();
+        command.build();
+        check(&command_help(command));
     }
 
     #[test]

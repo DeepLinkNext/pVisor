@@ -725,16 +725,20 @@ impl PathResolver {
         &self,
         fs_path: &FsPath,
         args: &OpenArgs,
+        beneath: bool,
     ) -> Result<(LookupResult, Option<Metadata>)> {
-        if args
+        let tail = if args
             .creation_flags
             .contains(CreationFlags::O_CREAT | CreationFlags::O_EXCL)
             && !args.status_flags.contains(StatusFlags::O_PATH)
         {
-            self.walk(fs_path, Tail::ExclusiveCreate)
+            Tail::ExclusiveCreate
+        } else if args.follow_tail_link() {
+            Tail::Follow
         } else {
-            self.lookup_inner(fs_path, args.follow_tail_link())
-        }
+            Tail::NoFollow
+        };
+        self.walk(fs_path, tail, beneath)
     }
 
     fn lookup_inner(
@@ -749,33 +753,54 @@ impl PathResolver {
             } else {
                 Tail::NoFollow
             },
+            false,
         )
     }
 
-    fn walk(&self, fs_path: &FsPath, tail: Tail) -> Result<(LookupResult, Option<Metadata>)> {
-        let lookup_res = match fs_path.inner {
+    fn walk(
+        &self,
+        fs_path: &FsPath,
+        tail: Tail,
+        beneath: bool,
+    ) -> Result<(LookupResult, Option<Metadata>)> {
+        let fd_path;
+        let (parent, relative) = match fs_path.inner {
             FsPathInner::Absolute(path) => {
-                self.lookup_from_parent(&self.root, path.trim_start_matches('/'), tail)?
+                if beneath {
+                    return_errno!(Errno::EXDEV);
+                }
+                (&self.root, path.trim_start_matches('/'))
             }
-            FsPathInner::CwdRelative(path) => self.lookup_from_parent(&self.cwd, path, tail)?,
-            FsPathInner::Cwd => (LookupResult::Resolved(self.cwd.clone()), None),
+            FsPathInner::CwdRelative(path) => (&self.cwd, path),
+            FsPathInner::Cwd => return Ok((LookupResult::Resolved(self.cwd.clone()), None)),
             FsPathInner::FdRelative(fd, path) => {
-                let parent = {
+                fd_path = {
                     let task = Task::current().unwrap();
                     let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
                     let file = get_file_fast!(&mut file_table, fd);
                     file.path().clone()
                 };
-                self.lookup_from_parent(&parent, path, tail)?
+                (&fd_path, path)
             }
             FsPathInner::Fd(fd) => {
                 let task = Task::current().unwrap();
                 let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
                 let file = get_file_fast!(&mut file_table, fd);
-                (LookupResult::Resolved(file.path().clone()), None)
+                return Ok((LookupResult::Resolved(file.path().clone()), None));
             }
         };
 
+        let lookup_res = self.lookup_from_parent(parent, relative, tail, beneath)?;
+        if beneath {
+            // Check the actual target (or creation parent) before any open side effects.
+            let target = match &lookup_res.0 {
+                LookupResult::Resolved(path) => path,
+                LookupResult::AtParent(result) => &result.parent,
+            };
+            if !target.is_reachable_from(parent, &MountTopology::read_lock()) {
+                return_errno!(Errno::EAGAIN);
+            }
+        }
         Ok(lookup_res)
     }
 
@@ -795,6 +820,7 @@ impl PathResolver {
         parent: &Path,
         relative_path: &str,
         tail: Tail,
+        beneath: bool,
     ) -> Result<(LookupResult, Option<Metadata>)> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -812,6 +838,8 @@ impl PathResolver {
         // Initialize the first path and the relative path
         let (mut current_path, mut relative_path) = (parent.clone(), relative_path);
         let mut current_observed = None;
+        // A concurrent move must not let `..` introduce a parent we never descended from.
+        let mut ancestors = Vec::new();
 
         while !relative_path.is_empty() {
             let (next_name, path_remain, target_is_dir) =
@@ -825,6 +853,9 @@ impl PathResolver {
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
             let parent_observed = current_observed.take();
+            if beneath && super::is_dotdot(next_name) && current_path == *parent {
+                return_errno!(Errno::EXDEV);
+            }
             // A denied parent still needs lookup: EEXIST can precede EACCES.
             if tail == Tail::ExclusiveCreate
                 && next_is_tail
@@ -899,6 +930,9 @@ impl PathResolver {
 
                         // Change the path and relative path according to symlink
                         if link_path_remain.starts_with('/') {
+                            if beneath {
+                                return_errno!(Errno::EXDEV);
+                            }
                             current_path = self.root.clone();
                         }
                         let link_path = link_path_opt.get_or_insert_with(|| String::new());
@@ -908,6 +942,9 @@ impl PathResolver {
                         follows += 1;
                     }
                     SymbolicLink::Path(path) => {
+                        if beneath {
+                            return_errno!(Errno::EXDEV);
+                        }
                         current_path = path;
                         relative_path = path_remain;
                         follows += 1;
@@ -917,6 +954,15 @@ impl PathResolver {
                 // If path ends with `/`, the inode must be a directory
                 if target_is_dir && next_type != InodeType::Dir {
                     return_errno_with_message!(Errno::ENOTDIR, "the inode is not a directory");
+                }
+                if beneath {
+                    if super::is_dotdot(next_name) {
+                        if ancestors.pop().as_ref() != Some(&next_path) {
+                            return_errno!(Errno::EAGAIN);
+                        }
+                    } else if !next_is_tail && !super::is_dot(next_name) {
+                        ancestors.push(current_path);
+                    }
                 }
                 if next_is_tail {
                     return Ok((LookupResult::Resolved(next_path), observed));
@@ -940,7 +986,7 @@ pub(crate) enum LookupResult {
 }
 
 impl LookupResult {
-    fn into_path(self) -> Result<Path> {
+    pub(crate) fn into_path(self) -> Result<Path> {
         match self {
             LookupResult::Resolved(target) => Ok(target),
             LookupResult::AtParent(_) => Err(Error::with_message(

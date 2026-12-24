@@ -13,7 +13,10 @@ use crate::{
     fs::file::FileCommon,
     net::socket::{
         Socket, new_socket_common,
-        options::{Error as SocketError, PeerCred, SocketOption, macros::sock_option_mut},
+        options::{
+            Error as SocketError, PeerCred, SocketDomain, SocketOption, SocketProtocol,
+            macros::sock_option_mut,
+        },
         private::SocketPrivate,
         unix::{CUserCred, UnixSocketAddr, cred::SocketCred, ctrl_msg::AuxiliaryData},
         util::{
@@ -285,7 +288,7 @@ impl Socket for UnixDatagramSocket {
             None => None,
         };
 
-        let auxiliary_data = AuxiliaryData::from_control(control_messages)?;
+        let auxiliary_data = AuxiliaryData::from_control(control_messages, None)?;
 
         self.do_send(
             reader,
@@ -307,7 +310,7 @@ impl Socket for UnixDatagramSocket {
         }
 
         let (output, control_messages, peer_addr) =
-            self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
+            self.receive(flags, self.timeouts.recv_timeout(), || {
                 self.local_receiver.try_recv(writer, flags)
             })?;
 
@@ -323,6 +326,12 @@ impl Socket for UnixDatagramSocket {
 
 fn do_unix_getsockopt(option: &mut dyn SocketOption, socket: &UnixDatagramSocket) -> Result<()> {
     sock_option_mut!(match option {
+        domain @ SocketDomain => {
+            domain.set(crate::util::net::CSocketAddrFamily::AF_UNIX as i32);
+        }
+        protocol @ SocketProtocol => {
+            protocol.set(0);
+        }
         socket_peer_cred @ PeerCred => {
             let peer_cred = socket
                 .peer_cred

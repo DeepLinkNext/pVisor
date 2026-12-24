@@ -1,0 +1,8 @@
+{
+  "number": 3,
+  "trial": "multi-source-data-merger__7MG37GK",
+  "outputs": [
+    "/app/merged_users.parquet",
+    "/app/conflicts.json"
+  ]
+}

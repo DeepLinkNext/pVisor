@@ -6,7 +6,10 @@
 use inherit_methods_macro::inherit_methods;
 use ostd::arch::cpu::context::UserContext;
 
-use super::sig_num::SigNum;
+use super::{
+    constants::{CLD_EXITED, CLD_KILLED},
+    sig_num::SigNum,
+};
 use crate::{
     arch::cpu::SigContext,
     prelude::*,
@@ -41,6 +44,24 @@ pub(crate) struct siginfo_t {
 }
 
 impl siginfo_t {
+    pub(crate) fn child_exit(num: SigNum, pid: Pid, uid: Uid, exit_code: u32) -> Self {
+        let (code, status) = if exit_code & 0xff == 0 {
+            (CLD_EXITED, exit_code >> 8)
+        } else {
+            (CLD_KILLED, exit_code)
+        };
+        let mut info = Self::new(num, code);
+        info.set_pid_uid(pid, uid);
+        info.set_status(status as i32);
+        info
+    }
+
+    pub(crate) fn child_fields(&self) -> (Pid, Uid, i32) {
+        let common = self.siginfo_fields.common();
+        let sender = common.first.piduid();
+        (sender.pid, sender.uid, *common.second.sigchild().status())
+    }
+
     pub(crate) fn new(num: SigNum, code: i32) -> Self {
         siginfo_t {
             si_signo: num.as_u8() as i32,

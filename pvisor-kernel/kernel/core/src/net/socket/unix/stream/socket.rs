@@ -17,7 +17,8 @@ use crate::{
     net::socket::{
         Socket, new_socket_common,
         options::{
-            Error as SocketError, PeerCred, PeerGroups, SocketOption, macros::sock_option_mut,
+            Error as SocketError, PeerCred, PeerGroups, SocketDomain, SocketOption, SocketProtocol,
+            macros::sock_option_mut,
         },
         private::SocketPrivate,
         unix::{CUserCred, UnixSocketAddr, cred::SocketCred, ctrl_msg::AuxiliaryData},
@@ -166,6 +167,15 @@ impl OptionSet {
 }
 
 impl UnixStreamSocket {
+    pub(in crate::net::socket::unix) fn rights_balance(
+        &self,
+    ) -> Option<Arc<core::sync::atomic::AtomicIsize>> {
+        match self.state.read().as_ref() {
+            State::Connected(conn) => Some(conn.rights_balance.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(is_nonblocking: bool, socket_type: SockType) -> Arc<Self> {
         debug_assert!(
             socket_type == SockType::SOCK_STREAM || socket_type == SockType::SOCK_SEQPACKET
@@ -511,7 +521,7 @@ impl Socket for UnixStreamSocket {
                 ),
             }
         }
-        let mut auxiliary_data = AuxiliaryData::from_control(control_messages)?;
+        let mut auxiliary_data = AuxiliaryData::from_control(control_messages, Some(self))?;
 
         self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
             self.try_send(reader, &mut auxiliary_data, flags)
@@ -529,7 +539,7 @@ impl Socket for UnixStreamSocket {
         }
 
         let (output, control_messages) =
-            self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
+            self.receive(flags, self.timeouts.recv_timeout(), || {
                 self.try_recv(writer, flags)
             })?;
 
@@ -545,6 +555,12 @@ impl Socket for UnixStreamSocket {
 
 fn do_unix_getsockopt(option: &mut dyn SocketOption, state: &State) -> Result<()> {
     sock_option_mut!(match option {
+        domain @ SocketDomain => {
+            domain.set(crate::util::net::CSocketAddrFamily::AF_UNIX as i32);
+        }
+        protocol @ SocketProtocol => {
+            protocol.set(0);
+        }
         socket_peer_cred @ PeerCred => {
             let peer_cred = state.peer_cred().unwrap_or_else(CUserCred::new_invalid);
             socket_peer_cred.set(peer_cred);

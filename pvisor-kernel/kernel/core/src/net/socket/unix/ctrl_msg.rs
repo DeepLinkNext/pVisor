@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::{fmt, mem};
+use core::{
+    fmt, mem,
+    sync::atomic::{AtomicIsize, Ordering},
+};
 
 use aster_bigtcp::socket::ReceiveBehavior;
 use aster_rights::ReadOp;
@@ -215,11 +218,43 @@ enum CControlType {
 pub(super) struct AuxiliaryData {
     files: Vec<Arc<dyn FileLike>>,
     cred: Option<SocketCred>,
+    reservations: Vec<RightsReservation>,
+}
+
+// A pair can hold other pairs (+) or be in flight (-), never both. This
+// rules out cycles without walking socket queues or nesting socket locks.
+struct RightsReservation {
+    balance: Arc<AtomicIsize>,
+    delta: isize,
+}
+
+impl RightsReservation {
+    fn acquire(socket: &UnixStreamSocket, delta: isize) -> Option<Self> {
+        let balance = socket.rights_balance()?;
+        balance
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n != 0 && n.signum() != delta {
+                    return None;
+                }
+                n.checked_add(delta)
+            })
+            .ok()?;
+        Some(Self { balance, delta })
+    }
+}
+
+impl Drop for RightsReservation {
+    fn drop(&mut self) {
+        self.balance.fetch_sub(self.delta, Ordering::Relaxed);
+    }
 }
 
 impl AuxiliaryData {
     /// Builds the auxiliary data from the control messages.
-    pub(super) fn from_control(ctrl_msgs: Vec<ControlMessage>) -> Result<Self> {
+    pub(super) fn from_control(
+        ctrl_msgs: Vec<ControlMessage>,
+        sender: Option<&UnixStreamSocket>,
+    ) -> Result<Self> {
         let mut files = Vec::new();
         let mut cred = None;
 
@@ -253,15 +288,24 @@ impl AuxiliaryData {
             }
         }
 
-        // FIXME: Sending UNIX sockets over UNIX sockets can easily lead to circular references and
-        // memory leaks. Linux uses a complex garbage collection algorithm to address these issues.
-        // See also <https://elixir.bootlin.com/linux/v6.15/source/net/unix/garbage.c#L592>.
-        if files
+        let mut reservations = Vec::new();
+        for socket in files
             .iter()
-            .any(|file| (&**file as &dyn Any).is::<UnixStreamSocket>())
+            .filter_map(|file| (&**file as &dyn Any).downcast_ref::<UnixStreamSocket>())
         {
-            warn!("UNIX sockets in SCM_RIGHTS messages can leak kernel resource");
+            if reservations.is_empty()
+                && let Some(source) = sender.and_then(|s| RightsReservation::acquire(s, 1))
+            {
+                reservations.push(source);
+            }
+            if !reservations.is_empty()
+                && let Some(target) = RightsReservation::acquire(socket, -1)
+            {
+                reservations.push(target);
+                continue;
+            }
 
+            // Preserve the existing privilege requirement for untracked transfers.
             let current = current_thread!();
             let posix_thread = current.as_posix_thread().unwrap();
             lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
@@ -269,9 +313,14 @@ impl AuxiliaryData {
                 posix_thread,
                 CapSet::SYS_ADMIN,
             ))?;
+            break;
         }
 
-        Ok(Self { files, cred })
+        Ok(Self {
+            files,
+            cred,
+            reservations,
+        })
     }
 
     /// Fills the current credentials if there are no credentials.
@@ -289,7 +338,11 @@ impl AuxiliaryData {
     ) -> Vec<ControlMessage> {
         let mut ctrl_msgs = Vec::new();
 
-        let Self { files, cred } = self;
+        let Self {
+            files,
+            cred,
+            reservations,
+        } = self;
 
         if is_pass_cred {
             let unix_ctrl_msg = UnixControlMessage(Message::Cred(CredMessage {
@@ -303,7 +356,10 @@ impl AuxiliaryData {
 
         if !files.is_empty() {
             let files = match behavior {
-                ReceiveBehavior::Recv => mem::take(files),
+                ReceiveBehavior::Recv => {
+                    reservations.clear();
+                    mem::take(files)
+                }
                 ReceiveBehavior::Peek => files.clone(),
             };
             let unix_ctrl_msg = UnixControlMessage(Message::Files(FileMessage { files }));

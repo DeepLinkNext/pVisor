@@ -513,6 +513,23 @@ mod tests {
         root.commit_batch(window, window.metadata()?.len().saturating_sub(4096))
     }
 
+    #[cfg(target_os = "macos")]
+    #[rstest::rstest]
+    fn long_socket_path_preserves_existing_nodes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("d".repeat(110));
+        fs::create_dir(&parent)?;
+        let path = parent.join("sock");
+        create_socket_node(&path)?;
+        let node = path.symlink_metadata()?;
+        assert!(node.file_type().is_socket());
+        assert_eq!(node.mode() & 0o777, 0o600);
+        assert!(create_socket_node(&path).is_err());
+        assert_eq!(path.symlink_metadata()?.ino(), node.ino());
+        assert_eq!(fs::read_dir(parent)?.count(), 1);
+        Ok(())
+    }
+
     pub(super) fn fixture() -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         root_fixture(false)
     }
@@ -1441,8 +1458,8 @@ mod tests {
         let sym = root.target.join("sym");
         #[cfg(target_os = "linux")]
         assert_eq!(
-            crate::devices::virtio::fs::wal_symlink_owner(&root.target, &sym)?,
-            (45, 46)
+            crate::devices::virtio::fs::wal_special_attrs(&root.target, &sym)?,
+            (45, 46, 0o777)
         );
         #[cfg(target_os = "macos")]
         assert_eq!(

@@ -1449,6 +1449,14 @@ success/failure. Docker pull still resolves manifest/config, then reuses a
 matching shared pool revision without downloading layers. Local pool tags remain
 available offline until an explicit pull/refresh or another publication replaces
 them. Build tags also publish Image Pack references usable by Sessions without a registry.
+On Linux, OCI imports keep numeric owners and full modes for directories and
+regular files in `user.containers.override_stat`, not host ownership or set-ID
+bits. The import filesystem must support user xattrs. For images pulled before
+this change, run `pvisor image pull IMAGE` with the registry available and
+recreate containers. The first explicit pull reimports legacy local pool
+entries even for an unchanged digest. Offline tags and pinned containers are
+not rewritten. Rebuild derived images and refresh separately published caches
+from their original OCI layers.
 Short and fully qualified Docker Hub aliases use the OCI parser's canonical
 registry/repository/tag identity for catalog lookup, replacement and removal.
 Equivalent build tags publish once; distinct tags remain independent. Catalogs
@@ -1611,6 +1619,9 @@ consumers call `Store::open_image`, retain the returned
 That path is a temporary metadata/sparse-file projection: native host reads must
 not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
+Image Pack metadata reports regular file allocation in 4 KiB units expressed
+as 512-byte sectors. Directories and inline symlinks have no file data blocks.
+This is logical allocation, not the compressed storage cost or a sparse extent map.
 The Rust guest can reuse pages for eligible immutable Image Pack files through
 the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
 Cold faults still fetch decoded data over virtio-fs; the compressed pack is not

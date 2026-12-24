@@ -518,6 +518,9 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Ok(())
     }
 
+    /// Best-effort eviction of clean pages wholly covered by the byte range.
+    fn advise_dontneed(&self, range: core::ops::Range<usize>) {}
+
     /// Returns the inode's page cache, if it has one.
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         None

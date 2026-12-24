@@ -1,0 +1,210 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 --version\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip list | grep -E 'pandas|pyarrow|pyarrow'\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip install pandas pyarrow\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /data/source_a\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /data/source_b\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /data/source_c\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -3 /data/source_a/users.json\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -3 /data/source_b/users.csv\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pandas as pd; print(pd.read_parquet('/data/source_c/users.parquet').columns.tolist())\"\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/merge.py << 'EOF'\nimport pandas as pd\nimport json\nfrom pathlib import Path\n\n# Paths\nsource_a = Path('/data/source_a/users.json')\nsource_b = Path('/data/source_b/users.csv')\nsource_c = Path('/data/source_c/users.parquet')\n\nmerged_path = Path('/app/merged_users.parquet')\nconflicts_path = Path('/app/conflicts.json')\n\n# Load source A\nprint('Loading source A...')\ndf_a = pd.read_json(source_a)\n# Rename columns to common names\nrename_a = {\n    'id': 'user_id',\n    'name': 'name',\n    'email': 'email',\n    'registration_date': 'created_date'\n}\ndf_a.rename(columns=rename_a, inplace=True)\ndf_a['source'] = 'source_a'\n\n# Load source B\nprint('Loading source B...')\ndf_b = pd.read_csv(source_b)\nrename_b = {\n    'user_id': 'user_id',\n    'name': 'name',\n    'email_address': 'email',\n    'created_at': 'created_date'\n}\ndf_b.rename(columns=rename_b, inplace=True)\ndf_b['source'] = 'source_b'\n\n# Load source C\nprint('Loading source C...')\ndf_c = pd.read_parquet(source_c)\nrename_c = {\n    'userId': 'user_id',\n    'userName': 'name',\n    'email': 'email',\n    'joined': 'created_date'\n}\ndf_c.rename(columns=rename_c, inplace=True)\ndf_c['source'] = 'source_c'\n\n# Ensure all have same columns\ncommon_columns = ['user_id', 'name', 'email', 'created_date']\nfor df in [df_a, df_b, df_c]:\n    for col in common_columns:\n        if col not in df.columns:\n            df[col] = None\n\n# Convert user_id to numeric\nfor df in [df_a, df_b, df_c]:\n    df['user_id'] = pd.to_numeric(df['user_id'], errors='coerce')\n    # Parse dates\n    df['created_date'] = pd.to_datetime(df['created_date'], errors='coerce').dt.strftime('%Y-%m-%d')\n\n# Combine\ncombined = pd.concat([df_a, df_b, df_c], ignore_index=True)\nprint(f'Total rows before deduplication: {len(combined)}')\n\n# Define priority mapping\npriority = {'source_a': 1, 'source_b': 2, 'source_c': 3}\ncombined['priority'] = combined['source'].map(priority)\ncombined.sort_values(['user_id', 'priority'], inplace=True)\n# Drop duplicates: keep first (highest priority)\nmerged = combined.drop_duplicates(subset='user_id', keep='first').copy()\n\n# Keep only required columns\nmerged = merged[[\"user_id\", \"name\", \"email\", \"created_date\"]]\n# Ensure integer type\nmerged['user_id'] = merged['user_id'].astype('Int64')\n\n# Write merged Parquet\nmerged.to_parquet(merged_path, index=False)\nprint(f'Merged dataset written to {merged_path}')\n\n# Conflict detection\nconflicts = []\nconflict_map = {}\nfor _, row in combined.iterrows():\n    uid = row['user_id']\n    src = row['source']\n    if pd.isna(uid):\n        continue\n    uid = int(uid)\n    if uid not in conflict_map:\n        conflict_map[uid] = {\"name\": {}, \"email\": {}, \"created_date\": {}}\n    for col in [\"name\", \"email\", \"created_date\"]:\n        val = row[col]\n        if pd.isna(val):\n            val = None\n        conflict_map[uid][col][src] = val\n\nfor uid, fields in conflict_map.items():\n    for col, vals in fields.items():\n        # Filter out None values\n        vals = {s: v for s, v in vals.items() if v is not None}\n        if len(vals) < 2:\n            continue\n        unique_vals = set(vals.values())\n        if len(unique_vals) > 1:\n            # Conflict identified\n            # Determine selected value by priority\n            sorted_srcs = sorted(vals.keys(), key=lambda s: priority[s])\n            selected = None\n            for s in sorted_srcs:\n                if vals[s] is not None:\n                    selected = vals[s]\n                    break\n            conflicts.append({\n                \"user_id\": uid,\n                \"field\": col,\n                \"values\": vals,\n                \"selected\": selected\n            })\n\nconflict_report = {\n    \"total_conflicts\": len(conflicts),\n    \"conflicts\": conflicts\n}\n\nwith open(conflicts_path, 'w') as f:\n    json.dump(conflict_report, f, indent=2)\nprint(f'Conflict report written to {conflicts_path}')\nprint('Done.')\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 /app/merge.py 2>&1 | head -30\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -l /app/merged_users.parquet /app/conflicts.json\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pandas as pd; df = pd.read_parquet('/app/merged_users.parquet'); print('Rows:', len(df)); print('Columns:', df.columns.tolist()); print('Sample:', df.head(), sep='\\n')\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import json; data = json.load(open('/app/conflicts.json')); print('Total conflicts:', data['total_conflicts']); print('Conflict entry example:', data['conflicts'][0] if data['conflicts'] else 'None')\"\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'PY'\nimport pandas as pd\nimport json\nsource_a = pd.read_json('/data/source_a/users.json')\nsource_b = pd.read_csv('/data/source_b/users.csv')\nsource_c = pd.read_parquet('/data/source_c/users.parquet')\nprint('source_a users:', source_a['id'].unique())\nprint('source_b users:', source_b['user_id'].unique())\nprint('source_c users:', source_c['userId'].unique())\nprint('---')\nmerged = pd.read_parquet('/app/merged_users.parquet')\nprint('merged users:', merged['user_id'].unique())\n# Check that each source's users are present and resolved by priority\n# Let's pick a user present in multiple sources and check values\nfor uid in [101, 103]:\n    row = merged[merged['user_id'] == uid].iloc[0]\n    print(f'user {uid}: name={row['name']}, email={row['email']}, created_date={row['created_date']}')\nPY\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

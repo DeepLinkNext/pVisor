@@ -621,9 +621,12 @@ pub(crate) fn main() -> anyhow::Result<()> {
         #[command(flatten)]
         args: ReplayArgs,
     }
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches};
     crate::cli::terminal::init_output();
-    let code = run(ReplayCli::parse().args);
+    let matches = crate::help::prepare(ReplayCli::command())
+        .try_get_matches()
+        .unwrap_or_else(|error| crate::help::exit(error));
+    let code = run(ReplayCli::from_arg_matches(&matches)?.args);
     if code != 0 {
         std::process::exit(code);
     }
