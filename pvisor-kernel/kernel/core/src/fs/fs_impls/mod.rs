@@ -7,18 +7,8 @@
 use crate::{
     fs::file::InodeMode,
     prelude::*,
-    process::{Gid, Uid, posix_thread::AsPosixThread},
-    thread::Thread,
+    process::{Gid, Uid},
 };
-
-fn current_fs_ids() -> (Uid, Gid) {
-    Thread::current()
-        .and_then(|thread| {
-            let credentials = thread.as_posix_thread()?.credentials();
-            Some((credentials.fsuid(), credentials.fsgid()))
-        })
-        .unwrap_or((Uid::new_root(), Gid::new_root()))
-}
 
 /// tmpfs resolves defaults at mount time, devpts at PTY creation time.
 struct MountPermissions {
@@ -62,8 +52,7 @@ impl MountPermissions {
             .ok_or_else(|| Error::new(Errno::EINVAL))
     }
 
-    fn owner(&self) -> (Uid, Gid) {
-        let (uid, gid) = current_fs_ids();
+    fn owner(&self, (uid, gid): (Uid, Gid)) -> (Uid, Gid) {
         (self.uid.unwrap_or(uid), self.gid.unwrap_or(gid))
     }
 }

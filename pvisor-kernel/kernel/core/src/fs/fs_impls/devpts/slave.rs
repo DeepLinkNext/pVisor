@@ -17,7 +17,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::{Gid, Uid},
+    process::{Gid, Uid, posix_thread::current_fs_ids},
 };
 
 /// Same major number with Linux, the minor number is the index of slave.
@@ -41,7 +41,7 @@ impl PtySlaveInode {
             device.as_ref(),
             devpts.sb().container_dev_id,
         );
-        (metadata.uid, metadata.gid) = devpts.slave_permissions.owner();
+        (metadata.uid, metadata.gid) = devpts.slave_permissions.owner(current_fs_ids());
         Arc::new(Self {
             device,
             metadata: RwLock::new(metadata),

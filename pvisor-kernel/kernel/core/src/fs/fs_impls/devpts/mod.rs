@@ -39,8 +39,7 @@ const ROOT_INO: u64 = 1;
 const PTMX_INO: u64 = 2;
 const FIRST_SLAVE_INO: u64 = 3;
 
-/// The max number of pty pairs.
-const MAX_PTY_NUM: usize = 4096;
+const MAX_PTY_PER_INSTANCE: usize = 4096;
 
 /// Devpts(device pseudo terminal filesystem) is a virtual filesystem.
 ///
@@ -140,7 +139,7 @@ impl FsType for DevPtsType {
     fn create(&self, ctx: &FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
         let mut slave = MountPermissions::new(mkmod!(u + rw));
         let mut ptmx_mode = InodeMode::empty();
-        let mut max = MAX_PTY_NUM;
+        let mut max = MAX_PTY_PER_INSTANCE;
         for option in ctx.args().unwrap_or_default().split(',') {
             if matches!(option, "" | "newinstance") || slave.parse_option(option)? {
                 continue;
@@ -149,11 +148,11 @@ impl FsType for DevPtsType {
                 ptmx_mode = MountPermissions::parse_mode(value)?;
             } else if let Some(value) = option.strip_prefix("max=") {
                 let requested = value.parse::<u32>().map_err(|_| Errno::EINVAL)?;
-                // Zero removes the mount-specific limit, not the global PTY ceiling.
+                // Zero restores this instance's default capacity.
                 max = if requested == 0 {
-                    MAX_PTY_NUM
+                    MAX_PTY_PER_INSTANCE
                 } else {
-                    MAX_PTY_NUM.min(requested as usize)
+                    MAX_PTY_PER_INSTANCE.min(requested as usize)
                 };
             } else {
                 return_errno!(Errno::EINVAL);

@@ -46,13 +46,33 @@ static void check_copy(int fd, size_t page) {
         unsigned char *end = area + page - n;
         assert(pwrite(fd, src, 128, 0) == 128);
         memset(area, 0xa6, page);
-        assert(pread(fd, end, n + 16, 0) == -1 && errno == EFAULT);
+        ssize_t got = pread(fd, end, n + 16, 0);
+        assert(n ? got == (ssize_t)n : got == -1 && errno == EFAULT);
         assert(memcmp(end, src, n) == 0 && end[-1] == 0xa6);
         memset(end, 0xe1, n);
-        assert(pwrite(fd, end, n + 16, 0) == -1 && errno == EFAULT);
+        ssize_t put = pwrite(fd, end, n + 16, 0);
+        assert(n ? put == (ssize_t)n : put == -1 && errno == EFAULT);
         assert(pread(fd, dst, 128, 0) == 128);
         for (size_t j = 0; j < n; ++j) assert(dst[j] == 0xe1);
         assert(memcmp(dst + n, src + n, 128 - n) == 0);
+    }
+    struct stat st;
+    memset(area, 'X', page);
+    for (int initial = 0; initial <= 10; initial += 10) {
+        assert(ftruncate(fd, initial) == 0);
+        assert(fallocate(fd, FALLOC_FL_KEEP_SIZE, page, page) == 0);
+        assert(pwrite(fd, area, 2 * page, 0) == (ssize_t)page);
+        assert(fstat(fd, &st) == 0 && st.st_size == (off_t)page);
+        assert(st.st_blocks == (blkcnt_t)(2 * page / 512));
+        assert(pread(fd, dst, page, 0) == (ssize_t)page && !memcmp(area, dst, page));
+        assert(ftruncate(fd, 0) == 0);
+        assert(fstat(fd, &st) == 0 && st.st_size == 0 && st.st_blocks == 0);
+        assert(ftruncate(fd, page) == 0);
+        assert(pread(fd, dst, page, 0) == (ssize_t)page);
+        for (size_t j = 0; j < page; ++j) assert(dst[j] == 0);
+        assert(pwrite(fd, area + page, page, 0) == -1 && errno == EFAULT);
+        assert(fstat(fd, &st) == 0 && st.st_blocks == 0);
+        assert(lseek(fd, 0, SEEK_DATA) == -1 && errno == ENXIO);
     }
     assert(munmap(area, 2 * page) == 0);
     free(dst);
@@ -210,7 +230,8 @@ static void check_cached_names(void) {
     assert(close(dir) == 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    alarm(15);
     assert(mkdir("/ram", 0700) == 0 || errno == EEXIST);
     assert(mount("tmpfs", "/ram", "tmpfs", 0, NULL) == 0 && chdir("/ram") == 0);
     int fd = open("file", O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -219,6 +240,10 @@ int main(void) {
     assert(page >= 128);
     check_copy(fd, (size_t)page);
     assert(close(fd) == 0);
+    if (argc == 2 && !strcmp(argv[1], "--copy-only")) {
+        puts("TMPFS_COPY_OK");
+        return 0;
+    }
     check_cursor();
     check_batch_faults((size_t)page);
     check_path_copy((size_t)page);

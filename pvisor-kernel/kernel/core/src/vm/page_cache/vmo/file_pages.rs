@@ -60,13 +60,17 @@ impl Vmo {
         self.file_pages.is_some()
     }
 
-    pub(crate) fn allocated_file_pages(&self) -> usize {
+    pub(in crate::vm::page_cache) fn allocated_file_pages(&self) -> usize {
         self.file_pages.as_ref().unwrap().allocated.load(Relaxed)
     }
 
     /// The file write lock excludes truncate and other reservations. A mapping
     /// fault may consume a reservation; rollback must preserve such pages.
-    pub(crate) fn reserve_file_pages(&self, range: Range<usize>, keep_size: bool) -> Result<()> {
+    pub(in crate::vm::page_cache) fn reserve_file_pages(
+        &self,
+        range: Range<usize>,
+        keep_size: bool,
+    ) -> Result<()> {
         let file = self.file_pages.as_ref().unwrap();
         let indices = get_page_idx_range(&range);
         if let Some(free) = &file.free
@@ -117,7 +121,7 @@ impl Vmo {
         Ok(())
     }
 
-    pub(crate) fn discard_reservations(&self, indices: Range<usize>) {
+    pub(in crate::vm::page_cache) fn discard_reservations(&self, indices: Range<usize>) {
         let Some(file) = &self.file_pages else { return };
         let mut reserved = file.reserved.lock();
         while let Some((&idx, _)) = reserved.range(indices.clone()).next() {

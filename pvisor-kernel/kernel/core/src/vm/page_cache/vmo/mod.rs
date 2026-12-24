@@ -534,7 +534,7 @@ impl Vmo {
     }
 
     /// Anonymous file pages have no external backing: absent slots are holes.
-    pub(crate) fn seek_anonymous_extent(
+    pub(super) fn seek_anonymous_extent(
         &self,
         offset: usize,
         eof: usize,
@@ -781,15 +781,29 @@ impl Vmo {
 
         let write_range = offset..write_end;
         if !self.has_backend() {
-            return self.visit_anonymous_pages(write_range, |pos, len, page| {
+            return self.visit_anonymous_pages(write_range, |pos, mut len, page| {
+                let mut start = pos % PAGE_SIZE;
                 let page = match page {
                     Some(page) => page,
+                    None if self.is_ram_file() => {
+                        // Don't turn a hole or KEEP_SIZE reservation into data on
+                        // a zero-byte fault. Allocation failure must not advance the cursor.
+                        let first = reader.clone().read_val::<u8>()?;
+                        let page = self.commit_on_anonymous(pos / PAGE_SIZE)?;
+                        page.writer().skip(start).write_val(&first)?;
+                        reader.skip(1);
+                        start += 1;
+                        len -= 1;
+                        page
+                    }
                     None => self.commit_on_anonymous(pos / PAGE_SIZE)?,
                 };
-                page.writer()
-                    .skip(pos % PAGE_SIZE)
-                    .limit(len)
-                    .write_fallible(reader)?;
+                if len != 0 {
+                    page.writer()
+                        .skip(start)
+                        .limit(len)
+                        .write_fallible(reader)?;
+                }
                 Ok(())
             });
         }
