@@ -21,7 +21,7 @@
 
 收益取决于三个条件：内容是否重复、是否可压缩，以及冷窗口是否足够长。每次观察会改变 guest 访问权限，每次恢复都要付出传输、校验和重映射成本。写密集或频繁扫描整个工作集的负载可能很快抵消冷态收益。内存与执行延迟必须一起衡量。
 
-2026-10-03 工作树记录的 macOS / Apple Silicon 实验实现默认关闭。首版使用前台池及显式 CLI/SDK 接入。当时未完成池重启恢复或完整物理内存收益验收。旧的逐轮设计记录保留在仓库 `docs/macos-memory-sharing.md`，原始证据保留在 `review_project/06-evidence/macos-memory/`；这些机制记录与实验数字只对应各数据集记录中的执行版本。
+2026-10-03 工作树记录的 macOS / Apple Silicon 实验实现默认关闭。首版使用前台池及显式 CLI/SDK 接入。当时未完成池重启恢复或完整物理内存收益验收。旧的逐轮设计记录保留在仓库 `docs/notes/macos-memory-sharing.md`，原始证据目录 `review_project/06-evidence/macos-memory/` 不随仓库分发；这些机制记录与实验数字只对应各数据集记录中的执行版本。
 
 ## 2. 核心设计 {#core-design}
 

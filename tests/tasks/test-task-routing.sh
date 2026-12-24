@@ -76,7 +76,7 @@ if [[ "$name" == scrut ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_RUN:-0}" == 1 ]]; then exit 1; fi
   exec "$PVISOR_TASK_TEST_PYTHON" -c 'import json,sys; print(json.dumps([{"location":p,"result":{"kind":"success"}} for p in sys.argv[4:]]))' "$@"
 fi
-if [[ "$name" == python3 && "$1" == scripts/check-docs.py && "${PVISOR_TASK_TEST_BAD_DOCS_PREFLIGHT:-0}" == 1 ]]; then exit 1; fi
+if [[ "$name" == python3 && "$1" == scripts/docs/check_site.py && "${PVISOR_TASK_TEST_BAD_DOCS_PREFLIGHT:-0}" == 1 ]]; then exit 1; fi
 if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_BUILD:-0}" == 1 ]]; then exit 1; fi
   profile=debug

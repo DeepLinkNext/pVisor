@@ -11,7 +11,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1] / "docs/site"
+ROOT = Path(__file__).resolve().parents[2] / "docs/site"
 FENCES = re.compile(r"(?m)^([ \t]*)(`{3,}|~{3,})([^\n]*)\n((?s:.*?))^\1\2[ \t]*$")
 
 
@@ -107,7 +107,7 @@ def check_translations(docs=ROOT.parent, record=False, strict=False):
             )
         print(
             f"{len(pending)} bilingual pair(s) changed and await review; continuing. "
-            "After reviewing both languages run: python3 scripts/check-docs.py --record-translations"
+            "After reviewing both languages run: python3 scripts/docs/check_site.py --record-translations"
         )
     return len(revisions)
 
@@ -412,7 +412,7 @@ if __name__ == "__main__":
         check(strict=True)
     elif sys.argv[1:]:
         raise SystemExit(
-            "usage: check-docs.py [--preflight-build | --record-translations | --require-recorded]"
+            "usage: check_site.py [--preflight-build | --record-translations | --require-recorded]"
         )
     else:
         check()

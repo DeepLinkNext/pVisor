@@ -9,7 +9,7 @@ field syntax rather than silently omit it.
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CONFIG = "crates/pvisor/src/config.rs"
 CORE = "crates/pvisor-core/src/"
 GROUPS = [

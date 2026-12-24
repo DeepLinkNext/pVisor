@@ -176,7 +176,7 @@ class ApplicationBoundaryTests(unittest.TestCase):
                     self.assertEqual(metrics["binary_bytes"], size)
 
     def test_documentation_json_provenance_tracks_moved_application_sources(self):
-        tree = ast.parse((ROOT / "scripts/record-doc-json.py").read_text())
+        tree = ast.parse((ROOT / "scripts/docs/record_json.py").read_text())
         sources = next(
             ast.literal_eval(node.value)
             for node in ast.walk(tree)

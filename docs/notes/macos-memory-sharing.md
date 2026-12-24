@@ -1,8 +1,10 @@
 # macOS 跨 pVisor RAM 共享与冷页压缩：实验设计
 
-> 首版已收敛并接入 CLI / SDK：见[当前使用与合同](src/zh/design/memory-optimization/proof-of-concept.md#v1-integration)。停止扩展实验矩阵，本页继续保留历史记录，完整物理验收与恢复尾延迟限制未改写为已通过。
+> 首版已收敛并接入 CLI / SDK：见[当前使用与合同](../src/zh/design/memory-optimization/proof-of-concept.md#v1-integration)。停止扩展实验矩阵，本页继续保留历史记录，完整物理验收与恢复尾延迟限制未改写为已通过。
 
-当前设计说明已整理到[文档系统：内存去重与冷页压缩概念验证](src/zh/design/memory-optimization/proof-of-concept.md)。本页保留逐轮实验、失败记录与历史取舍；当前实现与数据适用范围见新文档。
+当前设计说明已整理到[文档系统：内存去重与冷页压缩概念验证](../src/zh/design/memory-optimization/proof-of-concept.md)。本页保留逐轮实验、失败记录与历史取舍；当前实现与数据适用范围见新文档。
+
+下文的 `review_project/` 路径相对于仓库根目录，指向未随仓库分发的本地实验记录。
 
 `tools/experiments/macos-memory/` 的历史脚本已移除。下列路径与实验命令仅记录当时的执行方式，不能在当前工作树运行；原始证据与实验结论保留。
 
@@ -14,7 +16,7 @@ pmap 驻留账目下降 14.2%，尚不能替代全机物理内存验收。旧扫
 配额修正复验为 56.1%，仍低于初始冷态；新记录最大暂停
 80.3 ms。更长同 VM 压力、更多负载、尾延迟与全机物理收益仍待验收。
 
-最新结果见 [共享压缩与自动冷页回收报告](../review_project/03-modules/macos-memory-sharing.md)。
+最新结果见共享压缩与自动冷页回收报告 `review_project/03-modules/macos-memory-sharing.md`。
 本文后续逐轮记录保留历史结论；当前状态以最新报告和对应原始证据为准。
 
 ## 目标与验收
@@ -648,7 +650,7 @@ IPC `RELEASE` 原先在丢弃一条引用后扫描全部压缩对象。改为按
 的重复引用继续保留。单次正常释放由 O(N) 扫描降为 BTreeMap 的 O(log N)
 查询/删除；断线批量清理和容量不足时仍保留原来的全池回收。
 
-[三次微基准](../review_project/06-evidence/macos-memory/targeted-pool-collection.json) 同时检查 pinned 对象、重复引用、
+三次微基准（`review_project/06-evidence/macos-memory/targeted-pool-collection.json`）同时检查 pinned 对象、重复引用、
 未知身份、对象计数与编码字节归零。使用不同的 16 字节内容保留对象，
 每轮先测定向回收，再测全池扫描；debug 模式每组 256 次回收的总耗时中位数：
 
@@ -662,7 +664,7 @@ IPC `RELEASE` 原先在丢弃一条引用后扫描全部压缩对象。改为按
 不能把比值直接当成真实 VM 加速。resident / IPC 四项 nextest 检查通过
 （run ID `793e2722-8fa0-4576-ad2f-e8c42f782487`）。
 
-[定向回收后的双 VM 复验](../review_project/06-evidence/macos-memory/cold-vm-net-3-rounds-targeted-collection-release.json)
+定向回收后的双 VM 复验（`review_project/06-evidence/macos-memory/cold-vm-net-3-rounds-targeted-collection-release.json`）
 在 63.60 秒内完成各三次、每次 32 MiB 的 TCP 内容往返；每个 VM 共 96 MiB，
 宿主 fixture 字节数一致。最终 RAM/零页、跨 session 共享、设备触发恢复、
 引用清空、采样与文件回收记录匹配及 pending 归零检查通过，两个 runner
@@ -672,7 +674,7 @@ IPC `RELEASE` 原先在丢弃一条引用后扫描全部压缩对象。改为按
 
 ## 完整目标映射的页身份查询
 
-[完整页查询结果](../review_project/06-evidence/macos-memory/hvf-full-page-inventory-probe.json) 覆盖四条原生路径各三次，
+完整页查询结果（`review_project/06-evidence/macos-memory/hvf-full-page-inventory-probe.json`）覆盖四条原生路径各三次，
 并再次通过四个 Rust HVF decoder 检查。每个 checkpoint 都遍历两个进程各自
 64 MiB RAM 的全部 4,096 页和 64 KiB 压缩池映射的全部 4 页；保留每页的
 object ID、对象内 offset 和 disposition。两个 guest 在 checkpoint 停止执行，
@@ -724,7 +726,7 @@ runner 环境变量 `PVISOR_EXPERIMENTAL_MEMORY_PAGE_INVENTORY=<私有目录>`
 
 ## 完整 pVisor VM 的页查询对照
 
-[三组完整 RAM 查询对照](../review_project/06-evidence/macos-memory/matched-deferred-ram-vm-release-page-inventory.json)
+三组完整 RAM 查询对照（`review_project/06-evidence/macos-memory/matched-deferred-ram-vm-release-page-inventory.json`）
 通过六次双 VM 运行。每个 VM 查询全部 256 MiB RAM（16,384 个 16 KiB 页），
 共保留 196,608 条原始页记录。每次查询均在 CPU/设备暂停期间进行；
 查询 pid 与驻留采样的 runner pid 相符，源码哈希已核验。最终内容/零页、
@@ -753,7 +755,7 @@ pool 的跨 session 引用，而不是把 RAM 直接映射成可写共享页。
 
 ## 共享池停止响应：失败复现与绝对期限修复
 
-[修复前故障记录](../review_project/06-evidence/macos-memory/pool-stall-unbounded-io-vm-release.json) 保留真实失败：
+修复前故障记录（`review_project/06-evidence/macos-memory/pool-stall-unbounded-io-vm-release.json`）保留真实失败：
 通过 SIGSTOP 停止本次创建的共享池，两个已持有冷页的 VM 未能在驱动的
 10 秒窗口内明确失败，最后被取消；两个不使用该池的 VM 内容/暂停/恢复
 正常。`checks_passed=false`，没有把 Cancelled 当成预期 Failed。
@@ -770,7 +772,7 @@ pool 的跨 session 引用，而不是把 RAM 直接映射成可写共享页。
 破损回复检查共同通过（三项 nextest，run ID
 `235722a7-3ba3-479c-a1d9-736b7d5a872a`）。
 
-[修复后真实 VM 故障复验](../review_project/06-evidence/macos-memory/pool-stall-vm-release.json) 通过：池保持停止且
+修复后真实 VM 故障复验（`review_project/06-evidence/macos-memory/pool-stall-vm-release.json`）通过：池保持停止且
 存活直到两个依赖 VM 退出；两个 VM 均明确 Failed/exit 1，stderr 报告
 `pool exchange deadline exceeded`。从停止池到驱动完成检测为 5.338 秒。
 另两个独立 VM 内容与暂停/恢复通过，全部 runner 无残留。随后恢复池，
@@ -781,7 +783,7 @@ pool 的跨 session 引用，而不是把 RAM 直接映射成可写共享页。
 457 MiB。没有在该余量下施加会显著增加交换的全机内存压力；停止池实验
 也不冒充宿主压力验收。最终唯一物理收益与真实宿主压力检查仍待完成。
 
-[绝对期限修复后的正常负载复验](../review_project/06-evidence/macos-memory/cold-vm-net-3-rounds-absolute-deadline-release.json)
+绝对期限修复后的正常负载复验（`review_project/06-evidence/macos-memory/cold-vm-net-3-rounds-absolute-deadline-release.json`）
 在 61.98 秒内通过两个 VM 各三次 32 MiB TCP 往返（各 96 MiB）。
 fixture 字节数一致，完整 RAM/零页、设备触发恢复、共享引用及采样/文件
 回收检查通过；源码哈希核验一致，两个 runner 已退出。该检查没有配对
@@ -789,7 +791,7 @@ fixture 字节数一致，完整 RAM/零页、设备触发恢复、共享引用�
 
 ## TCP_NODELAY 与绝对期限后的网络配对对照
 
-[三组网络对照](../review_project/06-evidence/macos-memory/matched-net-3-rounds-vm-release-nodelay-absolute-deadline.json)
+三组网络对照（`review_project/06-evidence/macos-memory/matched-net-3-rounds-vm-release-nodelay-absolute-deadline.json`）
 通过六次双 VM 运行，共 36 个 32 MiB burst（1,152 MiB）。host echo 明确
 启用 TCP_NODELAY，guest 程序相同、运行顺序交替，使用绝对 exchange 期限
 修复后的同一 runner/pool 构建。全部内容、fixture 字节数、RAM/零页、引用
@@ -862,7 +864,7 @@ PVISOR_CASE_VM_LIBRARY_DIR=/path/to/existing/firmware \
 ```
 
 边界判断及原生 **仅等待、不分配、不模拟通知** 进程的结束/回收自检通过。
-[当前预检](../review_project/06-evidence/macos-memory/host-pressure-preflight.json) 的磁盘余量为
+当前预检（`review_project/06-evidence/macos-memory/host-pressure-preflight.json`）的磁盘余量为
 438.21 MiB，交换已使用
 4.098 GiB，级别 NORMAL；准入被拒绝。
 证据明确 `native_pressure_started=false`、`vm_experiment_started=false`、
@@ -873,7 +875,7 @@ PVISOR_CASE_VM_LIBRARY_DIR=/path/to/existing/firmware \
 
 ## CPU 校验/修改阶段的配对对照
 
-[三组 CPU/RAM 对照](../review_project/06-evidence/macos-memory/matched-stress-3-rounds-vm-release.json) 通过六次双 VM
+三组 CPU/RAM 对照（`review_project/06-evidence/macos-memory/matched-stress-3-rounds-vm-release.json`）通过六次双 VM
 运行。每个 guest 三轮，每轮静默 12 秒后校验并修改 64 MiB 确定性数据、
 重新生成/校验 16 MiB 随机数据，另保留 16 MiB expected，并同时持续
 64 KiB 文件写入/fsync/读回。新增 cold-stress-baseline 使用相同 guest
@@ -918,7 +920,7 @@ guest 调度和同时进行的小块 I/O 竞争，并非纯 CPU 使用时间。�
 此检查不是通用的合成模式识别器；只有单个驻留页等退化情况下，仅凭
 重复键无法区分模式，其他查询上下文与覆盖检查仍然必要。
 
-[页键复核证据](../review_project/06-evidence/macos-memory/ram-page-key-validation.json) 通过有效/非驻留/虚构页的
+页键复核证据（`review_project/06-evidence/macos-memory/ram-page-key-validation.json`）通过有效/非驻留/虚构页的
 分类与合成重复键拒绝检查；重验三组保存的完整 VM 查询共 12 份记录、
 196,608 条页记录，同一 VM 内驻留页键均无重复。保存数据及验证脚本的
 hash 已记录。这是对已有测量的加强验证，不是重新启动 VM 的实验。
@@ -940,7 +942,7 @@ PROT_NONE 匿名页没有 PRESENT 标记。三次 fixture 检查均通过。
 内容；但它自身的栈、输出和内核临时状态会变化，尚非原子快照。
 程序不按零驻留区域统计值跳过映射，也不把提前停止的结果记作完整覆盖。
 
-[原始结果](../review_project/06-evidence/macos-memory/process-inventory-feasibility.json)
+原始结果（`review_project/06-evidence/macos-memory/process-inventory-feasibility.json`）
 记录三次扫描均遇到 384 GiB 虚拟区域，区域统计报告 private/shared resident
 均为零。该区域超过当前 4,194,304 页（本机 64 GiB）的扫描预算，程序明确
 返回覆盖拒绝，`full_process_coverage_verified=false`。当前有界遍历尚不能
@@ -955,11 +957,11 @@ PROT_NONE 匿名页没有 PRESENT 标记。三次 fixture 检查均通过。
 
 没有跳过零驻留区域，也没有删去覆盖检查。原生原型新增 `--wide`，将查询
 预算扩大到 67,108,864 页（本机 1 TiB），并保留之前的覆盖拒绝记录。
-[首次完整遍历](../review_project/06-evidence/macos-memory/process-inventory-wide.json)
+首次完整遍历（`review_project/06-evidence/macos-memory/process-inventory-wide.json`）
 三次均通过，61 个区域、约 30,548,800 页，耗时 0.32–0.76 秒；因此此前的
 64 GiB 预算拒绝不能解释为完整遍历在本机不可行。
 
-[带进程账本的复验](../review_project/06-evidence/macos-memory/process-inventory-wide-ledgers.json)
+带进程账本的复验（`review_project/06-evidence/macos-memory/process-inventory-wide-ledgers.json`）
 再次三次通过，耗时 0.321 / 0.330 / 0.812 秒。除 fixture 外，runner 检查
 虚拟地址无重复、PRESENT/PAGED_OUT 行数一致，并对非虚构驻留对象身份
 去重；每次识别一个合法共享别名。重现入口为：
@@ -1006,7 +1008,7 @@ runner、启用 offload 时的 pool PID 全部有记录；检查页尺寸、唯�
 它报告全部映射 backing 的键联集，不将联集等同于私有 RSS 或新增物理占用。
 不同进程的采样没有全局原子性，SDK 分配器/其他线程也没有被整体暂停。
 
-[接口验证证据](../review_project/06-evidence/macos-memory/rust-process-inventory-integration-check.json)
+接口验证证据（`review_project/06-evidence/macos-memory/rust-process-inventory-integration-check.json`）
 记录实际执行的命令、输出和源码 hash：pvisor lib 与两个实验 examples 定向
 检查通过；同一 Rust 查询源码使用独立标准库 runner 编译（拒绝 warnings），
 真实 Mach 完整扫描检查通过；解析器对合法 alias 只计一次，拒绝缺失进程、
@@ -1028,9 +1030,9 @@ runner、启用 offload 时的 pool PID 全部有记录；检查页尺寸、唯�
 保留原因，不覆盖既有完整匹配数据，也不启动编译或 VM。解析检查增加
 零预算放行、极高预算拒绝、未创建路径查找已有父目录的检查。
 
-[实际诊断实验准入](../review_project/06-evidence/macos-memory/matched-deferred-ram-vm-release-process-inventory-disk-admission-preflight.json)
+实际诊断实验准入（`review_project/06-evidence/macos-memory/matched-deferred-ram-vm-release-process-inventory-disk-admission-preflight.json`）
 在当前环境返回 admission_rejected，构建/临时/证据目录都只有约 126 MiB。
-宿主压力 [重新准入记录](../review_project/06-evidence/macos-memory/host-pressure-preflight.json)
+宿主压力重新准入记录（`review_project/06-evidence/macos-memory/host-pressure-preflight.json`）
 同样拒绝。读取宿主状态需要脱离执行沙箱；复核命令只读取状态，不分配压力
 内存、不启动 VM。压力实验继续要求至少 8 GiB 余量以及正常压力级别。
 压力 wrapper 同时移除两种 inventory 开关，避免环境继承改变它依赖的
@@ -1074,13 +1076,13 @@ v3 六个双 VM case 全部通过，覆盖 SDK、两个 runner 与启用时的 p
 没有启动分配器或额外 VM。已有 WARN 下的验证不能替代主动压力升级和停止
 分配器的完整验收。全机物理收益标志仍为 false，原至少 40% 物理收益门槛保留。
 
-[派生汇总与原始数据哈希](../review_project/06-evidence/macos-memory/group-validation-summary.json)
+派生汇总与原始数据哈希（`review_project/06-evidence/macos-memory/group-validation-summary.json`）
 由 group_validation_summary.py 校验生成；各历史运行保留执行时的源码 hash。
 
 
 ### 原生系统计量探针的限制
 
-[native-system-footprint-capability.json](../review_project/06-evidence/macos-memory/native-system-footprint-capability.json) 保留只针对自建短时进程的
+`review_project/06-evidence/macos-memory/native-system-footprint-capability.json` 保留只针对自建短时进程的
 原生探针。`--vmObjectDirty` 与 `--unmapped` 不兼容，工具在 stderr 提示
 忽略后者；v4 历史运行也有同一提示。派生汇总现在显式保留该诊断并标记
 未映射 owned VM objects 未验证，后续采样移除不支持的参数并拒绝 stderr
@@ -1093,7 +1095,7 @@ v3 六个双 VM case 全部通过，覆盖 SDK、两个 runner 与启用时的 p
 
 ## 双账目与宿主物理压缩器采样增量
 
-[最新报告](../review_project/03-modules/macos-memory-sharing.md#v7-实际双-vm-验收结果)
+最新报告（`review_project/03-modules/macos-memory-sharing.md#v7-实际双-vm-验收结果`）
 和派生汇总保留 v5/v6 失败及 v7 六 case 通过结果。诊断仍要求完整页状态
 相等，仅对 WouldBlock 在五秒/20 次的重试准入预算内丢弃整次结果后重试；
 单次原生查询不可中断，该预算不是全暂停硬上限。默认 pmap JSON 可省略
@@ -1114,7 +1116,7 @@ cold-minus-baseline 差值为 −419.88 / −205.86 / ＋333.36 MiB，包含其�
 
 ## 十轮网络与及时取消增量
 
-[最新报告](../review_project/03-modules/macos-memory-sharing.md#十轮网络匹配持续工作集与尾延迟)
+最新报告（`review_project/03-modules/macos-memory-sharing.md#十轮网络匹配持续工作集与尾延迟`）
 记录六个真实双 VM case、120 次 burst、约 932.5 秒累计运行。持续 RAM＋pool
 代理下降中位数 33.52%，采样最大值下降中位数 16.31%，明显低于初始 quiet
 代理的 76.42%。关闭页诊断后的 quiesce P95 约 9.1 ms，最大 29.810 ms。
@@ -1130,7 +1132,7 @@ cold-minus-baseline 差值为 −419.88 / −205.86 / ＋333.36 MiB，包含其�
 
 ## 扫描配额修正复验
 
-[完整分析](../review_project/03-modules/macos-memory-sharing.md#扫描配额修正三对匹配通过尾延迟未闭合)
+完整分析（`review_project/03-modules/macos-memory-sharing.md#扫描配额修正三对匹配通过尾延迟未闭合`）
 记录 Cold 等无操作状态消耗旧扫描配额的问题。当前保持 256 次状态操作和
 8 ms 软预算，允许跳过更多无需操作的块；新增 worked 与 observation_restores
 遥测，验证更快回收是否同时增加热页观察开销。定向 Clippy、Release 构建和

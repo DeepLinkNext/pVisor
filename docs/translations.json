@@ -60,7 +60,7 @@
   "design/memory-optimization/deduplication.md": "2e9ba4c55c9fbdfe0d7cabc518102f2dca2de0212b9863e02abfe7f127086bf2",
   "design/memory-optimization/index.md": "9ee8dcb5441f065b1446109ef32f6f804a8b257319b77855f6b12872fe8c73e0",
   "design/memory-optimization/offload.md": "8a7fc001b81c1f055ee57136cc00bf761e1b1359f8af1ba3dec6ea8851757d70",
-  "design/memory-optimization/proof-of-concept.md": "21c83d55d7b8ef7c360950451360fc213194703ce8ce0e79c0dc631b28f97f4e",
+  "design/memory-optimization/proof-of-concept.md": "2a26c8bf96f945ada4cc091697775c6e29bb2d48de9b8542585cd351a182bf5c",
   "design/offload/disk-layout-and-schema.md": "a73057cdd763c029cc814ff6dfd6f7b3443745a966501af543c8f6a3da3c0df9",
   "design/offload/index.md": "f4920dd8e0a6a4b333b33bbad183afb7bfe0b01f4ecdb283beee68ea1648a278",
   "design/operations-events.md": "2385adfae42e70456e9b4a34fd8b99a679de40fc1a88b4021a59d40edf02792b",

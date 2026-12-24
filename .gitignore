@@ -1,4 +1,6 @@
-docs/site/
+/docs/site/
+/docs/.cache/
+/.ruff_cache/
 examples/**/.work/
 target/
 /store/
@@ -16,6 +18,9 @@ __pycache__/
 # Local review, benchmark, and runtime artifacts
 /data/
 /tmp/
+/review/
+/review2/
+/review_project/
 /examples/pvisor/lease.lock
 /examples/pvisor/run.json
 /examples/pvisor/run-bundle.json
@@ -24,15 +29,9 @@ __pycache__/
 /examples/pvisor/03-network-isolation/run-bundle.json
 
 .build-tmp/
-build/
-# Rust source for the Dockerfile builder is not a generated build directory.
-!/crates/pvisor/src/docker/build/
-# The imported OSDK build command is source, not generated output.
-!/pvisor-kernel/osdk/src/commands/build/
+/build/
 /dist/
 .worktrees/
-review_project/
-review/
 crates/pvisor-vm/upstream/
 *.tar.gz
 *.log
@@ -53,4 +52,3 @@ mise.local.toml
 .mise.local.toml
 mise.local.lock
 .mise.local.lock
-review2/

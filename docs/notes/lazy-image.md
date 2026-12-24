@@ -356,8 +356,8 @@ daemon 路径下镜像始终来自池（或远程发布点），创建沙箱不�
 
 ## 8. 延伸阅读
 
-- [共享镜像缓存与存储后端](src/zh/reference/shared-image-cache.md)：本地镜像目录、后端选择、线格式与验证
-- [pVisor Image Pack V1 设计](src/zh/design/experimental/image-pack/index.md)：格式、打包规则、读取边界与迁移
-- [Lazy Image 基准测试](src/zh/benchmarks/lazy-image-startup.md)：与原生 Docker 的磁盘、冷/热启动与内存对比
-- [运行单机 daemon](src/zh/guides/daemon/index.md)：daemon 的安装、SDK 接入与自动维护
-- [CLI 参考](src/zh/reference/cli.md)：发布懒加载镜像与维护本地镜像池
+- [共享镜像缓存与存储后端](../src/zh/reference/shared-image-cache.md)：本地镜像目录、后端选择、线格式与验证
+- [pVisor Image Pack V1 设计](../src/zh/design/experimental/image-pack/index.md)：格式、打包规则、读取边界与迁移
+- [Lazy Image 基准测试](../src/zh/benchmarks/lazy-image-startup.md)：与原生 Docker 的磁盘、冷/热启动与内存对比
+- [运行单机 daemon](../src/zh/guides/daemon/index.md)：daemon 的安装、SDK 接入与自动维护
+- [CLI 参考](../src/zh/reference/cli.md)：发布懒加载镜像与维护本地镜像池
