@@ -508,6 +508,32 @@ case "$action" in
 esac
 '''
 
+[tasks.linux-compat]
+description = "Rust Linux ABI kit: list / check [--filter category/subject/case]"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(uname -s) == Linux ]] || { echo "Linux host required" >&2; exit 2; }
+target="$(uname -m)-unknown-linux-musl"
+case "$target" in
+  x86_64-*) ;;
+  *) echo "unsupported target: $target" >&2; exit 2 ;;
+esac
+cargo rustc --locked -p pvisor-linux-compat --target "$target" --bin pvisor-linux-compat -- -C linker=rust-lld
+kit="$CARGO_TARGET_DIR/$target/debug/pvisor-linux-compat"
+if [[ $# == 0 ]]; then set -- check; fi
+if [[ $1 == check ]]; then
+  shift
+  kernel="${PVISOR_REFERENCE_KERNEL:-/boot/vmlinuz-$(uname -r)}"
+  [[ -r "$kernel" ]] || { echo "Set PVISOR_REFERENCE_KERNEL to a readable stock Linux bzImage" >&2; exit 2; }
+  firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:-$(mise run fw -- build --target "$target")}"
+  export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-$(mise run kernel -- build)}"
+  cargo build --locked -p pvisor-vm --example vm_api_case
+  exec "$kit" check --kernel "$kernel" --runner "$CARGO_TARGET_DIR/debug/examples/vm_api_case" --firmware "$firmware" "$@"
+fi
+exec "$kit" "$@"
+'''
+
 [tasks.install-cli]
 description = "install-cli"
 hide = true
