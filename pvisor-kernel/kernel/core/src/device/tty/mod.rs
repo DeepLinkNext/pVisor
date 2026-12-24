@@ -18,7 +18,7 @@ use crate::{
     prelude::*,
     process::{
         JobControl, Terminal, broadcast_signal_async,
-        signal::{PollHandle, Pollable, Pollee, Poller},
+        signal::{PollHandle, Pollable, Pollee, Poller, constants::SIGWINCH},
     },
     util::{MultiWrite, ioctl::RawIoctl},
 };
@@ -197,8 +197,6 @@ impl<D: TtyDriver> Tty<D> {
             return Ok(0);
         }
 
-        self.job_control.wait_until_in_foreground()?;
-
         let mut buf = vec![0u8; capacity];
         let nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
         let policy = self.ldisc.lock().read_policy();
@@ -210,6 +208,12 @@ impl<D: TtyDriver> Tty<D> {
                     break;
                 }
                 return_errno!(Errno::EIO);
+            }
+            if let Err(err) = self.job_control.check_read() {
+                if read_len != 0 {
+                    break;
+                }
+                return Err(err);
             }
             let chunk = self.ldisc.lock().read_available(&mut buf[read_len..]);
             if let Some(n) = chunk {
@@ -264,7 +268,11 @@ impl<D: TtyDriver> Tty<D> {
             if self.tty_flags.is_other_closed() {
                 return_errno_with_message!(Errno::EIO, "the TTY is closed");
             }
-            self.driver.push_output(&buf[..write_len])
+            let termios = *self.ldisc.lock().termios();
+            if termios.local_flags().contains(termio::CLocalFlags::TOSTOP) {
+                self.job_control.check_write()?;
+            }
+            self.driver.push_output(&buf[..write_len], &termios)
         };
         let len = if is_nonblocking {
             try_write()?
@@ -345,7 +353,10 @@ impl<D: TtyDriver> Tty<D> {
             cmd @ SetWinSize => {
                 let winsize = cmd.read()?;
 
-                self.ldisc.lock().set_window_size(winsize);
+                let changed = self.ldisc.lock().set_window_size(winsize);
+                if changed && let Some(foreground) = self.job_control.foreground() {
+                    broadcast_signal_async(Arc::downgrade(&foreground), SIGWINCH);
+                }
             }
             cmd @ GetNumBytesToRead => {
                 if self.tty_flags.is_other_closed() {

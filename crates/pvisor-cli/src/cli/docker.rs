@@ -987,6 +987,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
             {
                 env.entry("TERM".into()).or_insert_with(|| "xterm".into());
             }
+            let tty = args.tty.then(terminal_size);
             GuestFrameWrite::write_frame(
                 &mut stream,
                 &GuestRequest::Exec {
@@ -995,7 +996,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
                     unset_env,
                     cwd: args.cwd,
                     user: args.user,
-                    tty: args.tty.then(terminal_size),
+                    tty,
                 },
             )?;
             let first: GuestReply = GuestFrameRead::read_frame(&mut stream)?;
@@ -1015,7 +1016,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
             if args.interactive {
                 let mut input = stream.try_clone()?;
                 std::thread::spawn(move || {
-                    let _ = send_stdin(&mut input);
+                    let _ = send_stdin(&mut input, tty);
                 });
             } else {
                 GuestFrameWrite::write_frame(&mut stream, &GuestStdin::Eof {})?;
@@ -1130,16 +1131,45 @@ fn forward_guest_stdin(store: &Store, started: &docker::Instance) -> anyhow::Res
             return Err(error);
         }
     };
+    let tty = started.config.tty;
     std::thread::spawn(move || {
-        let _ = send_stdin(&mut input);
+        let _ = send_stdin(&mut input, tty);
         let _ = GuestFrameRead::read_frame::<GuestReply>(&mut input);
     });
     Ok(())
 }
 
-fn send_stdin(stream: &mut std::os::unix::net::UnixStream) -> anyhow::Result<()> {
+fn send_stdin(
+    stream: &mut std::os::unix::net::UnixStream,
+    mut tty: Option<[u16; 2]>,
+) -> anyhow::Result<()> {
     let mut buffer = [0; 16384];
     loop {
+        if let Some(previous) = &mut tty {
+            // Keep resize and keystrokes ordered on the attachment's single writer.
+            let mut stdin = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut stdin, 1, 50) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if let Some([rows, columns]) = current_terminal_size()
+                && [rows, columns] != *previous
+            {
+                GuestFrameWrite::write_frame(stream, &GuestStdin::Resize { rows, columns })?;
+                *previous = [rows, columns];
+            }
+            if ready == 0 {
+                continue;
+            }
+        }
         let size = io::stdin().read(&mut buffer)?;
         if size == 0 {
             GuestFrameWrite::write_frame(stream, &GuestStdin::Eof {})?;
@@ -1155,14 +1185,18 @@ fn send_stdin(stream: &mut std::os::unix::net::UnixStream) -> anyhow::Result<()>
 }
 
 fn terminal_size() -> [u16; 2] {
+    current_terminal_size().unwrap_or([24, 80])
+}
+
+fn current_terminal_size() -> Option<[u16; 2]> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) } == 0
         && size.ws_row > 0
         && size.ws_col > 0
     {
-        [size.ws_row, size.ws_col]
+        Some([size.ws_row, size.ws_col])
     } else {
-        [24, 80]
+        None
     }
 }
 

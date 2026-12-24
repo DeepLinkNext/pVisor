@@ -33,7 +33,7 @@ pub(crate) trait TtyDriver: Send + Sync + 'static {
     ///
     /// This method returns the number of bytes pushed or fails with an error if no bytes can be
     /// pushed.
-    fn push_output(&self, chs: &[u8]) -> Result<usize>;
+    fn push_output(&self, chs: &[u8], termios: &CTermios) -> Result<usize>;
 
     /// Returns a callback function that echoes input characters to the output buffer.
     ///

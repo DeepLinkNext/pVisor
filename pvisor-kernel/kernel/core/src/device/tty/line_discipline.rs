@@ -67,6 +67,9 @@ pub(crate) struct LineDiscipline {
     current_line: CurrentLine,
     /// Read buffer
     read_buffer: RingBuffer<u8>,
+    // Record boundaries survive control-character changes. An empty record is EOF.
+    records: VecDeque<u16>,
+    literal_next: bool,
     /// Termios
     termios: CTermios2,
     /// Window size
@@ -108,9 +111,36 @@ impl CurrentLine {
         chs
     }
 
-    /// Removes the last character, if it is present.
-    fn backspace(&mut self) {
-        self.len = self.len.saturating_sub(1);
+    fn erase(&mut self, termios: &CTermios, mut echo: impl FnMut(&[u8])) {
+        let mut start = self.len - 1;
+        if termios.input_flags().contains(CInputFlags::IUTF8) {
+            while start > 0 && self.buffer[start] & 0xc0 == 0x80 {
+                start -= 1;
+            }
+        }
+        self.len = start;
+        let flags = termios.local_flags();
+        if !flags.contains(CLocalFlags::ECHO | CLocalFlags::ECHOE) {
+            return;
+        }
+        let ch = self.buffer[start];
+        if ch == b'\t' {
+            let mut col = 0;
+            for &byte in &self.buffer[..start] {
+                if byte == b'\t' {
+                    col += 8 - col % 8;
+                } else if !termios.input_flags().contains(CInputFlags::IUTF8) || byte & 0xc0 != 0x80
+                {
+                    col += if caret_echo(byte, termios) { 2 } else { 1 };
+                }
+            }
+            echo(&[8; 8][..8 - col % 8]);
+        } else {
+            if caret_echo(ch, termios) {
+                echo(b"\x08 \x08");
+            }
+            echo(b"\x08 \x08");
+        }
     }
 
     /// Returns the number of characters in the current line.
@@ -125,6 +155,8 @@ impl LineDiscipline {
         Self {
             current_line: CurrentLine::default(),
             read_buffer: RingBuffer::new(BUFFER_CAPACITY),
+            records: VecDeque::new(),
+            literal_next: false,
             termios: CTermios2::default(),
             winsize: CWinSize::default(),
         }
@@ -135,13 +167,23 @@ impl LineDiscipline {
         &mut self,
         ch: u8,
         mut signal_callback: F1,
-        echo_callback: F2,
+        mut echo_callback: F2,
     ) -> Result<()> {
-        let ch = if self.termios.input_flags().contains(CInputFlags::ICRNL) && ch == b'\r' {
-            b'\n'
+        let input = *self.termios.input_flags();
+        let flags = *self.termios.local_flags();
+        let ch = if input.contains(CInputFlags::ISTRIP) {
+            ch & 0x7f
         } else {
             ch
         };
+        if self.literal_next && !self.is_full() {
+            self.literal_next = false;
+            self.current_line.push_char(ch);
+            if flags.contains(CLocalFlags::ECHO) {
+                self.output_char(ch, echo_callback);
+            }
+            return Ok(());
+        }
 
         if let Some(signum) = char_to_signal(ch, &self.termios) {
             signal_callback(signum);
@@ -163,11 +205,12 @@ impl LineDiscipline {
             return Ok(());
         }
 
-        // Typically, a TTY in raw mode does not echo. But the TTY can also be in a CBREAK mode,
-        // with ICANON closed and ECHO opened.
-        if self.termios.local_flags().contains(CLocalFlags::ECHO) {
-            self.output_char(ch, echo_callback);
-        }
+        let ch = match ch {
+            b'\r' if input.contains(CInputFlags::IGNCR) => return Ok(()),
+            b'\r' if input.contains(CInputFlags::ICRNL) => b'\n',
+            b'\n' if input.contains(CInputFlags::INLCR) => b'\r',
+            _ => ch,
+        };
 
         if self.is_full() {
             // If the buffer is full, we should not push the character into the buffer. The caller
@@ -178,52 +221,91 @@ impl LineDiscipline {
 
         // Raw mode
         if !self.termios.is_canonical_mode() {
-            // Note that `unwrap()` below won't fail because we checked `is_full()` above.
+            if flags.contains(CLocalFlags::ECHO) {
+                self.output_char(ch, echo_callback);
+            }
             self.read_buffer.push(ch).unwrap();
             return Ok(());
         }
 
-        // Canonical mode
-
-        if ch == self.termios.special_char(CCtrlCharId::VKILL) {
-            // Erase current line
-            self.current_line.drain();
+        let special = |id| ch != 0 && ch == self.termios.special_char(id);
+        let extended = flags.contains(CLocalFlags::IEXTEN);
+        if extended && special(CCtrlCharId::VLNEXT) {
+            self.literal_next = true;
+            if flags.contains(CLocalFlags::ECHO | CLocalFlags::ECHOCTL) {
+                echo_callback(b"^\x08");
+            }
+            return Ok(());
         }
 
-        if ch == self.termios.special_char(CCtrlCharId::VERASE) {
-            // Type backspace
-            self.current_line.backspace();
+        let kill = special(CCtrlCharId::VKILL);
+        let word = extended && special(CCtrlCharId::VWERASE);
+        if kill || word || special(CCtrlCharId::VERASE) {
+            if self.current_line.len == 0 {
+                return Ok(());
+            }
+            let visual = flags.contains(CLocalFlags::ECHOE)
+                && (!kill || flags.contains(CLocalFlags::ECHOK | CLocalFlags::ECHOKE));
+            if !visual && flags.contains(CLocalFlags::ECHO) {
+                self.output_char(ch, &mut echo_callback);
+                if kill && flags.contains(CLocalFlags::ECHOK) {
+                    echo_callback(self.termios.output_bytes(&b'\n'));
+                }
+            }
+            if kill && !visual {
+                self.current_line.drain();
+                return Ok(());
+            }
+            let mut in_word = false;
+            while self.current_line.len != 0 {
+                if word {
+                    let last = self.current_line.buffer[self.current_line.len - 1];
+                    if last.is_ascii_alphanumeric() || last == b'_' {
+                        in_word = true;
+                    } else if in_word {
+                        break;
+                    }
+                }
+                self.current_line.erase(&self.termios, &mut echo_callback);
+                if !kill && !word {
+                    break;
+                }
+            }
+            return Ok(());
         }
 
-        if is_line_terminator(ch, &self.termios) {
-            // A new line is met. Move all bytes in `current_line` to `read_buffer`.
-            // Note that `unwrap()` below won't fail because we checked `is_full()` above.
+        let eof = special(CCtrlCharId::VEOF);
+        let end =
+            ch == b'\n' || special(CCtrlCharId::VEOL) || (extended && special(CCtrlCharId::VEOL2));
+        if !eof
+            && (flags.contains(CLocalFlags::ECHO)
+                || (ch == b'\n' && flags.contains(CLocalFlags::ECHONL)))
+        {
+            if ch == b'\n' {
+                echo_callback(self.termios.output_bytes(&ch));
+            } else {
+                self.output_char(ch, echo_callback);
+            }
+        }
+        if eof || end {
+            let len = self.current_line.len() + usize::from(!eof);
             self.flush_line().unwrap();
-            self.read_buffer.push(ch).unwrap();
-        }
-
-        if is_printable_char(ch) {
-            // Printable character
+            if !eof {
+                self.read_buffer.push(ch).unwrap();
+            }
+            self.records.push_back(len as u16);
+        } else {
             self.current_line.push_char(ch);
         }
 
         Ok(())
     }
 
-    // TODO: respect output flags
     fn output_char<F: FnMut(&[u8])>(&self, ch: u8, mut echo_callback: F) {
-        match ch {
-            b'\n' => echo_callback(b"\n"),
-            b'\r' => echo_callback(b"\r\n"),
-            ch if ch == self.termios.special_char(CCtrlCharId::VERASE) => {
-                // The driver should erase the current character
-                echo_callback(b"\x08");
-            }
-            ch if is_printable_char(ch) => echo_callback(&[ch]),
-            ch if is_ctrl_char(ch) && self.termios.local_flags().contains(CLocalFlags::ECHOCTL) => {
-                echo_callback(&[b'^', ctrl_char_to_printable(ch)]);
-            }
-            _ => {}
+        if caret_echo(ch, &self.termios) {
+            echo_callback(&[b'^', ch ^ 0x40]);
+        } else {
+            echo_callback(self.termios.output_bytes(&ch));
         }
     }
 
@@ -240,36 +322,35 @@ impl LineDiscipline {
     }
 
     pub(super) fn readable(&self) -> bool {
-        self.buffer_len() >= self.read_policy().poll_threshold()
+        match self.read_policy() {
+            ReadPolicy::Canonical => !self.records.is_empty(),
+            policy => self.buffer_len() >= policy.poll_threshold(),
+        }
     }
 
     /// `None` means no input; `Some(0)` represents a consumed canonical EOF.
     pub(super) fn read_available(&mut self, dst: &mut [u8]) -> Option<usize> {
-        if self.read_buffer.is_empty() {
-            return None;
-        }
-
-        for (i, dst_i) in dst.iter_mut().enumerate() {
-            let Some(ch) = self.read_buffer.pop() else {
-                return Some(i);
-            };
-
-            if self.termios.is_canonical_mode() && is_eof(ch, &self.termios) {
-                return Some(i);
+        let len = if self.termios.is_canonical_mode() {
+            let record = self.records.front_mut()?;
+            let len = dst.len().min(*record as usize);
+            *record -= len as u16;
+            if *record == 0 {
+                self.records.pop_front();
             }
-
-            *dst_i = ch;
-
-            if self.termios.is_canonical_mode() && is_line_terminator(ch, &self.termios) {
-                // Read until line terminators in canonical mode
-                return Some(i + 1);
+            len
+        } else {
+            if self.read_buffer.is_empty() {
+                return None;
             }
-        }
-
-        Some(dst.len())
+            dst.len().min(self.buffer_len())
+        };
+        self.read_buffer.pop_slice(&mut dst[..len]).unwrap();
+        Some(len)
     }
 
     pub(crate) fn drain_input(&mut self) {
+        self.literal_next = false;
+        self.records.clear();
         self.current_line.drain();
         self.read_buffer.clear();
     }
@@ -279,7 +360,8 @@ impl LineDiscipline {
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.read_buffer.len() + self.current_line.len() >= self.read_buffer.capacity()
+        self.records.len() >= BUFFER_CAPACITY
+            || self.read_buffer.len() + self.current_line.len() >= self.read_buffer.capacity()
     }
 
     pub(crate) fn termios(&self) -> &CTermios2 {
@@ -287,14 +369,18 @@ impl LineDiscipline {
     }
 
     pub(super) fn set_termios(&mut self, termios2: CTermios2) {
-        self.termios = termios2;
-
-        // When switching to raw mode, any pending input bytes should become immediately available.
-        // Note that `unwrap()` below won't fail because we checked `is_full()` in `push_char`.
-        // TODO: Define the correct behavior for pending bytes when switching back to canonical mode.
-        if !self.termios.is_canonical_mode() {
-            self.flush_line().unwrap();
+        if self.termios.is_canonical_mode() != termios2.is_canonical_mode() {
+            self.literal_next = false;
+            self.records.clear();
+            if termios2.is_canonical_mode() {
+                if !self.read_buffer.is_empty() {
+                    self.records.push_back(self.read_buffer.len() as u16);
+                }
+            } else {
+                self.flush_line().unwrap();
+            }
         }
+        self.termios = termios2;
     }
 
     /// Flushes the bytes in the current line into the read buffer.
@@ -307,42 +393,15 @@ impl LineDiscipline {
         self.winsize
     }
 
-    pub(crate) fn set_window_size(&mut self, winsize: CWinSize) {
+    pub(crate) fn set_window_size(&mut self, winsize: CWinSize) -> bool {
+        let changed = self.winsize != winsize;
         self.winsize = winsize;
+        changed
     }
 }
 
-fn is_line_terminator(ch: u8, termios: &CTermios) -> bool {
-    if ch == b'\n'
-        || ch == termios.special_char(CCtrlCharId::VEOF)
-        || ch == termios.special_char(CCtrlCharId::VEOL)
-    {
-        return true;
-    }
-
-    if termios.local_flags().contains(CLocalFlags::IEXTEN)
-        && ch == termios.special_char(CCtrlCharId::VEOL2)
-    {
-        return true;
-    }
-
-    false
-}
-
-fn is_eof(ch: u8, termios: &CTermios) -> bool {
-    ch == termios.special_char(CCtrlCharId::VEOF)
-}
-
-fn is_printable_char(ch: u8) -> bool {
-    (0x20..0x7f).contains(&ch)
-}
-
-fn is_ctrl_char(ch: u8) -> bool {
-    if ch == b'\r' || ch == b'\n' {
-        return false;
-    }
-
-    (0..0x20).contains(&ch)
+fn caret_echo(ch: u8, termios: &CTermios) -> bool {
+    ch != b'\t' && ch.is_ascii_control() && termios.local_flags().contains(CLocalFlags::ECHOCTL)
 }
 
 fn char_to_signal(ch: u8, termios: &CTermios) -> Option<SigNum> {
@@ -360,9 +419,4 @@ fn char_to_signal(ch: u8, termios: &CTermios) -> Option<SigNum> {
         ch if ch == termios.special_char(CCtrlCharId::VSUSP) => Some(SIGTSTP),
         _ => None,
     }
-}
-
-fn ctrl_char_to_printable(ch: u8) -> u8 {
-    debug_assert!(is_ctrl_char(ch));
-    ch + b'A' - 1
 }

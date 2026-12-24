@@ -626,6 +626,55 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
             finally:
                 os.waitpid(pid, 0)
 
+    def test_bash_readline_and_interrupt(self):
+        pid, master = os.forkpty()
+        if not pid:
+            signal.alarm(8)
+            try:
+                os.execve("/bin/bash", ["bash", "--noprofile", "--norc", "-i"],
+                          {"PS1": "ready> ", "TERM": "dumb", "HISTFILE": "/dev/null"})
+            finally:
+                os._exit(127)
+
+        def receive_until(suffix):
+            data = bytearray()
+            deadline = time.monotonic() + 2
+            while not data.endswith(suffix):
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, data)
+                self.assertTrue(select.select([master], [], [], remaining)[0], data)
+                chunk = os.read(master, 4096)
+                self.assertTrue(chunk, data)
+                data.extend(chunk)
+            return data
+
+        try:
+            prompt = b"ready> "
+            self.assertNotIn(b"no job control", receive_until(prompt))
+            os.write(master, b"echo discarded")
+            receive_until(b"echo discarded")
+            # Readline can still be redrawing after the last echoed byte.
+            deadline = time.monotonic() + 2
+            while "S (sleeping)" not in Path(f"/proc/{pid}/status").read_text():
+                self.assertLess(time.monotonic(), deadline, "Bash did not wait for input")
+                time.sleep(0.01)
+            os.write(master, b"\x03")
+            self.assertNotIn(b"\r\ndiscarded\r\n", receive_until(prompt))
+            os.write(master, b"echo ACD\x1b[D\x1b[DB\r")
+            self.assertIn(b"\r\nABCD\r\n", receive_until(prompt))
+            os.write(master, b"\x04")
+            _, status = os.waitpid(pid, 0)
+            pid = None
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        finally:
+            os.close(master)
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+
     def test_shell_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             def tmux(*args, check=True):

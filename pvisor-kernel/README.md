@@ -480,6 +480,56 @@ Run `python3 -B /probes/terminal_compat.py -v` as root in a fresh offline
 guest with `tests/` mounted read-only at `/probes`, Bash, tmux and util-linux
 `script`, under a 35-second host timeout. It checks port conflicts, TCP
 round trips, unprivileged binds, `signalfd` versus `waitid` and PTY handoff.
+`TerminalCompatibility.test_bash_readline_and_interrupt` needs Python,
+Bash and `/proc`. It checks job control, Ctrl+C, cursor editing and Ctrl+D in a PTY.
+
+For application-level comparisons, run `python3 -B /probes/interactive_apps.py -v`
+under a 45-second host timeout in each disposable Docker, Linux FW and RNGK
+environment. Use matching Bash, tmux (3.4 tested), Vim, less, coreutils and
+terminfo, a `C.UTF-8` locale and writable `/dev/shm`. No host TTY is required.
+Each case creates a private tmux server and checks the rendered pane and
+the shell's `stty -g` state after the interaction. Cases cover Vim resize
+and saved bytes, less search and navigation, tmux split and resize, and
+background jobs stopped by terminal reads or `stty tostop` writes.
+
+For byte-level PTY comparisons, build `vm_api_case` with the native bundle
+and set `FW` to the Linux firmware library and `IMAGE` to a local Docker
+image with the same CPU architecture. From the repository root on Linux:
+
+```sh
+(
+set -eu
+work=$(mktemp -d "$PWD/target/terminal.XXXXXX")
+cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/terminal_edges.c \
+  -o "$work/probe" -lutil
+timeout 15 docker run --rm --network none -v "$work/probe:/probe:ro" \
+  --entrypoint /probe "$IMAGE"
+for kernel in linux rust-native; do
+  root="$work/$kernel"
+  mkdir -p "$root/etc"
+  echo '127.0.0.1 localhost' > "$root/etc/hosts"
+  cp "$work/probe" "$root/probe"
+  unset PVISOR_GUEST_KERNEL
+  if [ "$kernel" = linux ]; then
+    set -- --firmware "$FW"
+  else
+    export PVISOR_GUEST_KERNEL=rust-native
+    set --
+  fi
+  timeout 15 target/debug/examples/vm_api_case --rootfs "$root" "$@" \
+    --task-stdio -- /probe </dev/null >"$root.log" 2>&1
+  cat "$root.log"
+  grep -qx TERMINAL_EDGES_OK "$root.log"
+done
+)
+```
+
+Expect `TERMINAL_EDGES_OK` and exit zero on each run. The probe creates its
+own PTY and checks bytes in both directions, canonical editing and EOF,
+mode changes, nonblocking reads, `SIGINT`, `SIGWINCH`, `SIGTTIN` and `SIGTTOU`.
+It checks that stopped reads and writes resume without lost or duplicated
+bytes and that blocked or ignored job-control signals do not stop the job.
+It does not check host CLI forwarding or nonzero `VTIME` read deadlines.
 
 The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
 exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
