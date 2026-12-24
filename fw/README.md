@@ -96,6 +96,54 @@ downloaded tarballs. Default pVisor builds handle this through isolated snapshot
 The standalone upstream GitHub workflows and CODEOWNERS were not imported;
 pVisor's root CI runs the firmware bundle regression tests.
 
+### Opt-in DAMON reclaim for generic Linux x86-64 guests
+
+The generic x86-64 firmware includes Linux DAMON_RECLAIM. Reclaim starts
+disabled. Guest root can enable it per VM through sysfs. For a branched
+workload, run the command on each child you want to tune after the fork.
+The following example targets cold file pages in a freshly started guest
+with a POSIX shell and writable sysfs. Replace `my-container` with its name.
+
+```sh
+pvisor exec --user 0 my-container /bin/sh -ec '
+  cd /sys/module/damon_reclaim/parameters
+  test "$(cat enabled)" = N
+  echo Y > skip_anon
+  echo 100000 > min_age
+  echo 20 > quota_ms
+  echo 1073741824 > quota_sz
+  echo 500 > quota_reset_interval_ms
+  echo 990 > wmarks_high
+  echo 990 > wmarks_mid
+  echo 200 > wmarks_low
+  echo 1000000 > wmarks_interval
+  echo Y > enabled
+  cat kdamond_pid
+'
+```
+
+These example settings allow aggressive reclaim. Monitor CPU usage and
+tool latency as well as memory pressure. The kernel can pause scanning
+outside the free-memory watermarks. Compare `bytes_reclaim_tried_regions`
+and `bytes_reclaimed_regions` over time in the same directory. Guest
+reclaim counters can include repeated work and do not measure host memory
+savings. Free-page reporting and host offload retain their own settings.
+
+```sh
+pvisor exec --user 0 my-container /bin/sh -ec '
+  echo N > /sys/module/damon_reclaim/parameters/enabled
+'
+```
+
+Patch 0063 stages the attributes and scheme on the temporary context used
+by Linux 6.12.109. Without it, committing that context drops the reclaim
+scheme even when the worker is running. Recheck the patch on kernel updates.
+
+To test a rebuilt CLI on Linux x86-64 with KVM, set `PVISOR_TEST_CLI` to its
+path and `PVISOR_TEST_DAMON_IMAGE` to a local image with `/bin/sh`, `cat`
+and `sleep`, then run `mise run fw -- test`. The test uses a disposable
+guest and checks startup, reclaim attempts and shutdown.
+
 ### Linux virtio-fs notifications
 
 New Linux x86_64/KVM VMs offer the `pVis` MMIO transport automatically.
