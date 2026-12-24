@@ -55,6 +55,19 @@ int main(void) {
     assert(stat("root/sub/data", &st) == 0 && st.st_size == 1);
     fd = beneath(root, "absolute", O_PATH | O_NOFOLLOW, 0);
     assert(fstat(fd, &st) == 0 && S_ISLNK(st.st_mode) && close(fd) == 0);
+    struct open_how strict = {.flags = O_RDONLY, .resolve = RESOLVE_NO_SYMLINKS};
+    fd = syscall(SYS_openat2, root, "sub/data", &strict, sizeof(strict));
+    assert(fd >= 0 && close(fd) == 0);
+    assert(syscall(SYS_openat2, root, "inside", &strict, sizeof(strict)) == -1 && errno == ELOOP);
+    strict.resolve |= RESOLVE_BENEATH;
+    strict.flags = O_WRONLY | O_TRUNC;
+    assert(syscall(SYS_openat2, root, "inside/data", &strict, sizeof(strict)) == -1);
+    assert(errno == ELOOP && stat("root/sub/data", &st) == 0 && st.st_size == 1);
+    strict.flags = O_PATH | O_NOFOLLOW;
+    fd = syscall(SYS_openat2, root, "inside", &strict, sizeof(strict));
+    assert(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode) && close(fd) == 0);
+    assert(syscall(SYS_openat2, root, "inside/", &strict, sizeof(strict)) == -1 && errno == ELOOP);
+    assert(syscall(SYS_openat2, root, "../root", &strict, sizeof(strict)) == -1 && errno == EXDEV);
 #ifdef SYS_fchmodat2
     assert(syscall(SYS_fchmodat2, root, "inside", 0777, AT_SYMLINK_NOFOLLOW) == -1);
     assert(errno == EOPNOTSUPP);
@@ -65,6 +78,8 @@ int main(void) {
     char number[32];
     snprintf(number, sizeof(number), "%d", root);
     beneath(proc, number, O_PATH, EXDEV);
+    strict.flags = O_PATH;
+    assert(syscall(SYS_openat2, proc, number, &strict, sizeof(strict)) == -1 && errno == ELOOP);
     assert(close(proc) == 0);
 
     struct {

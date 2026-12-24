@@ -2,8 +2,6 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ostd::sync::{PreemptDisabled, RwLockReadGuard, RwLockWriteGuard};
-
 use super::{
     FileCapabilities, Gid, SecureBits, Uid, group::AtomicGid, secure_bits::AtomicSecureBits,
     user::AtomicUid,
@@ -51,8 +49,8 @@ pub(super) struct Credentials_ {
     /// This is used to determine permissions for accessing files.
     fsgid: AtomicGid,
 
-    /// A set of additional groups to which a process belongs.
-    supplementary_gids: RwLock<BTreeSet<Gid>>,
+    /// Sorted supplementary group IDs. Linux retains duplicates.
+    supplementary_gids: RwLock<Arc<[Gid]>>,
 
     // The Linux capabilities. They are not the capability (in `static_cap.rs`) that is enforced on
     // Rust objects.
@@ -86,6 +84,7 @@ pub(super) struct Credentials_ {
 pub(in crate::process) struct ExecCred {
     setuid: Option<Uid>,
     setgid: Option<Gid>,
+    pub(in crate::process) dumpable: bool,
     permitted: CapSet,
     effective: CapSet,
     ambient: CapSet,
@@ -102,9 +101,6 @@ impl Credentials_ {
     ///
     /// The real, effective, saved set, and filesystem IDs will be initialized to the same ID.
     pub(super) fn new(uid: Uid, gid: Gid, capset: CapSet) -> Self {
-        let mut supplementary_gids = BTreeSet::new();
-        supplementary_gids.insert(gid);
-
         Self {
             ruid: AtomicUid::new(uid),
             euid: AtomicUid::new(uid),
@@ -114,7 +110,7 @@ impl Credentials_ {
             egid: AtomicGid::new(gid),
             sgid: AtomicGid::new(gid),
             fsgid: AtomicGid::new(gid),
-            supplementary_gids: RwLock::new(supplementary_gids),
+            supplementary_gids: RwLock::new(Arc::from([])),
             inheritable_capset: AtomicCapSet::new(CapSet::empty()),
             permitted_capset: AtomicCapSet::new(capset),
             effective_capset: AtomicCapSet::new(capset),
@@ -495,12 +491,18 @@ impl Credentials_ {
 
     //  ******* Supplementary Groups methods *******
 
-    pub(super) fn groups(&self) -> RwLockReadGuard<'_, BTreeSet<Gid>, PreemptDisabled> {
-        self.supplementary_gids.read()
+    pub(super) fn groups(&self) -> Arc<[Gid]> {
+        self.supplementary_gids.read().clone()
     }
 
-    pub(super) fn groups_mut(&self) -> RwLockWriteGuard<'_, BTreeSet<Gid>, PreemptDisabled> {
-        self.supplementary_gids.write()
+    pub(super) fn in_group(&self, gid: Gid) -> bool {
+        self.fsgid() == gid || self.supplementary_gids.read().binary_search(&gid).is_ok()
+    }
+
+    pub(super) fn set_groups(&self, mut groups: Vec<Gid>) {
+        groups.sort_unstable();
+        let groups = groups.into();
+        *self.supplementary_gids.write() = groups;
     }
 
     //  ******* Linux Capabilities methods *******
@@ -659,6 +661,11 @@ impl Credentials_ {
             self.calculate_capsets_for_exec(file_capabilities, no_new_privs, new_euid, new_egid)?;
 
         Ok(ExecCred {
+            dumpable: new_euid == self.ruid()
+                && new_egid == self.rgid()
+                && new_euid == self.euid()
+                && new_egid == self.egid()
+                && self.permitted_capset().contains(permitted),
             setuid,
             setgid,
             permitted,
@@ -701,8 +708,7 @@ impl Credentials_ {
         let has_file_capabilities = file_capabilities.is_some();
 
         let new_ambient = {
-            let id_changed = new_euid != self.euid()
-                || (new_egid != self.fsgid() && !self.groups().contains(&new_egid));
+            let id_changed = new_euid != self.euid() || !self.in_group(new_egid);
             if has_file_capabilities || id_changed {
                 CapSet::empty()
             } else {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::boxed::ThinBox;
+use ostd::sync::Mutex;
 
 use crate::fs::{
     file::flock::FlockList,
@@ -9,6 +10,7 @@ use crate::fs::{
 
 /// Context for FS locks.
 pub(crate) struct FsLockContext {
+    pub(crate) append: Mutex<()>,
     range_lock_list: RangeLockList,
     flock_list: FlockList,
 }
@@ -16,6 +18,7 @@ pub(crate) struct FsLockContext {
 impl FsLockContext {
     pub(self) fn new() -> Self {
         Self {
+            append: Mutex::new(()),
             range_lock_list: RangeLockList::new(),
             flock_list: FlockList::new(),
         }

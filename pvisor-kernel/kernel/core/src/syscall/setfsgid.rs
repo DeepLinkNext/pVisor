@@ -15,12 +15,9 @@ pub(super) fn sys_setfsgid(gid: i32, ctx: &Context) -> Result<SyscallReturn> {
 
     debug!("fsgid = {:?}", fsgid);
 
-    let old_fsgid = {
-        let credentials = ctx.credentials_mut();
-        credentials
-            .set_fsgid(fsgid)
-            .unwrap_or_else(|old_fsgid| old_fsgid)
-    };
+    let old_fsgid = ctx
+        .update_ids(|credentials| credentials.set_fsgid(fsgid))
+        .unwrap_or_else(|old| old);
 
     Ok(SyscallReturn::Return(
         <Gid as Into<u32>>::into(old_fsgid) as _

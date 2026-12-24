@@ -15,7 +15,7 @@ use crate::{
     fs::vfs::path::{Path, PerMountFlags},
     prelude::*,
     process::{
-        ContextUnshareAdminApi, Credentials, Process,
+        ContextSetNsAdminApi, ContextUnshareAdminApi, Credentials, Process,
         credentials::{ExecCred, FileCapabilities},
         pid_table,
         posix_thread::{
@@ -63,7 +63,9 @@ pub(crate) fn do_execve(
     let program_to_load = ProgramToLoad::from_executable(executable, &path_resolver, argv, envp)?;
     let exec_cred = prepare_exec_cred(program_to_load.elf_path(), ctx)?;
 
-    let new_vmar = VmarHandle::new(ProcessVm::new(executable_path.clone()));
+    let process_vm = ProcessVm::new(executable_path.clone());
+    process_vm.set_dumpable(exec_cred.dumpable);
+    let new_vmar = VmarHandle::new(process_vm);
     let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver)?;
 
     // Ensure no other thread is concurrently performing exit_group or execve.
@@ -211,6 +213,7 @@ fn do_execve_no_return(
     // Wait for all other threads to terminate,
     // then promote the current thread to be the process's main thread if necessary.
     wait_other_threads_exit(ctx)?;
+    posix_thread.wake_robust_list(ctx);
     make_current_main_thread(ctx);
 
     // Activate the new VMAR in the current context and apply file-capability changes,
@@ -222,9 +225,11 @@ fn do_execve_no_return(
     drop(vmar_guard);
     drop(old_vmar);
 
-    // After the program has been successfully loaded, the virtual memory of the current process
-    // is initialized. Hence, it is necessary to clear the previously recorded robust list.
-    *thread_local.robust_list().borrow_mut() = None;
+    let new_proxy = thread_local.borrow_ns_proxy().unwrap().for_new_vm();
+    if let Some(proxy) = new_proxy {
+        ctx.set_ns_proxy(proxy);
+    }
+
     thread_local.clear_child_tid().set(0);
 
     // Set up the CPU context.

@@ -3,7 +3,10 @@
 use super::SyscallReturn;
 use crate::{
     fs::{
-        file::file_table::{RawFileDesc, get_file_fast},
+        file::{
+            StatusFlags,
+            file_table::{RawFileDesc, get_file_fast},
+        },
         utils::PATH_MAX,
         vfs::path::{AT_FDCWD, EmptyPathStr, FsPath},
     },
@@ -21,14 +24,16 @@ pub(super) fn sys_fchown(
 
     let uid = to_optional_id(uid, Uid::new)?;
     let gid = to_optional_id(gid, Gid::new)?;
-    if uid.is_none() && gid.is_none() {
-        return Ok(SyscallReturn::Return(0));
-    }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno!(Errno::EBADF);
+    }
     let path = file.path();
-    path.set_ownership(uid, gid)?;
+    if uid.is_some() || gid.is_some() {
+        path.set_ownership(uid, gid)?;
+    }
     Ok(SyscallReturn::Return(0))
 }
 
@@ -75,9 +80,6 @@ pub(super) fn sys_fchownat(
 
     let uid = to_optional_id(uid, Uid::new)?;
     let gid = to_optional_id(gid, Gid::new)?;
-    if uid.is_none() && gid.is_none() {
-        return Ok(SyscallReturn::Return(0));
-    }
 
     let path = {
         let path_name = path_name.to_string_lossy();
@@ -93,7 +95,9 @@ pub(super) fn sys_fchownat(
         }
     };
 
-    path.set_ownership(uid, gid)?;
+    if uid.is_some() || gid.is_some() {
+        path.set_ownership(uid, gid)?;
+    }
     Ok(SyscallReturn::Return(0))
 }
 

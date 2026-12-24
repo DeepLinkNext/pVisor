@@ -15,6 +15,7 @@ const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
 const WRITE: u8 = 4;
 const SOCKET: u8 = 20;
 const FIFO: u8 = 21;
+const FILE_XATTR: u8 = 22;
 pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -45,6 +46,14 @@ impl Writer {
             bytes: Vec::new(),
             capacity,
         }
+    }
+
+    #[cfg(target_os = "none")]
+    pub(in super::super) fn take_unlinked_xattrs(
+        &mut self,
+        object: u64,
+    ) -> Option<super::FileXattrs> {
+        self.view.file_xattrs.remove(&object)
     }
 
     pub fn view(&self) -> &Namespace {
@@ -240,7 +249,8 @@ fn put_key(bytes: &mut Vec<u8>, directory: u64, name: &[u8]) -> Result<(), WireE
 
 fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), WireError> {
     let payload = match &record.operation {
-        Operation::DirectoryXattr { name, value, .. } => {
+        Operation::FileXattr { name, value, .. }
+        | Operation::DirectoryXattr { name, value, .. } => {
             10 + name.len() + value.as_ref().map_or(0, Vec::len)
         }
         Operation::Exchange { from, to, .. } => 34 + from.len() + to.len(),
@@ -288,14 +298,23 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
     bytes.extend(sequence.to_le_bytes());
     match (&record.operation, record.outcome) {
         (
-            Operation::DirectoryXattr {
+            Operation::FileXattr {
+                object: directory,
+                name,
+                value,
+            }
+            | Operation::DirectoryXattr {
                 directory,
                 name,
                 value,
             },
             Outcome::Data,
         ) => {
-            bytes.push(15);
+            bytes.push(if matches!(record.operation, Operation::FileXattr { .. }) {
+                FILE_XATTR
+            } else {
+                15
+            });
             put_key(bytes, *directory, name)?;
             bytes.push(u8::from(value.is_some()));
             if let Some(data) = value {
@@ -571,14 +590,22 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
     let mut data = &body[HEADER..];
     let opcode = take(&mut data, 1)?[0];
     let (operation, outcome) = match opcode {
-        15 => {
+        15 | FILE_XATTR => {
             let (directory, name) = key(&mut data)?;
             let value = flag(&mut data)?.then(|| core::mem::take(&mut data).to_vec());
             (
-                Operation::DirectoryXattr {
-                    directory,
-                    name,
-                    value,
+                if opcode == FILE_XATTR {
+                    Operation::FileXattr {
+                        object: directory,
+                        name,
+                        value,
+                    }
+                } else {
+                    Operation::DirectoryXattr {
+                        directory,
+                        name,
+                        value,
+                    }
                 },
                 Outcome::Data,
             )

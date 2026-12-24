@@ -62,6 +62,83 @@ pub(crate) fn futex_wait(
     )
 }
 
+// Comparison and queue changes must share the same critical section.
+// A user page fault must be resolved without any bucket locks held.
+fn load_under_lock<G>(ctx: &Context, addr: Vaddr, lock: impl Fn() -> G) -> Result<(G, u32)> {
+    let space = ctx.user_space();
+    loop {
+        let guard = lock();
+        if let Some(value) = ctx
+            .thread_local
+            .with_page_fault_disabled(|| space.atomic_load::<u32>(addr))
+        {
+            return Ok((guard, value?));
+        }
+        drop(guard);
+        space
+            .vmar()
+            .handle_page_fault(&PageFaultInfo::new(addr, VmPerms::READ))
+            .map_err(|_| Error::new(Errno::EFAULT))?;
+    }
+}
+
+pub(crate) struct WaitWord {
+    pub addr: Vaddr,
+    pub expected: u32,
+    pub visibility: FutexVisibility,
+}
+
+pub(crate) fn wait_multiple(
+    words: &[WaitWord],
+    timeout: Option<ManagedTimeout>,
+    ctx: &Context,
+) -> Result<usize> {
+    let space = ctx.user_space();
+    let (waiter, waker) = Waiter::new_pair();
+    let mut pending = Vec::with_capacity(words.len());
+    let result = (|| -> Result<()> {
+        for word in words {
+            let key = FutexKey::new(word.addr, FUTEX_BITSET_MATCH_ANY, &space, word.visibility)?;
+            let (index, bucket) = get_futex_bucket(&key);
+            let registration = Arc::new(Registration {
+                bucket: AtomicUsize::new(index),
+                waker: waker.clone(),
+            });
+            let (mut bucket, value) = load_under_lock(ctx, word.addr, || bucket.lock())?;
+            if value != word.expected {
+                return_errno!(Errno::EAGAIN);
+            }
+            bucket.items.push_back(FutexItem {
+                key,
+                registration: registration.clone(),
+            });
+            pending.push(registration);
+        }
+        waiter.pause_until_or_timeout(
+            || {
+                pending
+                    .iter()
+                    .any(|item| item.bucket.load(Ordering::Acquire) == Registration::CLAIMED)
+                    .then_some(())
+            },
+            timeout,
+        )
+    })();
+
+    // A wake can win during registration or cleanup, even after a requeue.
+    let mut winner = None;
+    for (index, registration) in pending.iter().enumerate() {
+        if !registration.cancel() {
+            winner = Some(index);
+        }
+    }
+    if let Some(index) = winner {
+        return Ok(index);
+    }
+    result?;
+    return_errno!(Errno::EINTR);
+}
+
 pub(crate) fn futex_wait_bitset(
     futex_addr: Vaddr,
     futex_val: i32,
@@ -88,30 +165,7 @@ pub(crate) fn futex_wait_bitset(
         Registration::new_pair(index)
     };
 
-    let (mut futex_bucket, val) = loop {
-        // Lock the futex bucket first to avoid race conditions.
-        let futex_bucket = futex_bucket_ref.lock();
-
-        let pf_result = ctx
-            .thread_local
-            .with_page_fault_disabled(|| user_space.atomic_load::<u32>(futex_addr));
-        if let Some(result) = pf_result {
-            break (futex_bucket, result?);
-        }
-
-        drop(futex_bucket);
-
-        // The futex word is aligned on a 4-byte boundary, so it cannot cross the page boundary.
-        user_space
-            .vmar()
-            .handle_page_fault(&PageFaultInfo::new(futex_addr, VmPerms::READ))
-            .map_err(|_| {
-                Error::with_message(
-                    Errno::EFAULT,
-                    "the page fault of the futex word cannot be resolved",
-                )
-            })?;
-    };
+    let (mut futex_bucket, val) = load_under_lock(ctx, futex_addr, || futex_bucket_ref.lock())?;
 
     if val != futex_val.cast_unsigned() {
         drop(futex_bucket);
@@ -390,6 +444,7 @@ pub(crate) fn futex_requeue(
     max_nwakes: usize,
     max_nrequeues: usize,
     futex_new_addr: Vaddr,
+    expected: Option<u32>,
     ctx: &Context,
     visibility: FutexVisibility,
 ) -> Result<usize> {
@@ -403,7 +458,16 @@ pub(crate) fn futex_requeue(
     )?;
 
     let mut wakes = WakeList::default();
-    let (mut source, mut destination) = lock_bucket_pairs(&futex_key, &futex_new_key);
+    let lock = || lock_bucket_pairs(&futex_key, &futex_new_key);
+    let (mut source, mut destination) = if let Some(expected) = expected {
+        let (guards, value) = load_under_lock(ctx, futex_addr, lock)?;
+        if value != expected {
+            return_errno!(Errno::EAGAIN);
+        }
+        guards
+    } else {
+        lock()
+    };
     source.claim(&futex_key, max_nwakes, &mut wakes);
     let mut moved = 0;
     let target = get_futex_bucket(&futex_new_key).0;
@@ -657,6 +721,9 @@ impl FutexKey {
             );
         }
 
+        if addr >= crate::vm::vmar::VMAR_CAP_ADDR {
+            return_errno!(Errno::EFAULT);
+        }
         let identity = match visibility {
             FutexVisibility::Private => FutexIdentity::Private {
                 vmar: user_space.vmar_snapshot(),

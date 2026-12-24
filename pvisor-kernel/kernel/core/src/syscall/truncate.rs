@@ -9,7 +9,7 @@ use crate::{
         vfs::path::{AT_FDCWD, EmptyPathStr, FsPath},
     },
     prelude::*,
-    process::ResourceType,
+    process::rlimit::check_file_size,
 };
 
 pub(super) fn sys_ftruncate(
@@ -19,10 +19,9 @@ pub(super) fn sys_ftruncate(
 ) -> Result<SyscallReturn> {
     debug!("raw_fd = {}, length = {}", raw_fd, len);
 
-    check_length(len, ctx)?;
-
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    check_length(len)?;
     file.resize(len as usize)?;
     fs::vfs::notify::on_change(file.path());
     Ok(SyscallReturn::Return(0))
@@ -31,8 +30,6 @@ pub(super) fn sys_ftruncate(
 pub(super) fn sys_truncate(path_ptr: Vaddr, len: isize, ctx: &Context) -> Result<SyscallReturn> {
     let path_name = ctx.user_space().read_cstring(path_ptr, PATH_MAX)?;
     debug!("path = {:?}, length = {}", path_name, len);
-
-    check_length(len, ctx)?;
 
     let dir_path = {
         let path_name = path_name.to_string_lossy();
@@ -43,24 +40,16 @@ pub(super) fn sys_truncate(path_ptr: Vaddr, len: isize, ctx: &Context) -> Result
             .read()
             .lookup(&fs_path)?
     };
+    check_length(len)?;
     dir_path.resize(len as usize)?;
     fs::vfs::notify::on_change(&dir_path);
     Ok(SyscallReturn::Return(0))
 }
 
-fn check_length(len: isize, ctx: &Context) -> Result<()> {
+fn check_length(len: isize) -> Result<()> {
     if len < 0 {
         return_errno_with_message!(Errno::EINVAL, "the length to truncate is negative");
     }
 
-    let max_file_size = {
-        let resource_limits = ctx.process.resource_limits();
-        resource_limits
-            .get_rlimit(ResourceType::RLIMIT_FSIZE)
-            .get_cur() as usize
-    };
-    if len as usize > max_file_size {
-        return_errno_with_message!(Errno::EFBIG, "the length to truncate is too large");
-    }
-    Ok(())
+    check_file_size(len as usize)
 }

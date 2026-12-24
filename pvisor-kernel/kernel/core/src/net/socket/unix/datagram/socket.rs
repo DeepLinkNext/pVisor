@@ -28,7 +28,11 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    util::{MultiRead, MultiWrite, net::SockType},
+    util::{
+        MultiRead, MultiWrite,
+        ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
+        net::SockType,
+    },
 };
 
 pub(crate) struct UnixDatagramSocket {
@@ -164,6 +168,15 @@ impl Pollable for UnixDatagramSocket {
 impl SocketPrivate for UnixDatagramSocket {
     fn is_nonblocking(&self) -> bool {
         self.common.is_nonblocking()
+    }
+
+    fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        let Some(cmd) = GetNumBytesToRead::try_from_raw(raw_ioctl) else {
+            return_errno!(Errno::ENOTTY);
+        };
+        let available = self.local_receiver.next_message_len() as i32;
+        cmd.write(&available)?;
+        Ok(0)
     }
 }
 

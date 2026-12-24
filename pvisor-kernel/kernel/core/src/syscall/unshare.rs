@@ -14,21 +14,22 @@ pub(super) fn sys_unshare(unshare_flags: u32, ctx: &Context) -> Result<SyscallRe
     apply_implied_flags(&mut flags);
     check_flags(flags, ctx)?;
 
+    // Namespace creation can fail. Keep the shared files and FS intact until it succeeds.
+    let ns_flags = flags.intersection(CloneFlags::CLONE_NS_FLAGS);
+    if !ns_flags.is_empty() {
+        ctx.unshare_namespaces(ns_flags)?;
+    }
+
     if flags.contains(CloneFlags::CLONE_FILES) {
         ctx.unshare_files();
     }
 
-    if flags.contains(CloneFlags::CLONE_FS) {
+    if flags.contains(CloneFlags::CLONE_FS) && !flags.contains(CloneFlags::CLONE_NEWNS) {
         ctx.unshare_fs();
     }
 
     if flags.contains(CloneFlags::CLONE_SYSVSEM) {
         ctx.unshare_sysvsem();
-    }
-
-    let ns_flags = flags.intersection(CloneFlags::CLONE_NS_FLAGS);
-    if !ns_flags.is_empty() {
-        ctx.unshare_namespaces(ns_flags)?;
     }
 
     Ok(SyscallReturn::Return(0))

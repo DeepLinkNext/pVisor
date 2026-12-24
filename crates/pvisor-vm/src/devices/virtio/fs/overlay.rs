@@ -2663,6 +2663,71 @@ impl OverlayFs {
         Ok(self.inner_entry(layer, path, ctx)?.inode)
     }
 
+    fn read_xattr<T>(
+        &self,
+        ctx: Context,
+        inode: u64,
+        read: impl FnOnce(&PassthroughFs, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _operation = self.read_operation()?;
+        let path = match self.path(inode) {
+            Ok(path) => path,
+            Err(error) => {
+                let object = self
+                    .detached_writeback
+                    .lock()
+                    .unwrap()
+                    .get(&inode)
+                    .cloned()
+                    .ok_or(error)?;
+                let reference = match object.as_ref() {
+                    DetachedWritebackInode::Upper { reference, .. }
+                    | DetachedWritebackInode::Lower { reference, .. } => reference,
+                };
+                return read(&reference.fs, reference.inode);
+            }
+        };
+        let (layer, inner) = self.observed_inner(ctx, &path)?;
+        let reference = DirectoryReference {
+            fs: self.layers[layer.0].clone(),
+            inode: inner,
+        };
+        read(&reference.fs, inner)
+    }
+
+    fn change_xattr(
+        &self,
+        ctx: Context,
+        inode: u64,
+        change: impl FnOnce(&PassthroughFs, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (_operation, path) = match self.write_inode_operation(inode) {
+            Ok(pair) => pair,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                let _operation = self.write_operation()?;
+                let object = self.detached_writeback.lock().unwrap().get(&inode).cloned();
+                // A detached lower has no writable upper and its old name may be reused.
+                let Some(DetachedWritebackInode::Upper { reference, .. }) = object.as_deref()
+                else {
+                    return Err(error);
+                };
+                let _io = self.fence_native_inode(Layer(0), reference.inode);
+                return change(&reference.fs, reference.inode);
+            }
+            Err(error) => return Err(error),
+        };
+        let _io = self.fence_paths(&[&path]);
+        self.core
+            .prepare_metadata_change(&path)
+            .map_err(linux_error)?;
+        let inner = self.writable_inner(ctx, &path)?;
+        let reference = DirectoryReference {
+            fs: self.layers[0].clone(),
+            inode: inner,
+        };
+        change(&reference.fs, inner)
+    }
+
     fn observed_inner(&self, ctx: Context, path: &Path) -> io::Result<(Layer, u64)> {
         let _io = self.fence_paths(&[path]);
         let backing = self
@@ -5723,7 +5788,6 @@ impl FileSystem for OverlayFs {
         value: &[u8],
         flags: u32,
     ) -> io::Result<()> {
-        let (_operation, path) = self.write_inode_operation(inode)?;
         if pvisor_overlay_core::is_stored_overlay_xattr(OsStr::from_bytes(name.to_bytes())) {
             // The stored overlay-control namespace is server-private; a direct
             // guest write could forge nested-overlay control state.
@@ -5748,16 +5812,9 @@ impl FileSystem for OverlayFs {
         }
         pvisor_overlay_core::validate_guest_xattr(OsStr::from_bytes(effective.to_bytes()))
             .map_err(linux_error)?;
-        let _io = self.fence_paths(&[&path]);
-        self.core
-            .prepare_metadata_change(&path)
-            .map_err(linux_error)?;
-        let inner = self.writable_inner(ctx, &path)?;
-        let result = self.layers[0].setxattr(ctx, inner, effective, value, flags);
-        if inner != fuse::ROOT_ID {
-            self.layers[0].forget(ctx, inner, 1);
-        }
-        result
+        self.change_xattr(ctx, inode, |fs, inner| {
+            fs.setxattr(ctx, inner, effective, value, flags)
+        })
     }
 
     fn getxattr(
@@ -5767,9 +5824,6 @@ impl FileSystem for OverlayFs {
         name: &CStr,
         size: u32,
     ) -> io::Result<GetxattrReply> {
-        // Read-only view; the read_operation drain preserves the
-        // completed-write visibility invariant.
-        let _operation = self.read_operation()?;
         if pvisor_overlay_core::is_stored_overlay_xattr(OsStr::from_bytes(name.to_bytes())) {
             return Err(super::super::linux_errno::enodata());
         }
@@ -5788,31 +5842,19 @@ impl FileSystem for OverlayFs {
         if self.rejects_native_acl(effective.to_bytes()) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
-        let path = self.path(inode)?;
-        let (layer, inner) = self.observed_inner(ctx, &path)?;
-        let result = self.layers[layer.0].getxattr(ctx, inner, effective, size);
-        if inner != fuse::ROOT_ID {
-            self.layers[layer.0].forget(ctx, inner, 1);
-        }
-        result
+        self.read_xattr(ctx, inode, |fs, inner| {
+            fs.getxattr(ctx, inner, effective, size)
+        })
     }
 
     fn listxattr(&self, ctx: Context, inode: u64, size: u32) -> io::Result<ListxattrReply> {
-        // Read-only view; the read_operation drain preserves the
-        // completed-write visibility invariant.
-        let _operation = self.read_operation()?;
-        let path = self.path(inode)?;
-        let (layer, inner) = self.observed_inner(ctx, &path)?;
-        let result = (|| {
-            let ListxattrReply::Count(count) = self.layers[layer.0].listxattr(ctx, inner, 0)?
-            else {
+        self.read_xattr(ctx, inode, |fs, inner| {
+            let ListxattrReply::Count(count) = fs.listxattr(ctx, inner, 0)? else {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             };
             let mut projected = Vec::new();
             if count != 0 {
-                let ListxattrReply::Names(names) =
-                    self.layers[layer.0].listxattr(ctx, inner, count)?
-                else {
+                let ListxattrReply::Names(names) = fs.listxattr(ctx, inner, count)? else {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 };
                 for name in names
@@ -5848,15 +5890,10 @@ impl FileSystem for OverlayFs {
             } else {
                 Ok(ListxattrReply::Names(projected))
             }
-        })();
-        if inner != fuse::ROOT_ID {
-            self.layers[layer.0].forget(ctx, inner, 1);
-        }
-        result
+        })
     }
 
     fn removexattr(&self, ctx: Context, inode: u64, name: &CStr) -> io::Result<()> {
-        let (_operation, path) = self.write_inode_operation(inode)?;
         if pvisor_overlay_core::is_stored_overlay_xattr(OsStr::from_bytes(name.to_bytes())) {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
@@ -5877,16 +5914,9 @@ impl FileSystem for OverlayFs {
         }
         pvisor_overlay_core::validate_guest_xattr(OsStr::from_bytes(effective.to_bytes()))
             .map_err(linux_error)?;
-        let _io = self.fence_paths(&[&path]);
-        self.core
-            .prepare_metadata_change(&path)
-            .map_err(linux_error)?;
-        let inner = self.writable_inner(ctx, &path)?;
-        let result = self.layers[0].removexattr(ctx, inner, effective);
-        if inner != fuse::ROOT_ID {
-            self.layers[0].forget(ctx, inner, 1);
-        }
-        result
+        self.change_xattr(ctx, inode, |fs, inner| {
+            fs.removexattr(ctx, inner, effective)
+        })
     }
 
     fn opendir(

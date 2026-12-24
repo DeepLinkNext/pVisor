@@ -10,7 +10,8 @@ pub(crate) trait ContextUnshareAdminApi {
     fn unshare_fs(&self);
     /// Unshares System V semaphore.
     fn unshare_sysvsem(&self);
-    /// Creates and enters new namespaces as specified by the `flags` argument.
+    /// Creates namespaces, including a private FS for a new mount namespace.
+    /// A new time namespace applies to future children.
     fn unshare_namespaces(&self, flags: CloneFlags) -> Result<()>;
 }
 
@@ -62,11 +63,14 @@ impl ContextUnshareAdminApi for Context<'_> {
         )?;
 
         if flags.contains(CloneFlags::CLONE_NEWNS) {
-            self.thread_local
-                .borrow_fs()
+            let mut fs_ref = self.thread_local.borrow_fs_mut();
+            let new_fs = Arc::new(fs_ref.as_ref().clone());
+            new_fs
                 .resolver()
                 .write()
                 .switch_to_mnt_ns(new_ns_proxy.mnt_ns())?;
+            *fs_ref = new_fs.clone();
+            self.posix_thread.set_fs(new_fs);
         }
 
         *pthread_ns_proxy = Some(new_ns_proxy.clone());

@@ -14,7 +14,8 @@ mod init_stack;
 
 use core::ops::Range;
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ostd::task::disable_preempt;
 
@@ -69,6 +70,9 @@ use crate::{
 pub(crate) struct ProcessVm {
     /// The initial portion of the main stack of a process.
     init_stack: InitStack,
+    dumpable: AtomicBool,
+    #[cfg(target_arch = "aarch64")]
+    default_pkey: AtomicBool,
     /// The user heap
     heap: Heap,
     /// The code range from the executable file.
@@ -87,6 +91,9 @@ impl ProcessVm {
     pub(crate) fn new(executable_path: Path) -> Self {
         Self {
             init_stack: InitStack::new(),
+            dumpable: AtomicBool::new(true),
+            #[cfg(target_arch = "aarch64")]
+            default_pkey: AtomicBool::new(true),
             heap: Heap::new_uninitialized(),
             code_range: SpinLock::new(0..0),
             data_range: SpinLock::new(0..0),
@@ -100,6 +107,9 @@ impl ProcessVm {
     pub(crate) fn fork_from(process_vm: &Self, heap_guard: &LockedHeap) -> Self {
         Self {
             init_stack: process_vm.init_stack.clone(),
+            dumpable: AtomicBool::new(process_vm.dumpable()),
+            #[cfg(target_arch = "aarch64")]
+            default_pkey: AtomicBool::new(process_vm.has_default_pkey()),
             heap: Heap::fork_from(heap_guard),
             code_range: SpinLock::new(process_vm.code_range.lock().clone()),
             data_range: SpinLock::new(process_vm.data_range.lock().clone()),
@@ -107,6 +117,24 @@ impl ProcessVm {
             #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
             vdso_base: AtomicUsize::new(process_vm.vdso_base.load(Ordering::Relaxed)),
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn has_default_pkey(&self) -> bool {
+        self.default_pkey.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn free_default_pkey(&self) -> bool {
+        self.default_pkey.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn dumpable(&self) -> bool {
+        self.dumpable.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_dumpable(&self, enabled: bool) {
+        self.dumpable.store(enabled, Ordering::Relaxed);
     }
 
     /// Returns the initial portion of the main stack of a process.

@@ -148,6 +148,7 @@ impl FileOps for MemfdInode {
 #[inherit_methods(from = "self.inode")]
 impl Inode for MemfdInode {
     fn metadata(&self) -> Result<Metadata>;
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize>;
     fn size(&self) -> usize;
     fn atime(&self) -> Duration;
     fn set_atime(&self, self_dentry: &Dentry, time: Duration);

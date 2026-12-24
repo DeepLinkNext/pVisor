@@ -1103,6 +1103,13 @@ impl FileOps for RamInode {
 }
 
 impl Inode for RamInode {
+    fn seek_extent(&self, offset: usize, _eof: usize, data: bool) -> Result<usize> {
+        let cache = self.inner.as_file().ok_or(Errno::EINVAL)?.read();
+        cache
+            .as_vmo()
+            .seek_anonymous_extent(offset, self.size(), data)
+    }
+
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         self.inner
             .as_file()
@@ -1526,7 +1533,7 @@ impl Inode for RamInode {
                     return Ok(());
                 }
                 let range = offset..file_size.min(offset.saturating_add(len));
-                cache.fill_zeros(range)
+                cache.punch_anonymous_hole(range)
             }
             _ => {
                 return_errno_with_message!(

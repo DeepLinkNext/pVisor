@@ -18,7 +18,7 @@ use crate::{
     net::socket::Socket,
     prelude::*,
     process::{Process, signal::Pollable},
-    util::{ioctl::RawIoctl, read_segments},
+    util::{VmReaderArray, VmWriterArray, ioctl::RawIoctl, read_segments, write_segments},
     vm::{
         page_cache::Vmo,
         vmar::{FileMmapRequest, MapHandle},
@@ -83,8 +83,8 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
     }
 
     /// Reads into the nonempty segments of one syscall. `None` uses the file position.
-    fn read_vectored(&self, offset: Option<usize>, writers: &mut [VmWriter]) -> Result<usize> {
-        read_segments(writers, |done, writer| match offset {
+    fn read_vectored(&self, offset: Option<usize>, writers: &mut VmWriterArray) -> Result<usize> {
+        read_segments(writers.writers_mut(), |done, writer| match offset {
             Some(start) => self.read_at(start + done, writer),
             None => self.read(writer),
         })
@@ -99,6 +99,19 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
     /// [`write`]: FileLike::write
     fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
         return_errno_with_message!(Errno::ESPIPE, "write_at is not supported");
+    }
+
+    /// `position = None` advances the shared position. `append = None` preserves O_APPEND.
+    fn write_vectored(
+        &self,
+        position: Option<usize>,
+        readers: &mut VmReaderArray,
+        append: Option<bool>,
+    ) -> Result<usize> {
+        write_segments(readers.readers_mut(), |done, reader| match position {
+            Some(start) => self.write_at(start + done, reader),
+            None => self.write(reader),
+        })
     }
 
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
@@ -285,7 +298,6 @@ impl dyn FileLike {
         self.read_at(offset, &mut writer)
     }
 
-    #[expect(dead_code)]
     pub(crate) fn write_bytes_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
         let mut reader = VmReader::from(buf).to_fallible();
         self.write_at(offset, &mut reader)

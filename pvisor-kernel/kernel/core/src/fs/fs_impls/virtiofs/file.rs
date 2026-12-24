@@ -184,6 +184,22 @@ impl FileOps for VirtioFsFile {
         }
         let file_flags = self.open_handle.access_mode() as u32 | status_flags.bits();
 
+        // Linux pwrite still appends on an append-open host description.
+        // Reopen the pinned node, not its path, without changing the shared handle.
+        if !status_flags.contains(StatusFlags::O_APPEND)
+            && self.open_handle.file_flags() & StatusFlags::O_APPEND.bits() != 0
+        {
+            let positional = self
+                .inode
+                .open_io_handle(self.open_handle.access_mode(), status_flags)?;
+            return self.inode.direct_write_at(
+                WriteOffset::Absolute(offset),
+                reader,
+                positional.fh(),
+                file_flags,
+            );
+        }
+
         let write_offset = if status_flags.contains(StatusFlags::O_APPEND) {
             self.inode.revalidate_attr(Some(fh))?;
             WriteOffset::Append

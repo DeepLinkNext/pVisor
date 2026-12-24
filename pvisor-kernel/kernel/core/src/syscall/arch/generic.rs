@@ -21,25 +21,28 @@ macro_rules! import_generic_syscall_entries {
             chmod::{sys_fchmod, sys_fchmodat, sys_fchmodat2},
             chown::{sys_fchown, sys_fchownat},
             chroot::sys_chroot,
-            clock_gettime::sys_clock_gettime,
+            clock_gettime::{sys_clock_getres, sys_clock_gettime},
             clone::{sys_clone, sys_clone3},
             close::{sys_close, sys_close_range},
             connect::sys_connect,
+            copy_file_range::sys_copy_file_range,
             dup::{sys_dup, sys_dup3},
             epoll::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2},
             eventfd::sys_eventfd2,
             execve::{sys_execve, sys_execveat},
             exit::sys_exit,
             exit_group::sys_exit_group,
-            fadvise64::sys_fadvise64,
+            fadvise64::{sys_fadvise64, sys_readahead},
             fallocate::sys_fallocate,
             fcntl::sys_fcntl,
             flock::sys_flock,
             fsconfig::sys_fsconfig,
             fsmount::sys_fsmount,
             fsopen::sys_fsopen,
-            fsync::{sys_fdatasync, sys_fsync},
-            futex::sys_futex,
+            fsync::{sys_fdatasync, sys_fsync, sys_sync_file_range},
+            futex::{
+                sys_futex, sys_futex_requeue, sys_futex_wait, sys_futex_waitv, sys_futex_wake,
+            },
             get_ioprio::sys_ioprio_get,
             get_priority::sys_get_priority,
             getcpu::sys_getcpu,
@@ -56,7 +59,7 @@ macro_rules! import_generic_syscall_entries {
             getrandom::sys_getrandom,
             getresgid::sys_getresgid,
             getresuid::sys_getresuid,
-            getrusage::sys_getrusage,
+            getrusage::{sys_getrusage, sys_times},
             getsid::sys_getsid,
             getsockname::sys_getsockname,
             getsockopt::sys_getsockopt,
@@ -105,12 +108,13 @@ macro_rules! import_generic_syscall_entries {
             readlink::sys_readlinkat,
             reboot::sys_reboot,
             recvfrom::sys_recvfrom,
-            recvmsg::sys_recvmsg,
+            recvmsg::{sys_recvmmsg, sys_recvmsg},
             removexattr::{sys_fremovexattr, sys_lremovexattr, sys_removexattr},
             rename::sys_renameat2,
             rt_sigaction::sys_rt_sigaction,
             rt_sigpending::sys_rt_sigpending,
             rt_sigprocmask::sys_rt_sigprocmask,
+            rt_sigqueueinfo::{sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo},
             rt_sigreturn::sys_rt_sigreturn,
             rt_sigsuspend::sys_rt_sigsuspend,
             rt_sigtimedwait::sys_rt_sigtimedwait,
@@ -118,7 +122,7 @@ macro_rules! import_generic_syscall_entries {
             sched_get_priority_max::sys_sched_get_priority_max,
             sched_get_priority_min::sys_sched_get_priority_min,
             sched_getattr::sys_sched_getattr,
-            sched_getparam::sys_sched_getparam,
+            sched_getparam::{sys_sched_getparam, sys_sched_rr_get_interval},
             sched_getscheduler::sys_sched_getscheduler,
             sched_setattr::sys_sched_setattr,
             sched_setparam::sys_sched_setparam,
@@ -133,7 +137,7 @@ macro_rules! import_generic_syscall_entries {
             sendto::sys_sendto,
             set_ioprio::sys_ioprio_set,
             set_priority::sys_set_priority,
-            set_robust_list::sys_set_robust_list,
+            set_robust_list::{sys_get_robust_list, sys_set_robust_list},
             set_tid_address::sys_set_tid_address,
             setdomainname::sys_setdomainname,
             setfsgid::sys_setfsgid,
@@ -281,6 +285,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_SYNC = 81                    => sys_sync(args[..0]);
             SYS_FSYNC = 82                   => sys_fsync(args[..1]);
             SYS_FDATASYNC = 83               => sys_fdatasync(args[..1]);
+            SYS_SYNC_FILE_RANGE = 84         => sys_sync_file_range(args[..4]);
             SYS_TIMERFD_CREATE = 85          => sys_timerfd_create(args[..2]);
             SYS_TIMERFD_SETTIME = 86         => sys_timerfd_settime(args[..4]);
             SYS_TIMERFD_GETTIME = 87         => sys_timerfd_gettime(args[..2]);
@@ -295,6 +300,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_UNSHARE = 97                 => sys_unshare(args[..1]);
             SYS_FUTEX = 98                   => sys_futex(args[..6]);
             SYS_SET_ROBUST_LIST = 99         => sys_set_robust_list(args[..2]);
+            SYS_GET_ROBUST_LIST = 100        => sys_get_robust_list(args[..3]);
             SYS_NANOSLEEP = 101              => sys_nanosleep(args[..2]);
             SYS_GETITIMER = 102              => sys_getitimer(args[..2]);
             SYS_SETITIMER = 103              => sys_setitimer(args[..3]);
@@ -303,6 +309,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_TIMER_SETTIME = 110          => sys_timer_settime(args[..4]);
             SYS_TIMER_DELETE = 111           => sys_timer_delete(args[..1]);
             SYS_CLOCK_GETTIME = 113          => sys_clock_gettime(args[..2]);
+            SYS_CLOCK_GETRES = 114           => sys_clock_getres(args[..2]);
             SYS_CLOCK_NANOSLEEP = 115        => sys_clock_nanosleep(args[..4]);
             SYS_PTRACE = 117                 => sys_ptrace(args[..4]);
             SYS_SCHED_SETPARAM = 118         => sys_sched_setparam(args[..2]);
@@ -314,6 +321,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_SCHED_YIELD = 124            => sys_sched_yield(args[..0]);
             SYS_SCHED_GET_PRIORITY_MAX = 125 => sys_sched_get_priority_max(args[..1]);
             SYS_SCHED_GET_PRIORITY_MIN = 126 => sys_sched_get_priority_min(args[..1]);
+            SYS_SCHED_RR_GET_INTERVAL = 127  => sys_sched_rr_get_interval(args[..2]);
             SYS_KILL = 129                   => sys_kill(args[..2]);
             SYS_TKILL = 130                  => sys_tkill(args[..2]);
             SYS_TGKILL = 131                 => sys_tgkill(args[..3]);
@@ -323,6 +331,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_RT_SIGPROCMASK = 135         => sys_rt_sigprocmask(args[..4]);
             SYS_RT_SIGPENDING = 136          => sys_rt_sigpending(args[..2]);
             SYS_RT_SIGTIMEDWAIT = 137        => sys_rt_sigtimedwait(args[..4]);
+            SYS_RT_SIGQUEUEINFO = 138        => sys_rt_sigqueueinfo(args[..3]);
             SYS_RT_SIGRETURN = 139           => sys_rt_sigreturn(args[..0], &mut user_ctx);
             SYS_SET_PRIORITY = 140           => sys_set_priority(args[..3]);
             SYS_GET_PRIORITY = 141           => sys_get_priority(args[..2]);
@@ -337,6 +346,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_GETRESGID = 150              => sys_getresgid(args[..3]);
             SYS_SETFSUID = 151               => sys_setfsuid(args[..1]);
             SYS_SETFSGID = 152               => sys_setfsgid(args[..1]);
+            SYS_TIMES = 153                  => sys_times(args[..1]);
             SYS_SETPGID = 154                => sys_setpgid(args[..2]);
             SYS_GETPGID = 155                => sys_getpgid(args[..1]);
             SYS_GETSID = 156                 => sys_getsid(args[..1]);
@@ -380,6 +390,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_SHUTDOWN = 210               => sys_shutdown(args[..2]);
             SYS_SENDMSG = 211                => sys_sendmsg(args[..3]);
             SYS_RECVMSG = 212                => sys_recvmsg(args[..3]);
+            SYS_READAHEAD = 213              => sys_readahead(args[..3]);
             SYS_BRK = 214                    => sys_brk(args[..1]);
             SYS_MUNMAP = 215                 => sys_munmap(args[..2]);
             SYS_MREMAP = 216                 => sys_mremap(args[..5]);
@@ -391,7 +402,9 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_MSYNC = 227                  => sys_msync(args[..3]);
             SYS_MINCORE = 232                => sys_mincore(args[..3]);
             SYS_MADVISE = 233                => sys_madvise(args[..3]);
+            SYS_RT_TGSIGQUEUEINFO = 240      => sys_rt_tgsigqueueinfo(args[..4]);
             SYS_ACCEPT4 = 242                => sys_accept4(args[..4]);
+            SYS_RECVMMSG = 243               => sys_recvmmsg(args[..5]);
             SYS_WAIT4 = 260                  => sys_wait4(args[..4]);
             SYS_PRLIMIT64 = 261              => sys_prlimit64(args[..4]);
             SYS_SYNCFS = 267                 => sys_syncfs(args[..1]);
@@ -403,6 +416,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_GETRANDOM = 278              => sys_getrandom(args[..3]);
             SYS_MEMFD_CREATE = 279           => sys_memfd_create(args[..2]);
             SYS_EXECVEAT = 281               => sys_execveat(args[..5], &mut user_ctx);
+            SYS_COPY_FILE_RANGE = 285        => sys_copy_file_range(args[..6]);
             SYS_PREADV2 = 286                => sys_preadv2(args[..6]);
             SYS_PWRITEV2 = 287               => sys_pwritev2(args[..6]);
             SYS_STATX = 291                  => sys_statx(args[..5]);
@@ -419,7 +433,11 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_PIDFD_GETFD = 438            => sys_pidfd_getfd(args[..3]);
             SYS_FACCESSAT2 = 439             => sys_faccessat2(args[..4]);
             SYS_EPOLL_PWAIT2 = 441           => sys_epoll_pwait2(args[..6]);
+            SYS_FUTEX_WAITV = 449            => sys_futex_waitv(args[..5]);
             SYS_FCHMODAT2 = 452              => sys_fchmodat2(args[..4]);
+            SYS_FUTEX_WAKE = 454             => sys_futex_wake(args[..4]);
+            SYS_FUTEX_WAIT = 455             => sys_futex_wait(args[..6]);
+            SYS_FUTEX_REQUEUE = 456          => sys_futex_requeue(args[..4]);
             SYS_LISTMOUNT = 458              => sys_listmount(args[..4]);
             // Architecture-specific syscalls
             $( $name = $num => $handler $args );*

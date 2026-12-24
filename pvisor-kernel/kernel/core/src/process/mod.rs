@@ -29,7 +29,9 @@ pub(crate) use execve::do_execve;
 pub(crate) use kill::{kill, kill_all, kill_group, tgkill};
 pub use namespace::user_ns::UserNamespace;
 pub(crate) use namespace::{
-    nsproxy::{ContextSetNsAdminApi, NsProxy, NsProxyBuilder, check_unsupported_ns_flags},
+    nsproxy::{
+        ContextSetNsAdminApi, NsProxy, NsProxyBuilder, TimeNamespace, check_unsupported_ns_flags,
+    },
     unshare::ContextUnshareAdminApi,
 };
 pub(crate) use pid_file::PidFile;

@@ -11,6 +11,7 @@ use super::{
 use crate::{
     events::IoEvents,
     fs::{
+        pipe::PipeHandle,
         utils::DirentVisitor,
         vfs::{
             inode::{FallocMode, FileOps, Metadata},
@@ -22,7 +23,11 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    util::{ioctl::RawIoctl, read_segments},
+    util::{
+        VmReaderArray, VmWriterArray,
+        ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
+        read_segments, write_segments,
+    },
     vm::vmar::FileMmapRequest,
 };
 
@@ -325,6 +330,72 @@ impl Pollable for InodeHandle {
     }
 }
 
+impl InodeHandle {
+    fn write_inner(
+        &self,
+        position: Option<usize>,
+        readers: &mut [VmReader],
+        append: Option<bool>,
+    ) -> Result<usize> {
+        let (ops, use_position) = match position {
+            Some(_) => (self.file_ops_for_positional_io()?, false),
+            None => self.file_ops_and_is_offset_aware(),
+        };
+        let mut flags = self.status_flags();
+        if flags.contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
+            return_errno_with_message!(Errno::EBADF, "the file is not opened writable");
+        }
+        if !use_position && position.is_none() {
+            return write_segments(readers, |_, reader| ops.write_at(0, reader, flags));
+        }
+
+        let inode = self.path().inode();
+        let mut cursor = use_position.then(|| self.offset.lock());
+        if let Some(append) = append {
+            flags.set(StatusFlags::O_APPEND, append);
+        }
+        // Independent opens must serialize EOF selection and the entire vector.
+        let appending = flags.contains(StatusFlags::O_APPEND) && inode.type_().is_regular_file();
+        let _append = appending.then(|| inode.fs_lock_context_or_init().append.lock());
+        let start = if appending {
+            match &self.open_file {
+                Some(file) => file.seek_end()?.ok_or(Errno::EINVAL)?,
+                None => inode.size(),
+            }
+        } else {
+            position.or_else(|| cursor.as_deref().copied()).unwrap()
+        };
+        let nonempty = readers.iter().any(|r| r.has_remain());
+        let budget = if nonempty && inode.type_().is_regular_file() {
+            crate::process::rlimit::file_write_budget(start)?
+        } else {
+            usize::MAX
+        };
+        if nonempty {
+            clear_file_priv(self.path().dentry())?;
+        }
+        let len = write_segments(readers, |done, reader| {
+            let remaining = budget - done;
+            if remaining == 0 {
+                return Ok(0);
+            }
+            if reader.remain() > remaining {
+                let mut limited = reader.clone();
+                let written = ops.write_at(start + done, limited.limit(remaining), flags)?;
+                reader.skip(written);
+                return Ok(written);
+            }
+            ops.write_at(start + done, reader, flags)
+        })?;
+        if len != 0
+            && let Some(offset) = cursor.as_mut()
+        {
+            **offset = start + len;
+        }
+        Ok(len)
+    }
+}
+
 impl FileLike for InodeHandle {
     fn stat_metadata(&self) -> Result<Metadata> {
         self.common
@@ -340,33 +411,28 @@ impl FileLike for InodeHandle {
     }
 
     fn write(&self, reader: &mut VmReader) -> Result<usize> {
-        if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
-            return_errno_with_message!(Errno::EBADF, "the file is not opened writable");
+        self.write_inner(None, core::slice::from_mut(reader), None)
+    }
+
+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+        self.write_inner(Some(offset), core::slice::from_mut(reader), None)
+    }
+
+    fn write_vectored(
+        &self,
+        position: Option<usize>,
+        readers: &mut VmReaderArray,
+        append: Option<bool>,
+    ) -> Result<usize> {
+        if position.is_none()
+            && let Some(pipe) = self.downcast_open_file::<PipeHandle>()?
+        {
+            if !self.access_mode().is_writable() {
+                return_errno!(Errno::EBADF);
+            }
+            return pipe.write_stream(readers, self.status_flags());
         }
-        if reader.remain() > 0 {
-            clear_file_priv(self.path().dentry())?;
-        }
-
-        let (file_ops, is_offset_aware) = self.file_ops_and_is_offset_aware();
-        let status_flags = self.status_flags();
-
-        if !is_offset_aware {
-            return file_ops.write_at(0, reader, status_flags);
-        }
-
-        let mut offset = self.offset.lock();
-
-        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
-        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
-            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
-            // is writing to the file concurrently.
-            *offset = self.path().size();
-        }
-
-        let len = file_ops.write_at(*offset, reader, status_flags)?;
-        *offset += len;
-
-        Ok(len)
+        self.write_inner(position, readers.readers_mut(), append)
     }
 
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
@@ -375,38 +441,30 @@ impl FileLike for InodeHandle {
         })
     }
 
-    fn read_vectored(&self, position: Option<usize>, writers: &mut [VmWriter]) -> Result<usize> {
+    fn read_vectored(&self, position: Option<usize>, writers: &mut VmWriterArray) -> Result<usize> {
         self.with_read_position(position, |ops, offset, flags| match offset {
-            Some(offset) => ops.read_vectored_at(offset, writers, flags),
-            None => read_segments(writers, |_, writer| ops.read_at(0, writer, flags)),
+            Some(offset) => ops.read_vectored_at(offset, writers.writers_mut(), flags),
+            None => match self.downcast_open_file::<PipeHandle>()? {
+                Some(pipe) => pipe.read_stream(writers, flags),
+                None => read_segments(writers.writers_mut(), |_, writer| {
+                    ops.read_at(0, writer, flags)
+                }),
+            },
         })
-    }
-
-    fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {
-        let file_ops = self.file_ops_for_positional_io()?;
-        if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
-            return_errno_with_message!(Errno::EBADF, "the file is not opened writable");
-        }
-        if reader.remain() > 0 {
-            clear_file_priv(self.path().dentry())?;
-        }
-
-        let status_flags = self.status_flags();
-
-        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
-        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
-            // If the file has the `O_APPEND` flag, the offset is ignored.
-            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
-            // is writing to the file concurrently.
-            offset = self.path().size();
-        }
-
-        file_ops.write_at(offset, reader, status_flags)
     }
 
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         if self.status_flags().contains(StatusFlags::O_PATH) {
             return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+        }
+
+        if let Some(cmd) = GetNumBytesToRead::try_from_raw(raw_ioctl)
+            && self.path().type_() == InodeType::File
+        {
+            // Linux returns the signed distance to EOF, even after a seek past it.
+            let remaining = self.path().size().wrapping_sub(self.offset()) as i32;
+            cmd.write(&remaining)?;
+            return Ok(0);
         }
 
         if let Some(ref open_file) = self.open_file {
@@ -438,10 +496,6 @@ impl FileLike for InodeHandle {
             return_errno_with_message!(Errno::EINVAL, "the file is not opened writable");
         }
 
-        if self.status_flags().contains(StatusFlags::O_APPEND) {
-            // FIXME: It's allowed to `ftruncate` an append-only file on Linux.
-            return_errno_with_message!(Errno::EPERM, "can not resize append-only file");
-        }
         // `ftruncate` uses the descriptor's write mode and must not recheck current inode
         // permissions. See <https://man7.org/linux/man-pages/man2/truncate.2.html>.
         self.path().resize_unchecked_access(new_size)
@@ -465,20 +519,45 @@ impl FileLike for InodeHandle {
             return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
         }
 
+        let inode = self.path().inode();
         if let Some(ref open_file) = self.open_file {
             open_file.check_seekable()?;
-            if open_file.is_offset_aware() {
-                return do_seek_util(&self.offset, pos, || open_file.seek_end());
-            } else {
+            if !open_file.is_offset_aware() {
                 return Ok(0);
             }
-        }
-
-        let inode = self.path().inode();
-        if !inode.type_().is_seekable() {
+        } else if !inode.type_().is_seekable() {
             return_errno_with_message!(Errno::ESPIPE, "seek is not supported");
         }
-        do_seek_util(&self.offset, pos, || Ok(inode.seek_end()))
+        let end = || -> Result<usize> {
+            let size = match &self.open_file {
+                Some(file) => file.seek_end()?,
+                None => inode.seek_end(),
+            };
+            size.ok_or_else(|| Error::new(Errno::EINVAL))
+        };
+        let (base, delta) = match pos {
+            SeekFrom::Start(off) => (Some(off), 0),
+            SeekFrom::End(diff) => (Some(end()?), diff),
+            SeekFrom::Current(diff) => (None, diff),
+            SeekFrom::Data(off) | SeekFrom::Hole(off) => {
+                if !inode.type_().is_regular_file() {
+                    return_errno!(Errno::EINVAL);
+                }
+                let eof = end()?;
+                if off >= eof {
+                    return_errno!(Errno::ENXIO);
+                }
+                let next = inode.seek_extent(off, eof, matches!(pos, SeekFrom::Data(_)))?;
+                (Some(next), 0)
+            }
+        };
+        let mut offset = self.offset.lock();
+        let new_offset = base.unwrap_or(*offset).wrapping_add_signed(delta);
+        if new_offset.cast_signed() < 0 {
+            return_errno_with_message!(Errno::EINVAL, "the file offset cannot be negative");
+        }
+        *offset = new_offset;
+        Ok(new_offset)
     }
 
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
@@ -590,6 +669,8 @@ pub(crate) enum SeekFrom {
     Start(usize),
     End(isize),
     Current(isize),
+    Data(usize),
+    Hole(usize),
 }
 
 /// File operations for one opened file description.
@@ -652,35 +733,4 @@ pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
     fn sync(&self, _mode: SyncMode) -> Result<()> {
         return_errno_with_message!(Errno::EINVAL, "the file does not support synchronization")
     }
-}
-
-fn do_seek_util(
-    offset: &Mutex<usize>,
-    pos: SeekFrom,
-    seek_end: impl FnOnce() -> Result<Option<usize>>,
-) -> Result<usize> {
-    let (base, delta) = match pos {
-        SeekFrom::Start(off) => (Some(off), 0),
-        SeekFrom::End(diff) => {
-            let end = seek_end()?.ok_or_else(|| {
-                Error::with_message(
-                    Errno::EINVAL,
-                    "seeking the file from the end is not supported",
-                )
-            })?;
-            (Some(end), diff)
-        }
-        SeekFrom::Current(diff) => (None, diff),
-    };
-    let mut offset = offset.lock();
-    let new_offset = base.unwrap_or(*offset).wrapping_add_signed(delta);
-
-    // Invariant: `*offset <= isize::MAX as usize`.
-    // TODO: Investigate whether `read`/`write` can break this invariant.
-    if new_offset.cast_signed() < 0 {
-        return_errno_with_message!(Errno::EINVAL, "the file offset cannot be negative");
-    }
-
-    *offset = new_offset;
-    Ok(new_offset)
 }

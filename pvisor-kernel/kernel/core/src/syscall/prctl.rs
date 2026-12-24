@@ -35,14 +35,11 @@ pub(super) fn sys_prctl(
             ctx.user_space().write_val(write_to_addr, &write_val)?;
         }
         PrctlCmd::PR_GET_DUMPABLE => {
-            // TODO: When coredump is supported, return the actual value.
-            return Ok(SyscallReturn::Return(Dumpable::Disable as _));
+            let enabled = ctx.user_space().vmar().process_vm().dumpable();
+            return Ok(SyscallReturn::Return(enabled as _));
         }
-        PrctlCmd::PR_SET_DUMPABLE(dumpable) => {
-            if dumpable != Dumpable::Disable && dumpable != Dumpable::User {
-                return_errno_with_message!(Errno::EINVAL, "invalid dumpable attribute");
-            }
-            // TODO: Implement coredump.
+        PrctlCmd::PR_SET_DUMPABLE(enabled) => {
+            ctx.user_space().vmar().process_vm().set_dumpable(enabled);
         }
         PrctlCmd::PR_GET_KEEPCAPS => {
             let keep_cap = {
@@ -178,7 +175,7 @@ enum PrctlCmd {
     PR_SET_PDEATHSIG(SigNum),
     PR_GET_PDEATHSIG(Vaddr),
     PR_GET_DUMPABLE,
-    PR_SET_DUMPABLE(Dumpable),
+    PR_SET_DUMPABLE(bool),
     PR_GET_KEEPCAPS,
     PR_SET_KEEPCAPS(u32),
     PR_SET_NAME(Vaddr),
@@ -194,14 +191,6 @@ enum PrctlCmd {
     PR_SET_NO_NEW_PRIVS,
     PR_GET_NO_NEW_PRIVS,
     PR_CAP_AMBIENT(CapAmbientCmd),
-}
-
-#[repr(u64)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromInt)]
-enum Dumpable {
-    Disable = 0, /* No setuid dumping */
-    User = 1,    /* Dump as user of process */
-    Root = 2,    /* Dump as root */
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,7 +210,10 @@ impl PrctlCmd {
             }
             PR_GET_PDEATHSIG => Ok(PrctlCmd::PR_GET_PDEATHSIG(arg2 as _)),
             PR_GET_DUMPABLE => Ok(PrctlCmd::PR_GET_DUMPABLE),
-            PR_SET_DUMPABLE => Ok(PrctlCmd::PR_SET_DUMPABLE(Dumpable::try_from(arg2)?)),
+            PR_SET_DUMPABLE => match arg2 {
+                0 | 1 => Ok(PrctlCmd::PR_SET_DUMPABLE(arg2 == 1)),
+                _ => return_errno!(Errno::EINVAL),
+            },
             PR_GET_KEEPCAPS => Ok(PrctlCmd::PR_GET_KEEPCAPS),
             PR_SET_KEEPCAPS => Ok(PrctlCmd::PR_SET_KEEPCAPS(arg2 as _)),
             PR_SET_NAME => Ok(PrctlCmd::PR_SET_NAME(arg2 as _)),
