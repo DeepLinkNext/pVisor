@@ -379,6 +379,17 @@ impl CTermios {
         &self.c_iflags
     }
 
+    pub(crate) fn output_bytes<'a>(&self, ch: &'a u8) -> &'a [u8] {
+        if self.c_oflags.contains(COutputFlags::OPOST) {
+            match *ch {
+                b'\n' if self.c_oflags.contains(COutputFlags::ONLCR) => return b"\r\n",
+                b'\r' if self.c_oflags.contains(COutputFlags::OCRNL) => return b"\n",
+                _ => {}
+            }
+        }
+        core::slice::from_ref(ch)
+    }
+
     /// Returns the local flags.
     pub(crate) fn local_flags(&self) -> &CLocalFlags {
         &self.c_lflags
@@ -445,7 +456,7 @@ impl Deref for CTermios2 {
 ///
 /// Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/include/uapi/asm-generic/termios.h#L15>.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod)]
 pub(crate) struct CWinSize {
     ws_row: u16,
     ws_col: u16,

@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::sync::{LocalIrqDisabled, WaitQueue};
+use ostd::sync::LocalIrqDisabled;
 
 use super::{ProcessGroup, Session};
-use crate::prelude::*;
+use crate::{
+    prelude::*,
+    process::{
+        posix_thread::AsPosixThread,
+        signal::{
+            constants::{SIGCONT, SIGHUP, SIGTTIN, SIGTTOU},
+            sig_num::SigNum,
+            signals::kernel::KernelSignal,
+        },
+    },
+};
 
 /// The job control for terminals like TTY and pty.
 ///
@@ -13,7 +23,6 @@ use crate::prelude::*;
 /// for a terminal.
 pub(crate) struct JobControl {
     inner: SpinLock<Inner, LocalIrqDisabled>,
-    wait_queue: WaitQueue,
 }
 
 #[derive(Default)]
@@ -28,7 +37,6 @@ impl JobControl {
     pub(crate) fn new() -> Self {
         Self {
             inner: SpinLock::new(Inner::default()),
-            wait_queue: WaitQueue::new(),
         }
     }
 
@@ -89,19 +97,11 @@ impl JobControl {
         let foreground = inner.foreground.upgrade();
         inner.session = Weak::new();
         inner.foreground = Weak::new();
-        drop(inner);
-        self.wait_queue.wake_all();
-
         foreground
     }
 
     /// Detach the controlling terminal on the last PTY master close.
     pub(crate) fn hangup(&self) {
-        use crate::process::signal::{
-            constants::{SIGCONT, SIGHUP},
-            signals::kernel::KernelSignal,
-        };
-
         let session = {
             let mut inner = self.inner.lock();
             inner.hung_up = true;
@@ -146,44 +146,54 @@ impl JobControl {
             &inner.session.upgrade().unwrap()
         ));
         inner.foreground = Arc::downgrade(process_group);
-
-        self.wait_queue.wake_all();
     }
 
-    /// Waits until the current process is in the foreground process group.
-    ///
-    /// Note that we only wait if the terminal is the our controlling terminal. If it isn't, the
-    /// method returns immediately without an error. This should match the Linux behavior where the
-    /// SIGTTIN won't be sent if we're reading the terminal that is the controlling terminal of
-    /// another session.
-    ///
-    /// # Panics
-    ///
-    /// This method will panic if it is not called in the process context.
-    pub(crate) fn wait_until_in_foreground(&self) -> Result<()> {
+    /// Check a controlling TTY read before consuming input.
+    pub(crate) fn check_read(&self) -> Result<()> {
+        self.check_access(SIGTTIN)
+    }
+
+    /// Check a controlling TTY write when TOSTOP is enabled.
+    pub(crate) fn check_write(&self) -> Result<()> {
+        self.check_access(SIGTTOU)
+    }
+
+    fn check_access(&self, signal: SigNum) -> Result<()> {
         let current = current!();
-
-        self.wait_queue.pause_until(|| {
-            let process_group_mut = current.process_group.lock();
-            let process_group = process_group_mut.as_ref().unwrap();
-            let session = process_group.session();
-
+        let group = {
+            let membership = current.process_group.lock();
+            let group = membership.as_ref().unwrap();
             let inner = self.inner.lock();
-            if !inner
-                .session
-                .upgrade()
-                .is_some_and(|terminal_session| Arc::ptr_eq(&terminal_session, session))
+            if inner.session.as_ptr() != Arc::as_ptr(group.session())
+                || inner.foreground.as_ptr() == Arc::as_ptr(group)
             {
-                // The terminal is not our controlling terminal. Don't wait.
-                return Some(());
+                return Ok(());
             }
+            group.clone()
+        };
 
-            inner
-                .foreground
-                .upgrade()
-                .is_some_and(|terminal_foregroup| Arc::ptr_eq(&terminal_foregroup, process_group))
-                .then_some(())
-        })
+        let blocked = current_thread!()
+            .as_posix_thread()
+            .unwrap()
+            .sig_mask()
+            .contains(signal);
+        let ignored = current
+            .sig_dispositions()
+            .lock()
+            .lock()
+            .get(signal)
+            .will_ignore(signal);
+        if blocked || ignored {
+            if signal == SIGTTOU {
+                return Ok(());
+            }
+            return_errno!(Errno::EIO);
+        }
+        if group.is_orphaned() {
+            return_errno!(Errno::EIO);
+        }
+        group.broadcast_signal(KernelSignal::new(signal));
+        return_errno!(Errno::ERESTARTSYS);
     }
 }
 

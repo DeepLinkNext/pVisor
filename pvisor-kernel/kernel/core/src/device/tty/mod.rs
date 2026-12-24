@@ -15,7 +15,7 @@ use crate::{
     prelude::*,
     process::{
         JobControl, Terminal, broadcast_signal_async,
-        signal::{PollHandle, Pollable, Pollee},
+        signal::{PollHandle, Pollable, Pollee, constants::SIGWINCH},
     },
     util::ioctl::RawIoctl,
 };
@@ -154,7 +154,7 @@ impl<D: TtyDriver> Tty<D> {
     fn check_io_events(&self) -> IoEvents {
         let mut events = IoEvents::empty();
 
-        if self.ldisc.lock().buffer_len() > 0 {
+        if self.ldisc.lock().is_readable() {
             events |= IoEvents::IN | IoEvents::RDNORM;
         }
 
@@ -183,8 +183,6 @@ impl<D: TtyDriver> Tty<D> {
             return Ok(0);
         }
 
-        self.job_control.wait_until_in_foreground()?;
-
         // TODO: Add support for timeout.
         let mut buf = vec![0u8; writer.avail().min(IO_CAPACITY)];
         let is_nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
@@ -193,7 +191,8 @@ impl<D: TtyDriver> Tty<D> {
             if self.tty_flags.is_other_closed() {
                 return_errno!(Errno::EIO);
             }
-            self.ldisc.lock().try_read(&mut buf)
+            self.job_control.check_read()?;
+            self.ldisc.lock().try_read(&mut buf, is_nonblocking)
         };
         let read_len = if is_nonblocking {
             try_read()?
@@ -222,7 +221,11 @@ impl<D: TtyDriver> Tty<D> {
             if self.tty_flags.is_other_closed() {
                 return_errno_with_message!(Errno::EIO, "the TTY is closed");
             }
-            self.driver.push_output(&buf[..write_len])
+            let termios = *self.ldisc.lock().termios();
+            if termios.local_flags().contains(termio::CLocalFlags::TOSTOP) {
+                self.job_control.check_write()?;
+            }
+            self.driver.push_output(&buf[..write_len], &termios)
         };
         let len = if is_nonblocking {
             try_write()?
@@ -257,6 +260,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios);
                 ldisc.set_termios(termios);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermios2 => {
                 let termios2 = cmd.read()?;
@@ -264,6 +268,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios2);
                 ldisc.set_termios2(termios2);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermiosWait => {
                 let termios = cmd.read()?;
@@ -277,6 +282,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios);
                 ldisc.set_termios(termios);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermios2Wait => {
                 let termios2 = cmd.read()?;
@@ -285,6 +291,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios2);
                 ldisc.set_termios2(termios2);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermiosFlush => {
                 let termios = cmd.read()?;
@@ -316,7 +323,10 @@ impl<D: TtyDriver> Tty<D> {
             cmd @ SetWinSize => {
                 let winsize = cmd.read()?;
 
-                self.ldisc.lock().set_window_size(winsize);
+                let changed = self.ldisc.lock().set_window_size(winsize);
+                if changed && let Some(foreground) = self.job_control.foreground() {
+                    broadcast_signal_async(Arc::downgrade(&foreground), SIGWINCH);
+                }
             }
             cmd @ GetNumBytesToRead => {
                 if self.tty_flags.is_other_closed() {
