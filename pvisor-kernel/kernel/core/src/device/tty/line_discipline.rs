@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::time::Duration;
+
 use ostd::const_assert;
 
-use super::termio::{CCtrlCharId, CTermios, CTermios2, CTermiosSpeeds, CWinSize};
+use super::termio::{CCtrlCharId, CTermios, CTermios2, CWinSize};
 use crate::{
     device::tty::termio::{CInputFlags, CLocalFlags},
     prelude::*,
@@ -23,6 +25,42 @@ const BUFFER_CAPACITY: usize = 8192;
 // indefinitely if both the current line and the buffer are full, so even the line terminator won't
 // be accepted.
 const_assert!(LINE_CAPACITY < BUFFER_CAPACITY);
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadPolicy {
+    Canonical,
+    Raw {
+        min: usize,
+        interval: Option<Duration>,
+    },
+}
+
+impl ReadPolicy {
+    pub(super) fn complete(self, copied: usize, capacity: usize) -> bool {
+        match self {
+            Self::Canonical => copied != 0,
+            Self::Raw { min: 0, interval } => copied != 0 || interval.is_none(),
+            Self::Raw { min, .. } => copied >= min.min(capacity),
+        }
+    }
+
+    pub(super) fn timeout(self, copied: usize) -> Option<Duration> {
+        match self {
+            Self::Raw { min, interval } if min == 0 || copied != 0 => interval,
+            _ => None,
+        }
+    }
+
+    fn poll_threshold(self) -> usize {
+        match self {
+            Self::Raw {
+                min,
+                interval: None,
+            } => min.max(1),
+            _ => 1,
+        }
+    }
+}
 
 pub(crate) struct LineDiscipline {
     /// Current line
@@ -190,19 +228,19 @@ impl LineDiscipline {
     }
 
     /// Canonical input is queued only after a line terminator or EOF.
-    pub(super) fn read_settings(&self) -> (usize, u8) {
+    pub(super) fn read_policy(&self) -> ReadPolicy {
         if self.termios.is_canonical_mode() {
-            return (1, 0);
+            return ReadPolicy::Canonical;
         }
-        (
-            self.termios.special_char(CCtrlCharId::VMIN) as usize,
-            self.termios.special_char(CCtrlCharId::VTIME),
-        )
+        let time = self.termios.special_char(CCtrlCharId::VTIME);
+        ReadPolicy::Raw {
+            min: self.termios.special_char(CCtrlCharId::VMIN) as usize,
+            interval: (time != 0).then(|| Duration::from_millis(u64::from(time) * 100)),
+        }
     }
 
     pub(super) fn readable(&self) -> bool {
-        let (min, time) = self.read_settings();
-        self.buffer_len() >= if time == 0 { min.max(1) } else { 1 }
+        self.buffer_len() >= self.read_policy().poll_threshold()
     }
 
     /// `None` means no input; `Some(0)` represents a consumed canonical EOF.
@@ -248,15 +286,7 @@ impl LineDiscipline {
         &self.termios
     }
 
-    pub(crate) fn set_termios(&mut self, termios: CTermios) {
-        let termios2 = CTermios2::new(
-            termios,
-            CTermiosSpeeds::from_termios(&termios, *self.termios.speeds()),
-        );
-        self.set_termios2(termios2);
-    }
-
-    pub(crate) fn set_termios2(&mut self, termios2: CTermios2) {
+    pub(super) fn set_termios(&mut self, termios2: CTermios2) {
         self.termios = termios2;
 
         // When switching to raw mode, any pending input bytes should become immediately available.

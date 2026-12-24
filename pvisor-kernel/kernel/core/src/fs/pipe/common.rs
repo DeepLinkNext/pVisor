@@ -25,7 +25,7 @@ use crate::{
         },
     },
     util::{
-        MultiRead, MultiWrite,
+        MultiRead, MultiWrite, VmWriterArray,
         ioctl::RawIoctl,
         ring_buffer::{ByteConsumer, ByteProducer, byte_ring},
     },
@@ -41,11 +41,7 @@ pub(in crate::fs) struct PipeHandle {
 }
 
 impl PipeHandle {
-    pub(in crate::fs) fn read_stream(
-        &self,
-        writer: &mut dyn MultiWrite,
-        flags: StatusFlags,
-    ) -> Result<usize> {
+    fn read_stream(&self, writer: &mut dyn MultiWrite, flags: StatusFlags) -> Result<usize> {
         debug_assert!(self.access_mode.is_readable());
         if writer.is_empty() {
             return Ok(0);
@@ -139,6 +135,14 @@ impl Drop for PipeHandle {
 }
 
 impl FileOps for PipeHandle {
+    fn read_stream_vectored(
+        &self,
+        writers: &mut VmWriterArray,
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        self.read_stream(writers, flags)
+    }
+
     fn read_at(
         &self,
         _offset: usize,

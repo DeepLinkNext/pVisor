@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,6 +66,22 @@ static void shared_memory(void) {
     assert(mkdir("/dev/shm/own-dir", 0700) == 0 && rmdir("/dev/shm/own-dir") == 0);
     fd = open("/dev/shm", O_TMPFILE | O_RDWR, 0600);
     assert(fd >= 0 && close(fd) == 0);
+
+    fd = memfd_create("permissions", MFD_ALLOW_SEALING);
+    struct stat st;
+    assert(fd >= 0 && fstat(fd, &st) == 0);
+    assert(st.st_uid == getuid() && st.st_gid == getgid() && st.st_nlink == 0);
+    assert(fchmod(fd, 0600) == 0);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int alias = open(path, O_RDWR);
+    assert(alias >= 0 && close(alias) == 0);
+    assert(ftruncate(fd, 4096) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+    char *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    assert(view != MAP_FAILED && !view[0]);
+    assert(mprotect(view, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    assert(mmap(view, 4096, PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED && errno == EPERM);
+    assert(!view[0] && munmap(view, 4096) == 0 && close(fd) == 0);
 }
 
 static long now_ms(void) {
@@ -100,6 +117,23 @@ static void terminal(void) {
     assert(write(master, "x\n", 2) == 2);
     assert(read(slave, buf, sizeof(buf)) == 2 && !memcmp(buf, "x\n", 2));
 
+    struct iovec vec[] = {{buf, 2}, {buf + 2, 2}};
+    assert(write(master, "a\nb\n", 4) == 4);
+    assert(readv(slave, vec, 2) == 2 && !memcmp(buf, "a\n", 2));
+    assert(readv(slave, vec, 2) == 2 && !memcmp(buf, "b\n", 2));
+    assert(write(master, "discard\n", 8) == 8);
+    struct pollfd p = {.fd = slave, .events = POLLIN};
+    assert(poll(&p, 1, 500) == 1);
+    assert(tcsetattr(slave, TCSAFLUSH, &t) == 0 && poll(&p, 1, 0) == 0);
+    assert(tcsetattr(slave, TCSADRAIN, &t) == 0);
+
+    raw(slave, 1, 0);
+    assert(write(master, "ab", 2) == 2);
+    assert(readv(slave, vec, 2) == 2 && !memcmp(buf, "ab", 2));
+    raw(slave, 4, 1);
+    assert(write(master, "abcd", 4) == 4);
+    assert(readv(slave, vec, 2) == 4 && !memcmp(buf, "abcd", 4));
+
     raw(slave, 0, 0);
     assert(read(slave, buf, sizeof(buf)) == 0);
     raw(slave, 0, 1);
@@ -112,7 +146,6 @@ static void terminal(void) {
 
     raw(slave, 3, 0);
     assert(write(master, "b", 1) == 1);
-    struct pollfd p = {.fd = slave, .events = POLLIN};
     assert(poll(&p, 1, 20) == 0);
     assert(read(slave, buf, 1) == 1 && buf[0] == 'b');
     assert(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);

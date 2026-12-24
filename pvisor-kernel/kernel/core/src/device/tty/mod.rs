@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::time::Duration;
-
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::sync::LocalIrqDisabled;
 
-use self::line_discipline::LineDiscipline;
+use self::{
+    line_discipline::LineDiscipline,
+    termio::{CTermios, CTermios2, CTermiosSpeeds},
+};
 use crate::{
     device::{Device, DeviceType},
     dispatch_ioctl,
@@ -19,7 +20,7 @@ use crate::{
         JobControl, Terminal, broadcast_signal_async,
         signal::{PollHandle, Pollable, Pollee, Poller},
     },
-    util::ioctl::RawIoctl,
+    util::{MultiWrite, ioctl::RawIoctl},
 };
 
 mod device;
@@ -42,6 +43,12 @@ pub(super) fn init_in_first_process() -> Result<()> {
 }
 
 const IO_CAPACITY: usize = 4096;
+
+enum TermiosAction {
+    Now,
+    Drain,
+    Flush,
+}
 
 /// A teletyper (TTY).
 ///
@@ -180,18 +187,21 @@ impl<D: TtyDriver> Pollable for Tty<D> {
 }
 
 impl<D: TtyDriver> Tty<D> {
-    pub(crate) fn read(&self, writer: &mut VmWriter, status_flags: StatusFlags) -> Result<usize> {
-        if self.tty_flags.is_other_closed() || writer.avail() == 0 {
+    pub(crate) fn read(
+        &self,
+        writer: &mut dyn MultiWrite,
+        status_flags: StatusFlags,
+    ) -> Result<usize> {
+        let capacity = writer.sum_lens().min(IO_CAPACITY);
+        if self.tty_flags.is_other_closed() || capacity == 0 {
             return Ok(0);
         }
 
         self.job_control.wait_until_in_foreground()?;
 
-        let mut buf = vec![0u8; writer.avail().min(IO_CAPACITY)];
+        let mut buf = vec![0u8; capacity];
         let nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
-        let (min, time) = self.ldisc.lock().read_settings();
-        let minimum = min.min(buf.len());
-        let interval = (time != 0).then(|| Duration::from_millis(u64::from(time) * 100));
+        let policy = self.ldisc.lock().read_policy();
         let mut read_len = 0;
         let mut poller: Option<Poller> = None;
         loop {
@@ -206,14 +216,14 @@ impl<D: TtyDriver> Tty<D> {
                 self.pollee.invalidate();
                 self.driver.notify_input();
                 read_len += n;
-                if n == 0 || nonblocking || read_len >= minimum {
+                if n == 0 || nonblocking || policy.complete(read_len, capacity) {
                     break;
                 }
                 // With VMIN > 0 the timer starts (or restarts) only on data.
                 poller = None;
                 continue;
             }
-            if minimum == 0 && interval.is_none() {
+            if policy.complete(read_len, capacity) {
                 break;
             }
             if nonblocking {
@@ -226,11 +236,7 @@ impl<D: TtyDriver> Tty<D> {
                     Err(e) => return Err(e),
                 }
             }
-            let timeout = if minimum == 0 || read_len != 0 {
-                interval
-            } else {
-                None
-            };
+            let timeout = policy.timeout(read_len);
             let mut waiting = Poller::new(timeout.as_ref());
             // Recheck after registration: a short read can need less data than poll's VMIN.
             self.pollee
@@ -238,9 +244,10 @@ impl<D: TtyDriver> Tty<D> {
             poller = Some(waiting);
         }
 
-        // TODO: Confirm what we should do if `write_fallible` fails in the middle.
-        writer.write_fallible(&mut buf[..read_len].into())?;
-        Ok(read_len)
+        match writer.write(&mut VmReader::from(&buf[..read_len])) {
+            Err((err, 0)) => Err(err.into()),
+            Ok(n) | Err((_, n)) => Ok(n),
+        }
     }
 
     pub(crate) fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize> {
@@ -268,6 +275,32 @@ impl<D: TtyDriver> Tty<D> {
         Ok(len)
     }
 
+    fn apply_termios(
+        &self,
+        termios: CTermios,
+        speeds: Option<CTermiosSpeeds>,
+        action: TermiosAction,
+    ) {
+        let mut ldisc = self.ldisc.lock();
+        // Drivers currently hand off output synchronously, so drain has no queue to wait for.
+        if matches!(action, TermiosAction::Flush) {
+            ldisc.drain_input();
+        }
+        let speeds = speeds
+            .unwrap_or_else(|| CTermiosSpeeds::from_termios(&termios, *ldisc.termios().speeds()));
+        self.driver().on_termios_change(ldisc.termios(), &termios);
+        ldisc.set_termios(CTermios2::new(termios, speeds));
+        drop(ldisc);
+        if matches!(action, TermiosAction::Flush) {
+            self.driver.notify_input();
+        }
+        self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
+    }
+
+    fn apply_termios2(&self, termios: CTermios2, action: TermiosAction) {
+        self.apply_termios(*termios, Some(*termios.speeds()), action);
+    }
+
     pub(crate) fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         use ioctl_defs::*;
 
@@ -287,65 +320,22 @@ impl<D: TtyDriver> Tty<D> {
                 cmd.write(termios)?;
             }
             cmd @ SetTermios => {
-                let termios = cmd.read()?;
-
-                let mut ldisc = self.ldisc.lock();
-                self.driver().on_termios_change(ldisc.termios(), &termios);
-                ldisc.set_termios(termios);
-                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
+                self.apply_termios(cmd.read()?, None, TermiosAction::Now);
             }
             cmd @ SetTermios2 => {
-                let termios2 = cmd.read()?;
-
-                let mut ldisc = self.ldisc.lock();
-                self.driver().on_termios_change(ldisc.termios(), &termios2);
-                ldisc.set_termios2(termios2);
-                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
+                self.apply_termios2(cmd.read()?, TermiosAction::Now);
             }
             cmd @ SetTermiosWait => {
-                let termios = cmd.read()?;
-
-                // TODO: If applicable, wait for the output buffer to drain. For now, we don't need
-                // to do anything here because:
-                //  - Linux does not consider a pty to have an output buffer, so it does not drain
-                //    it. See
-                //    <https://elixir.bootlin.com/linux/v5.10.247/source/drivers/tty/pty.c#L137-L148>.
-                //  - We don't currently have an output buffer for other TTYs.
-                let mut ldisc = self.ldisc.lock();
-                self.driver().on_termios_change(ldisc.termios(), &termios);
-                ldisc.set_termios(termios);
-                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
+                self.apply_termios(cmd.read()?, None, TermiosAction::Drain);
             }
             cmd @ SetTermios2Wait => {
-                let termios2 = cmd.read()?;
-
-                // TODO: If applicable, wait for the output buffer to drain. (See comments above.)
-                let mut ldisc = self.ldisc.lock();
-                self.driver().on_termios_change(ldisc.termios(), &termios2);
-                ldisc.set_termios2(termios2);
-                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
+                self.apply_termios2(cmd.read()?, TermiosAction::Drain);
             }
             cmd @ SetTermiosFlush => {
-                let termios = cmd.read()?;
-
-                // TODO: If applicable, wait for the output buffer to drain. (See comments above.)
-                let mut ldisc = self.ldisc.lock();
-                ldisc.drain_input();
-                self.driver().on_termios_change(ldisc.termios(), &termios);
-                ldisc.set_termios(termios);
-
-                self.pollee.invalidate();
+                self.apply_termios(cmd.read()?, None, TermiosAction::Flush);
             }
             cmd @ SetTermios2Flush => {
-                let termios2 = cmd.read()?;
-
-                // TODO: If applicable, wait for the output buffer to drain. (See comments above.)
-                let mut ldisc = self.ldisc.lock();
-                ldisc.drain_input();
-                self.driver().on_termios_change(ldisc.termios(), &termios2);
-                ldisc.set_termios2(termios2);
-
-                self.pollee.invalidate();
+                self.apply_termios2(cmd.read()?, TermiosAction::Flush);
             }
             cmd @ GetWinSize => {
                 let winsize = self.ldisc.lock().window_size();

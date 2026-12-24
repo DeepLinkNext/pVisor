@@ -9,7 +9,8 @@ mod read_cstring;
 pub(crate) mod ring_buffer;
 
 pub(crate) use copy_compact::CopyCompat;
+pub use iovec::VmWriterArray;
 pub(crate) use iovec::{
-    MultiRead, MultiWrite, RwfFlags, VmReaderArray, VmWriterArray, read_segments, write_segments,
+    MultiRead, MultiWrite, RwfFlags, VmReaderArray, read_segments, write_segments,
 };
 pub(crate) use read_cstring::ReadCString;
