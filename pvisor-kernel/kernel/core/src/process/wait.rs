@@ -311,15 +311,15 @@ fn try_wait_children(
             continue;
         }
 
-        // We have found at least one child matching `child_filter`.
-        fallback_result = WaitResult::MatchedButUnready;
-
         if child.main_thread().as_posix_thread().unwrap().is_traced() {
+            fallback_result = WaitResult::MatchedButUnready;
             continue;
         }
 
         if child.status().is_zombie() {
             if !wait_options.contains(WaitOptions::WEXITED) {
+                // A zombie can no longer stop or continue. It must not keep
+                // a waiter for those events alive.
                 continue;
             }
             let child = child.clone();
@@ -335,6 +335,7 @@ fn try_wait_children(
             return WaitResult::Found(WaitStatus::Zombie(child));
         }
 
+        fallback_result = WaitResult::MatchedButUnready;
         if !wait_options.intersects(WaitOptions::WSTOPPED | WaitOptions::WCONTINUED) {
             continue;
         }
