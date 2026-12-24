@@ -13,7 +13,7 @@ use super::{CUserCred, UnixStreamSocket, cred::SocketCred};
 use crate::{
     fs::file::{
         FileLike,
-        file_table::{FdFlags, FdReservation, FileTableEntry, get_file_fast},
+        file_table::{FdFlags, FdPrefix, get_file_fast},
     },
     net::socket::util::{CControlHeader, ControlMessage, RecvFlags},
     prelude::*,
@@ -138,15 +138,8 @@ impl FileMessage {
         let limit = current!().nofile_limit();
         let current = Task::current().unwrap();
         let table = current.as_thread_local().unwrap().borrow_file_table();
-        let mut reserved = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            match FdReservation::<1>::new(table.unwrap(), limit) {
-                Ok(slot) => reserved.push(slot),
-                Err(err) if err.error() == Errno::EMFILE => break,
-                Err(err) => return Err(err),
-            }
-        }
-        let nfiles = reserved.len();
+        let reserved = FdPrefix::reserve(table.unwrap(), limit, capacity);
+        let nfiles = reserved.fds().len();
         if nfiles == 0 {
             return_errno!(Errno::EINVAL);
         }
@@ -163,12 +156,10 @@ impl FileMessage {
         );
         writer.write_val::<CControlHeader>(&header)?;
 
-        for slot in &reserved {
-            writer.write_val::<i32>(&slot.fds()[0].into())?;
+        for &fd in reserved.fds() {
+            writer.write_val::<i32>(&fd.into())?;
         }
-        for (slot, file) in reserved.into_iter().zip(&self.files) {
-            slot.install([FileTableEntry::new(file.clone(), fd_flags)]);
-        }
+        reserved.install(&self.files, fd_flags);
 
         Ok((header, output_flags))
     }

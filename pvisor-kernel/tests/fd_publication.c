@@ -72,10 +72,13 @@ static void check_nofile(int stable) {
     assert(lowest_free_fd(stable) == next && close(file) == 0);
 }
 
-static void check_rights(int stable, int slots, int flags) {
+static void check_rights(int stable, int count, int slots, int flags) {
     int pair[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    int files[2] = {stable, stable};
+    int files[253];
+    assert(count <= 253 && slots <= count);
+    for (int i = 0; i < count; ++i) files[i] = stable;
+    size_t bytes = count * sizeof(int);
     union {
         struct cmsghdr align;
         char bytes[CMSG_SPACE(sizeof(files))];
@@ -83,24 +86,24 @@ static void check_rights(int stable, int slots, int flags) {
     char byte = 'a';
     struct iovec iov = {.iov_base = &byte, .iov_len = 1};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
-                         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+                         .msg_control = control.bytes, .msg_controllen = CMSG_SPACE(bytes)};
     struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(files));
-    memcpy(CMSG_DATA(c), files, sizeof(files));
+    c->cmsg_len = CMSG_LEN(bytes);
+    memcpy(CMSG_DATA(c), files, bytes);
     assert(sendmsg(pair[0], &msg, 0) == 1);
     struct rlimit saved;
     assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
     int next = lowest_free_fd(stable);
     struct rlimit small = {.rlim_cur = next + slots, .rlim_max = saved.rlim_max};
-    if (slots < 2)
+    if (slots < count)
         assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
     byte = 0;
     memset(&control, 0, sizeof(control));
     assert(recvmsg(pair[1], &msg, flags) == 1 && byte == 'a');
     assert(setrlimit(RLIMIT_NOFILE, &saved) == 0);
-    assert(!!(msg.msg_flags & MSG_CTRUNC) == (slots < 2));
+    assert(!!(msg.msg_flags & MSG_CTRUNC) == (slots < count));
     c = CMSG_FIRSTHDR(&msg);
     if (slots == 0) {
         assert(!c && msg.msg_controllen == 0);
@@ -180,10 +183,12 @@ int main(void) {
     assert(stable >= 0);
     check_sparse_dup(stable);
     check_nofile(stable);
-    check_rights(stable, 0, 0);
-    check_rights(stable, 1, MSG_CMSG_CLOEXEC);
-    check_rights(stable, 2, 0);
-    check_rights(stable, 2, MSG_CMSG_CLOEXEC);
+    check_rights(stable, 2, 0, 0);
+    check_rights(stable, 2, 1, MSG_CMSG_CLOEXEC);
+    check_rights(stable, 2, 2, 0);
+    check_rights(stable, 2, 2, MSG_CMSG_CLOEXEC);
+    check_rights(stable, 253, 127, MSG_CMSG_CLOEXEC);
+    check_rights(stable, 253, 253, 0);
     check_pipe(stable, read_only);
     check_socketpair(stable, read_only);
     check_pidfd(stable, read_only);

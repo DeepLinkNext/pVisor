@@ -111,6 +111,17 @@ enum FileSlot {
     Installed(FileTableEntry),
 }
 
+impl Context<'_> {
+    /// Publishes a ready file using the caller's limit, even for a shared table.
+    pub(crate) fn install_fd(&self, file: Arc<dyn FileLike>, flags: FdFlags) -> Result<FileDesc> {
+        self.thread_local
+            .borrow_file_table()
+            .unwrap()
+            .write()
+            .insert(file, flags, self.process.nofile_limit())
+    }
+}
+
 impl FileSlot {
     fn entry(&self) -> Option<&FileTableEntry> {
         match self {
@@ -303,10 +314,13 @@ impl Drop for FileTable {
 /// Only this receipt can install the files. Dropping it returns the numbers
 /// without closing any file, so it can span a faultable user-memory copy.
 #[must_use]
-pub(crate) struct FdReservation<const N: usize> {
+pub(crate) struct ReservedFds<T: AsRef<[FileDesc]>> {
     table: RwArc<FileTable>,
-    fds: Option<[FileDesc; N]>,
+    fds: Option<T>,
 }
+
+pub(crate) type FdReservation<const N: usize> = ReservedFds<[FileDesc; N]>;
+pub(crate) type FdPrefix = ReservedFds<Vec<FileDesc>>;
 
 impl<const N: usize> FdReservation<N> {
     pub(crate) fn for_context(ctx: &Context) -> Result<Self> {
@@ -341,11 +355,49 @@ impl<const N: usize> FdReservation<N> {
         self.fds.unwrap()
     }
 
-    /// Installs the whole batch under one file-table write lock.
-    pub(crate) fn install(mut self, entries: [FileTableEntry; N]) {
+    pub(crate) fn install(self, entries: [FileTableEntry; N]) {
+        self.install_entries(entries.into_iter());
+    }
+}
+
+impl FdPrefix {
+    /// SCM_RIGHTS delivers as many descriptors as the receiver can accept.
+    pub(crate) fn reserve(table: &RwArc<FileTable>, limit: usize, capacity: usize) -> Self {
+        let mut fds = Vec::with_capacity(capacity);
+        let mut locked = table.write();
+        for _ in 0..capacity {
+            let Ok(fd) = locked.allocate(FileDesc::ZERO, limit, FileSlot::Reserved) else {
+                break;
+            };
+            fds.push(fd);
+        }
+        drop(locked);
+        Self {
+            table: table.clone(),
+            fds: Some(fds),
+        }
+    }
+
+    pub(crate) fn fds(&self) -> &[FileDesc] {
+        self.fds.as_deref().unwrap()
+    }
+
+    pub(crate) fn install(self, files: &[Arc<dyn FileLike>], flags: FdFlags) {
+        let files = &files[..self.fds().len()];
+        self.install_entries(
+            files
+                .iter()
+                .map(|file| FileTableEntry::new(file.clone(), flags)),
+        );
+    }
+}
+
+impl<T: AsRef<[FileDesc]>> ReservedFds<T> {
+    fn install_entries(mut self, entries: impl ExactSizeIterator<Item = FileTableEntry>) {
         let fds = self.fds.take().unwrap();
+        assert_eq!(fds.as_ref().len(), entries.len());
         let mut table = self.table.write();
-        for (fd, entry) in fds.into_iter().zip(entries) {
+        for (&fd, entry) in fds.as_ref().iter().zip(entries) {
             let slot = table.table.get_mut(fd.into()).unwrap();
             assert!(matches!(slot, FileSlot::Reserved));
             *slot = FileSlot::Installed(entry);
@@ -353,11 +405,11 @@ impl<const N: usize> FdReservation<N> {
     }
 }
 
-impl<const N: usize> Drop for FdReservation<N> {
+impl<T: AsRef<[FileDesc]>> Drop for ReservedFds<T> {
     fn drop(&mut self) {
         if let Some(fds) = self.fds.take() {
             let mut table = self.table.write();
-            for fd in fds {
+            for &fd in fds.as_ref() {
                 assert!(matches!(
                     table.table.get(fd.into()),
                     Some(FileSlot::Reserved)
@@ -529,7 +581,10 @@ mod tests {
 
         let fork = FileTable::fork_from(&table.read());
         assert!(fork.read().get_file(first).is_err());
-        assert_eq!(fork.write().insert(file.clone(), flags, 256).unwrap(), first);
+        assert_eq!(
+            fork.write().insert(file.clone(), flags, 256).unwrap(),
+            first
+        );
         {
             let mut locked = table.write();
             assert_eq!(locked.fds_and_files().count(), 1);

@@ -96,8 +96,7 @@ fn create_new_signalfd(
         Arc::new(SignalFile::new(atomic_mask, non_blocking))
     };
 
-    let file_table = ctx.thread_local.borrow_file_table();
-    let fd = file_table.unwrap().write().insert(signal_file, fd_flags, ctx.process.nofile_limit())?;
+    let fd = ctx.install_fd(signal_file, fd_flags)?;
     Ok(fd.into())
 }
 

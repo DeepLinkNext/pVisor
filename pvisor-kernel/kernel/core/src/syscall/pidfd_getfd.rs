@@ -55,10 +55,8 @@ pub(super) fn sys_pidfd_getfd(
         .clone();
 
     // Duplicate the file descriptor into the caller's file descriptor table.
-    let new_fd = {
-        let mut file_table_locked = file_table.unwrap().write();
-        file_table_locked.insert(target_file, FdFlags::CLOEXEC, ctx.process.nofile_limit())?
-    };
+    drop(file_table);
+    let new_fd = ctx.install_fd(target_file, FdFlags::CLOEXEC)?;
 
     Ok(SyscallReturn::Return(new_fd.into()))
 }
