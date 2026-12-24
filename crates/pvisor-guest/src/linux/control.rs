@@ -1,7 +1,7 @@
 //! Bounded vsock request adapter; process launch, signalling and reaping are shared.
 use super::{
     check,
-    process::{Processes, Spawned, read_chunk, spawn_error},
+    process::{Processes, Spawned, read_chunk, resize_terminal, spawn_error},
 };
 use pvisor_guest::api::{
     self as control, GuestConfig, GuestFrameRead, GuestFrameWrite, Reply, Request, StdinFrame,
@@ -22,7 +22,7 @@ use std::{
     },
 };
 
-type Input = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+type Input = Arc<Mutex<Option<std::fs::File>>>;
 
 /// Concurrent control connections admitted by the vsock adapter. Host-side
 /// port exposure forwards service traffic over `Connect` on this listener
@@ -89,13 +89,14 @@ fn pump(mut reader: impl Read, writer: Arc<Mutex<UnixStream>>, stream: u8) -> io
     }
 }
 
-fn consume_input(stream: &mut UnixStream, output: &mut impl Write) -> io::Result<()> {
+fn consume_input(stream: &mut UnixStream, output: &mut (impl Write + AsRawFd)) -> io::Result<()> {
     loop {
         match GuestFrameRead::read_frame::<StdinFrame>(stream)? {
             StdinFrame::Data { bytes } => {
                 output.write_all(&bytes)?;
                 output.flush()?;
             }
+            StdinFrame::Resize { rows, columns } => resize_terminal(output, rows, columns)?,
             StdinFrame::Eof {} => return Ok(()),
         }
     }
@@ -433,7 +434,7 @@ pub(super) fn start(
     config: GuestConfig,
     processes: Processes,
     pid: u32,
-    input: Option<Box<dyn Write + Send>>,
+    input: Option<std::fs::File>,
 ) {
     let input: Input = Arc::new(Mutex::new(input));
     let notify = config.control_ready;
@@ -570,7 +571,7 @@ pub(super) fn start_serial(
     config: GuestConfig,
     processes: Processes,
     pid: u32,
-    input: Option<Box<dyn Write + Send>>,
+    input: Option<std::fs::File>,
 ) -> io::Result<()> {
     // This frame is emitted after process creation and before PID 1 can reap a
     // fast workload. It is distinct from a later Ping and cannot race its exit.
@@ -823,6 +824,29 @@ fn serial_loop(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[rstest::rstest]
+    #[case::zero_height(0, 80, io::ErrorKind::InvalidInput)]
+    #[case::zero_width(24, 0, io::ErrorKind::InvalidInput)]
+    #[case::non_terminal(24, 80, io::Error::from_raw_os_error(libc::ENOTTY).kind())]
+    fn invalid_resize_stops_input(
+        #[case] rows: u16,
+        #[case] columns: u16,
+        #[case] expected: io::ErrorKind,
+    ) {
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        host.write_frame(&StdinFrame::Resize { rows, columns })
+            .unwrap();
+        host.write_frame(&StdinFrame::Data { bytes: vec![1] })
+            .unwrap();
+        host.write_frame(&StdinFrame::Eof {}).unwrap();
+        assert_eq!(
+            consume_input(&mut guest, &mut file).unwrap_err().kind(),
+            expected
+        );
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
 
     #[rstest::rstest]
     #[case::late_kill(libc::SIGKILL, true)]

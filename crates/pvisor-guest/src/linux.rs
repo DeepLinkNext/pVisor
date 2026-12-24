@@ -459,7 +459,7 @@ struct AttachedInput {
 }
 
 impl AttachedInput {
-    fn start(fd: i32, mut input: Box<dyn Write + Send>) -> Self {
+    fn start(fd: i32, mut input: impl Write + Send + 'static) -> Self {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},

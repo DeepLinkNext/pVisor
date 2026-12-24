@@ -292,7 +292,11 @@ connection may repeat `Listeners` requests on the same stream; other request
 types are one-shot per connection. Exec inherits launch environment and
 working directory unless overridden, keeps stdout/stderr separate without a
 PTY, and reports 126/127 for execution errors. TTY mode combines output on the
-PTY and supports initial dimensions; tracked native execs support live resizing through the PID-fenced registry.
+PTY and supports initial dimensions. Main and exec input attachments accept
+`StdinFrame::Resize` interleaved with data before EOF. The frame targets only
+the attached PTY master, never a caller-selected PID. Zero dimensions and
+non-terminal destinations fail the stream. Tracked native execs also support
+out-of-band resizing through the PID-fenced registry.
 
 With `control_ready`, PID 1 also connects to the host notification port 1026
 after it launches the main process and starts the command adapter. The host
