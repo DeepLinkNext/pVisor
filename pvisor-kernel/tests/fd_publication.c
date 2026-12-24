@@ -8,6 +8,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -37,6 +40,81 @@ static void check_sparse_dup(int stable) {
     assert(close(low) == 0 && close(high) == 0);
     assert(lowest_free_fd(stable) == low);
     assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+}
+
+static void check_nofile(int stable) {
+    char path[] = "/tmp/fd-limit-XXXXXX";
+    int file = mkstemp(path);
+    assert(file >= 0 && write(file, "x", 1) == 1);
+    struct rlimit saved;
+    assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    int next = lowest_free_fd(stable);
+    struct rlimit small = {.rlim_cur = next + 1, .rlim_max = saved.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
+    int pair[2] = {-1, -1};
+    assert(pipe2(pair, 0) == -1 && errno == EMFILE);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && errno == EMFILE);
+    assert(pair[0] == -1 && pair[1] == -1);
+    assert(open("/dev/null", O_RDONLY) == next);
+    assert(eventfd(0, 0) == -1 && errno == EMFILE);
+    assert(socket(AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EMFILE);
+    assert(open(path, O_WRONLY | O_TRUNC) == -1 && errno == EMFILE);
+    char byte;
+    assert(pread(file, &byte, 1, 0) == 1 && byte == 'x');
+    assert(unlink(path) == 0);
+    assert(open(path, O_WRONLY | O_CREAT, 0600) == -1 && errno == EMFILE);
+    assert(access(path, F_OK) == -1 && errno == ENOENT);
+    small.rlim_cur = next;
+    assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
+    assert(fcntl(next, F_GETFD) == 0 && close(next) == 0);
+    assert(dup(stable) == -1 && errno == EMFILE);
+    assert(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    assert(lowest_free_fd(stable) == next && close(file) == 0);
+}
+
+static void check_rights(int stable, int slots, int flags) {
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int files[2] = {stable, stable};
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(files))];
+    } control = {0};
+    char byte = 'a';
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(files));
+    memcpy(CMSG_DATA(c), files, sizeof(files));
+    assert(sendmsg(pair[0], &msg, 0) == 1);
+    struct rlimit saved;
+    assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    int next = lowest_free_fd(stable);
+    struct rlimit small = {.rlim_cur = next + slots, .rlim_max = saved.rlim_max};
+    if (slots < 2)
+        assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
+    byte = 0;
+    memset(&control, 0, sizeof(control));
+    assert(recvmsg(pair[1], &msg, flags) == 1 && byte == 'a');
+    assert(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    assert(!!(msg.msg_flags & MSG_CTRUNC) == (slots < 2));
+    c = CMSG_FIRSTHDR(&msg);
+    if (slots == 0) {
+        assert(!c && msg.msg_controllen == 0);
+    } else {
+        assert(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS);
+        assert(c->cmsg_len == CMSG_LEN(slots * sizeof(int)));
+        memcpy(files, CMSG_DATA(c), slots * sizeof(int));
+        for (int i = 0; i < slots; ++i) {
+            assert(fcntl(files[i], F_GETFD) == (flags ? FD_CLOEXEC : 0));
+            assert(close(files[i]) == 0);
+        }
+    }
+    assert(lowest_free_fd(stable) == next);
+    assert(close(pair[0]) == 0 && close(pair[1]) == 0);
 }
 
 static void check_pipe(int stable, int *read_only) {
@@ -101,6 +179,11 @@ int main(void) {
     int stable = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(stable >= 0);
     check_sparse_dup(stable);
+    check_nofile(stable);
+    check_rights(stable, 0, 0);
+    check_rights(stable, 1, MSG_CMSG_CLOEXEC);
+    check_rights(stable, 2, 0);
+    check_rights(stable, 2, MSG_CMSG_CLOEXEC);
     check_pipe(stable, read_only);
     check_socketpair(stable, read_only);
     check_pidfd(stable, read_only);

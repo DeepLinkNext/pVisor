@@ -70,18 +70,16 @@ pub(super) fn sys_signalfd4(
     let flags = SignalFileFlags::from_bits(flags as u32)
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid flags"))?;
 
-    let fd_flags = if flags.contains(SignalFileFlags::O_CLOEXEC) {
-        FdFlags::CLOEXEC
-    } else {
-        FdFlags::empty()
-    };
-
-    let non_blocking = flags.contains(SignalFileFlags::O_NONBLOCK);
-
     let new_fd = if raw_fd == -1 {
+        let fd_flags = if flags.contains(SignalFileFlags::O_CLOEXEC) {
+            FdFlags::CLOEXEC
+        } else {
+            FdFlags::empty()
+        };
+        let non_blocking = flags.contains(SignalFileFlags::O_NONBLOCK);
         create_new_signalfd(ctx, mask, non_blocking, fd_flags)?
     } else {
-        update_existing_signalfd(ctx, raw_fd, mask, non_blocking)?
+        update_existing_signalfd(ctx, raw_fd, mask)?
     };
 
     Ok(SyscallReturn::Return(new_fd as _))
@@ -99,7 +97,7 @@ fn create_new_signalfd(
     };
 
     let file_table = ctx.thread_local.borrow_file_table();
-    let fd = file_table.unwrap().write().insert(signal_file, fd_flags);
+    let fd = file_table.unwrap().write().insert(signal_file, fd_flags, ctx.process.nofile_limit())?;
     Ok(fd.into())
 }
 
@@ -107,7 +105,6 @@ fn update_existing_signalfd(
     ctx: &Context,
     raw_fd: RawFileDesc,
     new_mask: SigMask,
-    non_blocking: bool,
 ) -> Result<RawFileDesc> {
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
@@ -116,7 +113,6 @@ fn update_existing_signalfd(
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "the file is not a signal file"))?;
 
     signal_file.update_signal_mask(new_mask);
-    signal_file.set_non_blocking(non_blocking);
     Ok(raw_fd)
 }
 
@@ -166,10 +162,6 @@ impl SignalFile {
 
     fn is_non_blocking(&self) -> bool {
         self.common.is_nonblocking()
-    }
-
-    fn set_non_blocking(&self, non_blocking: bool) {
-        (self as &dyn FileLike).update_status_nonblock(non_blocking);
     }
 
     /// Checks current readable I/O events.

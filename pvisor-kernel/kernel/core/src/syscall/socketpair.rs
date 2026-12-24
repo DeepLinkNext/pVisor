@@ -62,7 +62,7 @@ pub(super) fn sys_socketpair(
     } else {
         FdFlags::empty()
     };
-    let reserved = FdReservation::new(ctx.thread_local.borrow_file_table().unwrap());
+    let reserved = FdReservation::for_context(ctx)?;
     let [fd_a, fd_b] = reserved.fds();
     ctx.user_space()
         .write_val(sv, &SocketFds(fd_a.into(), fd_b.into()))?;

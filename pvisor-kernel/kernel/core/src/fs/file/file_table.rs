@@ -162,12 +162,7 @@ impl FileTable {
         limit: usize,
     ) -> Result<FileDesc> {
         let entry = self.duplicate_entry(fd, flags)?;
-        let min_free_fd = self
-            .table
-            .put_in(usize::from(ceil_fd)..limit, FileSlot::Installed(entry))
-            .ok_or(Errno::EMFILE)?;
-        // Resource limits guarantee the table never exceeds `i32::MAX` entries.
-        Ok((min_free_fd as RawFileDesc).try_into().unwrap())
+        self.allocate(ceil_fd, limit, FileSlot::Installed(entry))
     }
 
     /// Duplicates `fd` onto the exact descriptor number `new_fd`.
@@ -195,14 +190,22 @@ impl FileTable {
         Ok(FileTableEntry::new(self.get_file(fd)?.clone(), flags))
     }
 
-    pub(crate) fn insert(&mut self, item: Arc<dyn FileLike>, flags: FdFlags) -> FileDesc {
+    pub(crate) fn insert(
+        &mut self,
+        item: Arc<dyn FileLike>,
+        flags: FdFlags,
+        limit: usize,
+    ) -> Result<FileDesc> {
         let entry = FileTableEntry::new(item, flags);
-        self.allocate(FileSlot::Installed(entry))
+        self.allocate(FileDesc::ZERO, limit, FileSlot::Installed(entry))
     }
 
-    fn allocate(&mut self, slot: FileSlot) -> FileDesc {
-        // Resource limits guarantee the table never exceeds `i32::MAX` entries.
-        (self.table.put(slot) as RawFileDesc).try_into().unwrap()
+    fn allocate(&mut self, start: FileDesc, limit: usize, slot: FileSlot) -> Result<FileDesc> {
+        let index = self
+            .table
+            .put_in(usize::from(start)..limit, slot)
+            .ok_or(Errno::EMFILE)?;
+        Ok((index as RawFileDesc).try_into().unwrap())
     }
 
     fn remove_slot(&mut self, fd: FileDesc) -> Option<FileSlot> {
@@ -306,15 +309,32 @@ pub(crate) struct FdReservation<const N: usize> {
 }
 
 impl<const N: usize> FdReservation<N> {
-    pub(crate) fn new(table: &RwArc<FileTable>) -> Self {
-        let fds = {
-            let mut locked = table.write();
-            core::array::from_fn(|_| locked.allocate(FileSlot::Reserved))
-        };
-        Self {
+    pub(crate) fn for_context(ctx: &Context) -> Result<Self> {
+        Self::new(
+            ctx.thread_local.borrow_file_table().unwrap(),
+            ctx.process.nofile_limit(),
+        )
+    }
+
+    pub(crate) fn new(table: &RwArc<FileTable>, limit: usize) -> Result<Self> {
+        let mut fds = [FileDesc::ZERO; N];
+        let mut locked = table.write();
+        for i in 0..N {
+            match locked.allocate(FileDesc::ZERO, limit, FileSlot::Reserved) {
+                Ok(fd) => fds[i] = fd,
+                Err(err) => {
+                    for &fd in &fds[..i] {
+                        locked.remove_slot(fd);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        drop(locked);
+        Ok(Self {
             table: table.clone(),
             fds: Some(fds),
-        }
+        })
     }
 
     pub(crate) fn fds(&self) -> [FileDesc; N] {
@@ -495,13 +515,21 @@ mod tests {
         let table = FileTable::new();
         let file: Arc<dyn FileLike> = Arc::new(EventFile::new(0, EventFileFlags::empty()));
         let flags = FdFlags::CLOEXEC;
-        let source = table.write().insert(file.clone(), FdFlags::empty());
-        let reservation = FdReservation::new(&table);
+        let source = table
+            .write()
+            .insert(file.clone(), FdFlags::empty(), 256)
+            .unwrap();
+        assert!(matches!(
+            FdReservation::<2>::new(&table, 2),
+            Err(e) if e.error() == Errno::EMFILE
+        ));
+        assert_eq!(table.read().len(), 1);
+        let reservation = FdReservation::new(&table, 256).unwrap();
         let [first, second] = reservation.fds();
 
         let fork = FileTable::fork_from(&table.read());
         assert!(fork.read().get_file(first).is_err());
-        assert_eq!(fork.write().insert(file.clone(), flags), first);
+        assert_eq!(fork.write().insert(file.clone(), flags, 256).unwrap(), first);
         {
             let mut locked = table.write();
             assert_eq!(locked.fds_and_files().count(), 1);
@@ -515,7 +543,7 @@ mod tests {
         }
 
         drop(reservation);
-        let reservation = FdReservation::new(&table);
+        let reservation = FdReservation::new(&table, 256).unwrap();
         assert_eq!(reservation.fds(), [first, second]);
         reservation.install(core::array::from_fn(|_| {
             FileTableEntry::new(file.clone(), flags)

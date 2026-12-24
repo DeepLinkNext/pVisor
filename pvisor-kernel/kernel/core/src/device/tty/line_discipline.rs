@@ -189,49 +189,46 @@ impl LineDiscipline {
         }
     }
 
-    /// Reads bytes from `self` to `dst`, returning the actual bytes read.
-    ///
-    /// # Errors
-    ///
-    /// If no bytes are available or the available bytes are fewer than `min(dst.len(), vmin)`,
-    /// this method returns [`Errno::EAGAIN`].
-    pub(crate) fn try_read(&mut self, dst: &mut [u8]) -> Result<usize> {
-        let vmin = self.termios.special_char(CCtrlCharId::VMIN);
-        let vtime = self.termios.special_char(CCtrlCharId::VTIME);
-
-        if vtime != 0 {
-            warn!("non-zero VTIME is not supported");
+    /// Canonical input is queued only after a line terminator or EOF.
+    pub(super) fn read_settings(&self) -> (usize, u8) {
+        if self.termios.is_canonical_mode() {
+            return (1, 0);
         }
+        (
+            self.termios.special_char(CCtrlCharId::VMIN) as usize,
+            self.termios.special_char(CCtrlCharId::VTIME),
+        )
+    }
 
-        // If `vmin` is zero or `dst` is empty, the following condition will always be false. This
-        // is correct, as the expected behavior is to never block or return `EAGAIN`.
-        if self.buffer_len() < dst.len().min(vmin as _) {
-            return_errno_with_message!(
-                Errno::EAGAIN,
-                "the characters in the buffer are not enough"
-            );
+    pub(super) fn readable(&self) -> bool {
+        let (min, time) = self.read_settings();
+        self.buffer_len() >= if time == 0 { min.max(1) } else { 1 }
+    }
+
+    /// `None` means no input; `Some(0)` represents a consumed canonical EOF.
+    pub(super) fn read_available(&mut self, dst: &mut [u8]) -> Option<usize> {
+        if self.read_buffer.is_empty() {
+            return None;
         }
 
         for (i, dst_i) in dst.iter_mut().enumerate() {
             let Some(ch) = self.read_buffer.pop() else {
-                // No more characters
-                return Ok(i);
+                return Some(i);
             };
 
             if self.termios.is_canonical_mode() && is_eof(ch, &self.termios) {
-                // This allows the userspace program to see `Ok(0)`
-                return Ok(i);
+                return Some(i);
             }
 
             *dst_i = ch;
 
             if self.termios.is_canonical_mode() && is_line_terminator(ch, &self.termios) {
                 // Read until line terminators in canonical mode
-                return Ok(i + 1);
+                return Some(i + 1);
             }
         }
 
-        Ok(dst.len())
+        Some(dst.len())
     }
 
     pub(crate) fn drain_input(&mut self) {

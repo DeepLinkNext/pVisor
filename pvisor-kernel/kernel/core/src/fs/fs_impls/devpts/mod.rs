@@ -13,6 +13,7 @@ use crate::{
     device::PtyMaster,
     fs::{
         file::{InodeMode, InodeType, StatusFlags, mkmod},
+        fs_impls::MountPermissions,
         pseudofs::AnonDeviceId,
         utils::{DirEntryVecExt, DirentVisitor, NAME_MAX},
         vfs::{
@@ -32,7 +33,7 @@ mod ptmx;
 mod slave;
 
 const DEVPTS_MAGIC: u64 = 0x1cd1;
-const BLOCK_SIZE: usize = 1024;
+const BLOCK_SIZE: usize = PAGE_SIZE;
 
 const ROOT_INO: u64 = 1;
 const PTMX_INO: u64 = 2;
@@ -51,20 +52,22 @@ pub(crate) struct DevPts {
     _anon_device_id: AnonDeviceId,
     sb: SuperBlock,
     root: Arc<RootInode>,
+    slave_permissions: MountPermissions,
     index_alloc: Mutex<IdAlloc>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
     this: Weak<Self>,
 }
 
 impl DevPts {
-    pub(crate) fn new() -> Arc<Self> {
+    fn new(slave_permissions: MountPermissions, ptmx_mode: InodeMode, max: usize) -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for devpts");
         let sb = SuperBlock::new(DEVPTS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
         Arc::new_cyclic(|weak_self| Self {
             _anon_device_id: anon_device_id,
             sb: sb.clone(),
-            root: RootInode::new(weak_self.clone(), &sb),
-            index_alloc: Mutex::new(IdAlloc::with_capacity(MAX_PTY_NUM)),
+            root: RootInode::new(weak_self.clone(), &sb, ptmx_mode),
+            slave_permissions,
+            index_alloc: Mutex::new(IdAlloc::with_capacity(max)),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             this: weak_self.clone(),
         })
@@ -76,7 +79,7 @@ impl DevPts {
             .index_alloc
             .lock()
             .alloc()
-            .ok_or_else(|| Error::with_message(Errno::EIO, "cannot alloc index"))?;
+            .ok_or_else(|| Error::new(Errno::ENOSPC))?;
 
         let (master, slave) = crate::device::new_pty_pair(index as u32, self.root.ptmx.clone())?;
 
@@ -134,8 +137,29 @@ impl FsType for DevPtsType {
         "devpts"
     }
 
-    fn create(&self, _fs_creation_ctx: &FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
-        Ok(DevPts::new())
+    fn create(&self, ctx: &FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
+        let mut slave = MountPermissions::new(mkmod!(u + rw));
+        let mut ptmx_mode = InodeMode::empty();
+        let mut max = MAX_PTY_NUM;
+        for option in ctx.args().unwrap_or_default().split(',') {
+            if matches!(option, "" | "newinstance") || slave.parse_option(option)? {
+                continue;
+            }
+            if let Some(value) = option.strip_prefix("ptmxmode=") {
+                ptmx_mode = MountPermissions::parse_mode(value)?;
+            } else if let Some(value) = option.strip_prefix("max=") {
+                let requested = value.parse::<u32>().map_err(|_| Errno::EINVAL)?;
+                // Zero removes the mount-specific limit, not the global PTY ceiling.
+                max = if requested == 0 {
+                    MAX_PTY_NUM
+                } else {
+                    MAX_PTY_NUM.min(requested as usize)
+                };
+            } else {
+                return_errno!(Errno::EINVAL);
+            }
+        }
+        Ok(DevPts::new(slave, ptmx_mode, max))
     }
 
     fn sysnode(&self) -> Option<Arc<dyn aster_systree::SysNode>> {
@@ -156,13 +180,13 @@ struct RootInode {
 }
 
 impl RootInode {
-    pub(crate) fn new(fs: Weak<DevPts>, sb: &SuperBlock) -> Arc<Self> {
+    fn new(fs: Weak<DevPts>, sb: &SuperBlock, ptmx_mode: InodeMode) -> Arc<Self> {
         Arc::new(Self {
-            ptmx: Ptmx::new(fs.clone(), sb),
+            ptmx: Ptmx::new(fs.clone(), sb, ptmx_mode),
             slaves: RwLock::new(SlotVec::new()),
             metadata: RwLock::new(Metadata::new_dir(
                 ROOT_INO,
-                mkmod!(a+rx, u+w),
+                mkmod!(a + rx, u + w),
                 BLOCK_SIZE,
                 sb.container_dev_id,
             )),

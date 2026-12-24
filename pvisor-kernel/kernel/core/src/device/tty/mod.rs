@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::time::Duration;
+
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::sync::LocalIrqDisabled;
 
@@ -15,7 +17,7 @@ use crate::{
     prelude::*,
     process::{
         JobControl, Terminal, broadcast_signal_async,
-        signal::{PollHandle, Pollable, Pollee},
+        signal::{PollHandle, Pollable, Pollee, Poller},
     },
     util::ioctl::RawIoctl,
 };
@@ -154,7 +156,7 @@ impl<D: TtyDriver> Tty<D> {
     fn check_io_events(&self) -> IoEvents {
         let mut events = IoEvents::empty();
 
-        if self.ldisc.lock().buffer_len() > 0 {
+        if self.ldisc.lock().readable() {
             events |= IoEvents::IN | IoEvents::RDNORM;
         }
 
@@ -179,29 +181,62 @@ impl<D: TtyDriver> Pollable for Tty<D> {
 
 impl<D: TtyDriver> Tty<D> {
     pub(crate) fn read(&self, writer: &mut VmWriter, status_flags: StatusFlags) -> Result<usize> {
-        if self.tty_flags.is_other_closed() {
+        if self.tty_flags.is_other_closed() || writer.avail() == 0 {
             return Ok(0);
         }
 
         self.job_control.wait_until_in_foreground()?;
 
-        // TODO: Add support for timeout.
         let mut buf = vec![0u8; writer.avail().min(IO_CAPACITY)];
-        let is_nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
-        let mut try_read = || {
-            // A hangup during a read returns EIO; a new read after hangup sees EOF.
+        let nonblocking = status_flags.contains(StatusFlags::O_NONBLOCK);
+        let (min, time) = self.ldisc.lock().read_settings();
+        let minimum = min.min(buf.len());
+        let interval = (time != 0).then(|| Duration::from_millis(u64::from(time) * 100));
+        let mut read_len = 0;
+        let mut poller: Option<Poller> = None;
+        loop {
             if self.tty_flags.is_other_closed() {
+                if read_len != 0 {
+                    break;
+                }
                 return_errno!(Errno::EIO);
             }
-            self.ldisc.lock().try_read(&mut buf)
-        };
-        let read_len = if is_nonblocking {
-            try_read()?
-        } else {
-            self.wait_events(IoEvents::IN, None, try_read)?
-        };
-        self.pollee.invalidate();
-        self.driver.notify_input();
+            let chunk = self.ldisc.lock().read_available(&mut buf[read_len..]);
+            if let Some(n) = chunk {
+                self.pollee.invalidate();
+                self.driver.notify_input();
+                read_len += n;
+                if n == 0 || nonblocking || read_len >= minimum {
+                    break;
+                }
+                // With VMIN > 0 the timer starts (or restarts) only on data.
+                poller = None;
+                continue;
+            }
+            if minimum == 0 && interval.is_none() {
+                break;
+            }
+            if nonblocking {
+                return_errno!(Errno::EAGAIN);
+            }
+            if let Some(waiting) = &poller {
+                match waiting.wait() {
+                    Ok(()) => continue,
+                    Err(e) if e.error() == Errno::ETIME || read_len != 0 => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            let timeout = if minimum == 0 || read_len != 0 {
+                interval
+            } else {
+                None
+            };
+            let mut waiting = Poller::new(timeout.as_ref());
+            // Recheck after registration: a short read can need less data than poll's VMIN.
+            self.pollee
+                .register_poller(waiting.as_handle_mut(), IoEvents::IN | IoEvents::HUP);
+            poller = Some(waiting);
+        }
 
         // TODO: Confirm what we should do if `write_fallible` fails in the middle.
         writer.write_fallible(&mut buf[..read_len].into())?;
@@ -257,6 +292,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios);
                 ldisc.set_termios(termios);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermios2 => {
                 let termios2 = cmd.read()?;
@@ -264,6 +300,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios2);
                 ldisc.set_termios2(termios2);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermiosWait => {
                 let termios = cmd.read()?;
@@ -277,6 +314,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios);
                 ldisc.set_termios(termios);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermios2Wait => {
                 let termios2 = cmd.read()?;
@@ -285,6 +323,7 @@ impl<D: TtyDriver> Tty<D> {
                 let mut ldisc = self.ldisc.lock();
                 self.driver().on_termios_change(ldisc.termios(), &termios2);
                 ldisc.set_termios2(termios2);
+                self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
             }
             cmd @ SetTermiosFlush => {
                 let termios = cmd.read()?;

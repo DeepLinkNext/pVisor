@@ -13,7 +13,7 @@ use super::{CUserCred, UnixStreamSocket, cred::SocketCred};
 use crate::{
     fs::file::{
         FileLike,
-        file_table::{FdFlags, get_file_fast},
+        file_table::{FdFlags, FdReservation, FileTableEntry, get_file_fast},
     },
     net::socket::util::{CControlHeader, ControlMessage, RecvFlags},
     prelude::*,
@@ -61,9 +61,13 @@ impl UnixControlMessage {
         }
     }
 
-    pub(crate) fn write_to(&self, writer: &mut VmWriter) -> Result<(CControlHeader, RecvFlags)> {
+    pub(crate) fn write_to(
+        &self,
+        writer: &mut VmWriter,
+        flags: RecvFlags,
+    ) -> Result<(CControlHeader, RecvFlags)> {
         match &self.0 {
-            Message::Files(msg) => msg.write_to(writer),
+            Message::Files(msg) => msg.write_to(writer, flags),
             Message::Cred(msg) => msg.write_to(writer),
         }
     }
@@ -116,13 +120,35 @@ impl FileMessage {
         Ok(FileMessage { files })
     }
 
-    fn write_to(&self, writer: &mut VmWriter) -> Result<(CControlHeader, RecvFlags)> {
-        let nfiles = self
+    fn write_to(
+        &self,
+        writer: &mut VmWriter,
+        flags: RecvFlags,
+    ) -> Result<(CControlHeader, RecvFlags)> {
+        let capacity = self
             .files
             .len()
             .min(CControlHeader::payload_len_from_total(writer.avail())? / size_of::<i32>());
+        let fd_flags = if flags.contains(RecvFlags::MSG_CMSG_CLOEXEC) {
+            FdFlags::CLOEXEC
+        } else {
+            FdFlags::empty()
+        };
+        // SCM_RIGHTS delivers the prefix that fits, unlike pipe and socketpair.
+        let limit = current!().nofile_limit();
+        let current = Task::current().unwrap();
+        let table = current.as_thread_local().unwrap().borrow_file_table();
+        let mut reserved = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            match FdReservation::<1>::new(table.unwrap(), limit) {
+                Ok(slot) => reserved.push(slot),
+                Err(err) if err.error() == Errno::EMFILE => break,
+                Err(err) => return Err(err),
+            }
+        }
+        let nfiles = reserved.len();
         if nfiles == 0 {
-            return_errno_with_message!(Errno::EINVAL, "the control message buffer is too small");
+            return_errno!(Errno::EINVAL);
         }
         let output_flags = if nfiles < self.files.len() {
             RecvFlags::MSG_CTRUNC
@@ -137,18 +163,11 @@ impl FileMessage {
         );
         writer.write_val::<CControlHeader>(&header)?;
 
-        let current = Task::current().unwrap();
-        let file_table = current.as_thread_local().unwrap().borrow_file_table();
-        for file in self.files[..nfiles].iter() {
-            // TODO: Deal with the `O_CLOEXEC` flag.
-            let fd = file_table
-                .unwrap()
-                .write()
-                .insert(file.clone(), FdFlags::empty());
-            // Perhaps we should remove the inserted files from the file table if we cannot write
-            // the file descriptor back to user space? However, even Linux cannot handle every
-            // corner case (https://elixir.bootlin.com/linux/v6.15.2/source/net/core/scm.c#L357).
-            writer.write_val::<i32>(&(fd.into()))?;
+        for slot in &reserved {
+            writer.write_val::<i32>(&slot.fds()[0].into())?;
+        }
+        for (slot, file) in reserved.into_iter().zip(&self.files) {
+            slot.install([FileTableEntry::new(file.clone(), fd_flags)]);
         }
 
         Ok((header, output_flags))

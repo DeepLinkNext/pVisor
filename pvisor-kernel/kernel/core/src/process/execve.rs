@@ -15,7 +15,8 @@ use crate::{
     fs::vfs::path::{Path, PerMountFlags},
     prelude::*,
     process::{
-        ContextSetNsAdminApi, ContextUnshareAdminApi, Credentials, Process,
+        ContextSetNsAdminApi, ContextUnshareAdminApi, Credentials, INIT_STACK_SIZE, Process,
+        ResourceType,
         credentials::{ExecCred, FileCapabilities},
         pid_table,
         posix_thread::{
@@ -41,13 +42,25 @@ pub(crate) fn do_execve(
     ctx: &Context,
     user_context: &mut UserContext,
 ) -> Result<()> {
-    // FIXME: A malicious user could cause a kernel panic by exhausting available memory.
-    // Currently, the implementation reads up to `MAX_NR_STRING_ARGS` arguments, each up to
-    // `MAX_LEN_STRING_ARG` in length, without first verifying the total combined size.
-    // To prevent excessive memory allocation, a preliminary check should sum the lengths
-    // of all strings to enforce a sensible overall limit.
-    let argv = read_cstring_vec(argv_ptr_ptr, MAX_NR_STRING_ARGS, MAX_LEN_STRING_ARG, ctx)?;
-    let envp = read_cstring_vec(envp_ptr_ptr, MAX_NR_STRING_ARGS, MAX_LEN_STRING_ARG, ctx)?;
+    // Linux bprm_stack_limits reserves at least ARG_MAX and at most 3/4 of _STK_LIM.
+    let stack = ctx
+        .process
+        .resource_limits()
+        .get_rlimit(ResourceType::RLIMIT_STACK)
+        .get_cur();
+    let limit = (stack as usize / 4).clamp(131_072, INIT_STACK_SIZE / 4 * 3);
+    let mut remaining = limit
+        .checked_sub(executable.execfn().as_bytes_with_nul().len())
+        .ok_or(Errno::E2BIG)?;
+    let mut argv = read_cstring_vec(argv_ptr_ptr, &mut remaining, ctx)?;
+    if argv.is_empty() {
+        remaining = remaining
+            .checked_sub(size_of::<Vaddr>() + 1)
+            .ok_or(Errno::E2BIG)?;
+        argv.push(CString::default());
+    }
+    let envp = read_cstring_vec(envp_ptr_ptr, &mut remaining, ctx)?;
+    let string_limit = limit - (argv.len() + envp.len()) * size_of::<Vaddr>();
 
     let fs_ref = ctx.thread_local.borrow_fs();
     let path_resolver = fs_ref.resolver().read();
@@ -61,6 +74,7 @@ pub(crate) fn do_execve(
 
     let executable_path = executable.path().clone();
     let program_to_load = ProgramToLoad::from_executable(executable, &path_resolver, argv, envp)?;
+    program_to_load.check_string_limit(string_limit)?;
     let exec_cred = prepare_exec_cred(program_to_load.elf_path(), ctx)?;
 
     let process_vm = ProcessVm::new(executable_path.clone());
@@ -112,8 +126,7 @@ pub(crate) fn do_execve(
 
 fn read_cstring_vec(
     array_ptr: Vaddr,
-    max_string_number: usize,
-    max_string_len: usize,
+    remaining: &mut usize,
     ctx: &Context,
 ) -> Result<Vec<CString>> {
     // On Linux, argv pointer and envp pointer can be specified as NULL.
@@ -125,20 +138,23 @@ fn read_cstring_vec(
     let mut read_addr = array_ptr;
     let mut pointers = [0usize; 16];
     let user_space = ctx.user_space();
-    while res.len() < max_string_number {
+    while res.len() < MAX_NR_STRING_ARGS {
         // Only a required, unaligned pointer may span two pages.
         let page_slots = (PAGE_SIZE - read_addr % PAGE_SIZE) / size_of::<Vaddr>();
         let count = page_slots
             .max(1)
             .min(pointers.len())
-            .min(max_string_number - res.len());
+            .min(MAX_NR_STRING_ARGS - res.len());
         user_space.read_slice(read_addr, &mut pointers[..count])?;
         for &ptr in &pointers[..count] {
             if ptr == 0 {
                 return Ok(res);
             }
+            *remaining = remaining
+                .checked_sub(size_of::<Vaddr>())
+                .ok_or(Errno::E2BIG)?;
             let cstring = user_space
-                .read_cstring(ptr, max_string_len)
+                .read_cstring(ptr, MAX_LEN_STRING_ARG.min(*remaining))
                 .map_err(|err| {
                     if err.error() == Errno::ENAMETOOLONG {
                         Error::with_message(
@@ -149,6 +165,7 @@ fn read_cstring_vec(
                         err
                     }
                 })?;
+            *remaining -= cstring.as_bytes_with_nul().len();
             res.push(cstring);
         }
         read_addr += count * size_of::<Vaddr>();
@@ -300,6 +317,7 @@ fn make_current_main_thread(ctx: &Context) {
 
     // The current thread is not the main thread.
 
+    let membership = crate::fs::cgroupfs::CgroupMembership::read_lock();
     // Lock order: PID table -> tracer.tracees -> tasks of process
     let mut pid_table = pid_table::pid_table_mut();
     let tracer = ctx.posix_thread.tracer();
@@ -313,6 +331,8 @@ fn make_current_main_thread(ctx: &Context) {
     assert_eq!(tasks.as_slice().len(), 2);
     assert!(core::ptr::eq(ctx.task, tasks.as_slice()[1].as_ref()));
 
+    super::rlimit::release_task(tasks.main().as_posix_thread().unwrap());
+    membership.release_thread(&ctx.process);
     tasks.swap_main();
     ctx.posix_thread.set_main(pid);
 

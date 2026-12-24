@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use ostd::{
     cpu::CpuSet,
     task::{Task, TaskOptions},
@@ -11,6 +12,12 @@ use crate::{
     sched::{Nice, SchedPolicy},
     vm::vmar::Vmar,
 };
+
+static NON_IDLE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn non_idle_count() -> usize {
+    NON_IDLE_THREADS.load(Ordering::Relaxed)
+}
 
 /// The inner data of a kernel thread.
 pub(super) struct KernelThread {
@@ -98,8 +105,15 @@ impl ThreadOptions {
     /// Builds a new kernel thread without running it immediately.
     pub(crate) fn build(mut self) -> Arc<Task> {
         let task_fn = self.func.take().unwrap();
+        let counted = !matches!(self.sched_policy, SchedPolicy::Idle);
         let thread_fn = move || {
+            if counted {
+                NON_IDLE_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = oops::catch_panics_as_oops(task_fn);
+            if counted {
+                NON_IDLE_THREADS.fetch_sub(1, Ordering::Relaxed);
+            }
             // Ensure that the thread exits.
             current_thread!().exit();
         };

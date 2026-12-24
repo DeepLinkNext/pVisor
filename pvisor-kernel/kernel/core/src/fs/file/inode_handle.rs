@@ -712,7 +712,7 @@ pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
 
     // See `FileLike::mappable`.
     fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
-        return_errno_with_message!(Errno::EINVAL, "the file is not mappable");
+        return_errno_with_message!(Errno::ENODEV, "the file is not mappable");
     }
 
     fn ioctl(&self, _path: &Path, _raw_ioctl: RawIoctl) -> Result<i32> {

@@ -14,12 +14,13 @@ use spin::Once;
 use crate::{
     events::IoEvents,
     fs::{
-        file::{PerOpenFileOps, StatusFlags},
+        file::{MappableObject, PerOpenFileOps, StatusFlags},
         vfs::inode::FileOps,
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
     util::random,
+    vm::vmar::FileMmapRequest,
 };
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -202,7 +203,10 @@ impl MemFile {
 
 impl Pollable for MemFile {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
-        let events = IoEvents::IN | IoEvents::OUT;
+        let mut events = IoEvents::IN | IoEvents::RDNORM;
+        if !matches!(self, MemFile::Random) {
+            events |= IoEvents::OUT | IoEvents::WRNORM;
+        }
         events & mask
     }
 }
@@ -248,6 +252,13 @@ impl FileOps for MemFile {
 }
 
 impl PerOpenFileOps for MemFile {
+    fn mappable(&self, _: FileMmapRequest) -> Result<MappableObject<'_>> {
+        match self {
+            MemFile::Zero => Ok(MappableObject::Zero),
+            _ => Err(Error::new(Errno::ENODEV)),
+        }
+    }
+
     fn check_seekable(&self) -> Result<()> {
         Ok(())
     }

@@ -789,6 +789,9 @@ impl DirDentry<'_> {
             ),
         };
 
+        if self.has_sticky_bit()? {
+            self.check_sticky_bit_permission(child_dentry.inode())?;
+        }
         remove_child_fn(dir_inode.as_ref(), &child_dentry)?;
         child_dentry.mark_unlinked();
         if cached_child.is_some() {

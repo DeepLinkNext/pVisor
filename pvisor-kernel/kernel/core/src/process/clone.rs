@@ -13,7 +13,7 @@ use ostd::{
 use super::{
     Credentials, Pid, Process, pid_table,
     posix_thread::{AsPosixThread, PosixThreadBuilder},
-    rlimit::ResourceLimits,
+    rlimit::{ResourceLimits, TaskCharge},
     signal::{constants::SIGCHLD, sig_disposition::SigDispositions, sig_num::SigNum},
 };
 use crate::{
@@ -298,70 +298,59 @@ pub(crate) fn clone_child(
 ) -> Result<Tid> {
     clone_args.check(ctx)?;
 
-    if clone_args.flags.contains(CloneFlags::CLONE_THREAD) {
-        let child_task = clone_child_task(ctx, parent_context, clone_args)?;
-        let child_thread = child_task.as_thread().unwrap();
-        child_thread.run();
+    enum Child {
+        Thread(Arc<Task>),
+        Process(Arc<Process>),
+    }
 
-        let child_tid = child_thread.as_posix_thread().unwrap().tid();
-        Ok(child_tid)
-    } else {
-        // Hold the read lock before charge to ensure the cgroup of current process
-        // won't change during the charge and the subsequent move operation.
-        let cgroup_read_guard = CgroupMembership::read_lock();
+    let uid_charge = TaskCharge::reserve(ctx)?;
+    let child = {
+        // Keep the charged hierarchy stable through publication, never across vfork's wait.
+        let membership = CgroupMembership::read_lock();
+        let parent_cgroup = ctx.process.cgroup().get().map(|group| group.clone());
+        let pids_charge = parent_cgroup
+            .as_ref()
+            .map(|group| group.controller().pre_charge_pids(&membership))
+            .transpose()
+            .map_err(|_| Error::new(Errno::EAGAIN))?;
 
-        // Pre-charge the pids sub-controller before creating the child process.
-        // This enforces `pids.max` at fork time per cgroupv2 semantics.
-        // The charge must happen before process creation so that on failure
-        // we can return EAGAIN without leaving an orphaned process.
-        let parent_cgroup = ctx.process.cgroup().get().map(|cgroup| cgroup.clone());
-        let pids_charge = if let Some(ref cgroup) = parent_cgroup {
-            let pids_charge = cgroup
-                .controller()
-                .pre_charge_pids(&cgroup_read_guard)
-                .map_err(|_| {
-                    Error::with_message(Errno::EAGAIN, "the pids sub-controller limit is reached")
-                })?;
-            Some(pids_charge)
+        if clone_args.flags.contains(CloneFlags::CLONE_THREAD) {
+            let task = clone_child_task(ctx, parent_context, clone_args)?;
+            if let Some(charge) = pids_charge {
+                charge.apply();
+            }
+            Child::Thread(task)
         } else {
-            None
-        };
-
-        let child_process = clone_child_process(ctx, parent_context, clone_args)?;
-
-        // Use the same cgroup snapshot that was charged above to avoid
-        // a mismatch if the parent migrates concurrently.
-        if let Some(ref cgroup) = parent_cgroup {
-            cgroup_read_guard.move_forked_process_to_node(
-                child_process.clone(),
-                cgroup,
-                pids_charge.unwrap(),
-            );
-        } else {
-            drop(pids_charge);
+            let process = clone_child_process(ctx, parent_context, clone_args)?;
+            if let Some((charge, group)) = pids_charge.zip(parent_cgroup.as_ref()) {
+                membership.move_forked_process_to_node(process.clone(), group, charge);
+            }
+            Child::Process(process)
         }
-        drop(cgroup_read_guard);
+    };
+    uid_charge.publish();
+    PROCESS_CREATION_COUNTER
+        .get()
+        .unwrap()
+        .add_on_cpu(CpuId::current_racy(), 1);
 
-        if clone_args.flags.contains(CloneFlags::CLONE_VFORK) {
-            child_process.status().set_vfork_child(true);
+    match child {
+        Child::Thread(task) => {
+            let tid = task.as_posix_thread().unwrap().tid();
+            task.as_thread().unwrap().run();
+            Ok(tid)
         }
-
-        child_process.run();
-
-        PROCESS_CREATION_COUNTER
-            .get()
-            .unwrap()
-            // Race conditions are fine as we don't really care which CPU creates a process.
-            .add_on_cpu(CpuId::current_racy(), 1);
-
-        if child_process.status().is_vfork_child() {
-            let cond = || (!child_process.status().is_vfork_child()).then_some(());
-            let current = ctx.process.as_ref();
-            current.children_wait_queue().wait_until(cond);
+        Child::Process(child) => {
+            if clone_args.flags.contains(CloneFlags::CLONE_VFORK) {
+                child.status().set_vfork_child(true);
+            }
+            child.run();
+            if child.status().is_vfork_child() {
+                let cond = || (!child.status().is_vfork_child()).then_some(());
+                ctx.process.children_wait_queue().wait_until(cond);
+            }
+            Ok(child.pid())
         }
-
-        let child_pid = child_process.pid();
-        Ok(child_pid)
     }
 }
 
@@ -616,8 +605,8 @@ fn clone_child_process(
         )?
     };
 
-    clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
     let pidfd = reserve_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
+    clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
 
     if let Some(sig) = clone_args.exit_signal {
         child.set_exit_signal(sig);
@@ -776,7 +765,7 @@ fn reserve_pidfd(
         Arc::new(PidFile::new(child.clone(), false)),
         FdFlags::CLOEXEC,
     );
-    let reserved = FdReservation::new(ctx.thread_local.borrow_file_table().unwrap());
+    let reserved = FdReservation::for_context(ctx)?;
     let [fd] = reserved.fds();
     ctx.user_space()
         .write_val(pidfd_addr, &RawFileDesc::from(fd))?;

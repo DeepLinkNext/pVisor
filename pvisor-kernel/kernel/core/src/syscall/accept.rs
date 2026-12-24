@@ -4,7 +4,7 @@ use super::SyscallReturn;
 use crate::{
     fs::file::{
         CreationFlags, StatusFlags,
-        file_table::{FdFlags, RawFileDesc, get_file_fast},
+        file_table::{FdFlags, FdReservation, FileTableEntry, RawFileDesc, get_file_fast},
     },
     prelude::*,
     util::net::write_socket_addr_to_user,
@@ -46,9 +46,12 @@ fn do_accept(
     flags: Flags,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, sockfd.try_into()?);
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, sockfd.try_into()?).into_owned()
+    };
     let socket = file.as_socket_or_err()?;
+    let reserved = FdReservation::for_context(ctx)?;
 
     let is_nonblocking = flags.contains(Flags::SOCK_NONBLOCK);
 
@@ -72,10 +75,8 @@ fn do_accept(
         write_socket_addr_to_user(&socket_addr, sockaddr_ptr, addrlen_ptr)?;
     }
 
-    let fd = {
-        let mut file_table_locked = file_table.unwrap().write();
-        file_table_locked.insert(connected_socket, fd_flags)
-    };
+    let [fd] = reserved.fds();
+    reserved.install([FileTableEntry::new(connected_socket, fd_flags)]);
 
     Ok(SyscallReturn::Return(fd.into()))
 }

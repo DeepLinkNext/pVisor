@@ -13,7 +13,7 @@ use crate::{
         vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockType},
     },
     prelude::*,
-    process::{Pid, ResourceType, pid_table},
+    process::{Pid, pid_table},
 };
 
 pub(super) fn sys_fcntl(
@@ -57,18 +57,14 @@ fn handle_dupfd(fd: FileDesc, arg: u64, flags: FdFlags, ctx: &Context) -> Result
         .try_into()
         .map_err(|_| Error::with_message(Errno::EINVAL, "invalid fd"))?;
 
-    let limit = ctx
-        .process
-        .resource_limits()
-        .get_rlimit(ResourceType::RLIMIT_NOFILE)
-        .get_cur();
+    let limit = ctx.process.nofile_limit();
     let file_table = ctx.thread_local.borrow_file_table();
     let mut table = file_table.unwrap().write();
-    if u64::from(ceil_fd) >= limit {
+    if usize::from(ceil_fd) >= limit {
         table.get_file(fd)?;
         return_errno!(Errno::EINVAL);
     }
-    let new_fd = table.dup_ceil(fd, ceil_fd, flags, limit as usize)?;
+    let new_fd = table.dup_ceil(fd, ceil_fd, flags, limit)?;
     Ok(SyscallReturn::Return(new_fd.into()))
 }
 

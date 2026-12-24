@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -82,7 +83,34 @@ static void check_error(void *args, void *vars, int expected_errno) {
     assert(errno == expected_errno);
 }
 
+static void check_total_budget(void) {
+    struct rlimit saved;
+    assert(getrlimit(RLIMIT_STACK, &saved) == 0);
+    struct rlimit small = {.rlim_cur = 512 * 1024, .rlim_max = saved.rlim_max};
+    assert(setrlimit(RLIMIT_STACK, &small) == 0);
+    char *chunk = malloc(65536);
+    assert(chunk);
+    memset(chunk, 'a', 65535);
+    chunk[65535] = '\0';
+    char *args[] = {"empty-env", chunk, NULL};
+    char *vars[] = {chunk, NULL};
+    check_exec(args, NULL, 0);
+    check_error(args, vars, E2BIG);
+    // The strings alone fit, but the pointer array does not.
+    char **many = calloc(16385, sizeof(*many));
+    assert(many);
+    for (int i = 0; i < 16384; ++i)
+        many[i] = "";
+    many[0] = "unexpected-exec";
+    check_error(many, NULL, E2BIG);
+    free(many);
+    free(chunk);
+    assert(setrlimit(RLIMIT_STACK, &saved) == 0);
+}
+
 int main(int argc, char **argv, char **envp) {
+    if (argc > 0 && strcmp(argv[0], "unexpected-exec") == 0)
+        return 1;
     const char *execfn = (const char *)getauxval(AT_EXECFN);
     assert(execfn && *execfn);
     const char *expected = getenv("EXPECTED_EXECFN");
@@ -108,6 +136,7 @@ int main(int argc, char **argv, char **envp) {
     }
 
     check_execfn();
+    check_total_budget();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     size_t width = sizeof(char *);
     char *base = mmap(NULL, 6 * page, PROT_READ | PROT_WRITE,

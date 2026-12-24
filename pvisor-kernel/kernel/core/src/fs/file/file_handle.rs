@@ -375,6 +375,8 @@ impl StatusFlagsUpdate {
 
 /// An object that may be memory mapped into the user address space.
 pub enum MappableObject<'a> {
+    /// Fresh zero-filled memory, independent of the device's file offset.
+    Zero,
     /// A VMO (i.e., page cache).
     Vmo(Arc<Vmo>),
     /// The read-only, fixed-EOF backing of this open description, not the namespace inode.

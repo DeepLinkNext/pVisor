@@ -19,9 +19,13 @@ use crate::{
     },
     prelude::*,
     process::collect_process_creation_count,
-    sched::nr_queued_and_running,
+    sched::nr_runnable,
     thread::collect_context_switch_count,
-    time::{START_TIME, SystemTime, cpu_time_stats::CpuTimeStatsManager},
+    time::{
+        START_TIME, SystemTime,
+        cpu_time_stats::{CpuTimeStats, CpuTimeStatsManager},
+        user_ticks,
+    },
 };
 
 /// Represents the inode at `/proc/stat`.
@@ -32,48 +36,34 @@ impl StatFileOps {
         // Reference:
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/stat.c#L213>
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/generic.c#L549-L550>
-        ProcFile::new(Self, parent, mkmod!(a+r))
+        ProcFile::new(Self, parent, mkmod!(a + r))
+    }
+
+    fn print_cpu_times(printer: &mut VmPrinter, stats: CpuTimeStats) -> Result<()> {
+        writeln!(
+            printer,
+            " {} {} {} {} {} {} {} {} {} {}",
+            user_ticks(stats.user.as_duration()),
+            user_ticks(stats.nice.as_duration()),
+            user_ticks(stats.system.as_duration()),
+            user_ticks(stats.idle.as_duration()),
+            user_ticks(stats.iowait.as_duration()),
+            user_ticks(stats.irq.as_duration()),
+            user_ticks(stats.softirq.as_duration()),
+            user_ticks(stats.steal.as_duration()),
+            user_ticks(stats.guest.as_duration()),
+            user_ticks(stats.guest_nice.as_duration())
+        )?;
+        Ok(())
     }
 
     fn print_stats(printer: &mut VmPrinter) -> Result<()> {
         let stats_manager = CpuTimeStatsManager::singleton();
-
-        // Global CPU statistics:
-        // cpu <user> <nice> <system> <idle> <iowait> <irq> <softirq> <steal> <guest> <guest_nice>
-        let global_stats = stats_manager.collect_stats_on_all_cpus();
-        writeln!(
-            printer,
-            "cpu {} {} {} {} {} {} {} {} {} {}",
-            global_stats.user.as_u64(),
-            global_stats.nice.as_u64(),
-            global_stats.system.as_u64(),
-            global_stats.idle.as_u64(),
-            global_stats.iowait.as_u64(),
-            global_stats.irq.as_u64(),
-            global_stats.softirq.as_u64(),
-            global_stats.steal.as_u64(),
-            global_stats.guest.as_u64(),
-            global_stats.guest_nice.as_u64()
-        )?;
-
-        // Per-CPU statistics:
+        write!(printer, "cpu")?;
+        Self::print_cpu_times(printer, stats_manager.collect_stats_on_all_cpus())?;
         for cpu_id in ostd::cpu::all_cpus() {
-            let cpu_stats = stats_manager.collect_stats_on_cpu(cpu_id);
-            writeln!(
-                printer,
-                "cpu{} {} {} {} {} {} {} {} {} {} {}",
-                cpu_id.as_usize(),
-                cpu_stats.user.as_u64(),
-                cpu_stats.nice.as_u64(),
-                cpu_stats.system.as_u64(),
-                cpu_stats.idle.as_u64(),
-                cpu_stats.iowait.as_u64(),
-                cpu_stats.irq.as_u64(),
-                cpu_stats.softirq.as_u64(),
-                cpu_stats.steal.as_u64(),
-                cpu_stats.guest.as_u64(),
-                cpu_stats.guest_nice.as_u64()
-            )?;
+            write!(printer, "cpu{}", cpu_id.as_usize())?;
+            Self::print_cpu_times(printer, stats_manager.collect_stats_on_cpu(cpu_id))?;
         }
 
         // IRQ statistics: the total count followed by per-IRQ counts
@@ -110,8 +100,7 @@ impl StatFileOps {
         writeln!(printer, "processes {}", collect_process_creation_count())?;
 
         // Running and blocked processes
-        let (_, running_count) = nr_queued_and_running();
-        writeln!(printer, "procs_running {}", running_count)?;
+        writeln!(printer, "procs_running {}", nr_runnable())?;
 
         // TODO: Blocked processes
         writeln!(printer, "procs_blocked {}", 0)?;
@@ -141,7 +130,12 @@ impl StatFileOps {
 
         for cpu in ostd::cpu::all_cpus() {
             if let Some(writes) = ostd::timer::tsc_deadline_writes(cpu) {
-                writeln!(printer, "pvisor_tsc_deadline_writes {} {}", cpu.as_usize(), writes)?;
+                writeln!(
+                    printer,
+                    "pvisor_tsc_deadline_writes {} {}",
+                    cpu.as_usize(),
+                    writes
+                )?;
             }
         }
         Ok(())

@@ -31,7 +31,7 @@ pub(super) fn sys_timerfd_create(
         } else {
             FdFlags::empty()
         };
-        file_table_locked.insert(Arc::new(timerfd_file), fd_flags)
+        file_table_locked.insert(Arc::new(timerfd_file), fd_flags, ctx.process.nofile_limit())?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

@@ -30,6 +30,16 @@ const NSEC_PER_USEC: i64 = 1_000;
 const USEC_PER_SEC: i64 = 1_000_000;
 pub(crate) const NSEC_PER_SEC: i64 = 1_000_000_000;
 
+/// Linux clock ticks per second exposed by AT_CLKTCK, times(2) and procfs.
+pub(crate) const USER_HZ: u64 = 100;
+
+pub(crate) fn user_ticks(time: Duration) -> u64 {
+    const NS_PER_TICK: u64 = NSEC_PER_SEC as u64 / USER_HZ;
+    time.as_secs()
+        .saturating_mul(USER_HZ)
+        .saturating_add(u64::from(time.subsec_nanos()) / NS_PER_TICK)
+}
+
 pub(super) fn init() {
     system_time::init();
     clocks::init();

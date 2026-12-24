@@ -168,6 +168,12 @@ impl PageCache {
         Ok(Self(VmoOptions::new_anon(size).alloc()?))
     }
 
+    pub(crate) fn new_ram_file(free: Option<Arc<core::sync::atomic::AtomicUsize>>) -> Result<Self> {
+        let mut cache = Self::new_anon(0)?;
+        Arc::get_mut(&mut cache.0).unwrap().file_pages = Some(Box::new(vmo::FilePages::new(free)));
+        Ok(cache)
+    }
+
     /// Returns the wrapped [`Vmo`].
     pub(crate) fn as_vmo(&self) -> &Arc<Vmo> {
         &self.0
@@ -239,6 +245,10 @@ impl PageCache {
     /// assert_eq!(page_cache.size(), PAGE_SIZE);
     /// ```
     pub(crate) fn resize(&mut self, new_file_size: usize, old_file_size: usize) -> Result<()> {
+        if new_file_size <= old_file_size {
+            self.0
+                .discard_reservations(new_file_size.div_ceil(PAGE_SIZE)..usize::MAX);
+        }
         self.resize_impl(new_file_size, old_file_size, true)
     }
 
@@ -466,12 +476,20 @@ impl PageCache {
     pub(crate) fn punch_anonymous_hole(&self, range: Range<usize>) -> Result<()> {
         let start = range.start.align_up(PAGE_SIZE);
         let end = range.end.align_down(PAGE_SIZE);
+        let vmo = &self.0;
+        if start < end {
+            vmo.discard_reservations(start / PAGE_SIZE..end / PAGE_SIZE);
+        }
+        let range = range.start..range.end.min(vmo.size());
+        if range.is_empty() {
+            return Ok(());
+        }
+        let end = end.min(vmo.size());
         if start >= end {
             return self.fill_zeros(range);
         }
         self.fill_zeros(range.start..start)?;
         self.fill_zeros(end..range.end)?;
-        let vmo = &self.0;
         let mappings = vmo.rmap.lock();
         let pages = vmo.pages.lock();
         vmo.decommit_anon_pages(mappings, pages, start..end)

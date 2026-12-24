@@ -40,8 +40,10 @@ use crate::{
     },
 };
 
+mod file_pages;
 mod options;
 
+pub(super) use file_pages::FilePages;
 pub(crate) use options::VmoOptions;
 
 /// Page-indexed memory object used by the page cache and mapping code.
@@ -119,6 +121,7 @@ pub(crate) use options::VmoOptions;
 /// handed off. Anonymous VMOs stay `UpToDate` in steady state once a page is
 /// committed.
 pub struct Vmo {
+    pub(super) file_pages: Option<Box<FilePages>>,
     /// The backend that provides disk I/O operations, if any.
     /// A weak reference avoids retaining an inode that owns this VMO.
     pub(super) backend: Option<Weak<dyn PageCacheBackend>>,
@@ -324,7 +327,10 @@ impl Vmo {
             return Ok(page.clone());
         }
 
-        let new_page = CachePage::alloc_zero()?;
+        let new_page = match &self.file_pages {
+            Some(file) => file.commit(page_idx)?,
+            None => CachePage::alloc_zero()?,
+        };
         cursor.store(new_page.clone());
         Ok(new_page)
     }
@@ -640,14 +646,18 @@ impl Vmo {
         // We remove pages before unmapping them in the page table. So a concurrent page fault will
         // synchronize via the page table lock. Either the mapped item will be unmapped below or the
         // page fault handler will commit the page and be blocked on the reverse-mapping lock.
+        let mut removed = 0;
         loop {
-            cursor.remove();
+            removed += usize::from(cursor.remove().is_some());
             let page_idx = cursor.next_present();
             if page_idx.is_none_or(|idx| idx >= page_idx_range.end as u64) {
                 break;
             }
         }
 
+        if let Some(file) = &self.file_pages {
+            file.release(removed);
+        }
         drop(locked_pages);
 
         locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);

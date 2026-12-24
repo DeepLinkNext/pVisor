@@ -87,8 +87,10 @@ cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
 `dup` and `F_DUPFD` reuse the lowest available slot in their allowed range.
 Closing the highest descriptor or rolling back a reservation trims trailing
 holes; large tables shrink opportunistically below one-quarter occupancy
-of the allocated span. `tests/fd_publication.c` checks sparse duplication,
-descriptor limits and failed publication.
+of the allocated span. `tests/fd_publication.c` needs writable `/tmp` and
+checks sparse duplication, `EMFILE` rollback for descriptor pairs, failed
+opens without creation or truncation, and partial `SCM_RIGHTS` delivery
+with and without `MSG_CMSG_CLOEXEC`.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
 warning. Unknown syscall numbers also return `ENOSYS`, with a warning.
@@ -894,6 +896,12 @@ with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
 Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
 with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
 
+Build `tests/device_permissions.c` with `cc -static -pthread -O2 -Wall -Wextra -Werror`.
+Run as `/probe` in a fresh VM as guest root with `/tmp` available for temporary
+mounts. It checks tmpfs and devpts mount options, then drops privileges to
+check shared memory, sticky-directory deletion, PTY ownership and timed reads.
+Expect `DEVICE_PERMISSIONS_OK` and exit status 0.
+
 Build `tests/syscall_edges.c` the same way. Run in a loopback-only guest
 with a writable `/tmp` and up to 64 CPUs. It checks descriptor and path
 validation for unchanged ownership, signed `FIONREAD` counts across duplicated
@@ -913,7 +921,8 @@ partial last page at EOF); other backing types can ignore the hint.
 `/proc/meminfo` reports `Buffers` and `Cached` as zero rather than estimating
 reclaimable memory from the total allocated page count.
 
-`tests/exec_vectors.c` checks argument and environment boundaries and the
+`tests/exec_vectors.c` checks the shared `RLIMIT_STACK`-derived argument
+and environment budget, individual string and vector boundaries, and the
 ELF `AT_EXECFN` string. It retains the original invocation path across
 shebang handling, independent of `argv[0]`. Descriptor-relative `execveat`
 uses `/dev/fd/N` with the relative path appended when nonempty. Compile with
@@ -1537,6 +1546,23 @@ The exit codes and per-VM logs follow the syscall differential test above.
 For fixed assertions, build `tests/syscall_edges.c` with the same compiler
 options and run as `/probe` without arguments. Expect `SYSCALL_EDGES_OK`
 and exit status 0 on both kernels.
+
+Run `tests/special_files.c` the same way with procfs, sysfs and devtmpfs
+mounted. Expect `SPECIAL_FILES_OK` and exit status 0. It checks signalfd
+mask updates through a duplicate descriptor, numeric
+procfs names, task links, network aliases, UUID reads, sysfs attributes,
+memory device readiness and `/dev/zero` mappings across fork.
+
+Run `tests/proc_accounting.c` the same way. Expect `PROC_ACCOUNTING_OK`
+and exit status 0. It compares procfs with `times()`, `AT_CLKTCK` and
+`/proc/uptime`, and checks `VmSize` against the byte count in `stat`.
+
+Build `tests/resource_limits.c` with `cc -static -pthread -O2 -Wall -Wextra -Werror`.
+Run `/probe` as root in a fresh guest with writable `/tmp`, `/dev/shm`
+and a writable cgroup v2 hierarchy. It changes the guest's subtree controls.
+Expect `RESOURCE_LIMITS_OK` and exit status 0. The probe checks UID and
+cgroup task limits, migration, zombie accounting, scheduler statistics,
+tmpfs reservations, sparse blocks and recovery after `ENOSPC`.
 
 Run `tests/credentials_edges.c` and `tests/wal_attributes.c` the same way
 in separate fresh VM pairs. Expect `CREDENTIALS_OK` and `WAL_ATTRIBUTES_OK`

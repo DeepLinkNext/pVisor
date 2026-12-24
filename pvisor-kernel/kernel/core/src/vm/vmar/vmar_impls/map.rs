@@ -10,7 +10,11 @@ use crate::{
         ramfs::memfd::MemfdInode,
     },
     prelude::*,
-    vm::{page_cache::Vmo, perms::VmPerms, vmar::MapHandle},
+    vm::{
+        page_cache::{Vmo, VmoOptions},
+        perms::VmPerms,
+        vmar::MapHandle,
+    },
 };
 
 impl Vmar {
@@ -251,8 +255,21 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
     /// All options will be checked at this point.
     ///
     /// On success, the virtual address of the new mapping is returned.
-    pub(crate) fn build(self) -> Result<Vaddr> {
+    pub(crate) fn build(mut self) -> Result<Vaddr> {
         self.check_options()?;
+        if matches!(self.mappable, Some(MappableObject::Zero)) {
+            self.file = None;
+            self.vmo_offset = 0;
+            self.handle_page_faults_around = false;
+        }
+        // Speculative faults on sparse RAM files would allocate and charge untouched holes.
+        if matches!(&self.mappable, Some(MappableObject::Vmo(vmo)) if vmo.is_ram_file()) {
+            self.handle_page_faults_around = false;
+        }
+        // Allocate once per shared mapping, before MAP_FIXED can remove existing pages.
+        if self.map_mode.is_shared() && matches!(self.mappable, None | Some(MappableObject::Zero)) {
+            self.mappable = Some(MappableObject::Vmo(VmoOptions::new(self.size).alloc()?));
+        }
         let Self {
             parent,
             mappable,
@@ -346,9 +363,11 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
                     false
                 };
 
-                let mapped_mem =
-                    MappedMemory::Vmo(MappedVmo::new(vmo, vmo_offset, is_writable_tracked)?);
-                (mapped_mem, None)
+                let mut mapped = MappedVmo::new(vmo, vmo_offset, is_writable_tracked)?;
+                if mapped.vmo().is_ram_file() {
+                    mapped.file_eof = Some(FileEof::Resizable);
+                }
+                (MappedMemory::Vmo(mapped), None)
             }
             Some(MappableObject::ImmutableFile(vmo)) => {
                 if map_mode.is_shared() {
@@ -381,7 +400,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
                 // be corrected in `VmMapping::populate_device` below.
                 (MappedMemory::Anonymous, Some(mappable))
             }
-            None => (MappedMemory::Anonymous, None),
+            None | Some(MappableObject::Zero) => (MappedMemory::Anonymous, None),
         };
 
         // Build the mapping.

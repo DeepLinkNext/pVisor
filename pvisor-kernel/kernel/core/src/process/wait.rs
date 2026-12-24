@@ -283,6 +283,13 @@ fn cleanup_exited_tracee(
         ctx.process.children().lock().as_mut().unwrap(),
         ctx.process.reaped_children_stats(),
     );
+    release_leader(process);
+}
+
+// Fork takes the membership lock before the parent's children lock.
+fn release_leader(process: &Process) {
+    super::rlimit::release_task(process.main_thread().as_posix_thread().unwrap());
+    crate::fs::cgroupfs::CgroupMembership::write_lock().move_process_to_root(process);
 }
 
 /// Checks children for zombie or stopped/continued events.
@@ -322,6 +329,8 @@ fn try_wait_children(
                     children_mut,
                     ctx.process.reaped_children_stats(),
                 );
+                drop(children_lock);
+                release_leader(&child);
             }
             return WaitResult::Found(WaitStatus::Zombie(child));
         }

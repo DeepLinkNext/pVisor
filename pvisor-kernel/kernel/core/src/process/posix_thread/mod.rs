@@ -427,7 +427,9 @@ impl ContextPthreadAdminApi for Context<'_> {
         let cred = self.credentials_mut();
         let ids = || (cred.euid(), cred.egid(), cred.fsuid(), cred.fsgid());
         let before = ids();
+        let old_uid = cred.ruid();
         let result = update(&cred);
+        super::rlimit::change_task_uid(old_uid, cred.ruid());
         if ids() != before {
             self.user_space().vmar().process_vm().set_dumpable(false);
         }

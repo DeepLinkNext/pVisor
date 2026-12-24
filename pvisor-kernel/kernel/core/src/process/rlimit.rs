@@ -10,13 +10,79 @@ use super::process_vm::INIT_STACK_SIZE;
 use crate::{
     prelude::*,
     process::{
-        UserNamespace,
+        Uid, UserNamespace,
         credentials::capabilities::CapSet,
-        posix_thread::AsPosixThread,
+        posix_thread::{AsPosixThread, PosixThread},
         signal::{constants::SIGXFSZ, signals::kernel::KernelSignal},
     },
     security::lsm::hooks as lsm_hooks,
 };
+
+// Count real UIDs, including pending clones and unreaped leaders. UID 0 is exempt.
+static UID_TASKS: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+pub(super) struct TaskCharge(Uid);
+
+impl TaskCharge {
+    pub(super) fn reserve(ctx: &Context) -> Result<Self> {
+        let uid = ctx.posix_thread.credentials().ruid();
+        if !uid.is_root() {
+            let privileged = [CapSet::SYS_ADMIN, CapSet::SYS_RESOURCE]
+                .into_iter()
+                .any(|cap| {
+                    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                        UserNamespace::get_init_singleton(),
+                        ctx.posix_thread,
+                        cap,
+                    ))
+                    .is_ok()
+                });
+            let limit = ctx
+                .process
+                .resource_limits()
+                .get_rlimit(ResourceType::RLIMIT_NPROC);
+            let mut counts = UID_TASKS.lock();
+            let count = counts.entry(uid.into()).or_default();
+            if !privileged && *count as u64 >= limit.get_cur() {
+                return_errno!(Errno::EAGAIN);
+            }
+            *count += 1;
+        }
+        Ok(Self(uid))
+    }
+
+    pub(super) fn publish(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for TaskCharge {
+    fn drop(&mut self) {
+        change_task_uid(self.0, Uid::new_root());
+    }
+}
+
+pub(super) fn release_task(thread: &PosixThread) {
+    change_task_uid(thread.credentials().ruid(), Uid::new_root());
+}
+
+pub(super) fn change_task_uid(old: Uid, new: Uid) {
+    if old == new {
+        return;
+    }
+    let mut counts = UID_TASKS.lock();
+    if !old.is_root() {
+        let id = u32::from(old);
+        let count = counts.get_mut(&id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&id);
+        }
+    }
+    if !new.is_root() {
+        *counts.entry(new.into()).or_default() += 1;
+    }
+}
 
 /// A write crossing the soft limit is short. Only an operation starting
 /// at or beyond it fails and signals the calling thread.

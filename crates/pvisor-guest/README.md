@@ -121,6 +121,10 @@ Bootstrap failure retains the runtime's fail-closed behavior. The standard-descr
 test covers all closed/open combinations; the CLI's ignored minimal-rootfs KVM
 test also exercises the constructor and devtmpfs path through repeated cold boots.
 
+When devtmpfs provides `/dev/ptmx` as a symlink, PID 1 mounts devpts with
+`ptmxmode=0666` so unprivileged users can open the multiplexor. This option
+does not change the permissions of individual PTY slaves.
+
 After mounting devtmpfs and proc, initialization installs `/dev/fd` and the
 `/dev/stdin`, `/dev/stdout`, `/dev/stderr` aliases to `/proc/self/fd` and descriptors
 0/1/2. devtmpfs does not create these userspace links. Each alias resolves in the
