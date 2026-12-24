@@ -206,6 +206,8 @@ impl InitStream {
     pub(super) fn listen(
         self,
         backlog: usize,
+        family: IpAddressFamily,
+        can_reuse: bool,
         option: &RawTcpOption,
         observer: StreamObserver,
         pollee: &Pollee,
@@ -222,12 +224,15 @@ impl InitStream {
             ));
         }
 
-        let Some(bound_port) = self.bound_port else {
-            warn!("listen() without bind() is not implemented");
-            return Err((
-                Error::with_message(Errno::EINVAL, "listen() without bind() is not implemented"),
-                self,
-            ));
+        let bound_port = match self.bound_port {
+            Some(port) => port,
+            None => match bind_port(&family.unspecified_endpoint(), can_reuse) {
+                Ok(port) => port,
+                Err(err) if err.error() == Errno::EAGAIN => {
+                    return Err((Errno::EADDRINUSE.into(), self));
+                }
+                Err(err) => return Err((err, self)),
+            },
         };
 
         match ListenStream::new(bound_port, backlog, option, observer, pollee) {

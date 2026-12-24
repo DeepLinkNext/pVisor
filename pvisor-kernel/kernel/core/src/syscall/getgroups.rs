@@ -30,10 +30,9 @@ pub(super) fn sys_getgroups(
         );
     }
 
-    let user_space = ctx.user_space();
-    for (idx, gid) in groups.iter().enumerate() {
-        let addr = group_list_addr + idx * size_of_val(gid);
-        user_space.write_val(addr, gid)?;
+    if !groups.is_empty() {
+        ctx.user_space()
+            .write_bytes(group_list_addr, groups.as_ref().as_bytes())?;
     }
 
     Ok(SyscallReturn::Return(groups.len() as _))

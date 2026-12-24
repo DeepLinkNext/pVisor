@@ -117,6 +117,10 @@ impl FileOps for WalInode {
 }
 
 impl Inode for WalInode {
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.pages()?.lock().seek_extent(offset, eof, data)
+    }
+
     fn size(&self) -> usize {
         self.metadata().unwrap().size
     }
@@ -133,24 +137,16 @@ impl Inode for WalInode {
     fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage
-            .lock()
-            .get_dir_xattr(self.ino(), name.full_name(), out)
+        stage.lock().get_xattr(self.ino(), name.full_name(), out)
     }
     fn list_xattr(
         &self,
-        name: crate::fs::vfs::xattr::XattrNamespace,
+        _namespace: crate::fs::vfs::xattr::XattrNamespace,
         out: &mut VmWriter,
     ) -> Result<usize> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage.lock().list_dir_xattr(self.ino(), name, out)
+        stage.lock().list_xattr(self.ino(), out)
     }
     fn set_xattr(
         &self,
@@ -161,20 +157,14 @@ impl Inode for WalInode {
     ) -> Result<()> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
         stage
             .lock()
-            .set_dir_xattr(self.ino(), name.full_name(), Some(input), flags)
+            .set_xattr(self.ino(), name.full_name(), Some(input), flags)
     }
     fn remove_xattr(&self, _: &Dentry, name: XattrName) -> Result<()> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage.lock().set_dir_xattr(
+        stage.lock().set_xattr(
             self.ino(),
             name.full_name(),
             None,

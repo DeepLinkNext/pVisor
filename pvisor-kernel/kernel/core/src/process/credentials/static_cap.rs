@@ -2,7 +2,6 @@
 
 use aster_rights::{Dup, Read, TRights, Write};
 use aster_rights_proc::require;
-use ostd::sync::{PreemptDisabled, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{
     Credentials, ExecCred, FileCapabilities, Gid, SecureBits, Uid, capabilities::CapSet,
@@ -210,20 +209,26 @@ impl<R: TRights> Credentials<R> {
 
     // *********** Supplementary Groups methods **********
 
-    /// Acquires the read lock of supplementary group IDs.
+    /// Returns a sorted snapshot of the supplementary group IDs.
     ///
     /// This method requires the `Read` right.
     #[require(R > Read)]
-    pub(crate) fn groups(&self) -> RwLockReadGuard<'_, BTreeSet<Gid>, PreemptDisabled> {
+    pub(crate) fn groups(&self) -> Arc<[Gid]> {
         self.0.groups()
     }
 
-    /// Acquires the write lock of supplementary group IDs.
+    /// Checks filesystem group membership, including supplementary groups.
+    #[require(R > Read)]
+    pub(crate) fn in_group(&self, gid: Gid) -> bool {
+        self.0.in_group(gid)
+    }
+
+    /// Sorts and replaces the supplementary group IDs.
     ///
     /// This method requires the `Write` right.
     #[require(R > Write)]
-    pub(crate) fn groups_mut(&self) -> RwLockWriteGuard<'_, BTreeSet<Gid>, PreemptDisabled> {
-        self.0.groups_mut()
+    pub(crate) fn set_groups(&self, groups: Vec<Gid>) {
+        self.0.set_groups(groups)
     }
 
     // *********** Linux Capabilities methods **********

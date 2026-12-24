@@ -430,7 +430,8 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 connections or provide real queue and timer statistics.
 
 In a loopback-only guest (`--network none`), IPv4 TCP and UDP sockets can
-bind `0.0.0.0`. TCP listeners and unconnected UDP sockets report the wildcard
+bind `0.0.0.0`. Calling `listen` on an unbound TCP socket reserves a wildcard
+ephemeral port. TCP listeners and unconnected UDP sockets report the wildcard
 address; accepted streams report the destination address. Port reservations
 and listener tables are per interface. IPv4 wildcard binds with multiple
 interfaces return `EADDRNOTAVAIL`. IPv6 UDP wildcard binds are unsupported. IPv6
@@ -526,6 +527,12 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 ```
 
 ### Filesystem transport
+
+Each VirtioFS instance holds its anonymous device ID until the filesystem
+is dropped. This keeps WAL upper files distinct from lower files even when
+their published inode numbers overlap. Compile `tests/virtiofs_device_ids.c`
+with `cc -static -O2 -Wall -Wextra -Werror` and pass two independent virtio-fs
+volume roots, not two paths on the same filesystem. Expect `VIRTIOFS_DEVICE_IDS_OK`.
 
 The immutable Image Pack index accounts regular files in 4 KiB units and
 reports zero data sectors for directories and inline symlinks, matching the
@@ -877,12 +884,21 @@ It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU us
 
 ## Tests and hardware acceptance
 
-`openat2` supports `resolve=0` and `RESOLVE_BENEATH`. Other resolution flags
-return `EINVAL`, never an unrestricted lookup. Scoped walks reject absolute
+`openat2` accepts `resolve=0`, `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS` and
+their combination. Other resolution flags return `EINVAL`. With
+`RESOLVE_NO_SYMLINKS`, following any link returns `ELOOP`. A final link can
+still be opened with `O_PATH | O_NOFOLLOW` without a trailing slash.
+`RESOLVE_BENEATH` rejects absolute
 paths, absolute link targets, magic links and `..` above the starting directory
 with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
 Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
 with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
+
+Build `tests/syscall_edges.c` the same way. Run in a loopback-only guest
+with a writable `/tmp` and up to 64 CPUs. It checks descriptor and path
+validation for unchanged ownership, signed `FIONREAD` counts across duplicated
+descriptors, invalid unmount flags, affinity mask sizes, socket error codes
+and a TCP exchange after implicit binding. Expect `SYSCALL_EDGES_OK`.
 
 Build `tests/udp_wildcard.c` the same way and run with `--network none`.
 It checks conflicting UDP binds in both orders, local request/reply and
@@ -1128,7 +1144,16 @@ A read DMA timeout still stalls the generation. SIGKILL interrupts the
 wait without freeing queue-owned buffers. An outstanding release hint blocks
 further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 9 adds named pipes to the root upper. The guest owns the pipe and
+WAL ABI 10 adds regular-file user attributes (opcode 22) and accepts
+no-follow timestamp updates on symbolic links. The host and guest must
+use the same ABI. Names in `user.pvisor.*`, `user.overlay.*`,
+`user.fuseoverlayfs.*` and `user.containers.override_stat` are reserved.
+Each value fits one frame with a 255-byte name. Values above 16,129 bytes
+return `E2BIG`. The journal records changes to writable regular objects.
+Removing the last link leaves open handles with private attributes until
+the inode is released. Directory overlay markers keep their existing limits.
+
+WAL ABI 9 added named pipes to the root upper. The guest owns the pipe and
 its data; only the FIFO inode and permissions are journaled. Modes are limited
 to `0777` and hard links to FIFOs are unsupported. Compile `tests/fifo.c` with
 `cc -static -O2 -Wall -Wextra -Werror` and run with `PVISOR_REQUIRE_ROOT_WAL=1`
@@ -1430,6 +1455,122 @@ symlink following, and permission denial after a mode change. Ordinary buffered
 regular-file opens use the terminal lookup's observation for the access check;
 truncation and direct I/O still use the ordinary permission lookup.
 These are correctness checks, not timing gates.
+
+### ARM64 syscall differential test
+
+Run on Apple Silicon with HVF, Zig and Python 3.10+. Build both kernels from the
+same checkout. Use a new output directory per run.
+
+```sh
+export PVISOR_KRUNFW_PATH="$(mise run fw -- build -j4)"
+export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$(mise run kernel -- build --architecture aarch64 -j4)"
+mise exec -- cargo build --locked -p pvisor-vm --features init-blob --example vm_api_case
+work=$(mktemp -d)
+cp target/debug/examples/vm_api_case "$work/runner"
+codesign --force --sign - --entitlements crates/pvisor/macos-hypervisor.entitlements "$work/runner"
+zig cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror \
+  pvisor-kernel/tests/syscall_chaos.c -o "$work/chaos"
+python3 pvisor-kernel/tests/syscall_chaos.py --runner "$work/runner" --probe "$work/chaos" \
+  --seed 291 --rounds 12 --recheck --output "$work/results"
+```
+
+The runner uses the 318 named syscall numbers in Linux FW 6.12's arm64
+`unistd_64.h`. Each round shuffles the calls and boots two fresh 1-vCPU,
+256 MiB VMs with staged roots, Linux guest writeback and RNGK root WAL.
+Each case runs in a separate child with a private working directory.
+The first three rounds select modes 0, 1 and 2 in order. Additional rounds
+randomize the mode. The mode chooses a syscall-specific scenario, and the
+nonce perturbs inputs such as lengths, file offsets, descriptor reuse,
+socket binding and page residency. Some calls only test one safe request or
+error path. Signal return uses a real handler. Run this payload only inside
+the disposable test VM.
+
+`results.csv` records the seed, round, number, name, RNGK dispatch membership,
+mode, nonce and both observations. Each observation is `return/state` with
+negative Linux errno on failure. The probe normalizes variable IDs and
+addresses, records exit status for successful exec and exit, and checks
+selected effects such as read bytes, file content and residency. State is
+zero when unused. A match only covers the tested observations. Both sides
+returning `ENOSYS` is reported separately. A one-sided `ENOSYS` may be an
+intentional fallback, as for RNGK `rseq`.
+
+Use `--only listen fchown` with the same seed and round count to retain their
+original inputs. `--recheck` repeats the first difference per number in a
+fresh VM pair and records both observations in `isolated.csv`. A completed
+run exits 1 for any difference and 0 for agreement. VM errors, timeouts
+and missing or malformed records abort the comparison. Check the per-VM
+`.out` and `.err` files for partial runs.
+
+To check argument scanning independently, compile `tests/exec_argv_scan.c`
+with the same Zig command. Run it as `/probe 172:0:22072` in each VM. Expect
+`172:0:22072` and exit status 0. This exercises musl `sscanf` on the final
+argument before any syscall scenario runs.
+
+### Stateful syscall comparisons
+
+Reuse the signed ARM64 runner above. Run the probe inside disposable VMs only.
+
+```sh
+zig cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror \
+  pvisor-kernel/tests/syscall_sequences.c -o "$work/sequences"
+python3 pvisor-kernel/tests/syscall_sequences.py --runner "$work/runner" \
+  --probe "$work/sequences" --seed 291 --rounds 12 --recheck --output "$work/traces"
+```
+
+The first four file sequences cover fixed operation orders. Later rounds mix
+reads, writes, seeks, descriptor flags and truncation with link, rename and
+unlink. The same sequence runs on the staged root under `/tmp` and on
+`/dev/shm`. Each step records shared and independent offsets, append and
+close-on-exec flags, link count, size, read bytes and file contents.
+Other scenarios exercise attributes, timestamps, memory mappings, process
+state, Unix sockets, pipes, epoll with eventfd, and memfd seals.
+
+Use `--only root.file shm.file stream dgram seqpacket listener` to filter
+without changing the inputs. Each `results.csv` row compares one step.
+The numeric columns hold return values, negative errno or a named predicate
+such as `lstat.link_changed`. The state columns hold additional output.
+One failure can affect many later rows. Start with the first differing
+step for each token. `--recheck` replays the first failing token per scenario
+in fresh VMs and checks both complete traces against the original run.
+The exit codes and per-VM logs follow the syscall differential test above.
+
+For fixed assertions, build `tests/syscall_edges.c` with the same compiler
+options and run as `/probe` without arguments. Expect `SYSCALL_EDGES_OK`
+and exit status 0 on both kernels.
+
+Run `tests/credentials_edges.c` and `tests/wal_attributes.c` the same way
+in separate fresh VM pairs. Expect `CREDENTIALS_OK` and `WAL_ATTRIBUTES_OK`
+respectively, with successful writeback. The credential probe checks
+duplicate supplementary groups, failed replacements, and dumpable state
+across threads, fork, identity changes and ordinary exec. The dumpable
+flag does not enable core file generation. The attribute probe checks
+hard links, descriptor access after name reuse and a dangling symbolic link.
+
+Build and run `tests/process_edges.c` in a fresh VM pair as above. Expect
+`PROCESS_EDGES_OK` and exit status 0. This probe modifies UID 0 I/O priorities
+inside the guest. It checks raw and aggregate priorities, fork and CLONE_IO,
+ptrace error ordering and resume, time namespace transitions, and file table
+and umask sharing after failed unshare.
+
+RNGK models the UID 0 kernel worker contribution to I/O priority as a shared
+value because kernel workers have no POSIX task IDs. These checks cover the
+syscall state, not block device scheduling. Time namespaces have distinct
+nsfs identities and zero clock offsets. Writing `/proc/self/timens_offsets`
+to shift the clocks is unsupported.
+
+### ARM64 ENOSYS comparisons
+
+Build each probe with the Zig flags above. Run each as `/probe` in a fresh
+1-vCPU VM pair. Require exit status 0 and the marker on both kernels.
+
+| Probe | Marker | Checks |
+| --- | --- | --- |
+| `tests/runtime_edges.c` | `RUNTIME_EDGES_OK` | Clock resolution and ticks, RR interval, robust owner death, queued signal payloads and default protection key |
+| `tests/io_edges.c` | `IO_EDGES_OK` | Datagram batches, partial reads, file offsets, overlapping hard links, cross-filesystem rejection, readahead and writeback |
+| `tests/futex_edges.c` | `FUTEX_EDGES_OK` | Vector waits, bit masks, timeouts, requeue, legacy wake and shared memory across fork |
+
+See the [ARM64 syscall triage](tests/ENOSYS.md) for the tested Linux FW
+configuration, implementation limits and the remaining calls by priority.
 
 ### KVM memory acceptance
 

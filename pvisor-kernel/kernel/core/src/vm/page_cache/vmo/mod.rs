@@ -527,6 +527,36 @@ impl Vmo {
         true
     }
 
+    /// Anonymous file pages have no external backing: absent slots are holes.
+    pub(crate) fn seek_anonymous_extent(
+        &self,
+        offset: usize,
+        eof: usize,
+        data: bool,
+    ) -> Result<usize> {
+        if offset >= eof {
+            return_errno!(Errno::ENXIO);
+        }
+        let index = offset / PAGE_SIZE;
+        let pages = self.pages.lock();
+        let mut cursor = pages.cursor(index as u64);
+        if cursor.load().is_some() == data {
+            return Ok(offset);
+        }
+        if data {
+            let next = cursor.next_present().ok_or(Errno::ENXIO)? as usize * PAGE_SIZE;
+            if next >= eof {
+                return_errno!(Errno::ENXIO);
+            }
+            return Ok(next);
+        }
+        let mut next = index + 1;
+        while next < eof.div_ceil(PAGE_SIZE) && cursor.next_present() == Some(next as u64) {
+            next += 1;
+        }
+        Ok(eof.min(next * PAGE_SIZE))
+    }
+
     pub(crate) fn is_resident(&self, index: usize) -> bool {
         self.pages.lock().load(index as u64).is_some_and(|page| {
             let state = page.state();

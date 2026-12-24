@@ -17,6 +17,10 @@ pub(super) fn sys_sched_getaffinity(
     cpu_set_ptr: Vaddr,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    let parts = num_cpus().div_ceil(CPUS_IN_PART);
+    if !cpuset_size.is_multiple_of(SIZE_OF_PART) || cpuset_size / SIZE_OF_PART < parts {
+        return_errno!(Errno::EINVAL);
+    }
     let cpu_set = match tid {
         0 => ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed),
         _ => match pid_table::pid_table_mut().get_thread(tid) {
@@ -25,7 +29,7 @@ pub(super) fn sys_sched_getaffinity(
         },
     };
 
-    let bytes_written = write_cpu_set_to(ctx.user_space(), &cpu_set, cpuset_size, cpu_set_ptr)?;
+    let bytes_written = write_cpu_set_to(ctx.user_space(), &cpu_set, parts, cpu_set_ptr)?;
 
     Ok(SyscallReturn::Return(bytes_written as isize))
 }
@@ -95,16 +99,9 @@ fn read_cpu_set_from(
 fn write_cpu_set_to(
     user_space: CurrentUserSpace,
     cpu_set: &CpuSet,
-    cpuset_size: usize,
+    nr_parts_to_write: usize,
     cpu_set_ptr: Vaddr,
 ) -> Result<usize> {
-    if cpuset_size == 0 {
-        return_errno_with_message!(Errno::EINVAL, "invalid cpuset size");
-    }
-
-    let num_cpus = num_cpus();
-
-    let nr_parts_to_write = cmp::min(cpuset_size / SIZE_OF_PART, num_cpus.div_ceil(CPUS_IN_PART));
     let mut user_part: Part = 0;
     let mut part_idx = 0;
     for cpu_id in cpu_set.iter() {

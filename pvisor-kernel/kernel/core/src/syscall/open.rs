@@ -10,7 +10,9 @@ use crate::{
         },
         vfs::{
             inode::HardLinkability,
-            path::{AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver},
+            path::{
+                AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver, ResolveFlags,
+            },
         },
     },
     prelude::*,
@@ -33,7 +35,6 @@ pub(super) fn sys_openat2(
     size: usize,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    const RESOLVE_BENEATH: u64 = 0x08;
     if size < size_of::<OpenHow>() {
         return_errno!(Errno::EINVAL);
     }
@@ -57,20 +58,14 @@ pub(super) fn sys_openat2(
     } else {
         3 | largefile | CreationFlags::all().bits() | StatusFlags::all().bits()
     };
-    if flags & !valid != 0 || how.resolve & !RESOLVE_BENEATH != 0 || how.mode & !0o7777 != 0 {
+    let resolve = ResolveFlags::from_bits(how.resolve).ok_or(Errno::EINVAL)?;
+    if flags & !valid != 0 || how.mode & !0o7777 != 0 {
         return_errno!(Errno::EINVAL);
     }
     if how.mode != 0 && flags & (CreationFlags::O_CREAT | CreationFlags::O_TMPFILE).bits() == 0 {
         return_errno!(Errno::EINVAL);
     }
-    open_at(
-        dirfd,
-        path_addr,
-        flags,
-        how.mode as u16,
-        how.resolve == RESOLVE_BENEATH,
-        ctx,
-    )
+    open_at(dirfd, path_addr, flags, how.mode as u16, resolve, ctx)
 }
 
 pub(super) fn sys_openat(
@@ -80,7 +75,7 @@ pub(super) fn sys_openat(
     mode: u16,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    open_at(dirfd, path_addr, flags, mode, false, ctx)
+    open_at(dirfd, path_addr, flags, mode, ResolveFlags::empty(), ctx)
 }
 
 fn open_at(
@@ -88,7 +83,7 @@ fn open_at(
     path_addr: Vaddr,
     flags: u32,
     mode: u16,
-    beneath: bool,
+    resolve: ResolveFlags,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
@@ -110,7 +105,7 @@ fn open_at(
             &fs_path,
             flags,
             InodeMode::from_bits_truncate(mask_mode),
-            beneath,
+            resolve,
         )
         .map_err(|err| match err.error() {
             Errno::EINTR => Error::new(Errno::ERESTARTSYS),
@@ -153,10 +148,10 @@ fn do_open(
     fs_path: &FsPath,
     flags: u32,
     mode: InodeMode,
-    beneath: bool,
+    resolve: ResolveFlags,
 ) -> Result<Arc<dyn FileLike>> {
     let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
-    let (lookup_res, observed) = path_resolver.lookup_for_open(fs_path, &open_args, beneath)?;
+    let (lookup_res, observed) = path_resolver.lookup_for_open(fs_path, &open_args, resolve)?;
 
     if open_args.is_tmpfile() {
         return do_open_tmpfile(lookup_res.into_path()?, &open_args);

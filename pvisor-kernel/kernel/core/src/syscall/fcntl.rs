@@ -40,6 +40,13 @@ pub(super) fn sys_fcntl(
         }),
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
+        FcntlCmd::F_GETPIPE_SZ | FcntlCmd::F_SETPIPE_SZ => {
+            let mut table = ctx.thread_local.borrow_file_table_mut();
+            let file = get_file_fast!(&mut table, fd);
+            let requested = matches!(fcntl_cmd, FcntlCmd::F_SETPIPE_SZ).then_some(arg as u32);
+            let capacity = crate::fs::pipe::capacity(&**file, requested, ctx)?;
+            Ok(SyscallReturn::Return(capacity as _))
+        }
         FcntlCmd::F_ADD_SEALS => handle_addseal(fd, arg, ctx),
         FcntlCmd::F_GET_SEALS => handle_getseal(fd, ctx),
     }
@@ -249,6 +256,8 @@ enum FcntlCmd {
     F_SETOWN = 8,
     F_GETOWN = 9,
     F_DUPFD_CLOEXEC = 1030,
+    F_SETPIPE_SZ = 1031,
+    F_GETPIPE_SZ = 1032,
     F_ADD_SEALS = 1033,
     F_GET_SEALS = 1034,
 }

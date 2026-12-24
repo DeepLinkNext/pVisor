@@ -150,6 +150,13 @@ pub(crate) struct PathResolver {
     cwd: Path,
 }
 
+bitflags! {
+    pub(crate) struct ResolveFlags: u64 {
+        const NO_SYMLINKS = 0x04;
+        const BENEATH = 0x08;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tail {
     Follow,
@@ -725,7 +732,7 @@ impl PathResolver {
         &self,
         fs_path: &FsPath,
         args: &OpenArgs,
-        beneath: bool,
+        resolve: ResolveFlags,
     ) -> Result<(LookupResult, Option<Metadata>)> {
         let tail = if args
             .creation_flags
@@ -738,7 +745,7 @@ impl PathResolver {
         } else {
             Tail::NoFollow
         };
-        self.walk(fs_path, tail, beneath)
+        self.walk(fs_path, tail, resolve)
     }
 
     fn lookup_inner(
@@ -753,7 +760,7 @@ impl PathResolver {
             } else {
                 Tail::NoFollow
             },
-            false,
+            ResolveFlags::empty(),
         )
     }
 
@@ -761,8 +768,9 @@ impl PathResolver {
         &self,
         fs_path: &FsPath,
         tail: Tail,
-        beneath: bool,
+        resolve: ResolveFlags,
     ) -> Result<(LookupResult, Option<Metadata>)> {
+        let beneath = resolve.contains(ResolveFlags::BENEATH);
         let fd_path;
         let (parent, relative) = match fs_path.inner {
             FsPathInner::Absolute(path) => {
@@ -790,7 +798,7 @@ impl PathResolver {
             }
         };
 
-        let lookup_res = self.lookup_from_parent(parent, relative, tail, beneath)?;
+        let lookup_res = self.lookup_from_parent(parent, relative, tail, resolve)?;
         if beneath {
             // Check the actual target (or creation parent) before any open side effects.
             let target = match &lookup_res.0 {
@@ -813,15 +821,16 @@ impl PathResolver {
     /// at most `SYMLINKS_MAX` times.
     ///
     /// `Tail::Follow` resolves a trailing symbolic link.
-    /// Symlinks in earlier components of the path will always be followed.
+    /// NO_SYMLINKS rejects any component that would require following a link.
     #[expect(clippy::redundant_closure)]
     fn lookup_from_parent(
         &self,
         parent: &Path,
         relative_path: &str,
         tail: Tail,
-        beneath: bool,
+        resolve: ResolveFlags,
     ) -> Result<(LookupResult, Option<Metadata>)> {
+        let beneath = resolve.contains(ResolveFlags::BENEATH);
         debug_assert!(!relative_path.starts_with('/'));
 
         if relative_path.len() > PATH_MAX {
@@ -906,6 +915,9 @@ impl PathResolver {
                     // resolved even when `follow_tail_link` is false.
                     || target_is_dir)
             {
+                if resolve.contains(ResolveFlags::NO_SYMLINKS) {
+                    return_errno!(Errno::ELOOP);
+                }
                 if follows >= SYMLINKS_MAX {
                     return_errno_with_message!(Errno::ELOOP, "there are too many symlinks");
                 }

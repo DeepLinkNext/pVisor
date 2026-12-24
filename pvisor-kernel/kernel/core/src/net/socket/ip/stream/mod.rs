@@ -669,6 +669,8 @@ impl Socket for StreamSocket {
 
             let listen_stream = match init_stream.listen(
                 backlog,
+                self.family,
+                options.socket.reuse_addr(),
                 &raw_option,
                 StreamObserver::new(self.pollee.clone()),
                 &self.pollee,

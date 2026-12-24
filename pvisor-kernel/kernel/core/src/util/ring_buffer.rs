@@ -77,6 +77,31 @@ impl ByteRing {
 }
 
 impl ByteProducer {
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity
+    }
+
+    /// Both endpoints must be exclusively held. Publish neither replacement
+    /// until all queued bytes, including any wrapped prefix, have been copied.
+    pub(crate) fn resize(&mut self, consumer: &mut ByteConsumer, capacity: usize) -> Result<()> {
+        debug_assert!(Arc::ptr_eq(&self.0, &consumer.0));
+        if capacity == self.capacity() {
+            return Ok(());
+        }
+        let queued = consumer.len();
+        if queued > capacity {
+            return_errno!(Errno::EBUSY);
+        }
+        let (mut producer, reader) = byte_ring(capacity)?;
+        self.0.copy(consumer.head(), queued, |page, offset, n| {
+            let mut src = page.reader().to_fallible();
+            producer.write_fallible(src.skip(offset).limit(n))
+        })?;
+        *self = producer;
+        *consumer = reader;
+        Ok(())
+    }
+
     pub(crate) fn tail(&self) -> Wrapping<usize> {
         self.0.tail()
     }

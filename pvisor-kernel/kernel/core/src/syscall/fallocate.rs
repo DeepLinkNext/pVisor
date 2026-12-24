@@ -8,7 +8,7 @@ use crate::{
         vfs::inode::FallocMode,
     },
     prelude::*,
-    process::ResourceType,
+    process::rlimit::check_file_size,
 };
 
 pub(super) fn sys_fallocate(
@@ -23,22 +23,31 @@ pub(super) fn sys_fallocate(
         raw_fd, mode, offset, len
     );
 
-    check_offset_and_len(offset, len, ctx)?;
-
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    check_offset_and_len(offset, len)?;
 
     let falloc_mode = FallocMode::try_from(
         RawFallocMode::from_bits(mode as _)
             .ok_or_else(|| Error::with_message(Errno::EOPNOTSUPP, "invalid fallocate mode"))?,
     )?;
+    if matches!(
+        falloc_mode,
+        FallocMode::Allocate
+            | FallocMode::AllocateKeepSize
+            | FallocMode::AllocateUnshareRange
+            | FallocMode::ZeroRange
+            | FallocMode::ZeroRangeKeepSize
+    ) {
+        check_file_size((offset + len) as usize)?;
+    }
     file.fallocate(falloc_mode, offset as usize, len as usize)?;
 
     fs::vfs::notify::on_modify(&file);
     Ok(SyscallReturn::Return(0))
 }
 
-fn check_offset_and_len(offset: i64, len: i64, ctx: &Context) -> Result<()> {
+fn check_offset_and_len(offset: i64, len: i64) -> Result<()> {
     if offset < 0 || len <= 0 {
         return_errno_with_message!(
             Errno::EINVAL,
@@ -49,15 +58,6 @@ fn check_offset_and_len(offset: i64, len: i64, ctx: &Context) -> Result<()> {
         return_errno_with_message!(Errno::EINVAL, "offset+len has overflowed");
     }
 
-    let max_file_size = {
-        let resource_limits = ctx.process.resource_limits();
-        resource_limits
-            .get_rlimit(ResourceType::RLIMIT_FSIZE)
-            .get_cur() as usize
-    };
-    if (offset + len) as usize > max_file_size {
-        return_errno_with_message!(Errno::EFBIG, "offset+len exceeds the maximum file size");
-    }
     Ok(())
 }
 

@@ -14,8 +14,8 @@ pub(crate) use mount_propagation::MountPropType;
 pub(in crate::fs) use mount_propagation::MountTopology;
 use mount_propagation::PendingPropagationChanges;
 pub(crate) use resolver::{
-    AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, SplitPath,
-    SplitPathError,
+    AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, ResolveFlags,
+    SplitPath, SplitPathError,
 };
 
 use crate::{
@@ -957,6 +957,9 @@ impl Path {
         ctx: &Context,
     ) -> Result<()> {
         let inode = self.inode();
+        if name.namespace().is_user() && inode.type_() == InodeType::SymLink {
+            return_errno!(Errno::EPERM);
+        }
         if name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
             capable_modify_file_cap(inode.as_ref(), ctx)?;
         } else {
@@ -968,6 +971,9 @@ impl Path {
     /// Gets an xattr of the file.
     pub(crate) fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
         let inode = self.inode();
+        if name.namespace().is_user() && inode.type_() == InodeType::SymLink {
+            return_errno!(Errno::ENODATA);
+        }
         inode.check_permission(Permission::MAY_READ)?;
         inode.get_xattr(name, value_writer)
     }
@@ -975,6 +981,9 @@ impl Path {
     /// Removes an xattr of the file.
     pub(crate) fn remove_xattr(&self, name: XattrName, ctx: &Context) -> Result<()> {
         let inode = self.inode();
+        if name.namespace().is_user() && inode.type_() == InodeType::SymLink {
+            return_errno!(Errno::EPERM);
+        }
         if name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
             capable_modify_file_cap(inode.as_ref(), ctx)?;
         } else {

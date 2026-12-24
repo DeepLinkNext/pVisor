@@ -54,3 +54,37 @@ pub(super) fn sys_mprotect(
 
     Ok(SyscallReturn::Return(0))
 }
+
+// ARM64 without permission overlays has only the initially allocated key 0.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn sys_pkey_alloc(flags: usize, access: usize, _: &Context) -> Result<SyscallReturn> {
+    if flags != 0 || access & !0b1111 != 0 {
+        return_errno!(Errno::EINVAL);
+    }
+    return_errno!(Errno::ENOSPC);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn sys_pkey_free(key: i32, ctx: &Context) -> Result<SyscallReturn> {
+    if key != 0 || !ctx.user_space().vmar().process_vm().free_default_pkey() {
+        return_errno!(Errno::EINVAL);
+    }
+    Ok(SyscallReturn::Return(0))
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn sys_pkey_mprotect(
+    addr: Vaddr,
+    len: usize,
+    perms: u64,
+    key: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    if len != 0
+        && key != -1
+        && (key != 0 || !ctx.user_space().vmar().process_vm().has_default_pkey())
+    {
+        return_errno!(Errno::EINVAL);
+    }
+    sys_mprotect(addr, len, perms, ctx)
+}

@@ -15,7 +15,7 @@ use crate::{
     },
     net::socket::util::ioctl::socket_ioctl,
     prelude::*,
-    util::{MultiRead, MultiWrite, ioctl::RawIoctl},
+    util::{MultiRead, MultiWrite, VmReaderArray, VmWriterArray, ioctl::RawIoctl},
 };
 
 pub(crate) mod ip;
@@ -165,6 +165,30 @@ pub(crate) trait Socket: private::SocketPrivate + Send + Sync {
 }
 
 impl<T: Socket + 'static> FileLike for T {
+    fn read_vectored(&self, position: Option<usize>, writers: &mut VmWriterArray) -> Result<usize> {
+        if position.is_some() {
+            return_errno!(Errno::ESPIPE);
+        }
+        self.recvmsg(writers, RecvFlags::empty())
+            .map(|(output, _)| output.len())
+    }
+
+    fn write_vectored(
+        &self,
+        position: Option<usize>,
+        readers: &mut VmReaderArray,
+        _append: Option<bool>,
+    ) -> Result<usize> {
+        if position.is_some() {
+            return_errno!(Errno::ESPIPE);
+        }
+        self.sendmsg(
+            readers,
+            MessageHeader::new(None, Vec::new()),
+            SendFlags::empty(),
+        )
+    }
+
     fn read(&self, writer: &mut VmWriter) -> Result<usize> {
         if !writer.has_avail() {
             // Linux always returns `Ok(0)` in this case, so we follow it.

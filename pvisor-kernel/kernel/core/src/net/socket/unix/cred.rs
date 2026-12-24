@@ -57,7 +57,7 @@ impl<R: TRights> SocketCred<R> {
 
     #[require(R > Read)]
     pub(super) fn groups(&self) -> Arc<[Gid]> {
-        self.cred.groups().iter().cloned().collect()
+        self.cred.groups()
     }
 
     #[require(R > R1)]

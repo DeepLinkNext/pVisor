@@ -20,9 +20,9 @@ pub(super) fn sys_socketpair(
     sv: Vaddr,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let domain = CSocketAddrFamily::try_from(domain)?;
+    let domain = CSocketAddrFamily::try_from(domain).map_err(|_| Errno::EAFNOSUPPORT)?;
     let sock_type = SockType::try_from(type_ & SOCK_TYPE_MASK)?;
-    let sock_flags = SockFlags::from_bits_truncate(type_ & !SOCK_TYPE_MASK);
+    let sock_flags = SockFlags::from_bits(type_ & !SOCK_TYPE_MASK).ok_or(Errno::EINVAL)?;
     let protocol = Protocol::try_from(protocol)?;
     debug!(
         "domain = {:?}, sock_type = {:?}, sock_flags = {:?}, protocol = {:?}",
@@ -47,6 +47,10 @@ pub(super) fn sys_socketpair(
         (CSocketAddrFamily::AF_UNIX, SockType::SOCK_RAW | SockType::SOCK_DGRAM) => {
             file_pair!(UnixDatagramSocket::new_pair(nonblocking))
         }
+        (
+            CSocketAddrFamily::AF_INET | CSocketAddrFamily::AF_INET6,
+            SockType::SOCK_STREAM | SockType::SOCK_DGRAM,
+        ) => return_errno!(Errno::EOPNOTSUPP),
         _ => return_errno_with_message!(
             Errno::EAFNOSUPPORT,
             "creating a socket pair for this family is not supported"

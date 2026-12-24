@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
 #[cfg(target_arch = "x86_64")]
 use ostd::arch::cpu::context::{FsBase, GsBase};
@@ -46,6 +46,7 @@ pub(crate) struct PosixThreadBuilder {
     sig_queues: SigQueues,
     cpu_affinity: Option<CpuSet>,
     sched_policy: SchedPolicy,
+    io_priority: Option<Arc<AtomicU16>>,
     supp_user_context: SuppUserContext,
     user_ns: Option<Arc<UserNamespace>>,
     ns_proxy: Option<Arc<NsProxy>>,
@@ -75,6 +76,7 @@ impl PosixThreadBuilder {
             sig_queues: SigQueues::new(),
             cpu_affinity: None,
             sched_policy: SchedPolicy::default(),
+            io_priority: None,
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
@@ -114,6 +116,18 @@ impl PosixThreadBuilder {
 
     pub(crate) fn sched_policy(mut self, policy: SchedPolicy) -> Self {
         self.sched_policy = policy;
+        self
+    }
+
+    pub(crate) fn inherit_io_priority(mut self, parent: &PosixThread, share: bool) -> Self {
+        if share {
+            self.io_priority = parent.io_priority.get().cloned();
+        } else {
+            let value = parent.io_priority();
+            if value >> 13 != 0 {
+                self.io_priority = Some(Arc::new(AtomicU16::new(value)));
+            }
+        }
         self
     }
 
@@ -176,6 +190,7 @@ impl PosixThreadBuilder {
             sig_queues,
             cpu_affinity,
             sched_policy,
+            io_priority,
             supp_user_context,
             user_ns,
             ns_proxy,
@@ -201,6 +216,7 @@ impl PosixThreadBuilder {
                     process,
                     task: weak_task.clone(),
                     tid: AtomicU32::new(tid),
+                    robust_head: AtomicUsize::new(0),
                     name: Mutex::new(thread_name),
                     credentials,
                     fs: RwMutex::new(fs.clone()),
@@ -211,7 +227,7 @@ impl PosixThreadBuilder {
                     prof_clock,
                     virtual_timer_manager,
                     prof_timer_manager,
-                    io_priority: AtomicU32::new(0),
+                    io_priority: io_priority.map_or_else(Once::new, Once::initialized),
                     ns_proxy: Mutex::new(Some(ns_proxy.clone())),
                     timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
                     default_timer_slack_ns: AtomicU64::new(default_timer_slack_ns),

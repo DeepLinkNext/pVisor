@@ -49,7 +49,7 @@ pub(super) fn sys_fadvise64(
             warn!("POSIX_FADV_SEQUENTIAL is ignored");
         }
         FadviseBehavior::Willneed => {
-            warn!("POSIX_FADV_WILLNEED is ignored");
+            prefetch(file.path().inode().as_ref(), offset, len);
         }
         FadviseBehavior::Dontneed => {
             let end = if len == 0 {
@@ -65,4 +65,54 @@ pub(super) fn sys_fadvise64(
     }
 
     Ok(SyscallReturn::Return(0))
+}
+
+pub(super) fn sys_readahead(
+    fd: RawFileDesc,
+    offset: i64,
+    count: usize,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    use crate::fs::file::{InodeType, StatusFlags};
+
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd.try_into()?);
+    if file.status_flags().contains(StatusFlags::O_PATH) || !file.access_mode().is_readable() {
+        return_errno!(Errno::EBADF);
+    }
+    let inode = file.path().inode();
+    if !matches!(inode.type_(), InodeType::File | InodeType::BlockDevice)
+        || count > i64::MAX as usize
+    {
+        return_errno!(Errno::EINVAL);
+    }
+    if offset >= 0 {
+        prefetch(inode.as_ref(), offset as usize, count);
+    }
+    Ok(SyscallReturn::Return(0))
+}
+
+fn prefetch(inode: &dyn crate::fs::vfs::inode::Inode, offset: usize, count: usize) {
+    const WINDOW_PAGES: usize = 32;
+    let size = inode.size();
+    if offset >= size {
+        return;
+    }
+    let Some(cache) = inode.page_cache() else {
+        return;
+    };
+    let end = if count == 0 {
+        size
+    } else {
+        size.min(offset.saturating_add(count))
+    };
+    let first = offset / PAGE_SIZE;
+    let limit = end
+        .min(cache.size())
+        .div_ceil(PAGE_SIZE)
+        .min(first + WINDOW_PAGES);
+    // A hint must not turn a cache miss or an I/O error into a failed read.
+    if first < limit {
+        let _ = cache.fill_fault_window(first..limit);
+    }
 }

@@ -15,10 +15,11 @@ use super::{
     chmod::{sys_chmod, sys_fchmod, sys_fchmodat, sys_fchmodat2},
     chown::{sys_chown, sys_fchown, sys_fchownat, sys_lchown},
     chroot::sys_chroot,
-    clock_gettime::sys_clock_gettime,
+    clock_gettime::{sys_clock_getres, sys_clock_gettime},
     clone::{sys_clone, sys_clone3},
     close::{sys_close, sys_close_range},
     connect::sys_connect,
+    copy_file_range::sys_copy_file_range,
     dup::{sys_dup, sys_dup2, sys_dup3},
     epoll::{
         sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2,
@@ -28,7 +29,7 @@ use super::{
     execve::{sys_execve, sys_execveat},
     exit::sys_exit,
     exit_group::sys_exit_group,
-    fadvise64::sys_fadvise64,
+    fadvise64::{sys_fadvise64, sys_readahead},
     fallocate::sys_fallocate,
     fcntl::sys_fcntl,
     flock::sys_flock,
@@ -36,8 +37,8 @@ use super::{
     fsconfig::sys_fsconfig,
     fsmount::sys_fsmount,
     fsopen::sys_fsopen,
-    fsync::{sys_fdatasync, sys_fsync},
-    futex::sys_futex,
+    fsync::{sys_fdatasync, sys_fsync, sys_sync_file_range},
+    futex::{sys_futex, sys_futex_requeue, sys_futex_wait, sys_futex_waitv, sys_futex_wake},
     get_ioprio::sys_ioprio_get,
     get_priority::sys_get_priority,
     getcpu::sys_getcpu,
@@ -55,7 +56,7 @@ use super::{
     getrandom::sys_getrandom,
     getresgid::sys_getresgid,
     getresuid::sys_getresuid,
-    getrusage::sys_getrusage,
+    getrusage::{sys_getrusage, sys_times},
     getsid::sys_getsid,
     getsockname::sys_getsockname,
     getsockopt::sys_getsockopt,
@@ -107,13 +108,14 @@ use super::{
     readlink::{sys_readlink, sys_readlinkat},
     reboot::sys_reboot,
     recvfrom::sys_recvfrom,
-    recvmsg::sys_recvmsg,
+    recvmsg::{sys_recvmmsg, sys_recvmsg},
     removexattr::{sys_fremovexattr, sys_lremovexattr, sys_removexattr},
     rename::{sys_rename, sys_renameat, sys_renameat2},
     rmdir::sys_rmdir,
     rt_sigaction::sys_rt_sigaction,
     rt_sigpending::sys_rt_sigpending,
     rt_sigprocmask::sys_rt_sigprocmask,
+    rt_sigqueueinfo::{sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo},
     rt_sigreturn::sys_rt_sigreturn,
     rt_sigsuspend::sys_rt_sigsuspend,
     rt_sigtimedwait::sys_rt_sigtimedwait,
@@ -121,7 +123,7 @@ use super::{
     sched_get_priority_max::sys_sched_get_priority_max,
     sched_get_priority_min::sys_sched_get_priority_min,
     sched_getattr::sys_sched_getattr,
-    sched_getparam::sys_sched_getparam,
+    sched_getparam::{sys_sched_getparam, sys_sched_rr_get_interval},
     sched_getscheduler::sys_sched_getscheduler,
     sched_setattr::sys_sched_setattr,
     sched_setparam::sys_sched_setparam,
@@ -137,7 +139,7 @@ use super::{
     sendto::sys_sendto,
     set_ioprio::sys_ioprio_set,
     set_priority::sys_set_priority,
-    set_robust_list::sys_set_robust_list,
+    set_robust_list::{sys_get_robust_list, sys_set_robust_list},
     set_tid_address::sys_set_tid_address,
     setdomainname::sys_setdomainname,
     setfsgid::sys_setfsgid,
@@ -280,6 +282,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_GETRLIMIT = 97         => sys_getrlimit(args[..2]);
     SYS_GETRUSAGE = 98         => sys_getrusage(args[..2]);
     SYS_SYSINFO = 99           => sys_sysinfo(args[..1]);
+    SYS_TIMES = 100            => sys_times(args[..1]);
     SYS_PTRACE = 101           => sys_ptrace(args[..4]);
     SYS_GETUID = 102           => sys_getuid(args[..0]);
     SYS_GETGID = 104           => sys_getgid(args[..0]);
@@ -307,6 +310,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_CAPSET = 126           => sys_capset(args[..2]);
     SYS_RT_SIGPENDING = 127    => sys_rt_sigpending(args[..2]);
     SYS_RT_SIGTIMEDWAIT = 128  => sys_rt_sigtimedwait(args[..4]);
+    SYS_RT_SIGQUEUEINFO = 129  => sys_rt_sigqueueinfo(args[..3]);
     SYS_RT_SIGSUSPEND = 130    => sys_rt_sigsuspend(args[..2]);
     SYS_SIGALTSTACK = 131      => sys_sigaltstack(args[..2], &user_ctx);
     SYS_UTIME = 132            => sys_utime(args[..2]);
@@ -322,6 +326,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_SCHED_GETSCHEDULER = 145 => sys_sched_getscheduler(args[..1]);
     SYS_SCHED_GET_PRIORITY_MAX = 146 => sys_sched_get_priority_max(args[..1]);
     SYS_SCHED_GET_PRIORITY_MIN = 147 => sys_sched_get_priority_min(args[..1]);
+    SYS_SCHED_RR_GET_INTERVAL = 148 => sys_sched_rr_get_interval(args[..2]);
     SYS_PIVOT_ROOT = 155       => sys_pivot_root(args[..2]);
     SYS_PRCTL = 157            => sys_prctl(args[..5]);
     SYS_ARCH_PRCTL = 158       => sys_arch_prctl(args[..2]);
@@ -334,6 +339,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_SETHOSTNAME = 170      => sys_sethostname(args[..2]);
     SYS_SETDOMAINNAME = 171    => sys_setdomainname(args[..2]);
     SYS_GETTID = 186           => sys_gettid(args[..0]);
+    SYS_READAHEAD = 187        => sys_readahead(args[..3]);
     SYS_SETXATTR = 188         => sys_setxattr(args[..5]);
     SYS_LSETXATTR = 189        => sys_lsetxattr(args[..5]);
     SYS_FSETXATTR = 190        => sys_fsetxattr(args[..5]);
@@ -361,6 +367,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_TIMER_GETTIME = 224    => sys_timer_gettime(args[..2]);
     SYS_TIMER_DELETE = 226     => sys_timer_delete(args[..1]);
     SYS_CLOCK_GETTIME = 228    => sys_clock_gettime(args[..2]);
+    SYS_CLOCK_GETRES = 229     => sys_clock_getres(args[..2]);
     SYS_CLOCK_NANOSLEEP = 230  => sys_clock_nanosleep(args[..4]);
     SYS_EXIT_GROUP = 231       => sys_exit_group(args[..1], &mut user_ctx);
     SYS_EPOLL_WAIT = 232       => sys_epoll_wait(args[..4]);
@@ -390,6 +397,8 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PPOLL = 271            => sys_ppoll(args[..5]);
     SYS_UNSHARE = 272          => sys_unshare(args[..1]);
     SYS_SET_ROBUST_LIST = 273  => sys_set_robust_list(args[..2]);
+    SYS_GET_ROBUST_LIST = 274  => sys_get_robust_list(args[..3]);
+    SYS_SYNC_FILE_RANGE = 277  => sys_sync_file_range(args[..4]);
     SYS_UTIMENSAT = 280        => sys_utimensat(args[..4]);
     SYS_EPOLL_PWAIT = 281      => sys_epoll_pwait(args[..6]);
     SYS_SIGNALFD = 282         => sys_signalfd(args[..3]);
@@ -407,6 +416,8 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_INOTIFY_INIT1 = 294     => sys_inotify_init1(args[..1]);
     SYS_PREADV = 295           => sys_preadv(args[..5]);
     SYS_PWRITEV = 296          => sys_pwritev(args[..5]);
+    SYS_RT_TGSIGQUEUEINFO = 297 => sys_rt_tgsigqueueinfo(args[..4]);
+    SYS_RECVMMSG = 299         => sys_recvmmsg(args[..5]);
     SYS_PRLIMIT64 = 302        => sys_prlimit64(args[..4]);
     SYS_SYNCFS = 306           => sys_syncfs(args[..1]);
     SYS_SENDMMSG = 307         => sys_sendmmsg(args[..4]);
@@ -418,6 +429,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_GETRANDOM = 318        => sys_getrandom(args[..3]);
     SYS_MEMFD_CREATE = 319     => sys_memfd_create(args[..2]);
     SYS_EXECVEAT = 322         => sys_execveat(args[..5], &mut user_ctx);
+    SYS_COPY_FILE_RANGE = 326  => sys_copy_file_range(args[..6]);
     SYS_PREADV2 = 327          => sys_preadv2(args[..6]);
     SYS_PWRITEV2 = 328         => sys_pwritev2(args[..6]);
     SYS_STATX = 332            => sys_statx(args[..5]);
@@ -434,6 +446,10 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PIDFD_GETFD = 438      => sys_pidfd_getfd(args[..3]);
     SYS_FACCESSAT2 = 439       => sys_faccessat2(args[..4]);
     SYS_EPOLL_PWAIT2 = 441     => sys_epoll_pwait2(args[..6]);
+    SYS_FUTEX_WAITV = 449      => sys_futex_waitv(args[..5]);
     SYS_FCHMODAT2 = 452        => sys_fchmodat2(args[..4]);
+    SYS_FUTEX_WAKE = 454       => sys_futex_wake(args[..4]);
+    SYS_FUTEX_WAIT = 455       => sys_futex_wait(args[..6]);
+    SYS_FUTEX_REQUEUE = 456    => sys_futex_requeue(args[..4]);
     SYS_LISTMOUNT = 458        => sys_listmount(args[..4]);
 }
