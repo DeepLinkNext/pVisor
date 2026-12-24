@@ -375,7 +375,7 @@ impl StatusFlagsUpdate {
 
 /// An object that may be memory mapped into the user address space.
 pub enum MappableObject<'a> {
-    /// Fresh zero-filled memory, independent of the device's file offset.
+    /// Fresh zero-filled memory. Shared mappings use a mapping-sized backing object.
     Zero,
     /// A VMO (i.e., page cache).
     Vmo(Arc<Vmo>),

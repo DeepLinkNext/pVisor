@@ -5,7 +5,10 @@ use crate::{
     fs::{
         file::mkmod,
         procfs::template::{ProcSym, ProcSymOps},
-        vfs::inode::{Inode, SymbolicLink},
+        vfs::{
+            inode::{Inode, SymbolicLink},
+            path::{Path, PathResolver},
+        },
     },
     prelude::*,
     process::posix_thread::{AsPosixThread, alien_access::AlienAccessMode},
@@ -20,17 +23,13 @@ pub(super) enum TaskPath {
 
 impl TaskPath {
     pub(super) fn new_inode(self, dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcSym::new(TaskLink(dir.clone(), self), parent, mkmod!(a+rwx))
+        ProcSym::new(TaskLink(dir.clone(), self), parent, mkmod!(a + rwx))
     }
 }
 
 struct TaskLink(TidDirOps, TaskPath);
 
 impl ProcSymOps for TaskLink {
-    fn link_size(&self) -> usize {
-        64
-    }
-
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.0.thread()
     }
@@ -50,18 +49,19 @@ impl ProcSymOps for TaskLink {
         let Some(vmar) = vmar_guard.as_ref() else {
             return_errno_with_message!(Errno::ENOENT, "the process has exited");
         };
-        if matches!(self.1, TaskPath::Exe) {
-            return Ok(SymbolicLink::Path(vmar.process_vm().executable_path().clone()));
-        }
+        let select: fn(&PathResolver) -> &Path = match self.1 {
+            TaskPath::Exe => {
+                return Ok(SymbolicLink::Path(
+                    vmar.process_vm().executable_path().clone(),
+                ));
+            }
+            TaskPath::Cwd => PathResolver::cwd,
+            TaskPath::Root => PathResolver::root,
+        };
         let fs = target.read_fs().clone();
         drop(vmar_guard);
         // Path lookup may already hold a read guard on this thread's resolver.
         let resolver = fs.resolver().read_recursive();
-        let path = if matches!(self.1, TaskPath::Cwd) {
-            resolver.cwd()
-        } else {
-            resolver.root()
-        };
-        Ok(SymbolicLink::Path(path.clone()))
+        Ok(SymbolicLink::Path(select(&resolver).clone()))
     }
 }

@@ -49,9 +49,9 @@ static void proc_paths(void) {
     snprintf(path, sizeof(path), "/proc/self/fd/%d", saved);
     link_size(path, 64);
     link_size("/proc/self", 0);
-    link_size("/proc/self/exe", 64);
-    link_size("/proc/self/cwd", 64);
-    link_size("/proc/self/root", 64);
+    link_size("/proc/self/exe", 0);
+    link_size("/proc/self/cwd", 0);
+    link_size("/proc/self/root", 0);
     assert(chdir("/") == 0);
     target("/proc/self/cwd", "/");
     assert(chdir("/proc/self/root/proc") == 0);
@@ -112,8 +112,8 @@ static void zero_maps(long page) {
     assert(fd >= 0);
     int rw = PROT_READ | PROT_WRITE;
     unsigned char *priv = mmap(NULL, page, rw, MAP_PRIVATE, fd, 0);
-    unsigned char *shared = mmap(NULL, page, rw, MAP_SHARED, fd, page);
-    unsigned char *other = mmap(NULL, page, rw, MAP_SHARED, fd, page);
+    unsigned char *shared = mmap(NULL, 2 * page, rw, MAP_SHARED, fd, page);
+    unsigned char *other = mmap(NULL, 2 * page, rw, MAP_SHARED, fd, page);
     assert(priv != MAP_FAILED && shared != MAP_FAILED && other != MAP_FAILED);
     assert(close(fd) == 0);
     assert(priv[0] == 0 && shared[0] == 0);
@@ -130,7 +130,12 @@ static void zero_maps(long page) {
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(priv[0] == 1 && shared[0] == 4 && other[0] == 0);
-    assert(munmap(priv, page) == 0 && munmap(shared, page) == 0 && munmap(other, page) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (!pid)
+        _exit(((volatile unsigned char *)shared)[page]);
+    assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    assert(munmap(priv, page) == 0 && munmap(shared, 2 * page) == 0 && munmap(other, 2 * page) == 0);
 }
 
 static void signal_mask_update(int flags) {

@@ -6,7 +6,7 @@ use super::super::vm_mapping::FileEof;
 use super::{MappedMemory, MappedVmo, RssDelta, VmMapping, Vmar};
 use crate::{
     fs::{
-        file::{FileLike, MappableObject},
+        file::{FileLike, Mappable, MappableObject},
         ramfs::memfd::MemfdInode,
     },
     prelude::*,
@@ -250,6 +250,80 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
         Ok(self)
     }
 
+    /// Resolve backing and permissions before MAP_FIXED can displace another mapping.
+    fn prepare_memory(&mut self) -> Result<(MappedMemory, Option<&'b dyn Mappable>)> {
+        let shared = self.map_mode.is_shared();
+        let offset = self.vmo_offset;
+        let mapped = match self.mappable.take() {
+            None => {
+                if !shared {
+                    return Ok((MappedMemory::Anonymous, None));
+                }
+                MappedVmo::new(VmoOptions::new(self.size).alloc()?, offset, false)?
+            }
+            Some(MappableObject::Zero) => {
+                self.file = None;
+                self.handle_page_faults_around = false;
+                if !shared {
+                    return Ok((MappedMemory::Anonymous, None));
+                }
+                // Linux maps a fresh shmem object of mapping length at the requested offset.
+                let mut mapped =
+                    MappedVmo::new(VmoOptions::new(self.size).alloc()?, offset, false)?;
+                mapped.file_eof = Some(FileEof::Immutable);
+                mapped
+            }
+            Some(MappableObject::Vmo(vmo)) => {
+                let mut track_writes = false;
+                if let Some(file) = &self.file {
+                    let inode = file.path().inode();
+                    debug_assert!(Arc::ptr_eq(&vmo, &inode.page_cache().unwrap()));
+                    if shared
+                        && self.may_perms.contains(VmPerms::MAY_WRITE)
+                        && let Some(memfd) = inode.downcast_ref::<MemfdInode>()
+                    {
+                        memfd.check_writable(self.perms, &mut self.may_perms)?;
+                        track_writes = self.may_perms.contains(VmPerms::MAY_WRITE);
+                    }
+                }
+                let mut mapped = MappedVmo::new(vmo, offset, track_writes)?;
+                if mapped.vmo().is_ram_file() {
+                    // Faulting adjacent sparse pages would charge untouched holes.
+                    self.handle_page_faults_around = false;
+                    mapped.file_eof = Some(FileEof::Resizable);
+                }
+                mapped
+            }
+            Some(MappableObject::ImmutableFile(vmo)) => {
+                if shared {
+                    if self.perms.contains(VmPerms::WRITE) {
+                        return_errno!(Errno::EACCES);
+                    }
+                    self.may_perms.remove(VmPerms::MAY_WRITE);
+                }
+                let mut mapped = MappedVmo::new(vmo, offset, false)?;
+                mapped.file_eof = Some(FileEof::Immutable);
+                mapped
+            }
+            Some(MappableObject::PrivateFile(vmo)) => {
+                if shared {
+                    return_errno!(Errno::ENODEV);
+                }
+                let mut mapped = MappedVmo::new(vmo, offset, false)?;
+                mapped.file_eof = Some(FileEof::Resizable);
+                mapped
+            }
+            Some(MappableObject::Device(device)) => {
+                if !shared {
+                    return_errno!(Errno::EINVAL);
+                }
+                // populate_device replaces the placeholder after address selection.
+                return Ok((MappedMemory::Anonymous, Some(device)));
+            }
+        };
+        Ok((MappedMemory::Vmo(mapped), None))
+    }
+
     /// Creates the mapping and adds it to the parent VMAR.
     ///
     /// All options will be checked at this point.
@@ -257,25 +331,13 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
     /// On success, the virtual address of the new mapping is returned.
     pub(crate) fn build(mut self) -> Result<Vaddr> {
         self.check_options()?;
-        if matches!(self.mappable, Some(MappableObject::Zero)) {
-            self.file = None;
-            self.vmo_offset = 0;
-            self.handle_page_faults_around = false;
-        }
-        // Speculative faults on sparse RAM files would allocate and charge untouched holes.
-        if matches!(&self.mappable, Some(MappableObject::Vmo(vmo)) if vmo.is_ram_file()) {
-            self.handle_page_faults_around = false;
-        }
-        // Allocate once per shared mapping, before MAP_FIXED can remove existing pages.
-        if self.map_mode.is_shared() && matches!(self.mappable, None | Some(MappableObject::Zero)) {
-            self.mappable = Some(MappableObject::Vmo(VmoOptions::new(self.size).alloc()?));
-        }
+        let (mapped_mem, device_mappable) = self.prepare_memory()?;
         let Self {
             parent,
-            mappable,
+            mappable: _,
             file,
             perms,
-            mut may_perms,
+            may_perms,
             vmo_offset,
             size: map_size,
             offset,
@@ -341,66 +403,6 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
                 }
             }
             VmarMapOffset::Any => inner.alloc_free_region(map_size, align)?.start,
-        };
-
-        // Parse the `Mappable` and prepare the `MappedMemory`.
-        let (mapped_mem, device_mappable) = match mappable {
-            Some(MappableObject::Vmo(vmo)) => {
-                let path = file.as_ref().map(|file| file.path());
-
-                if let Some(path) = path {
-                    debug_assert!(Arc::ptr_eq(&vmo, &path.inode().page_cache().unwrap()));
-                }
-
-                let is_writable_tracked = if let Some(path) = path
-                    && let Some(memfd_inode) = path.inode().downcast_ref::<MemfdInode>()
-                    && map_mode.is_shared()
-                    && may_perms.contains(VmPerms::MAY_WRITE)
-                {
-                    memfd_inode.check_writable(perms, &mut may_perms)?;
-                    true
-                } else {
-                    false
-                };
-
-                let mut mapped = MappedVmo::new(vmo, vmo_offset, is_writable_tracked)?;
-                if mapped.vmo().is_ram_file() {
-                    mapped.file_eof = Some(FileEof::Resizable);
-                }
-                (MappedMemory::Vmo(mapped), None)
-            }
-            Some(MappableObject::ImmutableFile(vmo)) => {
-                if map_mode.is_shared() {
-                    if perms.contains(VmPerms::WRITE) {
-                        return_errno!(Errno::EACCES);
-                    }
-                    may_perms.remove(VmPerms::MAY_WRITE);
-                }
-                let mut mapped = MappedVmo::new(vmo, vmo_offset, false)?;
-                mapped.file_eof = Some(FileEof::Immutable);
-                (MappedMemory::Vmo(mapped), None)
-            }
-            Some(MappableObject::PrivateFile(vmo)) => {
-                if map_mode.is_shared() {
-                    return_errno!(Errno::ENODEV);
-                }
-                let mut mapped = MappedVmo::new(vmo, vmo_offset, false)?;
-                mapped.file_eof = Some(FileEof::Resizable);
-                (MappedMemory::Vmo(mapped), None)
-            }
-            Some(MappableObject::Device(mappable)) => {
-                if !map_mode.is_shared() {
-                    return_errno_with_message!(
-                        Errno::EINVAL,
-                        "private device mappings are not yet supported"
-                    );
-                }
-
-                // Note that `MappedMemory::Anonymous` is temporary. This will
-                // be corrected in `VmMapping::populate_device` below.
-                (MappedMemory::Anonymous, Some(mappable))
-            }
-            None | Some(MappableObject::Zero) => (MappedMemory::Anonymous, None),
         };
 
         // Build the mapping.
