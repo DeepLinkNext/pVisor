@@ -6,6 +6,9 @@ extern crate alloc;
 #[path = "wal_namespace_wire.rs"]
 pub mod wire;
 
+#[path = "wal_handoff.rs"]
+pub mod handoff;
+
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,

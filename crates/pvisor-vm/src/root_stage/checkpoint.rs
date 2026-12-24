@@ -11,7 +11,13 @@ impl Replica {
         let mut dirs: Vec<_> = self.stage.tree.directories.iter().collect();
         dirs.sort_by_key(|(_, path)| path.components().count());
         let mut files = BTreeMap::new();
-        let shared: BTreeSet<_> = self.shared.values().map(|pin| pin.key).collect();
+        // Never expose a pinned handoff inode through a rebuilt public tree.
+        let pins = if root.fork_root.is_some() {
+            self.shared.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let shared: BTreeSet<_> = pins.values().map(|pin| pin.key).collect();
         let mut modes = Vec::new();
         let result = (|| {
             for (&id, path) in dirs {
@@ -96,7 +102,7 @@ impl Replica {
         result.and(restore)?;
         Ok(Self {
             dirty_dirs: None,
-            shared: self.shared.clone(),
+            shared: pins,
             scratch,
             stage,
             end: self.end,
