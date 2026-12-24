@@ -492,10 +492,10 @@ impl Controller {
         sub.charge_hierarchy(count);
     }
 
-    /// Pre-charges a process in the pids sub-controller hierarchy,
+    /// Pre-charges one task in the pids sub-controller hierarchy,
     /// enforcing `pids.max` at each level.
     ///
-    /// This is used at fork time. Returns a guard that will roll back the
+    /// This is used at clone time. Returns a guard that will roll back the
     /// charge unless it is explicitly applied.
     ///
     /// Note that concurrent operations of moving processes to cgroups and
@@ -522,7 +522,7 @@ impl Controller {
     }
 }
 
-/// Represents a pre-charged pids slot that rolls back on drop.
+/// One pending task charge, rolled back unless the clone is published.
 pub(crate) struct PidsPreCharge<'a> {
     controller: &'a Controller,
 }

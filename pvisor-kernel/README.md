@@ -899,8 +899,15 @@ with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
 Build `tests/device_permissions.c` with `cc -static -pthread -O2 -Wall -Wextra -Werror`.
 Run as `/probe` in a fresh VM as guest root with `/tmp` available for temporary
 mounts. It checks tmpfs and devpts mount options, then drops privileges to
-check shared memory, sticky-directory deletion, PTY ownership and timed reads.
+check shared memory, sealed memfd mappings, sticky-directory deletion, PTY
+ownership, termios changes and timed reads across single and vectored buffers.
 Expect `DEVICE_PERMISSIONS_OK` and exit status 0.
+
+Build `tests/tmpfs_copy_cursor.c` with the same flags. Run `/probe --copy-only`
+on Linux FW and RNGK to check partial user copies, sparse blocks, preallocation
+and truncate followed by re-extension. Expect `TMPFS_COPY_OK`. Run `/probe`
+without arguments on RNGK to also check the native directory cookies, fault
+recovery and path cache. Expect `TMPFS_COPY_CURSOR_OK`.
 
 Build `tests/syscall_edges.c` the same way. Run in a loopback-only guest
 with a writable `/tmp` and up to 64 CPUs. It checks descriptor and path

@@ -29,8 +29,8 @@
 //!    from joining, only a writer has a truly stable view of all the processes
 //!    within a cgroup subtree.
 //!
-//!    For example, fork and cgroup child creation use the read lock, while explicit
-//!    migration, process exit, and sub-controller activation use the write lock.
+//!    Clone and non-leader exit use the read lock. Migration, leader reaping
+//!    and sub-controller activation take the write lock.
 //!
 //! ### Locking Rules
 //!
@@ -168,17 +168,7 @@ impl CgroupMembership {
 
         // Remove the process from the old cgroup second.
         if let Some(old_cgroup) = old_cgroup {
-            old_cgroup
-                .with_inner_mut(|old_cgroup_processes| {
-                    old_cgroup_processes.remove(&process.pid()).unwrap();
-                    if old_cgroup_processes.is_empty() {
-                        let old_count = old_cgroup.populated_count.fetch_sub(1, Ordering::Relaxed);
-                        if old_count == 1 {
-                            old_cgroup.propagate_sub_populated();
-                        }
-                    }
-                })
-                .unwrap();
+            self.remove_process_from_node(process.pid(), &old_cgroup);
 
             // Linux charges each destination before releasing its source.
             // A shared ancestor observes one extra task at peak, not a whole group.
@@ -235,6 +225,18 @@ impl CgroupMembership {
         Ok(())
     }
 
+    fn remove_process_from_node(&mut self, pid: Pid, group: &CgroupNode) {
+        group
+            .with_inner_mut(|members| {
+                members.remove(&pid).unwrap();
+                if members.is_empty() && group.populated_count.fetch_sub(1, Ordering::Relaxed) == 1
+                {
+                    group.propagate_sub_populated();
+                }
+            })
+            .unwrap();
+    }
+
     /// Moves a process to the root cgroup.
     pub(crate) fn move_process_to_root(&mut self, process: &Process) {
         let old_cgroup = if let Some(old_cgroup) = process.cgroup().get() {
@@ -246,17 +248,7 @@ impl CgroupMembership {
 
         process.set_cgroup(None);
 
-        old_cgroup
-            .with_inner_mut(|old_cgroup_processes| {
-                old_cgroup_processes.remove(&process.pid()).unwrap();
-                if old_cgroup_processes.is_empty() {
-                    let old_count = old_cgroup.populated_count.fetch_sub(1, Ordering::Relaxed);
-                    if old_count == 1 {
-                        old_cgroup.propagate_sub_populated();
-                    }
-                }
-            })
-            .unwrap();
+        self.remove_process_from_node(process.pid(), &old_cgroup);
 
         // Uncharge the pids sub-controller for the old cgroup.
         old_cgroup

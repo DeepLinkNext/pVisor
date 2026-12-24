@@ -18,7 +18,7 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    process::collect_process_creation_count,
+    process::collect_task_creation_count,
     sched::nr_runnable,
     thread::collect_context_switch_count,
     time::{
@@ -96,8 +96,8 @@ impl StatFileOps {
             writeln!(printer, "btime {}", 0)?;
         }
 
-        // Process count (number of created processes since boot)
-        writeln!(printer, "processes {}", collect_process_creation_count())?;
+        // Linux's "processes" field includes thread creation.
+        writeln!(printer, "processes {}", collect_task_creation_count())?;
 
         // Running and blocked processes
         writeln!(printer, "procs_running {}", nr_runnable())?;

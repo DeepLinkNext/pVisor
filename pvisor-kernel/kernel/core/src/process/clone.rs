@@ -29,7 +29,7 @@ use crate::{
         NsProxy, UserNamespace,
         pid_file::PidFile,
         posix_thread::{PosixThread, ThreadLocal, allocate_posix_tid},
-        stats::PROCESS_CREATION_COUNTER,
+        stats::TASK_CREATION_COUNTER,
     },
     thread::{AsThread, Tid},
     vm::vmar::{Vmar, VmarHandle},
@@ -329,7 +329,7 @@ pub(crate) fn clone_child(
         }
     };
     uid_charge.publish();
-    PROCESS_CREATION_COUNTER
+    TASK_CREATION_COUNTER
         .get()
         .unwrap()
         .add_on_cpu(CpuId::current_racy(), 1);

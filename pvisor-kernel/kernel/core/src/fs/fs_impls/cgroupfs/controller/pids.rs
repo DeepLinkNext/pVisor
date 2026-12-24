@@ -144,7 +144,7 @@ impl super::SubControlStatic for PidsController {
 
 /// Hierarchical pids charge/uncharge operations.
 impl super::SubController<PidsController> {
-    /// Charges one process across the hierarchy without limit checking.
+    /// Charges migrating tasks across the hierarchy without limit checking.
     ///
     /// This is used for explicit migration (writing to `cgroup.procs`),
     /// where `pids.max` is not enforced per cgroupv2 semantics.
