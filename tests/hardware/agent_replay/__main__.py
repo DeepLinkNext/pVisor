@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from . import dataset, runner
+from . import dataset, report, runner
 
 
 def main():
@@ -19,9 +19,12 @@ def main():
     parser.add_argument(
         "--execute", action="store_true", help="run trusted commands as root in guests"
     )
+    parser.add_argument("--report", type=Path, help="compare a saved run without starting guests")
     args = parser.parse_args()
+    if args.report and (args.execute or args.out):
+        parser.error("--report cannot be used with --execute or --out")
     if args.pack and args.slot is None:
-        if args.execute:
+        if args.execute or args.report:
             parser.error("select a single --slot before executing")
         dataset.verify(args.pack)
         return
@@ -32,6 +35,8 @@ def main():
             parser.error("external selection requires --pack")
         meta, steps = dataset.smoke()
     print(meta["id"], len(steps), "commands", meta["commands_sha256"])
+    if args.report:
+        return int(not report.compare(args.report, meta, steps)["aligned"])
     if not args.execute:
         return
     if not args.out or args.out.exists():
@@ -44,7 +49,8 @@ def main():
         args.image = args.image or "python:3.12-bookworm"
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C"}
     runner.run(args, meta, steps, env)
+    return int(not report.compare(args.out, meta, steps)["aligned"])
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
