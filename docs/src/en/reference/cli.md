@@ -134,7 +134,7 @@ project's default network. Startup can wait for declared dependency conditions,
 including health and successful completion. Place `-f FILE` and `-p PROJECT`
 before the subcommand. `down` retains images and managed volumes by default.
 Check the supported options and examples before moving an existing Compose
-project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/README.md#compose-command-profile-experimental)
+project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### Staged container binds (Linux only) {#container-staged-binds}
 
@@ -990,12 +990,16 @@ execution.
 
 `pvisor spawn` has one canonical `RunConfig`. The CLI covers its common fields,
 but `run.inherit_env` currently has no direct CLI switch. Moreover,
-`apply_safe_defaults` currently clears environment inheritance for non-Codex
+the CLI currently clears environment inheritance for non-Codex
 CLI commands even without `--safe`; the ZCode host adapter re-enables it for
 direct `zcode`. Treat TOML `inherit_env` as ineffective on those CLI paths.
-`--config` reads an explicit TOML `RunConfig`; `--spec` requires a prepared
-JSON `RunSpec` for delegated execution and cannot be combined with other Run
-overrides. pVisor does not discover a hidden project configuration file.
+`--config` reads an explicit TOML `RunConfig`. pVisor does not discover a
+hidden project configuration file.
+
+`--spec` executes a prepared JSON `RunSpec` on the host. It requires
+`--result-file` and accepts only `--stage` and `--executor host` alongside it.
+Set timeouts, resource limits and policy in the JSON itself. Other options
+and replacement commands are rejected before execution.
 
 ```bash
 pvisor spawn \

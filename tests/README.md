@@ -32,7 +32,7 @@ toolchain; native runners own discovery, selection and results.
 | Layer | Location | What it checks |
 | --- | --- | --- |
 | Rust implementation tests | `#[cfg(test)]` modules beside implementations | Private logic, invariants and private-state regressions |
-| Rust contracts and integration | `crates/*/tests/` | Public APIs, durable records, CLI and cross-component workflows |
+| Rust contracts and integration | `crates/*/tests/`, `apps/*/tests/` | Public APIs, durable records, CLI and cross-component workflows |
 | Python unit | `tests/unit/` | Logic, formats, policy and adapter decisions with external operations mocked |
 | Python process regression | `tests/regression/` | Real children, toolchains, PTYs and process-lifecycle boundaries |
 | Feature specifications and regressions | `tests/spec/<feature>/` | Native Scrut product contracts and their co-located executable regressions; see [specification layout](spec/README.md) |

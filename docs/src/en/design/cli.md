@@ -56,7 +56,15 @@ Embedded callers can use the cooperative AgentCtl protocol to quiesce participat
 
 ## Configuration precedence
 
-`--config` accepts TOML `RunConfig`; `--spec` accepts prepared JSON `RunSpec`. Explicit scalar options override file values; repeated list options replace the complete list; the command after `--` replaces `run.command`. `--container-image` and `--rootfs` can infer a matching executor, though automation should specify `--executor` explicitly.
+`--config` loads a TOML `RunConfig` instead of personal Agent defaults. The command
+after `--` replaces `run.command`. The CLI resolves the program, executor and
+Gateway routes before applying the safe preset directly to `RunConfig`. Explicit
+CLI settings override preset and file defaults. File rules append unless cleared.
+`--container-image` and `--rootfs` can infer an executor; automation should set
+`--executor` explicitly.
+
+`--spec` takes a prepared JSON `RunSpec` and bypasses configuration merging.
+It requires `--result-file` and permits only `--stage` and `--executor host` in addition.
 
 The public workflow is simple: start a Session, inspect evidence, then decide what to do with staged effects. See [Executors](../guides/executors/index.md) for provider behavior and [CLI reference](../reference/cli.md) for all options.
 
@@ -108,10 +116,11 @@ process-entry or argument-parsing overhead.
 
 ## Implementation ownership {#implementation-ownership}
 
-`cli/host.rs` owns typed owner bootstrap and live VM option validation;
-`cli/host_service.rs` owns frontend/owner lifecycle, record-based routing and
-protocol compatibility. `cli/host_process.rs` owns process trees and terminal
-handoff; `cli/host_image.rs` retains macOS loaded/disk Mach-O UUID checks.
+In `apps/cli/src/`, `host/protocol.rs` defines typed bootstrap messages and
+`session/live_vm.rs` validates live VM options. `host/frontend.rs` routes requests
+and launches the owner in `host/owner.rs`. `host/process.rs` manages process
+trees and terminal handoff; `host/executable.rs` verifies executable identity
+with `host/macho.rs` checking loaded and on-disk Mach-O UUIDs on macOS.
 `runtime/host_transport.rs` shares private paths, bounded newline JSON and peer
 checks. Instance control uses `pvisor-instance-control-3`, independently of caller
 binary digest. Internal `SessionCommand` DTOs currently cover all commands, but only
@@ -121,6 +130,6 @@ Core owns shared Host envelopes and supervisor definitions; daemon admission is
 unchanged. See [owner lifecycle](architecture.md#host-session-service) and
 [existing internal channels and cleanup order](architecture.md#owner-internal-control).
 
-`cli/run.rs` owns new Session configuration and startup. `cli/run/lifecycle.rs` owns workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
+`session/args.rs` and `session/config.rs` parse and merge launch options. `session/spawn.rs` starts configured Sessions; `session/spec.rs` runs prepared JSON without reapplying defaults. `session/layout.rs` resolves workspace and storage paths. `session/execution.rs` wires drivers, reports executor outcomes and waits for completion. `session/fork.rs` handles workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
 
 Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. Gateway persists canonical events and excludes drafts before actor dispatch; it has no live Markdown compatibility option or retired draft projection command.

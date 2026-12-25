@@ -62,6 +62,39 @@ fn image(client: CacheClient, digest: String, base: &Path) -> DirectImage {
     DirectImage::new(source, base).unwrap()
 }
 
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[test]
+fn vm_clones_hold_the_image_projection_until_the_last_owner_drops() {
+    use pvisor_vm::api::RuntimeSupport;
+    let (temp, _server, client, digest) = fixture();
+    let image = image(client, digest, temp.path());
+    let root = image.root().canonicalize().unwrap();
+    let mut settings = crate::VmSettings {
+        rootfs: Some(root.clone()),
+        rootfs_immutable: true,
+        ..Default::default()
+    };
+    if pvisor_vm::api::VmPlatform::embedded_kernel().is_none() {
+        fs::write(
+            temp.path()
+                .join(pvisor_vm::api::VmPlatform::firmware_name()),
+            b"fixture",
+        )
+        .unwrap();
+        settings.library_dir = Some(temp.path().to_owned());
+    }
+    let mut executor = crate::VmExecutor::new(settings).unwrap();
+    executor.retain_image(image).unwrap();
+    let running = executor.clone();
+    drop(executor);
+    assert!(root.is_dir());
+    drop(running);
+    assert!(!root.exists());
+}
+
 #[test]
 fn private_experiments_are_strict_without_changing_process_environment() {
     assert!(!experiment_setting("test", None).unwrap());

@@ -28,10 +28,14 @@ def _make_budget():
 class ApplicationBoundaryTests(unittest.TestCase):
     def test_application_owns_cli_entry_points_without_leaking_into_engines(self):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
-        self.assertEqual(workspace["default-members"], ["crates/pvisor-cli"])
+        self.assertEqual(workspace["default-members"], ["apps/cli"])
+        for name in ("cli", "daemon", "shim"):
+            self.assertIn(f"apps/{name}", workspace["members"])
+            manifest = tomllib.loads((ROOT / f"apps/{name}/Cargo.toml").read_text())
+            self.assertEqual(manifest["package"]["name"], f"pvisor-{name}")
         runtime = tomllib.loads((ROOT / "crates/pvisor/Cargo.toml").read_text())
         replay = tomllib.loads((ROOT / "crates/pvisor-replay/Cargo.toml").read_text())
-        app = tomllib.loads((ROOT / "crates/pvisor-cli/Cargo.toml").read_text())
+        app = tomllib.loads((ROOT / "apps/cli/Cargo.toml").read_text())
         self.assertNotIn("clap", runtime["dependencies"])
         self.assertNotIn("pvisor-cli", runtime["dependencies"])
         self.assertFalse((ROOT / "crates/pvisor/src/bin").exists())
@@ -127,7 +131,7 @@ class ApplicationBoundaryTests(unittest.TestCase):
             (tmp_path / "crates" / "pvisor" / "src").mkdir(parents=True)
             (tmp_path / "crates" / "pvisor" / "src" / "lib.rs").write_text("pub struct Value;\n")
             (tmp_path / "crates" / "pvisor-core" / "src").mkdir(parents=True)
-            app = tmp_path / "crates/pvisor-cli/src"
+            app = tmp_path / "apps/cli/src"
             app.mkdir(parents=True)
             (app / "main.rs").write_text("pub fn application() {}\n" * 2000)
             resources.enter_context(
@@ -187,8 +191,8 @@ class ApplicationBoundaryTests(unittest.TestCase):
         )
         assert sources == [
             "crates/pvisor/src/runtime/bundle.rs",
-            "crates/pvisor-cli/src/cli/runtime.rs",
-            "crates/pvisor-cli/src/cli/checkpoint.rs",
-            "crates/pvisor-cli/src/cli/product.rs",
+            "apps/cli/src/session/status.rs",
+            "apps/cli/src/session/checkpoint.rs",
+            "apps/cli/src/session/review.rs",
         ]
         assert all((ROOT / source).is_file() for source in sources)

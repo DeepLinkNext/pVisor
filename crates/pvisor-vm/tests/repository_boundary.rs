@@ -221,6 +221,7 @@ fn external_rust_callers_do_not_import_the_old_runtime() {
 }
 
 fn inspect_external_sources(root: &Path) {
+    inspect_sources(&root.join("apps"));
     inspect_sources(&root.join("crates"));
     inspect_sources(&root.join("benchmark"));
 }
@@ -230,6 +231,7 @@ fn external_source_scan_checks_guest_preload_without_a_tools_directory() {
     let root = tempfile::tempdir().unwrap();
     let preload = root.path().join("crates/pvisor-guest/allocator-reclaim");
     std::fs::create_dir_all(&preload).unwrap();
+    std::fs::create_dir(root.path().join("apps")).unwrap();
     std::fs::create_dir(root.path().join("benchmark")).unwrap();
     let source = preload.join("reclaim.rs");
     std::fs::write(&source, "use supported::krun_vmm; fn worker() {}\n").unwrap();

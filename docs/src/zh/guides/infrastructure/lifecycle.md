@@ -151,4 +151,4 @@ RAM 基底，各自保留私有写入与文件系统状态。回收内存需要�
 并在派发工作前等待许可就绪。等待期间禁止直接 exec 或在 guest 中继续后台工作。
 服务仅管理已登记的 VM，并保留原 Execution 身份。OpenSandbox/E2B SDK 的
 生命周期调用有独立入口。
-[压力调度与 owner 协议](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)
+[压力调度与 owner 协议](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)

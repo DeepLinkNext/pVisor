@@ -21,6 +21,10 @@ pub struct VmExecutor {
 }
 
 impl VmExecutor {
+    pub(crate) fn retain_image(&mut self, _: crate::cache::DirectImage) -> anyhow::Result<()> {
+        anyhow::bail!("VM execution is unsupported on Intel macOS")
+    }
+
     pub(crate) fn workspace_rootfs_owner(
         &self,
         _workspace_store: &std::path::Path,

@@ -1,4 +1,5 @@
 include Cargo.toml Cargo.lock rust-toolchain.toml mise.toml mise.lock uv.lock .cargo/config.toml NOTICE LICENSE
+recursive-include apps *
 recursive-include crates *
 recursive-include vendor *
 recursive-include scripts *.py *.sh

@@ -4,7 +4,7 @@ on:
     paths:
       - ".github/workflows/root-stage.yml"
       - "crates/pvisor/**"
-      - "crates/pvisor-cli/**"
+      - "apps/cli/**"
       - "crates/pvisor-vm/**"
       - "crates/pvisor-guest/**"
       - "pvisor-kernel/**"

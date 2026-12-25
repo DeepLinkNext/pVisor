@@ -365,7 +365,7 @@ impl Native {
                     .args(["--force", "--sign", "-", "--entitlements"])
                     .arg(
                         Path::new(env!("CARGO_MANIFEST_DIR"))
-                            .join("../pvisor/macos-hypervisor.entitlements")
+                            .join("../../crates/pvisor/macos-hypervisor.entitlements")
                     )
                     .arg(&binary)
                     .status()
@@ -928,7 +928,7 @@ fn session_native_vm_uses_shared_supervision() {
     Native::new().session(
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../pvisor-guest/tests/fixtures/reap_orphans.sh"
+            "/../../crates/pvisor-guest/tests/fixtures/reap_orphans.sh"
         )),
         0,
     );
@@ -995,7 +995,7 @@ fn docker_native_vm_lifecycle_streams_terminal_and_persistent_upper() {
     let native = Native::new();
     let reap_orphans = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../pvisor-guest/tests/fixtures/reap_orphans.sh"
+        "/../../crates/pvisor-guest/tests/fixtures/reap_orphans.sh"
     ));
     native.call(
         &[

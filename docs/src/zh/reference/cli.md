@@ -116,7 +116,7 @@ pvisor compose down
 每个服务运行在独立 VM 中，可通过名称在项目默认网络内互访。启动时可等待声明的
 依赖条件，包括健康检查和成功退出。把 `-f FILE` 和 `-p PROJECT` 放在子命令前。
 `down` 默认保留镜像与托管卷。迁移现有 Compose 项目前请核对支持的参数和示例。
-[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/README.md#compose-command-profile-experimental)
+[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### 容器绑定挂载暂存（仅 Linux） {#container-staged-binds}
 
@@ -820,11 +820,14 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 ## 一套配置模型
 
 `pvisor spawn` 只有一份规范 `RunConfig`。CLI 覆盖常用字段，但 `run.inherit_env`
-当前没有对应的直接 CLI 开关。而且 `apply_safe_defaults` 当前会在未指定 `--safe` 的
+当前没有对应的直接 CLI 开关。而且 CLI 当前会在未指定 `--safe` 的
 非 Codex CLI 命令上清除环境继承；直接 `zcode` 的 host 适配又会重新启用它。
 这些 CLI 路径上的 TOML `inherit_env` 目前不能按配置值生效。
-`--config` 读取显式声明的 TOML `RunConfig`；`--spec` 要求准备好的 JSON
-`RunSpec` 用于委托执行，不能与其他 Run 覆盖项组合。pVisor 不会发现隐藏的项目配置文件。
+`--config` 读取显式声明的 TOML `RunConfig`。pVisor 不会自动发现隐藏的项目配置文件。
+
+`--spec` 在宿主机上执行已准备好的 JSON `RunSpec`，必须指定 `--result-file`，
+另可指定 `--stage` 和 `--executor host`。超时、资源限制和策略请写入 JSON。
+其他选项和替换命令会在执行前被拒绝。
 
 ```bash
 pvisor spawn \

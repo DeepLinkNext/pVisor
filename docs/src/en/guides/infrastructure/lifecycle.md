@@ -153,4 +153,4 @@ delegated cgroup v2 subtree. The owner marks safe waits and obtains a ready
 permit before dispatching work. Keep direct exec and background guest work out
 of those waits. The service applies only to enrolled VMs and retains their
 original execution identity. OpenSandbox/E2B SDK lifecycle calls remain separate.
-[Pressure scheduling and owner protocol](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)
+[Pressure scheduling and owner protocol](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)

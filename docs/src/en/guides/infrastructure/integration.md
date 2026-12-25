@@ -43,7 +43,7 @@ Rust applications directly manage executors, drivers, waiting, and cleanup. Canc
 
 The shim connects containerd task/exec operations to host execution or an explicitly selected VM path. It is a separate entry point from the native CLI's OCI executor, which invokes `runc`/`crun` through `pvisor spawn --executor container` and retains the Session workflow.
 
-VM shim CPU/RAM annotations configure VM shape. Some host OCI constraints are accepted as no-ops, so their presence does not establish enforcement inside the guest. See the [shim README](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-shim/README.md) for registration, guest exec, mounts, and support scope. After registration, validate the controls and data paths required by the workload before deployment.
+VM shim CPU/RAM annotations configure VM shape. Some host OCI constraints are accepted as no-ops, so their presence does not establish enforcement inside the guest. See the [shim README](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md) for registration, guest exec, mounts, and support scope. After registration, validate the controls and data paths required by the workload before deployment.
 
 On Linux nodes, set `vm.default_network` in `/etc/pvisor-shim/config.json`
 (or the file selected by `PVISOR_SHIM_CONFIG`) to supply an egress posture
@@ -51,7 +51,7 @@ when a VM task has no `io.pvisor.vm.network` annotation. Set `vm.auto_expose`
 to opt in to TCP relays for eligible guest listeners inside the pod network
 namespace. This requires the guest control channel and adds no authentication.
 Use pod NetworkPolicy and service-level authentication for reachability.
-[Shim node configuration](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-shim/README.md#node-config)
+[Shim node configuration](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md#node-config)
 
 ## Image caching is a shared service {#cache}
 

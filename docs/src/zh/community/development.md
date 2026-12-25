@@ -28,9 +28,9 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | 目录 | 职责 |
 |---|---|
 | `crates/pvisor/` | 可嵌入运行时、Session/Execution 编排、执行器、持久化 Session 服务、镜像准备和缓存机制 |
-| `crates/pvisor-cli/` | 两个应用二进制、CLI 命令、终端适配和 replay 伴随程序分派 |
+| `apps/cli/` | 两个应用二进制、CLI 命令、终端适配和 replay 伴随程序分派 |
 | `crates/pvisor-vm/` | 原生 VM 运行时、跨平台 API、私有 VMM／平台实现、内嵌 guest 和内核／固件接入 |
-| `crates/pvisor-daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
+| `apps/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
 | `crates/pvisor-core/` | Operation、Placement、策略、对外交互和 Event 契约 |
 | `crates/pvisor-journal/` | 共享事实 Journal 存储与读取 |
 | `crates/pvisor-gateway/` | Agent 协议转发、转换、采集与投影 |
@@ -38,15 +38,15 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor-overlayfs/` | FUSE 适配及挂载 |
 | `crates/pvisor-overlaynet/` | 出站策略、HTTP 代理和 VM virtio-net 数据通路 |
 | `crates/pvisor-guest/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
-| `crates/pvisor-shim/` | containerd Runtime v2 shim，可选 VM 执行 |
+| `apps/shim/` | containerd Runtime v2 shim，可选 VM 执行 |
 | `crates/pvisor-replay/` | 回放规划、原生 Agent 适配器和续跑协议桥 |
 | `pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
-| `crates/*/tests/` | Rust 集成测试；单元测试跟随所属模块 |
+| `apps/*/tests/`、`crates/*/tests/` | Rust 集成测试；单元测试跟随所属模块 |
 | `tests/unit/`、`tests/regression/`、`tests/hardware/` | Python 单元、真实进程回归和显式硬件测试；共享 driver 与资源留在 `tests/` |
 | `examples/`、`benchmark/` | 可运行的产品场景和性能测量 |
 | `scripts/ci/` | CI 检查及冒烟测试入口 |
 | `docs/src/zh/`、`docs/src/en/` | 文档源；`docs/site/` 是生成产物 |
-| `vendor/` | 有补丁的第三方依赖；产品编排逻辑放在 `crates/` |
+| `vendor/` | 有补丁的第三方依赖；产品编排逻辑放在 `apps/` 和 `crates/` |
 
 workspace 内的直接普通依赖关系（包含目标平台限定的边；以下名称省略 `pvisor-` 前缀）：
 
@@ -75,15 +75,16 @@ core, guest ──> 不依赖其他 workspace crate
 
 | 实现入口 | 所有权 |
 | --- | --- |
-| `pvisor-cli/src/cli/mod.rs` | 按选中命令构造参数解析与分派；root help 描述命令组 |
-| `pvisor-cli/src/cli/host*.rs`、`run/` | 前端/owner 启动、终端、信号与 Session 命令适配 |
+| `apps/cli/src/cli.rs`、`windows.rs` | 根命令解析、帮助和分派 |
+| `apps/cli/src/session/`、`docker/` | Session 和 Docker 命令适配 |
+| `apps/cli/src/host/`、`terminal/` | 前端和 owner 启动、信号、终端处理和输出 |
 | `pvisor/src/runtime/session_service/` | 持久 Session 生命周期、workspace、fork、capture、视图与策略 |
 | `pvisor/src/runtime/execution_service.rs` | 同一进程内 live Execution 的 status/pause/resume/termination，供 Session 与 daemon 复用 |
 | `pvisor/src/session*`、`runtime/execution/mod.rs` | 一次 Execution 的驱动准备、执行与收尾 |
 | `pvisor/src/runtime/completion.rs` | Bundle 字节与终态结果绑定的完成提交及读取验证 |
 | `pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
-| `pvisor-daemon/src/daemon/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
-| `pvisor-daemon/src/native/`、`prepared_image.rs` | OpenSandbox/E2B guest 协议适配与模板发布 |
+| `apps/daemon/src/daemon/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
+| `apps/daemon/src/native/`、`prepared_image.rs` | OpenSandbox/E2B guest 协议适配与模板发布 |
 | `pvisor-replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
 
 CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件系统和网络实现分别留在所属 crate。共享策略与 wire DTO 由 Core 定义，普通 Session 与 daemon 复用进程内控制，但保留各自鉴权、准入、存储与确认清理。
@@ -144,7 +145,7 @@ AgentCtl 的实际 I/O 留在 pvisor；嵌入调用方提供 Core 审批通道�
 不会额外触发 Python 测试。
 
 仅使用运行时的 Rust 测试留在 `crates/pvisor/tests/`。
-可执行文件／前端集成测试（包括混合运行时与命令测试）归 `crates/pvisor-cli/tests/`；
+可执行文件／前端集成测试（包括混合运行时与命令测试）归 `apps/cli/tests/`；
 混合文件中的纯运行时用例仍保留在 `pvisor`。
 原生 VM 和依赖环境的测试保留原有前置条件及跳过／ignore 门槛；编译检查不代表真实 guest 验证。
 

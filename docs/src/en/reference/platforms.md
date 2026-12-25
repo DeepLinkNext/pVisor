@@ -38,8 +38,8 @@ for Linux containerd integration. Guest workloads must be Linux programs.
 See the [product binary inventory](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)
 and [build targets](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py).
 Adjacent-program permission checks and dispatch live in
-[companion discovery and trust checks](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/companions.rs);
-pool calls live in [automatic pool discovery](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/cli/daemon.rs).
+[companion discovery and trust checks](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/companions.rs);
+pool calls live in [automatic pool discovery](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/host/daemon.rs).
 
 ## Mechanisms and prerequisites today
 

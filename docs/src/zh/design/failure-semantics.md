@@ -57,12 +57,12 @@ Journal 恢复只修复合法完整前缀后的未完成尾部。已完成但损
 
 ## 源码入口 {#source-map}
 
-| 入口（`crates/` 下） | 负责的判断 |
+| 入口（除 `apps/` 开头的路径外，均在 `crates/` 下） | 负责的判断 |
 | --- | --- |
 | `pvisor/src/execution_context.rs`、`execution_context/lifecycle.rs` | 准备、派发、清理和事实发布 |
 | `pvisor/src/runtime/session_service/managed.rs` | 已接受 Execution 的 join、前端取消与终态发布 |
 | `pvisor/src/runtime/completion.rs`、`session_service/views.rs` | 结果与 Bundle 绑定、状态投影核对和 Unknown 的审查边界 |
-| `pvisor-cli/src/cli/host_service.rs` | 前端/owner 启动、私有取消通道、直接持久操作路由与进程清理 |
+| `apps/cli/src/host/` | 前端/owner 启动、私有取消通道、直接持久操作路由与进程清理 |
 | `pvisor/src/runtime/host_transport.rs`、`instance_control.rs` | 按记录校验端点、owner 命令与响应不确定性 |
 | `pvisor/src/runtime/registry.rs` | `session.lock`、Run 记录与仍在使用的 Overlay 内部控制 |
 | `pvisor-journal/src/journal.rs` | Rejected/Unknown、poisoned、去重和 reopen |

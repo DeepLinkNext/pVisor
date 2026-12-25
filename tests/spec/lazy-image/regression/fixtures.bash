@@ -49,7 +49,7 @@ lazy_start_registry() {
     esac
   fi
   LAZY_PLATFORM="linux/$architecture"
-  cp "$PVISOR_PROJECT_ROOT/crates/pvisor-cli/tests/common/registry.py" "$CASE_ROOT/registry.py"
+  cp "$PVISOR_PROJECT_ROOT/apps/cli/tests/common/registry.py" "$CASE_ROOT/registry.py"
   python3 "$CASE_ROOT/registry.py" "$CASE_ROOT/registry" "$architecture" \
     > "$CASE_ROOT/registry-ready.json" 2> "$CASE_ROOT/registry.stderr" &
   LAZY_REGISTRY_PID=$!

@@ -59,7 +59,7 @@ pvisor run --rm alpine:3.20 echo hello
 [Docker 上手教程](https://deeplinknext.github.io/pVisor/zh/start/first-run/#docker-style)
 包含保持沙箱运行、执行后续命令、检查状态和清理的步骤。
 当前提供实验性的 Docker 兼容命令子集，包括基于镜像的
-[`pvisor compose`](crates/pvisor-cli/README.md#compose-command-profile-experimental)；
+[`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental)；
 不提供 Docker Engine API，也不支持完整的 Compose 规范。
 
 在支持的 Unix 命令范围内，`alias docker=pvisor` 使用同一套 Session 运行时：
@@ -138,8 +138,8 @@ pVisor 也为 Agent 推理、评测和 RL 后训练提供执行环境。资源�
 - 原生 Session：使用 `pvisor spawn` 选择 Host、OCI 或 VM 执行，显式启用暂存后进行 review/apply。
 - Agent 插件：[Pi、DSH 和 Codex 任务适配器](docs/src/zh/guides/agents/plugins.md)沿用原生 `spawn → review → apply/drop`；不接管 Agent 内置工具。
 - 嵌入式运行时：集成 [Rust runtime](crates/pvisor/README.md)。
-- 平台 API：使用[本地 daemon](crates/pvisor-daemon/README.md)接入 Linux/KVM 上部分 OpenSandbox/E2B SDK profile，或使用 [containerd shim](crates/pvisor-shim/README.md)。
-- 容器工作流：实验性的 [Docker 风格 CLI](crates/pvisor-cli/README.md#docker-command-profile-experimental)为每个容器运行一个 VM。
+- 平台 API：使用[本地 daemon](apps/daemon/README.md)接入 Linux/KVM 上部分 OpenSandbox/E2B SDK profile，或使用 [containerd shim](apps/shim/README.md)。
+- 容器工作流：实验性的 [Docker 风格 CLI](apps/cli/README.md#docker-command-profile-experimental)为每个容器运行一个 VM。
 
 这些接口分别定义生命周期和能力范围。Daemon 不提供原生 Session 的 stage/apply 语义；容器暂存挂载有独立的 review/apply/drop 契约。
 需要调用脚本示例时，从 [VM 工具执行教程](https://deeplinknext.github.io/pVisor/zh/start/infrastructure/)开始；

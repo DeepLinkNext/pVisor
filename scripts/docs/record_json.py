@@ -112,9 +112,9 @@ def main():
         )
     sources = [
         "crates/pvisor/src/runtime/bundle.rs",
-        "crates/pvisor-cli/src/cli/runtime.rs",
-        "crates/pvisor-cli/src/cli/checkpoint.rs",
-        "crates/pvisor-cli/src/cli/product.rs",
+        "apps/cli/src/session/status.rs",
+        "apps/cli/src/session/checkpoint.rs",
+        "apps/cli/src/session/review.rs",
     ]
     provenance = {
         "kind": "actual CLI output; paths, identities and numeric wall-clock fields normalized",

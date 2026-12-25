@@ -64,9 +64,13 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 ## 配置优先级
 
-`--config` 接受 TOML `RunConfig`，`--spec` 接受准备好的 JSON `RunSpec`。显式 scalar 选项覆盖文件值；
-重复的 list 选项替换整个列表；`--` 后的命令替换 `run.command`。`--container-image` 与
-`--rootfs` 可以推断匹配的 executor；自动化场景仍建议显式指定 `--executor`。
+`--config` 加载 TOML `RunConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
+`run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `RunConfig`
+应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
+`--container-image` 与 `--rootfs` 可以推断执行器；自动化场景建议显式指定 `--executor`。
+
+`--spec` 接受准备好的 JSON `RunSpec`，不参与配置合并。必须指定 `--result-file`，
+另可指定 `--stage` 和 `--executor host`。
 
 公共工作流保持简单：启动 Session，检查 Evidence，然后明确决定 staged effect 的去向。Provider
 行为见[执行环境](../guides/executors/index.md)，完整选项见 [CLI 参考](../reference/cli.md)。
@@ -125,10 +129,11 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 
 ## 实现职责 {#implementation-ownership}
 
-`cli/host.rs` 负责类型化 owner 启动与 live VM 选项校验；
-`cli/host_service.rs` 负责前端/owner 生命周期、按记录路由和协议兼容。
-`cli/host_process.rs` 管理进程树与终端交接；`cli/host_image.rs` 保留 macOS
-已加载/磁盘 Mach-O UUID 校验。`runtime/host_transport.rs` 共享私有路径、
+在 `apps/cli/src/` 下，`host/protocol.rs` 定义类型化启动消息，
+`session/live_vm.rs` 校验 live VM 选项。`host/frontend.rs` 按记录路由请求，
+并启动 `host/owner.rs` 中的 owner。`host/process.rs` 管理进程树与终端交接；
+`host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
+核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
 有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-3`，
 独立于调用方二进制摘要。内部 `SessionCommand` DTO 目前覆盖全部命令，只有
 spawn、fork、resume 用于启动同一二进制的 owner；其他命令直接执行或向 owner
@@ -137,6 +142,6 @@ Core 拥有共享 Host envelope 和 supervisor 定义，daemon 准入不变。
 参见 [owner 生命周期](architecture.md#host-session-service)及
 [现存内部通道与清理顺序](architecture.md#owner-internal-control)。
 
-`cli/run.rs` 负责新 Session 的配置与启动；`cli/run/lifecycle.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
+`session/args.rs` 和 `session/config.rs` 负责参数解析与配置合并。`session/spawn.rs` 启动配置好的 Session；`session/spec.rs` 执行已准备的 JSON 请求，不重新应用默认值。`session/layout.rs` 解析工作区与存储路径；`session/execution.rs` 组装驱动、报告执行器结果并等待完成。`session/fork.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
 
 Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。Gateway 保存规范事件，在 actor 分发前排除 draft，不再提供 live Markdown 兼容选项或旧草稿投影命令。

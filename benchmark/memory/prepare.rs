@@ -244,7 +244,7 @@ fn source_inputs(repository: &Path, names: &[u8]) -> Result<Value> {
             ".cargo/config.toml",
         ]
         .contains(&name.as_str())
-            || ["crates/", "vendor/", "fw/", "benchmark/criterion/"]
+            || ["apps/", "crates/", "vendor/", "fw/", "benchmark/criterion/"]
                 .iter()
                 .any(|p| name.starts_with(p))
             || (name.starts_with("benchmark/memory/")

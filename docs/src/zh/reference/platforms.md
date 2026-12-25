@@ -32,8 +32,8 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 须为 Linux 程序。
 
 参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py)。
-同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/companions.rs)，
-内存池调用见[自动池发现](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/cli/daemon.rs)。
+同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/companions.rs)，
+内存池调用见[自动池发现](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/host/daemon.rs)。
 
 ## 当前机制与准备条件
 

@@ -6,7 +6,7 @@ production reliability. Seeds reproduce scenario/payload choices; OS scheduling
 and dynamically allocated sandbox IDs remain nondeterministic.
 
 Prepare a digest-pinned native Ubuntu template and build/freeze the daemon and
-its adjacent firmware first; see the [daemon guide](../crates/pvisor-daemon/README.md).
+its adjacent firmware first; see the [daemon guide](../apps/daemon/README.md).
 An existing pooled-image store and SDK Python environment are required. No image
 pull, Docker daemon, global sysctl/cache change or memory-filling workload is used.
 

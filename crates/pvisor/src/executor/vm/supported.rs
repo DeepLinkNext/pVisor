@@ -113,6 +113,7 @@ fn default_idle_offload_minimum() -> std::time::Duration {
 pub struct VmExecutor {
     settings: VmSettings,
     rootfs_base: Option<std::sync::Arc<OwnedRootfsBase>>,
+    image: Option<std::sync::Arc<ImageLease>>,
     firmware_path: Option<PathBuf>,
     features: crate::features::FeatureSettings,
     private_ram: bool,
@@ -455,7 +456,24 @@ fn collect_host_authority_paths(
     Ok(paths)
 }
 
+struct ImageLease(crate::cache::DirectImage);
+
+impl std::fmt::Debug for ImageLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ImageLease").field(&self.0.root()).finish()
+    }
+}
+
 impl VmExecutor {
+    pub(crate) fn retain_image(&mut self, image: crate::cache::DirectImage) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.settings.rootfs.as_deref() == Some(image.root().canonicalize()?.as_path()),
+            "image attachment does not match VM rootfs"
+        );
+        self.image = Some(std::sync::Arc::new(ImageLease(image)));
+        Ok(())
+    }
+
     /// Prove the actual executor owns an authenticated prepared rootfs; a
     /// descriptor, immutable bool or arbitrary root path is not this receipt.
     pub(crate) fn workspace_rootfs_owner(
@@ -679,6 +697,7 @@ impl VmExecutor {
         let executor = Self {
             settings,
             rootfs_base: None,
+            image: None,
             firmware_path,
             features: Default::default(),
             private_ram: false,
