@@ -145,7 +145,8 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
 
 pub(super) fn dealloc(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
     let nr_frames = size / PAGE_SIZE;
-    if nr_frames > 4 {
+    // A contiguous segment can be returned one frame at a time.
+    if nr_frames > 4 || super::pools::in_reserve(addr) {
         super::pools::dealloc(guard, [(addr, size)].into_iter());
         return;
     }
