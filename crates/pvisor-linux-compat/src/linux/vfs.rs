@@ -53,8 +53,18 @@ pub(super) fn register(s: &mut Suite) {
         );
     }
     s.contract("virtiofs/root/nonroot-first-write", Scope::Staged, || {
+        let check_parent = || -> Result<()> {
+            let m = fs::metadata("/image-tmp")?;
+            let observed = (m.uid(), m.gid(), m.mode() & 0o7777);
+            ensure!(
+                observed == (0, 0, 0o1777),
+                "image-tmp uid/gid/mode: {observed:?}"
+            );
+            Ok(())
+        };
+        check_parent().context("before copy-up")?;
         nobody()?;
-        let f = tempfile::NamedTempFile::new_in("/image-tmp")?;
+        let f = tempfile::NamedTempFile::new_in("/image-tmp").context("create as nobody")?;
         ensure!(f.as_file().metadata()?.uid() == 65534);
         for path in [Path::new("/image-tmp"), f.path()] {
             ensure!(
@@ -64,10 +74,8 @@ pub(super) fn register(s: &mut Suite) {
                     == io::ErrorKind::PermissionDenied
             );
         }
-        f.close()?;
-        let m = fs::metadata("/image-tmp")?;
-        ensure!((m.uid(), m.gid(), m.mode() & 0o7777) == (0, 0, 0o1777));
-        Ok(())
+        f.close().context("unlink as nobody")?;
+        check_parent().context("after copy-up")
     });
     s.contract("virtiofs/root/distinct-device", Scope::GuestPair, || {
         let root = File::open("/")?.metadata()?;

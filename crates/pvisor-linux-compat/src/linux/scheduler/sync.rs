@@ -5,7 +5,7 @@ use libc::{
     FUTEX_REQUEUE as MOVE, FUTEX_WAIT as WAIT, FUTEX_WAIT_BITSET as WAIT_BIT, FUTEX_WAKE as WAKE,
     FUTEX_WAKE_BITSET as WAKE_BIT,
 };
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/sched_yield/peer-progress", Scope::Rngk, voluntary);
@@ -151,8 +151,8 @@ impl Words {
         self: &Arc<Self>,
         ms: i64,
         repeat: bool,
-    ) -> Result<(i32, thread::JoinHandle<Result<i64>>)> {
-        let (send, recv) = std::sync::mpsc::channel();
+    ) -> (mpsc::Receiver<i32>, thread::JoinHandle<Result<i64>>) {
+        let (send, recv) = mpsc::channel();
         let words = self.clone();
         let handle = thread::spawn(move || {
             let mut end: libc::timespec = unsafe { mem::zeroed() };
@@ -160,8 +160,9 @@ impl Words {
             end.tv_nsec += ms * 1_000_000;
             end.tv_sec += end.tv_nsec / 1_000_000_000;
             end.tv_nsec %= 1_000_000_000;
-            send.send(unsafe { libc::gettid() })?;
+            let tid = unsafe { libc::gettid() };
             if !repeat {
+                send.send(tid)?;
                 return Ok(words.call(0, WAIT_BIT, 0, ptr::from_ref(&end) as i64, 0, 1));
             }
             let zero = libc::timespec {
@@ -169,6 +170,7 @@ impl Words {
                 tv_nsec: 0,
             };
             for i in 0..128 {
+                send.send(tid)?;
                 ensure!(words.call(i % 2, WAIT_BIT, 0, 0, 0, 1) == 0);
                 if i % 16 == 15 {
                     ensure!(
@@ -178,15 +180,12 @@ impl Words {
                     ensure!(words.call(i % 2, WAIT, 1, 0, 0, 0) == -i64::from(libc::EAGAIN));
                 }
             }
+            send.send(tid)?;
             ensure!(words.call(0, WAIT, 0, 0, 0, 0) == -i64::from(libc::EINTR));
+            send.send(tid)?;
             Ok(words.call(1, WAIT, 0, 0, 0, 0))
         });
-        let tid = recv.recv_timeout(Duration::from_secs(1))?;
-        if !repeat {
-            thread::sleep(Duration::from_millis(1));
-            self.move_one(0, 1)?;
-        }
-        Ok((tid, handle))
+        (recv, handle)
     }
 }
 
@@ -204,12 +203,19 @@ fn requeue(mode: &str) -> Result<()> {
         }
         return Ok(());
     }
-    let (tid, t) = w.waiter(if mode == "timeout" { 250 } else { 2000 }, mode == "repeat")?;
+    let (started, t) = w.waiter(if mode == "timeout" { 250 } else { 2000 }, mode == "repeat");
+    let tid = sleeping_waiter(&started)?;
     let signal = || unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1) };
+    if mode != "repeat" {
+        w.move_one(0, 1)?;
+    }
     let mut expected = 0;
     match mode {
         "repeat" => {
             for i in 0..130 {
+                if i != 0 {
+                    ensure!(sleeping_waiter(&started)? == tid);
+                }
                 w.move_one(i % 2, 2)?;
                 if i == 128 {
                     ensure!(signal() == 0);
@@ -217,12 +223,15 @@ fn requeue(mode: &str) -> Result<()> {
                     if i < 128 {
                         ensure!(w.call(2, WAKE_BIT, 1, 0, 0, 2) == 0);
                     }
-                    ensure!(w.call(2, WAKE, 1, 0, 0, 0) == 1);
+                    let woke = w.call(2, WAKE, 1, 0, 0, 0);
+                    ensure!(woke == 1, "iteration {i}: wake={woke}");
                 }
             }
         }
         "mixed" => {
-            let (_, second) = w.waiter(2000, false)?;
+            let (ready, second) = w.waiter(2000, false);
+            sleeping_waiter(&ready)?;
+            w.move_one(0, 1)?;
             ensure!(w.call(1, MOVE, 1, 1, 2, 0) == 2);
             ensure!(w.call(2, WAKE, 1, 0, 0, 0) == 1);
             ensure!(second.join().unwrap()? == 0);

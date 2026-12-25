@@ -145,17 +145,7 @@ fn requeue(vector: bool) -> Result<()> {
                 }
                 Ok(())
             });
-            // Moving during Linux wait setup can make it retry on the old address.
-            let tid = started.recv_timeout(Duration::from_secs(1))?;
-            let path = format!("/proc/self/task/{tid}/stat");
-            let start = Instant::now();
-            while !fs::read_to_string(&path)?.contains(") S ") {
-                ensure!(
-                    start.elapsed() < Duration::from_secs(1),
-                    "waiter did not sleep"
-                );
-                std::thread::yield_now();
-            }
+            sleeping_waiter(&started)?;
             let mut pair = [entry(source), entry(dst)];
             pair[0].value = 1;
             ensure!(rc(libc::syscall(REQUEUE, pair.as_ptr(), 0, 0, 1)) == -i64::from(libc::EAGAIN));

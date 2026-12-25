@@ -317,6 +317,29 @@ fn parse(target: Target, cases: &[Case], output: &[u8]) -> Result<Run> {
     Ok(Run { header, rows })
 }
 
+fn prepare_staged_root(root: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // The lower root selects virtual ownership for rootless image copy-up.
+    let image_tmp = root.join("image-tmp");
+    fs::create_dir(&image_tmp)?;
+    for (path, identity) in [(root, b"0:0:040755"), (image_tmp.as_path(), b"0:0:041777")] {
+        let dir = fs::File::open(path)?;
+        // SAFETY: the open directory and the complete value live through fsetxattr.
+        support::ok(unsafe {
+            libc::fsetxattr(
+                dir.as_raw_fd(),
+                c"user.containers.override_stat".as_ptr(),
+                identity.as_ptr().cast(),
+                identity.len(),
+                libc::XATTR_CREATE,
+            )
+        })
+        .with_context(|| format!("set staged image metadata on {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn collect(
     target: Target,
     cases: &[Case],
@@ -354,10 +377,7 @@ fn collect(
         .arg(readonly.path())
         .args(["--memory", "256", "--task-stdio"]);
     if staged {
-        use std::os::unix::fs::PermissionsExt;
-        let image_tmp = root.path().join("image-tmp");
-        fs::create_dir(&image_tmp)?;
-        fs::set_permissions(image_tmp, fs::Permissions::from_mode(0o1777))?;
+        prepare_staged_root(root.path())?;
         cmd.arg("--stage-workspace").arg(stage.path());
         cmd.env(
             if target == Target::LinuxFw {

@@ -5,6 +5,8 @@ use std::{
     fs::File,
     io,
     os::fd::{AsRawFd, FromRawFd},
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
 };
 
 /// Normalize syscall failures without comparing platform-specific error strings.
@@ -46,6 +48,22 @@ pub(super) fn wait(pid: i32, flags: i32) -> Result<i32> {
 pub(super) fn page() -> usize {
     // SAFETY: sysconf takes no pointers.
     usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap()
+}
+
+// Requeue during Linux wait setup can make the waiter retry on its original
+// address. Match the current wait announcement before checking for sleep.
+pub(super) fn sleeping_waiter(started: &Receiver<i32>) -> Result<i32> {
+    let tid = started.recv_timeout(Duration::from_secs(1))?;
+    let path = format!("/proc/self/task/{tid}/stat");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&path)?.contains(") S ") {
+        ensure!(
+            start.elapsed() < Duration::from_secs(1),
+            "waiter {tid} did not sleep"
+        );
+        std::thread::yield_now();
+    }
+    Ok(tid)
 }
 
 pub(super) fn read_once(file: &File, len: usize) -> io::Result<Vec<u8>> {
