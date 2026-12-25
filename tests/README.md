@@ -254,6 +254,10 @@ and a previously accepted, unchanged stable tag run.
 
 ## Specialized workflows
 
+[Agent command replay](hardware/agent_replay/README.md) compares Docker, pVisor
+Linux and RNGK without model waits. The public fixture is opt-in and runs
+independently of the nightly suite.
+
 The daily [Nightly Build](../.github/workflows/nightly.yml) runs RNGK chaos
 alongside Terminal-Bench using one SHA-checked Linux runtime. The runner
 mixes the WAL pipeline, Docker and executor checkpoint/restart, seeded
