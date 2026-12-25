@@ -4,6 +4,7 @@ mod balancing;
 
 use core::{
     alloc::Layout,
+    ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -29,12 +30,61 @@ static GLOBAL_POOL_SIZE: AtomicUsize = AtomicUsize::new(0);
 // every request after ordinary buddies (including remote CPUs) are exhausted.
 static CONTIGUOUS: SpinLock<BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled> =
     SpinLock::new(BuddySet::new_empty());
-static CONTIGUOUS_RANGE: spin::Once<core::ops::Range<Paddr>> = spin::Once::new();
+static CONTIGUOUS_RANGE: spin::Once<Range<Paddr>> = spin::Once::new();
 
-pub(super) fn in_reserve(addr: Paddr) -> bool {
-    CONTIGUOUS_RANGE
+fn intersection(range: Range<Paddr>, reserve: &Range<Paddr>) -> Option<Range<Paddr>> {
+    let start = range.start.max(reserve.start);
+    let end = range.end.min(reserve.end);
+    (start < end).then_some(start..end)
+}
+
+// Check once per release. Cache drains and refill tails contain only ordinary frames.
+#[inline]
+pub(super) fn return_reserved(
+    guard: &DisabledLocalIrqGuard,
+    addr: Paddr,
+    size: usize,
+    reporting: bool,
+) -> bool {
+    let range = addr..addr + size;
+    let Some(part) = CONTIGUOUS_RANGE
         .get()
-        .is_some_and(|range| range.contains(&addr))
+        .and_then(|r| intersection(range.clone(), r))
+    else {
+        return false;
+    };
+    release_split(guard, range, part, reporting);
+    true
+}
+
+#[cold]
+fn release_split(
+    guard: &DisabledLocalIrqGuard,
+    range: Range<Paddr>,
+    part: Range<Paddr>,
+    reporting: bool,
+) {
+    if reporting {
+        super::free_report::note_free();
+    }
+    {
+        let mut pool = CONTIGUOUS.lock();
+        for (addr, order) in split_to_chunks(part.start, part.len()) {
+            // Keep idle hints, but never send the reserve to the immediate backlog.
+            insert(&mut pool, addr, order, reporting, false);
+        }
+    }
+    if range != part {
+        let ordinary = [
+            (range.start, part.start - range.start),
+            (part.end, range.end - part.end),
+        ];
+        dealloc_impl(
+            guard,
+            ordinary.into_iter().filter(|&(_, size)| size != 0),
+            reporting,
+        );
+    }
 }
 
 fn alloc_exact(
@@ -149,7 +199,7 @@ fn allocate(
     Some((addr, taken))
 }
 
-pub(super) fn dealloc(
+pub(super) fn dealloc_ordinary(
     guard: &DisabledLocalIrqGuard,
     segments: impl Iterator<Item = (Paddr, usize)>,
 ) {
@@ -158,7 +208,9 @@ pub(super) fn dealloc(
 }
 
 pub(super) fn return_report(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
-    dealloc_impl(guard, [(addr, size)].into_iter(), false);
+    if !return_reserved(guard, addr, size, false) {
+        dealloc_impl(guard, [(addr, size)].into_iter(), false);
+    }
 }
 
 fn dealloc_impl(
@@ -209,11 +261,7 @@ fn do_dealloc(
     segments.for_each(|(addr, size)| {
         split_to_chunks(addr, size).for_each(|(addr, order)| {
             let may_report = reporting && report.is_none();
-            let candidate = if in_reserve(addr) {
-                // Allow idle reporting but avoid lending the last contiguous
-                // run to the asynchronous reporting backlog.
-                insert(&mut CONTIGUOUS.lock(), addr, order, reporting, false)
-            } else if order >= MAX_LOCAL_BUDDY_ORDER {
+            let candidate = if order >= MAX_LOCAL_BUDDY_ORDER {
                 insert(global_pool.get(), addr, order, reporting, may_report)
             } else {
                 insert(local_pool, addr, order, reporting, may_report)
@@ -248,7 +296,7 @@ fn insert<const MAX_ORDER: BuddyOrder>(
 }
 
 pub(super) fn claim_idle(addr: Paddr, target: BuddyOrder) -> bool {
-    if in_reserve(addr) {
+    if CONTIGUOUS_RANGE.get().is_some_and(|r| r.contains(&addr)) {
         return CONTIGUOUS.lock().try_reserve_at(addr, target);
     }
     for cpu in all_cpus() {
@@ -340,6 +388,17 @@ mod test {
     use super::*;
     use crate::test::MockMemoryRegion;
     use ostd::{mm::PAGE_SIZE, prelude::ktest};
+
+    #[ktest]
+    fn batched_release_splits_at_both_reserve_boundaries() {
+        let reserve = 8..16;
+        assert_eq!(intersection(4..8, &reserve), None);
+        assert_eq!(intersection(16..17, &reserve), None);
+        assert_eq!(intersection(7..9, &reserve), Some(8..9));
+        assert_eq!(intersection(15..17, &reserve), Some(15..16));
+        assert_eq!(intersection(4..20, &reserve), Some(8..16));
+        assert_eq!(intersection(10..11, &reserve), Some(10..11));
+    }
 
     #[ktest]
     fn contiguous_tail_and_individually_returned_frames_coalesce() {

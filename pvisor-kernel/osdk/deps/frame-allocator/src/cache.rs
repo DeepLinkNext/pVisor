@@ -88,7 +88,7 @@ impl<const NR_CONT_FRAMES: usize, const COUNT: usize> CacheArray<NR_CONT_FRAMES,
                 }
             });
 
-            super::pools::dealloc(guard, segments);
+            super::pools::dealloc_ordinary(guard, segments);
         };
     }
 
@@ -145,9 +145,12 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
 
 pub(super) fn dealloc(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
     let nr_frames = size / PAGE_SIZE;
-    // A contiguous segment can be returned one frame at a time.
-    if nr_frames > 4 || super::pools::in_reserve(addr) {
-        super::pools::dealloc(guard, [(addr, size)].into_iter());
+    // A batch may join frames from different pools, even for a cacheable size.
+    if super::pools::return_reserved(guard, addr, size, true) {
+        return;
+    }
+    if nr_frames > 4 {
+        super::pools::dealloc_ordinary(guard, [(addr, size)].into_iter());
         return;
     }
 
@@ -159,6 +162,6 @@ pub(super) fn dealloc(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
         2 => cache.cache2.dealloc(guard, addr),
         3 => cache.cache3.dealloc(guard, addr),
         4 => cache.cache4.dealloc(guard, addr),
-        _ => super::pools::dealloc(guard, [(addr, size)].into_iter()),
+        _ => super::pools::dealloc_ordinary(guard, [(addr, size)].into_iter()),
     }
 }
