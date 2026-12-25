@@ -93,6 +93,12 @@ fn unknown_features_and_help_never_need_a_session_service() {
             "--help",
         ],
         vec!["--feature", "workload-aware-memory-offloading", "--help"],
+        vec![
+            "spawn",
+            "--feature",
+            "workload-aware-memory-offloading",
+            "--help",
+        ],
         vec!["help", "feature"],
     ] {
         let output = cli(&args);
@@ -111,6 +117,8 @@ fn old_feature_name_is_rejected_without_an_alias() {
         vec!["--feature", "vm-vcpu-observe", "feature"],
         vec!["feature", "list", "--feature=vm-vcpu-observe"],
         vec!["spawn", "--feature", "vm-vcpu-observe", "--", "true"],
+        vec!["spawn", "--feature=vm-vcpu-observe", "--", "true"],
+        vec!["--feature", "vm-vcpu-observe", "--", "true"],
         vec!["--feature=vm-vcpu-observe", "--", "true"],
     ] {
         let output = cli(&args);

@@ -981,6 +981,9 @@ fn removed_run_options_stay_off_the_cli_surface() {
     let advertised = advertised_run_options();
     for option in [
         "--workspace",
+        "--record-format",
+        "--overlayfs-mode",
+        "--overlayfs-lower",
         "--run-spec",
         "--no-config",
         "--filesystem-backend",

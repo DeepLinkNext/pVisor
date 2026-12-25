@@ -299,11 +299,13 @@ mod tests {
             );
         }
         assert_eq!(parse(&["--cpus", "1"]).cpus, 1);
-        for size in ["16m", "512M", "1gb", "536870912"] {
-            assert_eq!(
-                parse(&["--memory", size]).memory,
-                docker::memory(size).unwrap()
-            );
+        for (size, mib) in [
+            ("16m", 16),
+            ("512M", 512),
+            ("1gb", 1024),
+            ("536870912", 512),
+        ] {
+            assert_eq!(parse(&["--memory", size]).memory, mib, "{size}");
         }
     }
 

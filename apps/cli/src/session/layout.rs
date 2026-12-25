@@ -719,40 +719,7 @@ level = "warn"
     }
 
     #[test]
-    fn overlayfs_defaults_base_to_workspace_and_stage_to_run_storage() {
-        let temporary = tempfile::tempdir().unwrap();
-        let workspace = temporary.path().join("workspace");
-        let compose = temporary.path().join("compose");
-        let storage = temporary.path().join("run");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(&compose).unwrap();
-        std::fs::create_dir_all(&storage).unwrap();
-        let config = RunConfig {
-            overlayfs: Some(OverlayFsSettings {
-                compose: vec![compose.clone()],
-                ..OverlayFsSettings::default()
-            }),
-            ..RunConfig::default()
-        };
-
-        let hint = launch_overlay(&config, &workspace, &storage)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            hint.lower_dirs,
-            [
-                compose.canonicalize().unwrap(),
-                workspace.canonicalize().unwrap()
-            ]
-        );
-        assert_eq!(
-            hint.stage_dir.as_deref(),
-            Some(storage.canonicalize().unwrap().as_path())
-        );
-    }
-
-    #[test]
-    fn overlayfs_compose_preserves_bottom_to_top_priority() {
+    fn overlayfs_uses_workspace_base_and_orders_compose_layers_above_it() {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         let bottom = temporary.path().join("bottom");
@@ -761,24 +728,29 @@ level = "warn"
         for path in [&workspace, &bottom, &top, &storage] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let config = RunConfig {
-            overlayfs: Some(OverlayFsSettings {
-                compose: vec![bottom.clone(), top.clone()],
-                ..OverlayFsSettings::default()
-            }),
-            ..RunConfig::default()
-        };
-        let hint = launch_overlay(&config, &workspace, &storage)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            hint.lower_dirs,
-            [
-                top.canonicalize().unwrap(),
-                bottom.canonicalize().unwrap(),
-                workspace.canonicalize().unwrap()
-            ]
-        );
+        let workspace = workspace.canonicalize().unwrap();
+        let bottom = bottom.canonicalize().unwrap();
+        let top = top.canonicalize().unwrap();
+        for (compose, expected) in [
+            (vec![bottom.clone()], vec![&bottom, &workspace]),
+            (
+                vec![bottom.clone(), top.clone()],
+                vec![&top, &bottom, &workspace],
+            ),
+        ] {
+            let config = RunConfig {
+                overlayfs: Some(OverlayFsSettings {
+                    compose,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let hint = launch_overlay(&config, &workspace, &storage)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hint.lower_dirs.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(hint.stage_dir, Some(storage.canonicalize().unwrap()));
+        }
     }
 
     #[test]

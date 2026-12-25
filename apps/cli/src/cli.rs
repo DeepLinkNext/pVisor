@@ -506,6 +506,7 @@ mod feature_parser_tests {
         ] {
             let normalized =
                 normalize_default_spawn(args.into_iter().map(OsString::from).collect(), &command);
+            assert_ne!(normalized[1], "spawn");
             assert!(command.clone().try_get_matches_from(normalized).is_err());
         }
         assert!(matches!(
@@ -576,7 +577,6 @@ mod feature_parser_tests {
         let command = Cli::command();
         for args in [
             vec!["pvisor", "unknown-command", "--", "true"],
-            vec!["pvisor", "vm-run", "--rootfs", "root", "--", "/probe"],
             vec!["pvisor", "--config", "./docker", "images"],
             vec![
                 "pvisor", "--config", "./docker", "run", "image", "--", "true",
@@ -689,82 +689,31 @@ mod feature_parser_tests {
 
     #[test]
     fn root_enables_work_before_after_and_with_explicit_spawn() {
-        for args in [
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "spawn",
-                "--executor",
-                "vm",
-                "--",
-                "true",
-            ],
-            vec![
-                "pvisor",
-                "spawn",
-                "--feature=workload-aware-memory-offloading",
-                "--executor",
-                "vm",
-                "--",
-                "true",
-            ],
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "spawn",
-                "--executor",
-                "vm",
-                "--",
-                "true",
-            ],
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "--",
-                "true",
-            ],
+        for words in [
+            "pvisor --feature workload-aware-memory-offloading spawn --executor vm -- true",
+            "pvisor spawn --feature=workload-aware-memory-offloading --executor vm -- true",
+            "pvisor --feature workload-aware-memory-offloading -- true",
         ] {
-            let parsed = parse(&args);
-            assert!(matches!(parsed.command, Command::Spawn(_)));
+            let parsed = parse(&words.split_whitespace().collect::<Vec<_>>());
+            assert!(matches!(parsed.command, Command::Spawn(_)), "{words}");
             assert_eq!(
                 parsed.features,
-                [pvisor::features::Feature::WorkloadAwareMemoryOffloading]
+                [pvisor::features::Feature::WorkloadAwareMemoryOffloading],
+                "{words}"
             );
         }
     }
+
     #[test]
-    fn old_feature_name_is_rejected_without_an_alias() {
-        let command = Cli::command();
-        for (offset, args) in [
-            (3, vec!["pvisor", "--feature", "vm-vcpu-observe", "feature"]),
-            (
-                1,
-                vec!["pvisor", "spawn", "--feature=vm-vcpu-observe", "--", "true"],
-            ),
-            (
-                3,
-                vec!["pvisor", "--feature", "vm-vcpu-observe", "--", "true"],
-            ),
-        ] {
-            let mut words: Vec<_> = args.iter().map(OsString::from).collect();
-            if offset > 1 {
-                assert!(
-                    command_offset(&words)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("unknown feature 'vm-vcpu-observe'")
-                );
-            }
-            normalize_builtin(&mut words, &command, offset);
-            let error = command.clone().try_get_matches_from(words).unwrap_err();
+    fn invalid_spawn_features_are_value_errors() {
+        for name in ["unknown", "vm-vcpu-observe"] {
+            let error = Cli::try_parse_from(["pvisor", "spawn", "--feature", name, "--", "true"])
+                .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             assert!(
                 error
                     .to_string()
-                    .contains("unknown feature 'vm-vcpu-observe'")
+                    .contains(&format!("unknown feature '{name}'"))
             );
         }
     }
@@ -801,48 +750,7 @@ mod feature_parser_tests {
         assert_eq!(serde_json::to_value(roundtrip).unwrap(), value);
     }
     #[test]
-    fn query_synonyms_json_help_and_extensions_remain_commands() {
-        for args in [
-            vec!["pvisor", "feature"],
-            vec!["pvisor", "feature", "list", "--json"],
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "feature",
-                "--json",
-            ],
-        ] {
-            assert!(matches!(parse(&args).command, Command::Feature(_)));
-        }
-        let command = Cli::command();
-        for args in [
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "help",
-                "spawn",
-            ],
-            vec![
-                "pvisor",
-                "spawn",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "--help",
-            ],
-        ] {
-            let normalized =
-                normalize_default_spawn(args.iter().map(OsString::from).collect(), &command);
-            assert_eq!(
-                command
-                    .clone()
-                    .try_get_matches_from(normalized)
-                    .unwrap_err()
-                    .kind(),
-                clap::error::ErrorKind::DisplayHelp
-            );
-        }
+    fn extensions_are_not_implicit_workloads() {
         for name in [
             "custom-extension",
             "unsupported-docker-command",
@@ -856,16 +764,9 @@ mod feature_parser_tests {
         assert_eq!(
             normalize_default_spawn(
                 vec!["pvisor".into(), "replay".into(), "--help".into()],
-                &command
+                &Cli::command()
             )[1],
             "replay"
-        );
-        assert!(
-            command
-                .try_get_matches_from(["pvisor", "spawn", "--feature", "unknown", "--", "true"])
-                .unwrap_err()
-                .to_string()
-                .contains("unknown feature 'unknown'")
         );
     }
 }

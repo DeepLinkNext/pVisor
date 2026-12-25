@@ -1155,28 +1155,11 @@ mod tests {
     }
 
     #[test]
-    fn cold_ram_compression_is_explicit_selects_vm_and_preserves_config() {
-        let mut config = RunConfig::default();
-        apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(!config.vm.cold_ram_compression);
-        apply_run_options(
-            &mut config,
-            preset_args(&["--vm-cold-ram-compression", "--", "true"]),
-        )
-        .unwrap();
-        assert_eq!(config.run.executor, RunExecutorKind::Vm);
-        assert!(config.vm.cold_ram_compression);
-        assert!(!config.vm.ram_compression);
-        assert!(config.vm.ram_backing.is_none());
-        assert!(config.vm.memory_pool.is_none());
-        apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(config.vm.cold_ram_compression);
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(decoded.vm, config.vm);
-    }
-
-    #[test]
     fn vm_memory_bool_overrides_parse_and_apply_without_clobbering_omissions() {
+        let mut defaults = RunConfig::default();
+        let omitted = preset_args(&["--", "true"]);
+        apply_run_options(&mut defaults, omitted.clone()).unwrap();
+        assert!(!defaults.vm.cold_ram_compression && !defaults.vm.ram_dedup);
         for (index, flag) in [
             "--vm-ram-compression",
             "--vm-cold-ram-compression",
@@ -1233,6 +1216,16 @@ mod tests {
                             RunExecutorKind::Host
                         }
                     );
+                    if !initial && option.as_deref() == Some(flag) {
+                        assert_eq!(config.vm.ram_compression, flag == "--vm-ram-compression");
+                        assert!(config.vm.ram_backing.is_none() && config.vm.memory_pool.is_none());
+                        let settings = config.vm.clone();
+                        apply_run_options(&mut config, omitted.clone()).unwrap();
+                        assert_eq!(config.vm, settings, "{flag}");
+                        let decoded: RunConfig =
+                            toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+                        assert_eq!(decoded.vm, settings, "{flag}");
+                    }
                 }
             }
         }
@@ -1331,20 +1324,6 @@ mod tests {
             ])
             .is_err()
         );
-    }
-
-    #[test]
-    fn ram_dedup_is_explicit_selects_vm_and_preserves_config() {
-        let mut config = RunConfig::default();
-        apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(!config.vm.ram_dedup);
-        apply_run_options(&mut config, preset_args(&["--vm-ram-dedup", "--", "true"])).unwrap();
-        assert_eq!(config.run.executor, RunExecutorKind::Vm);
-        assert!(config.vm.ram_dedup);
-        apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(config.vm.ram_dedup);
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(decoded.vm, config.vm);
     }
 
     #[test]
@@ -1702,7 +1681,6 @@ access = "read"
         .unwrap();
         assert_eq!(config.run.executor, RunExecutorKind::Vm);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Auto);
-        use clap::CommandFactory;
         assert!(
             !Cli::command()
                 .find_subcommand("spawn")
@@ -1755,6 +1733,10 @@ sandbox = "required""#
                 let mut config = RunConfig::default();
                 apply_run_options(&mut config, preset_args(&args)).unwrap();
                 assert_eq!(
+                    config.overlayfs.unwrap().stage.as_deref(),
+                    Some(Path::new("/tmp/stage"))
+                );
+                assert_eq!(
                     config.filesystem,
                     if filesystem.is_some() {
                         FilesystemMode::Host
@@ -1772,11 +1754,6 @@ sandbox = "required""#
         assert_eq!(
             args.record.record_destination.as_deref(),
             Some(std::path::Path::new("/tmp/events"))
-        );
-        let help = Cli::command().render_long_help().to_string();
-        assert!(
-            !help.contains("--record-format"),
-            "removed --record-format must not appear in help"
         );
         assert!(
             toml::from_str::<RunConfig>("[record]\nformat = \"json\"\ndestination = \"/tmp/e\"\n")
@@ -2398,18 +2375,6 @@ sandbox = "required""#
         assert_eq!(
             serde_json::from_str::<StageDurability>(&encoded).unwrap(),
             StageDurability::Ephemeral
-        );
-    }
-
-    #[test]
-    fn overlayfs_options_enable_the_driver_and_select_a_stage() {
-        let args = preset_args(&["--stage", "/tmp/pvisor-stage", "--", "true"]);
-        let mut config = RunConfig::default();
-        apply_run_options(&mut config, args).unwrap();
-        let overlayfs = config.overlayfs.expect("OverlayFS should be enabled");
-        assert_eq!(
-            overlayfs.stage.as_deref(),
-            Some(Path::new("/tmp/pvisor-stage"))
         );
     }
 

@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn executor_help_names_the_rust_vm_runtime_and_platform_backend() {
+    fn spawn_help_describes_the_executor_and_platform_boundary() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             assert!(EXECUTOR_HELP.contains("pvisor-vm"));
@@ -831,33 +831,45 @@ mod tests {
             .to_string();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(help.contains("cross-platform selection is unsupported"));
-    }
-
-    #[test]
-    fn help_exposes_driver_selection_and_the_simple_network_policy_surface() {
-        let error = Cli::try_parse_from(["pvisor", "spawn", "--help"]).unwrap_err();
-        let help = error.to_string();
-        assert!(help.contains("--overlaynet-allow"));
-        assert!(help.contains("--overlaynet-deny"));
-        assert!(help.contains("--overlaynet-limit"));
-        assert!(help.contains("--overlaynet-deny-all"));
-        assert!(help.contains("--overlaynet [<MODE>]"));
         #[cfg(target_os = "linux")]
         {
-            assert!(help.to_ascii_lowercase().contains("network"));
+            assert!(help.contains("host filesystem view by default"));
+            assert!(help.contains("--filesystem sandbox"));
             assert!(help.contains("private network namespace"));
         }
         #[cfg(target_os = "macos")]
-        assert!(help.contains("ambient host Unix sockets"));
-        assert!(help.contains("--mount"));
-        assert!(help.contains("--rootfs"));
-        assert!(help.contains("--workspace-base-store"));
-        assert!(help.contains("--workspace-base"));
-        assert!(
-            !help
-                .split_whitespace()
-                .any(|option| option == "--workspace")
-        );
+        for text in [
+            "macFUSE",
+            "Seatbelt",
+            "Full-disk reads remain ambient",
+            "fail before Agent execution",
+            "ambient host Unix sockets",
+        ] {
+            assert!(help.contains(text), "missing {text}");
+        }
+    }
+
+    #[test]
+    fn spawn_help_exposes_filesystem_and_network_options() {
+        let error = Cli::try_parse_from(["pvisor", "spawn", "--help"]).unwrap_err();
+        let help = error.to_string();
+        let words: Vec<_> = help.split_whitespace().collect();
+        for option in [
+            "--overlaynet-allow",
+            "--overlaynet-deny",
+            "--overlaynet-limit",
+            "--overlaynet-deny-all",
+            "--mount",
+            "--access",
+            "--stage",
+            "--overlayfs-max-size",
+            "--rootfs",
+            "--workspace-base-store",
+            "--workspace-base",
+        ] {
+            assert!(words.contains(&option), "missing {option}");
+        }
+        assert!(help.contains("--overlaynet [<MODE>]"));
         assert!(!help.contains("--overlaynet-policy"));
         assert!(!help.contains("--overlaynet-rule"));
     }
@@ -891,38 +903,6 @@ mod tests {
                 help.contains(disclosure),
                 "missing disclosure: {disclosure}"
             );
-        }
-    }
-
-    #[test]
-    fn safe_help_describes_the_effective_platform_boundary() {
-        let help = Cli::try_parse_from(["pvisor", "spawn", "--help"])
-            .unwrap_err()
-            .to_string();
-
-        #[cfg(target_os = "linux")]
-        {
-            assert!(help.contains("host filesystem view by default"));
-            assert!(help.contains("--filesystem sandbox"));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            assert!(help.contains("macFUSE"));
-            assert!(help.contains("Seatbelt"));
-            assert!(help.contains("Full-disk reads remain ambient"));
-            assert!(help.contains("fail before Agent execution"));
-        }
-    }
-
-    #[test]
-    fn help_exposes_compositional_overlayfs_without_a_mode_switch() {
-        let error = Cli::try_parse_from(["pvisor", "spawn", "--help"]).unwrap_err();
-        let help = error.to_string();
-        for option in ["--mount", "--access", "--stage", "--overlayfs-max-size"] {
-            assert!(help.contains(option), "missing {option}");
-        }
-        for obsolete in ["--overlayfs-mode", "--overlayfs-lower"] {
-            assert!(!help.contains(obsolete), "obsolete option {obsolete}");
         }
     }
 
