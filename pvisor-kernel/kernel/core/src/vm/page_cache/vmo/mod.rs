@@ -678,6 +678,12 @@ impl Vmo {
         Ok(())
     }
 
+    pub(crate) fn mapping_dropped(&self) {
+        if let Some(backed) = self.as_backed_vmo() {
+            backed.backend.mapping_dropped();
+        }
+    }
+
     /// Converts this VMO to a backend VMO wrapper if it has a backend.
     ///
     /// Returns `None` if this is an anonymous VMO.

@@ -5,7 +5,7 @@ use aster_fuse::{
     ops::read_index::ReaddirplusOperation,
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use io_util::batch::IoBatch;
 use ostd::mm::io::util::HasVmReaderWriter;
@@ -37,7 +37,12 @@ use crate::{
         Gid, Uid, UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
     },
     security::lsm::hooks as lsm_hooks,
-    time::clocks::RealTimeCoarseClock,
+    thread::work_queue::{self, WorkPriority},
+    time::{
+        Timer,
+        clocks::{MonotonicClock, RealTimeCoarseClock},
+        timer::Timeout,
+    },
     vm::page_cache::{LockedCachePage, PageCache, PageCacheBackend, PageRun, Vmo},
 };
 
@@ -45,7 +50,6 @@ const ROOT: u64 = 1;
 const MAX_ENTRIES: usize = 4096;
 const FRAME_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_CLEAN_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ACTIVE_CACHE_BYTES: usize = 256 << 20;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
@@ -146,6 +150,8 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<CleanPages>,
+    trim_timer: Arc<Timer>,
+    trimming: AtomicBool,
     read_ahead: Mutex<ReadAhead>,
     scratch: Mutex<Vec<u8>>,
     base_pages: usize,
@@ -247,6 +253,35 @@ impl ReadAhead {
 }
 
 impl WalCache {
+    // Many VMAs can disappear together on process exit. Delay a single pass
+    // so page-table teardown can finish before we test frame references.
+    fn schedule_trim(&self) {
+        let mut timer = self.trim_timer.lock();
+        if timer.expired_time().is_zero() {
+            timer.set_timeout(Timeout::After(Duration::from_millis(250)));
+        }
+    }
+
+    fn trim_unmapped(&self) {
+        if self.trimming.swap(true, Ordering::Acquire) {
+            self.schedule_trim();
+            return;
+        }
+        // Visit at most one queue length. Release the queue between batches
+        // so a fault never has to wait for a whole working set to drain.
+        let mut remaining = self.queue.lock().pages.len();
+        while remaining != 0 {
+            let mut idle = self.queue.lock();
+            if idle.pages.len() <= self.max_pages {
+                break;
+            }
+            let batch = remaining.min(128);
+            BaselineReader::trim_to(&mut idle, self.max_pages, batch, true);
+            remaining -= batch;
+        }
+        self.trimming.store(false, Ordering::Release);
+    }
+
     pub(super) fn reclaim_for_fault(&self) {
         if let Some(mut idle) = self.queue.try_lock() {
             BaselineReader::trim_to(&mut idle, 0, 32, false);
@@ -275,7 +310,7 @@ impl Drop for PageWriteGuard<'_> {
 pub(super) struct BaselineReader {
     edits: Mutex<Extents>,
     weak_self: Weak<Self>,
-    writing: core::sync::atomic::AtomicBool,
+    writing: AtomicBool,
     inode: Weak<VirtioFsInode>,
     end: AtomicUsize,
     handles: OpenHandles,
@@ -485,10 +520,11 @@ impl BaselineReader {
         }
         let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
         let target = cache.page_target(idle.pages.len(), free);
-        // Avoid tearing down live mappings on every admission. Under pressure
-        // or above the active budget, mapped pages compete normally again.
+        // Avoid repeatedly scanning a hot set of mapped pages on every fault.
+        // Below the reserve, reclaim mapped pages with the normal scan budget.
         let protect = free > cache.reserve_pages && idle.pages.len() <= cache.active_pages;
-        Self::trim_to(idle, target, 16 + count, protect);
+        let limit = count + if protect { 1 } else { 16 };
+        Self::trim_to(idle, target, limit, protect);
     }
 
     fn trim_to(idle: &mut CleanPages, target: usize, limit: usize, protect: bool) {
@@ -513,6 +549,10 @@ impl BaselineReader {
 }
 
 impl PageCacheBackend for BaselineReader {
+    fn mapping_dropped(&self) {
+        self.idle.schedule_trim();
+    }
+
     fn read_page_async(&self, idx: usize, page: LockedCachePage, _: &mut IoBatch) -> Result<()> {
         self.fill(idx, core::slice::from_ref(&page))
     }
@@ -546,7 +586,7 @@ impl WalPages {
         let reader = Arc::new_cyclic(|weak| BaselineReader {
             edits: Mutex::new(Extents::default()),
             weak_self: weak.clone(),
-            writing: core::sync::atomic::AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             inode,
             end: AtomicUsize::new(size),
             handles: OpenHandles::new(),
@@ -745,13 +785,29 @@ impl WalStage {
             readdir_hint: None,
             objects,
             mapped: BTreeSet::new(),
-            idle_pages: Arc::new(WalCache {
+            idle_pages: Arc::new_cyclic(|weak: &Weak<WalCache>| WalCache {
+                trimming: AtomicBool::new(false),
+                trim_timer: {
+                    let weak = weak.clone();
+                    MonotonicClock::timer_manager().create_timer(move |guard| {
+                        drop(guard);
+                        let weak = weak.clone();
+                        work_queue::submit_work_func(
+                            move || {
+                                if let Some(cache) = weak.upgrade() {
+                                    cache.trim_unmapped();
+                                }
+                            },
+                            WorkPriority::Normal,
+                        );
+                    })
+                },
                 queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
                 scratch: Mutex::new(Vec::new()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
-                active_pages: (ram / 32).min(MAX_ACTIVE_CACHE_BYTES) / PAGE_SIZE,
+                active_pages: ram / 4 / PAGE_SIZE,
                 reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),

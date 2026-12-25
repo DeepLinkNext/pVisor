@@ -606,6 +606,11 @@ impl VmIo for PageCache {
 /// makes the requested page usable by readers; a successful write makes the
 /// page's current contents durable in the backend.
 pub(crate) trait PageCacheBackend: Sync + Send {
+    /// A file mapping was dropped, possibly during a split or merge. Other
+    /// mappings and PTE references can still exist. Must not block or reclaim
+    /// inline: the caller can hold VM and reverse mapping locks.
+    fn mapping_dropped(&self) {}
+
     /// Preferred bounded window for buffered reads, in pages. Faults and writes
     /// use their own limits.
     fn read_batch_pages(&self) -> usize {

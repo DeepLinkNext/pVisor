@@ -694,13 +694,27 @@ and buffered reads trim borrowed pages when free memory falls below
 `max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
 
-With free memory above that reserve, ordinary trimming gives frames with
-references outside the cache slot a second chance while the queue fits in
-`min(guest usable RAM / 32, 256 MiB)`. This avoids repeatedly unmapping
-active file pages during random access. References are a hint and can also
-include transient readers. After unmap, later admissions can reclaim the
-pages. There is no immediate trim on unmap. The extra protection does not
-apply to fault-driven reclaim, explicit discard, or queues over the limit.
+With free memory above the reserve, ordinary trimming gives frames with
+references outside the cache slot a second chance while the tracked queue
+fits in one quarter of guest usable RAM. This threshold allocates no memory
+up front. A reference can also belong to a transient reader. Each admission
+in this mode checks at most the number of new pages plus one, avoiding
+repeated scans of mapped pages. At or below the reserve, or over the queue
+limit, ordinary trimming can evict mapped pages again. Fault-driven reclaim
+and explicit discard retain their existing behavior.
+
+Dropping a WAL mapping schedules a per-mount pass after 250 ms. This batches
+teardown of many mappings without taking the cache lock during unmap. A
+worker checks at most one queue length in batches of 128 pages, skips busy
+and referenced frames, and stops at the ordinary clean-page ceiling. Splits,
+other mappings and pending TLB flushes can leave references, so the delay
+does not guarantee reclamation by a particular deadline.
+
+To check private mappings across fork and reclaim without a subsequent WAL
+write, run `python3 wal_mapped_reclaim.py` from a writable WAL directory in
+a quiet disposable RNGK guest with at least 2 GiB of RAM. The script is in
+`pvisor-kernel/tests/`. It checks page contents after reclaim and samples
+`MemAvailable`, which includes unrelated guest activity.
 
 Refaults read released bytes in the shared prefix locally and outstanding
 bytes from the guest queue. Within one read batch, adjacent file extents in
