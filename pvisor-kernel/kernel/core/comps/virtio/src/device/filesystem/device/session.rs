@@ -24,7 +24,11 @@ use aster_fuse::{
         write::{WriteOperation, WriteReq},
     },
 };
-use ostd::{info, mm::io::util::HasVmReaderWriter, sync::WaitQueue};
+use ostd::{
+    info,
+    mm::{PAGE_SIZE, io::util::HasVmReaderWriter},
+    sync::WaitQueue,
+};
 use smallvec::smallvec;
 
 use super::{
@@ -46,6 +50,7 @@ pub struct FuseSession {
     attr_version: AtomicU64,
     /// The maximum write size accepted by the server.
     max_write: u32,
+    max_read: u32,
     batch_forget: bool,
     /// The feature flags selected by `FUSE_INIT`.
     negotiated_flags: FuseInitFlags,
@@ -134,10 +139,19 @@ impl FuseSession {
             return Err(FuseError::MalformedResponse);
         }
         let max_write = init_reply.max_write().max(MIN_MAX_WRITE);
+        // pVisor uses the same payload ceiling for reads and writes.
+        let max_read = if init_reply.flags().contains(FuseInitFlags::MAX_PAGES)
+            && init_reply.max_pages() != 0
+        {
+            max_write.min(u32::from(init_reply.max_pages()) * PAGE_SIZE as u32)
+        } else {
+            max_write
+        };
         let session = Arc::new(Self {
             device,
             attr_version: AtomicU64::new(1),
             max_write,
+            max_read,
             batch_forget: init_reply.minor() >= 16,
             negotiated_flags: init_reply.flags(),
             negotiated_flags2: flags2,
@@ -287,6 +301,11 @@ impl FuseSession {
             return None;
         }
         self.device.mutation_epoch.as_ref()?.lock().snapshot()
+    }
+
+    /// Returns the maximum payload of one direct FUSE read on this mount.
+    pub fn max_read(&self) -> u32 {
+        self.max_read
     }
 
     /// Returns the maximum write size accepted by the server.

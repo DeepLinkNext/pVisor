@@ -1178,7 +1178,7 @@ impl FileOps for VirtioFsInode {
         let fs = self.fs_ref();
         if fs.session().supports_image_read()
             && (status_flags - StatusFlags::O_NOATIME).is_empty()
-            && writer.avail() <= fs.session().max_write() as usize
+            && writer.avail() <= fs.session().max_read() as usize
         {
             // The server authorizes FH zero for each immutable image range.
             match self.direct_read_at(offset, writer, FuseFileHandle::new(0), 0) {

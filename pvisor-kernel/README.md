@@ -1033,6 +1033,14 @@ On host-certified immutable shares (bit 27), read-only buffered handles
 reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
 and mutable shares do not gain this guarantee.
 
+On a pVisor mount, direct reads split the caller's buffer at the server's
+common payload limit and honor a smaller negotiated page limit. A short
+reply ends the read. A fault after a successful copy returns the copied
+prefix. To test these cases in a Linux native guest, run
+`python3 tests/image_read.py /path/to/image-file` with a regular file of
+at least 4 MiB + 17 bytes on the original image layer. Copying the file
+to the writable upper changes the read path.
+
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
 
@@ -1136,6 +1144,13 @@ wait for the ordered prefix and the host backing-filesystem barrier. A lower-onl
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
+
+A journal write to a page dirtied by a shared overlay mapping keeps the
+page dirty. Replaying just the logged bytes cannot reconstruct unrelated
+mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable
+native guest with a WAL upper and a temporary directory on that overlay.
+It checks the live guest's file contents after cache pressure and reopen.
+It does not test recovery of mapped stores after VM shutdown.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
@@ -1263,6 +1278,19 @@ To check each boundary in a disposable native WAL guest, run
 file. The probe changes the file and renames it in the `syncfs` case.
 Compare the printed digest with the named host upper file immediately
 after each run, before issuing another sync.
+
+In a disposable native WAL guest, run
+`python3 tests/wal_copyup_writes.py FILE1 FILE2 FILE3` with three distinct, writable,
+single-link regular files from the image (1 to 65536 bytes each). The
+[probe](tests/wal_copyup_writes.py) overwrites them. It checks truncation, partial
+writes, `fsync`, `fdatasync` and `O_SYNC`. Expect `WAL_COPYUP_OK`.
+
+To reproduce a slow host, use a test build that delays the first call to
+`finish` in [barrier.rs](../crates/pvisor-vm/src/root_stage/barrier.rs)
+by 34 seconds after the guest is ready. Arm the delay once immediately
+before running the probe with `--delayed-barrier` in an idle guest. Both
+ordinary opens must succeed. The first explicit `fsync` must return
+`ETIMEDOUT` and a retry must succeed.
 
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
