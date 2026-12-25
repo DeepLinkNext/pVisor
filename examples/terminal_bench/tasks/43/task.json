@@ -7,6 +7,12 @@
     "mcmc-sampling-stan__Vcpmax3",
     "mcmc-sampling-stan__ZsSVC66"
   ],
+  "solution_timeout": 1800,
+  "solution_verifier_sha256": "07e877edc933e3a98fda4a192eefb90addb41632c950773e83ecf5e97e839680",
+  "solution_outputs": [
+    "/app/posterior_alpha_mean.txt",
+    "/app/posterior_beta_mean.txt"
+  ],
   "outputs": [
     "/app/hierarchical_model.stan",
     "/app/analysis.R"
