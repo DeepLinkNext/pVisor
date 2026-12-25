@@ -287,15 +287,15 @@ impl UpperWorkdirInuse {
 
         let names = read_child_names(dir_dentry.inode())?;
         let dir = dir_dentry.as_dir_dentry_or_err()?;
-        for name in names {
-            let child = dir.lookup_child(&name)?;
+        for name in names.iter() {
+            let child = dir.lookup_child(name)?;
             if child.type_().is_directory() {
                 if level < WORKDIR_CLEANUP_MAX_DEPTH {
                     self.remove_work_entries(&child, level + 1)?;
                 }
-                dir.rmdir(&name)?;
+                dir.rmdir(name)?;
             } else {
-                dir.unlink(&name)?;
+                dir.unlink(name)?;
             }
         }
         Ok(())

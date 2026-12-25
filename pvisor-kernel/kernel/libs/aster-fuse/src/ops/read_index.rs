@@ -2,7 +2,7 @@
 
 //! Aligned `direntplus` records for FUSE and pVisor directory images.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::LinkedList, string::String, vec::Vec};
 
 use ostd::mm::{Infallible, VmReader, VmWriter};
 
@@ -28,7 +28,41 @@ pub struct ReadIndexPage {
     pub complete: bool,
     /// False if the page is malformed. Even then, release lookups from decoded records.
     pub valid: bool,
-    pub records: Vec<DirPlusRecord>,
+    pub records: DirPlusRecords,
+}
+
+/// Store decoded lookups in small batches, including the references that
+/// the caller must release on a malformed reply.
+pub struct DirPlusRecords(LinkedList<Vec<DirPlusRecord>>);
+
+impl DirPlusRecords {
+    fn push(&mut self, record: DirPlusRecord) {
+        const COUNT: usize = ostd::mm::PAGE_SIZE / size_of::<DirPlusRecord>();
+        if self.0.back().is_none_or(|batch| batch.len() == COUNT) {
+            self.0.push_back(Vec::with_capacity(COUNT));
+        }
+        self.0.back_mut().unwrap().push(record);
+    }
+
+    /// Whether the reply supplied no lookups to process.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Borrow records in wire order without consuming their lookup references.
+    pub fn iter(&self) -> impl Iterator<Item = &DirPlusRecord> {
+        self.0.iter().flatten()
+    }
+}
+
+impl IntoIterator for DirPlusRecords {
+    type Item = DirPlusRecord;
+    type IntoIter =
+        core::iter::Flatten<alloc::collections::linked_list::IntoIter<Vec<DirPlusRecord>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().flatten()
+    }
 }
 
 pub struct DirPlusRecord {
@@ -45,7 +79,7 @@ pub struct DirPlusRecord {
 pub struct ReaddirplusPage {
     pub next_offset: Option<u64>,
     pub valid: bool,
-    pub records: Vec<DirPlusRecord>,
+    pub records: DirPlusRecords,
     pub complete: bool,
 }
 
@@ -168,7 +202,7 @@ fn parse_records(
     let mut page = ReaddirplusPage {
         next_offset: None,
         valid: true,
-        records: Vec::new(),
+        records: DirPlusRecords(LinkedList::new()),
         complete: false,
     };
     let mut name_buf = [0; MAX_NAME_LEN];

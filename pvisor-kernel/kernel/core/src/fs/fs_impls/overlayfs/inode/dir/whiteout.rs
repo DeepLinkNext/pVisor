@@ -29,7 +29,7 @@ use crate::{
                 mount::{WhiteoutCapability, inuse::UpperWorkdirInuse},
             },
             inode::{CreateOp, copyup::workdir::WorkdirTemp, xattr::OverlayXattrType},
-            real::read_child_names,
+            real::{ChildNames, read_child_names},
         },
         vfs::{
             inode::{Metadata, MknodType, RenameMode},
@@ -275,16 +275,20 @@ impl OverlayFs {
         let names = read_child_names(upper_dir.inode())?;
         self.validate_whiteout_children(upper_dir, &names)?;
         let dir = upper_dir.as_dir_dentry_or_err()?;
-        for name in &names {
+        for name in names.iter() {
             dir.unlink(name)?;
         }
         Ok(())
     }
 
     /// Refuses the sweep when any child of `upper_dir` is not a whiteout, before anything is deleted.
-    fn validate_whiteout_children(&self, upper_dir: &Arc<Dentry>, names: &[String]) -> Result<()> {
+    fn validate_whiteout_children(
+        &self,
+        upper_dir: &Arc<Dentry>,
+        names: &ChildNames,
+    ) -> Result<()> {
         let dir = upper_dir.as_dir_dentry_or_err()?;
-        for name in names {
+        for name in names.iter() {
             let child = dir.lookup_child(name)?;
             if !self.is_whiteout(&child)? {
                 return Err(Error::with_message(
