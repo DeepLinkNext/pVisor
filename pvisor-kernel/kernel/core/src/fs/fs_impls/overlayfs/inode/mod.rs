@@ -371,6 +371,12 @@ impl Inode for OverlayInode {
         self.seek_end_impl()
     }
 
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.real_object()
+            .real_inode()
+            .seek_extent(offset, eof, data)
+    }
+
     fn resize(&self, self_dentry: &Dentry, new_size: usize) -> Result<()> {
         self.resize_impl(self_dentry, new_size)
     }

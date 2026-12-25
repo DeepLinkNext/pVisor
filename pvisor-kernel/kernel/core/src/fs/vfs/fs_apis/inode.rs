@@ -664,6 +664,14 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Ok(())
     }
 
+    /// Waits for outstanding writeback and optionally submits dirty data in the byte range.
+    fn sync_range(&self, range: core::ops::Range<usize>, write: bool) -> Result<()> {
+        if write {
+            self.sync(SyncMode::Data)?;
+        }
+        Ok(())
+    }
+
     /// Manipulates a range of space of the file according to the specified allocate mode,
     /// the manipulated range starts at `offset` and continues for `len` bytes.
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
@@ -736,6 +744,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Otherwise, the return value is considered garbage.
     fn revalidate_absent(&self, _name: &str) -> bool {
         true
+    }
+
+    /// Finds data or a hole from `offset < eof`. Without an extent map,
+    /// Linux permits reporting all bytes as data and only EOF as a hole.
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        Ok(if data { offset } else { eof })
     }
 
     /// Returns the end position for [`SeekFrom::End`].
@@ -838,7 +852,7 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             {
                 return_errno_with_message!(Errno::EACCES, "owner permission check failed");
             }
-        } else if metadata.gid == creds.fsgid() {
+        } else if creds.in_group(metadata.gid) {
             if (perm.may_read() && !mode.is_group_readable())
                 || (perm.may_write() && !mode.is_group_writable())
                 || (perm.may_exec() && !mode.is_group_executable())

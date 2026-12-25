@@ -26,15 +26,15 @@ pub(super) fn sys_setgroups(
         return_errno_with_message!(Errno::EINVAL, "size cannot be greater than NGROUPS_MAX");
     }
 
-    let mut new_groups = BTreeSet::new();
-    for idx in 0..size {
-        let addr = group_list_addr + idx * size_of::<Gid>();
-        let gid = ctx.user_space().read_val(addr)?;
-        new_groups.insert(gid);
+    let mut groups = vec![Gid::default(); size];
+    if size != 0 {
+        ctx.user_space()
+            .read_bytes(group_list_addr, groups.as_mut_slice().as_mut_bytes())?;
+        if groups.contains(&Gid::INVALID) {
+            return_errno!(Errno::EINVAL);
+        }
     }
-
-    let credentials = ctx.credentials_mut();
-    *credentials.groups_mut() = new_groups;
+    ctx.credentials_mut().set_groups(groups);
 
     Ok(SyscallReturn::Return(0))
 }

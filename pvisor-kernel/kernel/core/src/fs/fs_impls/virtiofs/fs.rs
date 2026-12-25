@@ -116,6 +116,8 @@ pub(crate) fn reclaim_for_fault() {
 
 /// A mounted virtio-fs filesystem.
 pub(super) struct VirtioFs {
+    // The superblock stores only the number, not its allocation.
+    _anon_device_id: AnonDeviceId,
     sb: SuperBlock,
     root: Arc<VirtioFsInode>,
     image: Option<ImageIndex>,
@@ -212,6 +214,7 @@ impl VirtioFs {
             let inode_cache = InodeCache::new(&root);
 
             Self {
+                _anon_device_id: anon_device_id,
                 sb,
                 root,
                 image,

@@ -291,6 +291,7 @@ impl Pack {
         path: &Path,
         info: &fs::Metadata,
         object: Option<u64>,
+        view: &Namespace,
     ) -> io::Result<Leaf> {
         use nix::unistd::{Whence, lseek};
         let file = OpenOptions::new()
@@ -311,6 +312,7 @@ impl Pack {
             if let Some(owner) = &attr.owner {
                 guest_stat::write(&dest, owner)?;
             }
+            restore_file_xattrs(view, object, &dest)?;
             stamp(&dest, attr.times)?;
             output.set_permissions(Permissions::from_mode(0o400))?;
             return Ok(Leaf::Shared {
@@ -426,9 +428,9 @@ impl Replica {
 
     // Only an unpublished candidate is edited. A failure drops the candidate
     // before exchange, so no partial alias group can become visible.
-    pub(super) fn make_private(&mut self, object: u64, changes: &mut Changes) -> io::Result<()> {
+    pub(super) fn make_private(&mut self, object: u64, changes: &mut Changes) -> io::Result<bool> {
         let Some(pin) = self.shared.get(&object) else {
-            return Ok(());
+            return Ok(false);
         };
         let names = self
             .stage
@@ -451,18 +453,19 @@ impl Replica {
             && paths[0].symlink_metadata()?.nlink() == paths.len() as u64
         {
             self.shared.remove(&object);
-            return Ok(());
+            return Ok(false);
         }
         let tmp = tempfile::NamedTempFile::new_in(self.scratch.path())?;
         let data = open_data(&paths[0])?;
         copy_up(&data, tmp.as_file(), pin.size)?;
+        restore_file_xattrs(&self.stage.view, object, tmp.path())?;
         pin.attr.apply(tmp.path())?;
         for path in paths {
             fs::remove_file(&path)?;
             fs::hard_link(tmp.path(), path)?;
         }
         self.shared.remove(&object);
-        Ok(())
+        Ok(true)
     }
 
     pub(in crate::root_stage) fn export(&self, root: &Path) -> io::Result<[u8; 32]> {
@@ -562,7 +565,7 @@ impl Replica {
                                         names.contains(&(id, entry.file_name()))
                                     })
                                 });
-                            let leaf = pack.regular(&src, &info, object);
+                            let leaf = pack.regular(&src, &info, object, &self.stage.view);
                             if restricted {
                                 fs::set_permissions(&src, info.permissions())?;
                             }
@@ -689,6 +692,14 @@ impl Checkpoint {
                 size: *size,
             };
             pin.check(&path)?;
+            if let Some(attrs) = index.view.file_xattrs(*object) {
+                for (key, value) in attrs {
+                    let key = std::ffi::CString::new(key.as_slice())?;
+                    if guest_stat::read_bounded(&path, &key, &mut buf)?.as_ref() != Some(value) {
+                        return Err(invalid("checkpoint file xattr mismatch"));
+                    }
+                }
+            }
             if times(&m)[1] != attr.times[1]
                 || guest_stat::read(&path)? != attr.owner
                 || guest_stat::read_named(&path, c"user.pvisor.virtual_node")?.is_some()
@@ -774,6 +785,9 @@ impl Checkpoint {
                     }
                     if let Some(bytes) = node {
                         guest_stat::write_named(&path, c"user.pvisor.virtual_node", bytes)?;
+                    }
+                    if let Ok(Some(id)) = index.view.lookup(*dir, name.as_bytes()) {
+                        restore_file_xattrs(&index.view, id, &path)?;
                     }
                     attr.apply(&path)?;
                 }

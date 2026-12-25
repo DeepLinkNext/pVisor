@@ -406,6 +406,19 @@ mod tests {
 }
 
 impl Inode for VirtioFsInode {
+    fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let state = stage.lock();
+            if state.can_write_baseline(self.ino()) {
+                let (_, pages) = state.baseline_pages(self)?;
+                drop(state);
+                return pages.lock().seek_extent(offset, eof, data);
+            }
+        }
+        Ok(if data { offset } else { eof })
+    }
+
     fn size(&self) -> usize {
         let fs = self.fs_ref();
         if let Some(stage) = fs.wal_stage()
@@ -439,24 +452,16 @@ impl Inode for VirtioFsInode {
     fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage
-            .lock()
-            .get_dir_xattr(self.ino(), name.full_name(), out)
+        stage.lock().get_xattr(self.ino(), name.full_name(), out)
     }
     fn list_xattr(
         &self,
-        name: crate::fs::vfs::xattr::XattrNamespace,
+        _namespace: crate::fs::vfs::xattr::XattrNamespace,
         out: &mut VmWriter,
     ) -> Result<usize> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage.lock().list_dir_xattr(self.ino(), name, out)
+        stage.lock().list_xattr(self.ino(), out)
     }
     fn set_xattr(
         &self,
@@ -467,20 +472,14 @@ impl Inode for VirtioFsInode {
     ) -> Result<()> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
         stage
             .lock()
-            .set_dir_xattr(self.ino(), name.full_name(), Some(input), flags)
+            .set_xattr(self.ino(), name.full_name(), Some(input), flags)
     }
     fn remove_xattr(&self, _: &Dentry, name: XattrName) -> Result<()> {
         let fs = self.fs_ref();
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
-        if self.type_() != InodeType::Dir {
-            return_errno!(Errno::EOPNOTSUPP);
-        }
-        stage.lock().set_dir_xattr(
+        stage.lock().set_xattr(
             self.ino(),
             name.full_name(),
             None,
@@ -1014,6 +1013,24 @@ impl Inode for VirtioFsInode {
             page_cache.flush_range(0..cached_size)?;
         }
 
+        Ok(())
+    }
+
+    fn sync_range(&self, range: Range<usize>, write: bool) -> Result<()> {
+        let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            return if write { fs.sync_wal() } else { Ok(()) };
+        }
+        // Ordinary writeback holds this lock until all submitted pages complete.
+        let mut inner = self.inner.write();
+        if write {
+            if let Some(cache) = inner.writeback_cache() {
+                let end = range.end.min(cache.size());
+                if range.start < end {
+                    cache.flush_range(range.start..end)?;
+                }
+            }
+        }
         Ok(())
     }
 

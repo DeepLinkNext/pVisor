@@ -143,3 +143,41 @@ pub(super) fn read_clock(clockid: clockid_t, ctx: &Context) -> Result<Duration> 
         }
     }
 }
+
+pub(super) fn sys_clock_getres(
+    clockid: clockid_t,
+    addr: Vaddr,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    // The Linux firmware exports a 100 Hz coarse tick.
+    const TICK_NS: i64 = 10_000_000;
+    let nsec = match clockid {
+        0..=4 | 7..=9 | 11 => 1,
+        5 | 6 => TICK_NS,
+        id if id < 0 && id & 3 != 3 => {
+            let target = (!(id >> 3)) as u32;
+            if target != 0 {
+                let table = pid_table::pid_table_mut();
+                let valid = if id & 4 == 0 {
+                    table.get_process(target).is_some()
+                } else {
+                    table.get_thread(target).is_some_and(|t| {
+                        t.as_posix_thread().is_some_and(|p| {
+                            Weak::ptr_eq(p.weak_process(), ctx.posix_thread.weak_process())
+                        })
+                    })
+                };
+                if !valid {
+                    return_errno!(Errno::EINVAL);
+                }
+            }
+            if id & 3 == 2 { 1 } else { TICK_NS }
+        }
+        _ => return_errno!(Errno::EINVAL),
+    };
+    if addr != 0 {
+        ctx.user_space()
+            .write_val(addr, &timespec_t { sec: 0, nsec })?;
+    }
+    Ok(SyscallReturn::Return(0))
+}

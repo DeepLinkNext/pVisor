@@ -22,7 +22,7 @@ use crate::{
     ipc::IpcNamespace,
     net::uts_ns::UtsNamespace,
     prelude::*,
-    process::{NsProxy, UserNamespace, posix_thread::AsPosixThread},
+    process::{NsProxy, TimeNamespace, UserNamespace, posix_thread::AsPosixThread},
     thread::Thread,
 };
 
@@ -38,7 +38,7 @@ impl NsDirOps {
             Self { dir: dir.clone() },
             parent,
             // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/proc/base.c#L3321>
-            mkmod!(u+r, a+x),
+            mkmod!(u + r, a + x),
         )
     }
 }
@@ -52,13 +52,22 @@ enum NsProxyEntry {
     Ipc,
     /// The mount namespace.
     Mnt,
+    Time,
+    TimeForChildren,
     /// The UTS namespace.
     Uts,
 }
 
 impl NsProxyEntry {
     /// All supported `NsProxy`-backed namespace entries.
-    const ALL: &[Self] = &[Self::Cgroup, Self::Ipc, Self::Mnt, Self::Uts];
+    const ALL: &[Self] = &[
+        Self::Cgroup,
+        Self::Ipc,
+        Self::Mnt,
+        Self::Time,
+        Self::TimeForChildren,
+        Self::Uts,
+    ];
 
     /// Returns the filename of this namespace entry under `/proc/[pid]/ns/`.
     fn as_str(self) -> &'static str {
@@ -66,6 +75,8 @@ impl NsProxyEntry {
             Self::Cgroup => "cgroup",
             Self::Ipc => "ipc",
             Self::Mnt => "mnt",
+            Self::Time => "time",
+            Self::TimeForChildren => "time_for_children",
             Self::Uts => "uts",
         }
     }
@@ -76,6 +87,8 @@ impl NsProxyEntry {
             "cgroup" => Some(Self::Cgroup),
             "ipc" => Some(Self::Ipc),
             "mnt" => Some(Self::Mnt),
+            "time" => Some(Self::Time),
+            "time_for_children" => Some(Self::TimeForChildren),
             "uts" => Some(Self::Uts),
             _ => None,
         }
@@ -104,6 +117,16 @@ impl NsProxyEntry {
                 ns_proxy.mnt_ns().get_path(),
                 parent,
             ),
+            Self::Time => NsSymOps::<TimeNamespace>::new_inode(
+                dir.clone(),
+                ns_proxy.time_ns().get_path(),
+                parent,
+            ),
+            Self::TimeForChildren => NsSymOps::<TimeNamespace>::new_inode(
+                dir.clone(),
+                ns_proxy.time_for_children().get_path(),
+                parent,
+            ),
             Self::Uts => NsSymOps::<UtsNamespace>::new_inode(
                 dir.clone(),
                 ns_proxy.uts_ns().get_path(),
@@ -124,6 +147,9 @@ fn cached_ns_path(inode: &dyn Inode) -> Option<&Path> {
         return Some(&sym.inner().ns_path);
     }
     if let Some(sym) = inode.downcast_ref::<NsSymlink<MountNamespace>>() {
+        return Some(&sym.inner().ns_path);
+    }
+    if let Some(sym) = inode.downcast_ref::<NsSymlink<TimeNamespace>>() {
         return Some(&sym.inner().ns_path);
     }
     if let Some(sym) = inode.downcast_ref::<NsSymlink<UserNamespace>>() {
@@ -205,7 +231,7 @@ impl ProcDirOps for NsDirOps {
         RevalidationPolicy::REVALIDATE_EXISTS
     }
 
-    fn revalidate_exists(&self, _name: &str, child: &dyn Inode) -> bool {
+    fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
         let Some(cached_path) = cached_ns_path(child) else {
             return false;
         };
@@ -232,6 +258,14 @@ impl ProcDirOps for NsDirOps {
 
         if child.downcast_ref::<NsSymlink<MountNamespace>>().is_some() {
             return cached_path == &ns_proxy.mnt_ns().get_path();
+        }
+
+        if child.downcast_ref::<NsSymlink<TimeNamespace>>().is_some() {
+            return match name {
+                "time" => cached_path == &ns_proxy.time_ns().get_path(),
+                "time_for_children" => cached_path == &ns_proxy.time_for_children().get_path(),
+                _ => false,
+            };
         }
 
         if child.downcast_ref::<NsSymlink<UtsNamespace>>().is_some() {
@@ -267,7 +301,7 @@ impl<T: NsCommonOps> NsSymOps<T> {
             },
             parent,
             // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/proc/namespaces.c#L105>
-            mkmod!(a+rwx),
+            mkmod!(a + rwx),
         )
     }
 }

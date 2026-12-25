@@ -263,6 +263,8 @@ impl CloneFlags {
     fn check_unsupported_flags(&self) -> Result<()> {
         let supported_flags = CloneFlags::CLONE_VM
             | CloneFlags::CLONE_FS
+            | CloneFlags::CLONE_IO
+            | CloneFlags::CLONE_NEWTIME
             | CloneFlags::CLONE_FILES
             | CloneFlags::CLONE_SIGHAND
             | CloneFlags::CLONE_PIDFD
@@ -455,6 +457,7 @@ fn clone_child_task(
         .fpu_context(child_fpu_context)
         .user_ns(child_user_ns)
         .ns_proxy(child_ns_proxy)
+        .inherit_io_priority(ctx.posix_thread, clone_flags.contains(CloneFlags::CLONE_IO))
         .default_timer_slack_ns(default_timer_slack_ns);
         #[cfg(target_arch = "x86_64")]
         {
@@ -586,6 +589,7 @@ fn clone_child_process(
             .fpu_context(child_fpu_context)
             .user_ns(child_user_ns.clone())
             .ns_proxy(child_ns_proxy)
+            .inherit_io_priority(ctx.posix_thread, clone_flags.contains(CloneFlags::CLONE_IO))
             .default_timer_slack_ns(default_timer_slack_ns)
         };
         #[cfg(target_arch = "x86_64")]
@@ -800,7 +804,13 @@ fn clone_ns_proxy(
     posix_thread: &PosixThread,
     clone_flags: CloneFlags,
 ) -> Result<Arc<NsProxy>> {
-    parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)
+    let proxy = parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)?;
+    if !clone_flags.contains(CloneFlags::CLONE_VM) {
+        if let Some(child) = proxy.for_new_vm() {
+            return Ok(child);
+        }
+    }
+    Ok(proxy)
 }
 
 #[expect(clippy::too_many_arguments)]

@@ -375,6 +375,7 @@ impl Replica {
             | Resize { object, .. }
             | Chmod { object, .. }
             | SetAttrs { object, .. }
+            | FileXattr { object, .. }
             | SetTimes { object, .. } => {
                 // The descriptor used for a write may refer to a work alias
                 // even though the same inode is visible through upper.
@@ -389,7 +390,11 @@ impl Replica {
                         dirty.extend(names.iter().map(|(dir, _)| *dir));
                     }
                 }
-                self.make_private(*object, changes)?;
+                let copied = self.make_private(*object, changes)?;
+                // A new copy already has the post-replay attributes from the view.
+                if copied && matches!(record.operation(), FileXattr { .. }) {
+                    return Ok(());
+                }
             }
             _ => {}
         }
@@ -409,6 +414,24 @@ impl Replica {
                 let pending = self.writable(*object, changes)?;
                 pending.flush()?;
                 return pending.file.set_len(*size);
+            }
+            FileXattr {
+                object,
+                name,
+                value,
+            } => {
+                self.open_object(*object, changes)?;
+                let path = self
+                    .stage
+                    .tree
+                    .file_path(*object)
+                    .ok_or_else(|| invalid("missing file xattr target"))?;
+                let key = std::ffi::CString::new(name.as_slice())?;
+                if let Some(value) = value {
+                    guest_stat::write_named(&path, &key, value)?;
+                } else {
+                    remove_xattr(&path, &key)?;
+                }
             }
             DirectoryXattr {
                 directory,
@@ -675,7 +698,7 @@ impl Replica {
 
 fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    // Both C strings live across the no-follow removal on the private directory.
+    // Both C strings live across the no-follow removal on the private inode.
     #[cfg(target_os = "linux")]
     let rc = unsafe { libc::lremovexattr(path.as_ptr(), key.as_ptr()) };
     #[cfg(target_os = "macos")]
@@ -690,6 +713,97 @@ fn remove_xattr(path: &Path, key: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn file_attributes_and_symlink_times_survive_replay() -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let template = &root.template;
+        let mut parent = Replica::new(template)?;
+        writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"empty".to_vec(),
+                mode: 0o600,
+                owner: Some((1, 2)),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Symlink {
+                directory: 2,
+                name: b"link".to_vec(),
+                target: "empty".into(),
+                owner: (1, 2),
+            })
+            .unwrap();
+        let attr = |object, name: &[u8], value| Operation::FileXattr {
+            object,
+            name: name.to_vec(),
+            value,
+        };
+        let cursor = writer.bytes().len();
+        for op in [
+            attr(4, b"user.test", Some(vec![])),
+            attr(3, b"user.test", None),
+            attr(3, b"user.containers.override_stat", Some(vec![])),
+            attr(3, b"user.pvisor.virtual_node", Some(vec![])),
+            attr(3, b"user.overlay.opaque", Some(vec![])),
+            attr(3, b"user.bad\0name", Some(vec![])),
+            attr(3, b"user.test", Some(vec![0; model::FILE_XATTR_MAX + 1])),
+            Operation::Chmod {
+                object: 4,
+                mode: 0o600,
+            },
+        ] {
+            assert!(writer.commit(op).is_err());
+            assert_eq!(writer.bytes().len(), cursor);
+        }
+        writer.commit(attr(3, b"user.test", Some(vec![]))).unwrap();
+        writer
+            .commit(Operation::Rename {
+                from_directory: 2,
+                from: b"link".to_vec(),
+                to_directory: 2,
+                to: b"renamed".to_vec(),
+                replace: false,
+                whiteout: None,
+            })
+            .unwrap();
+        for (object, time) in [(3, 23456), (4, 34567)] {
+            writer
+                .commit(Operation::SetTimes {
+                    object,
+                    atime: Duration::from_secs(12345),
+                    mtime: Duration::from_secs(time),
+                })
+                .unwrap();
+        }
+        let bytes = writer.bytes();
+        parent.advance(bytes.len(), 0, Versions::None, |buf, at| {
+            buf.copy_from_slice(&bytes[at..at + buf.len()]);
+            Ok(())
+        })?;
+        let dir = template.scratch.path();
+        let digest = parent.export(dir)?;
+        let child = Checkpoint::open(
+            dir,
+            parent.end,
+            Sha256::new(),
+            Sha256::digest(digest).into(),
+            None,
+        )?
+        .materialize(template)?;
+        for replica in [&parent, &child, &parent.fork(template)?] {
+            let target = replica.upper().join("empty");
+            assert_eq!(guest_stat::read_named(&target, c"user.test")?, Some(vec![]));
+            assert_eq!(target.metadata()?.mtime(), 23456);
+            assert_eq!(
+                replica.upper().join("renamed").symlink_metadata()?.mtime(),
+                34567
+            );
+        }
+        Ok(())
+    }
 
     #[rstest::rstest]
     #[case::private_socket(false, false)]
@@ -833,6 +947,8 @@ mod tests {
     #[case::owner(Operation::SetAttrs{object:3,uid:11,gid:12,mode:0o644})]
     #[case::time(Operation::SetTimes{object:3,atime: Duration::from_secs(10),mtime: Duration::from_secs(20)})]
     #[case::resize(Operation::Resize{object:3,size:1})]
+    #[case::replace_xattr(Operation::FileXattr { object: 3, name: b"user.probe".to_vec(), value: Some(b"new".to_vec()) })]
+    #[case::remove_xattr(Operation::FileXattr { object: 3, name: b"user.probe".to_vec(), value: None })]
     fn checkpoint_detaches_all_current_names_on_first_mutation(
         #[case] mutation: Operation,
     ) -> io::Result<()> {
@@ -853,6 +969,11 @@ mod tests {
                 mode: 0o640,
                 owner: Some((1, 2)),
             },
+            Operation::FileXattr {
+                object: 3,
+                name: b"user.probe".to_vec(),
+                value: Some(b"a\0b".to_vec()),
+            },
             Operation::Write {
                 object: 3,
                 offset: 0,
@@ -862,6 +983,13 @@ mod tests {
             writer.commit(op).unwrap();
         }
         advance(&mut parent, writer.bytes())?;
+        let key = c"user.probe";
+        let original = Some(b"a\0b".to_vec());
+        let spare = parent.fork(template)?;
+        assert_eq!(
+            guest_stat::read_named(&spare.upper().join("seed"), key)?,
+            original
+        );
         let dir = template.scratch.path();
         let digest = parent.export(dir)?;
         let cp = Checkpoint::open(
@@ -903,7 +1031,14 @@ mod tests {
         let private = moved.metadata()?;
         assert_ne!(private.ino(), m.ino());
         assert_eq!(private.ino(), link.metadata()?.ino());
+        let expected = match &mutation {
+            Operation::FileXattr { value, .. } => value.clone(),
+            _ => original.clone(),
+        };
+        assert_eq!(guest_stat::read_named(&link, key)?, expected);
+        assert_eq!(guest_stat::read_named(&source, key)?, original);
         match mutation {
+            Operation::FileXattr { .. } => {}
             Operation::Chmod { .. } => assert_eq!(private.mode() & 0o777, 0o600),
             Operation::SetAttrs { .. } => {
                 assert_eq!(guest_stat::read(&link)?.unwrap(), b"11:12:0644")

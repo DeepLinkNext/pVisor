@@ -22,3 +22,18 @@ pub(super) fn sys_sched_getparam(tid: Tid, addr: Vaddr, ctx: &Context) -> Result
 
     Ok(SyscallReturn::Return(0))
 }
+
+pub(super) fn sys_sched_rr_get_interval(
+    tid: Tid,
+    addr: Vaddr,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let policy = access_sched_attr_with(tid, ctx, |attr| Ok(attr.policy()))?;
+    let ns = match policy {
+        SchedPolicy::RealTime { rt_policy, .. } => rt_policy.interval_ns(),
+        _ => 0,
+    };
+    let interval = crate::time::timespec_t::from(core::time::Duration::from_nanos(ns));
+    ctx.user_space().write_val(addr, &interval)?;
+    Ok(SyscallReturn::Return(0))
+}

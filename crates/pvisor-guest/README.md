@@ -64,7 +64,8 @@ of the resulting command still belongs to the Linux supervisor.
 
 Guest initialization also provides two environment defaults that container
 runtimes normally inject and container images routinely omit. When the image
-ships no `/etc/hosts`, the supervisor writes the conventional loopback
+omits `/etc/hosts` or supplies a zero-byte regular file there, the supervisor
+writes the conventional loopback
 entries (`127.0.0.1 localhost` and the IPv6 forms); without them `localhost`
 falls through to the synthetic DNS resolver, which answers every name from
 its egress range and turns loopback binds into `EADDRNOTAVAIL`. When the
@@ -82,8 +83,8 @@ existing hostname. The fallback is distinct across cold boots and is never the
 reserved `localhost` name (which breaks MariaDB account bootstrap). A generated
 hosts file maps the hostname to loopback in addition to the conventional entries,
 avoiding libc resolver retries during common HTTP server startup. An exact
-supervisor-generated hosts template is refreshed on cold reboot; image-provided
-hosts files and user edits remain unchanged. Ordinary host processes cannot call this initializer
+supervisor-generated hosts template is refreshed on cold reboot; other nonempty
+files and symbolic links remain unchanged. Ordinary host processes cannot call this initializer
 to change the host UTS namespace.
 
 Before reading launch configuration or starting any child, PID 1 disables normal

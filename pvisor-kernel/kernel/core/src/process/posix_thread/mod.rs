@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use aster_rights::{ReadDupOp, ReadOp, ReadWriteOp};
 use aster_util::fixed_str::FixedCStr;
@@ -54,6 +54,7 @@ pub struct PosixThread {
 
     // Mutable part
     tid: AtomicU32,
+    robust_head: AtomicUsize,
 
     name: Mutex<ThreadName>,
 
@@ -85,7 +86,7 @@ pub struct PosixThread {
     prof_timer_manager: Arc<TimerManager>,
 
     /// I/O Scheduling priority value
-    io_priority: AtomicU32,
+    io_priority: Once<Arc<AtomicU16>>,
 
     /// The namespaces that the thread belongs to.
     ns_proxy: Mutex<Option<Arc<NsProxy>>>,
@@ -324,9 +325,25 @@ impl PosixThread {
         self.credentials.dup().restrict()
     }
 
+    pub(crate) fn robust_head(&self) -> Vaddr {
+        self.robust_head.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_robust_head(&self, head: Vaddr) {
+        self.robust_head.store(head, Ordering::Relaxed);
+    }
+
     /// Returns the I/O priority value of the thread.
-    pub(crate) fn io_priority(&self) -> &AtomicU32 {
-        &self.io_priority
+    pub(crate) fn io_priority(&self) -> u16 {
+        self.io_priority
+            .get()
+            .map_or(0, |p| p.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_io_priority(&self, priority: u16) {
+        self.io_priority
+            .call_once(Arc::default)
+            .store(priority, Ordering::Relaxed);
     }
 
     /// Returns the namespaces which the thread belongs to.
@@ -381,6 +398,9 @@ pub(crate) trait ContextPthreadAdminApi {
 
     /// Gets the read-write credentials of the current thread.
     fn credentials_mut(&self) -> Credentials<ReadWriteOp>;
+
+    /// Clears dumpability when effective or filesystem IDs change.
+    fn update_ids<T>(&self, update: impl FnOnce(&Credentials<ReadWriteOp>) -> T) -> T;
 }
 
 impl ContextPthreadAdminApi for Context<'_> {
@@ -401,6 +421,17 @@ impl ContextPthreadAdminApi for Context<'_> {
         sig_mask_saved.set(Some(self.posix_thread.sig_mask()));
 
         self.set_sig_mask(sig_mask);
+    }
+
+    fn update_ids<T>(&self, update: impl FnOnce(&Credentials<ReadWriteOp>) -> T) -> T {
+        let cred = self.credentials_mut();
+        let ids = || (cred.euid(), cred.egid(), cred.fsuid(), cred.fsgid());
+        let before = ids();
+        let result = update(&cred);
+        if ids() != before {
+            self.user_space().vmar().process_vm().set_dumpable(false);
+        }
+        result
     }
 
     fn credentials_mut(&self) -> Credentials<ReadWriteOp> {

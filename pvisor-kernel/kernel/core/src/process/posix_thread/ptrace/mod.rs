@@ -243,6 +243,12 @@ impl PosixThread {
         status.get_siginfo()
     }
 
+    pub(crate) fn is_ptrace_stopped(&self) -> bool {
+        self.tracee_status
+            .get()
+            .is_some_and(TraceeStatus::is_ptrace_stopped)
+    }
+
     /// Returns the tracee status of this thread if it has ever been traced.
     ///
     /// # Errors

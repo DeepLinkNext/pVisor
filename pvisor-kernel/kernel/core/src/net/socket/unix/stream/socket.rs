@@ -35,7 +35,11 @@ use crate::{
         Gid,
         signal::{PollHandle, Pollable, Pollee},
     },
-    util::{MultiRead, MultiWrite, net::SockType},
+    util::{
+        MultiRead, MultiWrite,
+        ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
+        net::SockType,
+    },
 };
 
 pub(crate) struct UnixStreamSocket {
@@ -331,6 +335,19 @@ impl Pollable for UnixStreamSocket {
 impl SocketPrivate for UnixStreamSocket {
     fn is_nonblocking(&self) -> bool {
         self.common.is_nonblocking()
+    }
+
+    fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        let Some(cmd) = GetNumBytesToRead::try_from_raw(raw_ioctl) else {
+            return_errno!(Errno::ENOTTY);
+        };
+        let available = match self.state.read().as_ref() {
+            State::Init(_) => 0,
+            State::Listen(_) => return_errno!(Errno::EINVAL),
+            State::Connected(connected) => connected.bytes_to_read() as i32,
+        };
+        cmd.write(&available)?;
+        Ok(0)
     }
 }
 

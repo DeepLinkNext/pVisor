@@ -846,7 +846,7 @@ impl DirDentry<'_> {
             let old_inode = old_dentry.inode();
             let new_dentry = match self.resolve_child_for_rename(&mut children, new_name) {
                 Ok(new_dentry) => {
-                    if Arc::ptr_eq(old_inode, new_dentry.inode()) {
+                    if mode != RenameMode::NoReplace && Arc::ptr_eq(old_inode, new_dentry.inode()) {
                         return Ok(());
                     }
                     Some(new_dentry)
@@ -903,7 +903,7 @@ impl DirDentry<'_> {
             let old_inode = old_dentry.inode();
             let new_dentry = match new_dir.resolve_child_for_rename(&mut new_children, new_name) {
                 Ok(new_dentry) => {
-                    if Arc::ptr_eq(old_inode, new_dentry.inode()) {
+                    if mode != RenameMode::NoReplace && Arc::ptr_eq(old_inode, new_dentry.inode()) {
                         return Ok(());
                     }
                     Some(new_dentry)

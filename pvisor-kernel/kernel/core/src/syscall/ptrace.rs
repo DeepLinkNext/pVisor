@@ -25,81 +25,59 @@ pub(super) fn sys_ptrace(
     data: usize,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    debug!("ptrace: request = {request}, tid = {tid}, addr = {addr:#x}, data = {data:#x}");
+    if request == PtraceRequest::PTRACE_TRACEME as u32 {
+        trace_me(ctx)?;
+        return Ok(SyscallReturn::Return(0));
+    }
+
+    // Linux checks the tracing relationship before dispatching the request.
+    let thread = ctx.posix_thread.get_tracee(tid)?;
+    let tracee = thread.as_posix_thread().unwrap();
+    if request != PtraceRequest::PTRACE_KILL as u32 && !tracee.is_ptrace_stopped() {
+        return_errno!(Errno::ESRCH);
+    }
     let request = PtraceRequest::try_from(request)
         .map_err(|_| Error::with_message(Errno::EIO, "invalid ptrace request"))?;
-    debug!(
-        "ptrace: request = {:?}, tid = {}, addr = 0x{:x}, data = 0x{:x}",
-        request, tid, addr, data
-    );
-
     match request {
-        PtraceRequest::PTRACE_TRACEME => {
-            trace_me(ctx)?;
-        }
+        PtraceRequest::PTRACE_TRACEME => unreachable!(),
         PtraceRequest::PTRACE_PEEKTEXT | PtraceRequest::PTRACE_PEEKDATA => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             let val = tracee.ptrace_peek_data(addr)?;
             ctx.user_space().write_val(data, &val)?;
         }
         #[cfg(target_arch = "x86_64")]
         PtraceRequest::PTRACE_PEEKUSER => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             let val = tracee.ptrace_peek_user(addr)?;
             ctx.user_space().write_val(data, &val)?;
         }
         PtraceRequest::PTRACE_POKETEXT | PtraceRequest::PTRACE_POKEDATA => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_poke_data(addr, data)?;
         }
         #[cfg(target_arch = "x86_64")]
         PtraceRequest::PTRACE_POKEUSER => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_poke_user(addr, data)?;
         }
         PtraceRequest::PTRACE_CONT => {
             let sig_num = parse_ptrace_injected_signal(data)?;
 
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_continue(PtraceContRequest::Continue(sig_num), ctx)?;
         }
         PtraceRequest::PTRACE_KILL => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.enqueue_signal(Box::new(UserSignal::new_kill(SIGKILL, ctx)));
         }
         #[cfg(target_arch = "x86_64")]
         PtraceRequest::PTRACE_SINGLESTEP => {
             let sig_num = parse_ptrace_injected_signal(data)?;
 
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_continue(PtraceContRequest::SingleStep(sig_num), ctx)?;
         }
         #[cfg(target_arch = "x86_64")]
         PtraceRequest::PTRACE_GETREGS => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             let regs = tracee.ptrace_get_regs()?;
             ctx.user_space().write_val(data, &regs)?;
         }
         #[cfg(target_arch = "x86_64")]
         PtraceRequest::PTRACE_SETREGS => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             let regs = ctx
                 .user_space()
                 .read_val::<arch_ptrace::CUserRegsStruct>(data)?;
@@ -108,31 +86,21 @@ pub(super) fn sys_ptrace(
         PtraceRequest::PTRACE_SYSCALL => {
             let sig_num = parse_ptrace_injected_signal(data)?;
 
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_continue(PtraceContRequest::Syscall(sig_num), ctx)?;
         }
         PtraceRequest::PTRACE_SETOPTIONS => {
             let options = PtraceOptions::from_bits(data)
                 .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid ptrace options"))?;
 
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             tracee.ptrace_set_options(options)?;
         }
         PtraceRequest::PTRACE_GETEVENTMSG => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let tracee = tracee.as_posix_thread().unwrap();
-
             let event = tracee.ptrace_get_event()?;
             let eventmsg = event.map(|event| event.message()).unwrap_or(0);
             ctx.user_space().write_val(data, &eventmsg)?;
         }
         PtraceRequest::PTRACE_GETSIGINFO => {
-            let tracee = ctx.posix_thread.get_tracee(tid)?;
-            let siginfo = tracee.as_posix_thread().unwrap().ptrace_get_siginfo()?;
+            let siginfo = tracee.ptrace_get_siginfo()?;
 
             ctx.user_space().write_val(data, &siginfo)?;
         }

@@ -219,7 +219,15 @@ and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 
-Root WAL ABI 9 adds FIFO creation (opcode 21) alongside pathname sockets
+Root WAL ABI 10 adds regular-file user xattrs (opcode 22) and symlink
+timestamps. Replay resolves both by object ID and uses no-follow host
+operations. File attributes follow hard links, private replicas, shared
+checkpoints and the first private copy. A value can occupy up to 16,129
+bytes in one frame. Reserved identity and overlay control names are
+excluded from regular-file xattr records. Rebuild the host and embedded
+kernel together. An ABI 9 bundle cannot enable this WAL.
+
+Root WAL ABI 9 added FIFO creation (opcode 21) alongside pathname sockets
 (opcode 20). Both carry guest ownership and mode. Private and shared
 checkpoints restore the inode, not buffered pipe bytes or a host listener.
 These objects admit metadata changes but not regular file data or hard links.

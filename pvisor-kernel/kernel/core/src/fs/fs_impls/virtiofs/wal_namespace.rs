@@ -30,10 +30,18 @@ pub const WAL_RELEASE: u64 = u64::MAX;
 pub const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub const CHUNK_BYTES: usize = 16 * 1024;
+// Leave room for a full-length name in one bounded WAL frame.
+pub(super) const FILE_XATTR_MAX: usize = CHUNK_BYTES - 255;
+pub(super) type FileXattrs = BTreeMap<Vec<u8>, Vec<u8>>;
 pub const MAX_FILE_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
+    FileXattr {
+        object: Object,
+        name: Name,
+        value: Option<Vec<u8>>,
+    },
     DirectoryXattr {
         directory: Directory,
         name: Name,
@@ -202,6 +210,8 @@ pub struct Namespace {
     links: BTreeMap<Object, ObjectLinks>,
     // Socket and FIFO paths accept attributes but never journal endpoint data.
     endpoints: BTreeSet<Object>,
+    symlinks: BTreeSet<Object>,
+    file_xattrs: BTreeMap<Object, FileXattrs>,
     xattrs: Entries<Vec<u8>>,
     discarded: usize,
     // The host checkpoints a fully drained view and resumes at `discarded`.
@@ -234,6 +244,8 @@ impl Namespace {
             next_object: 1,
             links: BTreeMap::new(),
             endpoints: BTreeSet::new(),
+            symlinks: BTreeSet::new(),
+            file_xattrs: BTreeMap::new(),
             xattrs: BTreeMap::new(),
             discarded: 0,
             commits: Vec::new(),
@@ -376,12 +388,31 @@ impl Namespace {
             )
     }
 
+    pub(super) fn directory_attrs(&self, dir: u64) -> Option<&FileXattrs> {
+        self.xattrs.get(&dir)
+    }
+
     pub fn directory_xattrs(&self, dir: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.xattrs
             .get(&dir)
             .into_iter()
             .flatten()
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
+    }
+
+    pub(super) fn file_xattrs(&self, object: Object) -> Option<&FileXattrs> {
+        self.file_xattrs.get(&object)
+    }
+
+    pub(super) fn supported_file_xattr(name: &[u8]) -> bool {
+        name.len() > 5
+            && name.len() <= 255
+            && name.starts_with(b"user.")
+            && !name.contains(&0)
+            && !name.starts_with(b"user.pvisor.")
+            && !name.starts_with(b"user.overlay.")
+            && !name.starts_with(b"user.fuseoverlayfs.")
+            && name != b"user.containers.override_stat"
     }
 
     pub fn supported_directory_xattr(name: &[u8]) -> bool {
@@ -512,6 +543,26 @@ impl Namespace {
             return Err(Error::Missing);
         }
         match operation {
+            Operation::FileXattr {
+                object,
+                name,
+                value,
+            } => {
+                if !self.writable(*object)
+                    || !Self::supported_file_xattr(name)
+                    || value.as_ref().is_some_and(|v| v.len() > FILE_XATTR_MAX)
+                {
+                    return Err(Error::InvalidData);
+                }
+                if value.is_none()
+                    && !self
+                        .file_xattrs(*object)
+                        .is_some_and(|attrs| attrs.contains_key(name))
+                {
+                    return Err(Error::Missing);
+                }
+                Ok(Outcome::Data)
+            }
             Operation::DirectoryXattr {
                 directory,
                 name,
@@ -657,7 +708,9 @@ impl Namespace {
                 atime,
                 mtime,
             } => {
-                self.is_directory_for_attrs(*object)?;
+                if !self.symlinks.contains(object) {
+                    self.is_directory_for_attrs(*object)?;
+                }
                 if *object == 0
                     || atime.as_secs() > i64::MAX as u64
                     || mtime.as_secs() > i64::MAX as u64
@@ -855,6 +908,8 @@ impl Namespace {
                     Operation::Socket { .. } | Operation::Fifo { .. }
                 ) {
                     self.endpoints.insert(object);
+                } else if matches!(record.operation, Operation::Symlink { .. }) {
+                    self.symlinks.insert(object);
                 } else if matches!(record.operation, Operation::Create { .. }) {
                     self.links.insert(
                         object,
@@ -883,6 +938,24 @@ impl Namespace {
             ) => {
                 self.remove_link(object);
                 self.set_delta(*directory, name, None);
+            }
+            (
+                Operation::FileXattr {
+                    object,
+                    name,
+                    value,
+                },
+                Outcome::Data,
+            ) => {
+                let attrs = self.file_xattrs.entry(*object).or_default();
+                if let Some(value) = value {
+                    attrs.insert(name.clone(), value.clone());
+                } else {
+                    attrs.remove(name);
+                    if attrs.is_empty() {
+                        self.file_xattrs.remove(object);
+                    }
+                }
             }
             (
                 Operation::DirectoryXattr {
@@ -971,6 +1044,10 @@ impl Namespace {
         }
         self.links.remove(&object);
         self.endpoints.remove(&object);
+        self.symlinks.remove(&object);
+        // The guest transfers these attributes to the last open inode after commit.
+        #[cfg(not(target_os = "none"))]
+        self.file_xattrs.remove(&object);
     }
 
     fn set_delta(&mut self, directory: Directory, name: &[u8], object: Option<Object>) {

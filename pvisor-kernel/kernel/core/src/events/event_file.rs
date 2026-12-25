@@ -23,6 +23,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
+    util::{MultiWrite, VmWriterArray},
 };
 
 bitflags! {
@@ -175,14 +176,26 @@ impl EventFile {
         self.common.is_nonblocking()
     }
 
-    fn try_read(&self, writer: &mut VmWriter) -> Result<()> {
+    fn try_read(&self, writer: &mut dyn MultiWrite) -> Result<()> {
         let Some(value) = self.kernel_event_file.consume() else {
             return_errno_with_message!(Errno::EAGAIN, "the counter is zero");
         };
 
         // Reference: <https://elixir.bootlin.com/linux/v7.0/source/fs/eventfd.c#L235>.
-        writer.write_fallible(&mut value.as_bytes().into())?;
-        Ok(())
+        writer.write_val_trunc(&value)
+    }
+
+    fn read_counter(&self, writer: &mut dyn MultiWrite) -> Result<usize> {
+        let read_len = size_of::<u64>();
+        if writer.sum_lens() < read_len {
+            return_errno_with_message!(Errno::EINVAL, "the event buffer is too small");
+        }
+        if self.is_nonblocking() {
+            self.try_read(writer)?;
+        } else {
+            self.wait_events(IoEvents::IN, None, || self.try_read(writer))?;
+        }
+        Ok(read_len)
     }
 
     /// Adds a userspace-supplied value to the counter.
@@ -216,18 +229,14 @@ impl Pollable for EventFile {
 
 impl FileLike for EventFile {
     fn read(&self, writer: &mut VmWriter) -> Result<usize> {
-        let read_len = size_of::<u64>();
-        if writer.avail() < read_len {
-            return_errno_with_message!(Errno::EINVAL, "the event buffer is too small");
-        }
+        self.read_counter(writer)
+    }
 
-        if self.is_nonblocking() {
-            self.try_read(writer)?;
-        } else {
-            self.wait_events(IoEvents::IN, None, || self.try_read(writer))?;
+    fn read_vectored(&self, position: Option<usize>, writers: &mut VmWriterArray) -> Result<usize> {
+        if position.is_some() {
+            return_errno!(Errno::ESPIPE);
         }
-
-        Ok(read_len)
+        self.read_counter(writers)
     }
 
     fn write(&self, reader: &mut VmReader) -> Result<usize> {

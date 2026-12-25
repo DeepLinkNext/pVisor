@@ -77,7 +77,13 @@ impl Replica {
                         } else if let Some(first) = files.get(&key) {
                             fs::hard_link(first, dest)?;
                         } else {
-                            copy_file(&src, &dest, info.permissions())?;
+                            let object = self
+                                .stage
+                                .view
+                                .lookup(id, entry.file_name().as_bytes())
+                                .ok()
+                                .flatten();
+                            copy_file(&src, &dest, info.permissions(), &self.stage.view, object)?;
                             restore_times(&src, &dest, &info)?;
                             files.insert(key, dest);
                         }
@@ -128,7 +134,13 @@ fn restore_times(src: &Path, dest: &Path, info: &fs::Metadata) -> io::Result<()>
     set_times(dest, times)
 }
 
-fn copy_file(src: &Path, dest: &Path, mode: Permissions) -> io::Result<()> {
+fn copy_file(
+    src: &Path,
+    dest: &Path,
+    mode: Permissions,
+    view: &Namespace,
+    object: Option<u64>,
+) -> io::Result<()> {
     let restricted = mode.mode() & 0o400 == 0;
     if restricted {
         fs::set_permissions(src, Permissions::from_mode(0o600))?;
@@ -143,6 +155,9 @@ fn copy_file(src: &Path, dest: &Path, mode: Permissions) -> io::Result<()> {
             if let Some(value) = guest_stat::read_named(src, key)? {
                 guest_stat::write_named(dest, key, &value)?;
             }
+        }
+        if let Some(object) = object {
+            restore_file_xattrs(view, object, dest)?;
         }
         fs::set_permissions(dest, mode.clone())
     })();

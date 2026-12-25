@@ -119,8 +119,9 @@ mod tests {
     #[case(6, false)]
     #[case(7, false)]
     #[case::pre_fifo(8, false)]
-    #[case::current(9, true)]
-    #[case::future(10, false)]
+    #[case::pre_file_xattr(9, false)]
+    #[case::current(10, true)]
+    #[case::future(11, false)]
     fn wal_admission_requires_the_exact_abi(#[case] version: u32, #[case] expected: bool) {
         assert_eq!(supports_root_stage_wal(version), expected);
     }

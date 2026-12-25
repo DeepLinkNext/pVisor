@@ -1,0 +1,15 @@
+Subject: [PATCH] mm/damon/reclaim: stage attributes and scheme on param_ctx
+
+Linux 6.12.109 builds the physical target on param_ctx but installs the
+monitoring attributes and reclaim scheme on the live context. Committing
+param_ctx then removes the scheme that was just installed. Stage all three
+on the same context before damon_commit_ctx().
+
+--- a/mm/damon/reclaim.c
++++ b/mm/damon/reclaim.c
+@@ -193 +193 @@
+-	err = damon_set_attrs(ctx, &damon_reclaim_mon_attrs);
++	err = damon_set_attrs(param_ctx, &damon_reclaim_mon_attrs);
+@@ -201 +201 @@
+-	damon_set_schemes(ctx, &scheme, 1);
++	damon_set_schemes(param_ctx, &scheme, 1);

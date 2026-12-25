@@ -21,9 +21,9 @@ pub(super) fn sys_socket(
     protocol: i32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let domain = CSocketAddrFamily::try_from(domain)?;
+    let domain = CSocketAddrFamily::try_from(domain).map_err(|_| Errno::EAFNOSUPPORT)?;
     let sock_type = SockType::try_from(type_ & SOCK_TYPE_MASK)?;
-    let sock_flags = SockFlags::from_bits_truncate(type_ & !SOCK_TYPE_MASK);
+    let sock_flags = SockFlags::from_bits(type_ & !SOCK_TYPE_MASK).ok_or(Errno::EINVAL)?;
     debug!(
         "domain = {:?}, sock_type = {:?}, sock_flags = {:?}",
         domain, sock_type, sock_flags

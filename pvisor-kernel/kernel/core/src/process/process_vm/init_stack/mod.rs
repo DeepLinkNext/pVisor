@@ -260,6 +260,8 @@ impl InitStackWriter<'_> {
     ///
     /// Returns the range of auxv, argv and envp in the init stack.
     fn write(mut self, execfn: &CString) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
+        // Linux starts argument storage one pointer below the end of the stack mapping.
+        self.reserve_pos(size_of::<usize>(), align_of::<usize>())?;
         let execfn_ptr = self.write_cstring(execfn)?;
         self.auxvec.set(AuxKey::AT_EXECFN, execfn_ptr);
 
