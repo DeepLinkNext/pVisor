@@ -84,8 +84,9 @@ def _make_firmware(tmp_path: Path, resources):
         )
     )
 
-    def compile_firmware(command, *, check, env):
+    def compile_firmware(command, *, check, env, stdout):
         assert check is True
+        assert stdout is sys.stderr
         work = Path(command[command.index("-C") + 1])
         (work / LIBRARY_NAME).write_bytes(b"synthetic firmware binary\n")
         config = work / KERNEL_VERSION / ".config"
@@ -246,6 +247,7 @@ class FirmwareBuildTests(unittest.TestCase):
 
             def run(command, *, check, **kwargs):
                 assert check
+                assert kwargs["stdout"] is sys.stderr
                 if command[0] == "hdiutil":
                     operations.append(command[1])
                 else:
@@ -301,7 +303,7 @@ class FirmwareBuildTests(unittest.TestCase):
                 )
                 operations = []
 
-                def run(command, *, check):
+                def run(command, *, check, stdout):
                     assert check
                     operations.append(command[1])
                     if command[1] == failure:
@@ -695,7 +697,7 @@ class FirmwareBuildTests(unittest.TestCase):
             firmware = _make_firmware(tmp_path, resources)
             failed_work = []
 
-            def fail_build(command, *, check, env):
+            def fail_build(command, *, check, env, stdout):
                 work = Path(command[command.index("-C") + 1])
                 failed_work.append(work)
                 (work / "partially-patched").write_text("stale state")
@@ -708,7 +710,7 @@ class FirmwareBuildTests(unittest.TestCase):
                 firmware.build()
             assert not (failed_work[0] / "libkrunfw.SOURCE").exists()
 
-            def retry_build(command, *, check, env):
+            def retry_build(command, *, check, env, stdout):
                 work = Path(command[command.index("-C") + 1])
                 assert work == failed_work[0]
                 assert not (work / "partially-patched").exists()
@@ -716,7 +718,7 @@ class FirmwareBuildTests(unittest.TestCase):
                 assert (work / "patches/0001-synthetic.patch").read_bytes() == (
                     firmware.fw / "patches/0001-synthetic.patch"
                 ).read_bytes()
-                return firmware.compile(command, check=check, env=env)
+                return firmware.compile(command, check=check, env=env, stdout=stdout)
 
             firmware.run.side_effect = retry_build
             output = firmware.build()

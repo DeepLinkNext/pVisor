@@ -467,7 +467,9 @@ jobs:
           PVISOR_RNGK_SYSCALL_PROFILE: "1"
         shell: bash
         run: |
-          root="$(mktemp -d "$RUNNER_TEMP/signal-return.XXXXXX")"
+          # The unprivileged memfd probe must traverse / to reopen /proc/self/fd.
+          root="$(mktemp -d "$RUNNER_TEMP/signal-return.XXXXXX")/rootfs"
+          mkdir -m 0755 "$root"
           mise exec -- cargo rustc --locked -p pvisor-linux-compat --target x86_64-unknown-linux-musl \
             --bin pvisor-linux-compat -- -C linker=rust-lld
           mkdir -p "$root/etc"
@@ -992,7 +994,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [agent-plugins, checks, python, firmware, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
+    needs: [agent-plugins, checks, python, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
