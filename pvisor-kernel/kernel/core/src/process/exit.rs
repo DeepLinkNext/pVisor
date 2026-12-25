@@ -5,7 +5,6 @@ use core::sync::atomic::Ordering;
 use super::{INIT_PROCESS_PID, Pid, Process, pid_table};
 use crate::{
     events::IoEvents,
-    fs::cgroupfs::CgroupMembership,
     prelude::*,
     process::{
         posix_thread::AsPosixThread,
@@ -57,11 +56,6 @@ pub(super) fn exit_process(current_process: &Process) {
     current_process.pidfile_pollee.notify(IoEvents::IN);
 
     send_child_death_signal(current_process, signal);
-
-    // Remove the process from the cgroup.
-    let mut cgroup_guard = CgroupMembership::write_lock();
-    cgroup_guard.move_process_to_root(current_process);
-    drop(cgroup_guard);
 }
 
 /// Drops a value after releasing the lock or borrow guard.

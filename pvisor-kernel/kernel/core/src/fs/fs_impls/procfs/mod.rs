@@ -13,10 +13,9 @@ use self::{
     cpuinfo::CpuInfoFileOps,
     loadavg::LoadAvgFileOps,
     meminfo::MemInfoFileOps,
-    mounts::MountsSymOps,
-    net::NetDirOps,
     pid::{PidDirOps, TidDirOps},
     self_::SelfSymOps,
+    static_link::StaticLink,
     sys::SysDirOps,
     thread_self::ThreadSelfSymOps,
     uptime::UptimeFileOps,
@@ -35,10 +34,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::{
-        Pid,
-        pid_table::{self, PidEntryType},
-    },
+    process::pid_table::{self, PidEntryType},
 };
 
 mod cmdline;
@@ -46,16 +42,23 @@ mod cpuinfo;
 mod filesystems;
 mod loadavg;
 mod meminfo;
-mod mounts;
 mod net;
 mod pid;
 mod self_;
 mod stat;
+mod static_link;
 mod sys;
 mod template;
 mod thread_self;
 mod uptime;
 mod version;
+
+fn numeric_name<T: core::str::FromStr>(name: &str) -> Option<T> {
+    if (name.len() > 1 && name.starts_with('0')) || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
 
 pub(super) fn init() {
     crate::fs::vfs::registry::register(&ProcFsType).unwrap();
@@ -167,8 +170,12 @@ impl RootDirOps {
         ),
         ("loadavg", InodeType::File, LoadAvgFileOps::new_inode),
         ("meminfo", InodeType::File, MemInfoFileOps::new_inode),
-        ("mounts", InodeType::SymLink, MountsSymOps::new_inode),
-        ("net", InodeType::Dir, NetDirOps::new_inode),
+        ("mounts", InodeType::SymLink, |parent| {
+            StaticLink::new_inode("self/mounts", parent)
+        }),
+        ("net", InodeType::SymLink, |parent| {
+            StaticLink::new_inode("self/net", parent)
+        }),
         ("self", InodeType::SymLink, SelfSymOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_inode),
         ("sys", InodeType::Dir, SysDirOps::new_inode),
@@ -210,7 +217,7 @@ impl template::ProcFileOps for SyscallCounts {
 
 impl ProcDirOps for RootDirOps {
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        if let Ok(pid) = name.parse::<Pid>() {
+        if let Some(pid) = numeric_name(name) {
             let pid_entry = {
                 let pid_table = pid_table::pid_table_mut();
                 pid_table.get_entry(pid)
@@ -271,7 +278,7 @@ impl ProcDirOps for RootDirOps {
     }
 
     fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
-        if name.parse::<Pid>().is_err() {
+        if numeric_name::<u32>(name).is_none() {
             // For non-numeric names, the set of valid children does not change over time,
             // so we can rely on the cache without revalidating.
             return true;
@@ -297,7 +304,7 @@ impl ProcDirOps for RootDirOps {
     }
 
     fn revalidate_absent(&self, name: &str) -> bool {
-        let Ok(pid) = name.parse::<Pid>() else {
+        let Some(pid) = numeric_name(name) else {
             return true;
         };
 

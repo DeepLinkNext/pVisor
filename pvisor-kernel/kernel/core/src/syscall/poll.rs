@@ -12,7 +12,7 @@ use crate::{
         file_table::{FileDesc, FileTable},
     },
     prelude::*,
-    process::{ResourceType, signal::Poller},
+    process::signal::Poller,
 };
 
 pub(super) fn sys_poll(
@@ -36,13 +36,7 @@ pub(super) fn do_sys_poll(
     timeout: Option<Duration>,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    if nfds as u64
-        > ctx
-            .process
-            .resource_limits()
-            .get_rlimit(ResourceType::RLIMIT_NOFILE)
-            .get_cur()
-    {
+    if nfds as usize > ctx.process.nofile_limit() {
         return_errno_with_message!(
             Errno::EINVAL,
             "the `nfds` value exceeds the `RLIMIT_NOFILE` value"

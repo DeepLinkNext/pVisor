@@ -21,14 +21,23 @@ import firmware as firmware_build
 
 ROOT = Path(__file__).resolve().parents[2]
 WHEEL_DATA = ROOT / "target" / "wheel-data"
-CLI_BINARIES = (
-    "pvisor",
-    "pvisor-replay",
-)
-EXPECTED_BINARIES = (*CLI_BINARIES, "pvisor-daemon")
+PRODUCT = [
+    line.split()
+    for line in Path(__file__).with_name("product-binaries.txt").read_text().splitlines()
+]
+CLI_BINARIES = tuple(name for component, name in PRODUCT if component == "cli")
+DAEMON_BINARIES = tuple(name for component, name in PRODUCT if component == "daemon")
+EXPECTED_BINARIES = tuple(name for _, name in PRODUCT)
+if (
+    not CLI_BINARIES
+    or not DAEMON_BINARIES
+    or EXPECTED_BINARIES != CLI_BINARIES + DAEMON_BINARIES
+    or len(set(EXPECTED_BINARIES)) != len(PRODUCT)
+):
+    raise ValueError("expected unique CLI binaries followed by daemon binaries")
 BUILD_COMPONENTS = {
     "cli": ("pvisor-cli", CLI_BINARIES),
-    "daemon": ("pvisor-daemon", ("pvisor-daemon",)),
+    "daemon": ("pvisor-daemon", DAEMON_BINARIES),
     "shim": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
     "shim-vm": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
     "guest": ("pvisor-guest", ("pvisor-guest",)),

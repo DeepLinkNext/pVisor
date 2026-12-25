@@ -38,7 +38,7 @@ impl TtyDriver for SerialDriver {
         Ok(Box::new(TtyFile::new(tty)))
     }
 
-    fn push_output(&self, chs: &[u8]) -> Result<usize> {
+    fn push_output(&self, chs: &[u8], _termios: &CTermios) -> Result<usize> {
         self.console.send(chs);
         Ok(chs.len())
     }

@@ -43,7 +43,7 @@ pub(crate) fn get_loadavg() -> [LoadAvgFixed; 3] {
 /// Updates the load average of the system.
 ///
 /// This function should be called periodically to update the load average.
-/// The `get_load` function should return the load (the number of queued tasks) of the system.
+/// The `get_load` function returns the number of runnable tasks.
 /// See `sched::stats::scheduler_stats::set_stats_from_scheduler()` for an example.
 pub(crate) fn update_loadavg<F>(get_load: F)
 where
@@ -52,19 +52,21 @@ where
     let jiffies = timer::Jiffies::elapsed().as_u64();
 
     // Return if the load average was updated less than 5 seconds ago.
-    if jiffies < LOAD_AVG_NEXT_UPDATE.load(Relaxed) {
+    if LOAD_AVG_NEXT_UPDATE
+        .try_update(Relaxed, Relaxed, |next| {
+            (jiffies >= next).then_some(jiffies + LOAD_FREQ)
+        })
+        .is_err()
+    {
         return;
     }
-
-    // Update the next time the load average will be updated (now + 5sec)
-    LOAD_AVG_NEXT_UPDATE.store(jiffies + LOAD_FREQ, Relaxed);
 
     record_load(get_load());
 }
 
-pub(super) fn record_load(queued: u32) {
+pub(super) fn record_load(runnable: u32) {
     // Get the fixed-point representation of the load
-    let new_load = LoadAvgFixed::saturating_from_num(queued);
+    let new_load = LoadAvgFixed::saturating_from_num(runnable);
 
     let mut load = LOAD_AVG.write();
 

@@ -59,14 +59,15 @@ resolves an improvement. Raw observations: `target/signal-return/git-status/pair
 
 ## Correctness and reproduction
 
-The [guest probe](../../pvisor-kernel/tests/signal_return.c) checks a `ppoll`
+The [current Rust guest probe](../../crates/pvisor-linux-compat/src/linux/signal.rs) checks a `ppoll`
 timeout with empty queues, a pending signal unblocked by `sigsuspend`, and
 the restored mask in each case. A parent waits until the child is sleeping
 in a pipe read before sending a signal; it checks both `EINTR` and successful
 read restart. Another thread alternates process- and thread-directed signals
 while the receiver issues syscalls, acknowledging each delivery so ordinary
-signal coalescing cannot hide a loss. Run with static glibc and a native-enabled
-`vm_api_case`, as in the Linux KVM CI step. Both kernels passed ten fresh
+signal coalescing cannot hide a loss. For current checks run
+`mise run linux-compat -- check --filter syscall`. The original static glibc
+probe was `pvisor-kernel/tests/signal_return.c`. Both kernels passed ten fresh
 VMs per configuration at 1, 2 and 4 vCPUs (64 MiB).
 
 For the timed single-vCPU cases, build `benchmark/vm/probe.c` with

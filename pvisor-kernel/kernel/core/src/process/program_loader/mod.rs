@@ -44,6 +44,12 @@ impl UndetectedExecutable {
         self.file.path()
     }
 
+    pub(super) fn execfn(&self) -> &CString {
+        match &self.script_path {
+            ShebangScriptPath::Accessible(path) | ShebangScriptPath::Inaccessible(path) => path,
+        }
+    }
+
     /// Consumes this executable and classifies it as an ELF image or a shebang script.
     fn detect_format(self) -> Result<DetectedExecutable> {
         let mut first_page = Box::new([0u8; PAGE_SIZE]);
@@ -139,11 +145,7 @@ impl ProgramToLoad {
         envp: Vec<CString>,
     ) -> Result<Self> {
         // AT_EXECFN names the original invocation, not argv[0] or the final interpreter.
-        let execfn = match &executable.script_path {
-            ShebangScriptPath::Accessible(path) | ShebangScriptPath::Inaccessible(path) => {
-                path.clone()
-            }
-        };
+        let execfn = executable.execfn().clone();
         // A limit to the recursion depth of shebang executables.
         //
         // If the interpreter is a shebang, then recursion will be triggered. If it loops, we
@@ -193,6 +195,20 @@ impl ProgramToLoad {
             argv,
             envp,
         })
+    }
+
+    /// Shebang expansion can replace argv[0] with several longer strings.
+    pub(super) fn check_string_limit(&self, limit: usize) -> Result<()> {
+        let mut remaining = limit;
+        for arg in core::iter::once(&self.execfn)
+            .chain(&self.argv)
+            .chain(&self.envp)
+        {
+            remaining = remaining
+                .checked_sub(arg.as_bytes_with_nul().len())
+                .ok_or(Errno::E2BIG)?;
+        }
+        Ok(())
     }
 
     /// Returns the `Path` of the ELF file that will be loaded.

@@ -11,7 +11,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    util::ioctl::RawIoctl,
+    util::{VmWriterArray, ioctl::RawIoctl},
 };
 
 pub(super) struct TtyFile<D>(Arc<Tty<D>>);
@@ -28,6 +28,14 @@ impl<D: TtyDriver> Pollable for TtyFile<D> {
 }
 
 impl<D: TtyDriver> FileOps for TtyFile<D> {
+    fn read_stream_vectored(
+        &self,
+        writers: &mut VmWriterArray,
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        self.0.read(writers, flags)
+    }
+
     fn read_at(
         &self,
         _offset: usize,

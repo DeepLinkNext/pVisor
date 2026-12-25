@@ -43,8 +43,8 @@ while [ "$#" -gt 2 ]; do
 done
 [ "$1" = --output ]
 [ "$#" -eq 3 ]
-case "$3" in https://github.com/DeepLink-org/pvisor/releases/*) ;; *) exit 1 ;; esac
-path=${3#*/pvisor/releases/}
+case "$3" in https://github.com/DeepLinkNext/pVisor/releases/*) ;; *) exit 1 ;; esac
+path=${3#*/pVisor/releases/}
 printf '%s\\n' "$path" >> "$REQUESTS"
 cp "$RELEASES/$path" "$2"
 """

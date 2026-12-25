@@ -18,7 +18,10 @@ from pathlib import Path
 from check_release_artifacts import validate_artifacts, validate_release_set
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARIES = ("pvisor", "pvisor-replay", "pvisor-daemon")
+BINARIES = tuple(
+    line.split()[1]
+    for line in (ROOT / "scripts/packaging/product-binaries.txt").read_text().splitlines()
+)
 
 
 def digest(path: Path) -> str:
@@ -66,6 +69,7 @@ def homebrew_formula(version: str, repository: str, archives: dict[str, Path]) -
     base = f"https://github.com/{repository}/releases/download/v{version}"
     macos = archives["macos-arm64"]
     linux = archives["linux-x86_64"]
+    links = ", ".join(f'libexec/"{name}"' for name in BINARIES)
     return f'''# Generated from the verified release wheels; do not edit checksums by hand.
 class Pvisor < Formula
   desc "Sandbox for coding agents with staged, reviewable file changes"
@@ -88,12 +92,12 @@ class Pvisor < Formula
   def install
     # Keep companions and firmware beside the real executable, behind brew symlinks.
     libexec.install Dir["bin/*"]
-    bin.install_symlink libexec/"pvisor", libexec/"pvisor-replay", libexec/"pvisor-daemon"
+    bin.install_symlink {links}
     prefix.install "LICENSE", "NOTICE"
   end
 
   test do
-    %w[pvisor pvisor-replay pvisor-daemon].each do |name|
+    %w[{" ".join(BINARIES)}].each do |name|
       assert_match version.to_s, shell_output("#{{bin}}/#{{name}} --version")
     end
     # Homebrew's test sandbox cannot nest pVisor's Seatbelt; CI runs Sessions outside it.

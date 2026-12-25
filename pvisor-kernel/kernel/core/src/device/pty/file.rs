@@ -11,7 +11,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    util::ioctl::RawIoctl,
+    util::{VmWriterArray, ioctl::RawIoctl},
 };
 
 /// The file for a pseudoterminal slave.
@@ -61,6 +61,14 @@ impl Pollable for PtySlaveFile {
 }
 
 impl FileOps for PtySlaveFile {
+    fn read_stream_vectored(
+        &self,
+        writers: &mut VmWriterArray,
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        self.0.read(writers, flags)
+    }
+
     fn read_at(
         &self,
         _offset: usize,

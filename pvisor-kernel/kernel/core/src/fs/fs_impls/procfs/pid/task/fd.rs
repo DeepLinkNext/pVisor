@@ -49,7 +49,7 @@ impl<T: FdOps> ProcDirOps for FdDirOps<T> {
     }
 
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        let file_desc = if let Ok(raw_fd) = name.parse::<RawFileDesc>()
+        let file_desc = if let Some(raw_fd) = crate::fs::procfs::numeric_name::<RawFileDesc>(name)
             && let Ok(file_desc) = FileDesc::try_from(raw_fd)
         {
             file_desc
@@ -134,7 +134,7 @@ impl<T: FdOps> ProcDirOps for FdDirOps<T> {
     }
 
     fn revalidate_absent(&self, name: &str) -> bool {
-        let Ok(file_desc) = name.parse::<RawFileDesc>() else {
+        let Some(file_desc) = crate::fs::procfs::numeric_name::<RawFileDesc>(name) else {
             return true;
         };
         let Ok(file_desc) = file_desc.try_into() else {
@@ -230,6 +230,10 @@ impl FdOps for FileSymOps {
 }
 
 impl ProcSymOps for FileSymOps {
+    fn link_size(&self) -> usize {
+        64
+    }
+
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.tid_dir_ops.thread()
     }

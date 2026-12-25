@@ -66,6 +66,23 @@ impl ProcessGroup {
         &self.session
     }
 
+    pub(super) fn is_orphaned(&self) -> bool {
+        // Do not hold the group lock while inspecting parents' group membership.
+        let members: Vec<_> = self.lock().iter().collect();
+        !members.iter().any(|member| {
+            if member.status().is_zombie() {
+                return false;
+            }
+            let parent = member.parent().lock().process().upgrade();
+            parent.is_some_and(|parent| {
+                !parent.is_init_process()
+                    && parent.process_group.lock().as_ref().is_some_and(|group| {
+                        group.pgid() != self.pgid && Arc::ptr_eq(group.session(), &self.session)
+                    })
+            })
+        })
+    }
+
     /// Acquires a lock on the process group.
     pub(crate) fn lock(&self) -> ProcessGroupGuard<'_> {
         ProcessGroupGuard {

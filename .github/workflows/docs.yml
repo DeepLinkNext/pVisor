@@ -6,8 +6,7 @@ on:
     paths:
       - 'docs/**'
       - 'benchmark/**'
-      - 'scripts/*docs*.py'
-      - 'scripts/check-reference.py'
+      - 'scripts/docs/**'
       - 'tests/unit/test_docs.py'
       - 'tests/fixtures.py'
       - 'mise.toml'
@@ -24,8 +23,7 @@ on:
     paths:
       - 'docs/**'
       - 'benchmark/**'
-      - 'scripts/*docs*.py'
-      - 'scripts/check-reference.py'
+      - 'scripts/docs/**'
       - 'tests/unit/test_docs.py'
       - 'tests/fixtures.py'
       - 'mise.toml'

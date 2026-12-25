@@ -120,21 +120,15 @@ impl TtyDriver for PtyDriver {
         Ok(Box::new(PtySlaveFile::new(tty)?))
     }
 
-    fn push_output(&self, chs: &[u8]) -> Result<usize> {
+    fn push_output(&self, chs: &[u8], termios: &CTermios) -> Result<usize> {
         let mut output = self.output.lock();
 
         let mut len = 0;
         for ch in chs {
-            // TODO: This is termios-specific behavior and should be part of the TTY implementation
-            // instead of the TTY driver implementation. See the ONLCR flag for more details.
-            if *ch == b'\n' && output.capacity() - output.len() >= 2 {
-                output.push(b'\r').unwrap();
-                output.push(b'\n').unwrap();
-            } else if *ch != b'\n' && !output.is_full() {
-                output.push(*ch).unwrap();
-            } else if len == 0 {
-                return_errno_with_message!(Errno::EAGAIN, "the output buffer is full");
-            } else {
+            if output.push_slice(termios.output_bytes(ch)).is_none() {
+                if len == 0 {
+                    return_errno_with_message!(Errno::EAGAIN, "the output buffer is full");
+                }
                 break;
             }
             len += 1;
@@ -149,9 +143,7 @@ impl TtyDriver for PtyDriver {
         let mut has_notified = false;
 
         move |chs| {
-            for ch in chs {
-                let _ = output.push(*ch);
-            }
+            let _ = output.push_slice(chs);
 
             if !has_notified {
                 self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);

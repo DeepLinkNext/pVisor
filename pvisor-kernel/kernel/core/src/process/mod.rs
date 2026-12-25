@@ -44,7 +44,7 @@ pub(crate) use process_filter::ProcessFilter;
 pub(crate) use process_vm::{INIT_STACK_SIZE, LockedHeap, ProcessVm, VmarSnapshot};
 pub(crate) use program_loader::{ShebangScriptPath, UndetectedExecutable};
 pub(crate) use rlimit::ResourceType;
-pub(crate) use stats::collect_process_creation_count;
+pub(crate) use stats::collect_task_creation_count;
 pub(crate) use term_status::TermStatus;
 pub(crate) use wait::{WaitOptions, WaitStatus, do_wait};
 

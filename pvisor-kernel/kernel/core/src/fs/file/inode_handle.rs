@@ -26,7 +26,7 @@ use crate::{
     util::{
         VmReaderArray, VmWriterArray,
         ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
-        read_segments, write_segments,
+        write_segments,
     },
     vm::vmar::FileMmapRequest,
 };
@@ -444,12 +444,7 @@ impl FileLike for InodeHandle {
     fn read_vectored(&self, position: Option<usize>, writers: &mut VmWriterArray) -> Result<usize> {
         self.with_read_position(position, |ops, offset, flags| match offset {
             Some(offset) => ops.read_vectored_at(offset, writers.writers_mut(), flags),
-            None => match self.downcast_open_file::<PipeHandle>()? {
-                Some(pipe) => pipe.read_stream(writers, flags),
-                None => read_segments(writers.writers_mut(), |_, writer| {
-                    ops.read_at(0, writer, flags)
-                }),
-            },
+            None => ops.read_stream_vectored(writers, flags),
         })
     }
 
@@ -712,7 +707,7 @@ pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
 
     // See `FileLike::mappable`.
     fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
-        return_errno_with_message!(Errno::EINVAL, "the file is not mappable");
+        return_errno_with_message!(Errno::ENODEV, "the file is not mappable");
     }
 
     fn ioctl(&self, _path: &Path, _raw_ioctl: RawIoctl) -> Result<i32> {

@@ -25,7 +25,7 @@ pub(crate) fn set_stats_from_scheduler(scheduler: &'static dyn SchedulerStats) {
         let interval = timer::Jiffies::new(loadavg::LOAD_FREQ).as_duration();
         let timer = LOAD_TIMER.call_once(|| {
             MonotonicClock::timer_manager().create_timer(|_| {
-                loadavg::record_load(nr_queued_and_running().0);
+                loadavg::record_load(nr_runnable());
             })
         });
         let mut timer = timer.lock();
@@ -35,7 +35,7 @@ pub(crate) fn set_stats_from_scheduler(scheduler: &'static dyn SchedulerStats) {
     }
     // Register a callback to update the load average periodically
     timer::register_callback_on_cpu(|| {
-        loadavg::update_loadavg(|| nr_queued_and_running().0);
+        loadavg::update_loadavg(nr_runnable);
     });
 }
 
@@ -51,4 +51,9 @@ pub(crate) trait SchedulerStats: Sync + Send {
 /// Get the amount of tasks in the runqueues and the amount of running tasks.
 pub(crate) fn nr_queued_and_running() -> (u32, u32) {
     SCHEDULER_STATS.get().unwrap().nr_queued_and_running()
+}
+
+pub(crate) fn nr_runnable() -> u32 {
+    let (queued, running) = nr_queued_and_running();
+    queued + running
 }

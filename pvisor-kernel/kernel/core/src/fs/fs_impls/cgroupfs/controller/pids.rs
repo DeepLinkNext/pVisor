@@ -14,11 +14,11 @@ use crate::{process::posix_thread::PID_MAX, util::ReadCString};
 ///
 /// This controller will only provide interfaces in non-root cgroup nodes.
 pub(crate) struct PidsController {
-    /// The maximum number of processes allowed.
+    /// The maximum number of tasks allowed.
     max_pids: AtomicU32,
-    /// The current number of processes in this cgroup's subtree.
+    /// The current number of tasks in this cgroup's subtree.
     current_count: AtomicU32,
-    /// The peak number of processes ever observed in this cgroup's subtree.
+    /// The peak number of tasks ever observed in this cgroup's subtree.
     peak_count: AtomicU32,
 }
 
@@ -34,41 +34,37 @@ impl PidsController {
         }
     }
 
-    /// Sets the initial process count during sub-controller activation.
-    ///
-    /// When the pids sub-controller is activated on a cgroup that already
-    /// has processes, this method initializes `current_count` and
-    /// `peak_count` to reflect the existing state.
+    /// Includes tasks already present when this controller is activated.
     pub(super) fn init_count(&mut self, count: u32) {
         *self.current_count.get_mut() = count;
         *self.peak_count.get_mut() = count;
     }
 
-    /// Charges one process without limit checking.
-    pub(super) fn charge(&self) {
-        let new_count = self.current_count.fetch_add(1, Ordering::Relaxed) + 1;
+    fn charge(&self, count: u32) {
+        let new_count = self.current_count.fetch_add(count, Ordering::Relaxed) + count;
         self.peak_count.fetch_max(new_count, Ordering::Relaxed);
     }
 
-    /// Tries to charge one process, enforcing the `pids.max` limit.
+    /// Tries to charge one task, enforcing the `pids.max` limit.
     ///
     /// Returns `true` if the charge succeeded (limit not exceeded).
     /// Returns `false` if the limit would be exceeded; the charge is rolled back.
     pub(super) fn try_charge(&self) -> bool {
-        let new_count = self.current_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let max = self.max_pids.load(Ordering::Relaxed);
-        if new_count > max {
-            self.current_count.fetch_sub(1, Ordering::Relaxed);
+        let Ok(previous) =
+            self.current_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < self.max_pids.load(Ordering::Relaxed)).then(|| n + 1)
+                })
+        else {
             return false;
-        }
-        self.peak_count.fetch_max(new_count, Ordering::Relaxed);
+        };
+        self.peak_count.fetch_max(previous + 1, Ordering::Relaxed);
         true
     }
 
-    /// Uncharges one process.
-    pub(super) fn uncharge(&self) {
-        let old_count = self.current_count.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(old_count > 0, "pids current count underflow");
+    fn uncharge(&self, count: u32) {
+        let old_count = self.current_count.fetch_sub(count, Ordering::Relaxed);
+        debug_assert!(old_count >= count, "pids current count underflow");
     }
 }
 
@@ -148,23 +144,23 @@ impl super::SubControlStatic for PidsController {
 
 /// Hierarchical pids charge/uncharge operations.
 impl super::SubController<PidsController> {
-    /// Charges one process across the hierarchy without limit checking.
+    /// Charges migrating tasks across the hierarchy without limit checking.
     ///
     /// This is used for explicit migration (writing to `cgroup.procs`),
     /// where `pids.max` is not enforced per cgroupv2 semantics.
     ///
     /// Reference: <https://docs.kernel.org/admin-guide/cgroup-v2.html#pid>
-    pub(super) fn charge_hierarchy(&self) {
+    pub(super) fn charge_hierarchy(&self, count: u32) {
         let mut current = Some(self);
         while let Some(node) = current {
             if let Some(ref inner) = node.inner {
-                inner.charge();
+                inner.charge(count);
             }
             current = node.parent.as_deref();
         }
     }
 
-    /// Tries to charge one process across the hierarchy with limit checking.
+    /// Tries to charge one task across the hierarchy with limit checking.
     ///
     /// Walks from this cgroup upward to the root. At each level where the
     /// pids sub-controller is active, the counter is incremented and checked
@@ -180,7 +176,7 @@ impl super::SubController<PidsController> {
             if let Some(ref inner) = node.inner {
                 if !inner.try_charge() {
                     for pid_controller in charged {
-                        pid_controller.uncharge();
+                        pid_controller.uncharge(1);
                     }
                     return Err(TryChargeError);
                 }
@@ -192,12 +188,11 @@ impl super::SubController<PidsController> {
         Ok(())
     }
 
-    /// Uncharges one process across the hierarchy.
-    pub(super) fn uncharge_hierarchy(&self) {
+    pub(super) fn uncharge_hierarchy(&self, count: u32) {
         let mut current = Some(self);
         while let Some(node) = current {
             if let Some(ref inner) = node.inner {
-                inner.uncharge();
+                inner.uncharge(count);
             }
             current = node.parent.as_deref();
         }

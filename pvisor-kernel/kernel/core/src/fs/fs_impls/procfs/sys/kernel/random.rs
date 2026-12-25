@@ -4,20 +4,18 @@ use aster_util::printer::VmPrinter;
 use spin::Once;
 
 use crate::{
-    events::IoEvents,
     fs::{
-        file::{AccessMode, InodeType, PerOpenFileOps, StatusFlags, mkmod},
+        file::{InodeType, mkmod},
         procfs::{
             StaticEntry,
             template::{
-                ProcDir, ProcDirOps, ProcFile, ProcFileOps, ProcFileOpsByHandle, ReaddirEntry,
+                ProcDir, ProcDirOps, ProcFile, ProcFileOps, ReaddirEntry,
                 listed_entries_from_table, lookup_child_from_table, visit_listed_entries,
             },
         },
-        vfs::inode::{FileOps, Inode},
+        vfs::inode::Inode,
     },
     prelude::*,
-    process::signal::{PollHandle, Pollable},
 };
 
 pub(super) struct RandomDirOps;
@@ -62,37 +60,9 @@ impl ProcFileOps for BootId {
 
 struct RandomUuid;
 
-impl ProcFileOpsByHandle for RandomUuid {
-    fn open(&self, _: AccessMode, _: StatusFlags) -> Result<Box<dyn PerOpenFileOps>> {
-        Ok(Box::new(UuidFile(new_uuid())))
-    }
-}
-
-struct UuidFile([u8; 16]);
-
-impl Pollable for UuidFile {
-    fn poll(&self, mask: IoEvents, _: Option<&mut PollHandle>) -> IoEvents {
-        mask & IoEvents::IN
-    }
-}
-
-impl FileOps for UuidFile {
-    fn read_at(&self, offset: usize, writer: &mut VmWriter, _: StatusFlags) -> Result<usize> {
-        print_uuid(&self.0, offset, writer)
-    }
-
-    fn write_at(&self, _: usize, _: &mut VmReader, _: StatusFlags) -> Result<usize> {
-        return_errno!(Errno::EPERM);
-    }
-}
-
-impl PerOpenFileOps for UuidFile {
-    fn check_seekable(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn is_offset_aware(&self) -> bool {
-        true
+impl ProcFileOps for RandomUuid {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        print_uuid(&new_uuid(), offset, writer)
     }
 }
 

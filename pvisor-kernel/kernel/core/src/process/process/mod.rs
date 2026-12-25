@@ -12,7 +12,7 @@ use super::{
     pid_table::{self, PidTable},
     posix_thread::{AsPosixThread, FIRST_POSIX_TID},
     process_vm::ProcessVmarGuard,
-    rlimit::ResourceLimits,
+    rlimit::{ResourceLimits, ResourceType},
     signal::{
         constants::SIGCONT,
         sig_disposition::SigDispositions,
@@ -309,6 +309,13 @@ impl Process {
 
     pub(crate) fn resource_limits(&self) -> &ResourceLimits {
         &self.resource_limits
+    }
+
+    /// Exclusive upper bound for new descriptors, even when the file table is shared.
+    pub(crate) fn nofile_limit(&self) -> usize {
+        self.resource_limits
+            .get_rlimit(ResourceType::RLIMIT_NOFILE)
+            .get_cur() as usize
     }
 
     pub(crate) fn main_thread(&self) -> Arc<Thread> {

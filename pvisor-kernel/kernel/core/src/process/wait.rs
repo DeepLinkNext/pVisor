@@ -283,6 +283,13 @@ fn cleanup_exited_tracee(
         ctx.process.children().lock().as_mut().unwrap(),
         ctx.process.reaped_children_stats(),
     );
+    release_leader(process);
+}
+
+// Fork takes the membership lock before the parent's children lock.
+fn release_leader(process: &Process) {
+    super::rlimit::release_task(process.main_thread().as_posix_thread().unwrap());
+    crate::fs::cgroupfs::CgroupMembership::write_lock().move_process_to_root(process);
 }
 
 /// Checks children for zombie or stopped/continued events.
@@ -304,15 +311,15 @@ fn try_wait_children(
             continue;
         }
 
-        // We have found at least one child matching `child_filter`.
-        fallback_result = WaitResult::MatchedButUnready;
-
         if child.main_thread().as_posix_thread().unwrap().is_traced() {
+            fallback_result = WaitResult::MatchedButUnready;
             continue;
         }
 
         if child.status().is_zombie() {
             if !wait_options.contains(WaitOptions::WEXITED) {
+                // A zombie can no longer stop or continue. It must not keep
+                // a waiter for those events alive.
                 continue;
             }
             let child = child.clone();
@@ -322,10 +329,13 @@ fn try_wait_children(
                     children_mut,
                     ctx.process.reaped_children_stats(),
                 );
+                drop(children_lock);
+                release_leader(&child);
             }
             return WaitResult::Found(WaitStatus::Zombie(child));
         }
 
+        fallback_result = WaitResult::MatchedButUnready;
         if !wait_options.intersects(WaitOptions::WSTOPPED | WaitOptions::WCONTINUED) {
             continue;
         }

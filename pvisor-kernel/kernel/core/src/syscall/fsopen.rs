@@ -27,12 +27,7 @@ pub(super) fn sys_fsopen(fs_name_addr: Vaddr, flags: u32, ctx: &Context) -> Resu
     })?;
 
     let file = Arc::new(FsConfigFile::new(fs_type)) as Arc<dyn FileLike>;
-    let fd = ctx
-        .thread_local
-        .borrow_file_table()
-        .unwrap()
-        .write()
-        .insert(file, FdFlags::from(flags));
+    let fd = ctx.install_fd(file, FdFlags::from(flags))?;
     Ok(SyscallReturn::Return(fd.into()))
 }
 

@@ -523,6 +523,14 @@ pub enum StdinFrame {
         /// Bytes to write to the process or TCP stream, bounded by MAX_FRAME.
         bytes: Vec<u8>,
     },
+    /// Resize only the PTY owned by this input attachment, in order with data.
+    /// Zero dimensions or non-PTY destinations fail the input stream.
+    Resize {
+        /// Nonzero terminal height in character cells.
+        rows: u16,
+        /// Nonzero terminal width in character cells.
+        columns: u16,
+    },
     /// Close process stdin while retaining the duplex control connection.
     Eof {},
 }

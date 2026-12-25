@@ -33,8 +33,6 @@ pub(super) fn sys_memfd_create(
         } else {
             FdFlags::empty()
         };
-        let file_table = ctx.thread_local.borrow_file_table();
-        let mut file_table_locked = file_table.unwrap().write();
 
         // FIXME: Support `MFD_HUGETLB`.
         if memfd_flags.contains(MemfdFlags::MFD_HUGETLB) {
@@ -50,7 +48,7 @@ pub(super) fn sys_memfd_create(
 
         let memfd_file = InodeHandle::new_memfd(name.to_string_lossy().into_owned(), memfd_flags)?;
 
-        file_table_locked.insert(Arc::new(memfd_file), fd_flags)
+        ctx.install_fd(Arc::new(memfd_file), fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

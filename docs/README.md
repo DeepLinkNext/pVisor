@@ -118,8 +118,8 @@ Example, from startup latency:
 **Editing rules**
 
 - Change both languages in the same edit, then run
-  `python3 scripts/check-docs.py --record-translations` and
-  `python3 scripts/check-docs.py --require-recorded`.
+  `python3 scripts/docs/check_site.py --record-translations` and
+  `python3 scripts/docs/check_site.py --require-recorded`.
 - Before removing or renaming an H3/H4, search the repository for its `#anchor`.
   Anchor churn breaks lab-note links and is not a formatting cleanup.
 - Do not put a benchmark registry ID (`B-*`) or an internal switch name on a
@@ -186,7 +186,7 @@ mise run docs-serve -- zh -a 127.0.0.1:3040
 Both processes must remain running for language switching to work. A single
 locale server does not serve the other language. Stop both previews before
 `mise run docs-build`, which clears their shared output directory, then restart them.
-`check-docs.py` checks translation coverage, paired revisions, examples, links,
+`scripts/docs/check_site.py` checks translation coverage, paired revisions, examples, links,
 navigation, HTML language attributes and that every article was generated.
 Local asset links must stay within the published output. Put diagrams shared by
 both languages in `overrides/assets/diagrams/`, and link to their locale's
@@ -238,6 +238,14 @@ and this file. Keep each document next to what it serves: tool and
 specification documents live with their feature (for example `tests/spec/README.md`),
 and user-facing protocol pages belong in the site's `reference/` tree, not at the
 `docs/` root. `docs/site/` is generated output; never edit it by hand.
+
+`docs/notes/` contains repository-only engineering reports and deployment
+notes. These are not published as site pages:
+
+- [Containerd shim VM testing](notes/containerd-shim-vm-report.md)
+- [OpenSandbox on Kubernetes](notes/opensandbox-k8s-deployment.md)
+- [Lazy images](notes/lazy-image.md)
+- [macOS memory-sharing experiments](notes/macos-memory-sharing.md)
 
 ## Information architecture
 
@@ -472,7 +480,7 @@ reintroduce them.
    water level in the first sentence → scenario entries → shortcomings floated
    up.
 
-`scripts/check-docs.py` enforces the mechanical parts in CI (via
+`scripts/docs/check_site.py` enforces the mechanical parts in CI (via
 `mise run docs-build`): bilingual pairing, navigation targets, link/anchor/image
 resolution — and a **duplicate-paragraph gate** that fails the build when the
 same substantive prose paragraph (≥150 chars) appears in two pages. Intentional
@@ -533,7 +541,7 @@ status and search exclusion. Links within an article should stay in its locale.
 After reviewing both versions, record the pair and build:
 
 ```bash
-python3 scripts/check-docs.py --record-translations
+python3 scripts/docs/check_site.py --record-translations
 mise run docs-build
 mise run test-py -- tests.unit.test_docs
 ```
@@ -542,7 +550,7 @@ mise run test-py -- tests.unit.test_docs
 disagreements — a missing page, divergent anchors, executable examples, IDs,
 status or search exclusion — always fail the build. Changed but unrecorded pairs
 only warn locally, so you can build and review; CI runs
-`check-docs.py --require-recorded`, so a pull request still fails until both
+`check_site.py --require-recorded`, so a pull request still fails until both
 versions are reviewed and recorded. These mechanical checks detect drift; they
 do not prove that translated prose has the same meaning. Review commands, numbers,
 versions, claims and limitations before recording. This revision file is not a
@@ -634,7 +642,7 @@ or evidence of completed research:
 
 - `reference/config`: the fields in the configured serde structures, including
   nested mount, route, resource, and policy entries, now have names, types,
-  defaults, and usage. `scripts/check-reference.py` compares names and types
+  defaults, and usage. `scripts/docs/check_reference.py` compares names and types
   against source during `mise run docs-build`; Rust documentation tests compare raw
   defaults against serialization and parse the actual TOML fences. CLI precedence
   remains behavioral review, with existing `cli_lists_replace_config_lists` and
@@ -646,7 +654,7 @@ or evidence of completed research:
   a full generated JSON Schema.
 - `reference/json-output`: status, review context, kill, and all five checkpoint
   success envelopes are documented. Six downloadable outputs come from
-  `scripts/record-doc-json.py` running real offline Host tasks with success,
+  `mise run docs-record-json` running real offline Host tasks with success,
   nonzero exit and timeout. Provenance records the CLI, platform, hashes and
   return codes. Documentation tests run the published JSON filters against these
   captures. Separate Rust fixtures exercise the durable Bundle reader. Generated schemas for all nested
@@ -661,7 +669,7 @@ Validate content and build before updating bilingual revision hashes:
 ```bash
 mise run test -- pvisor
 mise run test-py -- tests.unit.test_docs
-python3 scripts/check-docs.py --record-translations
+python3 scripts/docs/check_site.py --record-translations
 mise run docs-build
 ```
 
