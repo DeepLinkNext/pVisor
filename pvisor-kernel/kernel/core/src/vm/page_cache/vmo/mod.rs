@@ -1070,6 +1070,14 @@ impl PageSelection {
 impl<'a> BackedVmo<'a> {
     /// Writes back dirty pages in the specified byte range to the backend storage.
     pub(super) fn flush_dirty_pages(&self, range: &Range<usize>) -> Result<()> {
+        self.flush_dirty_pages_with(range, |pages| self.flush_batch(pages))
+    }
+
+    pub(super) fn flush_dirty_pages_with(
+        &self,
+        range: &Range<usize>,
+        mut flush: impl FnMut(&mut [(usize, LockedCachePage)]) -> Result<()>,
+    ) -> Result<()> {
         if range.start >= self.size() {
             return Ok(());
         }
@@ -1103,7 +1111,7 @@ impl<'a> BackedVmo<'a> {
         drop(locked_rmap);
 
         for mut pages in locked_dirty_pages {
-            self.flush_batch(&mut pages)?;
+            flush(&mut pages)?;
         }
         Ok(())
     }

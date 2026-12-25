@@ -84,6 +84,7 @@ pub(super) struct WalStage {
     writer: Writer,
     readdir_hint: Option<ReaddirHint>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
+    mapped: BTreeSet<u64>,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
@@ -563,6 +564,49 @@ impl WalPages {
         self.cache.as_vmo().clone()
     }
 
+    // Caller holds the same per-file mutex as write and truncate. Append
+    // frozen bytes directly: writing back through write_chunk would relock them.
+    pub(super) fn flush_mapped(
+        &self,
+        stage: &Mutex<WalStage>,
+        ino: u64,
+        object: u64,
+    ) -> Result<()> {
+        let size = stage.lock().metadata(ino)?.size;
+        self.cache.flush_mapped(0..size, |batch| {
+            for run in batch.chunk_by_mut(|a, b| a.0 + 1 == b.0) {
+                for pages in run.chunks_mut(CHUNK_BYTES / PAGE_SIZE) {
+                    let offset = pages[0].0 * PAGE_SIZE;
+                    let len = (size - offset).min(pages.len() * PAGE_SIZE);
+                    let mut reservation = self.baseline.idle.journal.reserve_write(len)?;
+                    let data = &mut reservation.payload;
+                    data.try_reserve_exact(len.saturating_sub(data.len()))
+                        .map_err(|_| Error::new(Errno::ENOMEM))?;
+                    data.resize(len, 0);
+                    for ((_, page), dst) in pages.iter().zip(data.chunks_mut(PAGE_SIZE)) {
+                        page.reader().read(&mut VmWriter::from(dst));
+                    }
+                    WalStage::publish_write(
+                        stage,
+                        (ino, object),
+                        &self.baseline,
+                        offset..offset + len,
+                        size,
+                        &mut reservation,
+                        |_| {
+                            for (_, page) in pages.iter_mut() {
+                                page.finish_writeback();
+                            }
+                        },
+                    )?;
+                    self.baseline
+                        .remember_clean(offset / PAGE_SIZE, pages.len());
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// A page is data if covered by the retained baseline or any live write.
     /// Cache residency is unrelated: WAL pages can be reclaimed and refaulted.
     pub(super) fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
@@ -692,6 +736,7 @@ impl WalStage {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             readdir_hint: None,
             objects,
+            mapped: BTreeSet::new(),
             idle_pages: Arc::new(WalCache {
                 queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
@@ -859,6 +904,35 @@ impl WalStage {
 
     pub(super) fn can_write_baseline(&self, ino: u64) -> bool {
         self.baseline_objects.contains_key(&ino)
+    }
+
+    pub(super) fn track_mapping(&mut self, object: u64) {
+        if self.objects.contains_key(&object) {
+            self.mapped.insert(object);
+        }
+    }
+
+    pub(super) fn flush_mappings(stage: &Mutex<Self>) -> Result<()> {
+        // Do not acquire file locks under the stage lock. A mapping may have
+        // closed long before sync, leaving dirty data in the inode cache.
+        let mut next = 0;
+        loop {
+            let (object, inode) = {
+                let state = stage.lock();
+                let Some(&id) = state.mapped.range(next..).next() else {
+                    return Ok(());
+                };
+                (id, state.objects[&id].clone())
+            };
+            let pages = if let Some(local) = inode.downcast_ref::<WalInode>() {
+                local.pages()?
+            } else {
+                let lower = inode.downcast_ref::<VirtioFsInode>().ok_or(Errno::EIO)?;
+                stage.lock().baseline_pages(lower)?.1
+            };
+            pages.lock().flush_mapped(stage, inode.ino(), object)?;
+            next = object + 1;
+        }
     }
 
     fn baseline_object(&self, ino: u64) -> Result<u64> {
@@ -1133,10 +1207,37 @@ impl WalStage {
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
+        Self::publish_write(
+            stage,
+            (ino, object),
+            &pages.baseline,
+            offset..end,
+            old_len,
+            reservation,
+            apply,
+        )?;
+        drop(lease);
+        pages.baseline.remember_clean(touched.start, touched.len());
+        reader.skip(copied);
+        Ok(copied)
+    }
+
+    // Both mapped stores and ordinary writes must publish the same extent
+    // before their new cache state can be observed.
+    fn publish_write(
+        stage: &Mutex<Self>,
+        (ino, object): (u64, u64),
+        baseline: &BaselineReader,
+        range: core::ops::Range<usize>,
+        old_len: usize,
+        reservation: &mut WriteReservation<'_>,
+        apply: impl FnOnce(&[u8]),
+    ) -> Result<()> {
+        let (offset, end) = (range.start, range.end);
         {
             // Preparation can fault or fetch old bytes. Recheck the link count
             // at commit because unlink can run during that I/O.
-            let mut edits = pages.baseline.edits.lock();
+            let mut edits = baseline.edits.lock();
             let mut stage = stage.lock();
             let named = stage.metadata(ino)?.nr_hard_links != 0;
             let payload = stage.commit_write(named.then_some(object), offset, reservation)?;
@@ -1144,10 +1245,7 @@ impl WalStage {
             stage.update_size(ino, old_len.max(end), edits.allocated_pages());
         }
         apply(&reservation.payload);
-        drop(lease);
-        pages.baseline.remember_clean(touched.start, touched.len());
-        reader.skip(copied);
-        Ok(copied)
+        Ok(())
     }
 
     fn commit_write(
@@ -1762,6 +1860,7 @@ impl WalStage {
                     },
                 );
                 self.objects.remove(&object);
+                self.mapped.remove(&object);
             }
         }
         Ok(outcome)

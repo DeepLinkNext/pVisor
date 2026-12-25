@@ -411,9 +411,11 @@ impl Inode for VirtioFsInode {
         if let Some(stage) = fs.wal_stage() {
             let state = stage.lock();
             if state.can_write_baseline(self.ino()) {
-                let (_, pages) = state.baseline_pages(self)?;
+                let (object, pages) = state.baseline_pages(self)?;
                 drop(state);
-                return pages.lock().seek_extent(offset, eof, data);
+                let pages = pages.lock();
+                pages.flush_mapped(stage, self.ino(), object)?;
+                return pages.seek_extent(offset, eof, data);
             }
         }
         Ok(if data { offset } else { eof })
@@ -626,8 +628,15 @@ impl Inode for VirtioFsInode {
         if !self.type_.is_regular_file() {
             return None;
         }
-        if let Some(pages) = self.wal_pages.get() {
-            return Some(pages.lock().vmo());
+        let fs = self.fs_ref();
+        if let Some(stage) = fs.wal_stage() {
+            let mut state = stage.lock();
+            if state.can_write_baseline(self.ino()) {
+                let (object, pages) = state.baseline_pages(self).ok()?;
+                state.track_mapping(object);
+                drop(state);
+                return Some(pages.lock().vmo());
+            }
         }
         self.expose_page_cache().ok()
     }
@@ -1001,7 +1010,7 @@ impl Inode for VirtioFsInode {
 
     fn sync(&self, _mode: SyncMode) -> Result<()> {
         let fs = self.fs_ref();
-        if self.type_ == InodeType::Dir && fs.wal_stage().is_some() {
+        if fs.wal_stage().is_some() {
             return fs.sync_wal();
         }
         let mut inner = self.inner.write();

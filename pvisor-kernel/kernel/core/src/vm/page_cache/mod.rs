@@ -295,8 +295,8 @@ impl PageCache {
         Ok(())
     }
 
-    /// Prepare a private-mappable file write. The filesystem excludes other I/O and
-    /// shared mappings. Dropping the reservation preserves file bytes and EOF.
+    /// Prepare a file write under the filesystem's write and resize lock.
+    /// Dropping the reservation preserves file bytes and EOF.
     pub(crate) fn prepare_file_write(
         &mut self,
         range: Range<usize>,
@@ -349,8 +349,7 @@ impl PageCache {
                 page.writer()
                     .skip(range.start.saturating_sub(start))
                     .write(&mut reader);
-                // Private mappings cannot dirty the cache. Fill and truncate
-                // already zero the EOF tail of initialized journal pages.
+                // Fill and truncate already zero the EOF tail of initialized journal pages.
                 if range.end < start + PAGE_SIZE
                     && range.end >= old_size
                     && (!journal_backed || page.state().is_uninit())
@@ -358,7 +357,9 @@ impl PageCache {
                     let tail = range.end - start;
                     page.writer().skip(tail).fill_zeros(PAGE_SIZE - tail);
                 }
-                if journal_backed {
+                // The journal covers this write, not stores through a shared mapping.
+                // Even a full overwrite can leave a writable PTE behind.
+                if journal_backed && !page.state().is_dirty() {
                     page.set_up_to_date();
                 } else {
                     page.set_dirty();
@@ -412,6 +413,17 @@ impl PageCache {
         };
 
         vmo.flush_dirty_pages(&range)
+    }
+
+    /// Freeze shared mappings for filesystem-managed synchronous writeback.
+    /// A failed or skipped batch stays dirty for the next attempt.
+    pub(crate) fn flush_mapped(
+        &self,
+        range: Range<usize>,
+        flush: impl FnMut(&mut [(usize, LockedCachePage)]) -> Result<()>,
+    ) -> Result<()> {
+        let vmo = self.0.as_backed_vmo().ok_or(Errno::EIO)?;
+        vmo.flush_dirty_pages_with(&range, flush)
     }
 
     /// Invalidate a private read-cache page without retiring its XArray slot.
