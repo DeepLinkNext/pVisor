@@ -236,7 +236,6 @@ impl OverlayInode {
                 )?
             }
             InodeType::File => {
-                // Data is synced before the atomic rename, so the published object is durable.
                 let mode = source.real_inode().mode()?;
                 upper_workdir.create_workdir_temp(
                     name,
@@ -348,7 +347,9 @@ impl OverlayInode {
 
         source.copy_timestamps_to(temp.dentry())?;
 
-        if temp.inode().type_().is_regular_file() {
+        // WAL replay orders the staged data before the publishing rename.
+        // Other uppers must flush the data before the name can become durable.
+        if temp.inode().type_().is_regular_file() && !temp.inode().fs().is_wal_stage() {
             temp.inode().sync(SyncMode::Full)?;
         }
 

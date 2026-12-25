@@ -1243,6 +1243,19 @@ it with remote queues. After all flushes and RCU grace periods complete,
 each frame still drops its own metadata on its last reference. Adjacent
 released pages return to the allocator in one contiguous range.
 Total memory still depends on the number of pages and pending callbacks.
+
+On a root WAL upper, a regular file's copy-up writes the temporary data
+and metadata to the same ordered journal as the publishing rename. No
+implicit host barrier is needed between them. A checkpoint ending before
+the rename cannot publish the new name. Explicit file and filesystem
+syncs still wait for the host, and other uppers retain the pre-rename sync.
+To check each boundary in a disposable native WAL guest, run
+[`python3 tests/wal_copyup.py MODE FILE`](tests/wal_copyup.py) with
+`fsync`, `fdatasync` or `syncfs` and a fresh, nonempty, single-link image
+file. The probe changes the file and renames it in the `syncfs` case.
+Compare the printed digest with the named host upper file immediately
+after each run, before issuing another sync.
+
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
