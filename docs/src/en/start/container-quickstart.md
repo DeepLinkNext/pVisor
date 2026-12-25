@@ -23,7 +23,7 @@ This command runs the project's shell installer. To review it first, download
 the script without piping it to `sh`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
 Expect an `Installed pVisor` line. The installer uses your home directory and
@@ -66,4 +66,4 @@ but the VM fails to start, see [VM troubleshooting](../guides/executors/vm.md).
 
 - [Keep a container running and run more commands](first-run.md#docker-exec).
 - [Add `pvisor` to `PATH`](installation.md#shell-installer).
-- [Ask for help](https://github.com/DeepLink-org/pvisor/discussions).
+- [Ask for help](https://github.com/DeepLinkNext/pVisor/discussions).

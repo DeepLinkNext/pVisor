@@ -1185,12 +1185,23 @@ external-side-effect rollback. The full command contract is in the
 TTY allocation defaults `TERM` to `xterm` when no image/container or explicit
 value is present; explicit values, empty values and unsets retain precedence.
 Exec terminal defaults do not change the container environment.
-TTY allocation supports initial terminal dimensions; live resizing and detach
-key sequences are not implemented. stdout/stderr retain separate log streams
+On Unix, foreground `run -it` and `exec -it` forward the initial terminal
+size and subsequent nonzero changes, even while input is idle. Each attachment
+resizes its own guest PTY. Ctrl+C is sent as input to the guest terminal;
+the frontend restores the host terminal when it returns. `-t` without input
+only sets the initial size. Detach key sequences are not implemented.
+Without a PTY, stdout/stderr retain separate log streams
 without a merged timestamp ordering or `--since`/`--tail` filtering. Current
 human-readable list output is a pVisor rendering; scripts should use the
 implemented quiet or explicit format options. Read the supported profile rather than assuming
 that every flag of a registered Docker command is available.
+
+Run `python3 crates/pvisor-cli/tests/container_pty.py CLI IMAGE` with a local
+image containing `/usr/bin/python3`, `/bin/bash`, `cat` and no entrypoint.
+Use `docker` and then
+the built `pvisor` executable with each guest kernel. This opens host PTYs
+for concurrent run and exec, checks resize and input routing, and compares
+host terminal attributes after Ctrl+C and ordinary nonzero exits.
 
 P0 compatibility contracts run with
 `mise run test -- pvisor pvisor-cli -- -E 'test(docker::) | binary(compose_cli) | binary(docker_cli) | binary(docker_p0_cli)'`.

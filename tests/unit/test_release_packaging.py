@@ -1470,6 +1470,9 @@ class ReleasePackagingTests(unittest.TestCase):
                 type_ignores=[],
             )
             namespace = {"Path": Path, "os": os, "__file__": str(tmp_path / "setup.py")}
+            inventory = Path("scripts/packaging/product-binaries.txt")
+            (tmp_path / inventory).parent.mkdir(parents=True)
+            (tmp_path / inventory).write_bytes((ROOT / inventory).read_bytes())
             exec(compile(selector, "setup.py", "exec"), namespace)
             scripts = namespace["WHEEL_SCRIPTS"]
             scripts.mkdir(parents=True)

@@ -9,7 +9,7 @@ use super::{BLOCK_SIZE, DevPts, FIRST_SLAVE_INO};
 use crate::{
     device::{Device, PtySlave},
     fs::{
-        file::{AccessMode, InodeMode, InodeType, PerOpenFileOps, StatusFlags, mkmod},
+        file::{AccessMode, InodeMode, InodeType, PerOpenFileOps, StatusFlags},
         vfs::{
             file_system::FileSystem,
             inode::{Extension, FileOps, Inode, Metadata},
@@ -17,7 +17,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::{Gid, Uid},
+    process::{Gid, Uid, posix_thread::current_fs_ids},
 };
 
 /// Same major number with Linux, the minor number is the index of slave.
@@ -34,13 +34,14 @@ pub(crate) struct PtySlaveInode {
 impl PtySlaveInode {
     pub(crate) fn new(device: Arc<PtySlave>, fs: Weak<DevPts>) -> Arc<Self> {
         let devpts = fs.upgrade().unwrap();
-        let metadata = Metadata::new_device(
+        let mut metadata = Metadata::new_device(
             device.index() as u64 + FIRST_SLAVE_INO,
-            mkmod!(u+rw, g+w),
+            devpts.slave_permissions.mode,
             BLOCK_SIZE,
             device.as_ref(),
             devpts.sb().container_dev_id,
         );
+        (metadata.uid, metadata.gid) = devpts.slave_permissions.owner(current_fs_ids());
         Arc::new(Self {
             device,
             metadata: RwLock::new(metadata),

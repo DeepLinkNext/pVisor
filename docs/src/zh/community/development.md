@@ -99,8 +99,8 @@ AgentCtl 的实际 I/O 留在 pvisor；嵌入调用方提供 Core 审批通道�
 
 ## 核心规模统计与依赖边界 {#core-reduction-budget}
 
-CI 先检查默认运行时和应用的依赖边界，再构建带捕获的分发包。`scripts/ci/check_core_budget.py`
-拒绝应用和终端界面依赖进入 `pvisor` 的普通依赖闭包，并拒绝终端界面依赖进入应用闭包。
+运行 `mise run check-application-boundaries` 检查默认运行时和应用的依赖边界。CI 另传入 `target/release/pvisor` 来报告二进制大小。
+`scripts/ci/check_application_boundaries.py` 拒绝应用和终端界面依赖进入 `pvisor` 的普通依赖闭包，并拒绝 Gateway 和终端界面依赖进入默认应用闭包。
 默认 `pvisor-cli` 应用包含 replay 引擎，Gateway 仍为可选。
 脚本记录工具链、运行时／应用依赖数、运行时闭包源码行数、Core 公开声明数和应用二进制字节数。
 这些指标只用于报告：增长不会导致 CI 失败，不再维护已提交的预算基线或规模、数量上限参数。
@@ -114,6 +114,7 @@ CI 先检查默认运行时和应用的依赖边界，再构建带捕获的分�
 | `mise run install-cli` | 将已签名的 release CLI 安装到 `CARGO_INSTALL_ROOT` 或 `~/.cargo` |
 | `mise run wheel` / `mise run wheel -- debug` | 构建全新 wheel，通过安装验证后再放入 `dist/` |
 | `mise run fw -- build` / `mise run fw -- test` | 构建固件或运行 bundle/ABI 回归 |
+| `mise run fw -- extract LIBRARY DIRECTORY` | 加载可信的本地 libkrunfw，将 `kernel.bin` 和 `kernel.json` 导出到新目录或空目录，供 `PVISOR_KRUNFW_KERNEL_BUNDLE` 使用 |
 | `mise run doctor` / `mise run doctor -- test` | 工具与系统能力诊断；mise 会先安装缺失工具 |
 | `mise run check` | 检查产品及其依赖能否通过编译检查 |
 | `mise run fmt` / `mise run ci -- "fmt-rust --check" "fmt-py --check"` | 格式化 Rust/Python 源码，或仅检查格式 |

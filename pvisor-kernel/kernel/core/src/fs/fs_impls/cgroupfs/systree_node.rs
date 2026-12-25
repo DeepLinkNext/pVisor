@@ -29,8 +29,8 @@
 //!    from joining, only a writer has a truly stable view of all the processes
 //!    within a cgroup subtree.
 //!
-//!    For example, fork and cgroup child creation use the read lock, while explicit
-//!    migration, process exit, and sub-controller activation use the write lock.
+//!    Clone and non-leader exit use the read lock. Migration, leader reaping
+//!    and sub-controller activation take the write lock.
 //!
 //! ### Locking Rules
 //!
@@ -66,7 +66,8 @@ use spin::Once;
 use crate::{
     fs::cgroupfs::controller::{Controller, PidsPreCharge, SubCtrlSet, SubCtrlType},
     prelude::*,
-    process::{Pid, Process, pid_table},
+    process::{Pid, Process, pid_table, posix_thread::AsPosixThread},
+    thread::AsThread,
 };
 
 /// A type that provides synchronized access to cgroup membership and sub-controller state.
@@ -111,18 +112,16 @@ impl CgroupMembership {
         global_cgroup_membership().read()
     }
 
-    /// Counts the total number of processes in a cgroup subtree.
-    ///
-    /// This is used when the pids sub-controller is activated to initialize
-    /// `pids.current` with the correct value reflecting already-existing
-    /// processes.
-    pub(super) fn count_subtree_processes(&mut self, cgroup_node: &CgroupNode) -> u32 {
-        let mut total: u32 = 0;
+    pub(crate) fn release_thread(&self, process: &Process) {
+        if let Some(group) = process.cgroup().get() {
+            group.controller.uncharge_pids(1);
+        }
+    }
+
+    pub(super) fn count_subtree_tasks(&mut self, cgroup_node: &CgroupNode) -> u32 {
+        let mut total = cgroup_node.task_count();
         let mut stack: Vec<Arc<dyn SysObj>> = vec![];
 
-        total += cgroup_node
-            .with_inner(|procs| procs.len() as u32)
-            .unwrap_or(0);
         cgroup_node.visit_children_with(0, &mut |child| {
             stack.push(child.clone());
             Some(())
@@ -131,9 +130,7 @@ impl CgroupMembership {
         while let Some(node) = stack.pop() {
             let cgroup_node = Arc::downcast::<CgroupNode>(node).unwrap();
 
-            total += cgroup_node
-                .with_inner(|procs| procs.len() as u32)
-                .unwrap_or(0);
+            total += cgroup_node.task_count();
 
             cgroup_node.visit_children_with(0, &mut |child| {
                 stack.push(child.clone());
@@ -167,24 +164,20 @@ impl CgroupMembership {
 
         // Try to add the process to the new cgroup first.
         self.add_process_to_node(&process, new_cgroup)?;
-        new_cgroup.controller.charge_pids();
+        let count = process.tasks().lock().as_slice().len() as u32;
 
         // Remove the process from the old cgroup second.
         if let Some(old_cgroup) = old_cgroup {
-            old_cgroup
-                .with_inner_mut(|old_cgroup_processes| {
-                    old_cgroup_processes.remove(&process.pid()).unwrap();
-                    if old_cgroup_processes.is_empty() {
-                        let old_count = old_cgroup.populated_count.fetch_sub(1, Ordering::Relaxed);
-                        if old_count == 1 {
-                            old_cgroup.propagate_sub_populated();
-                        }
-                    }
-                })
-                .unwrap();
+            self.remove_process_from_node(process.pid(), &old_cgroup);
 
-            // Uncharge the pids sub-controller for the old cgroup.
-            old_cgroup.controller.uncharge_pids();
+            // Linux charges each destination before releasing its source.
+            // A shared ancestor observes one extra task at peak, not a whole group.
+            for _ in 0..count {
+                new_cgroup.controller.charge_pids(1);
+                old_cgroup.controller.uncharge_pids(1);
+            }
+        } else {
+            new_cgroup.controller.charge_pids(count);
         }
 
         Ok(())
@@ -232,6 +225,18 @@ impl CgroupMembership {
         Ok(())
     }
 
+    fn remove_process_from_node(&mut self, pid: Pid, group: &CgroupNode) {
+        group
+            .with_inner_mut(|members| {
+                members.remove(&pid).unwrap();
+                if members.is_empty() && group.populated_count.fetch_sub(1, Ordering::Relaxed) == 1
+                {
+                    group.propagate_sub_populated();
+                }
+            })
+            .unwrap();
+    }
+
     /// Moves a process to the root cgroup.
     pub(crate) fn move_process_to_root(&mut self, process: &Process) {
         let old_cgroup = if let Some(old_cgroup) = process.cgroup().get() {
@@ -243,20 +248,12 @@ impl CgroupMembership {
 
         process.set_cgroup(None);
 
-        old_cgroup
-            .with_inner_mut(|old_cgroup_processes| {
-                old_cgroup_processes.remove(&process.pid()).unwrap();
-                if old_cgroup_processes.is_empty() {
-                    let old_count = old_cgroup.populated_count.fetch_sub(1, Ordering::Relaxed);
-                    if old_count == 1 {
-                        old_cgroup.propagate_sub_populated();
-                    }
-                }
-            })
-            .unwrap();
+        self.remove_process_from_node(process.pid(), &old_cgroup);
 
         // Uncharge the pids sub-controller for the old cgroup.
-        old_cgroup.controller.uncharge_pids();
+        old_cgroup
+            .controller
+            .uncharge_pids(process.tasks().lock().as_slice().len() as u32);
     }
 }
 
@@ -489,6 +486,17 @@ impl CgroupNode {
         }
     }
 
+    fn task_count(&self) -> u32 {
+        self.with_inner(|procs| {
+            procs
+                .values()
+                .filter_map(Weak::upgrade)
+                .map(|p| p.tasks().lock().as_slice().len() as u32)
+                .sum()
+        })
+        .unwrap_or(0)
+    }
+
     /// Performs a read-only operation on the inner data.
     ///
     /// If the cgroup node is dead, returns `None`.
@@ -569,10 +577,23 @@ inherit_sys_branch_node!(CgroupSystem, fields, {
             "cgroup.controllers" => {
                 writeln!(printer, "{}", SubCtrlSet::all())?;
             }
+            "cgroup.threads" => {
+                let tids: Vec<_> = pid_table::pid_table_mut()
+                    .iter_threads()
+                    .filter(|t| !t.is_exited())
+                    .filter_map(|thread| {
+                        let task = thread.as_posix_thread().unwrap();
+                        task.process().cgroup().is_none().then(|| task.tid())
+                    })
+                    .collect();
+                for tid in tids {
+                    writeln!(printer, "{}", tid)?;
+                }
+            }
             "cgroup.procs" => {
                 let pid_table = pid_table::pid_table_mut();
                 for process in pid_table.iter_processes() {
-                    if process.cgroup().is_none() {
+                    if process.cgroup().is_none() && !process.status().is_zombie() {
                         writeln!(printer, "{}", process.pid())?;
                     }
                 }
@@ -689,15 +710,33 @@ inherit_sys_branch_node!(CgroupNode, fields, {
                     Ok::<usize, Error>(printer.bytes_written())
                 })
                 .ok_or(Error::IsDead)?,
-            "cgroup.procs" => self
-                .with_inner(|processes| {
-                    for pid in processes.keys() {
-                        writeln!(printer, "{}", pid)?;
-                    }
+            "cgroup.procs" | "cgroup.threads" => {
+                let ids = self
+                    .with_inner(|processes| {
+                        let mut ids = Vec::new();
+                        for process in processes.values().filter_map(Weak::upgrade) {
+                            if process.status().is_zombie() {
+                                continue;
+                            }
+                            if name == "cgroup.procs" {
+                                ids.push(process.pid());
+                            } else {
+                                for task in process.tasks().lock().as_slice() {
+                                    if !task.as_thread().unwrap().is_exited() {
+                                        ids.push(task.as_posix_thread().unwrap().tid());
+                                    }
+                                }
+                            }
+                        }
 
-                    Ok::<usize, Error>(printer.bytes_written())
-                })
-                .ok_or(Error::IsDead)?,
+                        ids
+                    })
+                    .ok_or(Error::IsDead)?;
+                for id in ids {
+                    writeln!(printer, "{}", id)?;
+                }
+                Ok(printer.bytes_written())
+            }
             "cgroup.subtree_control" => {
                 let active_set = self.controller.active_set();
                 self.with_inner(|_| {

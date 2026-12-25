@@ -166,18 +166,7 @@ fn handle_pending_signal_slow(user_ctx: &mut UserContext, ctx: &Context) {
             if let Some(orig_syscall_ret) = syscall_restart
                 && flags.contains(SigActionFlags::SA_RESTART)
             {
-                #[cfg(target_arch = "x86_64")]
-                const SYSCALL_INSTR_LEN: usize = 2; // syscall
-                #[cfg(target_arch = "riscv64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // ecall
-                #[cfg(target_arch = "loongarch64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // syscall
-                #[cfg(target_arch = "aarch64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // svc
-
-                user_ctx.set_syscall_ret(orig_syscall_ret);
-                user_ctx
-                    .set_instruction_pointer(user_ctx.instruction_pointer() - SYSCALL_INSTR_LEN);
+                restart_syscall(user_ctx, orig_syscall_ret);
             }
 
             if let Err(e) = handle_user_signal(
@@ -221,10 +210,29 @@ fn handle_pending_signal_slow(user_ctx: &mut UserContext, ctx: &Context) {
                     do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
                 }
                 SigDefaultAction::Ign | SigDefaultAction::Cont => {}
-                SigDefaultAction::Stop => ctx.process.stop(sig_num),
+                SigDefaultAction::Stop => {
+                    if let Some(orig_syscall_ret) = syscall_restart {
+                        restart_syscall(user_ctx, orig_syscall_ret);
+                    }
+                    ctx.process.stop(sig_num);
+                }
             }
         }
     }
+}
+
+fn restart_syscall(user_ctx: &mut UserContext, orig_syscall_ret: usize) {
+    #[cfg(target_arch = "x86_64")]
+    const SYSCALL_INSTR_LEN: usize = 2;
+    #[cfg(any(
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "aarch64"
+    ))]
+    const SYSCALL_INSTR_LEN: usize = 4;
+
+    user_ctx.set_syscall_ret(orig_syscall_ret);
+    user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - SYSCALL_INSTR_LEN);
 }
 
 /// A guard that restores the signal mask on drop.

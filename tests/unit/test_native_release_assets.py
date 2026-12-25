@@ -58,6 +58,9 @@ def accepted_run():
 
 
 class NativeReleaseTests(unittest.TestCase):
+    def test_native_inventory_matches_standalone_installer(self):
+        self.assertEqual(assets.BINARIES, ("pvisor", "pvisor-replay", "pvisor-daemon"))
+
     def test_acceptance_receipts_bind_each_wheel_and_its_platform_coverage(self):
         with workspace() as (root, _):
             wheels = {platform: wheel(root, platform) for platform in checker.PLATFORM_PATTERNS}

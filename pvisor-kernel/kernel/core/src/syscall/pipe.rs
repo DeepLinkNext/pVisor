@@ -34,7 +34,7 @@ pub(super) fn sys_pipe2(fds: Vaddr, flags: u32, ctx: &Context) -> Result<Syscall
         FdFlags::empty()
     };
 
-    let reserved = FdReservation::new(ctx.thread_local.borrow_file_table().unwrap());
+    let reserved = FdReservation::for_context(ctx)?;
     let [reader_fd, writer_fd] = reserved.fds();
     let pipe_fds = PipeFds {
         reader_raw_fd: reader_fd.into(),

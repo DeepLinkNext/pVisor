@@ -178,13 +178,13 @@ the pipe and run it separately.
 Install the latest stable release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
 Install the latest nightly build from `main`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh -s -- --nightly
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh -s -- --nightly
 ```
 
 Verify the installed version without changing `PATH`:
@@ -220,7 +220,7 @@ brew install DeepLink-org/formula/pvisor
 
 The explicit repository URL is required because the tap is named `Formula`, rather than `homebrew-formula`. The tap contains package metadata; binaries come from GitHub Releases. Update with `brew update` and `brew upgrade DeepLink-org/formula/pvisor`.
 
-To install without Python, download the native archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/DeepLink-org/pvisor/releases). Compare the archive digest from `sha256sum` (Linux) or `shasum -a 256` (macOS) with its entry in `SHA256SUMS`. After it matches, extract the archive, add its `bin` directory to `PATH`, and keep its files together. Replace the complete directory when upgrading.
+To install without Python, download the native archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/DeepLinkNext/pVisor/releases). Compare the archive digest from `sha256sum` (Linux) or `shasum -a 256` (macOS) with its entry in `SHA256SUMS`. After it matches, extract the archive, add its `bin` directory to `PATH`, and keep its files together. Replace the complete directory when upgrading.
 
 See the [release guide](../community/releasing.md#one-time-setup) for Homebrew tap publication requirements and configuration.
 
@@ -250,8 +250,12 @@ Use the [shell installer](#shell-installer) for native Nightly installation.
 To install the nightly wheel instead, run this inside an activated Python environment:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install-nightly.sh | bash
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install-wheel-nightly.sh | bash
 ```
+
+The installer checks the downloaded wheel against `SHA256SUMS` from the same
+release before passing the local file to pip. If verification fails, it stops
+without changing the Python environment.
 
 To modify or build the native programs, follow the [development instructions](../community/development.md) to obtain the source, prepare the toolchain and build the CLI.
 

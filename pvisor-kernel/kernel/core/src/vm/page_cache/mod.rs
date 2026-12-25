@@ -133,9 +133,9 @@ pub(crate) use vmo::{VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
 ///   invalidation, and VM mappings coherent.
 ///
 /// Filesystems backed by persistent or remote storage create it with
-/// [`PageCache::new_with_backend`] and a [`PageCacheBackend`]. Purely
-/// in-memory filesystems can use [`PageCache::new_anon`] to get the same
-/// buffered-I/O interface without a backend.
+/// [`PageCache::new_with_backend`] and a [`PageCacheBackend`]. Use
+/// [`PageCache::new_ram_file`] for sparse RAM files with space accounting,
+/// and [`PageCache::new_anon`] for unaccounted anonymous buffers.
 ///
 /// A `PageCache` is more than just an `Arc<Vmo>` wrapper. It acts as a unique
 /// handle to the underlying [`Vmo`], enabling additional operations and
@@ -166,6 +166,13 @@ impl PageCache {
     /// bytes.
     pub(crate) fn new_anon(size: usize) -> Result<Self> {
         Ok(Self(VmoOptions::new_anon(size).alloc()?))
+    }
+
+    /// Tracks allocated and reserved pages even on mounts without a quota.
+    pub(crate) fn new_ram_file(free: Option<Arc<core::sync::atomic::AtomicUsize>>) -> Result<Self> {
+        let mut cache = Self::new_anon(0)?;
+        Arc::get_mut(&mut cache.0).unwrap().file_pages = Some(Box::new(vmo::FilePages::new(free)));
+        Ok(cache)
     }
 
     /// Returns the wrapped [`Vmo`].
@@ -200,18 +207,16 @@ impl PageCache {
     ///
     /// # Size Synchronization
     ///
-    /// `PageCache::resize` only updates the page-aligned [`Vmo`] capacity. The
+    /// `PageCache::resize` updates cache capacity, not the inode's EOF. The
     /// filesystem must keep that capacity synchronized with its own file size
     /// under the same inode- or file-level lock that excludes conflicting
     /// buffered I/O and resizing.
     ///
-    /// The required ordering is:
-    ///
-    /// - When extending a file, update the file size before increasing
-    ///   [`Vmo::size`] so subsequent reads can observe the new range.
-    /// - When truncating a file, shrink [`Vmo::size`] before decreasing the
-    ///   file size so reads beyond the new EOF cannot observe stale cached
-    ///   pages.
+    /// For explicit truncation, release pages and reservations beyond the
+    /// new EOF before publishing the smaller size. An equal-size truncate
+    /// also cancels reservations beyond EOF. A RAM file write may grow the
+    /// cache speculatively under the file write lock; publish only the EOF
+    /// reached by the successful prefix before releasing that lock.
     ///
     /// Accordingly, `old_file_size` must be the pre-resize file size captured
     /// inside that resize critical section.
@@ -225,10 +230,8 @@ impl PageCache {
     ///
     /// let mut page_cache = PageCache::new_anon(0).unwrap();
     ///
-    /// // Extend: publish the new file size first, then grow the page cache
-    /// // with the previous file size.
+    /// page_cache.resize(PAGE_SIZE + 123, 0).unwrap();
     /// let mut file_size = PAGE_SIZE + 123;
-    /// page_cache.resize(file_size, 0).unwrap();
     /// assert_eq!(page_cache.size(), 2 * PAGE_SIZE);
     ///
     /// // Truncate: shrink the page cache first, while passing the old file
@@ -239,7 +242,85 @@ impl PageCache {
     /// assert_eq!(page_cache.size(), PAGE_SIZE);
     /// ```
     pub(crate) fn resize(&mut self, new_file_size: usize, old_file_size: usize) -> Result<()> {
+        if new_file_size <= old_file_size {
+            self.0
+                .discard_reservations(new_file_size.div_ceil(PAGE_SIZE)..usize::MAX);
+        }
         self.resize_impl(new_file_size, old_file_size, true)
+    }
+
+    /// Reads at most to EOF, preserving a successful prefix on a user fault.
+    pub(crate) fn read_ram_file(
+        &self,
+        offset: usize,
+        eof: usize,
+        writer: &mut VmWriter,
+    ) -> Result<usize> {
+        let len = writer.avail().min(eof.saturating_sub(offset));
+        if len == 0 {
+            return Ok(0);
+        }
+        let mut dst = writer.clone_exclusive();
+        let result = self.0.read(offset, dst.limit(len));
+        let copied = len - dst.avail();
+        if copied == 0 {
+            result?;
+        }
+        writer.skip(copied);
+        Ok(copied)
+    }
+
+    /// Returns the committed byte count. Rollback is not a truncate: keep
+    /// pre-existing KEEP_SIZE reservations outside the written range.
+    pub(crate) fn write_ram_file(
+        &mut self,
+        offset: usize,
+        eof: usize,
+        reader: &mut VmReader,
+    ) -> Result<usize> {
+        let len = reader.remain();
+        let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
+        if end > eof {
+            self.resize(end, eof)?;
+        }
+        let result = self.0.write(offset, reader);
+        let written = len - reader.remain();
+        let committed = if written == 0 {
+            eof
+        } else {
+            eof.max(offset + written)
+        };
+        if committed < end {
+            self.resize_impl(committed, end, false)?;
+        }
+        if written == 0 {
+            result?;
+        }
+        Ok(written)
+    }
+
+    /// Reserves blocks and returns the logical EOF to publish under the file lock.
+    pub(crate) fn reserve_ram_file(
+        &mut self,
+        range: Range<usize>,
+        eof: usize,
+        keep_size: bool,
+    ) -> Result<usize> {
+        let end = range.end;
+        self.0.reserve_file_pages(range, keep_size)?;
+        if !keep_size && end > eof {
+            self.resize(end, eof)?;
+            return Ok(end);
+        }
+        Ok(eof)
+    }
+
+    pub(crate) fn allocated_sectors(&self) -> usize {
+        self.0.allocated_file_pages() * (PAGE_SIZE / 512)
+    }
+
+    pub(crate) fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.0.seek_anonymous_extent(offset, eof, data)
     }
 
     /// Reflects a size change already applied by the backing filesystem.
@@ -466,12 +547,20 @@ impl PageCache {
     pub(crate) fn punch_anonymous_hole(&self, range: Range<usize>) -> Result<()> {
         let start = range.start.align_up(PAGE_SIZE);
         let end = range.end.align_down(PAGE_SIZE);
+        let vmo = &self.0;
+        if start < end {
+            vmo.discard_reservations(start / PAGE_SIZE..end / PAGE_SIZE);
+        }
+        let range = range.start..range.end.min(vmo.size());
+        if range.is_empty() {
+            return Ok(());
+        }
+        let end = end.min(vmo.size());
         if start >= end {
             return self.fill_zeros(range);
         }
         self.fill_zeros(range.start..start)?;
         self.fill_zeros(end..range.end)?;
-        let vmo = &self.0;
         let mappings = vmo.rmap.lock();
         let pages = vmo.pages.lock();
         vmo.decommit_anon_pages(mappings, pages, start..end)

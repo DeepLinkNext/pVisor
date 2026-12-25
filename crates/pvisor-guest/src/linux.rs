@@ -87,7 +87,10 @@ fn check(result: libc::c_int) -> io::Result<()> {
 }
 
 fn mount(source: &str, target: &Path, kind: &str, flags: libc::c_ulong) -> io::Result<()> {
-    match mount_with_options(source, target, kind, flags, None) {
+    // A symlink-based /dev/ptmx needs an accessible multiplexor inside devpts.
+    let options =
+        (kind == "devpts" && Path::new("/dev/ptmx").is_symlink()).then_some("ptmxmode=0666");
+    match mount_with_options(source, target, kind, flags, options) {
         Err(error) if error.raw_os_error() == Some(libc::EBUSY) => Ok(()),
         result => result,
     }
@@ -459,7 +462,7 @@ struct AttachedInput {
 }
 
 impl AttachedInput {
-    fn start(fd: i32, mut input: Box<dyn Write + Send>) -> Self {
+    fn start(fd: i32, mut input: impl Write + Send + 'static) -> Self {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},

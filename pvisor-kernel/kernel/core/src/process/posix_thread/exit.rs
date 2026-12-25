@@ -9,6 +9,7 @@ use super::{
     robust_list::wake_robust_futex,
 };
 use crate::{
+    fs::cgroupfs::CgroupMembership,
     prelude::*,
     process::{
         TermStatus,
@@ -59,6 +60,8 @@ fn exit_internal(
     let thread_local = current_task.as_thread_local().unwrap();
     let posix_process = posix_thread.process();
 
+    let membership = CgroupMembership::read_lock();
+    let is_leader = posix_thread.tid() == posix_process.pid();
     let is_last_thread = {
         let mut tasks = posix_process.tasks().lock();
         let has_exited_group = tasks.has_exited_group();
@@ -86,6 +89,12 @@ fn exit_internal(
 
         tasks.remove_exited(&current_task)
     };
+    // The leader stays charged until wait or a sibling's exec replaces it.
+    if !is_leader {
+        membership.release_thread(&posix_process);
+        crate::process::rlimit::release_task(posix_thread);
+    }
+    drop(membership);
 
     // This is put after `current_thread.exit()`,
     // so `attach_tracee` will observe that the tracer has exited while
@@ -97,15 +106,15 @@ fn exit_internal(
         tracer.process().children_wait_queue().wake_all();
     }
 
+    // According to Linux behavior, the main thread shouldn't be removed from the table until the
+    // process is reaped by its parent.
+    if !is_leader {
+        pid_table::pid_table_mut().remove_thread(posix_thread.tid());
+    }
+
     wake_clear_ctid(thread_local);
 
     posix_thread.wake_robust_list(ctx);
-
-    // According to Linux behavior, the main thread shouldn't be removed from the table until the
-    // process is reaped by its parent.
-    if posix_thread.tid() != posix_process.pid() {
-        pid_table::pid_table_mut().remove_thread(posix_thread.tid());
-    }
 
     // Drop fields in `PosixThread`.
     drop_after!(posix_thread.file_table().lock().take());

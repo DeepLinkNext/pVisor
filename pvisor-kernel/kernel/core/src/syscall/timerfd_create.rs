@@ -24,14 +24,12 @@ pub(super) fn sys_timerfd_create(
     let timerfd_file = TimerfdFile::new(clock_id, flags, ctx)?;
 
     let fd = {
-        let file_table = ctx.thread_local.borrow_file_table();
-        let mut file_table_locked = file_table.unwrap().write();
         let fd_flags = if flags.contains(TFDFlags::TFD_CLOEXEC) {
             FdFlags::CLOEXEC
         } else {
             FdFlags::empty()
         };
-        file_table_locked.insert(Arc::new(timerfd_file), fd_flags)
+        ctx.install_fd(Arc::new(timerfd_file), fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

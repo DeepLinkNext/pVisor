@@ -112,9 +112,12 @@ pub(super) fn serve(stream: &mut impl Duplex, request: FileRequest) -> io::Resul
             }
             output.set_len(0)?;
             GuestFrameWrite::write_frame(stream, &Reply::Ready)?;
-            while let StdinFrame::Data { bytes } = GuestFrameRead::read_frame::<StdinFrame>(stream)?
-            {
-                output.write_all(&bytes)?;
+            loop {
+                match GuestFrameRead::read_frame::<StdinFrame>(stream)? {
+                    StdinFrame::Data { bytes } => output.write_all(&bytes)?,
+                    StdinFrame::Eof {} => break,
+                    StdinFrame::Resize { .. } => return Err(io::Error::other("file has no PTY")),
+                }
             }
             output.set_permissions(permission)?;
             output.sync_all()?;
@@ -288,6 +291,24 @@ fn listening_ports(tcp: &str, tcp6: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn file_upload_rejects_resize_instead_of_committing_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .write_frame(&StdinFrame::Resize {
+                rows: 10,
+                columns: 20,
+            })
+            .unwrap();
+        let request = FileRequest::Write {
+            path: dir.path().join("bytes"),
+            mode: 0o600,
+        };
+        assert!(serve(&mut server, request).is_err());
+    }
+
     #[test]
     fn binary_streams_and_guest_symlink_metadata() {
         let dir = tempfile::tempdir().unwrap();

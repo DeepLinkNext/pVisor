@@ -114,6 +114,7 @@ fn alloc_vmo(
     let writable_mapping_status = WritableMappingStatus::default();
     let rmap = Rmap::new();
     Ok(Vmo {
+        file_pages: None,
         backend,
         flags,
         pages,

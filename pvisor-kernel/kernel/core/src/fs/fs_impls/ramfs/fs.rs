@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use align_ext::AlignExt;
 use aster_util::slot_vec::SlotVec;
 use device_id::DeviceId;
 use hashbrown::HashMap;
-use ostd::{
-    mm::VmIo,
-    sync::{PreemptDisabled, RwLockWriteGuard},
-};
+use ostd::sync::{PreemptDisabled, RwLockWriteGuard};
 
 use super::{memfd::MemfdInode, xattr::RamXattr, *};
 use crate::{
     device::{self, DeviceType},
     fs::{
         file::{AccessMode, InodeMode, InodeType, PerOpenFileOps, StatusFlags, mkmod},
+        fs_impls::MountPermissions,
         pipe::Pipe,
         pseudofs::AnonDeviceId,
         utils::{CStr256, DirentRef, DirentVisitor},
@@ -34,8 +31,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::{Gid, Uid, posix_thread::AsPosixThread},
-    thread::Thread,
+    process::{Gid, Uid, posix_thread::current_fs_ids},
     time::clocks::RealTimeCoarseClock,
     vm::page_cache::{PageCache, Vmo},
 };
@@ -47,6 +43,7 @@ pub(crate) struct RamFs {
     revalidation_policy: RevalidationPolicy,
     /// The super block
     sb: SuperBlock,
+    free_blocks: Option<Arc<AtomicUsize>>,
     /// Root inode
     root: Arc<RamInode>,
     /// An inode allocator
@@ -64,25 +61,29 @@ impl RamFs {
         Self::new_internal("rootfs")
     }
 
-    pub(in crate::fs) fn new_with_sb(
+    pub(in crate::fs::fs_impls) fn new_with_sb(
         name: &'static str,
         anon_device_id: AnonDeviceId,
         sb: SuperBlock,
         revalidation_policy: RevalidationPolicy,
+        permissions: Option<MountPermissions>,
     ) -> Arc<Self> {
         let root_dev_id = anon_device_id.id();
+        let (mode, uid, gid) = if let Some(perms) = permissions {
+            let (uid, gid) = perms.owner(current_fs_ids());
+            (perms.mode, uid, gid)
+        } else {
+            (mkmod!(a + rx, u + w), Uid::new_root(), Gid::new_root())
+        };
         Arc::new_cyclic(move |weak_fs| Self {
             name,
             _anon_device_id: anon_device_id,
             revalidation_policy,
+            free_blocks: (sb.blocks != 0).then(|| Arc::new(AtomicUsize::new(sb.blocks))),
             sb,
             root: Arc::new_cyclic(|weak_root| RamInode {
                 inner: Inner::new_dir(weak_root.clone(), weak_root.clone()),
-                metadata: SpinLock::new(InodeMeta::new_dir(
-                    mkmod!(a+rx, u+w),
-                    Uid::new_root(),
-                    Gid::new_root(),
-                )),
+                metadata: SpinLock::new(InodeMeta::new_dir(mode, uid, gid)),
                 ino: ROOT_INO,
                 typ: InodeType::Dir,
                 dir_revalidation_policy: revalidation_policy,
@@ -102,7 +103,7 @@ impl RamFs {
     fn new_internal(name: &'static str) -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for ramfs");
         let sb = SuperBlock::new(RAMFS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
-        Self::new_with_sb(name, anon_device_id, sb, RevalidationPolicy::empty())
+        Self::new_with_sb(name, anon_device_id, sb, RevalidationPolicy::empty(), None)
     }
 
     fn alloc_id(&self) -> u64 {
@@ -125,7 +126,12 @@ impl FileSystem for RamFs {
     }
 
     fn sb(&self) -> SuperBlock {
-        self.sb.clone()
+        let mut sb = self.sb.clone();
+        if let Some(free) = &self.free_blocks {
+            sb.bfree = free.load(Ordering::Relaxed);
+            sb.bavail = sb.bfree;
+        }
+        sb
     }
 
     fn fs_event_subscriber_stats(&self) -> &FsEventSubscriberStats {
@@ -198,8 +204,8 @@ impl Inner {
         Self::Dir(RwLock::new(DirEntry::new(this, parent)))
     }
 
-    pub(self) fn new_file() -> Self {
-        Self::File(RwMutex::new(PageCache::new_anon(0).unwrap()))
+    pub(self) fn new_file(free: Option<Arc<AtomicUsize>>) -> Self {
+        Self::File(RwMutex::new(PageCache::new_ram_file(free).unwrap()))
     }
 
     pub(self) fn new_symlink(target: &str) -> Self {
@@ -292,7 +298,6 @@ impl Inner {
 #[derive(Clone, Copy, Debug)]
 struct InodeMeta {
     size: usize,
-    blocks: usize,
     atime: Duration,
     mtime: Duration,
     ctime: Duration,
@@ -307,7 +312,6 @@ impl InodeMeta {
         let now = now();
         Self {
             size: 0,
-            blocks: 0,
             atime: now,
             mtime: now,
             ctime: now,
@@ -322,7 +326,6 @@ impl InodeMeta {
         let now = now();
         Self {
             size: NUM_SPECIAL_ENTRIES,
-            blocks: 1,
             atime: now,
             mtime: now,
             ctime: now,
@@ -341,24 +344,15 @@ impl InodeMeta {
 
     pub(crate) fn resize(&mut self, new_size: usize) {
         self.size = new_size;
-        self.blocks = new_size.align_up(BLOCK_SIZE) / BLOCK_SIZE;
     }
 
     pub(crate) fn inc_size(&mut self) {
         self.size += 1;
-        self.blocks = self.size.align_up(BLOCK_SIZE) / BLOCK_SIZE;
     }
 
     pub(crate) fn dec_size(&mut self) {
         debug_assert!(self.size > 0);
         self.size -= 1;
-        self.blocks = self.size.align_up(BLOCK_SIZE) / BLOCK_SIZE;
-    }
-
-    pub(crate) fn nr_sectors_allocated(&self) -> usize {
-        self.blocks
-            .checked_mul(BLOCK_SIZE / 512)
-            .expect("ramfs allocated sector count overflow")
     }
 
     pub(crate) fn set_atime(&mut self, time: Duration) {
@@ -549,7 +543,7 @@ impl RamInode {
         to_be_revalidated: ToBeRevalidated,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.free_blocks.clone()),
             metadata: SpinLock::new(InodeMeta::new(mode, uid, gid)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -573,7 +567,7 @@ impl RamInode {
         to_be_revalidated: ToBeRevalidated,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.free_blocks.clone()),
             metadata: SpinLock::new(InodeMeta::new_tmpfile(mode, uid, gid)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -597,8 +591,8 @@ impl RamInode {
         gid: Gid,
     ) -> Self {
         Self {
-            inner: Inner::new_file(),
-            metadata: SpinLock::new(InodeMeta::new(mode, uid, gid)),
+            inner: Inner::new_file(None),
+            metadata: SpinLock::new(InodeMeta::new_tmpfile(mode, uid, gid)),
             ino: weak_self.as_ptr() as u64,
             typ: InodeType::File,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -996,24 +990,16 @@ impl RamInode {
         }
 
         let mut page_cache = self.inner.as_file().unwrap().write();
-        let mut inode_meta = self.metadata.lock();
-        let file_size = inode_meta.size;
+        let file_size = self.size();
+        page_cache.resize(new_size, file_size)?;
         if file_size == new_size {
             return Ok(());
         }
         let now = now();
+        let mut inode_meta = self.metadata.lock();
+        inode_meta.resize(new_size);
         inode_meta.set_mtime(now);
         inode_meta.set_ctime(now);
-
-        if new_size > file_size {
-            inode_meta.resize(new_size);
-            drop(inode_meta);
-            page_cache.resize(new_size, file_size)?;
-        } else {
-            drop(inode_meta);
-            page_cache.resize(new_size, file_size)?;
-            self.metadata.lock().resize(new_size);
-        }
 
         Ok(())
     }
@@ -1030,14 +1016,7 @@ impl FileOps for RamInode {
             return_errno_with_message!(Errno::EISDIR, "read is not supported");
         };
         let cache = cache.read();
-        let read_len = writer.avail().min(self.size().saturating_sub(offset));
-        if read_len != 0 {
-            let mut limited = writer.clone_exclusive();
-            let result = cache.read(offset, limited.limit(read_len));
-            let copied = read_len - limited.avail();
-            writer.skip(copied);
-            result?;
-        }
+        let read_len = cache.read_ram_file(offset, self.size(), writer)?;
         drop(cache);
         self.metadata.lock().set_atime(now());
         Ok(read_len)
@@ -1049,39 +1028,19 @@ impl FileOps for RamInode {
         reader: &mut VmReader,
         _status_flags: StatusFlags,
     ) -> Result<usize> {
-        let written_len = match self.typ {
-            InodeType::File => {
-                let write_len = reader.remain();
-                // An empty write must leave file data and metadata unchanged.
-                if write_len == 0 {
-                    return Ok(0);
-                }
-
-                let now = now();
-
-                let mut page_cache = self.inner.as_file().unwrap().write();
-
-                let mut inode_meta = self.metadata.lock();
-                let file_size = inode_meta.size;
-                let new_size = offset + write_len;
-                let should_expand_size = new_size > file_size;
-                inode_meta.set_mtime(now);
-                inode_meta.set_ctime(now);
-                if should_expand_size {
-                    inode_meta.resize(new_size);
-                }
-                drop(inode_meta);
-
-                if should_expand_size {
-                    page_cache.resize(new_size, file_size)?;
-                }
-                page_cache.write(offset, reader)?;
-
-                write_len
-            }
-            _ => return_errno_with_message!(Errno::EISDIR, "write is not supported"),
-        };
-        Ok(written_len)
+        let cache = self.inner.as_file().ok_or(Errno::EISDIR)?;
+        if !reader.has_remain() {
+            return Ok(0);
+        }
+        let mut cache = cache.write();
+        let eof = self.size();
+        let written = cache.write_ram_file(offset, eof, reader)?;
+        let now = now();
+        let mut metadata = self.metadata.lock();
+        metadata.resize(eof.max(offset + written));
+        metadata.set_mtime(now);
+        metadata.set_ctime(now);
+        Ok(written)
     }
 
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
@@ -1105,9 +1064,7 @@ impl FileOps for RamInode {
 impl Inode for RamInode {
     fn seek_extent(&self, offset: usize, _eof: usize, data: bool) -> Result<usize> {
         let cache = self.inner.as_file().ok_or(Errno::EINVAL)?.read();
-        cache
-            .as_vmo()
-            .seek_anonymous_extent(offset, self.size(), data)
+        cache.seek_extent(offset, self.size(), data)
     }
 
     fn page_cache(&self) -> Option<Arc<Vmo>> {
@@ -1471,12 +1428,19 @@ impl Inode for RamInode {
 
     fn metadata(&self) -> Result<Metadata> {
         let rdev = self.inner.device_id().unwrap_or(0);
+        let cache = self.inner.as_file().map(|cache| cache.read());
         let inode_metadata = self.metadata.lock();
         Ok(Metadata {
             ino: self.ino as _,
             size: inode_metadata.size,
             optimal_block_size: BLOCK_SIZE,
-            nr_sectors_allocated: inode_metadata.nr_sectors_allocated(),
+            nr_sectors_allocated: match cache {
+                Some(cache) => cache.allocated_sectors(),
+                None if self.typ == InodeType::Dir => {
+                    inode_metadata.size.div_ceil(BLOCK_SIZE) * (BLOCK_SIZE / 512)
+                }
+                None => 0,
+            },
             last_access_at: inode_metadata.atime,
             last_modify_at: inode_metadata.mtime,
             last_meta_change_at: inode_metadata.ctime,
@@ -1513,27 +1477,23 @@ impl Inode for RamInode {
     }
 
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
-        // The support for flags is consistent with Linux
         match mode {
-            FallocMode::Allocate => {
-                let new_size = offset + len;
-                if new_size > self.size() {
-                    self.resize_impl(new_size)?;
-                }
-                Ok(())
-            }
-            FallocMode::AllocateKeepSize => {
-                // Do nothing
+            FallocMode::Allocate | FallocMode::AllocateKeepSize => {
+                let mut cache = self.inner.as_file().ok_or(Errno::EISDIR)?.write();
+                let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
+                let eof = cache.reserve_ram_file(
+                    offset..end,
+                    self.size(),
+                    mode == FallocMode::AllocateKeepSize,
+                )?;
+                let mut metadata = self.metadata.lock();
+                metadata.resize(eof);
+                metadata.set_ctime(now());
                 Ok(())
             }
             FallocMode::PunchHoleKeepSize => {
                 let cache = self.inner.as_file().ok_or(Errno::EISDIR)?.write();
-                let file_size = self.size();
-                if offset >= file_size {
-                    return Ok(());
-                }
-                let range = offset..file_size.min(offset.saturating_add(len));
-                cache.punch_anonymous_hole(range)
+                cache.punch_anonymous_hole(offset..offset.saturating_add(len))
             }
             _ => {
                 return_errno_with_message!(
@@ -1662,16 +1622,6 @@ fn write_lock_two_direntries_by_ino<'a>(
 
 fn now() -> Duration {
     RealTimeCoarseClock::get().read_time()
-}
-
-fn current_fs_ids() -> (Uid, Gid) {
-    Thread::current()
-        .and_then(|thread| {
-            let posix_thread = thread.as_posix_thread()?;
-            let credentials = posix_thread.credentials();
-            Some((credentials.fsuid(), credentials.fsgid()))
-        })
-        .unwrap_or((Uid::new_root(), Gid::new_root()))
 }
 
 pub(super) struct RamFsType;

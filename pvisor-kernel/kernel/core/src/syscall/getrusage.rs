@@ -4,7 +4,10 @@ use int_to_c_enum::TryFromInt;
 use ostd::mm::VmIo;
 
 use super::SyscallReturn;
-use crate::{prelude::*, time::timeval_t};
+use crate::{
+    prelude::*,
+    time::{USER_HZ, timeval_t, user_ticks},
+};
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, TryFromInt)]
@@ -99,19 +102,18 @@ pub(super) struct rusage_t {
 
 pub(super) fn sys_times(buf: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
     // Linux FW uses HZ = USER_HZ = 100 and starts jiffies five minutes before wrap.
-    const INITIAL_JIFFIES: u64 = (1u64 << 32) - 300 * 100;
-    let ticks = |time: core::time::Duration| (time.as_millis() / 10) as u64;
+    const INITIAL_JIFFIES: u64 = (1u64 << 32) - 300 * USER_HZ;
     if buf != 0 {
         let clock = ctx.process.prof_clock();
         let (child_user, child_system) = ctx.process.reaped_children_stats().lock().get();
         let tms = [
-            ticks(clock.user_clock().read_time()),
-            ticks(clock.kernel_clock().read_time()),
-            ticks(child_user),
-            ticks(child_system),
+            user_ticks(clock.user_clock().read_time()),
+            user_ticks(clock.kernel_clock().read_time()),
+            user_ticks(child_user),
+            user_ticks(child_system),
         ];
         ctx.user_space().write_val(buf, &tms)?;
     }
-    let elapsed = ticks(aster_time::read_monotonic_time());
+    let elapsed = user_ticks(aster_time::read_monotonic_time());
     Ok(SyscallReturn::Return((INITIAL_JIFFIES + elapsed) as _))
 }

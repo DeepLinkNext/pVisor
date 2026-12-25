@@ -165,7 +165,7 @@ pub(crate) struct VmReaderArray<'a>(Box<[VmReader<'a>]>);
 /// A collection of [`VmWriter`]s.
 ///
 /// Such writers are built from user-provided buffer, so it's always fallible.
-pub(crate) struct VmWriterArray<'a>(Box<[VmWriter<'a>]>);
+pub struct VmWriterArray<'a>(Box<[VmWriter<'a>]>);
 
 impl<'a> VmReaderArray<'a> {
     /// Creates a new `VmReaderArray` from user-provided I/O vector buffers.
@@ -208,7 +208,7 @@ impl<'a> VmWriterArray<'a> {
     }
 
     /// Returns mutable reference to [`VmWriter`]s.
-    pub(crate) fn writers_mut(&mut self) -> &mut [VmWriter<'a>] {
+    pub fn writers_mut(&mut self) -> &mut [VmWriter<'a>] {
         &mut self.0
     }
 }
