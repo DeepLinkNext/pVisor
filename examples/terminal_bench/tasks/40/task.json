@@ -4,6 +4,7 @@
   "replay_trials": [
     "mailman__t7jKAoL"
   ],
+  "solution_verifier_sha256": "86ff052aeb0634303e1a143fa92b8d85e87f9f888ff4c3fb63029829e748e84c",
   "outputs": [
     "/etc/mailman3/mailman.cfg",
     "/etc/postfix/transport"

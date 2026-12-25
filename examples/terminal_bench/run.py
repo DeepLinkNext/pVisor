@@ -147,7 +147,19 @@ def image_recipe(task, spec, *, solution):
     return recipe
 
 
-def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pull_timeout=900):
+def prepare(
+    task,
+    spec,
+    runtime,
+    record,
+    tag,
+    cli,
+    docker,
+    *,
+    solution=False,
+    pull_timeout=900,
+    build_timeout=900,
+):
     context = runtime / "context"
     context.mkdir()
     recipe = image_recipe(task, spec, solution=solution)
@@ -175,7 +187,7 @@ def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pu
                 str(context),
             ],
             "build",
-            900,
+            build_timeout,
         ),
     ]
     if docker:
@@ -500,6 +512,7 @@ def main():
                 "docker" in arms,
                 solution=args.solution,
                 pull_timeout=attempt.get("pull_timeout", 900),
+                build_timeout=attempt.get("build_timeout", 900),
             )
             if args.compare_sync_commands:
                 diagnostic = Path(tempfile.mkdtemp(prefix="sync-", dir=work))

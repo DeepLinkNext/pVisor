@@ -1,6 +1,8 @@
 {
   "number": 62,
   "trial": "qemu-startup__oYA5zUn",
+  "solution_verifier_sha256": "5af542dce4a1c853b82f667c60df398dd3a69f65f2d3948771c880c7e3a64dab",
+  "solution_outputs": ["/tmp/kernel-version.txt"],
   "replay_trials": [
     "qemu-startup__oYA5zUn",
     "qemu-startup__Sx57oPL",
