@@ -45,6 +45,7 @@ const ROOT: u64 = 1;
 const MAX_ENTRIES: usize = 4096;
 const FRAME_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_CLEAN_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ACTIVE_CACHE_BYTES: usize = 256 << 20;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
@@ -149,6 +150,7 @@ pub(super) struct WalCache {
     scratch: Mutex<Vec<u8>>,
     base_pages: usize,
     max_pages: usize,
+    active_pages: usize,
     reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
 }
@@ -247,16 +249,15 @@ impl ReadAhead {
 impl WalCache {
     pub(super) fn reclaim_for_fault(&self) {
         if let Some(mut idle) = self.queue.try_lock() {
-            BaselineReader::trim_to(&mut idle, 0, 32);
+            BaselineReader::trim_to(&mut idle, 0, 32, false);
         }
     }
 
-    fn page_target(&self, tracked: usize) -> usize {
+    fn page_target(&self, tracked: usize, free: usize) -> usize {
         if tracked <= self.base_pages {
             return self.base_pages;
         }
         // Return only the deficit below the reserve, not the entire working set.
-        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
         tracked
             .saturating_sub(self.reserve_pages.saturating_sub(free))
             .clamp(self.base_pages, self.max_pages)
@@ -479,11 +480,18 @@ impl BaselineReader {
     }
 
     fn trim(cache: &WalCache, idle: &mut CleanPages, count: usize) {
-        let target = cache.page_target(idle.pages.len());
-        Self::trim_to(idle, target, 16 + count);
+        if idle.pages.len() <= cache.base_pages {
+            return;
+        }
+        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
+        let target = cache.page_target(idle.pages.len(), free);
+        // Avoid tearing down live mappings on every admission. Under pressure
+        // or above the active budget, mapped pages compete normally again.
+        let protect = free > cache.reserve_pages && idle.pages.len() <= cache.active_pages;
+        Self::trim_to(idle, target, 16 + count, protect);
     }
 
-    fn trim_to(idle: &mut CleanPages, target: usize, limit: usize) {
+    fn trim_to(idle: &mut CleanPages, target: usize, limit: usize, protect: bool) {
         let attempts = idle.pages.len().min(limit);
         for _ in 0..attempts {
             if idle.pages.len() <= target {
@@ -496,7 +504,7 @@ impl BaselineReader {
                         .cache
                         .get()
                         .and_then(Weak::upgrade)
-                        .is_some_and(|v| !v.reclaim_clean_page(idx)))
+                        .is_some_and(|v| !v.try_reclaim_clean_page(idx, protect)))
             {
                 idle.remember(idx, Arc::downgrade(&owner));
             }
@@ -743,6 +751,7 @@ impl WalStage {
                 scratch: Mutex::new(Vec::new()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                active_pages: (ram / 32).min(MAX_ACTIVE_CACHE_BYTES) / PAGE_SIZE,
                 reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),

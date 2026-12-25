@@ -694,6 +694,14 @@ and buffered reads trim borrowed pages when free memory falls below
 `max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
 
+With free memory above that reserve, ordinary trimming gives frames with
+references outside the cache slot a second chance while the queue fits in
+`min(guest usable RAM / 32, 256 MiB)`. This avoids repeatedly unmapping
+active file pages during random access. References are a hint and can also
+include transient readers. After unmap, later admissions can reclaim the
+pages. There is no immediate trim on unmap. The extra protection does not
+apply to fault-driven reclaim, explicit discard, or queues over the limit.
+
 Refaults read released bytes in the shared prefix locally and outstanding
 bytes from the guest queue. Within one read batch, adjacent file extents in
 forward log order can share a request of at most 64 KiB including up to 12.5%

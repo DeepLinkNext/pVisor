@@ -480,6 +480,14 @@ impl Vmo {
     /// A delayed filesystem candidate must still identify the resident frame.
     /// The caller excludes buffered writes and resizing for this slot.
     pub(crate) fn reclaim_file_page(&self, idx: usize, expected: Option<usize>) -> bool {
+        self.reclaim_page(idx, expected, false)
+    }
+
+    pub(crate) fn try_reclaim_clean_page(&self, idx: usize, protect: bool) -> bool {
+        self.reclaim_page(idx, None, protect)
+    }
+
+    fn reclaim_page(&self, idx: usize, expected: Option<usize>, protect: bool) -> bool {
         let Some(mut mappings) = self.rmap.try_lock() else {
             return false;
         };
@@ -489,6 +497,11 @@ impl Vmo {
             let Some(page) = slot.load() else { return true };
             if expected.is_some_and(|paddr| paddr != page.paddr()) {
                 return true;
+            }
+            // References besides the cache slot are a hint only. This never
+            // substitutes for the lock and reverse-map checks on eviction.
+            if protect && page.reference_count() > 1 {
+                return false;
             }
             let Some(locked) = page.clone().try_lock() else {
                 return false;
