@@ -1,0 +1,12 @@
+{
+  "mteb-retrieve__Qfdfs58": {
+    "source_sha256": "53818ce58116afb35bbd0edad3d304b6c6a933ca5f54381f287c05c57b33287f",
+    "sha256": "97658bceaa4fda49c2d24df3e58e9c416597fe61a5968b0262a9d9a8b5bc5085",
+    "calls": 35
+  },
+  "mteb-retrieve__MAYB7Z8": {
+    "source_sha256": "dd3bdf0993374c30d00592aa9aebd047b5490cf11236045527d422fbea086445",
+    "sha256": "8e3fdf8b08803d25c5d338abfcfa9002b289ed80c46d4fbdc993571364512db4",
+    "calls": 34
+  }
+}

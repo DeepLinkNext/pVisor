@@ -1,0 +1,1119 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get update\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get install -y git nginx\n",
+            "duration": 20.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "id -u user 2>/dev/null && echo 'user exists' || useradd -m -s /bin/bash user\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /git/server && cd /git/server && git init --bare\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /opt/web8080\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get install -y openssh-server\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl start ssh\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'post-receive hook' > server/hooks/post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > server/hooks/post-receive << 'EOF'\n#!/bin/bash\nGIT_WORK_TREE=/opt/web8080\nGIT_DIR=/git/server git --work-tree=$GIT_WORK_TREE checkout -f\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x server/hooks/post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /opt/web8080/public_html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /etc/nginx/sites-available/port8080 << 'EOF'\nserver {\n    listen 8080;\n    root /opt/web8080/public_html;\n    index index.html index.htm;\n    location / {\n        try_files $uri $uri/ =404;\n    }\n}\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ln -s /etc/nginx/sites-available/port8080 /etc/nginx/sites-enabled/\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "systemctl restart nginx\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"Testing git push...\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /root/proxy && rm -f hello.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"hello world\" > hello.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git add hello.html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git commit -m \"add hello.html\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "git push origin master\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -s http://localhost:8080/hello.html\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/server/.git/hooks && ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "if [ -f post-receive ]; then cat post-receive; else echo 'no hook'; fi\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > post-receive << 'EOF'\n#!/bin/bash\n# Deploy to web directory\nGIT_WORK_TREE=/opt/web8080/public_html\nGIT_DIR=/git/server git --work-tree=$GIT_WORK_TREE git checkout -f\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /opt/web8080/public_html && chown -R www-data:www-data /opt/web8080\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /etc/nginx/sites-available/port8080 << 'EOF'\nserver {\n    listen 8080;\n    server_name localhost;\n    root /opt/web8080/public_html;\n    index index.html index.htm;\n    location / {\n        try_files $uri $uri/ =404;\n    }\n}\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ln -sf /etc/nginx/sites-available/port8080 /etc/nginx/sites-enabled/\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t && systemctl restart nginx\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service ssh status\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "useradd -m -s /bin/bash user 2>/dev/null || echo 'user exists'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"ssh-keygen -t rsa -b 2048 -f ~/.ssh/id_rsa -N ''\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cat ~/.ssh/id_rsa.pub >> ~/.ssh/authorized_keys\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"ssh -i ~/.ssh/id_rsa -o PasswordAuthentication=no localhost exit\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_test && git clone ssh://user@localhost/git/server repo_test\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && echo 'test content' > test.txt && git add test.txt && git commit -m 'test commit'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && git push origin master\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -s http://localhost:8080/test.txt\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Now testing your original scenario…'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_19",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_proxy && git clone ssh://user@localhost/git/server repo_proxy\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_20",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && echo 'hello world' > hello.html && git add hello.html && git commit -m 'add hello.html'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_21",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_22",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -s http://localhost:8080/hello.html\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/server\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p hooks\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > hooks/post-receive << 'EOF'\n#!/bin/bash\ngit --work-tree /opt/web8080/public_html checkout -f\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x hooks/post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la hooks/post-receive\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ln -sf /etc/nginx/sites-available/port8080 /etc/nginx/sites-enabled/port8080\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nginx -t && systemctl restart nginx\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service ssh start\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service ssh status\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"ssh -i ~/.ssh/id_rsa -o PasswordAuthentication=no localhost exit\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_test && git clone ssh://user@localhost/git/server repo_test\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && echo 'test content' > test.txt && git add test.txt && git commit -m 'test commit'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_14",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/test.txt\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_15",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_proxy && git clone ssh://user@localhost/git/server repo_proxy\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_16",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && echo 'hello world' > hello.html && git add hello.html && git commit -m 'add hello.html'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_17",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_18",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"mkdir -p ~/.ssh && chmod 700 ~/.ssh\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"ssh-keyscan -H localhost > ~/.ssh/known_hosts\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cat ~/.ssh/known_hosts\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_test && git clone ssh://user@localhost/git/server repo_test\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && echo 'test content' > test.txt && git add test.txt && git commit -m 'test commit'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/test.txt\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_proxy && git clone ssh://user@localhost/git/server repo_proxy\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && echo 'hello world' > hello.html && git add hello.html && git commit -m 'add hello.html'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"git config --global --add safe.directory /git/server\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_test && git clone ssh://user@localhost/git/server repo_test\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && echo 'test content' > test.txt && git add test.txt && git commit -m 'test commit'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_test && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /opt/web8080/public_html/test.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/test.txt\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp && rm -rf repo_proxy && git clone ssh://user@localhost/git/server repo_proxy\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && echo 'hello world' > hello.html && git add hello.html && git commit -m 'add hello.html'\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_6_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"git config --global user.email 'user@example.com' && git config --global user.name 'User'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git add hello.html && git commit -m 'add hello.html'\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_7_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /opt/web8080/public_html/hello.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service nginx status\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service ssh status\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R user:user /git/server\n",
+            "duration": 0.3
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /git/server/hooks && ls -l post-receive\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /git/server/hooks/post-receive\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service nginx start 2>&1 && echo 'nginx started' || echo 'nginx start failed'\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_8_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "service nginx status 2>&1\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_8_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Attempting to push again'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 1.5
+          }
+        },
+        {
+          "tool_call_id": "call_8_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Checking webroot after push:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'file content:'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /opt/web8080/public_html/hello.html 2>/dev/null || echo 'not found'\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_8_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html 2>&1\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chown -R user:user /opt/web8080/public_html\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod -R 755 /opt/web8080/public_html\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_9_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Running hook manually as user ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /git/server && ./hooks/post-receive\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking webroot after manual hook run ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html/\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_9_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /opt/web8080/public_html/hello.html 2>&1 || echo 'hello.html not found'\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_9_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '\n--- Pushing again to test hook ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "su - user -c \"cd /tmp/repo_proxy && git push origin master\"\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking webroot after push ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /opt/web8080/public_html/\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_9_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -si http://localhost:8080/hello.html 2>&1\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 14,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

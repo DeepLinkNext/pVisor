@@ -1,0 +1,15 @@
+{
+  "number": 50,
+  "trial": "openssl-selfsigned-cert__EaPeZBU",
+  "replay_trials": [
+    "openssl-selfsigned-cert__EaPeZBU",
+    "openssl-selfsigned-cert__3py7vHC",
+    "openssl-selfsigned-cert__t75pQoq"
+  ],
+  "checked_replay": {
+    "openssl-selfsigned-cert__EaPeZBU": ["/tmp/certificate.txt"]
+  },
+  "solution_verifier_sha256": "90970bb3c372e8e7fb6bb9ac5f649ba73eb38e1a5ea2e922a9057a72b6b4192d",
+  "solution_outputs": ["/tmp/certificate.txt"],
+  "outputs": ["/app/check_cert.py"]
+}

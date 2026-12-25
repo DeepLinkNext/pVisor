@@ -1,0 +1,7 @@
+{
+  "alpine-ssh-banner": {
+    "source_sha256": "4971bc2deda0379f8b2681a956e190594157bb32cbe58dd13503afff8538878a",
+    "sha256": "fa7e30d2c022cd43830e3ce253a32d07b0ce16e9816cdb8ecc573ad08ea2749a",
+    "calls": 1
+  }
+}

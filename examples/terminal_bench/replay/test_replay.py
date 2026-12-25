@@ -12,6 +12,29 @@ import replay
 
 
 class PromptTests(unittest.TestCase):
+    def test_completion_prompt_only_confirms_the_last_submitted_command(self):
+        shell = {"results": [{"content": "root@guest:/#"}]}
+        final = {"step_id": 3, "observation": shell}
+        trace = {"steps": [final]}
+        command = dict(
+            tool_call_id="cmd", function_name="bash_command", arguments={"keystrokes": "ls\n"}
+        )
+        confirm = dict(function_name="mark_task_complete", agent_turn=1, step_id=2)
+        done = dict(confirm, agent_turn=2, step_id=3)
+        calls = [command, confirm, done]
+        self.assertEqual(replay.confirmed_shell(calls, trace), "cmd")
+        for invalid in (
+            calls[:-1],
+            [command, confirm, dict(done, agent_turn=3)],
+            [command, confirm, command],
+            [dict(command, arguments={"keystrokes": "ls"}), confirm, done],
+        ):
+            with self.subTest(calls=invalid), self.assertRaises(ValueError):
+                replay.confirmed_shell(invalid, trace)
+        for step in ({"step_id": 3}, dict(final, step_id=4)):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                replay.confirmed_shell(calls, {"steps": [step]})
+
     def test_recorded_environment_prompt_must_end_the_turn(self):
         for text, expected in [
             ("output\n(.venv) root@modal:/app# \n", "shell"),

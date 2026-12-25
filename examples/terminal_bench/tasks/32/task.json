@@ -1,0 +1,11 @@
+{
+  "number": 32,
+  "trial": "fix-ocaml-gc__mPsTEEo",
+  "replay_trials": [
+    "fix-ocaml-gc__mPsTEEo",
+    "fix-ocaml-gc__SsZqRjk",
+    "fix-ocaml-gc__gySFkX8",
+    "fix-ocaml-gc__q4NNHWp"
+  ],
+  "outputs": ["/app/ocaml/runtime/major_gc.c", "/tmp/full_patch.patch"]
+}

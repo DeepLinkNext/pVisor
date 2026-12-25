@@ -1,0 +1,7 @@
+{
+  "number": 20,
+  "trial": "code-from-image__bysZHnt",
+  "replay_trials": ["code-from-image__bysZHnt"],
+  "outputs": ["/app/output.txt"],
+  "solution_verifier_sha256": "b9b7cb0033116df88a4807404bf309190f92d62a89df2ce64cdcbf732efe084a"
+}

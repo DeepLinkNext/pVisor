@@ -1,0 +1,11 @@
+{
+  "number": 49,
+  "trial": "nginx-request-logging__v6ZXFEP",
+  "solution_verifier_sha256": "045cc716c14efde3b0dcff5fc7c85ec5d18bfc6ce66f8b40a418fa2a3a4acda0",
+  "outputs": [
+    "/etc/nginx/nginx.conf",
+    "/etc/nginx/conf.d/benchmark-site.conf",
+    "/var/www/html/index.html",
+    "/var/www/html/404.html"
+  ]
+}

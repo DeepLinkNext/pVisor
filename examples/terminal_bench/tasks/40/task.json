@@ -1,0 +1,11 @@
+{
+  "number": 40,
+  "trial": "mailman__t7jKAoL",
+  "replay_trials": [
+    "mailman__t7jKAoL"
+  ],
+  "outputs": [
+    "/etc/mailman3/mailman.cfg",
+    "/etc/postfix/transport"
+  ]
+}

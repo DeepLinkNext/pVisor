@@ -1,0 +1,7 @@
+{
+  "filter-js-from-html-local-sanitize": {
+    "source_sha256": "257edad7f99456154cd806809acb8d5ed38e51cc99d5845279a94fc815753767",
+    "sha256": "5b3d6e8d7aead204889a0538562bf30b2e3b7ea450b2343f212c99f49292494f",
+    "calls": 1
+  }
+}

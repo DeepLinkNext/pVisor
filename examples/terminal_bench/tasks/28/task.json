@@ -1,0 +1,10 @@
+{
+  "number": 28,
+  "trial": "extract-elf__zdwqBgF",
+  "replay_trials": [
+    "extract-elf__zdwqBgF",
+    "extract-elf__j2c28ga",
+    "extract-elf__4ndx6yq"
+  ],
+  "outputs": ["/app/extract.js", "/app/out.json"]
+}

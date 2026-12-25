@@ -1,0 +1,21 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {"name": "terminus-2"},
+  "description": "Independent defensive HTML sanitization probe, not the upstream filter-js-from-html trial. Check in-place removal of an empty script element and preservation of a heading and table.",
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 1,
+      "tool_calls": [
+        {
+          "tool_call_id": "local-sanitize",
+          "function_name": "bash_command",
+          "arguments": {
+            "duration": 2,
+            "keystrokes": "python3 -I - <<'PY'\nfrom pathlib import Path\nimport subprocess\nimport sys\nscript = Path('/app/filter.py')\nscript.write_text('''from pathlib import Path\nimport sys\nimport nh3\n\npage = Path(sys.argv[1])\npage.write_text(nh3.clean(page.read_text(encoding='utf-8')), encoding='utf-8')\n''')\npage = Path('/app/filtered.html')\nmarkup = '<h2>Report</h2><table><tbody><tr><td>42</td></tr></tbody></table>'\npage.write_text(markup + '<script></script>')\nsubprocess.run([sys.executable, '-I', script, page], check=True)\nassert page.read_text() == markup\nPY\n"
+          }
+        }
+      ]
+    }
+  ]
+}

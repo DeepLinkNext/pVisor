@@ -1,0 +1,9 @@
+{
+  "number": 41,
+  "trial": "make-doom-for-mips__ZgKh8yT",
+  "outputs": [
+    "/app/doomgeneric/doomgeneric/Makefile.select",
+    "/tmp/Makefile.clean",
+    "/tmp/custom_make_output_clean.txt"
+  ]
+}

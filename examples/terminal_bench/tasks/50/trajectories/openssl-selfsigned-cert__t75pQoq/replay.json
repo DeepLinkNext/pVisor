@@ -1,0 +1,109 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /app/ssl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl genrsa 2048 -out /app/ssl/server.key\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 600 /app/ssl/server.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl req -new -x509 -days 365 -key /app/ssl/server.key -out /app/ssl/server.crt -subj \"/O=DevOps Team/CN=dev-internal.company.local\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/ssl/server.key /app/ssl/server.crt > /app/ssl/server.pem\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl x509 -in /app/ssl/server.crt -noout -subject -dates -fingerprint -sha256 > /app/ssl/verification.txt\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_0_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/check_cert.py <<'EOF'\n#!/usr/bin/env python3\n\nimport subprocess\nimport sys\nimport os\nimport datetime\n\nCERT_PATH = '/app/ssl/server.crt'\nSERVER_NAME = 'dev-internal.company.local'\n\ndef main():\n    # Check if certificate exists\n    if not os.path.exists(CERT_PATH):\n        print(f'ERROR: Certificate not found at {CERT_PATH}', file=sys.stderr)\n        sys.exit(1)\n\n    # Verify that the certificate can be parsed\n    try:\n        subprocess.run(['openssl', 'x509', '-in', CERT_PATH, '-noout'], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    except subprocess.CalledProcessError as e:\n        print(f'ERROR: Unable to load certificate: {e.stderr.decode()}', file=sys.stderr)\n        sys.exit(1)\n\n    # Extract Common Name\n    try:\n        output = subprocess.check_output(['openssl', 'x509', '-in', CERT_PATH, '-noout', '-subject'])\n        subject = output.decode().strip()\n        # subject format: subject= /CN=dev-internal.company.local/O=DevOps Team\n        cn = None\n        for part in subject.split('/'):\n            if part.startswith('CN='):\n                cn = part[3:]\n                break\n        if cn is None:\n            print('ERROR: Common Name not found in certificate subject', file=sys.stderr)\n            sys.exit(1)\n    except subprocess.CalledProcessError:\n        print('ERROR: Failed to extract certificate subject', file=sys.stderr)\n        sys.exit(1)\n\n    # Extract expiration date\n    try:\n        output = subprocess.check_output(['openssl', 'x509', '-in', CERT_PATH, '-noout', '-enddate'])\n        enddate = output.decode().strip()\n        # enddate format: notAfter=Jun 15 12:00:00 2025 GMT\n        parts = enddate.split('=')[1].split()\n        date_str = ' '.join(parts[:4])  # e.g., 'Jun 15 12:00:00 2025'\n        # Parse to datetime\n        date_obj = datetime.datetime.strptime(date_str, '%b %d %H:%M:%S %Y')\n        expiration = date_obj.strftime('%Y-%m-%d')\n    except subprocess.CalledProcessError:\n        print('ERROR: Failed to extract certificate expiration date', file=sys.stderr)\n        sys.exit(1)\n\n    # Optionally verify server name matches\n    if cn != SERVER_NAME:\n        print(f'WARNING: Common Name ({cn}) does not match expected server name ({SERVER_NAME})')\n\n    print(f'Common Name: {cn}')\n    print(f'Expiration date: {expiration}')\n\n    print('Certificate verification successful')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /app/check_cert.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 /app/check_cert.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

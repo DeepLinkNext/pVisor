@@ -119,6 +119,12 @@ key batches with no completion check; these must not be counted as
 successful commands. In the example above, call 101 is the last recorded
 shell boundary, not the last input.
 
+For a reviewed shell trace ending with two consecutive completion turns,
+`--sync-commands --confirmed-shell` uses the recorded shell prompt on the
+last confirmation as the boundary for the preceding newline-terminated command.
+The confirmations send no input. The live shell still has to return a fresh
+prompt, and its actual exit status is recorded. This is opt-in for task #3.
+
 For a single noninteractive local probe, `--require-probe-exit` explicitly
 requires a fresh Bash prompt and exit status zero after the recorded wait.
 This is not inferred for upstream trajectories or interactive commands.

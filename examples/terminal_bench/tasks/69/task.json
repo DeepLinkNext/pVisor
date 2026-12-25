@@ -1,0 +1,7 @@
+{
+  "number": 69,
+  "trial": "dclm-redaction-counts",
+  "image_trial": "sanitize-git-repo__5y5iitm",
+  "probe_sha256": "bb1d10252368aea21bac381a28cea757d056410f84b04aabd985573b2925303e",
+  "outputs": ["/tmp/redactions.json"]
+}

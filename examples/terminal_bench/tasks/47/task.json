@@ -1,0 +1,11 @@
+{
+  "number": 47,
+  "trial": "mteb-leaderboard__qED7K5v",
+  "pull_timeout": 5400,
+  "replay_trials": [
+    "mteb-leaderboard__qED7K5v",
+    "mteb-leaderboard__hARieLx",
+    "mteb-leaderboard__uqR25gm"
+  ],
+  "outputs": ["/app/result.txt"]
+}

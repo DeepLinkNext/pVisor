@@ -1,0 +1,11 @@
+{
+  "number": 62,
+  "trial": "qemu-startup__oYA5zUn",
+  "replay_trials": [
+    "qemu-startup__oYA5zUn",
+    "qemu-startup__Sx57oPL",
+    "qemu-startup__hwA5gbH",
+    "qemu-startup__usEkgFr"
+  ],
+  "outputs": ["/app/check_login.sh", "/app/start_alpine.sh"]
+}

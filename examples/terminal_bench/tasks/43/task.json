@@ -1,0 +1,14 @@
+{
+  "number": 43,
+  "trial": "mcmc-sampling-stan__8j5tnHe",
+  "replay_trials": [
+    "mcmc-sampling-stan__8j5tnHe",
+    "mcmc-sampling-stan__3uJgoMm",
+    "mcmc-sampling-stan__Vcpmax3",
+    "mcmc-sampling-stan__ZsSVC66"
+  ],
+  "outputs": [
+    "/app/hierarchical_model.stan",
+    "/app/analysis.R"
+  ]
+}

@@ -56,6 +56,22 @@ def sync_turns(trajectory):
     return states
 
 
+def confirmed_shell(calls, trajectory):
+    """A final pair of completion calls sends no keys after the last command."""
+    final = trajectory["steps"][-1]
+    if (
+        len(calls) < 3
+        or calls[-3]["function_name"] != "bash_command"
+        or not calls[-3]["arguments"]["keystrokes"].endswith(("\n", "\r"))
+        or any(c["function_name"] != "mark_task_complete" for c in calls[-2:])
+        or calls[-1]["agent_turn"] != calls[-2]["agent_turn"] + 1
+        or final.get("step_id") != calls[-1]["step_id"]
+        or recorded_prompt(final) != "shell"
+    ):
+        raise ValueError("Expected a final command followed by confirmed shell completion")
+    return calls[-3]["tool_call_id"]
+
+
 class PromptMismatch(RuntimeError):
     def __init__(self, expected, terminal):
         super().__init__(f"Expected {expected} prompt, got {prompt_kind(terminal) or 'busy'}")
@@ -252,7 +268,14 @@ def main():
     parser.add_argument("--workdir")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--confirmed-shell",
+        action="store_true",
+        help="Use the final confirmation's recorded shell prompt for the last command",
+    )
     args = parser.parse_args()
+    if args.confirmed_shell and not args.sync_commands:
+        parser.error("--confirmed-shell requires --sync-commands")
     if args.require_probe_exit:
         args.sync_commands = True
     if args.sync_commands:
@@ -267,6 +290,8 @@ def main():
     ):
         raise ValueError("Unknown heredoc call")
     states = sync_turns(trajectory) if args.sync_prompts else {}
+    if args.confirmed_shell:
+        states[confirmed_shell(calls, trajectory)] = "shell"
     if args.require_probe_exit:
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
             raise ValueError("Expected a single shell probe")
@@ -300,6 +325,8 @@ def main():
 
     def shell(label):
         env = ["env", "PS1=pvisor-" + label + suffix]
+        if args.sync_commands:
+            env.append("__pvisor_line=0")
         if args.sync_commands or args.pace_heredoc:
             env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
         return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])

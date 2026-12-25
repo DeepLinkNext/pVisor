@@ -1,0 +1,17 @@
+{
+  "number": 38,
+  "trial": "kv-store-grpc__Tpw9xhj",
+  "replay_trials": [
+    "kv-store-grpc__Tpw9xhj",
+    "kv-store-grpc__aukYKZW",
+    "kv-store-grpc__pr9CayQ",
+    "kv-store-grpc__w3wuZkC"
+  ],
+  "solution_verifier_sha256": "115de2e964bbe689d07930527113422ef8a9e4be4eb958ad84594e3fcd2b1b0e",
+  "outputs": [
+    "/app/kv-store.proto",
+    "/app/server.py",
+    "/app/kv_store_pb2.py",
+    "/app/kv_store_pb2_grpc.py"
+  ]
+}

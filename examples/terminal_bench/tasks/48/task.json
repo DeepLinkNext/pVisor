@@ -1,0 +1,10 @@
+{
+  "number": 48,
+  "trial": "mteb-retrieve__Qfdfs58",
+  "pull_timeout": 5400,
+  "replay_trials": [
+    "mteb-retrieve__Qfdfs58",
+    "mteb-retrieve__MAYB7Z8"
+  ],
+  "outputs": ["/app/result.txt"]
+}

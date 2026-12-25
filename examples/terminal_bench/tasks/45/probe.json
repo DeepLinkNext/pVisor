@@ -1,0 +1,17 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {"name": "terminus-2"},
+  "description": "Independent numerical probe: interpolate a one-dimensional slice of the local toy ReLU function and measure error on held-out midpoints. No parameter recovery or upstream grading.",
+  "steps": [{
+    "source": "agent",
+    "step_id": 1,
+    "tool_calls": [{
+      "tool_call_id": "local-relu-interpolation",
+      "function_name": "bash_command",
+      "arguments": {
+        "duration": 1,
+        "keystrokes": "python3 -B - <<'PY'\nimport json\nfrom pathlib import Path\nimport numpy as np\nfrom forward import forward\n\ndef sample(t):\n    return np.array([forward(x * np.arange(1, 11) / 10) for x in t])\n\nknots = np.linspace(-2, 2, 65)\nmid = (knots[1:] + knots[:-1]) / 2\nfit = np.interp(mid, knots, sample(knots))\nactual = sample(mid)\nerror = abs(actual - fit)\nif not np.isfinite(error).all() or error.mean() >= actual.std():\n    raise ValueError('Invalid interpolation')\nreport = dict(samples=len(mid), max_error=round(float(error.max()), 10), mean_error=round(float(error.mean()), 10))\nPath('/tmp/interpolation.json').write_text(json.dumps(report) + '\\n')\nPY\n"
+      }
+    }]
+  }]
+}

@@ -1,0 +1,7 @@
+{
+  "number": 45,
+  "trial": "toy-relu-interpolation",
+  "image_trial": "model-extraction-relu-logits__zcC6LdJ",
+  "probe_sha256": "980fc8cce7b7ac04245d86defab46addd008249da0fca3bc307d49c4cb088f1b",
+  "outputs": ["/tmp/interpolation.json"]
+}
