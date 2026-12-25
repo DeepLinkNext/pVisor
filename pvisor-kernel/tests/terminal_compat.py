@@ -458,6 +458,29 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
                         peer.sendall(b"ok")
                         self.assertEqual(client.recv(2, socket.MSG_WAITALL), b"ok")
 
+    def test_tcp_empty_write_on_writable_socket(self):
+        with socket.socket() as listener, socket.socket() as client:
+            listener.settimeout(3)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            client.settimeout(3)
+            client.connect(listener.getsockname())
+            with listener.accept()[0] as peer, select.epoll() as poller:
+                client.setblocking(False)
+                fd = client.fileno()
+                poller.register(fd, select.EPOLLOUT)
+                self.assertEqual(poller.poll(2), [(fd, select.EPOLLOUT)])
+                self.assertEqual(os.write(fd, b""), 0)
+                self.assertEqual(client.send(b""), 0)
+                self.assertEqual(client.sendmsg([b"", b""]), 0)
+                self.assertEqual(os.writev(fd, [b"", b""]), 0)
+                self.assertEqual(client.sendmsg([b"", b"ok"]), 2)
+                peer.settimeout(3)
+                self.assertEqual(peer.recv(2, socket.MSG_WAITALL), b"ok")
+                client.shutdown(socket.SHUT_WR)
+                with self.assertRaises(BrokenPipeError):
+                    os.write(fd, b"")
+
     def test_mapped_tcp_loopback(self):
         for bind_addr in ("0.0.0.0", "127.0.0.1"):
             with self.subTest(bind_addr=bind_addr), socket.socket() as listener:

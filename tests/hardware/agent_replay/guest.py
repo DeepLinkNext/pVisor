@@ -1,6 +1,7 @@
 """Guest-only helper shipped as Python source to exec. Never import host code."""
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -23,7 +24,46 @@ def capture(stream):
     return dict(size=len(data), sha256=digest(data), data=base64.b64encode(data).decode())
 
 
+def become_subreaper():
+    # Each guest helper runs exactly one command. Adopt its orphaned descendants.
+    libc = ctypes.CDLL(None, use_errno=True)
+    pr_set_child_subreaper = 36
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def stop_command(proc):
+    deadline = time.monotonic() + 10
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=10)
+
+    # Nested timeout and browser processes can create new sessions or groups.
+    # Reap each generation before looking for newly adopted children.
+    while time.monotonic() < deadline:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0]:
+                continue
+        except ChildProcessError:
+            return
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+                if int(fields[1]) == os.getpid():
+                    os.kill(int(entry.name), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        time.sleep(0.01)
+    raise TimeoutError("command descendants are still running after cleanup")
+
+
 def execute(command, env):
+    become_subreaper()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         start = time.monotonic()
         proc = subprocess.Popen(
@@ -39,11 +79,7 @@ def execute(command, env):
             proc.wait(timeout=180)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=10)
+            stop_command(proc)
         return dict(
             command=digest(command.encode()),
             seconds=time.monotonic() - start,

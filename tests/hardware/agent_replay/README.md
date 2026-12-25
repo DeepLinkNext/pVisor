@@ -13,7 +13,7 @@ the host-only unit tests without Docker, KVM or a network connection.
 
 ```sh
 python3 -m tests.hardware.agent_replay
-python3 -m unittest tests.unit.test_agent_replay
+python3 -m unittest tests.unit.test_agent_replay tests.unit.test_agent_replay_cleanup
 ```
 
 For real execution use a disposable x86-64 Linux machine with KVM access,
@@ -49,7 +49,8 @@ To repeat a run across dates, pass `--image repository@sha256:…` using the
 image in `docker/row.json`. The default tag can change. For a local registry,
 also pass `--docker-image TAG` to reuse a matching Docker image already on
 the host. Both VM pulls must be able to reach that registry. The smoke image
-needs Python 3, Git, cp, /bin/sh and an empty /app or clean Git checkout.
+needs Python 3 with ctypes, Git, cp, /bin/sh and an empty /app or clean Git
+checkout. Command cleanup uses Linux child subreapers and a mounted /proc.
 
 ## What the comparison measures
 
@@ -59,8 +60,11 @@ needs Python 3, Git, cp, /bin/sh and an empty /app or clean Git checkout.
   command sequence, environment digest or unexpected WAL mode.
 - Every command gets a new /bin/sh in /app as root. Files and background
   processes persist within the instance. Explicit sleeps in commands remain.
-  The outer deadline is 180 seconds per command. A timed-out process group
-  is killed. An inner exit code 124 is distinct from a runner timeout.
+  The outer deadline is 180 seconds per command. The guest helper acts as a child
+  subreaper. On timeout it kills the command group and reaps descendants,
+  including separate sessions. Cleanup has a 10-second deadline. Background
+  jobs from earlier commands are left alone. An inner exit code 124 is distinct
+  from a runner timeout.
 - Save a unique receipt in the guest before returning it. A lost reply
   triggers reads of that receipt only. If recovery fails, the trace stops.
   Check the partial row and cleanup message before starting a new run.

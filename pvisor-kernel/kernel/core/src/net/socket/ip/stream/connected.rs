@@ -119,6 +119,8 @@ impl ConnectedStream {
 
         match result {
             Ok((sent_bytes, need_poll)) => Ok((sent_bytes.get(), need_poll)),
+            // A zero-length write needs no capacity, but must still observe socket errors.
+            Err(IoError::NoProgress) if reader.is_empty() => Ok((0, NeedIfacePoll::FALSE)),
             Err(IoError::NoProgress) => {
                 return_errno_with_message!(Errno::EAGAIN, "the send buffer is full")
             }

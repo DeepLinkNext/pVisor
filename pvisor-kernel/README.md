@@ -441,6 +441,8 @@ An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
 uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
 the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
 This does not enable mapped destinations outside loopback.
+A zero-length write to an open TCP stream returns zero even in nonblocking
+mode. Socket errors such as `EPIPE` after write shutdown still take precedence.
 TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
 After the listener closes, a new reusable bind can coexist with reusable
 accepted connections, including those in TIME_WAIT. Address reuse does not
