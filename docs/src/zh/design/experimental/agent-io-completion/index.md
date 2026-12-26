@@ -160,7 +160,7 @@ WB=0 的 close 仍通过 FLUSH 排空，因此收益重点是保持打开文件�
 
 ### 2.10 当前验证记录 {#validation}
 
-2026-10-17：完成现有 writeback、Gateway、OverlayNet、VM RAM gate 和 Execution 控制的静态核对，并实现 host 写缓存基础。当时 guest 通道、自动恢复与新性能实验尚未实现；M0 的后续进展见下文。完整 IOCP 的待执行语义检查至少包括阻塞写期间 offload 无 RAM 访问、最后句柄关闭后 unlink/syncfs、完成空洞、短写/ENOSPC、满队列同步退出，以及完成与人工暂停/取消竞争。
+完整 IOCP 仍需验证：阻塞写期间 offload 不访问 guest RAM，最后句柄关闭后的 `unlink`/`syncfs`，完成空洞，短写和 `ENOSPC`，满队列同步退出，以及完成与人工暂停或取消的竞争。
 
 host 缓存基础的 Linux 验证：`mise run test -- pvisor-vm -- --test-threads=8` 通过 486 项、跳过 8 项（含 25 项新增缓存/协议检查）；文件系统/API/快照子集 192 项通过。沙箱内未暴露 `/dev/kvm` 的硬件检查失败，访问实际 KVM 后完整套件通过。CLI 与 VM shim 消费者编译检查通过。真实 KVM 的既有 `guest_writeback_case` 在 host 缓存开启、guest WB=0 时通过正常全流程及故障流程：256 个文件与 32 MiB 连续写、关闭/读取/重命名/删除/卸载验证通过，文件大小限制造成实际 64 KiB 短写后，最终 guest 状态为 125。以上是正确性记录，不是吞吐或延迟提升的测量。
 

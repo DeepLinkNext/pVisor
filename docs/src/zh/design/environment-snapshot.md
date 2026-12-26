@@ -23,6 +23,9 @@ VM runtime 提供这个窗口，存储所有者在窗口内完成必要捕获，
 
 ## 存储与内部生命周期 {#storage-contract}
 
+[ADR 0006](https://github.com/DeepLinkNext/pVisor/blob/6cdc64957d0fb085a18443e74d96da085d3ee37f/docs/src/zh/design/decisions/0006-stage-snapshot.md)
+于 2026-10-04 采纳：捕获可写 stage，按身份固定每个不可变基底。仅凭路径或镜像标签不能确定不可变基底。
+
 封存对象仍包含兼容性绑定、CPU/设备状态和 RAM，以及实际 profile 捕获的文件系统。不可变基底和压缩内容可复用，恢复写入保持私有；普通新启动不会自动共享 guest 匿名 RAM。
 
 SDK `SnapshotStore` 保留对象校验、引用与 GC；`open_for_restore`/`ram_reader` 提供带租约的按需读。`open_owned_stage_for_restore` 与 `materialize_owned_stage` 提供已由本地发布校验的 stage 复制，仍要求兼容性、基底 pin、拓扑检查与发布对象租约；不适用于有外部写者的 payload。完整审计继续使用 `open`/`open_for_restore`。

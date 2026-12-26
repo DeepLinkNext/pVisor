@@ -290,7 +290,7 @@ The canonical Chinese documentation uses these sections:
 - `benchmarks/`: reproducible measurements and dated comparisons.
 - `security/`: what is protected, what is not, and how to report issues.
 - `reference/`: CLI, configuration, schemas and platform support matrices.
-- `design/`: implementation ownership, mechanisms, ADRs and research directions.
+- `design/`: implementation ownership, mechanisms and research directions. Keep review discussions in the relevant issue or PR.
 - `lab-notes/`: dated engineering experiment logs and historical evidence; conclusions are governed by `benchmarks/` and `design/`, not by these notes.
 - `community/`: contributing, development, testing, release, roadmap and policies.
 
@@ -609,24 +609,6 @@ make maintainer decisions.
 - Roll out with a separate V1 prefix and retain old pools while pinned readers
   need them. Treat rollout as incomplete until all results and rollback evidence
   are recorded; passing local tests alone are not release approval.
-
-### Unadopted documentation proposals
-
-The following ideas are retained for engineering evaluation only. They are not
-publication requirements, adopted study protocols, existing issue automation,
-or evidence of completed research:
-
-- Supervision-cost research: consider a fixed-task user study with at least ten
-  participants and a preregistered protocol; a smaller internal pilot could
-  first assess feasibility. Study design and adoption remain open decisions.
-- Comparison corrections: consider a dedicated correction issue template and
-  an entry point from comparison articles; no template or workflow is claimed
-  to exist by retaining this proposal.
-- TODO tracking: consider one GitHub issue per outstanding documentation page,
-  a `docs-todo` label, page links to its owner/issue, a build-generated TODO list,
-  and coordinated page completion/issue closure. This does not adopt the old
-  proposal's navigation or search policy, and removing a TODO marker alone
-  does not establish completion.
 
 ### Verified reference and example coverage
 

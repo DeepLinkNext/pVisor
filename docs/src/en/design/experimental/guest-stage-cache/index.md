@@ -533,19 +533,6 @@ Metadata/open zero-request acceptance applies to the declared steady window, cou
 
 Report stages as semantic correctness, fewer requests, improved target workloads, then complete-task/resource net benefit. Earlier gates cannot replace later ones; metadata/open improvement alone does not solve writeback regression.
 
-#### 2.9.6 Review and handoff
-
-Each stage submits small independently reviewable changes with:
-
-1. Supported profiles, admission evidence, operation/error contracts and exclusions.
-2. Identity/versions, linearization, message limits, ownership and recovery.
-3. Owning crates/APIs, kernel patches/configuration, formats and compatibility.
-4. Correctness passes/failures/skips, real platforms and uncovered scope.
-5. Frozen sources/artifacts/inputs, reproducible commands, raw evidence and statistics.
-6. Cold/warm lifecycle performance, budgets, maintenance cost and continuation/retirement advice.
-
-The first handoff is M0 contracts plus the restricted M1 read-only loop. Select later routes using retention/import/update evidence. EROFS remains an independent lower comparison rather than automatically expanding into a full writable-filesystem rewrite.
-
 ### 2.10 Implementation and maintenance rules {#maintenance}
 
 1. Distinguish existing implementation, proposed protocol, restricted prototype and accepted capability. Message fields/names remain semantic drafts before review.

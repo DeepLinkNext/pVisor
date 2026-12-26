@@ -157,11 +157,10 @@ nav = [
       { "Daemon storage, recovery and reclamation" = "design/daemon/storage.md" },
       { "Daemon operations" = "design/daemon/operations.md" },
     ] },
-    { "Interfaces, extensions and decisions" = [
+    { "Interfaces and extensions" = [
       { "pVisor command model" = "design/cli.md" },
       { "Gateway implementation" = "design/gateway.md" },
       { "Replay design" = "design/replay.md" },
-      { "Architecture decision records (ADR)" = "design/decisions/index.md" },
     ] },
     { "Records, versions and failure semantics" = [
       { "Operation and Event" = "design/operations-events.md" },

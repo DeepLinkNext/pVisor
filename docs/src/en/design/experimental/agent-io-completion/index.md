@@ -163,7 +163,7 @@ Quick experiments retain five fresh environments, three internal rounds per task
 
 ### 2.10 Current validation record {#validation}
 
-2026-10-17: static review of existing writeback, Gateway, OverlayNet, VM RAM gates and Execution control is complete, and the host write-buffer foundation is implemented. At that point guest transport, automatic restoration and new performance experiments remained unimplemented; subsequent M0 progress appears below. Pending complete-IOCP checks include offload without RAM access during blocked writes, unlink/syncfs after last-handle close, completion holes, short writes/ENOSPC, synchronization/exit with full queues, and completion racing with manual pause/cancellation.
+Full IOCP acceptance still requires checking that blocked writes allow offload without guest RAM access, `unlink`/`syncfs` after last-handle close, completion holes, short writes and `ENOSPC`, synchronization and exit with full queues, and completion racing with manual pause or cancellation.
 
 Linux foundation validation: mise run test -- pvisor-vm -- --test-threads=8 passed 486 tests and skipped 8, including 25 new cache/protocol checks; the filesystem/API/snapshot subset passed 192. Hardware checks failed where the sandbox hid /dev/kvm; the complete suite passed with access to actual KVM. CLI and VM shim consumer compilation checks passed. The existing guest_writeback_case on real KVM passed normal and fault modes with host buffering enabled and guest WB=0: 256 files and a continuous 32 MiB write, close/read/rename/delete/unmount checks passed; after a file-size limit caused an actual 64 KiB short write, final guest status was 125. These are correctness results, not throughput or latency improvement measurements.
 

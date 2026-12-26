@@ -23,6 +23,10 @@ Network peers do not rewind with a local snapshot, so the current native Session
 
 ## Storage and internal lifecycle {#storage-contract}
 
+[ADR 0006](https://github.com/DeepLinkNext/pVisor/blob/6cdc64957d0fb085a18443e74d96da085d3ee37f/docs/src/en/design/decisions/0006-stage-snapshot.md)
+was accepted on 2026-10-04: capture the writable stage and pin each immutable
+base by identity. A path or image tag alone cannot identify an immutable base.
+
 Sealed objects retain compatibility bindings, CPU/device state and RAM, plus filesystems actually captured by their profile. Immutable bases and compressed content support reuse while restored writes remain private. Ordinary boot does not automatically share guest anonymous RAM.
 
 The `SnapshotStore` SDK retains validation, references and GC. `open_for_restore`/`ram_reader` provide leased demand reads. `open_owned_stage_for_restore` and `materialize_owned_stage` copy stages authenticated by local publication, retaining compatibility, base pins, topology checks and publication leases; externally modified payloads are unsupported. Full audits continue through `open`/`open_for_restore`.

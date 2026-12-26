@@ -157,11 +157,10 @@ nav = [
       { "Daemon 存储、恢复与回收" = "design/daemon/storage.md" },
       { "Daemon 运维" = "design/daemon/operations.md" },
     ] },
-    { "接口、扩展与设计决策" = [
+    { "接口与扩展" = [
       { "pVisor 命令模型" = "design/cli.md" },
       { "Gateway 实现" = "design/gateway.md" },
       { "回放设计" = "design/replay.md" },
-      { "设计决策记录（ADR）" = "design/decisions/index.md" },
     ] },
     { "记录、版本与失败语义" = [
       { "Operation 与 Event" = "design/operations-events.md" },
