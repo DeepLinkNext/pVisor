@@ -12,6 +12,12 @@ can coalesce. A cache refill takes up to its target count from the smallest usab
 leaving larger runs intact when smaller ones are available. A refill alone does not trigger this recovery: on refill
 failure, the allocator retries the caller's actual request.
 
+When enough memory is available, the allocator sets aside one aligned
+run of up to 1/64 of free memory, capped at 64 MiB on 4 KiB pages.
+Any request can use it after the ordinary pools are exhausted. A batched
+release can span both pools. The allocator splits it at the reserve
+boundaries before caching so only ordinary frames enter per-CPU caches.
+
 Pool balancing skips byte targets smaller than one page. If a requested
 block is unavailable, balancing tries progressively smaller orders down to
 pairs of pages without recursive calls. A one-page target still moves one page.
@@ -19,8 +25,9 @@ pairs of pages without recursive calls. A one-page target still moves one page.
 When the free-page reporter enables the root WAL backlog, freed buddies
 also supply best-effort 256 KiB hints. Only a successful removal under
 the owning pool locks transfers ownership. The sole reporting worker
-releases the report queue lock before touching pools. It checks individual
-local pools and then the global pool for intact blocks.
+releases the report queue lock before touching pools. It checks the reserve
+for addresses inside it. For other addresses it checks individual local
+pools and then the global pool for intact blocks.
 
 Local merges of 16 to 128 KiB also supply hints. If no single pool
 holds the block on SMP, the worker tries two local locks in CPU order

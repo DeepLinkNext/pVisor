@@ -5,7 +5,7 @@ use aster_fuse::{
     ops::read_index::ReaddirplusOperation,
 };
 use aster_virtio::device::filesystem::device::AttrVersion;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use io_util::batch::IoBatch;
 use ostd::mm::io::util::HasVmReaderWriter;
@@ -37,7 +37,12 @@ use crate::{
         Gid, Uid, UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
     },
     security::lsm::hooks as lsm_hooks,
-    time::clocks::RealTimeCoarseClock,
+    thread::work_queue::{self, WorkPriority},
+    time::{
+        Timer,
+        clocks::{MonotonicClock, RealTimeCoarseClock},
+        timer::Timeout,
+    },
     vm::page_cache::{LockedCachePage, PageCache, PageCacheBackend, PageRun, Vmo},
 };
 
@@ -85,6 +90,7 @@ pub(super) struct WalStage {
     readdir_hint: Option<ReaddirHint>,
     copy_up_temps: BTreeSet<u64>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
+    mapped: BTreeSet<u64>,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
@@ -145,10 +151,13 @@ pub(super) struct Directory {
 pub(super) type IdlePages = Arc<WalCache>;
 pub(super) struct WalCache {
     queue: Mutex<CleanPages>,
+    trim_timer: Arc<Timer>,
+    trimming: AtomicBool,
     read_ahead: Mutex<ReadAhead>,
     scratch: Mutex<Vec<u8>>,
     base_pages: usize,
     max_pages: usize,
+    active_pages: usize,
     reserve_pages: usize,
     pub(super) journal: Arc<Journal>,
 }
@@ -245,18 +254,46 @@ impl ReadAhead {
 }
 
 impl WalCache {
-    pub(super) fn reclaim_for_fault(&self) {
-        if let Some(mut idle) = self.queue.try_lock() {
-            BaselineReader::trim_to(&mut idle, 0, 32);
+    // Many VMAs can disappear together on process exit. Delay a single pass
+    // so page-table teardown can finish before we test frame references.
+    fn schedule_trim(&self) {
+        let mut timer = self.trim_timer.lock();
+        if timer.expired_time().is_zero() {
+            timer.set_timeout(Timeout::After(Duration::from_millis(250)));
         }
     }
 
-    fn page_target(&self, tracked: usize) -> usize {
+    fn trim_unmapped(&self) {
+        if self.trimming.swap(true, Ordering::Acquire) {
+            self.schedule_trim();
+            return;
+        }
+        // Visit at most one queue length. Release the queue between batches
+        // so a fault never has to wait for a whole working set to drain.
+        let mut remaining = self.queue.lock().pages.len();
+        while remaining != 0 {
+            let mut idle = self.queue.lock();
+            if idle.pages.len() <= self.max_pages {
+                break;
+            }
+            let batch = remaining.min(128);
+            BaselineReader::trim_to(&mut idle, self.max_pages, batch, true);
+            remaining -= batch;
+        }
+        self.trimming.store(false, Ordering::Release);
+    }
+
+    pub(super) fn reclaim_for_fault(&self) {
+        if let Some(mut idle) = self.queue.try_lock() {
+            BaselineReader::trim_to(&mut idle, 0, 32, false);
+        }
+    }
+
+    fn page_target(&self, tracked: usize, free: usize) -> usize {
         if tracked <= self.base_pages {
             return self.base_pages;
         }
         // Return only the deficit below the reserve, not the entire working set.
-        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
         tracked
             .saturating_sub(self.reserve_pages.saturating_sub(free))
             .clamp(self.base_pages, self.max_pages)
@@ -274,7 +311,7 @@ impl Drop for PageWriteGuard<'_> {
 pub(super) struct BaselineReader {
     edits: Mutex<Extents>,
     weak_self: Weak<Self>,
-    writing: core::sync::atomic::AtomicBool,
+    writing: AtomicBool,
     inode: Weak<VirtioFsInode>,
     end: AtomicUsize,
     handles: OpenHandles,
@@ -479,11 +516,19 @@ impl BaselineReader {
     }
 
     fn trim(cache: &WalCache, idle: &mut CleanPages, count: usize) {
-        let target = cache.page_target(idle.pages.len());
-        Self::trim_to(idle, target, 16 + count);
+        if idle.pages.len() <= cache.base_pages {
+            return;
+        }
+        let free = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
+        let target = cache.page_target(idle.pages.len(), free);
+        // Avoid repeatedly scanning a hot set of mapped pages on every fault.
+        // Below the reserve, reclaim mapped pages with the normal scan budget.
+        let protect = free > cache.reserve_pages && idle.pages.len() <= cache.active_pages;
+        let limit = count + if protect { 1 } else { 16 };
+        Self::trim_to(idle, target, limit, protect);
     }
 
-    fn trim_to(idle: &mut CleanPages, target: usize, limit: usize) {
+    fn trim_to(idle: &mut CleanPages, target: usize, limit: usize, protect: bool) {
         let attempts = idle.pages.len().min(limit);
         for _ in 0..attempts {
             if idle.pages.len() <= target {
@@ -496,7 +541,7 @@ impl BaselineReader {
                         .cache
                         .get()
                         .and_then(Weak::upgrade)
-                        .is_some_and(|v| !v.reclaim_clean_page(idx)))
+                        .is_some_and(|v| !v.try_reclaim_clean_page(idx, protect)))
             {
                 idle.remember(idx, Arc::downgrade(&owner));
             }
@@ -505,6 +550,10 @@ impl BaselineReader {
 }
 
 impl PageCacheBackend for BaselineReader {
+    fn mapping_dropped(&self) {
+        self.idle.schedule_trim();
+    }
+
     fn read_page_async(&self, idx: usize, page: LockedCachePage, _: &mut IoBatch) -> Result<()> {
         self.fill(idx, core::slice::from_ref(&page))
     }
@@ -538,7 +587,7 @@ impl WalPages {
         let reader = Arc::new_cyclic(|weak| BaselineReader {
             edits: Mutex::new(Extents::default()),
             weak_self: weak.clone(),
-            writing: core::sync::atomic::AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             inode,
             end: AtomicUsize::new(size),
             handles: OpenHandles::new(),
@@ -562,6 +611,49 @@ impl WalPages {
 
     pub(super) fn vmo(&self) -> Arc<Vmo> {
         self.cache.as_vmo().clone()
+    }
+
+    // Caller holds the same per-file mutex as write and truncate. Append
+    // frozen bytes directly: writing back through write_chunk would relock them.
+    pub(super) fn flush_mapped(
+        &self,
+        stage: &Mutex<WalStage>,
+        ino: u64,
+        object: u64,
+    ) -> Result<()> {
+        let size = stage.lock().metadata(ino)?.size;
+        self.cache.flush_mapped(0..size, |batch| {
+            for run in batch.chunk_by_mut(|a, b| a.0 + 1 == b.0) {
+                for pages in run.chunks_mut(CHUNK_BYTES / PAGE_SIZE) {
+                    let offset = pages[0].0 * PAGE_SIZE;
+                    let len = (size - offset).min(pages.len() * PAGE_SIZE);
+                    let mut reservation = self.baseline.idle.journal.reserve_write(len)?;
+                    let data = &mut reservation.payload;
+                    data.try_reserve_exact(len.saturating_sub(data.len()))
+                        .map_err(|_| Error::new(Errno::ENOMEM))?;
+                    data.resize(len, 0);
+                    for ((_, page), dst) in pages.iter().zip(data.chunks_mut(PAGE_SIZE)) {
+                        page.reader().read(&mut VmWriter::from(dst));
+                    }
+                    WalStage::publish_write(
+                        stage,
+                        (ino, object),
+                        &self.baseline,
+                        offset..offset + len,
+                        size,
+                        &mut reservation,
+                        |_| {
+                            for (_, page) in pages.iter_mut() {
+                                page.finish_writeback();
+                            }
+                        },
+                    )?;
+                    self.baseline
+                        .remember_clean(offset / PAGE_SIZE, pages.len());
+                }
+            }
+            Ok(())
+        })
     }
 
     /// A page is data if covered by the retained baseline or any live write.
@@ -694,12 +786,30 @@ impl WalStage {
             readdir_hint: None,
             copy_up_temps: BTreeSet::new(),
             objects,
-            idle_pages: Arc::new(WalCache {
+            mapped: BTreeSet::new(),
+            idle_pages: Arc::new_cyclic(|weak: &Weak<WalCache>| WalCache {
+                trimming: AtomicBool::new(false),
+                trim_timer: {
+                    let weak = weak.clone();
+                    MonotonicClock::timer_manager().create_timer(move |guard| {
+                        drop(guard);
+                        let weak = weak.clone();
+                        work_queue::submit_work_func(
+                            move || {
+                                if let Some(cache) = weak.upgrade() {
+                                    cache.trim_unmapped();
+                                }
+                            },
+                            WorkPriority::Normal,
+                        );
+                    })
+                },
                 queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
                 scratch: Mutex::new(Vec::new()),
                 base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
                 max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                active_pages: ram / 4 / PAGE_SIZE,
                 reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),
@@ -861,6 +971,35 @@ impl WalStage {
 
     pub(super) fn can_write_baseline(&self, ino: u64) -> bool {
         self.baseline_objects.contains_key(&ino)
+    }
+
+    pub(super) fn track_mapping(&mut self, object: u64) {
+        if self.objects.contains_key(&object) {
+            self.mapped.insert(object);
+        }
+    }
+
+    pub(super) fn flush_mappings(stage: &Mutex<Self>) -> Result<()> {
+        // Do not acquire file locks under the stage lock. A mapping may have
+        // closed long before sync, leaving dirty data in the inode cache.
+        let mut next = 0;
+        loop {
+            let (object, inode) = {
+                let state = stage.lock();
+                let Some(&id) = state.mapped.range(next..).next() else {
+                    return Ok(());
+                };
+                (id, state.objects[&id].clone())
+            };
+            let pages = if let Some(local) = inode.downcast_ref::<WalInode>() {
+                local.pages()?
+            } else {
+                let lower = inode.downcast_ref::<VirtioFsInode>().ok_or(Errno::EIO)?;
+                stage.lock().baseline_pages(lower)?.1
+            };
+            pages.lock().flush_mapped(stage, inode.ino(), object)?;
+            next = object + 1;
+        }
     }
 
     fn baseline_object(&self, ino: u64) -> Result<u64> {
@@ -1135,21 +1274,48 @@ impl WalStage {
         let touched = offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
         let lease = pages.baseline.write_guard();
         let apply = pages.cache.prepare_file_write(offset..end, old_len, true)?;
-        {
-            // Preparation can fault or fetch old bytes. Recheck the link count
-            // at commit because unlink can run during that I/O.
-            let mut edits = pages.baseline.edits.lock();
-            let mut stage = stage.lock();
-            let named = stage.metadata(ino)?.nr_hard_links != 0;
-            let payload = stage.commit_write(named.then_some(object), offset, reservation)?;
-            edits.replace(offset..end, payload);
-            stage.update_size(ino, old_len.max(end), edits.allocated_pages());
-        }
-        apply(&reservation.payload);
+        Self::publish_write(
+            stage,
+            (ino, object),
+            &pages.baseline,
+            offset..end,
+            old_len,
+            reservation,
+            apply,
+        )?;
         drop(lease);
         pages.baseline.remember_clean(touched.start, touched.len());
         reader.skip(copied);
         Ok(copied)
+    }
+
+    // Both mapped stores and ordinary writes must publish the same extent
+    // before their new cache state can be observed.
+    fn publish_write(
+        stage: &Mutex<Self>,
+        (ino, object): (u64, u64),
+        baseline: &BaselineReader,
+        range: core::ops::Range<usize>,
+        old_len: usize,
+        reservation: &mut WriteReservation<'_>,
+        apply: impl FnOnce(&[u8]),
+    ) -> Result<()> {
+        let (offset, end) = (range.start, range.end);
+        {
+            // Preparation can fault or fetch old bytes. Recheck the link count
+            // at commit because unlink can run during that I/O.
+            let mut edits = baseline.edits.lock();
+            let mut stage = stage.lock();
+            let named = stage.metadata(ino)?.nr_hard_links != 0;
+            let payload = stage.commit_write(named.then_some(object), offset, reservation)?;
+            stage
+                .idle_pages
+                .journal
+                .replace_extent(&mut edits, offset..end, payload);
+            stage.update_size(ino, old_len.max(end), edits.allocated_pages());
+        }
+        apply(&reservation.payload);
+        Ok(())
     }
 
     fn commit_write(
@@ -1176,7 +1342,10 @@ impl WalStage {
             ),
             None => (Operation::PrivateData { data }, PRIVATE_DATA_PAYLOAD_OFFSET),
         };
-        let payload = self.idle_pages.journal.pin(payload_offset, copied);
+        let payload = self
+            .idle_pages
+            .journal
+            .pin(payload_offset, copied, object, offset as u64);
         self.commit_with_reservation(op, Some(reservation))?;
         reservation.payload = self.writer.recycle_stream_payload();
         Ok(payload)
@@ -1206,7 +1375,9 @@ impl WalStage {
         let _lease = pages.baseline.write_guard();
         if size < old_len {
             pages.baseline.end.fetch_min(size, Ordering::AcqRel);
-            pages.baseline.edits.lock().truncate(size);
+            self.idle_pages
+                .journal
+                .truncate_extents(&mut pages.baseline.edits.lock(), size);
             pages.cache.clear_resident_tail(size);
         }
         pages.cache.resize_from_backing(size, old_len).unwrap();
@@ -1777,6 +1948,7 @@ impl WalStage {
                     },
                 );
                 self.objects.remove(&object);
+                self.mapped.remove(&object);
             }
         }
         Ok(outcome)

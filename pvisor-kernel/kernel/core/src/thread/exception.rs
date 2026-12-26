@@ -25,7 +25,7 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
         let vmar = user_space.vmar();
         match handle_user_page_fault(vmar, &page_fault_info) {
             Ok(()) => return,
-            Err(e) if e.error() == Errno::ENXIO => {
+            Err(e) if matches!(e.error(), Errno::ENXIO | Errno::ENOSPC) => {
                 ctx.posix_thread.enqueue_signal(Box::new(FaultSignal::new(
                     SIGBUS,
                     BUS_ADRERR,

@@ -99,14 +99,12 @@ pub(super) fn sys_socket(
     };
 
     let fd = {
-        let file_table = ctx.thread_local.borrow_file_table();
-        let mut file_table_locked = file_table.unwrap().write();
         let fd_flags = if sock_flags.contains(SockFlags::SOCK_CLOEXEC) {
             FdFlags::CLOEXEC
         } else {
             FdFlags::empty()
         };
-        file_table_locked.insert(file_like, fd_flags)
+        ctx.install_fd(file_like, fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

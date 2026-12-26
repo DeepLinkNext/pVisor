@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// FIXME: The resource limits should be respected by the corresponding subsystems of the kernel.
 
 use core::{
     array,
@@ -10,13 +9,91 @@ use super::process_vm::INIT_STACK_SIZE;
 use crate::{
     prelude::*,
     process::{
-        UserNamespace,
+        Uid, UserNamespace,
         credentials::capabilities::CapSet,
-        posix_thread::AsPosixThread,
+        posix_thread::{AsPosixThread, PosixThread},
         signal::{constants::SIGXFSZ, signals::kernel::KernelSignal},
     },
     security::lsm::hooks as lsm_hooks,
 };
+
+// Count real UIDs, including pending clones and unreaped leaders. UID 0 is exempt.
+static UID_TASKS: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+#[must_use]
+pub(super) struct TaskCharge(Option<Uid>);
+
+impl TaskCharge {
+    pub(super) fn reserve(ctx: &Context) -> Result<Self> {
+        let uid = ctx.posix_thread.credentials().ruid();
+        if uid.is_root() {
+            return Ok(Self(None));
+        }
+        let privileged = [CapSet::SYS_ADMIN, CapSet::SYS_RESOURCE]
+            .into_iter()
+            .any(|cap| {
+                lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                    UserNamespace::get_init_singleton(),
+                    ctx.posix_thread,
+                    cap,
+                ))
+                .is_ok()
+            });
+        let limit = ctx
+            .process
+            .resource_limits()
+            .get_rlimit(ResourceType::RLIMIT_NPROC);
+        let mut counts = UID_TASKS.lock();
+        if !privileged
+            && counts.get(&u32::from(uid)).copied().unwrap_or(0) as u64 >= limit.get_cur()
+        {
+            return_errno!(Errno::EAGAIN);
+        }
+        *counts.entry(uid.into()).or_default() += 1;
+        Ok(Self(Some(uid)))
+    }
+
+    pub(super) fn publish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TaskCharge {
+    fn drop(&mut self) {
+        if let Some(uid) = self.0 {
+            uncharge(&mut UID_TASKS.lock(), uid);
+        }
+    }
+}
+
+pub(super) fn release_task(thread: &PosixThread) {
+    let uid = thread.credentials().ruid();
+    if !uid.is_root() {
+        uncharge(&mut UID_TASKS.lock(), uid);
+    }
+}
+
+fn uncharge(counts: &mut BTreeMap<u32, usize>, uid: Uid) {
+    let id = u32::from(uid);
+    let count = counts.get_mut(&id).unwrap();
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(&id);
+    }
+}
+
+pub(super) fn transfer_task(old: Uid, new: Uid) {
+    if old == new {
+        return;
+    }
+    let mut counts = UID_TASKS.lock();
+    if !old.is_root() {
+        uncharge(&mut counts, old);
+    }
+    if !new.is_root() {
+        *counts.entry(new.into()).or_default() += 1;
+    }
+}
 
 /// A write crossing the soft limit is short. Only an operation starting
 /// at or beyond it fails and signals the calling thread.

@@ -15,6 +15,7 @@ class ReplayTests(unittest.TestCase):
     def test_task_inventory_and_entrypoints(self):
         inventory = run.inventory()
         numbers = set()
+        names = set()
         for path in run.TASKS.glob("*/task.json"):
             task = path.parent
             with self.subTest(task=task.name):
@@ -24,6 +25,22 @@ class ReplayTests(unittest.TestCase):
                 self.assertNotIn(config["number"], numbers)
                 numbers.add(config["number"])
                 self.assertIn(config.get("image_trial", config["trial"]), inventory)
+                name = config["trial"].partition("__")[0]
+                self.assertNotIn(name, names)
+                names.add(name)
+                self.assertEqual((task / "probe.json").is_file(), "image_trial" in config)
+                if "image_trial" in config:
+                    self.assertEqual(run.sha(task / "probe.json"), config["probe_sha256"])
+                trials = run.trials(task)
+                if trials:
+                    self.assertTrue(config["outputs"])
+                    directory = task / "trajectories"
+                    self.assertTrue((directory / "task.md").read_text().strip())
+                    manifest = json.loads((directory / "manifest.json").read_text())
+                    self.assertEqual(list(manifest), trials)
+                    self.assertEqual(
+                        {p.parent.name for p in directory.glob("*/replay.json")}, set(trials)
+                    )
                 for mode in ("run", "prepare", *run.BACKENDS):
                     self.assertEqual(
                         (task / (mode + ".sh")).resolve(strict=True), run.TASKS / "run.sh"
@@ -31,10 +48,9 @@ class ReplayTests(unittest.TestCase):
                 with patch.object(
                     run.subprocess, "run", side_effect=AssertionError("unexpected download")
                 ):
-                    for trial in run.trials(task):
+                    for trial in trials:
                         run.inputs(task, trial=trial)
-        self.assertTrue({1, 13, 79}.issubset(numbers))
-        self.assertGreaterEqual(len(numbers), 44)
+        self.assertTrue(set(range(1, 80)).issubset(numbers))
 
     def test_preparation_failure_preserves_stage_and_timeout(self):
         for exit_code, reason in ((124, "timeout"), (137, "signal"), (1, "failed")):
@@ -61,6 +77,30 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(stage["outcome"], reason)
                 self.assertGreaterEqual(stage["seconds"], 0)
 
+    def test_large_image_build_budget_does_not_extend_run_steps(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(run, "command", side_effect=[0, 124]) as command,
+        ):
+            path = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "build timeout"):
+                run.prepare(
+                    path,
+                    dict(image="example", memory="2GiB"),
+                    path,
+                    path,
+                    "tag",
+                    "cli",
+                    False,
+                    build_timeout=2700,
+                )
+            args, _, limit = command.call_args.args
+            self.assertEqual(limit, 2700)
+            self.assertEqual(args[args.index("--timeout") + 1], "600")
+            stages = json.loads((path / "stages.json").read_text())
+            self.assertEqual(stages["pull"]["limit"], 900)
+            self.assertEqual(stages["build"]["limit"], 2700)
+
     def test_excluded_task_cannot_launch(self):
         task = run.TASKS / "26"
         self.assertEqual(run.trials(task), [])
@@ -70,6 +110,41 @@ class ReplayTests(unittest.TestCase):
     def test_numbered_task_rejects_another_tasks_trial(self):
         with self.assertRaisesRegex(ValueError, "trial does not belong"):
             run.inputs(run.TASKS / "7", trial=run.trials(run.TASKS / "1")[0])
+
+    def test_selected_trials_cannot_expand_to_omitted_inputs(self):
+        source = run.TASKS / "3"
+        first, second, omitted, *_ = run.trials(source)
+        config = json.loads((source / "task.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Path(tmp) / source.name
+            task.mkdir()
+            run.save(task / "task.json", dict(config, replay_trials=[first, second]))
+            self.assertEqual(run.trials(task), [first, second])
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                run.inputs(task, trial=omitted)
+            pinned = run.inventory()
+            invalid_lists = [
+                [],
+                None,
+                first,
+                [second, first],
+                [first, first],
+                [first, "unknown"],
+                [first, run.GRADED_TRIAL],
+            ]
+            for invalid in invalid_lists:
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "replay_trials"),
+                ):
+                    run.selected_trials(dict(config, replay_trials=invalid), pinned)
+            with self.assertRaisesRegex(ValueError, "probe"):
+                run.selected_trials(
+                    dict(config, trial="local", image_trial=first, replay_trials=[first]), pinned
+                )
+            for name in ("../outside", "..", first):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "probe"):
+                    run.selected_trials(dict(config, trial=name, image_trial=first), pinned)
 
     def test_local_input_is_never_silently_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +220,24 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(staged["test_outputs.py"], solution["solution_verifier_sha256"])
             self.assertEqual(set(staged), {"solution.sh", "test_outputs.py"})
 
+    def test_qemu_rebuild_preserves_cohort_provenance_and_resources(self):
+        pinned = run.inventory()
+        for number in ("61", "62"):
+            task = run.TASKS / number
+            with self.subTest(number=number):
+                config, spec, _ = run.inputs(task)
+                original = pinned[config.get("image_trial", config["trial"])]
+                self.assertEqual(spec["cohort_image"], original["image"])
+                self.assertRegex(spec["image"], r"^docker.io/library/debian@sha256:[a-f0-9]{64}$")
+                for key in ("cpus", "memory"):
+                    self.assertEqual(spec[key], original[key])
+                recipe = run.image_recipe(task, spec, solution=False)
+                self.assertTrue(recipe.startswith(f"FROM {spec['image']}\n"))
+                self.assertIn("sha256sum -c -", recipe)
+                self.assertEqual("vmlinuz-lts" in recipe, number == "61")
+        _, spec, _ = run.inputs(run.TASKS / "13")
+        self.assertNotIn("cohort_image", spec)
+
     def test_cancellation_verifier_uses_the_recorded_candidate(self):
         task = run.TASKS / "2"
         config, _, calls = run.inputs(task)
@@ -207,6 +300,7 @@ class ReplayTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, PVISOR_BIN=sys.executable),
                 patch.object(sys, "argv", ["run.py", str(task), "all", "--solution"]),
+                patch.object(run, "trials", return_value=["fixture"]),
                 patch.object(run, "inputs", return_value=(config, spec, [])),
                 patch.object(run.shutil, "disk_usage", return_value=SimpleNamespace(free=2**35)),
                 patch.object(run, "prepare", return_value="manifest"),
@@ -372,6 +466,7 @@ class ReplayTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, PVISOR_BIN=sys.executable, TB_ROUND=""),
                 patch.object(sys, "argv", ["run.py", str(task), "all", "--compare-sync-commands"]),
+                patch.object(run, "trials", return_value=["fixture"]),
                 patch.object(run, "inputs", return_value=(config, spec, calls)),
                 patch.object(run.shutil, "disk_usage", return_value=SimpleNamespace(free=2**35)),
                 patch.object(run, "prepare", return_value="manifest") as prepare,

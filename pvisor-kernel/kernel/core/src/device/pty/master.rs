@@ -11,7 +11,7 @@ use crate::{
         devpts::Ptmx,
         file::{
             CreationFlags, InodeMode, OpenArgs, PerOpenFileOps, SettableStatusFlags, StatusFlags,
-            file_table::FdFlags,
+            file_table::{FdFlags, FdReservation, FileTableEntry},
         },
         vfs::{inode::FileOps, path::Path},
     },
@@ -190,19 +190,19 @@ impl PerOpenFileOps for PtyMaster {
                     FdFlags::empty()
                 };
 
+                let reserved = {
+                    let task = Task::current().unwrap();
+                    let table = task.as_thread_local().unwrap().borrow_file_table();
+                    FdReservation::new(table.unwrap(), current!().nofile_limit())?
+                };
                 let slave = {
                     let devpts_root = Path::new_root(path.mount_node().clone());
                     let slave_path = devpts_root.lookup_child(&self.slave.index().to_string())?;
                     Arc::new(slave_path.open(open_args)?)
                 };
 
-                let fd = {
-                    let current_task = Task::current().unwrap();
-                    let thread_local = current_task.as_thread_local().unwrap();
-                    let file_table = thread_local.borrow_file_table();
-                    let mut file_table_locked = file_table.unwrap().write();
-                    file_table_locked.insert(slave, fd_flags)
-                };
+                let [fd] = reserved.fds();
+                reserved.install([FileTableEntry::new(slave, fd_flags)]);
                 return Ok(fd.into());
             }
             cmd @ GetNumBytesToRead => {

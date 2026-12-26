@@ -94,7 +94,7 @@ Core defines Operation, Event and shared policies; pvisor implements admission, 
 
 ## Core metrics and dependency boundaries {#core-reduction-budget}
 
-CI checks the default runtime and application dependency boundaries before the capture-enabled distribution. `scripts/ci/check_core_budget.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and terminal UI dependencies in the application closure. The default `pvisor-cli` application includes the replay engine, while Gateway remains optional. It reports toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
+Run `mise run check-application-boundaries` to check the default runtime and application dependencies. CI passes `target/release/pvisor` to also report the binary size. `scripts/ci/check_application_boundaries.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and Gateway and terminal UI dependencies in the default application closure. The default `pvisor-cli` application includes the replay engine, while Gateway remains optional. The script reports the toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
 
 ## Contributor commands
 
@@ -104,6 +104,7 @@ CI checks the default runtime and application dependency boundaries before the c
 | `mise run install-cli` | Install signed release CLI to `CARGO_INSTALL_ROOT` or `~/.cargo` |
 | `mise run wheel` / `mise run wheel -- debug` | Build a fresh wheel; place it in `dist/` after installation validation |
 | `mise run fw -- build` / `mise run fw -- test` | Build firmware or run bundle/ABI regressions |
+| `mise run fw -- extract LIBRARY DIRECTORY` | Load a trusted local libkrunfw and export `kernel.bin` and `kernel.json` to a new or empty directory for `PVISOR_KRUNFW_KERNEL_BUNDLE` |
 | `mise run doctor` / `mise run doctor -- test` | Tool/platform diagnostics; mise installs missing tools first |
 | `mise run check` | Compilation checks for the product and its dependencies |
 | `mise run fmt` / `mise run ci -- "fmt-rust --check" "fmt-py --check"` | Format Rust/Python or check formatting |

@@ -17,6 +17,7 @@ use options::{
     UserTimeout, WindowClamp,
 };
 use ostd::sync::{PreemptDisabled, RwLockReadGuard, RwLockWriteGuard};
+use ostd::task::Task;
 use takeable::Takeable;
 use util::{Retrans, TcpOptionSet};
 
@@ -49,7 +50,34 @@ use crate::{
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
     util::{MultiRead, MultiWrite, ioctl::RawIoctl, net::SockType},
+    vm::{perms::VmPerms, vmar::PageFaultInfo},
 };
+
+// TCP copies directly into the ring under spinlocks. A short transfer has
+// already advanced both cursors. Only a zero-progress fault can be retried.
+fn retry_stream_copy<B: ?Sized, T>(
+    buf: &mut B,
+    perms: VmPerms,
+    first_addr: impl Fn(&B) -> Option<Vaddr>,
+    mut transfer: impl FnMut(&mut B) -> Result<T>,
+) -> Result<T> {
+    let task = Task::current().unwrap();
+    let Some(local) = task.as_thread_local() else {
+        return transfer(buf);
+    };
+    if let Some(result) = local.with_page_fault_disabled(|| transfer(buf)) {
+        return result;
+    }
+    let addr = first_addr(buf).ok_or(Errno::EFAULT)?;
+    CurrentUserSpace::new(local)
+        .vmar()
+        .handle_page_fault(&PageFaultInfo::new(addr, perms).for_kernel_access())
+        .map_err(|_| Error::new(Errno::EFAULT))?;
+    // A concurrent munmap may invalidate the address again.
+    local
+        .with_page_fault_disabled(|| transfer(buf))
+        .ok_or(Errno::EFAULT)?
+}
 
 mod connected;
 mod connecting;
@@ -783,7 +811,12 @@ impl Socket for StreamSocket {
         }
 
         self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
-            self.try_send(reader, flags)
+            retry_stream_copy(
+                reader,
+                VmPerms::READ,
+                |r| r.first_addr(),
+                |r| self.try_send(r, flags),
+            )
         })
 
         // TODO: Trigger `SIGPIPE` if the error code is `EPIPE` and `MSG_NOSIGNAL` is not specified
@@ -800,7 +833,12 @@ impl Socket for StreamSocket {
         }
 
         let (received_bytes, _) = self.receive(flags, self.timeouts.recv_timeout(), || {
-            self.try_recv(writer, flags)
+            retry_stream_copy(
+                writer,
+                VmPerms::WRITE,
+                |w| w.first_addr(),
+                |w| self.try_recv(w, flags),
+            )
         })?;
 
         // TODO: Receive control message

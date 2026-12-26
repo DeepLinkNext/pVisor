@@ -87,7 +87,17 @@ fn check(result: libc::c_int) -> io::Result<()> {
 }
 
 fn mount(source: &str, target: &Path, kind: &str, flags: libc::c_ulong) -> io::Result<()> {
-    match mount_with_options(source, target, kind, flags, None) {
+    mount_once(source, target, kind, flags, None)
+}
+
+fn mount_once(
+    source: &str,
+    target: &Path,
+    kind: &str,
+    flags: libc::c_ulong,
+    options: Option<&str>,
+) -> io::Result<()> {
+    match mount_with_options(source, target, kind, flags, options) {
         Err(error) if error.raw_os_error() == Some(libc::EBUSY) => Ok(()),
         result => result,
     }
@@ -203,7 +213,14 @@ fn ensure_standard_stream_links(dev: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn initialize_filesystems() -> io::Result<()> {
+fn proc_options(config: &GuestConfig) -> Option<&'static str> {
+    const CAP_SYS_PTRACE: u32 = 19;
+    let caps = config.process.as_ref()?.capabilities.as_ref()?;
+    // PID 1 and kernel threads share the guest PID namespace, not the workload's privileges.
+    (!caps.contains(&CAP_SYS_PTRACE)).then_some("hidepid=4")
+}
+
+fn initialize_filesystems(config: &GuestConfig) -> io::Result<()> {
     let restricted = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_RELATIME;
     for (source, target, kind, flags) in [
         ("devtmpfs", "/dev", "devtmpfs", libc::MS_RELATIME),
@@ -224,7 +241,13 @@ fn initialize_filesystems() -> io::Result<()> {
         ),
     ] {
         fs::create_dir_all(target)?;
-        mount(source, Path::new(target), kind, flags)?;
+        let options = match kind {
+            "proc" => proc_options(config),
+            // A symlink-based /dev/ptmx needs an accessible multiplexor inside devpts.
+            "devpts" if Path::new("/dev/ptmx").is_symlink() => Some("ptmxmode=0666"),
+            _ => None,
+        };
+        mount_once(source, Path::new(target), kind, flags, options)?;
     }
     ensure_standard_stream_links(Path::new("/dev"))?;
     let hostname = ensure_local_hostname()?;
@@ -232,8 +255,8 @@ fn initialize_filesystems() -> io::Result<()> {
     Ok(())
 }
 
-fn initialize(stdio_ports: Option<[bool; 3]>) -> io::Result<()> {
-    initialize_filesystems()?;
+fn initialize(config: &GuestConfig) -> io::Result<()> {
+    initialize_filesystems(config)?;
     // PID 1 can already be a session leader, in which case setsid returns EPERM.
     if unsafe { libc::setsid() } < 0
         && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
@@ -245,7 +268,7 @@ fn initialize(stdio_ports: Option<[bool; 3]>) -> io::Result<()> {
     }
     let ports = wait_stdio_ports(
         Path::new("/sys/class/virtio-ports"),
-        stdio_ports,
+        config.stdio_ports,
         Duration::from_secs(5),
     )?;
     for (fd, port) in ports.iter().enumerate() {
@@ -459,7 +482,7 @@ struct AttachedInput {
 }
 
 impl AttachedInput {
-    fn start(fd: i32, mut input: Box<dyn Write + Send>) -> Self {
+    fn start(fd: i32, mut input: impl Write + Send + 'static) -> Self {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -706,10 +729,10 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     }
     config_span.complete();
     let mut startup = startup_profile::Span::start("guest.initialize", profiling);
-    initialize(config.stdio_ports)?;
+    initialize(&config)?;
     if let Some(root) = &config.root_disk {
         root_disk::enter(root, config.network.as_ref())?;
-        initialize_filesystems()?;
+        initialize_filesystems(&config)?;
     }
     startup.complete();
     // Config I/O ends before initialization, but emit only after stderr is ready.
@@ -1097,6 +1120,26 @@ fn sync_writeback_mounts(wal: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::bootstrap(None, None)]
+    #[case::unbounded(Some(None), None)]
+    #[case::ptrace_retained(Some(Some(vec![0, 19])), None)]
+    #[case::bounded(Some(Some(vec![0, 1, 3])), Some("hidepid=4"))]
+    #[case::empty_set(Some(Some(vec![])), Some("hidepid=4"))]
+    fn procfs_visibility_follows_process_bounds(
+        #[case] bounds: Option<Option<Vec<u32>>>,
+        #[case] expected: Option<&str>,
+    ) {
+        let config = GuestConfig {
+            process: bounds.map(|capabilities| pvisor_guest::api::ProcessConfig {
+                capabilities,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(proc_options(&config), expected);
+    }
 
     #[rstest::rstest]
     #[case::late_ack(true, libc::ETIMEDOUT, 0, 2, 0)]

@@ -74,17 +74,20 @@ jobs:
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --release --locked \
             -p pvisor-vm --example vm_api_case -p pvisor --example vm_root_stage --target-dir target
           mkdir -p "$RUNNER_TEMP/runtime/bin"
-          cp target/release/{pvisor,pvisor-replay,pvisor-daemon,libkrunfw.SOURCE} \
+          binaries=()
+          while read -r _ name; do binaries+=("target/release/$name"); done < scripts/packaging/product-binaries.txt
+          cp "${binaries[@]}" target/release/libkrunfw.SOURCE \
             target/release/examples/{vm_api_case,vm_root_stage} "$native/kernel.json" "$RUNNER_TEMP/runtime/bin/"
           rustup target add x86_64-unknown-linux-musl
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             tests/root_stage_guest.rs -o "$RUNNER_TEMP/runtime/bin/root-stage"
           rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             benchmark/filesystem/wal_scan_guest.rs -o "$RUNNER_TEMP/runtime/bin/probe"
-          for probe in affinity rcu_idle fork_cow sync_priority maps_fault fd_publication signal_return; do
-            cc -static -O2 -pthread -Wall -Wextra -Werror "pvisor-kernel/tests/$probe.c" \
-              -o "$RUNNER_TEMP/runtime/bin/$probe"
-          done
+          cargo rustc --locked --release -p pvisor-linux-compat --target x86_64-unknown-linux-musl \
+            --bin pvisor-linux-compat -- -C linker=rust-lld
+          cp target/x86_64-unknown-linux-musl/release/pvisor-linux-compat "$RUNNER_TEMP/runtime/bin/"
+          cc -static -O2 -pthread -Wall -Wextra -Werror pvisor-kernel/tests/rcu_idle.c \
+            -o "$RUNNER_TEMP/runtime/bin/rcu_idle"
           cd "$RUNNER_TEMP/runtime"
           echo "$GITHUB_SHA" > revision
           sha256sum bin/* revision > SHA256SUMS
@@ -247,7 +250,7 @@ jobs:
             **Python wheel** (run inside an activated Python environment):
 
             ```bash
-            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-nightly.sh | bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-wheel-nightly.sh | bash
             ```
 
             The installer checks `SHA256SUMS` before installing. For a manual install, download the matching native archive and verify its SHA-256 before extracting. Keep the component set together. Corresponding firmware sources are attached.

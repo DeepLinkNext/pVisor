@@ -1,0 +1,17 @@
+{
+  "mteb-leaderboard__qED7K5v": {
+    "source_sha256": "76e6b5f50fa958121d99a911ce343fcc6ab5c547b552c3bc93b421cfb70fb358",
+    "sha256": "a2110590338a0acb33bf9366b7c36eec309c38b02334f0f2d5d829b533542e04",
+    "calls": 111
+  },
+  "mteb-leaderboard__hARieLx": {
+    "source_sha256": "91960b581f117a2ec9d5b8f994599eb88db1b83a7c55b219a0a455612104901d",
+    "sha256": "d703c845e9ca0aa98ffc7ae824b2efc6f2023a8873eb0742117fb12a1a9fdaca",
+    "calls": 346
+  },
+  "mteb-leaderboard__uqR25gm": {
+    "source_sha256": "d327a0054800a0191bd90dbaf6d162e9bd849cb0417a84336c7c61035534aebb",
+    "sha256": "f6777db39f72622df3c103b7a37431c19ca6eeed62405a769ec39847ae19d7db",
+    "calls": 168
+  }
+}

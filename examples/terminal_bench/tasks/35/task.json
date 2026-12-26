@@ -1,0 +1,14 @@
+{
+  "number": 35,
+  "trial": "headless-terminal__vFUQ9GZ",
+  "solution_verifier_sha256": "c6998195e29efb64f41f903b6a727059c4f0ee267f730cd7ffca5c1f7d99ab78",
+  "outputs": [
+    "/app/headless_terminal.py"
+  ],
+  "solution_outputs": [
+    "/app/test.txt",
+    "/app/vim.txt",
+    "/app/special_file.txt",
+    "/app/secret.txt"
+  ]
+}

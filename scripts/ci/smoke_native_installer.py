@@ -30,7 +30,7 @@ def smoke(artifacts: Path, channel: str, version: str) -> None:
 set -eu
 while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
 [ "$#" -eq 3 ]
-base=https://github.com/DeepLink-org/pvisor/releases
+base=https://github.com/DeepLinkNext/pVisor/releases
 case "$3" in
     "$base/$INDEX") file=SHA256SUMS ;;
     "$base/$ARCHIVE_URL") file=$ARCHIVE ;;

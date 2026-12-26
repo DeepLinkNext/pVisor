@@ -38,23 +38,24 @@ pub(super) fn sys_waitid(
         );
     }
 
-    let wait_status =
-        do_wait(process_filter, wait_options, ctx).map_err(|err| match err.error() {
-            Errno::EINTR => Error::new(Errno::ERESTARTSYS),
-            _ => err,
-        })?;
+    let wait_status = do_wait(process_filter, wait_options, ctx).map_err(|err| match err.error() {
+        Errno::EINTR => Error::new(Errno::ERESTARTSYS),
+        _ => err,
+    });
 
     if infoq_addr != 0 {
-        let siginfo = if let Some(wait_status) = wait_status {
-            child_info(&wait_status)
-        } else {
-            // WNOHANG with no matching event must clear si_pid and si_signo.
-            siginfo_t::default()
+        let siginfo = match wait_status {
+            Ok(Some(ref status)) => child_info(status),
+            // Linux clears the result on both WNOHANG and ECHILD.
+            Ok(None) => siginfo_t::default(),
+            Err(ref err) if err.error() == Errno::ECHILD => siginfo_t::default(),
+            Err(err) => return Err(err),
         };
 
         ctx.user_space().write_val(infoq_addr as usize, &siginfo)?;
     }
 
+    wait_status?;
     Ok(SyscallReturn::Return(0))
 }
 

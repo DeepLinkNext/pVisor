@@ -38,7 +38,8 @@ done
 export PVISOR_TASK_TEST_LOG="$work/commands" CARGO_TARGET_DIR="$work/target with spaces" CARGO_INSTALL_ROOT="$work/install"
 export PVISOR_TASK_TEST_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
 mkdir "$work/bin" "$work/tests"
-mkdir -p "$work/scripts/tasks" "$work/tests/tasks"
+mkdir -p "$work/scripts/tasks" "$work/tests/tasks" "$work/scripts/packaging"
+cp "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt" "$work/scripts/packaging/"
 cp "$MISE_PROJECT_ROOT"/scripts/tasks/*.sh "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT"/tests/tasks/*.sh "$work/tests/tasks/"
 cp -R "$MISE_PROJECT_ROOT/tests/spec" "$work/tests/spec"
@@ -75,7 +76,7 @@ if [[ "$name" == scrut ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_RUN:-0}" == 1 ]]; then exit 1; fi
   exec "$PVISOR_TASK_TEST_PYTHON" -c 'import json,sys; print(json.dumps([{"location":p,"result":{"kind":"success"}} for p in sys.argv[4:]]))' "$@"
 fi
-if [[ "$name" == python3 && "$1" == scripts/check-docs.py && "${PVISOR_TASK_TEST_BAD_DOCS_PREFLIGHT:-0}" == 1 ]]; then exit 1; fi
+if [[ "$name" == python3 && "$1" == scripts/docs/check_site.py && "${PVISOR_TASK_TEST_BAD_DOCS_PREFLIGHT:-0}" == 1 ]]; then exit 1; fi
 if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_BUILD:-0}" == 1 ]]; then exit 1; fi
   profile=debug

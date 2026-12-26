@@ -80,9 +80,10 @@ pub(crate) fn init_in_first_process(ctx: &Context) {
     let mut file_table_ref = ctx.thread_local.borrow_file_table_mut();
     let mut file_table = file_table_ref.unwrap().write();
 
-    file_table.insert(Arc::new(stdin), FdFlags::empty());
-    file_table.insert(Arc::new(stdout), FdFlags::empty());
-    file_table.insert(Arc::new(stderr), FdFlags::empty());
+    let limit = ctx.process.nofile_limit();
+    file_table.insert(Arc::new(stdin), FdFlags::empty(), limit).unwrap();
+    file_table.insert(Arc::new(stdout), FdFlags::empty(), limit).unwrap();
+    file_table.insert(Arc::new(stderr), FdFlags::empty(), limit).unwrap();
 }
 
 fn lookup_or_create_dev(path_resolver: &PathResolver) -> Result<Path> {

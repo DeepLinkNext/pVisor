@@ -1,0 +1,14 @@
+{
+  "number": 36,
+  "trial": "hf-model-inference__HDEPmpn",
+  "pull_timeout": 3600,
+  "build_timeout": 2700,
+  "solution_verifier_sha256": "61a686d6caf833ac3c240f2a8ceddacfed82b9f392c51b48ed8359d3e0f87857",
+  "outputs": [
+    "/app/app.py"
+  ],
+  "solution_outputs": [
+    "/app/model_cache/sentiment_model/config.json",
+    "/app/predictions.json"
+  ]
+}

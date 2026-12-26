@@ -40,8 +40,10 @@ use crate::{
     },
 };
 
+mod file_pages;
 mod options;
 
+pub(super) use file_pages::FilePages;
 pub(crate) use options::VmoOptions;
 
 /// Page-indexed memory object used by the page cache and mapping code.
@@ -119,6 +121,7 @@ pub(crate) use options::VmoOptions;
 /// handed off. Anonymous VMOs stay `UpToDate` in steady state once a page is
 /// committed.
 pub struct Vmo {
+    pub(super) file_pages: Option<Box<FilePages>>,
     /// The backend that provides disk I/O operations, if any.
     /// A weak reference avoids retaining an inode that owns this VMO.
     pub(super) backend: Option<Weak<dyn PageCacheBackend>>,
@@ -324,7 +327,10 @@ impl Vmo {
             return Ok(page.clone());
         }
 
-        let new_page = CachePage::alloc_zero()?;
+        let new_page = match &self.file_pages {
+            Some(file) => file.commit(page_idx)?,
+            None => CachePage::alloc_zero()?,
+        };
         cursor.store(new_page.clone());
         Ok(new_page)
     }
@@ -474,6 +480,14 @@ impl Vmo {
     /// A delayed filesystem candidate must still identify the resident frame.
     /// The caller excludes buffered writes and resizing for this slot.
     pub(crate) fn reclaim_file_page(&self, idx: usize, expected: Option<usize>) -> bool {
+        self.reclaim_page(idx, expected, false)
+    }
+
+    pub(crate) fn try_reclaim_clean_page(&self, idx: usize, protect: bool) -> bool {
+        self.reclaim_page(idx, None, protect)
+    }
+
+    fn reclaim_page(&self, idx: usize, expected: Option<usize>, protect: bool) -> bool {
         let Some(mut mappings) = self.rmap.try_lock() else {
             return false;
         };
@@ -483,6 +497,11 @@ impl Vmo {
             let Some(page) = slot.load() else { return true };
             if expected.is_some_and(|paddr| paddr != page.paddr()) {
                 return true;
+            }
+            // References besides the cache slot are a hint only. This never
+            // substitutes for the lock and reverse-map checks on eviction.
+            if protect && page.reference_count() > 1 {
+                return false;
             }
             let Some(locked) = page.clone().try_lock() else {
                 return false;
@@ -528,7 +547,7 @@ impl Vmo {
     }
 
     /// Anonymous file pages have no external backing: absent slots are holes.
-    pub(crate) fn seek_anonymous_extent(
+    pub(super) fn seek_anonymous_extent(
         &self,
         offset: usize,
         eof: usize,
@@ -640,19 +659,29 @@ impl Vmo {
         // We remove pages before unmapping them in the page table. So a concurrent page fault will
         // synchronize via the page table lock. Either the mapped item will be unmapped below or the
         // page fault handler will commit the page and be blocked on the reverse-mapping lock.
+        let mut removed = 0;
         loop {
-            cursor.remove();
+            removed += usize::from(cursor.remove().is_some());
             let page_idx = cursor.next_present();
             if page_idx.is_none_or(|idx| idx >= page_idx_range.end as u64) {
                 break;
             }
         }
 
+        if let Some(file) = &self.file_pages {
+            file.release(removed);
+        }
         drop(locked_pages);
 
         locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);
 
         Ok(())
+    }
+
+    pub(crate) fn mapping_dropped(&self) {
+        if let Some(backed) = self.as_backed_vmo() {
+            backed.backend.mapping_dropped();
+        }
     }
 
     /// Converts this VMO to a backend VMO wrapper if it has a backend.
@@ -771,15 +800,29 @@ impl Vmo {
 
         let write_range = offset..write_end;
         if !self.has_backend() {
-            return self.visit_anonymous_pages(write_range, |pos, len, page| {
+            return self.visit_anonymous_pages(write_range, |pos, mut len, page| {
+                let mut start = pos % PAGE_SIZE;
                 let page = match page {
                     Some(page) => page,
+                    None if self.is_ram_file() => {
+                        // Don't turn a hole or KEEP_SIZE reservation into data on
+                        // a zero-byte fault. Allocation failure must not advance the cursor.
+                        let first = reader.clone().read_val::<u8>()?;
+                        let page = self.commit_on_anonymous(pos / PAGE_SIZE)?;
+                        page.writer().skip(start).write_val(&first)?;
+                        reader.skip(1);
+                        start += 1;
+                        len -= 1;
+                        page
+                    }
                     None => self.commit_on_anonymous(pos / PAGE_SIZE)?,
                 };
-                page.writer()
-                    .skip(pos % PAGE_SIZE)
-                    .limit(len)
-                    .write_fallible(reader)?;
+                if len != 0 {
+                    page.writer()
+                        .skip(start)
+                        .limit(len)
+                        .write_fallible(reader)?;
+                }
                 Ok(())
             });
         }
@@ -1070,6 +1113,14 @@ impl PageSelection {
 impl<'a> BackedVmo<'a> {
     /// Writes back dirty pages in the specified byte range to the backend storage.
     pub(super) fn flush_dirty_pages(&self, range: &Range<usize>) -> Result<()> {
+        self.flush_dirty_pages_with(range, |pages| self.flush_batch(pages))
+    }
+
+    pub(super) fn flush_dirty_pages_with(
+        &self,
+        range: &Range<usize>,
+        mut flush: impl FnMut(&mut [(usize, LockedCachePage)]) -> Result<()>,
+    ) -> Result<()> {
         if range.start >= self.size() {
             return Ok(());
         }
@@ -1103,7 +1154,7 @@ impl<'a> BackedVmo<'a> {
         drop(locked_rmap);
 
         for mut pages in locked_dirty_pages {
-            self.flush_batch(&mut pages)?;
+            flush(&mut pages)?;
         }
         Ok(())
     }

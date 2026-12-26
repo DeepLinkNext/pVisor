@@ -21,6 +21,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  linux-compat:
+    uses: ./.github/workflows/linux-compat.yml
+
   feature-inventory:
     name: Discover product features
     runs-on: ubuntu-latest
@@ -457,19 +460,27 @@ jobs:
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld pvisor-kernel/tests/guest.rs -o "$RUNNER_TEMP/native-stdio-guest"
           python3 pvisor-kernel/tests/task_stdio.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stdio-guest"
 
-      - name: Rust guest signal delivery on syscall return / KVM
+      - name: Rust guest syscall and signal contracts at 64 MiB / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:
           PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_RNGK_SYSCALL_PROFILE: "1"
         shell: bash
         run: |
-          root="$(mktemp -d "$RUNNER_TEMP/signal-return.XXXXXX")"
-          cc -static -O2 -pthread -Wall -Wextra -Werror pvisor-kernel/tests/signal_return.c -o "$root/probe"
-          result="$(timeout 30 target/debug/examples/vm_api_case --rootfs "$root" --cpus 2 --memory 64 \
-            --task-stdio -- /probe </dev/null)"
-          test "$result" = SIGNAL_RETURN_OK
+          # The unprivileged memfd probe must traverse / to reopen /proc/self/fd.
+          root="$(mktemp -d "$RUNNER_TEMP/signal-return.XXXXXX")/rootfs"
+          mkdir -m 0755 "$root"
+          mise exec -- cargo rustc --locked -p pvisor-linux-compat --target x86_64-unknown-linux-musl \
+            --bin pvisor-linux-compat -- -C linker=rust-lld
+          mkdir -p "$root/etc"
+          printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+          cp target/x86_64-unknown-linux-musl/debug/pvisor-linux-compat "$root/probe"
+          timeout 30 target/debug/examples/vm_api_case --rootfs "$root" --cpus 2 --memory 64 \
+            --task-stdio -- /probe probe rngk --verify --filter syscall </dev/null >"$RUNNER_TEMP/syscall.log" \
+            || { cat "$RUNNER_TEMP/syscall.log"; exit 1; }
+          grep -qx LINUX_COMPAT_OK "$RUNNER_TEMP/syscall.log"
 
-      - name: Rust guest task, timer and tmpfs contracts / KVM
+      - name: Rust guest task and timer contracts / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:
           PVISOR_GUEST_KERNEL: rust-native
@@ -482,17 +493,9 @@ jobs:
           import tempfile
 
           for source, cpus, args, marker in (
-              ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
-              ("set_tid_address", "2", [], b"SET_TID_ADDRESS_OK"),
-              ("sync_priority", "1", [], b"SYNC_PRIORITY_OK"),
-              ("sync_priority", "4", [], b"SYNC_PRIORITY_OK"),
-              ("clone3_contract", "2", [], b"CLONE3_CONTRACT_OK"),
-              ("fd_publication", "2", [], b"FD_PUBLICATION_OK"),
-              ("fork_cow", "4", [], b"FORK_COW_OK"),
               ("rcu_idle", "1", ["discard"], b"RCU_DISCARD_OK"),
               ("rcu_idle", "2", [], b"RCU_IDLE_OK"),
               ("cpu_runtime", "1", ["ordinary"], b"CPU_RUNTIME_OK"),
-              ("tmpfs_copy_cursor", "1", [], b"TMPFS_COPY_CURSOR_OK"),
           ):
               with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as root:
                   probe = pathlib.Path(root) / "probe"
@@ -630,6 +633,7 @@ jobs:
             | grep -Fx 'GUEST_METADATA_PASS pinned-lower-fd'
 
       - name: Ready barrier and failed-start ownership / Linux and Rust guests / KVM
+        id: vm-lifecycle
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE: ${{ steps.native-stdio.outputs.bundle }}
@@ -661,7 +665,7 @@ jobs:
           done
           exit "$status"
       - uses: actions/upload-artifact@v4
-        if: always() && runner.os == 'Linux' && matrix.shard == 'pvisor'
+        if: always() && steps.vm-lifecycle.outcome != 'skipped' && runner.os == 'Linux' && matrix.shard == 'pvisor'
         with:
           name: vm-lifecycle-Linux
           path: ${{ runner.temp }}/vm-lifecycle/
@@ -731,8 +735,10 @@ jobs:
           destination = Path("target/x86_64-unknown-linux-musl/debug/libkrunfw.so.5")
           shutil.copyfile(resolved.path, destination)
           PY
+          binaries=()
+          while read -r _ name; do binaries+=("$name"); done < scripts/packaging/product-binaries.txt
           tar -C target/x86_64-unknown-linux-musl/debug -czf "$RUNNER_TEMP/podman-runtime.tgz" \
-            pvisor pvisor-replay pvisor-daemon libkrunfw.so.5 libkrunfw.SOURCE
+            "${binaries[@]}" libkrunfw.so.5 libkrunfw.SOURCE
       - uses: actions/upload-artifact@v4
         with:
           name: podman-runtime
@@ -926,12 +932,12 @@ jobs:
           mise run build -- release
           # Size/count metrics are informational; forbidden dependency edges
           # remain enforced independently of source growth.
-          mise run check-core-budget -- target/release/pvisor > target/pvisor-core-budget.json
+          mise run check-application-boundaries -- target/release/pvisor > target/pvisor-application-boundaries.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pvisor-core-budget-linux
-          path: target/pvisor-core-budget.json
+          name: pvisor-application-boundaries-linux
+          path: target/pvisor-application-boundaries.json
           if-no-files-found: ignore
 
       - name: Run strict pVisor isolation regressions
@@ -988,7 +994,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [agent-plugins, checks, python, firmware, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
+    needs: [agent-plugins, checks, python, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

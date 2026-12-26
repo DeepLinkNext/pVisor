@@ -1,0 +1,6 @@
+{
+  "number": 37,
+  "trial": "install-windows-3.11__5thrWQw",
+  "skip_reason": "The task image includes a Windows 3.11 disk. Do not pull or run it without authorization.",
+  "outputs": []
+}

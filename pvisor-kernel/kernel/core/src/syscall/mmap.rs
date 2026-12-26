@@ -7,7 +7,6 @@ use crate::{
     fs::file::file_table::{RawFileDesc, get_file_fast},
     prelude::*,
     vm::{
-        page_cache::VmoOptions,
         perms::VmPerms,
         vmar::{MmapMode, VMAR_CAP_ADDR, VMAR_LOWEST_ADDR, VmarMapOffset},
     },
@@ -111,25 +110,16 @@ fn do_sys_mmap(
                     "MAP_SHARED_VALIDATE and MAP_ANONYMOUS cannot be used together"
                 );
             }
-            // Anonymous shared mappings should share the same memory pages.
-            if option.typ().is_shared() {
-                let shared_vmo = {
-                    let vmo_options = VmoOptions::new(len);
-                    vmo_options.alloc()?
-                };
-                options = options.vmo(shared_vmo);
-            }
-
             options.build()?
         } else {
             let mut file_table = ctx.thread_local.borrow_file_table_mut();
             let file = get_file_fast!(&mut file_table, raw_fd.try_into()?).into_owned();
 
             let access_mode = file.access_mode();
-            if vm_perms.contains(VmPerms::READ) && !access_mode.is_readable() {
+            if !access_mode.is_readable() {
                 return_errno_with_message!(Errno::EACCES, "the file is not opened readable");
             }
-            if option.typ() == MMapType::Shared && !access_mode.is_writable() {
+            if option.typ().is_shared() && !access_mode.is_writable() {
                 if vm_perms.contains(VmPerms::WRITE) {
                     return_errno_with_message!(Errno::EACCES, "the file is not opened writable");
                 }

@@ -13,13 +13,9 @@ import time
 from pathlib import Path
 
 PROBES = {
-    "affinity": (2, "AFFINITY_INHERITANCE_OK"),
     "rcu_idle": (2, "RCU_IDLE_OK"),
-    "fork_cow": (4, "FORK_COW_OK"),
-    "sync_priority": (1, "SYNC_PRIORITY_OK"),
-    "maps_fault": (1, "MAPS_FAULT_OK"),
-    "fd_publication": (1, "FD_PUBLICATION_OK"),
-    "signal_return": (2, "SIGNAL_RETURN_OK"),
+    "compat-procfs": (1, "LINUX_COMPAT_OK"),
+    "compat-syscall": (1, "LINUX_COMPAT_OK"),
 }
 ROOT_STAGE = Path(__file__).with_name("root_stage.py").resolve()
 PRESSURE = ROOT_STAGE.parents[2] / "benchmark/filesystem/wal_scan_reclaim.py"
@@ -77,7 +73,8 @@ def run_case(binary, case, log):
             root = Path(tmp) / "root"
             (root / "etc").mkdir(parents=True)
             (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
-            shutil.copy2(binary / name, root / "probe")
+            compat = name.startswith("compat-")
+            shutil.copy2(binary / ("pvisor-linux-compat" if compat else name), root / "probe")
             marker = PROBES[name][1]
             cmd = [
                 binary / "vm_api_case",
@@ -91,6 +88,9 @@ def run_case(binary, case, log):
                 "--",
                 "/probe",
             ]
+            if compat:
+                env["PVISOR_RNGK_SYSCALL_PROFILE"] = "1"
+                cmd.extend(["probe", "rngk", "--verify", "--filter", name.removeprefix("compat-")])
             timeout = 45
         with log.open("wb") as stream:
             with subprocess.Popen(

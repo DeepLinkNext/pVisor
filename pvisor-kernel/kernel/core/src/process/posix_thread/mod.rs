@@ -47,6 +47,16 @@ pub use posix_thread_ext::AsPosixThread;
 pub(crate) use robust_list::RobustListHead;
 pub(crate) use thread_local::{AsThreadLocal, FileTableRefMut, ThreadLocal};
 
+/// Kernel-created filesystem objects have no POSIX credentials during boot.
+pub(crate) fn current_fs_ids() -> (super::Uid, super::Gid) {
+    Thread::current()
+        .and_then(|thread| {
+            let credentials = thread.as_posix_thread()?.credentials();
+            Some((credentials.fsuid(), credentials.fsgid()))
+        })
+        .unwrap_or((super::Uid::new_root(), super::Gid::new_root()))
+}
+
 pub struct PosixThread {
     // Immutable part
     process: Weak<Process>,
@@ -427,7 +437,9 @@ impl ContextPthreadAdminApi for Context<'_> {
         let cred = self.credentials_mut();
         let ids = || (cred.euid(), cred.egid(), cred.fsuid(), cred.fsgid());
         let before = ids();
+        let old_uid = cred.ruid();
         let result = update(&cred);
+        super::rlimit::transfer_task(old_uid, cred.ruid());
         if ids() != before {
             self.user_space().vmar().process_vm().set_dumpable(false);
         }

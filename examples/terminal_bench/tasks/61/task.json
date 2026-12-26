@@ -1,0 +1,7 @@
+{
+  "number": 61,
+  "trial": "alpine-ssh-banner",
+  "image_trial": "qemu-alpine-ssh__axP2gNH",
+  "probe_sha256": "36da64a5af4ec8d97608204ee6b1d04cb67dd21e7171d24f8ab44c119716481f",
+  "outputs": ["/tmp/alpine-banner.txt"]
+}

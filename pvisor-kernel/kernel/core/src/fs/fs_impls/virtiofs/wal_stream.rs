@@ -14,6 +14,7 @@ use ostd::sync::WaitQueue;
 use aster_fuse::FuseError;
 use aster_virtio::device::filesystem::device::{FuseSession, WalAppend, WalSync, WalWait};
 
+use super::wal_namespace::handoff;
 use super::wal_namespace::{
     CHUNK_BYTES, ROOT_WAL_MAX_BYTES, WAL_BLOCK, WAL_RELEASE, wire::MAX_FRAME,
 };
@@ -56,6 +57,7 @@ struct Stream {
     acknowledged: usize,
     scanned: usize,
     blocks: BTreeMap<usize, Arc<()>>,
+    handoff: Option<handoff::Tracker>,
     pressure: Option<usize>,
     // Keep the in-flight segment charged and readable until transfer completes.
     pending: VecDeque<Arc<Vec<u8>>>,
@@ -113,6 +115,7 @@ impl QueueSpace {
 #[derive(Clone)]
 pub(super) struct Payload {
     offset: usize,
+    live: Option<Arc<()>>,
     _first: Arc<()>,
     _last: Option<Arc<()>>,
 }
@@ -174,9 +177,18 @@ impl Stream {
         let last = (offset + len - 1) / WAL_BLOCK;
         Payload {
             offset,
+            live: None,
             _first: self.blocks.entry(first).or_default().clone(),
             _last: (first != last).then(|| self.blocks.entry(last).or_default().clone()),
         }
+    }
+
+    fn pin_write(&mut self, start: usize, len: usize, object: Option<u64>, file: u64) -> Payload {
+        let mut payload = self.pin(start, len);
+        if let Some(tracker) = &mut self.handoff {
+            payload.live = Some(tracker.track(start, len, object, file));
+        }
+        payload
     }
 
     fn track_complete_blocks(&mut self, end: usize) {
@@ -299,7 +311,15 @@ impl Journal {
     pub(super) fn new(session: Arc<FuseSession>) -> Self {
         Self {
             session,
-            stream: Mutex::new(Stream::default()),
+            stream: Mutex::new(Stream {
+                handoff: ostd::boot::boot_info()
+                    .kernel_cmdline
+                    .split_ascii_whitespace()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "pvisor_wal_handoff=1")
+                    .then(handoff::Tracker::default),
+                ..Stream::default()
+            }),
             progress: WaitQueue::new(),
             stalled: AtomicBool::new(false),
         }
@@ -307,10 +327,24 @@ impl Journal {
 
     // The stage serializes producers. Pin before append so a checkpoint
     // racing cache installation cannot discard this payload.
-    pub(super) fn pin(&self, relative: usize, len: usize) -> Payload {
+    pub(super) fn pin(
+        &self,
+        relative: usize,
+        len: usize,
+        object: Option<u64>,
+        file: u64,
+    ) -> Payload {
         let mut s = self.stream.lock();
         let offset = s.end + relative;
-        s.pin(offset, len)
+        s.pin_write(offset, len, object, file)
+    }
+
+    pub(super) fn replace_extent(&self, edits: &mut Extents, range: Range<usize>, source: Payload) {
+        edits.replace(range, source, &self.stream);
+    }
+
+    pub(super) fn truncate_extents(&self, edits: &mut Extents, at: usize) {
+        edits.truncate(at, &self.stream);
     }
 
     /// Reserves transient queue space for one bounded write before locking the stage.
@@ -421,6 +455,7 @@ impl Journal {
     fn finish_publication(&self, previous: usize, target: usize) -> Result<()> {
         let result = self.publish(previous, target);
         if result.is_ok() {
+            self.handoff(target);
             self.release_dead(target);
         }
         let mut s = self.stream.lock();
@@ -551,6 +586,46 @@ impl Journal {
         }
     }
 
+    fn offer_blocks(&self, request: &[u8], range: Range<usize>) -> Result<()> {
+        Self::bounded_io(|wait| {
+            self.session
+                .start_wal_append(handoff::INSTALL, request, wait)?
+                .wait(wait)
+                .map_err(Error::from)
+        })?;
+        self.stream.lock().handoff.as_mut().unwrap().confirm(range);
+        Ok(())
+    }
+
+    fn handoff(&self, end: usize) {
+        let mut request = Vec::new();
+        loop {
+            let range = self
+                .stream
+                .lock()
+                .handoff
+                .as_mut()
+                .and_then(|t| t.next(end, MAPPED_BYTES, &mut request));
+            let Some(range) = range else { return };
+            // Never hold the stream mutex while workers need it for transfers.
+            let multiple = range.len() > 1;
+            match self.offer_blocks(&request, range) {
+                Err(e) if matches!(e.error(), Errno::ETIMEDOUT | Errno::EINTR) => return,
+                Err(e) if multiple && e.error() == Errno::ESTALE => {
+                    if !handoff::retry_blocks(end, &mut request, |id, bytes| {
+                        match self.offer_blocks(bytes, id..id + 1) {
+                            Ok(()) => true,
+                            Err(e) => !matches!(e.error(), Errno::ETIMEDOUT | Errno::EINTR),
+                        }
+                    }) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn release_dead(&self, end: usize) {
         let mut s = self.stream.lock();
         if end - s.scanned < RECLAIM_INTERVAL {
@@ -593,8 +668,11 @@ impl Journal {
             }
             s = self.stream.lock();
             for id in batch[..len].chunks_exact(8) {
-                s.blocks
-                    .remove(&(u64::from_le_bytes(id.try_into().unwrap()) as usize));
+                let id = u64::from_le_bytes(id.try_into().unwrap()) as usize;
+                s.blocks.remove(&id);
+                if let Some(t) = &mut s.handoff {
+                    t.forget(id);
+                }
             }
         }
     }
@@ -685,6 +763,7 @@ impl Journal {
             .checked_add(len)
             .filter(|&end| end <= s.end)
             .ok_or(Errno::EIO)?;
+        let handoff_enabled = s.handoff.is_some();
         let stored = s.released.saturating_sub(offset).min(len);
         if stored < len {
             let mut tail = dst.clone_exclusive();
@@ -730,9 +809,14 @@ impl Journal {
         dst.limit(stored).skip(mapped);
         let result = Self::bounded_io(|wait| {
             while dst.has_avail() {
-                let len = dst.avail().min(TRANSFER);
+                let (addr, len) = if handoff_enabled {
+                    let addr = self.stream.lock().handoff.as_ref().unwrap().address(pos);
+                    (addr, dst.avail().min(WAL_BLOCK - pos % WAL_BLOCK))
+                } else {
+                    (pos as u64, dst.avail().min(TRANSFER))
+                };
                 self.session
-                    .wal_read(pos as u64, dst.clone_exclusive().limit(len), wait)?;
+                    .wal_read(addr, dst.clone_exclusive().limit(len), wait)?;
                 dst.skip(len);
                 pos += len;
             }
@@ -758,9 +842,11 @@ impl WriteReservation<'_> {
             return_errno!(Errno::ETIMEDOUT);
         }
         Ok(s.replace_last(object, offset, &self.payload).map(|start| {
-            s.pin(
+            s.pin_write(
                 start + super::wal_namespace::wire::WRITE_PAYLOAD_OFFSET,
                 self.payload.len(),
+                Some(object),
+                offset,
             )
         }))
     }
@@ -800,6 +886,32 @@ mod reservation_tests {
     use super::*;
 
     #[ktest]
+    fn handoff_clips_overwritten_and_truncated_bytes_across_blocks() {
+        let stream = Mutex::new(Stream {
+            handoff: Some(handoff::Tracker::default()),
+            ..Stream::default()
+        });
+        let mut edits = Extents::default();
+        let pos = MAPPED_BYTES + WAL_BLOCK - 10;
+        let new = pos + 200;
+        let base = stream.lock().pin_write(pos, 20, Some(7), 0);
+        edits.replace(0..20, base, &stream);
+        let patch = stream.lock().pin_write(new, 4, Some(7), 8);
+        edits.replace(8..12, patch, &stream);
+        edits.truncate(16, &stream);
+        let mut data = Vec::new();
+        let through = MAPPED_BYTES + WAL_BLOCK * 2;
+        let mut guard = stream.lock();
+        let tracker = guard.handoff.as_mut().unwrap();
+        assert_eq!(tracker.next(through, MAPPED_BYTES, &mut data), Some(16..18));
+        let records = data[handoff::HEADER..]
+            .chunks_exact(8)
+            .map(|n| u64::from_le_bytes(n.try_into().unwrap()) as usize)
+            .collect::<Vec<_>>();
+        assert_eq!(records, [pos, 8, 7, 0, pos + 12, 4, 7, 12, new, 4, 7, 8]);
+    }
+
+    #[ktest]
     fn only_complete_unpinned_blocks_before_the_barrier_can_be_released() {
         let mut s = Stream::default();
         let first = MAPPED_BYTES / WAL_BLOCK;
@@ -809,9 +921,10 @@ mod reservation_tests {
         s.track_complete_blocks(end);
         assert_eq!(s.dead_blocks(first).collect::<Vec<_>>(), vec![first + 2]);
         s.blocks.remove(&(first + 2));
-        edits.replace(0..4, payload);
-        edits.replace(1..3, s.pin(end, 2));
-        edits.truncate(3);
+        let stream = Mutex::new(Stream::default());
+        edits.replace(0..4, payload, &stream);
+        edits.replace(1..3, s.pin(end, 2), &stream);
+        edits.truncate(3, &stream);
         assert!(s.dead_blocks(first).next().is_none());
         assert_eq!(
             edits.parts(0..1).next().unwrap().1,
@@ -1033,18 +1146,26 @@ impl Extents {
         self.pages
     }
 
-    fn split(&mut self, at: usize) {
+    fn split(&mut self, at: usize, stream: &Mutex<Stream>) {
         if let Some((&start, (end, source))) = self.ranges.range_mut(..at).next_back()
             && *end > at
         {
             let mut right = (*end, source.clone());
             right.1.offset += at - start;
+            if let Some(live) = &source.live {
+                let tracker = &mut stream.lock().handoff;
+                right.1.live = Some(tracker.as_mut().unwrap().split(
+                    live,
+                    right.1.offset,
+                    source.offset + (*end - start),
+                ));
+            }
             *end = at;
             self.ranges.insert(at, right);
         }
     }
 
-    pub(super) fn replace(&mut self, range: Range<usize>, source: Payload) {
+    fn replace(&mut self, range: Range<usize>, source: Payload, stream: &Mutex<Stream>) {
         // An append can share only its first page with the preceding extent.
         let last_end = self.ranges.last_key_value().map_or(0, |(_, &(end, _))| end);
         if range.start >= last_end {
@@ -1059,16 +1180,16 @@ impl Extents {
                     .is_none()
             })
             .count();
-        self.split(range.start);
-        self.split(range.end);
+        self.split(range.start, stream);
+        self.split(range.end, stream);
         while let Some((&key, _)) = self.ranges.range(range.clone()).next() {
             self.ranges.remove(&key);
         }
         self.ranges.insert(range.start, (range.end, source));
     }
 
-    pub(super) fn truncate(&mut self, at: usize) {
-        self.split(at);
+    fn truncate(&mut self, at: usize, stream: &Mutex<Stream>) {
+        self.split(at, stream);
         let removed = self.ranges.split_off(&at);
         let mut last = self
             .ranges

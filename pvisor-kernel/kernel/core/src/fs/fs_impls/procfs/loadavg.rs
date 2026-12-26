@@ -26,7 +26,7 @@ impl LoadAvgFileOps {
         // Reference:
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/loadavg.c#L33>
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/generic.c#L549-L550>
-        ProcFile::new(Self, parent, mkmod!(a+r))
+        ProcFile::new(Self, parent, mkmod!(a + r))
     }
 }
 
@@ -34,16 +34,18 @@ impl ProcFileOps for LoadAvgFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
 
-        let avg = get_loadavg();
-        let (nr_queued, nr_running) = sched::nr_queued_and_running();
+        let running = sched::nr_runnable();
+        let total = sched::task_count();
+        for avg in get_loadavg() {
+            let scale = sched::loadavg::LoadAvgFixed::ONE.raw() as u64;
+            let hundredths = (u64::from(avg.raw()) + scale / 200) * 100 / scale;
+            write!(printer, "{}.{:02} ", hundredths / 100, hundredths % 100)?;
+        }
         writeln!(
             printer,
-            "{:.2} {:.2} {:.2} {}/{} {}",
-            avg[0],
-            avg[1],
-            avg[2],
-            nr_running,
-            nr_queued,
+            "{}/{} {}",
+            running,
+            total,
             posix_thread::last_tid(),
         )?;
 

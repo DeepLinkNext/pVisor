@@ -393,8 +393,11 @@ fn main() {
     uuid.rewind().unwrap();
     let mut reread = [0; 37];
     uuid.read_exact(&mut reread).unwrap();
-    assert_eq!(id, reread);
-    assert_ne!(id.as_slice(), fs::read(uuid_path).unwrap());
+    // Unlike boot_id, a read starting at offset zero generates a fresh UUID.
+    assert_ne!(id, reread);
+    let reopened = fs::read(uuid_path).unwrap();
+    assert_ne!(id.as_slice(), reopened);
+    assert_ne!(reread.as_slice(), reopened);
     fs::write("/pvisor-kernel-smoke", b"shared rootfs\n").unwrap();
     assert_eq!(
         fs::read("/pvisor-kernel-smoke").unwrap(),

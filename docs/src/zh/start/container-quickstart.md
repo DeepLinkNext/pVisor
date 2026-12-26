@@ -22,7 +22,7 @@ description: 在 Apple Silicon 上安装 pVisor，运行一个输出 hello 的 A
 这条命令会执行项目的 Shell 安装脚本。如需先审阅脚本，可以去掉管道，下载后再执行。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DeepLink-org/pvisor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
 预期看到以 `Installed pVisor` 开头的一行。脚本安装到你的主目录，不修改 Shell 配置。
@@ -62,4 +62,4 @@ hello
 
 - [让容器保持运行并执行更多命令](first-run.md#docker-exec)。
 - [把 `pvisor` 加入 `PATH`](installation.md#shell-installer)。
-- [提问求助](https://github.com/DeepLink-org/pvisor/discussions)。
+- [提问求助](https://github.com/DeepLinkNext/pVisor/discussions)。

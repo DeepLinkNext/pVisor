@@ -87,8 +87,10 @@ cannot be used, closed, overwritten by `dup2`, or inherited by a copied table.
 `dup` and `F_DUPFD` reuse the lowest available slot in their allowed range.
 Closing the highest descriptor or rolling back a reservation trims trailing
 holes; large tables shrink opportunistically below one-quarter occupancy
-of the allocated span. `tests/fd_publication.c` checks sparse duplication,
-descriptor limits and failed publication.
+of the allocated span. The [Linux compatibility kit](../crates/pvisor-linux-compat/README.md)
+checks sparse duplication, `EMFILE` rollback for descriptor pairs, failed
+opens without creation or truncation, and partial `SCM_RIGHTS` delivery
+with and without `MSG_CMSG_CLOEXEC`.
 
 The guest returns `ENOSYS` for libc's `rseq` registration probe without a
 warning. Unknown syscall numbers also return `ENOSYS`, with a warning.
@@ -98,9 +100,9 @@ Legacy `clone` ignores `CLONE_DETACHED` unless combined with
 `WEXITED` and preserves them for a later wait when given `WNOWAIT`.
 `wait4` always waits for exits and rejects both explicit flags.
 
-Build [the syscall probe](tests/syscall_compat.c) with
-`cc -static -O2 -Wall -Wextra -Werror` and run it in a Rust guest.
-Expect `SYSCALL_COMPAT_OK` and exit status 0.
+An unreaped zombie cannot satisfy a stop-only or continue-only `waitid`.
+If there are no other eligible children, the result is `ECHILD`.
+Run `mise run linux-compat -- check --filter syscall/waitid`.
 
 ### Syscall counts
 
@@ -441,6 +443,8 @@ An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
 uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
 the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
 This does not enable mapped destinations outside loopback.
+A zero-length write to an open TCP stream returns zero even in nonblocking
+mode. Socket errors such as `EPIPE` after write shutdown still take precedence.
 TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
 After the listener closes, a new reusable bind can coexist with reusable
 accepted connections, including those in TIME_WAIT. Address reuse does not
@@ -466,18 +470,35 @@ Connected UNIX stream and sequenced-packet pairs support unprivileged
 `SCM_RIGHTS` handoff to a different pair. A pair holding socket rights
 cannot itself be in flight. Nested transfers, unconnected sockets and
 datagram carriers still require `CAP_SYS_ADMIN` for passing these sockets.
-Set `RNGK_RIGHTS_TEST=1` in a native guest without that capability to
-include the cycle and `MSG_PEEK` checks in `terminal_compat.py`.
+The kit's `syscall/sendmsg` cycle and `MSG_PEEK` checks run after dropping
+privileges in an isolated RNGK child.
 UNIX sockets expose `SO_DOMAIN` and `SO_PROTOCOL` for applications
 reconstructing a socket from a received descriptor. `/proc/<pid>/task`
 reports two directory links plus one per thread, so applications can
 check for a single thread before forking.
 `MSG_DONTWAIT` on receive makes one attempt without changing the
 descriptor's blocking mode, including when draining route netlink events.
-Run `python3 -B /probes/terminal_compat.py -v` as root in a fresh offline
-guest with `tests/` mounted read-only at `/probes`, Bash, tmux and util-linux
-`script`, under a 35-second host timeout. It checks port conflicts, TCP
-round trips, unprivileged binds, `signalfd` versus `waitid` and PTY handoff.
+Run `mise run linux-compat -- check` for port conflicts, TCP round trips,
+unprivileged binds, `signalfd` versus `waitid` and PTY hangup.
+`ShellCompatibility.test_bash_readline_and_interrupt` needs Python,
+Bash and `/proc`. It checks job control, Ctrl+C, cursor editing and Ctrl+D in a PTY.
+
+For application-level comparisons, run `python3 -B /probes/interactive_apps.py -v`
+under a 45-second host timeout in each disposable Docker, Linux FW and RNGK
+environment. Use matching Bash, tmux (3.4 tested), Vim, less, util-linux `script`, coreutils and
+terminfo, a `C.UTF-8` locale and writable `/dev/shm`. No host TTY is required.
+The tmux cases create a private server and check the rendered pane and
+the shell's `stty -g` state after the interaction. Cases cover Vim resize
+and saved bytes, less search and navigation, tmux split and resize, and
+background jobs stopped by terminal reads or `stty tostop` writes.
+
+For byte-level PTY comparisons run `mise run linux-compat -- check --filter devfs/ptmx`.
+Each case creates its
+own PTY and checks bytes in both directions, canonical editing and EOF,
+mode changes, nonblocking reads, `SIGINT`, `SIGWINCH`, `SIGTTIN` and `SIGTTOU`.
+It checks that stopped reads and writes resume without lost or duplicated
+bytes and that blocked or ignored job-control signals do not stop the job.
+It covers nonzero `VTIME` deadlines but not host CLI forwarding.
 
 The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
 exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
@@ -530,9 +551,8 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 
 Each VirtioFS instance holds its anonymous device ID until the filesystem
 is dropped. This keeps WAL upper files distinct from lower files even when
-their published inode numbers overlap. Compile `tests/virtiofs_device_ids.c`
-with `cc -static -O2 -Wall -Wextra -Werror` and pass two independent virtio-fs
-volume roots, not two paths on the same filesystem. Expect `VIRTIOFS_DEVICE_IDS_OK`.
+their published inode numbers overlap. Run `mise run linux-compat -- check
+--filter virtiofs/root` to compare the root and an independent read-only share.
 
 The immutable Image Pack index accounts regular files in 4 KiB units and
 reports zero data sectors for directories and inline symlinks, matching the
@@ -674,6 +694,28 @@ and buffered reads trim borrowed pages when free memory falls below
 `max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
 
+With free memory above the reserve, ordinary trimming gives frames with
+references outside the cache slot a second chance while the tracked queue
+fits in one quarter of guest usable RAM. This threshold allocates no memory
+up front. A reference can also belong to a transient reader. Each admission
+in this mode checks at most the number of new pages plus one, avoiding
+repeated scans of mapped pages. At or below the reserve, or over the queue
+limit, ordinary trimming can evict mapped pages again. Fault-driven reclaim
+and explicit discard retain their existing behavior.
+
+Dropping a WAL mapping schedules a per-mount pass after 250 ms. This batches
+teardown of many mappings without taking the cache lock during unmap. A
+worker checks at most one queue length in batches of 128 pages, skips busy
+and referenced frames, and stops at the ordinary clean-page ceiling. Splits,
+other mappings and pending TLB flushes can leave references, so the delay
+does not guarantee reclamation by a particular deadline.
+
+To check private mappings across fork and reclaim without a subsequent WAL
+write, run `python3 wal_mapped_reclaim.py` from a writable WAL directory in
+a quiet disposable RNGK guest with at least 2 GiB of RAM. The script is in
+`pvisor-kernel/tests/`. It checks page contents after reclaim and samples
+`MemAvailable`, which includes unrelated guest activity.
+
 Refaults read released bytes in the shared prefix locally and outstanding
 bytes from the guest queue. Within one read batch, adjacent file extents in
 forward log order can share a request of at most 64 KiB including up to 12.5%
@@ -779,8 +821,7 @@ Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
 This probe also checks FIFO/RR inheritance and `SCHED_RESET_ON_FORK`
 for both pthreads and forked children.
 
-Build `tests/sync_priority.c` with the same flags. Run it with one and four
-vCPUs under a 15 s host timeout; expect `SYNC_PRIORITY_OK` and exit zero.
+Run `mise run linux-compat -- check --filter syscall` with `--cpus 1` and `--cpus 4`.
 It checks wake-free futex requeue, bitset filtering, cancellation by timeout
 and signal, signed wake operations, and per-thread nice inheritance. One thread
 alternates untimed waits between addresses, interleaves expired and mismatched
@@ -884,6 +925,12 @@ It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU us
 
 ## Tests and hardware acceptance
 
+Use the [Rust Linux compatibility kit](../crates/pvisor-linux-compat/README.md)
+for fixed syscall and filesystem contracts. It runs a single static executable
+in three disposable VMs, not on the host. `mise run linux-compat -- list` shows
+every `category/subject/case` and its scope. `mise run linux-compat -- check`
+compares Linux FW and RNGK independently with a stock Linux kernel.
+
 `openat2` accepts `resolve=0`, `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS` and
 their combination. Other resolution flags return `EINVAL`. With
 `RESOLVE_NO_SYMLINKS`, following any link returns `ELOOP`. A final link can
@@ -891,34 +938,22 @@ still be opened with `O_PATH | O_NOFOLLOW` without a trailing slash.
 `RESOLVE_BENEATH` rejects absolute
 paths, absolute link targets, magic links and `..` above the starting directory
 with `EXDEV`. A changed parent or lost reachability returns `EAGAIN`.
-Compile `tests/openat2.c` with `cc -static -O2 -Wall -Wextra -Werror` and run
-with `/proc` and a writable `/tmp`. Expect `OPENAT2_BENEATH_OK`.
+Run `mise run linux-compat -- check --filter syscall/openat2`.
 
-Build `tests/syscall_edges.c` the same way. Run in a loopback-only guest
-with a writable `/tmp` and up to 64 CPUs. It checks descriptor and path
-validation for unchanged ownership, signed `FIONREAD` counts across duplicated
-descriptors, invalid unmount flags, affinity mask sizes, socket error codes
-and a TCP exchange after implicit binding. Expect `SYSCALL_EDGES_OK`.
-
-Build `tests/udp_wildcard.c` the same way and run with `--network none`.
-It checks conflicting UDP binds in both orders, local request/reply and
-exact address precedence with `SO_REUSEADDR`. Expect `UDP_WILDCARD_OK`.
-
-`tests/mincore.c` checks anonymous pages, holes and the write/evict/read
-cycle of a new file. Run with root WAL on RNGK or guest writeback enabled
-on Linux FW. Expect `MINCORE_OK`. RNGK queries present mappings and initialized
+`syscall/mincore` checks anonymous pages and holes. `virtiofs/mincore`
+requires `--staged` for the write/evict/read cycle of a new file with root
+WAL on RNGK and writeback on Linux FW. RNGK queries present mappings and initialized
 VMO pages without faulting them in. `POSIX_FADV_DONTNEED` is best effort:
 new WAL files can discard clean pages covered by the range (including a
 partial last page at EOF); other backing types can ignore the hint.
 `/proc/meminfo` reports `Buffers` and `Cached` as zero rather than estimating
 reclaimable memory from the total allocated page count.
 
-`tests/exec_vectors.c` checks argument and environment boundaries and the
+`syscall/execve` checks the shared `RLIMIT_STACK`-derived argument
+and environment budget, individual string and vector boundaries, and the
 ELF `AT_EXECFN` string. It retains the original invocation path across
 shebang handling, independent of `argv[0]`. Descriptor-relative `execveat`
-uses `/dev/fd/N` with the relative path appended when nonempty. Compile with
-`cc -static -O2 -Wall -Wextra -Werror` and run as `/probe` in a disposable
-guest with writable executable `/tmp`. Expect `EXEC_VECTORS_OK`.
+uses `/dev/fd/N` with the relative path appended when nonempty.
 
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
@@ -1011,6 +1046,14 @@ longer issue an EOF query. `SEEK_END` still validates live EOF.
 On host-certified immutable shares (bit 27), read-only buffered handles
 reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
 and mutable shares do not gain this guarantee.
+
+On a pVisor mount, direct reads split the caller's buffer at the server's
+common payload limit and honor a smaller negotiated page limit. A short
+reply ends the read. A fault after a successful copy returns the copied
+prefix. To test these cases in a Linux native guest, run
+`python3 tests/image_read.py /path/to/image-file` with a regular file of
+at least 4 MiB + 17 bytes on the original image layer. Copying the file
+to the writable upper changes the read path.
 
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
@@ -1176,6 +1219,13 @@ after dropping privileges, including parent timestamps and a subsequent
 rename, and checks an open descriptor after unlink and name reuse.
 Expect `METADATA_SYNC_OK` and exit zero.
 
+A journal write to a page dirtied by a shared overlay mapping keeps the
+page dirty. Replaying just the logged bytes cannot reconstruct unrelated
+mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable
+native guest with a WAL upper and a temporary directory on that overlay.
+It checks the live guest's file contents after cache pressure and reopen.
+It does not test recovery of mapped stores after VM shutdown.
+
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
 same bounded DMA wait as the transfer worker. A fatal signal may have to wait
@@ -1215,9 +1265,8 @@ the inode is released. Directory overlay markers keep their existing limits.
 
 WAL ABI 9 added named pipes to the root upper. The guest owns the pipe and
 its data; only the FIFO inode and permissions are journaled. Modes are limited
-to `0777` and hard links to FIFOs are unsupported. Compile `tests/fifo.c` with
-`cc -static -O2 -Wall -Wextra -Werror` and run with `PVISOR_REQUIRE_ROOT_WAL=1`
-and writable `/tmp`. Expect `FIFO_OK` after fork, token exchange, rename,
+to `0777` and hard links to FIFOs are unsupported. Run
+`mise run linux-compat -- check --staged --filter vfs/fifo` to check fork, token exchange, rename,
 unlink and reuse of a path while the old descriptor remains open.
 
 WAL ABI 8 added pathname Unix sockets to the root upper. The guest owns the
@@ -1273,6 +1322,29 @@ refresh and retains a private recovery tree before punching holes in the spool.
 Live data may exceed the outstanding-write budget. The spool's logical
 length continues to grow. Use allocated blocks for its physical footprint.
 
+**Optional checkpoint reads after sync**
+
+A matching host advertises `pvisor_wal_handoff=1` to independent native
+guests. No change is made to the existing WAL frames. The publisher
+tracks each surviving portion of a write separately. A partial overwrite or
+truncate splits pending slices at the file edit boundaries. The old and new
+pieces have independent lifetimes, including writes that cross a 64 KiB
+boundary. A private payload or an overfull block stays in the WAL.
+The first 1 MiB and incomplete trailing blocks keep their existing sources.
+
+After a successful barrier the publisher sends `WAL_APPEND` at `u64::MAX - 1`.
+The little-endian u64 header holds the acknowledged end and half-open block
+range. Each entry holds logical start, byte length, object ID and file offset.
+A batch covers at most 16 adjacent blocks and 16 KiB of request data. On
+ESTALE for a multi-block batch, retry each block once at the same cursor.
+Stop on interruption or timeout. Only acknowledged blocks switch to
+checkpoint reads. Bit 63 of the WAL read
+offset selects the checkpoint and the remaining bits identify a versioned
+range. Readers split requests at block boundaries. A lost reply keeps the
+untagged read path usable. Once the last extent disappears, the normal block
+release protocol retires its checkpoint token. See the [host implementation
+notes](../crates/pvisor-vm/README.md#guest-checkpoint-handoff-experimental).
+
 `PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
 bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
@@ -1291,6 +1363,32 @@ it with remote queues. After all flushes and RCU grace periods complete,
 each frame still drops its own metadata on its last reference. Adjacent
 released pages return to the allocator in one contiguous range.
 Total memory still depends on the number of pages and pending callbacks.
+
+On a root WAL upper, a regular file's copy-up writes the temporary data
+and metadata to the same ordered journal as the publishing rename. No
+implicit host barrier is needed between them. A checkpoint ending before
+the rename cannot publish the new name. Explicit file and filesystem
+syncs still wait for the host, and other uppers retain the pre-rename sync.
+To check each boundary in a disposable native WAL guest, run
+[`python3 tests/wal_copyup.py MODE FILE`](tests/wal_copyup.py) with
+`fsync`, `fdatasync` or `syncfs` and a fresh, nonempty, single-link image
+file. The probe changes the file and renames it in the `syncfs` case.
+Compare the printed digest with the named host upper file immediately
+after each run, before issuing another sync.
+
+In a disposable native WAL guest, run
+`python3 tests/wal_copyup_writes.py FILE1 FILE2 FILE3` with three distinct, writable,
+single-link regular files from the image (1 to 65536 bytes each). The
+[probe](tests/wal_copyup_writes.py) overwrites them. It checks truncation, partial
+writes, `fsync`, `fdatasync` and `O_SYNC`. Expect `WAL_COPYUP_OK`.
+
+To reproduce a slow host, use a test build that delays the first call to
+`finish` in [barrier.rs](../crates/pvisor-vm/src/root_stage/barrier.rs)
+by 34 seconds after the guest is ready. Arm the delay once immediately
+before running the probe with `--delayed-barrier` in an idle guest. Both
+ordinary opens must succeed. The first explicit `fsync` must return
+`ETIMEDOUT` and a retry must succeed.
+
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,
@@ -1419,12 +1517,12 @@ restart errors and restores temporary signal masks. A nonempty queue uses
 the normal locked selection path, even if its signals are masked or ignored.
 Process-group and all-process SIGKILL broadcasts exclude concurrent forks
 from escaping the signal. A caller already targeted by the broadcast fails
-child publication with EAGAIN, returning any reserved pidfd slot. Build
-[the race probe](tests/kill_fork.c) with `cc -O2 -static` and run it in a
-two-vCPU guest with a PID 1 reaper. Each of the 100 trials requires pipe
+child publication with EAGAIN, returning any reserved pidfd slot. Run
+`mise run linux-compat -- check --cpus 2 --filter syscall/kill/fork-group-race`
+in a guest with a PID 1 reaper. Each of the 100 trials requires pipe
 EOF after the first group kill, before reaping the leader.
 
-The [KVM regression probe](tests/signal_return.c) checks mask restoration,
+The [KVM regression probe](../crates/pvisor-linux-compat/src/linux/signal.rs) checks mask restoration,
 interrupted versus restarted pipe reads, concurrent process- and
 thread-directed delivery, and both `SIGCONT` and `SIGKILL` after a confirmed
 `SIGSTOP`. On x86_64 it also checks `PTRACE_SYSCALL` entry
@@ -1432,12 +1530,12 @@ and exit stops, the original syscall number and the returned PID. It edits
 RCX and R11 at the exit stop and checks that the child observes both edits
 via the IRET fallback. The task checks for tracing on both sides of the
 syscall, including after blocking.
-The `test_unprivileged_traceme_exec` case in `tests/terminal_compat.py`
+The `syscall/ptrace/unprivileged-exec` case
 checks that a child without `CAP_SYS_PTRACE` can request tracing by
 its parent, stop on exec and resume to exit under relational Yama policy.
 On x86-64, exec also randomizes the position of the initial stack tables
 below the argument strings, independently of the page-aligned mapping.
-`test_exec_stack_subpage_randomization` checks repeated execs with identical
+`syscall/execve/stack-randomization` checks repeated execs with identical
 arguments and environment in guests with address randomization enabled.
 See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
 
@@ -1561,10 +1659,8 @@ run exits 1 for any difference and 0 for agreement. VM errors, timeouts
 and missing or malformed records abort the comparison. Check the per-VM
 `.out` and `.err` files for partial runs.
 
-To check argument scanning independently, compile `tests/exec_argv_scan.c`
-with the same Zig command. Run it as `/probe 172:0:22072` in each VM. Expect
-`172:0:22072` and exit status 0. This exercises musl `sscanf` on the final
-argument before any syscall scenario runs.
+`syscall/execve/musl-argv-scan` exercises musl `sscanf` on the final
+argument `172:0:22072` and checks the exact output and exit status.
 
 ### Stateful syscall comparisons
 
@@ -1594,23 +1690,12 @@ step for each token. `--recheck` replays the first failing token per scenario
 in fresh VMs and checks both complete traces against the original run.
 The exit codes and per-VM logs follow the syscall differential test above.
 
-For fixed assertions, build `tests/syscall_edges.c` with the same compiler
-options and run as `/probe` without arguments. Expect `SYSCALL_EDGES_OK`
-and exit status 0 on both kernels.
-
-Run `tests/credentials_edges.c` and `tests/wal_attributes.c` the same way
-in separate fresh VM pairs. Expect `CREDENTIALS_OK` and `WAL_ATTRIBUTES_OK`
-respectively, with successful writeback. The credential probe checks
-duplicate supplementary groups, failed replacements, and dumpable state
-across threads, fork, identity changes and ordinary exec. The dumpable
-flag does not enable core file generation. The attribute probe checks
-hard links, descriptor access after name reuse and a dangling symbolic link.
-
-Build and run `tests/process_edges.c` in a fresh VM pair as above. Expect
-`PROCESS_EDGES_OK` and exit status 0. This probe modifies UID 0 I/O priorities
-inside the guest. It checks raw and aggregate priorities, fork and CLONE_IO,
-ptrace error ordering and resume, time namespace transitions, and file table
-and umask sharing after failed unshare.
+For deterministic regressions use the Rust kit's `syscall`, `procfs`,
+`sysfs`, `devfs`, `tmpfs` and `cgroupfs` selectors. Use `--staged --filter vfs`
+for hard links, descriptor access after name reuse and dangling links on
+the staged root. The `syscall/ioprio_set` case changes UID 0 I/O priorities
+only inside the guest. The `syscall/prctl` case checks dumpable state;
+this does not enable core file generation.
 
 RNGK models the UID 0 kernel worker contribution to I/O priority as a shared
 value because kernel workers have no POSIX task IDs. These checks cover the
@@ -1626,8 +1711,6 @@ Build each probe with the Zig flags above. Run each as `/probe` in a fresh
 | Probe | Marker | Checks |
 | --- | --- | --- |
 | `tests/runtime_edges.c` | `RUNTIME_EDGES_OK` | Clock resolution and ticks, RR interval, robust owner death, queued signal payloads and default protection key |
-| `tests/io_edges.c` | `IO_EDGES_OK` | Datagram batches, partial reads, file offsets, overlapping hard links, cross-filesystem rejection, readahead and writeback |
-| `tests/futex_edges.c` | `FUTEX_EDGES_OK` | Vector waits, bit masks, timeouts, requeue, legacy wake and shared memory across fork |
 
 See the [ARM64 syscall triage](tests/ENOSYS.md) for the tested Linux FW
 configuration, implementation limits and the remaining calls by priority.
@@ -1685,15 +1768,13 @@ exit status. Use `--case VCPUS:MIB` (repeatable) to target particular pairs.
 Each run gets a fresh rootfs and has a 30-second deadline; increase `--timeout`
 on hosts with fewer physical CPUs.
 
-`tests/affinity.c` checks that `fork` and `pthread_create` inherit a singleton
+`syscall/sched_setaffinity` checks that `fork` and `pthread_create` inherit a singleton
 CPU mask, run on that CPU, and keep the inherited mask after the creator
 changes its own. It also checks self-migration, repeated remote mask
 changes, empty-mask rejection, and waking a fair peer on an idle CPU.
-Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
-and run as `/probe` in a fresh root with two vCPUs. Expect
-`AFFINITY_INHERITANCE_OK` and exit zero.
+Run `mise run linux-compat -- check --cpus 2 --filter syscall/sched_setaffinity`.
 
-The Linux/KVM probe `tests/fork_cow.c` needs at least three vCPUs. It checks
+The `syscall/fork` and `syscall/madvise` probes need at least three vCPUs. They check
 parent/child private writes with active sibling threads, remote visibility
 after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
 discard across a hole. `tests/rcu_idle.c` checks anonymous memory
@@ -1706,8 +1787,8 @@ Each CPU reports once per generation. Task switches, idle transitions and
 eligible returns to user mode drain at most 32 callbacks each. This allows
 a syscall loop to release evicted pages without waiting for another runnable
 task. A CPU cannot halt while ready callbacks remain.
-`tests/maps_fault.c` reads `/proc/self/maps` into untouched buffers while
-another thread changes mappings. Expect `MAPS_FAULT_OK` on one or more vCPUs.
+`procfs/maps/concurrent-copyout` reads `/proc/self/maps` into untouched
+buffers while another thread changes mappings.
 
 The x86 image starts at 2 MiB. The guest uses 64 KiB task
 stacks. Virtio-fs small DMA pools grow on demand per device. Each direction

@@ -4,9 +4,9 @@ use pvisor_guest::api::{GuestConfig, StdinMode};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
     process::{Command, Stdio},
@@ -150,12 +150,6 @@ impl Processes {
         rows: u16,
         columns: u16,
     ) -> io::Result<()> {
-        if rows == 0 || columns == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PTY dimensions must be nonzero",
-            ));
-        }
         let state = self.0.lock().unwrap();
         let child = state
             .children
@@ -171,13 +165,7 @@ impl Processes {
             .terminal
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "process has no PTY"))?;
-        let size = libc::winsize {
-            ws_row: rows,
-            ws_col: columns,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        check(unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) })
+        resize_terminal(terminal, rows, columns)
     }
     pub(super) fn reclaim_allocator(
         &self,
@@ -416,10 +404,26 @@ fn command(config: &GuestConfig) -> io::Result<Command> {
     Ok(command)
 }
 
+pub(super) fn resize_terminal(terminal: &impl AsRawFd, rows: u16, columns: u16) -> io::Result<()> {
+    if rows == 0 || columns == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PTY dimensions must be nonzero",
+        ));
+    }
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    check(unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) })
+}
+
 pub(super) type ProcessOutput = Vec<(Box<dyn Read + Send>, u8)>;
 pub(super) struct Spawned {
     pub(super) process: Process,
-    pub(super) input: Option<Box<dyn Write + Send>>,
+    pub(super) input: Option<File>,
     pub(super) outputs: ProcessOutput,
 }
 
@@ -484,7 +488,7 @@ impl Processes {
             // child must always enter the PID-1 registry, including EMFILE paths.
             let terminal = master.try_clone()?;
             let input = if interactive {
-                Some(Box::new(master.try_clone()?) as Box<dyn Write + Send>)
+                Some(master.try_clone()?)
             } else {
                 None
             };
@@ -513,7 +517,7 @@ impl Processes {
                 let writer = unsafe { File::from_raw_fd(fds[1]) };
                 nonblocking(&writer)?;
                 command.stdin(reader);
-                Some(Box::new(writer) as Box<dyn Write + Send>)
+                Some(writer)
             } else {
                 None
             };
@@ -521,12 +525,8 @@ impl Processes {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
             let mut child = command.spawn()?;
-            let input = attached_input.or_else(|| {
-                child
-                    .stdin
-                    .take()
-                    .map(|s| Box::new(s) as Box<dyn Write + Send>)
-            });
+            let input =
+                attached_input.or_else(|| child.stdin.take().map(OwnedFd::from).map(File::from));
             let output = if capture {
                 vec![
                     (
@@ -553,6 +553,7 @@ impl Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn attached_launch_preserves_absent_home_but_legacy_launch_defaults_it() {

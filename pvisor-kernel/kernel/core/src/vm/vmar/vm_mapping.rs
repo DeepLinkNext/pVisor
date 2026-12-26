@@ -1076,6 +1076,7 @@ impl MappedVmo {
 
 impl Drop for MappedVmo {
     fn drop(&mut self) {
+        self.vmo.mapping_dropped();
         if self.is_writable_tracked {
             self.vmo.writable_mapping_status().decrement();
         }

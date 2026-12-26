@@ -52,11 +52,6 @@ impl CpuClock {
             self.add_shared(nanos);
         }
     }
-
-    /// Reads the current time of this clock in [`Jiffies`].
-    pub(crate) fn read_jiffies(&self) -> Jiffies {
-        Jiffies::from_duration(self.read_time())
-    }
 }
 
 impl Clock for CpuClock {

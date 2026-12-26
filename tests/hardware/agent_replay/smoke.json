@@ -1,0 +1,37 @@
+[
+  {
+    "step": 1,
+    "command": "cd /app && git status --short",
+    "sha256": "c9ecb2e424b779f11712026a6d13e05733a505a79c3b77d45475b14b4b6b0617"
+  },
+  {
+    "step": 2,
+    "command": "mkdir -p www/docs/static && printf '%s\\n' '{\"version\":1}' > www/docs/static/schema.json && git add www/docs/static/schema.json",
+    "sha256": "ba6c7c707266b465baae29ab70ba41aec01fc6991ef56c5067972cc26207b54c"
+  },
+  {
+    "step": 3,
+    "command": "python3 - <<'PYTHON'\nfrom pathlib import Path\np = Path('www/docs/static/schema.json')\nassert p.read_text().strip() == '{\"version\":1}'\np.write_text('{\"version\":2}\\n')\nPYTHON",
+    "sha256": "524551d64265674fd5f4c08adae7a45a8ed4bc15581171ec383153e8e3a1ac88"
+  },
+  {
+    "step": 4,
+    "command": "cd /app && git diff www/docs/static/schema.json",
+    "sha256": "d5217d7c90e9922397ccee739dae45e0973ea1b8f788d3727b65aafd3e89d23f"
+  },
+  {
+    "step": 5,
+    "command": "python3 - <<'PYTHON'\nimport mmap, os, subprocess, tempfile\npage = mmap.PAGESIZE\nwith tempfile.TemporaryDirectory() as d:\n    path = d + '/source'\n    with open(path, 'w+b') as f:\n        f.truncate(4 * page)\n        os.pwrite(f.fileno(), b'A' * page, 0)\n        os.pwrite(f.fileno(), b'D' * page, 3 * page)\n        with mmap.mmap(f.fileno(), 4 * page) as view:\n            view[page:2*page] = b'B' * page\n            subprocess.run(['cp', path, d + '/copy'], check=True)\n            with open(d + '/copy', 'rb') as copy:\n                assert copy.read() == view[:]\n            view.flush()\nprint('mapped copy ok')\nPYTHON",
+    "sha256": "56618eeb4212c142d2dd4309b9d2e274446446ce43cf2ce5f51cfcd8cf662ab5"
+  },
+  {
+    "step": 6,
+    "command": "python3 - <<'PYTHON'\nimport mmap, socket\nwith socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as b:\n    b.bind(('127.0.0.1', 0))\n    b.settimeout(3)\n    with mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as buf:\n        assert a.sendto(b'hello', b.getsockname()) == 5\n        assert b.recv_into(buf) == 5 and buf[:5] == b'hello'\nprint('udp ok')\nPYTHON",
+    "sha256": "6a3e3498a21a60b651afd58dc33508c530ce8d407f4f2f6d55314b103ba32bf6"
+  },
+  {
+    "step": 7,
+    "command": "git diff --check && git diff --stat HEAD",
+    "sha256": "4da44600eeaad5b38829c4b21687181b3f3a314c7c61f54d86fd48960fbd7cea"
+  }
+]

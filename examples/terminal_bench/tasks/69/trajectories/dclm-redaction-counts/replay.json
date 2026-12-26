@@ -1,0 +1,22 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 1,
+      "tool_calls": [
+        {
+          "tool_call_id": "local-redaction",
+          "function_name": "bash_command",
+          "arguments": {
+            "duration": 1,
+            "keystrokes": "python3 -IB - <<'PY'\nimport json, re\nfrom pathlib import Path\n\nroot = Path('/app/dclm')\nrules = {\n    'aws-access-key-id': rb'\\bAKIA[A-Za-z0-9]{16}\\b',\n    'aws-secret-access-key': rb'(AWS_SECRET_ACCESS_KEY[^\\r\\n=]{0,8}=\\s*[\"\\x27]?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])',\n    'github-token': rb'\\bghp_[A-Za-z0-9]{36}\\b',\n    'huggingface-token': rb'\\bhf_[A-Za-z0-9]{32}\\b',\n}\ncounts = dict.fromkeys(rules, 0)\nfor path in root.rglob('*'):\n    if '.git' in path.parts or path.is_symlink() or not path.is_file():\n        continue\n    original = path.read_bytes()\n    if b'\\0' in original:\n        continue\n    data = original\n    for name, pattern in rules.items():\n        replacement = (rb'\\g<1>' if name == 'aws-secret-access-key' else b'') + f'<your-{name}>'.encode()\n        data, hits = re.subn(pattern, replacement, data)\n        counts[name] += hits\n    if data != original:\n        path.write_bytes(data)\n        if path.read_bytes() != data or any(re.search(p, data) for p in rules.values()):\n            raise ValueError('Redaction failed')\nif not all(counts.values()):\n    raise ValueError('Expected all four fixture categories')\nPath('/tmp/redactions.json').write_text(json.dumps(counts) + '\\n')\nPY\n"
+          }
+        }
+      ]
+    }
+  ]
+}

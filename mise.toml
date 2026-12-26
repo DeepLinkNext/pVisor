@@ -129,13 +129,17 @@ if [[ $# -eq 0 ]]; then set -- -p pvisor-cli; fi
 cargo check --locked "$@"
 '''
 
-[tasks.check-core-budget]
+[tasks.check-application-boundaries]
 description = "报告运行时规模并检查应用依赖边界；不限制指标增长"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-python3 scripts/ci/check_core_budget.py "$@"
+python3 scripts/ci/check_application_boundaries.py "$@"
 '''
+
+[tasks.check-core-budget]
+hide = true
+run = 'mise run check-application-boundaries -- "$@"'
 
 [tasks.check-release-artifacts]
 description = "检查双平台发行制品的完整性与元数据；其余参数传给校验器"
@@ -184,13 +188,17 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 python3 benchmark/docs.py check
-python3 scripts/check-reference.py
-python3 scripts/check-docs.py --preflight-build
+python3 scripts/docs/check_reference.py
+python3 scripts/docs/check_site.py --preflight-build
 rm -rf docs/site
 PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.en.toml
 PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.zh.toml
-python3 scripts/check-docs.py "$@"
+python3 scripts/docs/check_site.py "$@"
 '''
+
+[tasks.docs-record-json]
+description = "使用本地 CLI 采集文档中的 JSON 示例和来源记录"
+run = 'python3 scripts/docs/record_json.py "$@"'
 
 [tasks.docs-serve]
 description = "本地 zh/en 预览；其余参数传给 Zensical"
@@ -203,7 +211,7 @@ case "$1" in
   *) echo "expected zh or en, got: $1" >&2; exit 2 ;;
 esac
 shift
-if ! python3 scripts/check-docs.py --preflight-build; then
+if ! python3 scripts/docs/check_site.py --preflight-build; then
   echo "warning: documentation preflight failed; continuing live preview" >&2
 fi
 export PVISOR_DOCS_LIVE=1
@@ -476,7 +484,7 @@ cargo fmt --all -- "$@"
 '''
 
 [tasks.fw]
-description = "action: build / test；其余参数传给对应操作"
+description = "action: build / extract / test；其余参数传给对应操作"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -485,8 +493,9 @@ action="$1"
 shift
 case "$action" in
   build) uv run --locked --only-group dev python scripts/packaging/firmware.py --target-dir "$CARGO_TARGET_DIR" "$@" ;;
+  extract) python3 scripts/packaging/extract_kernel.py "$@" ;;
   test) uv run --locked --only-group dev python -m unittest discover -s fw/tests -v "$@" ;;
-  *) echo "expected build or test, got: $action" >&2; exit 2 ;;
+  *) echo "expected build, extract or test, got: $action" >&2; exit 2 ;;
 esac
 '''
 
@@ -508,6 +517,32 @@ case "$action" in
 esac
 '''
 
+[tasks.linux-compat]
+description = "Rust Linux ABI kit: list / check [--filter category/subject/case]"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(uname -s) == Linux ]] || { echo "Linux host required" >&2; exit 2; }
+target="$(uname -m)-unknown-linux-musl"
+case "$target" in
+  x86_64-*) ;;
+  *) echo "unsupported target: $target" >&2; exit 2 ;;
+esac
+cargo rustc --locked -p pvisor-linux-compat --target "$target" --bin pvisor-linux-compat -- -C linker=rust-lld
+kit="$CARGO_TARGET_DIR/$target/debug/pvisor-linux-compat"
+if [[ $# == 0 ]]; then set -- check; fi
+if [[ $1 == check ]]; then
+  shift
+  kernel="${PVISOR_REFERENCE_KERNEL:-/boot/vmlinuz-$(uname -r)}"
+  [[ -r "$kernel" ]] || { echo "Set PVISOR_REFERENCE_KERNEL to a readable stock Linux bzImage" >&2; exit 2; }
+  firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:-$(mise run fw -- build --target "$target")}"
+  export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-$(mise run kernel -- build)}"
+  cargo build --locked -p pvisor-vm --example vm_api_case
+  exec "$kit" check --kernel "$kernel" --runner "$CARGO_TARGET_DIR/debug/examples/vm_api_case" --firmware "$firmware" "$@"
+fi
+exec "$kit" "$@"
+'''
+
 [tasks.install-cli]
 description = "install-cli"
 hide = true
@@ -518,10 +553,9 @@ if [[ $# -gt 0 ]]; then echo "too many arguments for install-cli" >&2; exit 2; f
 mise run build -- release
 install_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
 mkdir -p "$install_root/bin"
-binaries=(pvisor pvisor-replay pvisor-daemon)
-for binary in "${binaries[@]}"; do
+while read -r _ binary; do
   install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$install_root/bin/$binary"
-done
+done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
 if [[ "$(uname -s)" == Darwin ]]; then
   install -m 644 "$CARGO_TARGET_DIR/release/libkrunfw.SOURCE" "$install_root/bin/libkrunfw.SOURCE"
 fi

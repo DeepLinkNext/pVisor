@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.repository == 'DeepLink-org/pvisor'
+    if: github.repository == 'DeepLinkNext/pVisor'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -58,7 +58,7 @@ jobs:
 
   publish:
     needs: prepare
-    if: github.repository == 'DeepLink-org/pvisor' && (github.event_name == 'push' || inputs.publish)
+    if: github.repository == 'DeepLinkNext/pVisor' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm

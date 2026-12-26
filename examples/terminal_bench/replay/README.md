@@ -119,6 +119,18 @@ key batches with no completion check; these must not be counted as
 successful commands. In the example above, call 101 is the last recorded
 shell boundary, not the last input.
 
+For a reviewed shell trace ending with two consecutive completion turns,
+`--sync-commands --confirmed-shell` uses the recorded shell prompt on the
+last confirmation as the boundary for the preceding newline-terminated command.
+The confirmations send no input. The live shell still has to return a fresh
+prompt, and its actual exit status is recorded. This is opt-in for task #3.
+
+For a synchronized, newline-terminated shell command that walks `/proc`,
+`--hold-paste-client CALL_ID` keeps the tmux paste client alive until the
+fresh shell prompt. The controller starts the recorded delay only after
+tmux acknowledges the paste. This avoids removing the client's PID directory
+mid-walk; it neither changes the command nor suppresses traversal errors.
+
 For a single noninteractive local probe, `--require-probe-exit` explicitly
 requires a fresh Bash prompt and exit status zero after the recorded wait.
 This is not inferred for upstream trajectories or interactive commands.
@@ -156,7 +168,8 @@ so `pkill -f python3` in a trace targets Python workers rather than the
 replay controller. It does not change signal handling or isolate processes.
 
 Run `python3 -B test_replay.py` in this directory for prompt unit tests.
-Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools
+Set `REPLAY_GUEST_TEST=1` inside a disposable guest with the replay tools,
+`grep` and `pkill` (Debian package `procps`)
 to include the live tmux tests. They use the replay socket exclusively.
 
 The runner checks for 12 GiB of free space before each trial. It uses

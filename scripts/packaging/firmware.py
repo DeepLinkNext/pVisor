@@ -342,11 +342,13 @@ def firmware_build_directory(work: Path, macos: bool):
                 str(image),
             ],
             check=True,
+            stdout=sys.stderr,
         )
         volume.mkdir()
         subprocess.run(
             ["hdiutil", "attach", "-nobrowse", "-mountpoint", str(volume), str(image)],
             check=True,
+            stdout=sys.stderr,
         )
         attached = True
         build = volume / "fw"
@@ -355,7 +357,7 @@ def firmware_build_directory(work: Path, macos: bool):
     finally:
         # Do not remove a mounted volume if detach fails, including a partial attach.
         if attached or volume.is_mount():
-            subprocess.run(["hdiutil", "detach", str(volume)], check=True)
+            subprocess.run(["hdiutil", "detach", str(volume)], check=True, stdout=sys.stderr)
         shutil.rmtree(temporary)
 
 
@@ -460,7 +462,7 @@ def build_firmware(
                 ["-C", str(build), "-j", jobs or str(min(os.cpu_count() or 1, 8)), "all"]
             )
             print(f"Building in-tree firmware: {shlex.join(command)}", file=sys.stderr)
-            subprocess.run(command, check=True, env=env)
+            subprocess.run(command, check=True, env=env, stdout=sys.stderr)
             built_output = build / name
             if not built_output.is_file():
                 raise RuntimeError(f"Firmware build did not produce {built_output}")

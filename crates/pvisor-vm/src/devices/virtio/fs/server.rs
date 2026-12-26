@@ -167,8 +167,7 @@ impl WalSpool {
             return Ok(true);
         } else if offset >= start && next <= *end && offset >= synced {
             let mut prior = vec![0; bytes.len()];
-            self.file
-                .read_exact_at(&mut prior, crate::root_stage::wal_spool_offset(offset))?;
+            self.stage.read_wal(&self.file, offset, &mut prior)?;
             if prior != bytes {
                 return Err(einval());
             }
@@ -179,7 +178,12 @@ impl WalSpool {
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        if offset
+        let pos = if self.stage.handoff_enabled() {
+            offset & !crate::root_stage::WAL_CHECKPOINT_READ
+        } else {
+            offset
+        };
+        if pos
             .checked_add(bytes.len() as u64)
             .is_none_or(|n| n > *self.end.lock().unwrap())
         {
@@ -565,6 +569,15 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0; size as usize];
         if append {
             r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+            if offset == crate::root_stage::WAL_HANDOFF {
+                return match spool.stage.handoff(&spool.file, &buf) {
+                    Ok(()) => reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w),
+                    Err(e) => {
+                        self.profile.add("wal_handoff_errors", 1);
+                        reply_error(linux_error(e), header.unique, w)
+                    }
+                };
+            }
             if offset == crate::root_stage::WAL_RELEASE {
                 return match spool.stage.reclaim(&spool.file, &buf) {
                     Ok(bytes) => {

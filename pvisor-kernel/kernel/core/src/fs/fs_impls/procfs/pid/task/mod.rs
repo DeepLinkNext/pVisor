@@ -8,12 +8,14 @@ use crate::{
         file::{InodeType, mkmod},
         procfs::{
             StaticEntryWithOps,
+            net::NetDirOps,
+            numeric_name,
             pid::task::{
                 auxv::AuxvFileOps, cgroup::CgroupFileOps, cmdline::CmdlineFileOps,
-                comm::CommFileOps, environ::EnvironFileOps, exe::ExeSymOps, fd::FdDirOps,
+                comm::CommFileOps, environ::EnvironFileOps, fd::FdDirOps,
                 gid_map::GidMapFileOps, maps::MapsFileOps, mem::MemFileOps,
                 mountinfo::MountInfoFileOps, mounts::MountsFileOps, mountstats::MountStatsFileOps,
-                ns::NsDirOps, oom_score_adj::OomScoreAdjFileOps, stat::StatFileOps,
+                ns::NsDirOps, oom_score_adj::OomScoreAdjFileOps, path::TaskPath, stat::StatFileOps,
                 status::StatusFileOps, uid_map::UidMapFileOps,
             },
             template::{
@@ -26,7 +28,7 @@ use crate::{
     },
     prelude::*,
     process::{Process, pid_table, pid_table::PidEntry, posix_thread::AsPosixThread},
-    thread::{Thread, Tid},
+    thread::Thread,
 };
 
 mod auxv;
@@ -34,7 +36,6 @@ mod cgroup;
 mod cmdline;
 mod comm;
 mod environ;
-mod exe;
 mod fd;
 mod gid_map;
 mod maps;
@@ -44,6 +45,7 @@ mod mounts;
 mod mountstats;
 mod ns;
 mod oom_score_adj;
+mod path;
 pub(super) mod stat;
 mod status;
 mod uid_map;
@@ -109,8 +111,13 @@ impl TidDirOps {
         ("cgroup", InodeType::File, CgroupFileOps::new_inode),
         ("cmdline", InodeType::File, CmdlineFileOps::new_inode),
         ("comm", InodeType::File, CommFileOps::new_inode),
+        ("cwd", InodeType::SymLink, |dir, parent| {
+            TaskPath::Cwd.new_inode(dir, parent)
+        }),
         ("environ", InodeType::File, EnvironFileOps::new_inode),
-        ("exe", InodeType::SymLink, ExeSymOps::new_inode),
+        ("exe", InodeType::SymLink, |dir, parent| {
+            TaskPath::Exe.new_inode(dir, parent)
+        }),
         ("fd", InodeType::Dir, FdDirOps::<fd::FileSymOps>::new_inode),
         (
             "fdinfo",
@@ -121,12 +128,16 @@ impl TidDirOps {
         ("mem", InodeType::File, MemFileOps::new_inode),
         ("mountinfo", InodeType::File, MountInfoFileOps::new_inode),
         ("mountstats", InodeType::File, MountStatsFileOps::new_inode),
+        ("net", InodeType::Dir, |_, parent| NetDirOps::new_inode(parent)),
         ("ns", InodeType::Dir, NsDirOps::new_inode),
         (
             "oom_score_adj",
             InodeType::File,
             OomScoreAdjFileOps::new_inode,
         ),
+        ("root", InodeType::SymLink, |dir, parent| {
+            TaskPath::Root.new_inode(dir, parent)
+        }),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
         ("uid_map", InodeType::File, UidMapFileOps::new_inode),
@@ -199,7 +210,7 @@ impl ProcDirOps for TaskDirOps {
     }
 
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        let Ok(tid) = name.parse::<Tid>() else {
+        let Some(tid) = numeric_name::<u32>(name) else {
             return_errno_with_message!(Errno::ENOENT, "the name is not a valid TID");
         };
 
@@ -271,7 +282,7 @@ impl ProcDirOps for TaskDirOps {
     }
 
     fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
-        if name.parse::<Tid>().is_err() {
+        if numeric_name::<u32>(name).is_none() {
             // For non-numeric names, the set of valid children does not change over time,
             // so we can rely on the cache without revalidating.
             return true;
@@ -287,7 +298,7 @@ impl ProcDirOps for TaskDirOps {
     }
 
     fn revalidate_absent(&self, name: &str) -> bool {
-        let Ok(tid) = name.parse::<Tid>() else {
+        let Some(tid) = numeric_name::<u32>(name) else {
             return true;
         };
 

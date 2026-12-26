@@ -882,6 +882,23 @@ fn memory_pressure(child: bool) -> io::Result<()> {
 fn pipe_pressure() -> io::Result<()> {
     use std::io::Read;
 
+    const RLIMIT_NOFILE: i32 = 7;
+    unsafe extern "C" {
+        fn getrlimit(resource: i32, limits: *mut [u64; 2]) -> i32;
+        fn setrlimit(resource: i32, limits: *const [u64; 2]) -> i32;
+    }
+    // Exercise memory exhaustion, not the lower default descriptor limit.
+    let mut limits = [0; 2];
+    // SAFETY: Linux musl's struct rlimit is two consecutive 64-bit limits.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    limits[0] = limits[1];
+    // SAFETY: Preserve the inherited hard limit of this disposable guest process.
+    if unsafe { setrlimit(RLIMIT_NOFILE, &limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
     // The runner caps RAM at 128 MiB. Every live pipe owns 64 KiB.
     let mut pipes = Vec::with_capacity(2048);
     loop {

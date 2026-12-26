@@ -1,0 +1,13 @@
+{
+  "number": 27,
+  "trial": "distribution-search__9MCmynu",
+  "replay_trials": [
+    "distribution-search__9MCmynu",
+    "distribution-search__S4qy477",
+    "distribution-search__SnGb9RW",
+    "distribution-search__nhtWkXT"
+  ],
+  "outputs": ["/app/dist.npy"],
+  "artifact_limit_mib": 2,
+  "solution_verifier_sha256": "02bca54db4849b7c911253fb92f941e21db8b1eea13261a7e5a9871fca68b4ed"
+}

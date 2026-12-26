@@ -31,7 +31,7 @@ use crate::{
     },
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
-    util::read_segments,
+    util::{VmWriterArray, read_segments},
     vm::{page_cache::Vmo, vmar::FileMmapRequest},
 };
 
@@ -363,6 +363,18 @@ pub trait FileOps {
     ) -> Result<usize> {
         read_segments(writers, |done, writer| {
             self.read_at(offset + done, writer, status_flags)
+        })
+    }
+
+    /// Streams with message boundaries or a minimum read size must treat all
+    /// segments as one request. Other streams ignore the offset on each read.
+    fn read_stream_vectored(
+        &self,
+        writers: &mut VmWriterArray,
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        read_segments(writers.writers_mut(), |_, writer| {
+            self.read_at(0, writer, flags)
         })
     }
 

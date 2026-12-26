@@ -1,0 +1,76 @@
+name: Linux compatibility
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Stock Linux vs Linux FW and RNGK / x86_64 KVM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          static-musl: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-compat
+      - name: Prepare independent Ubuntu kernel and KVM
+        run: |
+          bash scripts/ci/ubuntu-apt-get.sh install -y --no-install-recommends qemu-system-x86 cpio
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          # The GA 6.8 kernel predates RWF_NOAPPEND and pids.peak. Extract
+          # the HWE image without installing it or changing the runner's boot.
+          cd "$RUNNER_TEMP"
+          image="$(apt-cache depends linux-image-generic-hwe-24.04 |
+            awk '/Depends: linux-image-[0-9].*-generic$/ {print $2; exit}')"
+          test -n "$image"
+          apt-get download "$image"
+          dpkg-deb -x "$image"_*.deb reference
+          install -m 0644 reference/boot/vmlinuz-* linux.bzImage
+          mise exec -- rustup target add x86_64-unknown-linux-musl
+      - name: Check inventory, selectors and result validation
+        run: mise run test -- pvisor-linux-compat
+      - name: Compare the same static binary on all three kernels
+        env:
+          PVISOR_REFERENCE_KERNEL: ${{ runner.temp }}/linux.bzImage
+        run: |
+          native="$(mise run kernel -- build --prepare-toolchain)"
+          firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+          export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" PVISOR_CASE_VM_FIRMWARE_PATH="$firmware"
+          status=0
+          for cpus in 1 2 4; do
+            mise run linux-compat -- check --cpus "$cpus" --report "$RUNNER_TEMP/compat-$cpus.json" || status=1
+          done
+          for category in vfs virtiofs syscall/lseek; do
+            mise run linux-compat -- check --staged --filter "$category" \
+              --report "$RUNNER_TEMP/compat-staged-${category##*/}.json" || status=1
+          done
+          exit "$status"
+      - name: Summarize compatibility by kernel
+        if: always()
+        run: |
+          {
+            echo '### Linux compatibility'
+            echo '| Configuration | Kernel | Checked | Contract failures | Differences from stock Linux |'
+            echo '| --- | --- | ---: | ---: | ---: |'
+            for report in "$RUNNER_TEMP"/compat-*.json; do
+              [[ -f "$report" ]] || continue
+              jq -r --arg run "$(basename "$report" .json)" '
+                .kernels[] as $k | $k.target as $t |
+                [.cases[] | select(.observations | has($t))] as $cases |
+                "| \($run) | \($t) \($k.release) | \($cases | length) | \([$cases[] | select(.contract_failures | index($t))] | length) | \([$cases[] | select(.differs_from_linux | index($t))] | length) |"
+              ' "$report"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-compat
+          path: ${{ runner.temp }}/compat-*.json
+          if-no-files-found: warn

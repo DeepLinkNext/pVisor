@@ -6,8 +6,10 @@ from unittest import mock
 
 from tests.fixtures import ROOT, workspace
 
-check_translations = runpy.run_path(str(ROOT / "scripts/check-docs.py"))["check_translations"]
-reference = runpy.run_path(str(ROOT / "scripts/check-reference.py"))
+TOOLS = ROOT / "scripts/docs"
+SITE_CHECK = TOOLS / "check_site.py"
+check_translations = runpy.run_path(str(SITE_CHECK))["check_translations"]
+reference = runpy.run_path(str(TOOLS / "check_reference.py"))
 
 
 class NativeDocumentationTests(unittest.TestCase):
@@ -135,7 +137,7 @@ def _make_generated_site(tmp_path, resources):
                 }
             )
         )
-    checker = runpy.run_path(str(ROOT / "scripts/check-docs.py"))["check"]
+    checker = runpy.run_path(str(SITE_CHECK))["check"]
     resources.enter_context(mock.patch.dict(checker.__globals__, {"ROOT": site}))
     resources.enter_context(
         mock.patch.dict(
@@ -151,7 +153,7 @@ class DocsTests(unittest.TestCase):
         import ctypes
         import errno
 
-        probe = runpy.run_path(str(ROOT / "scripts/check-docs.py"))["check_build_resources"]
+        probe = runpy.run_path(str(SITE_CHECK))["check_build_resources"]
         with workspace() as (tmp_path, resources):
             (tmp_path / "src/zh").mkdir(parents=True)
             (tmp_path / "site").mkdir()
@@ -425,7 +427,7 @@ class DocsTests(unittest.TestCase):
             write_locale_configs(tmp_path)
             site = tmp_path / "site"
             site.mkdir()
-            checker = runpy.run_path(str(ROOT / "scripts/check-docs.py"))["check"]
+            checker = runpy.run_path(str(SITE_CHECK))["check"]
             resources.enter_context(mock.patch.dict(checker.__globals__, {"ROOT": site}))
             resources.enter_context(
                 mock.patch.dict(
@@ -442,7 +444,7 @@ class DocsTests(unittest.TestCase):
             docs, checker = generated_site
             assert not (docs / "zensical.toml").exists()
             checker()
-            page = runpy.run_path(str(ROOT / "scripts/check-docs.py"))["Page"]
+            page = runpy.run_path(str(SITE_CHECK))["Page"]
             assert page(docs / "site/index.html").language == "en"
             assert page(docs / "site/zh/index.html").language == "zh"
             assert not (docs / "site/en").exists()

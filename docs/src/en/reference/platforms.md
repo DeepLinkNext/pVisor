@@ -35,8 +35,9 @@ Windows still produces a Linux payload; no host `pvisor-guest.exe` is needed.
 `containerd-shim-pvisor-v2` is delivered separately
 for Linux containerd integration. Guest workloads must be Linux programs.
 
-The [binary inventory and build targets](https://github.com/DeepLink-org/pvisor/blob/main/scripts/packaging/stage_wheel_binaries.py)
-list the programs. Adjacent-program permission checks and dispatch live in
+See the [product binary inventory](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)
+and [build targets](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py).
+Adjacent-program permission checks and dispatch live in
 [companion discovery and trust checks](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/companions.rs);
 pool calls live in [automatic pool discovery](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/src/cli/daemon.rs).
 

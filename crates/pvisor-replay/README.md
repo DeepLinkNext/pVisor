@@ -247,6 +247,11 @@ executor error, retain the stderr log, reap the child/group and allow a healthy
 successor using the same redirect path. These checks do not change supervision
 deadlines.
 
+Version probes have a five-second execution timeout and an 8192-byte combined
+output limit. During cleanup, a late reader can still drain buffered data and
+observe EOF without waiting for more output. An open pipe with no ready data
+counts as incomplete, even if the version banner has already arrived.
+
 ## Local continuation bridges
 
 Claude, Codex and OpenCode use private loopback bridges. Their protocol handlers
