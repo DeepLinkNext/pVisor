@@ -1871,11 +1871,16 @@ impl WalStage {
         let name = name.as_bytes().to_vec();
         match target {
             XattrTarget::Directory(directory) => {
+                let impure = name == b"user.overlay.impure";
                 self.commit(Operation::DirectoryXattr {
                     directory,
                     name,
                     value,
                 })?;
+                // OverlayFS maintains this marker even during deferred timestamp writeback.
+                if impure {
+                    return Ok(());
+                }
             }
             XattrTarget::File(object) => {
                 self.commit(Operation::FileXattr {
