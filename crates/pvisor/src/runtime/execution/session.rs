@@ -665,24 +665,14 @@ impl Session {
                 );
                 *self = previous.clone();
             }
-            SessionTransition::Completed(result) => self.complete(result)?,
+            SessionTransition::Completed(result) => return self.complete(result),
             SessionTransition::CompletionObserved { record, result } => {
                 if self.active_stage != record.stage_dir() {
                     return Ok(false);
                 }
                 self.validate_record_target(record)?;
                 match result {
-                    Some(result)
-                        if matches!(
-                            self.state,
-                            SessionState::Running
-                                | SessionState::Suspending
-                                | SessionState::Unknown
-                        ) =>
-                    {
-                        self.complete(result)?
-                    }
-                    Some(_) => return Ok(false),
+                    Some(result) => return self.complete(result),
                     None if self.state == SessionState::Unknown => return Ok(false),
                     None => self.state = SessionState::Unknown,
                 }
@@ -772,7 +762,7 @@ impl Session {
         Ok(())
     }
 
-    fn complete(&mut self, result: &RunResult) -> anyhow::Result<()> {
+    fn complete(&mut self, result: &RunResult) -> anyhow::Result<bool> {
         ensure!(
             result.state.is_terminal(),
             "cannot finish a Session with a nonterminal result"
@@ -782,10 +772,19 @@ impl Session {
                 && self.active_execution == result.execution_id.as_str(),
             "terminal Execution identity mismatch"
         );
+        if !matches!(
+            self.state,
+            SessionState::Running | SessionState::Suspending | SessionState::Unknown
+        ) {
+            return Ok(false);
+        }
         if result.completion_error.is_some() {
             // Only a later leased receipt observation can settle persistence.
+            if self.state == SessionState::Unknown {
+                return Ok(false);
+            }
             self.state = SessionState::Unknown;
-            return Ok(());
+            return Ok(true);
         }
         if result.state == RunState::Hibernated {
             let receipt = ExecutionSuspension::from_result(result)?;
@@ -804,7 +803,7 @@ impl Session {
             self.state = SessionState::Terminal;
             self.head = None;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1208,6 +1207,72 @@ mod tests {
                 .is_err()
         );
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
+    }
+
+    #[rstest::rstest]
+    #[case::duplicate(SessionState::Suspended)]
+    #[case::terminated(SessionState::Terminal)]
+    #[case::restore_admitted(SessionState::Restoring)]
+    #[case::successor_started(SessionState::Running)]
+    #[tokio::test]
+    async fn late_finish_cannot_revive_or_replace_a_reconciled_suspension(
+        #[case] state: SessionState,
+    ) {
+        use std::os::unix::fs::MetadataExt;
+        let (root, mut current, mut record, _, result) = fixture();
+        let server = current.clone();
+        current
+            .apply(SessionTransition::CaptureAdmitted {
+                id: "suspend",
+                suspend: true,
+                ram_storage: SnapshotRamStorage::Raw,
+            })
+            .unwrap();
+        current
+            .apply(SessionTransition::CompletionObserved {
+                record: &record,
+                result: Some(&result),
+            })
+            .unwrap();
+        match state {
+            SessionState::Suspended => {}
+            SessionState::Terminal => {
+                current.apply(SessionTransition::Terminated).unwrap();
+            }
+            SessionState::Restoring | SessionState::Running => {
+                let stage = root.path().join("executions/next");
+                current
+                    .apply(SessionTransition::RestoreAdmitted {
+                        id: "resume",
+                        stage: &stage,
+                        eager_ram: false,
+                    })
+                    .unwrap();
+                if state == SessionState::Running {
+                    record.storage = stage;
+                    record.execution_id = Some("execution-next".into());
+                    current
+                        .apply(SessionTransition::ExecutionStarted { record: &record })
+                        .unwrap();
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(current.state(), state);
+        current.write().unwrap();
+        let path = root
+            .path()
+            .join(super::super::super::session_execution::STATE);
+        let original = std::fs::File::open(&path).unwrap();
+        server.finish(&result).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            current.record_bytes().unwrap()
+        );
     }
 
     #[test]

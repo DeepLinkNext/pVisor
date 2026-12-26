@@ -376,8 +376,13 @@ impl Session {
         // exit, so terminal receipt persistence cannot deadlock the VM teardown.
         let _lease = session.lock_wait().await?;
         let mut session = session.current()?;
-        session.apply(SessionTransition::Completed(result))?;
-        session.write()
+        // Restore admission switches stage before the new Execution ID is known.
+        if session.active_stage == self.active_stage
+            && session.apply(SessionTransition::Completed(result))?
+        {
+            session.write()?;
+        }
+        Ok(())
     }
 }
 
