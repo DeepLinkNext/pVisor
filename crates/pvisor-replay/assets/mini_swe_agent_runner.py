@@ -20,13 +20,36 @@ def _load(path: Path) -> dict[str, Any]:
     return value
 
 
-def _action_messages(messages: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
-    result = []
-    for index, message in enumerate(messages):
-        extra = message.get("extra")
-        if isinstance(extra, dict) and isinstance(extra.get("actions"), list) and extra["actions"]:
-            result.append((index, message))
-    return result
+def _selected_messages(
+    messages: list[dict[str, Any]], batches: list[dict[str, Any]], after_step: int
+) -> list[tuple[int, dict[str, Any]]]:
+    if not isinstance(batches, list) or not batches or len(batches) != after_step:
+        raise ValueError("invalid planned replay boundary")
+    selected = []
+    previous = -1
+    for batch in batches:
+        index = batch["message_index"]
+        actions = batch["actions"]
+        if type(index) is not int or not previous < index < len(messages):
+            raise ValueError("invalid planned message index")
+        if (
+            not isinstance(actions, list)
+            or not actions
+            or not all(
+                isinstance(action, dict)
+                and isinstance(action.get("command"), str)
+                and isinstance(action.get("tool_call_id"), str)
+                for action in actions
+            )
+        ):
+            raise ValueError("invalid planned replay actions")
+        message = copy.deepcopy(messages[index])
+        message["extra"] = {**(message.get("extra") or {}), "actions": actions}
+        selected.append((index, message))
+        previous = index
+    if previous != len(messages) - 1:
+        raise ValueError("planned actions do not end at the prepared prefix")
+    return selected
 
 
 def _has_model_response(message: dict[str, Any]) -> bool:
@@ -47,15 +70,16 @@ def _preserved_messages_between_actions(
         extra = message.get("extra")
         is_interrupt = isinstance(extra, dict) and bool(extra.get("interrupt_type"))
         is_observation = (
-            message.get("role") in {"tool", "user"}
-            or message.get("type") == "function_call_output"
+            message.get("role") in {"tool", "user"} or message.get("type") == "function_call_output"
         )
         if skipped_observations < observation_count and is_observation and not is_interrupt:
             skipped_observations += 1
             continue
         preserved.append(copy.deepcopy(message))
     if skipped_observations != observation_count:
-        raise ValueError("native trajectory does not contain all observations for the previous action")
+        raise ValueError(
+            "native trajectory does not contain all observations for the previous action"
+        )
     return preserved
 
 
@@ -120,9 +144,7 @@ def run(request: dict[str, Any]) -> None:
     info = source["info"]
     config = copy.deepcopy(info["config"])
     messages = source["messages"]
-    selected = _action_messages(messages)[:after_step]
-    if len(selected) != after_step:
-        raise ValueError("native trajectory does not contain the requested replay prefix")
+    selected = _selected_messages(messages, request["batches"], after_step)
 
     model_config = config["model"]
     model_type = config.get("model_type")
@@ -167,7 +189,7 @@ def run(request: dict[str, Any]) -> None:
     agent.messages = copy.deepcopy(messages[:first_action_index])
     fresh: list[dict[str, Any]] = []
     previous: tuple[int, dict[str, Any]] | None = None
-    for message_index, original in selected:
+    for batch, (message_index, original) in enumerate(selected, 1):
         if previous is not None:
             previous_index, previous_message = previous
             agent.add_messages(
@@ -181,11 +203,14 @@ def run(request: dict[str, Any]) -> None:
         assistant = copy.deepcopy(original)
         agent.add_messages(assistant)
         outputs = []
-        for action in assistant["extra"]["actions"]:
+        for ordinal, action in enumerate(assistant["extra"]["actions"], 1):
             started = time.monotonic()
             output = environment.execute(action)
             outputs.append(output)
-            fresh.append(_fresh_observation(action, output, int((time.monotonic() - started) * 1000)))
+            observation = _fresh_observation(
+                action, output, int((time.monotonic() - started) * 1000)
+            )
+            fresh.append({**observation, "batch": batch, "ordinal": ordinal})
         agent.add_messages(
             *model.format_observation_messages(assistant, outputs, agent.get_template_vars())
         )
@@ -194,7 +219,9 @@ def run(request: dict[str, Any]) -> None:
     source_prefix = messages[: selected[-1][0] + 1]
     agent.n_calls = sum(_has_model_response(message) for message in source_prefix)
     prefix_calls = agent.n_calls
-    agent.cost = sum(float((message.get("extra") or {}).get("cost") or 0) for message in source_prefix)
+    agent.cost = sum(
+        float((message.get("extra") or {}).get("cost") or 0) for message in source_prefix
+    )
     Path(request["observations"]).write_text(
         json.dumps(fresh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -219,9 +246,7 @@ def run(request: dict[str, Any]) -> None:
         if agent.messages:
             exit_status = str((agent.messages[-1].get("extra") or {}).get("exit_status") or "")
         agent_status = (
-            "max_steps"
-            if exit_status in {"LimitsExceeded", "StepLimitExceeded"}
-            else "completed"
+            "max_steps" if exit_status in {"LimitsExceeded", "StepLimitExceeded"} else "completed"
         )
         trajectory_path = continued_path
     Path(request["result"]).write_text(

@@ -27,6 +27,8 @@ payload=json.dumps({'model':'audit','input':[{'role':'user','content':'audit con
 request=urllib.request.Request(url,data=payload,headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['OPENAI_API_KEY']})
 with urllib.request.urlopen(request,timeout=5) as response: response.read()
 print(json.dumps({'type':'step_start','sessionID':'audit'}),flush=True)
+if os.environ['PVISOR_REPLAY_TEST_CASE']=='no-finish':
+    sys.exit(0)
 print(json.dumps({'type':'step_finish','sessionID':'audit','part':{'reason':'tool-calls'}}),flush=True)
 if os.environ['PVISOR_REPLAY_TEST_CASE']=='budget':
     import time
@@ -55,7 +57,7 @@ PY
                 + "\n",
         )
         .unwrap();
-        let report = PlaybackRequest::execute(PlaybackRequest {
+        let mut request = PlaybackRequest {
             agent: AgentKind::Opencode,
             trajectory,
             after_step: 1,
@@ -73,11 +75,26 @@ PY
             run_id: Some("audit".into()),
             disable_thinking: false,
             boundary_user_prompt: Some("audit continuation".into()),
-        })
-        .unwrap();
-        if std::env::var("PVISOR_REPLAY_TEST_CASE").unwrap() == "budget" {
+        };
+        let report = request.clone().execute().unwrap();
+        let case = std::env::var("PVISOR_REPLAY_TEST_CASE").unwrap();
+        if case == "budget" {
             assert_eq!(report.exit_code, 0, "{:#?}", report.result);
             assert_eq!(report.result.agent_status, AgentStatus::MaxSteps);
+        } else if case == "no-finish" {
+            assert_eq!(report.exit_code, 31, "{:#?}", report.result);
+            assert!(!report.result.retryable);
+            let failure = report.result.failure.unwrap();
+            assert_eq!(failure.category, "ambiguous_execution");
+            assert!(failure.message.contains("no continuation turns"));
+            let journal = fs::read_to_string(root.join("state/audit/replay-events.jsonl")).unwrap();
+            assert!(journal.contains("continuation_started"));
+            assert!(!journal.contains("continuation_finished"));
+            request.output_dir = root.join("output-again");
+            assert_eq!(
+                request.execute().unwrap_err().kind,
+                pvisor_replay::api::ReplayErrorKind::AmbiguousExecution
+            );
         } else {
             assert_eq!(report.exit_code, 31, "{:#?}", report.result);
             let failure = report.result.failure.unwrap();
@@ -95,7 +112,7 @@ PY
         }
         return;
     }
-    for case in ["failure", "budget"] {
+    for case in ["failure", "budget", "no-finish"] {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
         fs::create_dir(root.join("workspace")).unwrap();

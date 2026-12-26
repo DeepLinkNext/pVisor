@@ -331,6 +331,56 @@ fn mini_observation(message: &Value) -> Value {
         .unwrap_or(Value::String(String::new()))
 }
 
+pub(super) fn runner_batches(plan: &ReplayPlan) -> Result<Vec<Value>, ReplayError> {
+    plan.batches
+        .iter()
+        .map(|batch| {
+            let index = message_index(batch, "message_index")?;
+            let native_actions = plan.native["messages"][index]
+                .pointer("/extra/actions")
+                .and_then(Value::as_array);
+            let actions = batch
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, call)| {
+                    let mut action = native_actions
+                        .and_then(|actions| actions.get(i))
+                        .unwrap_or(&call.arguments)
+                        .clone();
+                    action["tool_call_id"] = json!(call.call_id);
+                    action
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"message_index": index, "actions": actions}))
+        })
+        .collect()
+}
+
+pub(super) fn validate_observations(
+    plan: &ReplayPlan,
+    observations: &[Value],
+) -> Result<(), ReplayError> {
+    let calls = plan.batches.iter().flat_map(|batch| {
+        batch
+            .tool_calls
+            .iter()
+            .map(move |call| (batch.ordinal, call))
+    });
+    for ((batch, call), value) in calls.zip(observations) {
+        if value["batch"] != batch
+            || value["ordinal"] != call.ordinal
+            || value["call_id"] != call.call_id
+        {
+            return Err(ReplayError::trajectory(format!(
+                "mini-swe-agent observation identity mismatch at batch {batch}, call {}",
+                call.ordinal
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_mini(
     plan: &ReplayPlan,
     context: &RunContext<'_>,

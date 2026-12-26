@@ -80,7 +80,16 @@ target = request['continued'] if live else request['reconstructed']
 pathlib.Path(request['reconstructed']).write_text(encoded)
 pathlib.Path(target).write_text(encoded)
 if 'observations' in request and scenario != 'missing-observations':
-    pathlib.Path(request['observations']).write_text(json.dumps([{'content': 'fresh', 'is_error': False}]))
+    observation = {'content': 'fresh', 'is_error': False}
+    if 'messages' in data:
+        observation.update(batch=1, ordinal=1, call_id='mini-1-1')
+        if scenario == 'wrong-id':
+            observation['call_id'] = 'another-tool'
+        if scenario == 'wrong-batch':
+            observation['batch'] = 2
+        if scenario == 'wrong-ordinal':
+            observation['ordinal'] = 2
+    pathlib.Path(request['observations']).write_text(json.dumps([observation]))
 count = 1 if live else 0
 if scenario == 'overflow':
     count = 18446744073709551615
@@ -167,6 +176,61 @@ fn missing_separate_observations_remain_ambiguous(
     assert_sdk_result(agent, "missing-observations");
 }
 
+#[rstest::rstest]
+fn mini_observation_must_match_the_selected_call(
+    #[values("wrong-id", "wrong-batch", "wrong-ordinal")] scenario: &str,
+) {
+    assert_sdk_result(AgentKind::MiniSweAgent, scenario);
+}
+
+#[rstest::rstest]
+#[case::tool_calls_first(false, 1)]
+#[case::native_first(true, 2)]
+fn mini_executes_only_the_planned_mixed_encoding_prefix(
+    #[case] native_first: bool,
+    #[case] selected: usize,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = request(root.path(), AgentKind::MiniSweAgent, "replay");
+    request.after_step = selected;
+    let runtime = root.path().join("runtime/bin");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_agent_runtime.py"),
+        runtime.join("fake.py"),
+    )
+    .unwrap();
+    executable(
+        &runtime.join("python3"),
+        r#"#!/bin/sh
+exec python3 "$(dirname "$0")/fake.py" mini "$@"
+"#,
+    );
+    let mut messages = vec![json!({"role":"user","content":"demo"})];
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        let action = json!({"command":format!("printf {id}"),"marker":root.path().join(id)});
+        let mut assistant = json!({"role":"assistant","extra":{"response":{}}});
+        if (i == 0) == native_first || i == 2 {
+            assistant["extra"]["actions"] = json!([action]);
+        } else {
+            assistant["tool_calls"] =
+                json!([{"id":id,"function":{"name":"bash","arguments":action.to_string()}}]);
+        }
+        messages.push(assistant);
+        messages.push(json!({"role":"tool","content":"old"}));
+    }
+    let source = json!({
+        "trajectory_format":"mini-swe-agent-1.1",
+        "info":{"mini_version":"2.4.6","config":{"model":{},"environment":{},"agent":{}}},
+        "messages":messages,
+    });
+    fs::write(&request.trajectory, source.to_string()).unwrap();
+    let report = request.execute().unwrap();
+    assert_eq!(report.exit_code, 0, "{:?}", report.result.failure);
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        assert_eq!(root.path().join(id).exists(), i < selected, "{id}");
+    }
+}
+
 fn assert_sdk_result(agent: AgentKind, scenario: &str) {
     let root = tempfile::tempdir().unwrap();
     let mut request = request(root.path(), agent, scenario);
@@ -219,6 +283,7 @@ fn assert_sdk_result(agent: AgentKind, scenario: &str) {
             "mismatch" => "runner result disagrees with its trajectory",
             "invalid-count" => "omitted continued_steps",
             "missing-observations" => "fresh-observations",
+            "wrong-id" | "wrong-batch" | "wrong-ordinal" => "observation identity",
             _ => unreachable!(),
         };
         assert!(failure.message.contains(expected), "{}", failure.message);
