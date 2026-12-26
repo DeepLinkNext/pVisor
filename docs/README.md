@@ -239,11 +239,9 @@ specification documents live with their feature (for example `tests/spec/README.
 and user-facing protocol pages belong in the site's `reference/` tree, not at the
 `docs/` root. `docs/site/` is generated output; never edit it by hand.
 
-`docs/notes/` contains repository-only engineering reports and deployment
-notes. These are not published as site pages:
-
-- [Containerd shim VM testing](notes/containerd-shim-vm-report.md)
-- [OpenSandbox on Kubernetes](notes/opensandbox-k8s-deployment.md)
+The [OpenSandbox deployment notes](notes/opensandbox-k8s-deployment.md) and
+[shim acceptance checks](../apps/shim/README.md#linux-acceptance-smoke-test)
+are repository-only. Keep individual test reports with the run artifacts.
 
 ## Information architecture
 
@@ -360,9 +358,8 @@ scope, configuration and input/binary/evidence hashes in these summaries.
 Full manifests, per-file harness records, host paths and complete package receipts
 remain in the benchmark's ignored `.data/`. Publishers update the shared summary
 and only the JSON projections needed by the build. Historical and engineering
-CSV/JSON and replaced provenance remain in
-`benchmark/.data/docs-assets-prune-20261018/`; its migration inventory preserves
-original paths, byte hashes and destinations. Reducing public files must preserve
+CSV/JSON and replaced provenance stay offline. Record original paths, byte
+hashes and destinations with the archive. Reducing public files must preserve
 article tables and figures, measurement values, statistical scope and evidence hashes.
 Keep executable benchmark templates and raw `*.bench.json`
 evidence outside the published article tree; articles reference resolved JSON.
@@ -370,9 +367,8 @@ The native `exclude` plugin excludes `.data/` at every depth, and the generated
 site checker rejects leaked evidence. Zensical publishes the shared theme assets
 in each locale, including images and JSON downloads, so native previews need no
 extra server. JSON fixtures, recording tools and published figures use
-`docs/overrides/assets/` directly. Historical evidence paths include
-`docs/src/assets/benchmarks/.data/`, outside the locale article roots. These local
-archives are not distributed with a checkout; preserve their recorded identities
+`docs/overrides/assets/` directly. Local archives are not distributed with
+a checkout; identify records by batch and filename
 without presenting absent files as public downloads. Do not create symlinks at
 `docs/src/assets/` or `docs/src/stylesheets/`.
 

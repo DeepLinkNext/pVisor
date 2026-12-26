@@ -231,9 +231,24 @@ Do not run independent gates against the same mutable output directory.
 
 Test READMEs describe architecture and operation. Per-run counts, timings,
 machine paths and debugging transcripts belong in execution artifacts.
-Keep brief historical outcomes in [chaos campaign summaries](CHAOS_HISTORY.md):
-scope, result, unresolved issues, cleanup and evidence location. Keep raw logs
-out of the repository root and tracked Markdown.
+Keep chaos campaign summaries with the run artifacts: record the revision,
+host, measured execution time, interruptions, unresolved issues and cleanup
+scope. A timeout, `CHECK`, pressure stop or unstarted case is not a pass.
+Never remove unknown stages or sockets as part of campaign cleanup.
+
+Regression coverage to verify independently:
+
+- Check readiness ordering, live stage limits, zero-MSS/Ethernet admission,
+  saved-payload authentication and workspace replacement before `apply`,
+  including path-based stages without an identity binding.
+- Exercise shim exit-watcher PID reuse, bridge failures, concurrent payload
+  delivery, FIFO fallback and gate removal. An SDK health timeout alone
+  cannot distinguish an injected create failure from a slow start.
+- Compare detached native guest startup against Linux with queued vsock
+  receives. A short A/B cannot establish endurance or cross-platform coverage.
+  Keep unexplained Bats output and Replay timing failures open even if a
+  retry passes. See the [original observations](https://github.com/DeepLinkNext/pVisor/blob/392348c1b760e9e2467ca3145347d1bd43bd3a42/tests/CHAOS_HISTORY.md).
+
 Only maintainers may approve/revoke specifications or edit historical review
 ledgers and approved snapshots; see [the specification rules](spec/README.md).
 

@@ -238,7 +238,8 @@ owner retains responsibility for cleanup on any exception/cancellation.
 Concurrent deployments must explicitly enable these helpers. They do not
 enable offload in the single-task runner.
 
-Engineering evidence: `sampling-evidence.json`. These single-run results cover
+In the [single-run measurements](https://github.com/DeepLinkNext/pVisor/blob/392348c1b760e9e2467ca3145347d1bd43bd3a42/benchmark/replay/sampling-evidence.json),
+elapsed time was 3,590 s for `uksm` and 3,055 s for `fixed`. These results cover
 the combined deployment changes, not an isolated speedup of these extracted
 helpers. The AgentENV reference used the old collector. Preparation is excluded;
 parent-cgroup usage includes charged services/cache, not proof of external cache

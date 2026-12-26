@@ -785,6 +785,23 @@ verifier or establish real device access enforcement.
 
 ## Linux acceptance smoke test
 
+For VM deployments, validate the exact runtime, kernel and network policy on
+a disposable node. The [pinned KVM results](https://github.com/DeepLinkNext/pVisor/blob/392348c1b760e9e2467ca3145347d1bd43bd3a42/docs/notes/containerd-shim-vm-report.md)
+cover task lifecycle, exec and streams, isolation, selected TCP ports and
+OpenSandbox integration, not arbitrary inbound traffic or public egress.
+
+- Avoid `hostNetwork` on affected containerd versions: v2.2.5 could crash
+  on an empty sandbox ID. Check for upstream fix `b32cecd3` before testing.
+  Container-tier device admission does not imply nested `/dev/kvm` access.
+- Test forced stop separately from normal exit. VM destruction does not
+  exercise guest signal handlers; collect logs before task deletion.
+- Verify SDK/execd command encoding, hooks, pause/resume and snapshot registry
+  configuration separately. A returned snapshot ID does not imply success.
+  Test sidecar DNS/port enforcement independently of shim rule parsing.
+- Do not extrapolate direct-root Rust native tests to WAL/COW fork or DinD
+  workloads requiring netfilter. Compare capacity at equal touched memory
+  and host headroom, not by raw sandbox counts.
+
 On a Linux host with containerd ≥ 1.7, build the host-only shim:
 
 ```bash
