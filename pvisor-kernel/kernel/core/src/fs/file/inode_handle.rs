@@ -335,13 +335,12 @@ impl InodeHandle {
         &self,
         position: Option<usize>,
         readers: &mut [VmReader],
-        append: Option<bool>,
+        flags: StatusFlags,
     ) -> Result<usize> {
         let (ops, use_position) = match position {
             Some(_) => (self.file_ops_for_positional_io()?, false),
             None => self.file_ops_and_is_offset_aware(),
         };
-        let mut flags = self.status_flags();
         if flags.contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
             return_errno_with_message!(Errno::EBADF, "the file is not opened writable");
         }
@@ -351,9 +350,6 @@ impl InodeHandle {
 
         let inode = self.path().inode();
         let mut cursor = use_position.then(|| self.offset.lock());
-        if let Some(append) = append {
-            flags.set(StatusFlags::O_APPEND, append);
-        }
         // Independent opens must serialize EOF selection and the entire vector.
         let appending = flags.contains(StatusFlags::O_APPEND) && inode.type_().is_regular_file();
         let _append = appending.then(|| inode.fs_lock_context_or_init().append.lock());
@@ -411,11 +407,15 @@ impl FileLike for InodeHandle {
     }
 
     fn write(&self, reader: &mut VmReader) -> Result<usize> {
-        self.write_inner(None, core::slice::from_mut(reader), None)
+        self.write_inner(None, core::slice::from_mut(reader), self.status_flags())
     }
 
     fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
-        self.write_inner(Some(offset), core::slice::from_mut(reader), None)
+        self.write_inner(
+            Some(offset),
+            core::slice::from_mut(reader),
+            self.status_flags(),
+        )
     }
 
     fn write_vectored(
@@ -432,7 +432,14 @@ impl FileLike for InodeHandle {
             }
             return pipe.write_stream(readers, self.status_flags());
         }
-        self.write_inner(position, readers.readers_mut(), append)
+        let mut flags = self.status_flags();
+        if let Some(append) = append {
+            flags.set(StatusFlags::O_APPEND, append);
+        }
+        // The syscall syncs the accepted prefix once. A per-segment barrier
+        // error would look like a short write even after those bytes landed.
+        flags.remove(StatusFlags::O_SYNC | StatusFlags::O_DSYNC);
+        self.write_inner(position, readers.readers_mut(), flags)
     }
 
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {

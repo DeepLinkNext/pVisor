@@ -21,7 +21,7 @@ impl UnixSocketAddr {
         let bound = match self {
             Self::Unnamed => UnixSocketAddrBound::Abstract(ns::alloc_ephemeral_abstract_name()?),
             Self::Path(path_name) => {
-                let path = ns::create_socket_file(&path_name.to_string_lossy())?;
+                let path = ns::create_socket_file(path_name.to_str()?)?;
                 UnixSocketAddrBound::Path(path_name, path)
             }
             Self::Abstract(name) => UnixSocketAddrBound::Abstract(ns::create_abstract_name(name)?),
@@ -45,9 +45,7 @@ impl UnixSocketAddr {
                 "the unnamed UNIX domain socket address is not valid for connecting"
             ),
             Self::Path(path) => UnixSocketAddrKey::Path(KeyableArc::from(
-                ns::lookup_socket_file(&path.to_string_lossy())?
-                    .inode()
-                    .clone(),
+                ns::lookup_socket_file(path.to_str()?)?.inode().clone(),
             )),
             Self::Abstract(name) => {
                 UnixSocketAddrKey::Abstract(KeyableArc::from(ns::lookup_abstract_name(name)?))

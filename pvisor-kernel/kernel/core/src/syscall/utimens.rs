@@ -169,7 +169,7 @@ fn do_utimes(
         let pathname = ctx
             .user_space()
             .read_cstring(pathname_ptr, MAX_FILENAME_LEN)?;
-        Some(pathname.to_string_lossy().into_owned())
+        Some(pathname.into_string().map_err(|_| Errno::EINVAL)?)
     };
 
     let path = if let Some(pathname) = pathname.as_ref() {

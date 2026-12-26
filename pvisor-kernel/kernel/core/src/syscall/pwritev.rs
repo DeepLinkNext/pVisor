@@ -79,15 +79,12 @@ fn do_writev(
     let written = file.write_vectored(position, &mut array, flags.append_override())?;
     if written != 0 {
         fs::vfs::notify::on_modify(&file);
-        if flags.intersects(RwfFlags::SYNC | RwfFlags::DSYNC)
+        let status = file.status_flags();
+        let full = flags.contains(RwfFlags::SYNC) || status.contains(StatusFlags::O_SYNC);
+        if (full || flags.contains(RwfFlags::DSYNC) || status.contains(StatusFlags::O_DSYNC))
             && file.path().inode().type_().is_regular_file()
         {
-            let mode = if flags.contains(RwfFlags::SYNC) {
-                SyncMode::Full
-            } else {
-                SyncMode::Data
-            };
-            file.sync(mode)?;
+            file.sync(if full { SyncMode::Full } else { SyncMode::Data })?;
         }
     }
     Ok(SyscallReturn::Return(written as _))

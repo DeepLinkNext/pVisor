@@ -49,8 +49,8 @@ pub(super) fn sys_statx(
         );
     }
 
-    let filename = filename.to_string_lossy();
-    let fs_path = FsPath::from_fd_at(dirfd, &filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+    let filename = filename.to_str()?;
+    let fs_path = FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
     let (path, metadata) = super::stat::resolve_stat_target(
         ctx,
         &fs_path,

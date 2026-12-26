@@ -108,9 +108,9 @@ fn do_faccessat(
     );
 
     let path = {
-        let path_name = path_name.to_string_lossy();
+        let path_name = path_name.to_str()?;
         let fs_path =
-            FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+            FsPath::from_fd_at(dirfd, path_name, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Overwrite three lower image files in a disposable native WAL guest."""
+"""Exercise copy-up and synchronous vector appends in a disposable native WAL guest."""
 
 import argparse
 import errno
@@ -18,12 +18,36 @@ def check_delayed_sync(fd):
         raise AssertionError("expected the delayed barrier to time out at fsync")
 
 
+def check_vector_append(path, flag, expect_error):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | flag, 0o600)
+    try:
+        try:
+            written = os.writev(fd, [b"A", b"B"])
+        except OSError as exc:
+            if not expect_error or exc.errno != errno.EIO:
+                raise
+            # Both segments were staged. Retry only the barrier, not the data.
+            os.fsync(fd)
+        else:
+            assert not expect_error and written == 2, f"unexpected writev result: {written}"
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 2
+    finally:
+        os.close(fd)
+    assert path.read_bytes() == b"AB"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    faults = parser.add_mutually_exclusive_group()
+    faults.add_argument(
         "--delayed-barrier",
         action="store_true",
         help="expect a host-injected timeout on the first root WAL barrier",
+    )
+    faults.add_argument(
+        "--vector-barrier-error",
+        action="store_true",
+        help="expect one injected EIO at the barrier publishing AB",
     )
     parser.add_argument("files", type=Path, nargs=3)
     args = parser.parse_args()
@@ -58,6 +82,8 @@ def main():
     assert synchronous.read_bytes() == b"#" + last[1:]
     assert edit.read_bytes() == b"!?" + original[2:]
     assert truncate.read_bytes() == b"replacement"
+    check_vector_append(synchronous.with_name("vector-dsync"), os.O_DSYNC, False)
+    check_vector_append(synchronous.with_name("vector-sync"), os.O_SYNC, args.vector_barrier_error)
     print("WAL_COPYUP_OK")
 
 

@@ -95,8 +95,7 @@ fn open_at(
     // Reserve before O_CREAT or O_TRUNC can change the filesystem.
     let reserved = FdReservation::for_context(ctx)?;
     let file_handle = {
-        let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dirfd, path.as_ref(), EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(dirfd, path.to_str()?, EmptyPathStr::Reject)?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let mask_mode = mode & !fs_ref.umask().get();

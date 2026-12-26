@@ -70,8 +70,8 @@ pub(super) fn sys_fstatat(
         dirfd, filename, stat_buf_ptr, flags
     );
 
-    let filename = filename.to_string_lossy();
-    let fs_path = FsPath::from_fd_at(dirfd, &filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+    let filename = filename.to_str()?;
+    let fs_path = FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
     let (_, metadata) = resolve_stat_target(
         ctx,
         &fs_path,
