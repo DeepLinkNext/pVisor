@@ -99,14 +99,78 @@ fn bundle_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
     Ok(paths)
 }
 
-fn validate_bundle(path: &Path) -> Result<()> {
+fn validate_bundle(path: &Path) -> Result<Value> {
     let value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let run = &value["run"];
+    let id = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .context("Bundle directory")?;
     ensure!(
-        value["run"]["state"] == "completed" && value["run"]["exit_code"] == 0,
-        "Bundle must describe successful completion: {}",
+        run["run_id"] == id
+            && ["session_id", "execution_id"]
+                .iter()
+                .all(|key| run[*key].as_str().is_some_and(|s| !s.is_empty()))
+            && run["command"] == json!(["/usr/bin/true"])
+            && run["state"] == "completed"
+            && run["exit_code"] == 0
+            && value["safety"]["host_process"] == true
+            && value["safety"]["filesystem_changes_staged"] == false
+            && value["filesystem"].is_null(),
+        "Bundle must describe this successful unstaged Host run: {}",
         path.display()
     );
+    Ok(value)
+}
+
+fn validate_response(condition: &str, response: &Value, bundle: &Value) -> Result<()> {
+    let run = &bundle["run"];
+    for key in ["run_id", "session_id", "execution_id", "command", "state"] {
+        ensure!(
+            response["run"][key] == run[key],
+            "{condition}: unexpected run.{key}"
+        );
+    }
+    match condition {
+        "status" => ensure!(
+            response["state"] == "completed"
+                && response["live"] == false
+                && response.get("filesystem") == Some(&Value::Null)
+                && response["run"].get("overlay") == Some(&Value::Null),
+            "status must report offline completion without a stage"
+        ),
+        "review" => {
+            ensure!(
+                response["run"]["exit_code"] == 0
+                    && response["review_context"]["session_id"] == run["run_id"]
+                    && response["review_context"]["execution_id"] == run["execution_id"]
+                    && response["filesystem"].is_null()
+                    && response["handoff"]["partial_results"] == false,
+                "review must describe the completed preflight execution without a stage"
+            );
+            for key in [
+                "project_changes",
+                "environment_changes",
+                "unclassified_changes",
+                "unsupported_project_changes",
+            ] {
+                ensure!(
+                    response["handoff"][key]
+                        .as_array()
+                        .is_some_and(Vec::is_empty),
+                    "review: missing or nonempty handoff.{key}"
+                );
+            }
+        }
+        _ => bail!("unexpected read condition"),
+    }
     Ok(())
+}
+
+struct PreparedSession {
+    path: PathBuf,
+    bundle: Value,
 }
 
 struct Suite {
@@ -114,7 +178,7 @@ struct Suite {
     binary_digest: String,
     batch: PathBuf,
     entry: String,
-    session: PathBuf,
+    session: Option<PreparedSession>,
     checked: BTreeSet<PathBuf>,
     sequence: u64,
     phase: &'static str,
@@ -140,7 +204,8 @@ impl Suite {
             }
             "status" | "review" => {
                 let mut c = Command::new(&self.binary);
-                c.args([condition, "--json"]).arg(&self.session);
+                let session = self.session.as_ref().context("missing preflight Session")?;
+                c.args([condition, "--json"]).arg(&session.path);
                 c
             }
             _ => bail!("unknown process condition"),
@@ -203,14 +268,27 @@ impl Suite {
                     fresh.len() == 1,
                     "expected exactly one new completed Bundle"
                 );
-                validate_bundle(fresh[0])?;
+                let bundle = validate_bundle(fresh[0])?;
+                if self.session.is_none() {
+                    self.session = Some(PreparedSession {
+                        path: fresh[0]
+                            .parent()
+                            .context("missing Session directory")?
+                            .to_owned(),
+                        bundle,
+                    });
+                }
                 self.checked = current;
             }
             "status" | "review" => {
                 let value: Value = serde_json::from_slice(&record.stdout)
                     .context("status/review must emit valid JSON")?;
-                ensure!(value.is_object(), "status/review output must be an object");
-                validate_bundle(&self.session.join("run-bundle.json"))?;
+                let session = self.session.as_ref().context("missing preflight Session")?;
+                validate_response(condition, &value, &session.bundle)?;
+                ensure!(
+                    validate_bundle(&session.path.join("run-bundle.json"))? == session.bundle,
+                    "preflight Bundle changed"
+                );
                 ensure!(
                     bundle_paths(&self.batch.join("runs"))? == self.checked,
                     "read-only command changed Bundle set"
@@ -272,7 +350,7 @@ fn prepare(binary: &Path, batch: &Path) -> Result<Suite> {
         binary_digest: digest.clone(),
         batch: batch.to_owned(),
         entry,
-        session: PathBuf::new(),
+        session: None,
         checked: BTreeSet::new(),
         sequence: 0,
         phase: "preflight",
@@ -314,14 +392,6 @@ fn prepare(binary: &Path, batch: &Path) -> Result<Suite> {
         }))?,
     )?;
     suite.operation("host-run")?;
-    suite.session = suite
-        .checked
-        .iter()
-        .next()
-        .context("missing preflight Bundle")?
-        .parent()
-        .unwrap()
-        .to_owned();
     let mut commands = serde_json::Map::new();
     for condition in ["native", "host-run", "status", "review"] {
         let command = suite.command(condition)?;
@@ -573,11 +643,22 @@ mod tests {
     #[test]
     fn bundle_success_is_not_inferred_from_process_exit() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("run-bundle.json");
-        fs::write(&path, r#"{"run":{"state":"failed","exit_code":0}}"#).unwrap();
+        let session = directory.path().join("run-test");
+        fs::create_dir(&session).unwrap();
+        let path = session.join("run-bundle.json");
+        let mut bundle = json!({
+            "run":{"run_id":"run-test","session_id":"s","execution_id":"e",
+                   "command":["/usr/bin/true"],"state":"failed","exit_code":0},
+            "safety":{"host_process":true,"filesystem_changes_staged":false}
+        });
+        fs::write(&path, bundle.to_string()).unwrap();
         assert!(validate_bundle(&path).is_err());
-        fs::write(&path, r#"{"run":{"state":"completed","exit_code":0}}"#).unwrap();
+        bundle["run"]["state"] = json!("completed");
+        fs::write(&path, bundle.to_string()).unwrap();
         validate_bundle(&path).unwrap();
+        bundle["run"]["run_id"] = json!("run-other");
+        fs::write(&path, bundle.to_string()).unwrap();
+        assert!(validate_bundle(&path).is_err());
     }
 
     #[test]
@@ -595,9 +676,9 @@ if [ "$1" = --help ]; then printf '  spawn  Start a Session\n'; exit 0; fi
 test ! -t 0
 if [ "$1" = spawn ]; then
   mkdir -p "$PVISOR_RUN_HOME/run-$$"
-  printf '{"run":{"state":"completed","exit_code":0}}' > "$PVISOR_RUN_HOME/run-$$/run-bundle.json"
+  printf '{"run":{"run_id":"run-%s","session_id":"s","execution_id":"e","command":["/usr/bin/true"],"state":"completed","exit_code":0},"safety":{"host_process":true,"filesystem_changes_staged":false}}' "$$" > "$PVISOR_RUN_HOME/run-$$/run-bundle.json"
 else
-  printf '{}\n'
+  cat "$3/$1.json"
 fi
 "#,
         )
@@ -615,8 +696,55 @@ fi
             );
         }
         suite.operation("host-run").unwrap();
-        suite.operation("status").unwrap();
-        suite.operation("review").unwrap();
+        let session = suite.session.as_ref().unwrap().path.clone();
+        let bundle: Value =
+            serde_json::from_slice(&fs::read(session.join("run-bundle.json")).unwrap()).unwrap();
+        let mut status =
+            json!({"run":bundle["run"], "state":"completed","live":false,"filesystem":null});
+        status["run"].as_object_mut().unwrap().remove("exit_code");
+        status["run"]["overlay"] = Value::Null;
+        let mut review = bundle.clone();
+        review["filesystem"] = Value::Null;
+        review["review_context"] = json!({"session_id":bundle["run"]["run_id"],"execution_id":"e"});
+        review["handoff"] = json!({"project_changes":[],"environment_changes":[],"unclassified_changes":[],
+            "unsupported_project_changes":[],"partial_results":false});
+        for (condition, valid) in [("status", status), ("review", review)] {
+            let output = session.join(format!("{condition}.json"));
+            fs::write(&output, valid.to_string()).unwrap();
+            suite.operation(condition).unwrap();
+            let ledger = suite.batch.join("operations.jsonl");
+            let before = fs::read(&ledger).unwrap();
+            for (field, wrong) in [
+                ("", json!({})),
+                ("/run/run_id", json!("run-different")),
+                ("/run/session_id", json!("other")),
+                ("/run/execution_id", json!("old")),
+                ("/run/state", json!("failed")),
+                ("/filesystem", json!({"changed_files":1})),
+                if condition == "status" {
+                    ("/state", json!("running"))
+                } else {
+                    ("/run/exit_code", json!(1))
+                },
+                if condition == "status" {
+                    ("/live", json!(true))
+                } else {
+                    ("/handoff/environment_changes", json!([{}]))
+                },
+            ] {
+                let mut invalid = valid.clone();
+                *invalid.pointer_mut(field).unwrap() = wrong;
+                let bytes = serde_json::to_vec(&invalid).unwrap();
+                fs::write(&output, &bytes).unwrap();
+                assert!(suite.operation(condition).is_err(), "{condition}: {field}");
+                assert_eq!(fs::read(&ledger).unwrap(), before);
+                let raw = suite
+                    .batch
+                    .join(format!("command-{:08}.json", suite.sequence));
+                let record: Value = serde_json::from_slice(&fs::read(raw).unwrap()).unwrap();
+                assert_eq!(record["stdout"], json!(bytes));
+            }
+        }
         assert_eq!(suite.checked.len(), 2);
         assert!(!suite.batch.join("workspace").join(&relative).exists());
         let resources: Value =
