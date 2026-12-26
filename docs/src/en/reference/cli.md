@@ -134,7 +134,7 @@ project's default network. Startup can wait for declared dependency conditions,
 including health and successful completion. Place `-f FILE` and `-p PROJECT`
 before the subcommand. `down` retains images and managed volumes by default.
 Check the supported options and examples before moving an existing Compose
-project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
+project. [Compose command profile](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### Staged container binds (Linux only) {#container-staged-binds}
 

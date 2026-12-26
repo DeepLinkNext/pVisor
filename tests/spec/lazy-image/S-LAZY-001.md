@@ -1,6 +1,6 @@
 # S-LAZY-001: Lazy publication preserves ordinary image, build and service behavior
 
-**Origin**: New unreviewed contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Docker image help retains OCI pull/platform syntax and build keeps
 its OCI export spelling; daemon service help retains cache serving.

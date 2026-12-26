@@ -2,7 +2,7 @@
 
 ## How to report
 
-**Do not disclose vulnerabilities in public issues.** Submit through GitHub private vulnerability reporting: [Report a vulnerability](https://github.com/DeepLink-org/pvisor/security/advisories/new) (repository Security → Advisories → Report a vulnerability).
+**Do not disclose vulnerabilities in public issues.** Submit through GitHub private vulnerability reporting: [Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new) (repository Security → Advisories → Report a vulnerability).
 
 Include:
 
@@ -37,4 +37,4 @@ Advisories credit the reporter unless they ask to stay anonymous.
 
 Security fixes target the latest release and the `main` branch.
 
-The repository root [`SECURITY.md`](https://github.com/DeepLink-org/pvisor/blob/main/SECURITY.md) matches this policy; changes must be kept in sync in both places.
+The repository root [`SECURITY.md`](https://github.com/DeepLinkNext/pVisor/blob/main/SECURITY.md) matches this policy; changes must be kept in sync in both places.

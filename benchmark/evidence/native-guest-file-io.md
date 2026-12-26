@@ -2,7 +2,7 @@
 
 Engineering evidence for [B-VM-GUEST-ENG](../REGISTRY.md#b-vm-guest-eng);
 not a physical disk or cross-runtime bandwidth comparison. The [final report
-on #209](https://github.com/DeepLink-org/pvisor/pull/209#issuecomment-7164248032)
+on #209](https://github.com/DeepLinkNext/pVisor/pull/209#issuecomment-7164248032)
 put native warm and shuffled reads at 54.8 and 52.7 ms, against 0.27 and
 0.52 ms on Firecracker. Its two failing gate cells were *not* these disk
 tests. Firecracker uses a private ext4 block device; pVisor must observe a

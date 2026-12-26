@@ -1,6 +1,6 @@
 # Benchmark measurement protocols and evidence
 
-> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
+> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
 
 > Note: "local original records" and paths such as `docs/src/assets/benchmarks/.data/` refer to local measurement archives that are not published with the repository or the site; they are kept for batch provenance only.
 
@@ -18,7 +18,7 @@ Integrate and retain both macOS/HVF and Linux/KVM datasets in the corresponding 
 
 Calculate distributions separately for each platform. Cross-platform comparisons require matching workloads, timing boundaries, cache states and parameters. Label unmeasured areas and state platform restrictions for unsupported features. Interpret Linux offload and macOS shared cold-page reclamation as separate datasets.
 
-Available data: [startup latency](../benchmarks/startup.md), [memory deduplication](../benchmarks/vm-memory/index.md), and [Linux deduplication and shared-library curves](vm-memory-performance-analysis.md#linux-pool-curves). Older macOS cold-page and Linux snapshot records remain in the [memory experiment archive](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/memory/README.md#published-curves-and-archived-history).
+Available data: [startup latency](../benchmarks/startup.md), [memory deduplication](../benchmarks/vm-memory/index.md), and [Linux deduplication and shared-library curves](vm-memory-performance-analysis.md#linux-pool-curves). Older macOS cold-page and Linux snapshot records remain in the [memory experiment archive](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/memory/README.md#published-curves-and-archived-history).
 
 ## Environment checklist
 
@@ -42,7 +42,7 @@ Start every report with this table:
 
 ## Start from the existing measurement entry points
 
-Use the [current benchmark manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/README.md)
+Use the [current benchmark manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/README.md)
 for Rust/Criterion measurement and comparison commands. The historical process
 and startup protocols below retain their frozen harnesses, input records and
 comparison receipts; their `in.bench.json` files are not Criterion comparison
@@ -50,7 +50,7 @@ roots and cannot be passed to the current `benchmark-compare` command.
 
 The recorded process cohort uses a Python `perf_counter_ns` command timer; preparation and correctness hooks are outside timing: smoke has 2 warmups/10 samples, nightly has 10 warmups/50 samples. It measures native launch, minimal host Run, status and review as independent conditions. Comparisons require validated `in.bench.json` files from matching configurations and harnesses, with a separately measured baseline.
 
-The startup event-clock table uses 3 warmups/60 samples per condition and records Ready and normal Exit from the same launch. It does not replace the retired startup/resource matrix or reproduce its historical sampling settings. See the [current benchmark manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/README.md) for prepared binary, rootfs, image and kernel prerequisites. Every explicit output directory must be new; failures retain evidence and block publication. Building and input preparation occur outside these timers.
+The startup event-clock table uses 3 warmups/60 samples per condition and records Ready and normal Exit from the same launch. It does not replace the retired startup/resource matrix or reproduce its historical sampling settings. See the [current benchmark manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/README.md) for prepared binary, rootfs, image and kernel prerequisites. Every explicit output directory must be new; failures retain evidence and block publication. Building and input preparation occur outside these timers.
 
 ## Interpretation and archiving
 
@@ -213,6 +213,6 @@ Build a rootfs from installed tools, import the matching Docker image and create
 
 The recorded protocol used a user-owned private rootless daemon, checked its owner/socket and pinned only that daemon to two physical cores, leaving system Docker untouched. Each output directory was new. A one-sample preflight without warmups preceded 30 samples and three warmups at affinity 0,1 with 16 GiB configured VM memory. Downloads, kernel compilation and image preparation are outside task timing; offline preparation and per-run cloning are recorded separately. Exact preparation, measurement and rendering commands remain in the frozen archive.
 
-The archive uses `pvisor-reference-environment/v1`, distinct from the old smoke schema. It includes samples, commands, pinned scripts, guest/tool versions, failures, minimized real tool-return evidence, and Bundle isolation/resource proof, excluding multi-GB rootfs and inherited host credentials. Reports contain tool/kernel/pVisor identities. See the [benchmark directory](https://github.com/DeepLink-org/pvisor/tree/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor) for automatic preparation and reproduction.
+The archive uses `pvisor-reference-environment/v1`, distinct from the old smoke schema. It includes samples, commands, pinned scripts, guest/tool versions, failures, minimized real tool-return evidence, and Bundle isolation/resource proof, excluding multi-GB rootfs and inherited host credentials. Reports contain tool/kernel/pVisor identities. See the [benchmark directory](https://github.com/DeepLinkNext/pVisor/tree/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor) for automatic preparation and reproduction.
 
 Local raw record `docs/src/assets/benchmarks/.data/reference-env-20261004/samples.csv` · Local raw record `docs/src/assets/benchmarks/.data/reference-env-20261004/summary.tsv` · Local raw record `docs/src/assets/benchmarks/.data/reference-env-20261004/evidence.tar.gz` · Local raw record `docs/src/assets/benchmarks/.data/reference-env-20261004/compatibility.tsv`

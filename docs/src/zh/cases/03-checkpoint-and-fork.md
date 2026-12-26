@@ -10,7 +10,7 @@ workspace checkpoint 保存文件提案与冲突 preimage。它适合重构方�
 
 **违反示例**：重试产生重复 checkpoint 或不同 ID。
 
-运行与断言：[Scrut S-USE-009](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/checkpoint/S-USE-009.md)。
+运行与断言：[Scrut S-USE-009](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-USE-009.md)。
 
 ### S-USE-010：接受文件后仍能审查保存点
 
@@ -20,7 +20,7 @@ workspace checkpoint 保存文件提案与冲突 preimage。它适合重构方�
 
 **违反示例**：apply/drop 改写不可变保存点。
 
-运行与断言：[Scrut S-USE-010](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/checkpoint/S-USE-010.md)。
+运行与断言：[Scrut S-USE-010](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-USE-010.md)。
 
 ### S-USE-011：从同一提案启动两个分支
 
@@ -30,6 +30,6 @@ workspace checkpoint 保存文件提案与冲突 preimage。它适合重构方�
 
 **违反示例**：分支互相污染、修改源提案或删除仍被引用的保存点。
 
-运行与断言：[Scrut S-USE-011](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/checkpoint/S-USE-011.md)。
+运行与断言：[Scrut S-USE-011](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-USE-011.md)。
 
 [返回学习路线](index.md) · [4. 为不可信任务声明边界](04-boundaries.md)

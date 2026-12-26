@@ -10,7 +10,7 @@ Use this for a trusted script whose execution you want to record. The original c
 
 **Violation**: A successful command writes elsewhere or silently stages the file.
 
-Execution and assertions: [Scrut S-USE-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-001.md).
+Execution and assertions: [Scrut S-USE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-001.md).
 
 ### S-USE-002: Inspect a failed Session
 
@@ -20,7 +20,7 @@ When a script fails, inspect its Session exit code instead of treating a file as
 
 **Violation**: The exit code is lost or failure is recorded as completion.
 
-Execution and assertions: [Scrut S-USE-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-002.md).
+Execution and assertions: [Scrut S-USE-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-002.md).
 
 ### S-USE-003: Bound a long task
 
@@ -30,7 +30,7 @@ Use `--timeout` for unattended work to bound a stalled script.
 
 **Violation**: The task sleeps to completion or reports success.
 
-Execution and assertions: [Scrut S-USE-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-003.md).
+Execution and assertions: [Scrut S-USE-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-003.md).
 
 ### S-USE-004: Make a task repeatable
 
@@ -40,6 +40,6 @@ Use explicit `--config` to keep a stable task command and name; CLI arguments ca
 
 **Violation**: Implicit configuration is loaded or CLI overrides are ignored.
 
-Execution and assertions: [Scrut S-USE-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-004.md).
+Execution and assertions: [Scrut S-USE-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-004.md).
 
 [Learning path](index.md) · [2. Review and accept file changes](02-review-and-decide.md)

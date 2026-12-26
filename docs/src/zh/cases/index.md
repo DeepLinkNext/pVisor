@@ -65,4 +65,4 @@ mise run cases -- --suite use --output target/pvisor-learning-report.json
 
 产品 fixture 为每条场景创建独立的 `CASE_ROOT`、`WS`、HOME、XDG 和 Session 数据目录。检查在新的 `bash -euo pipefail` 中执行，不继承前一条 Scrut 检查的 shell 状态。`--subject-bin` 选择已有待测二进制；直接运行 Scrut 时可通过 `SUBJECT_BIN` 传入绝对路径，否则 USE 场景从 PATH 查找 `pvisor`。
 
-准备与断言源码：[fixtures/use.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/use.bash)。
+准备与断言源码：[fixtures/use.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/use.bash)。

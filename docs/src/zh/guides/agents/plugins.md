@@ -25,7 +25,7 @@ dsh plugin --profile web add pvisor-agent-plugins@0.1.12
 dsh plugin --profile desktop add pvisor-agent-plugins@0.1.12
 
 # Codex CLI: run from your project
-codex plugin marketplace add DeepLink-org/pvisor --ref plugins-v0.1.12
+codex plugin marketplace add DeepLinkNext/pVisor --ref plugins-v0.1.12
 codex plugin add pvisor@pvisor
 codex mcp add pvisor -- npx --yes --package pvisor-agent-plugins@0.1.12 pvisor-agent-mcp --project "$PWD"
 ```

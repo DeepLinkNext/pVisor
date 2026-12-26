@@ -2,7 +2,7 @@
 
 [固定版本部署对照摘要](opensandbox-deployment-comparison.md) 汇总相同启动与内存批次，没有重新采样。
 
-> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv)。
+> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv)。
 
 ## Motivation {#motivation}
 
@@ -72,7 +72,7 @@ pVisor 的原生 guest 后端缩短了本地沙箱等待，压缩镜像池降低
 
 包括预热在内，完整组最高峰值为 812.68 MiB，宿主可用内存最低 16.60 GiB；high/max/oom/oom_kill 和 swap 均为零，未触发宿主低于 4 GiB 或组用量超过 1.75 GiB 的停止阈值。400 个正式、60 个预热和 26 个预检实例均通过正确性和删除确认（HTTP 404、空 inventory、实例 cgroup 消失）；含镜像准备的 53 个产品组全部回收。这支持所测轻量 shell 负载的突发等待比较，不建立持续吞吐、最大并发、真实 Agent 工作集或完整协议兼容结论。
 
-本地证据为 `benchmark/startup/.data/opensandbox-pvisor-burst-ab-20261024/`，不随站点发布；`summary.json` SHA-256 为 `54dd0f400c89f504f56aef7ea910ccf325dd4db272a497992b6c37381c114ccb`，daemon 为 `3a6cc2d6932c7411128f9ce64b54673ce4650e6bef8ee2a4750eeb69dae6b944`。官方源码固定在 `b1a29cf93a823a95913f7943010febb3f29de05c`，按原始 `server/uv.lock` 安装；源码、输入、harness、逐批时钟、内存轨迹、慢批日志及清理记录均保留在该目录。目录归档与历史路径说明见[启动实验手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md#opensandbox-burst-evidence)。
+本地证据为 `benchmark/startup/.data/opensandbox-pvisor-burst-ab-20261024/`，不随站点发布；`summary.json` SHA-256 为 `54dd0f400c89f504f56aef7ea910ccf325dd4db272a497992b6c37381c114ccb`，daemon 为 `3a6cc2d6932c7411128f9ce64b54673ce4650e6bef8ee2a4750eeb69dae6b944`。官方源码固定在 `b1a29cf93a823a95913f7943010febb3f29de05c`，按原始 `server/uv.lock` 安装；源码、输入、harness、逐批时钟、内存轨迹、慢批日志及清理记录均保留在该目录。目录归档与历史路径说明见[启动实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md#opensandbox-burst-evidence)。
 
 ### 镜像池磁盘占用 {#disk}
 
@@ -159,7 +159,7 @@ Docker 列已经包含正常的层共享。四个独立 pVisor store 合计 169.
 
 启动、磁盘、内存的本地证据分别为 `benchmark/.data/opensandbox-native-docker-20261024T020535Z/`、`benchmark/.data/image-storage-6mdz6ljh/`、`benchmark/.data/opensandbox-memory-formal-20261024/`。这些目录不随站点发布。对应 summary SHA-256 依次为 `8fc9fd74d6c4450dd9be07af58fbdc80156dbc6cacf4691c97daa416951b5e12`、`ed741f8c85bf14284e69c4f4a374baaea6a09d61461ce8ba78a0863e39be919b`、`13d437b59e56bc4534d48b24999ab44c1dd5ef562ea005a4f0a66664a9ebe067`。
 
-启动和内存使用的 daemon SHA-256 为 `74461c7ad588633228d44a8ada5d8335de50ea55ca9c5c543886c6533540f575`；磁盘实验使用独立冻结 CLI，SHA-256 为 `14ab9917e2d9d9c8fad513b490d43646bce1978e6f25f98ac1f641c34b55b73e`。源码、构建收据、输入 digest、资源配置、所有样本和日志留在各批次。复现见 [OpenSandbox 实验手册](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/opensandbox/README.md)及[镜像库存手册](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/image_storage/README.md)。
+启动和内存使用的 daemon SHA-256 为 `74461c7ad588633228d44a8ada5d8335de50ea55ca9c5c543886c6533540f575`；磁盘实验使用独立冻结 CLI，SHA-256 为 `14ab9917e2d9d9c8fad513b490d43646bce1978e6f25f98ac1f641c34b55b73e`。源码、构建收据、输入 digest、资源配置、所有样本和日志留在各批次。复现见 [OpenSandbox 实验手册](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/opensandbox/README.md)及[镜像库存手册](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/image_storage/README.md)。
 
 新增五张图由 `benchmark/opensandbox/plot_comparison.py` 从上述原始批次生成，没有增加采样或修改原始结果。逐图数据、所有输入与 SVG 的 SHA-256、绘图代码和 Matplotlib 版本保存在本地 `benchmark/.data/opensandbox-figures-20261024/`，与原内存柱状图的来源收据分开。
 

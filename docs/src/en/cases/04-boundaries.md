@@ -10,7 +10,7 @@ An untrusted script may write absolute paths. Use safe and verify outside files 
 
 **Violation**: An outside file is overwritten or evidence claims a boundary that was not enforced.
 
-Execution and assertions: [Scrut S-USE-012](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/isolation/S-USE-012.md).
+Execution and assertions: [Scrut S-USE-012](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/isolation/S-USE-012.md).
 
 ### S-USE-013: Deny access to sensitive paths
 
@@ -20,7 +20,7 @@ Credentials may be inside the workspace. Protect matching paths with --access an
 
 **Violation**: The deny rule logs an event but returns the secret.
 
-Execution and assertions: [Scrut S-USE-013](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/isolation/S-USE-013.md).
+Execution and assertions: [Scrut S-USE-013](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/isolation/S-USE-013.md).
 
 ### S-USE-014: Deny networking and test the refusal
 
@@ -30,6 +30,6 @@ Use deny-all for offline work that needs no API. Test against a local listener t
 
 **Violation**: Network isolation silently degrades and the Agent reaches the host listener.
 
-Execution and assertions: [Scrut S-USE-014](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/isolation/S-USE-014.md).
+Execution and assertions: [Scrut S-USE-014](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/isolation/S-USE-014.md).
 
 [Learning path](index.md) · [5. Replay trajectories and choose restoration tools](05-tools-and-restoration.md)

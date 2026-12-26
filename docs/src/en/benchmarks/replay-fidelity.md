@@ -48,7 +48,7 @@ This independent cohort measures one fixed synthetic trajectory (task 0) per ada
 | pi-agent | 60 | 5.58 | 5.63 | 0.34 | 4.73 | 6.93 |
 | swe-agent | 60 | 5.73 | 5.76 | 0.39 | 4.71 | 7.24 |
 
-[Hyperfine data CSV](../assets/benchmarks/data/replay/replay-command.csv) · [Batch provenance](../assets/benchmarks/replay-command.provenance.json) · [Reproduction manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/replay/README.md)
+[Hyperfine data CSV](../assets/benchmarks/data/replay/replay-command.csv) · [Batch provenance](../assets/benchmarks/replay-command.provenance.json) · [Reproduction manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/replay/README.md)
 
 ### Scope {#acceptance}
 
@@ -58,6 +58,6 @@ These results support structure, argument and observation fidelity for pinned sh
 
 Complete CSV/JSON and raw records remain in their local cohorts or the documentation data archive.
 
-[Comparison method](index.md#interpretation) · [Runner manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md)
+[Comparison method](index.md#interpretation) · [Runner manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md)
 
-> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
+> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.

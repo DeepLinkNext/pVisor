@@ -1,7 +1,7 @@
 # Lazy image publication through image push
 
 Status: **draft, unreviewed feature request**
-([#161](https://github.com/DeepLink-org/pvisor/issues/161)). Push, pull and daemon
+([#161](https://github.com/DeepLinkNext/pVisor/issues/161)). Push, pull and daemon
 image retirement are implemented. Passing tests do not constitute human approval.
 
 ## User workflow and boundary

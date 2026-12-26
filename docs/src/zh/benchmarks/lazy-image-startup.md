@@ -106,4 +106,4 @@ pVisor 的固定管理／缓存计费较小，原生 Docker 的实例增量更�
 
 以上是从已校验压缩 OCI blobs 开始、仍需上游 manifest 解析的单次发布，不是首次公网拉取水位。发布池 78.42 MiB，保留的 OCI staging 284.10 MiB，二者都在服务端；客户端节省并不消除它们。没有与之同条件的准备速度排名。
 
-[设计与缓存边界](../design/lazy-image-v2.md#cache-costs) · [来源摘要](../assets/benchmarks/lazy-image-v2.provenance.json) · [复现手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/storage/README.md)。完整时钟、逐请求计数、OCI 摘要、失败预检及被门禁拒绝的批次、源码／二进制与独立复算保留在本地实验目录。旧存储与 OverlayBD／NumPy 数据保留原口径，不作为当前 V2 的性能数字。真实 S3／WAN、并发、随机 mmap、copy-up、导入峰值和长期回收尚未验证。
+[设计与缓存边界](../design/lazy-image-v2.md#cache-costs) · [来源摘要](../assets/benchmarks/lazy-image-v2.provenance.json) · [复现手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/README.md)。完整时钟、逐请求计数、OCI 摘要、失败预检及被门禁拒绝的批次、源码／二进制与独立复算保留在本地实验目录。旧存储与 OverlayBD／NumPy 数据保留原口径，不作为当前 V2 的性能数字。真实 S3／WAN、并发、随机 mmap、copy-up、导入峰值和长期回收尚未验证。

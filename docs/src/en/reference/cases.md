@@ -76,7 +76,7 @@ Suggested use: First use: verify commands and Session identity.
 
 **Violation example**: Exit 0 while printing the parent directory, or start staging by default.
 
-Execution and assertions: [Scrut S-DOC-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-001.md).
+Execution and assertions: [Scrut S-DOC-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-001.md).
 
 ### S-DOC-002: A02 Explicit run equals the short form
 
@@ -89,7 +89,7 @@ Suggested use: First use: verify commands and Session identity.
 
 **Violation example**: Working directory output differs between the two forms.
 
-Execution and assertions: [Scrut S-DOC-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-002.md).
+Execution and assertions: [Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md).
 
 ### S-DOC-003: A03 Session name and stdio capture
 
@@ -102,7 +102,7 @@ Suggested use: First use: verify commands and Session identity.
 
 **Violation example**: Lose the agent name or mark hello truncated.
 
-Execution and assertions: [Scrut S-DOC-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-003.md).
+Execution and assertions: [Scrut S-DOC-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-003.md).
 
 ### S-DOC-004: A04 Timeout
 
@@ -115,7 +115,7 @@ Suggested use: First use: verify commands and Session identity.
 
 **Violation example**: The timed-out command succeeds or records an ordinary retryable process_exit failure.
 
-Execution and assertions: [Scrut S-DOC-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-004.md).
+Execution and assertions: [Scrut S-DOC-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-004.md).
 
 ### S-DOC-005: A05 Strict mode rejects best-effort boundaries
 
@@ -130,7 +130,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Launch despite missing evidence, or reject without naming the missing capability.
 
-Execution and assertions: [Scrut S-DOC-005](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-005.md).
+Execution and assertions: [Scrut S-DOC-005](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-005.md).
 
 ### S-DOC-006: A06 Explicit environment projection
 
@@ -143,7 +143,7 @@ Suggested use: First use: verify commands and Session identity.
 
 **Violation example**: Omit the permitted variable or incorrectly claim complete host inheritance.
 
-Execution and assertions: [Scrut S-DOC-006](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-006.md).
+Execution and assertions: [Scrut S-DOC-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-006.md).
 
 ### S-DOC-007: A07 Default writes reach the workspace
 
@@ -154,7 +154,7 @@ Execution and assertions: [Scrut S-DOC-006](https://github.com/DeepLink-org/pvis
 
 **Violation example**: A host write without a staging request does not reach the workspace.
 
-Execution and assertions: [Scrut S-DOC-007](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-007.md).
+Execution and assertions: [Scrut S-DOC-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-007.md).
 
 ## B. Resource limits
 
@@ -171,7 +171,7 @@ Suggested use: Control or verify resource limits.
 
 **Violation example**: Accept options but record incorrect requests, or omit the effective file-size limit/rlimit mechanism.
 
-Execution and assertions: [Scrut S-DOC-008](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-008.md).
+Execution and assertions: [Scrut S-DOC-008](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-008.md).
 
 ### S-DOC-009: B02 File-size limit is enforced
 
@@ -184,7 +184,7 @@ Suggested use: Control or verify resource limits.
 
 **Violation example**: dd writes 4KiB successfully or leaves more than 1024 bytes after failure.
 
-Execution and assertions: [Scrut S-DOC-009](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-009.md).
+Execution and assertions: [Scrut S-DOC-009](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-009.md).
 
 ### S-DOC-010: B03 Short memory alias
 
@@ -197,7 +197,7 @@ Suggested use: Control or verify resource limits.
 
 **Violation example**: Parse --mem 256MiB differently from --memory.
 
-Execution and assertions: [Scrut S-DOC-010](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-010.md).
+Execution and assertions: [Scrut S-DOC-010](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-010.md).
 
 ### S-DOC-011: B04 Total stage size limit
 
@@ -212,7 +212,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: The command succeeds without staged filesystem state or with the wrong storage path.
 
-Execution and assertions: [Scrut S-DOC-011](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-011.md).
+Execution and assertions: [Scrut S-DOC-011](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-011.md).
 
 ## C. Staging and whole-rootfs
 
@@ -231,7 +231,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: result.txt reaches the original workspace or is omitted from changes.
 
-Execution and assertions: [Scrut S-DOC-012](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-012.md).
+Execution and assertions: [Scrut S-DOC-012](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-012.md).
 
 ### S-DOC-013: C02 Retain the stage by default
 
@@ -246,7 +246,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: The logged Bundle disappears after exit or result.txt reaches the original workspace.
 
-Execution and assertions: [Scrut S-DOC-013](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-013.md).
+Execution and assertions: [Scrut S-DOC-013](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-013.md).
 
 ### S-DOC-014: C03 Explicitly discard a persistent stage
 
@@ -261,7 +261,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Records stay staged after drop or result.txt reaches the original workspace.
 
-Execution and assertions: [Scrut S-DOC-014](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-014.md).
+Execution and assertions: [Scrut S-DOC-014](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-014.md).
 
 ### S-DOC-015: C04 Preserve existing stage directory contents
 
@@ -274,7 +274,7 @@ Suggested use: Isolate file changes, retain a stage or verify whole-rootfs behav
 
 **Violation example**: Cleanup deletes the original user-file.
 
-Execution and assertions: [Scrut S-DOC-015](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-015.md).
+Execution and assertions: [Scrut S-DOC-015](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-015.md).
 
 ### S-DOC-016: C05 Whole-rootfs capture and tmpfs isolation
 
@@ -289,7 +289,7 @@ Preparation: Linux user/mount namespaces; macOS Seatbelt does not provide this w
 
 **Violation example**: Workspace changes are not staged or sandbox /tmp writes reach host /tmp.
 
-Execution and assertions: [Scrut S-DOC-016](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-016.md).
+Execution and assertions: [Scrut S-DOC-016](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-016.md).
 
 ### S-DOC-017: C06 Safe isolates HOME writes
 
@@ -302,7 +302,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Write HOME/state to host HOME or prevent the agent from reading its own write.
 
-Execution and assertions: [Scrut S-DOC-017](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-017.md).
+Execution and assertions: [Scrut S-DOC-017](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-017.md).
 
 ## D. OverlayFS and host security boundaries
 
@@ -326,7 +326,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Reverse layer/base order or omit the workspace snapshot directory.
 
-Execution and assertions: [Scrut S-DOC-018](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-018.md).
+Execution and assertions: [Scrut S-DOC-018](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-018.md).
 
 ### S-DOC-019: D02 Explicit host executor
 
@@ -341,7 +341,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Downgrade to host_process while recording isolation success.
 
-Execution and assertions: [Scrut S-DOC-019](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-019.md).
+Execution and assertions: [Scrut S-DOC-019](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-019.md).
 
 ### S-DOC-020: D03 Host stage hides the original workspace path
 
@@ -356,7 +356,7 @@ Preparation: Linux user/mount namespaces; macOS lacks this procfs/mount-namespac
 
 **Violation example**: procfs cwd exposes the original workspace path.
 
-Execution and assertions: [Scrut S-DOC-020](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-020.md).
+Execution and assertions: [Scrut S-DOC-020](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-020.md).
 
 ### S-DOC-021: D04 Deny sensitive file reads explicitly
 
@@ -369,7 +369,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Allow private/token or omit the denied target from review.
 
-Execution and assertions: [Scrut S-DOC-021](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-021.md).
+Execution and assertions: [Scrut S-DOC-021](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-021.md).
 
 ### S-DOC-022: D05 Direct writes to an explicit share
 
@@ -382,7 +382,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: An explicit write share fails to receive mounted content.
 
-Execution and assertions: [Scrut S-DOC-022](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-022.md).
+Execution and assertions: [Scrut S-DOC-022](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-022.md).
 
 ## E. VM and rootfs
 
@@ -401,7 +401,7 @@ Preparation: Linux with access to /dev/kvm.
 
 **Violation example**: A successful VM returns different cwd or omits vm-smoltcp evidence.
 
-Execution and assertions: [Scrut S-DOC-024](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-024.md).
+Execution and assertions: [Scrut S-DOC-024](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-024.md).
 
 ### S-DOC-025: E02 Explicit VM and directory rootfs
 
@@ -416,7 +416,7 @@ Preparation: Linux with access to /dev/kvm. Prepare a Linux rootfs and set PVISO
 
 **Violation example**: Directory-rootfs VM returns cwd outside the host workspace.
 
-Execution and assertions: [Scrut S-DOC-025](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-025.md).
+Execution and assertions: [Scrut S-DOC-025](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-025.md).
 
 ### S-DOC-026: E03 Image rootfs
 
@@ -431,7 +431,7 @@ Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script
 
 **Violation example**: Image VM returns wrong cwd or lacks virtual_machine result.
 
-Execution and assertions: [Scrut S-DOC-026](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-026.md).
+Execution and assertions: [Scrut S-DOC-026](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-026.md).
 
 ### S-DOC-027: E04 VM resources
 
@@ -446,7 +446,7 @@ Preparation: Linux with access to /dev/kvm. Prepare a Linux rootfs and set PVISO
 
 **Violation example**: Record a different memory value.
 
-Execution and assertions: [Scrut S-DOC-027](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-027.md).
+Execution and assertions: [Scrut S-DOC-027](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-027.md).
 
 ### S-DOC-028: E05 VM workspace and whole-rootfs stage
 
@@ -461,7 +461,7 @@ Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script
 
 **Violation example**: Stage path or guest cwd differs from the request.
 
-Execution and assertions: [Scrut S-DOC-028](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-028.md).
+Execution and assertions: [Scrut S-DOC-028](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-028.md).
 
 ### S-DOC-029: E06 Reject conflicting executors
 
@@ -474,7 +474,7 @@ Suggested use: Use a guest kernel, separate rootfs or stronger isolation.
 
 **Violation example**: Ignore the conflict and launch the workload.
 
-Execution and assertions: [Scrut S-DOC-029](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-029.md).
+Execution and assertions: [Scrut S-DOC-029](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-029.md).
 
 ## F. Native OCI containers
 
@@ -497,7 +497,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Violation example**: Minimal container exits nonzero or records a different executor.
 
-Execution and assertions: [Scrut S-DOC-030](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-030.md).
+Execution and assertions: [Scrut S-DOC-030](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-030.md).
 
 ### S-DOC-031: F02 Container rootfs and isolated network
 
@@ -512,7 +512,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Violation example**: Network isolation prevents simple container startup/completion.
 
-Execution and assertions: [Scrut S-DOC-031](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-031.md).
+Execution and assertions: [Scrut S-DOC-031](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-031.md).
 
 ### S-DOC-032: F03 OCI bundle with host rootfs
 
@@ -527,7 +527,7 @@ Preparation: Linux with a working OCI runtime and rootless-container user namesp
 
 **Violation example**: Host-rootfs OCI bundle fails to complete as container.
 
-Execution and assertions: [Scrut S-DOC-032](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-032.md).
+Execution and assertions: [Scrut S-DOC-032](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-032.md).
 
 ### S-DOC-033: F04 Explicit runtime and advanced container options
 
@@ -542,7 +542,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Violation example**: Accepted advanced options fail container execution or record another executor.
 
-Execution and assertions: [Scrut S-DOC-033](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-033.md).
+Execution and assertions: [Scrut S-DOC-033](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-033.md).
 
 ## G. OverlayNet
 
@@ -561,7 +561,7 @@ Suggested use: Configure egress, proxy access or network denial.
 
 **Violation example**: Omit explicit-proxy/cooperative records or capture artifacts.
 
-Execution and assertions: [Scrut S-DOC-034](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-034.md).
+Execution and assertions: [Scrut S-DOC-034](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-034.md).
 
 ### S-DOC-035: G02 Custom proxy listener
 
@@ -574,7 +574,7 @@ Suggested use: Configure egress, proxy access or network denial.
 
 **Violation example**: Listen on a different loopback address.
 
-Execution and assertions: [Scrut S-DOC-035](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-035.md).
+Execution and assertions: [Scrut S-DOC-035](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-035.md).
 
 ### S-DOC-036: G03 Combine allow, deny and bandwidth
 
@@ -587,7 +587,7 @@ Suggested use: Configure egress, proxy access or network denial.
 
 **Violation example**: Lose or rewrite host/port/rate values.
 
-Execution and assertions: [Scrut S-DOC-036](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-036.md).
+Execution and assertions: [Scrut S-DOC-036](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-036.md).
 
 ### S-DOC-037: G04 Deny-all cannot be bypassed through environment
 
@@ -602,7 +602,7 @@ Preparation: curl installed.
 
 **Violation example**: curl reaches external networking after clearing variables, or artifacts omit mandatory boundary.
 
-Execution and assertions: [Scrut S-DOC-037](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-037.md).
+Execution and assertions: [Scrut S-DOC-037](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-037.md).
 
 ### S-DOC-038: G05 VM OverlayNet auto
 
@@ -617,7 +617,7 @@ Preparation: Linux with access to /dev/kvm. Prepare a Linux rootfs and set PVISO
 
 **Violation example**: Record VM networking as cooperative proxy.
 
-Execution and assertions: [Scrut S-DOC-038](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-038.md).
+Execution and assertions: [Scrut S-DOC-038](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-038.md).
 
 ### S-DOC-039: G06 Reject policy when OverlayNet is off
 
@@ -630,7 +630,7 @@ Suggested use: Configure egress, proxy access or network denial.
 
 **Violation example**: Silently accept allow policy while off.
 
-Execution and assertions: [Scrut S-DOC-039](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-039.md).
+Execution and assertions: [Scrut S-DOC-039](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-039.md).
 
 ### S-DOC-040: G07 Review a specific denied proxy target
 
@@ -643,7 +643,7 @@ Preparation: curl installed.
 
 **Violation example**: Fail without recording the specific denied target/count.
 
-Execution and assertions: [Scrut S-DOC-040](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-040.md).
+Execution and assertions: [Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md).
 
 ## H. Gateway and recording
 
@@ -662,7 +662,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Fail Gateway/stage creation or record an invalid loopback gateway_listen.
 
-Execution and assertions: [Scrut S-DOC-041](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/gateway/S-DOC-041.md).
+Execution and assertions: [Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md).
 
 ### S-DOC-042: H02 JSON recording
 
@@ -675,7 +675,7 @@ Suggested use: Connect Gateway, route models or record trajectories.
 
 **Violation example**: Create an empty file or a non-object first line.
 
-Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/gateway/S-DOC-042.md).
+Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md).
 
 ## I. Specs and control plane
 
@@ -692,7 +692,7 @@ Suggested use: Execute TOML/JSON configuration or RunSpec through a control plan
 
 **Violation example**: Ignore file command or return wrong name/terminal state.
 
-Execution and assertions: [Scrut S-DOC-043](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-043.md).
+Execution and assertions: [Scrut S-DOC-043](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-043.md).
 
 ### S-DOC-044: I02 JSON RunSpec
 
@@ -707,7 +707,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Omit the result or misrepresent delegation as an isolated ordinary Session.
 
-Execution and assertions: [Scrut S-DOC-044](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-044.md).
+Execution and assertions: [Scrut S-DOC-044](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-044.md).
 
 ### S-DOC-045: I03 Extensionless spec
 
@@ -720,7 +720,7 @@ Suggested use: Execute TOML/JSON configuration or RunSpec through a control plan
 
 **Violation example**: Reject the same TOML due to its filename.
 
-Execution and assertions: [Scrut S-DOC-045](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-045.md).
+Execution and assertions: [Scrut S-DOC-045](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-045.md).
 
 ## J. Combined configurations
 
@@ -739,7 +739,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Violation example**: Leak result.txt into the workspace or omit trajectory/resource/network evidence.
 
-Execution and assertions: [Scrut S-DOC-046](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-046.md).
+Execution and assertions: [Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md).
 
 ### S-DOC-047: J02 VM + image rootfs + stage + OverlayNet + Gateway
 
@@ -754,7 +754,7 @@ Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script
 
 **Violation example**: Lose stage/trajectory or 4GiB memory request.
 
-Execution and assertions: [Scrut S-DOC-047](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-047.md).
+Execution and assertions: [Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md).
 
 ### S-DOC-048: J03 Container + stage + read-only root + no network
 
@@ -769,7 +769,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Violation example**: Fail container completion/stage retention.
 
-Execution and assertions: [Scrut S-DOC-048](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-048.md).
+Execution and assertions: [Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md).
 
 ## K. Session review and lifecycle
 
@@ -786,7 +786,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Allow inspect writes or put note.txt in the original workspace.
 
-Execution and assertions: [Scrut S-DOC-049](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-049.md).
+Execution and assertions: [Scrut S-DOC-049](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-049.md).
 
 ### S-DOC-050: K02 Selective apply then discard remaining changes
 
@@ -799,7 +799,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Apply two.txt alongside one.txt or fail to discard the remaining stage.
 
-Execution and assertions: [Scrut S-DOC-050](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-050.md).
+Execution and assertions: [Scrut S-DOC-050](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-050.md).
 
 ### S-DOC-051: K03 Fork a stopped Session
 
@@ -812,7 +812,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Lose source changes or leak child writes into original workspace.
 
-Execution and assertions: [Scrut S-DOC-051](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/checkpoint/S-DOC-051.md).
+Execution and assertions: [Scrut S-DOC-051](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-DOC-051.md).
 
 ### S-DOC-052: K04 Terminate a running Session
 
@@ -825,7 +825,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Violation example**: Remain live after kill or report a different terminal state.
 
-Execution and assertions: [Scrut S-DOC-052](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-052.md).
+Execution and assertions: [Scrut S-DOC-052](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-052.md).
 
 ## L. Removed environment commands
 
@@ -842,4 +842,4 @@ The env feature was removed. S-DOC-053/S-DOC-054 are registered retired and neve
 
 **Violation example**: Execute history/create marker or report replayed calls in prepare-only.
 
-Execution and assertions: [Scrut S-DOC-055](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/replay/S-DOC-055.md).
+Execution and assertions: [Scrut S-DOC-055](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/replay/S-DOC-055.md).

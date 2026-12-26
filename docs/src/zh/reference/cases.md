@@ -92,7 +92,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：命令退出 0，但输出的是父目录，或默认启动了 stage。
 
-运行与断言：[Scrut S-DOC-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-001.md)。
+运行与断言：[Scrut S-DOC-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-001.md)。
 
 ### S-DOC-002：A02 显式 `run` 与省略形式等价
 
@@ -105,7 +105,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：显式 run 与省略形式的工作目录输出不同。
 
-运行与断言：[Scrut S-DOC-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-002.md)。
+运行与断言：[Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md)。
 
 ### S-DOC-003：A03 Session 名称和 stdio capture
 
@@ -118,7 +118,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：Agent 名称丢失，或捕获的 hello 被标记为截断。
 
-运行与断言：[Scrut S-DOC-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-003.md)。
+运行与断言：[Scrut S-DOC-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-003.md)。
 
 ### S-DOC-004：A04 超时
 
@@ -131,7 +131,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：超时命令仍成功退出，或失败被记成可重试的普通 process_exit。
 
-运行与断言：[Scrut S-DOC-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-004.md)。
+运行与断言：[Scrut S-DOC-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-004.md)。
 
 ### S-DOC-005：A05 严格执行模式拒绝 best-effort 边界
 
@@ -148,7 +148,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：缺少请求能力的强制证据时仍启动 Agent，或拒绝时没有说明缺失的能力。
 
-运行与断言：[Scrut S-DOC-005](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-005.md)。
+运行与断言：[Scrut S-DOC-005](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-005.md)。
 
 ### S-DOC-006：A06 显式环境投影
 
@@ -161,7 +161,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：显式允许的变量未传给 Agent，或记录错误声明继承了整个宿主环境。
 
-运行与断言：[Scrut S-DOC-006](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-006.md)。
+运行与断言：[Scrut S-DOC-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-006.md)。
 
 ### S-DOC-007：A07 默认写入直接到 workspace
 
@@ -172,7 +172,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：没有请求 stage 的 host 写入没有直接出现在工作区。
 
-运行与断言：[Scrut S-DOC-007](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-DOC-007.md)。
+运行与断言：[Scrut S-DOC-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-007.md)。
 
 ## B. 资源限制
 
@@ -189,7 +189,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：限制参数被接受，但请求值记录错误，或缺少文件大小的生效值和 rlimit 机制。
 
-运行与断言：[Scrut S-DOC-008](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-008.md)。
+运行与断言：[Scrut S-DOC-008](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-008.md)。
 
 ### S-DOC-009：B02 文件大小限制实际生效
 
@@ -202,7 +202,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：dd 成功写出 4KiB，或失败后文件仍超过 1024 字节。
 
-运行与断言：[Scrut S-DOC-009](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-009.md)。
+运行与断言：[Scrut S-DOC-009](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-009.md)。
 
 ### S-DOC-010：B03 内存参数短别名
 
@@ -215,7 +215,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：--mem 256MiB 被解析成不同于 --memory 的请求值。
 
-运行与断言：[Scrut S-DOC-010](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-010.md)。
+运行与断言：[Scrut S-DOC-010](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-010.md)。
 
 ### S-DOC-011：B04 Stage 总大小限制
 
@@ -230,7 +230,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：stage 命令成功退出，但文件系统状态未标为 staged，或存储路径不符。
 
-运行与断言：[Scrut S-DOC-011](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/resources/S-DOC-011.md)。
+运行与断言：[Scrut S-DOC-011](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/resources/S-DOC-011.md)。
 
 ## C. Stage 与 whole-rootfs
 
@@ -249,7 +249,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：result.txt 穿透到原工作区，或变更清单遗漏它。
 
-运行与断言：[Scrut S-DOC-012](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-012.md)。
+运行与断言：[Scrut S-DOC-012](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-012.md)。
 
 ### S-DOC-013：C02 默认保留 stage
 
@@ -264,7 +264,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：日志中的 Run Bundle 路径在退出后消失，或 result.txt 出现在原工作区。
 
-运行与断言：[Scrut S-DOC-013](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-013.md)。
+运行与断言：[Scrut S-DOC-013](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-013.md)。
 
 ### S-DOC-014：C03 显式丢弃持久 stage 的改动
 
@@ -279,7 +279,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：drop 后记录仍标为 staged，或原工作区得到 result.txt。
 
-运行与断言：[Scrut S-DOC-014](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-014.md)。
+运行与断言：[Scrut S-DOC-014](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-014.md)。
 
 ### S-DOC-015：C04 显式 stage 保留已有目录内容
 
@@ -292,7 +292,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：运行清理删除了指定 stage 目录中原有的 user-file。
 
-运行与断言：[Scrut S-DOC-015](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-015.md)。
+运行与断言：[Scrut S-DOC-015](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-015.md)。
 
 ### S-DOC-016：C05 whole-rootfs 捕获与 tmpfs 隔离
 
@@ -307,7 +307,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：工作区写入未被暂存，或 sandbox 的 /tmp 写入出现在宿主 /tmp。
 
-运行与断言：[Scrut S-DOC-016](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-016.md)。
+运行与断言：[Scrut S-DOC-016](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-016.md)。
 
 ### S-DOC-017：C06 `--safe` 隔离 HOME 写入
 
@@ -320,7 +320,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **违反示例**：--safe 把 HOME/state 写到了宿主 HOME，或 Agent 不能读取自己的写入。
 
-运行与断言：[Scrut S-DOC-017](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-017.md)。
+运行与断言：[Scrut S-DOC-017](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-017.md)。
 
 ## D. OverlayFS 与 Host 安全边界
 
@@ -343,7 +343,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：记录中 lower 的 layer/base 顺序颠倒，或 workspace 快照目录缺失。
 
-运行与断言：[Scrut S-DOC-018](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-018.md)。
+运行与断言：[Scrut S-DOC-018](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-018.md)。
 
 ### S-DOC-019：D02 显式 host executor
 
@@ -358,7 +358,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：显式 host 请求降级为 host_process，而记录仍被当作隔离成功。
 
-运行与断言：[Scrut S-DOC-019](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-019.md)。
+运行与断言：[Scrut S-DOC-019](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-019.md)。
 
 ### S-DOC-020：D03 host stage 隐藏原 workspace
 
@@ -373,7 +373,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：启用 host stage 后 procfs 的 cwd 仍暴露原工作区路径。
 
-运行与断言：[Scrut S-DOC-020](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-020.md)。
+运行与断言：[Scrut S-DOC-020](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-020.md)。
 
 ### S-DOC-021：D04 显式拒绝敏感路径读取
 
@@ -386,7 +386,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：private/token 被允许读取，或拒绝后审查记录没有该目标。
 
-运行与断言：[Scrut S-DOC-021](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-021.md)。
+运行与断言：[Scrut S-DOC-021](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-021.md)。
 
 ### S-DOC-022：D05 显式共享路径的直接写入
 
@@ -399,7 +399,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：明确授予 write 的共享路径没有获得 mounted 内容。
 
-运行与断言：[Scrut S-DOC-022](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-022.md)。
+运行与断言：[Scrut S-DOC-022](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-022.md)。
 
 ## E. VM 与 rootfs
 
@@ -418,7 +418,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：VM 成功退出但 guest cwd 不同，或网络没有记录 vm-smoltcp 边界。
 
-运行与断言：[Scrut S-DOC-024](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-024.md)。
+运行与断言：[Scrut S-DOC-024](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-024.md)。
 
 ### S-DOC-025：E02 显式 VM executor 与目录 rootfs
 
@@ -433,7 +433,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：目录 rootfs 的 VM 返回宿主工作区之外的 cwd。
 
-运行与断言：[Scrut S-DOC-025](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-025.md)。
+运行与断言：[Scrut S-DOC-025](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-025.md)。
 
 ### S-DOC-026：E03 image rootfs
 
@@ -448,7 +448,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：镜像 VM 返回错误 cwd，或运行结果不标为 virtual_machine。
 
-运行与断言：[Scrut S-DOC-026](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-026.md)。
+运行与断言：[Scrut S-DOC-026](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-026.md)。
 
 ### S-DOC-027：E04 VM 资源配置
 
@@ -463,7 +463,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：2GiB 的内存请求在产物中被记成其他值。
 
-运行与断言：[Scrut S-DOC-027](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-027.md)。
+运行与断言：[Scrut S-DOC-027](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-027.md)。
 
 ### S-DOC-028：E05 VM workspace 与 whole-rootfs stage 组合
 
@@ -478,7 +478,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：VM stage 路径或 guest cwd 与请求不一致。
 
-运行与断言：[Scrut S-DOC-028](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-028.md)。
+运行与断言：[Scrut S-DOC-028](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-028.md)。
 
 ### S-DOC-029：E06 拒绝 executor 冲突
 
@@ -491,7 +491,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 **违反示例**：--vm 与 --executor host 的冲突被忽略并启动了工作负载。
 
-运行与断言：[Scrut S-DOC-029](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-029.md)。
+运行与断言：[Scrut S-DOC-029](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-029.md)。
 
 ## F. Container
 
@@ -516,7 +516,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
 
-运行与断言：[Scrut S-DOC-030](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-030.md)。
+运行与断言：[Scrut S-DOC-030](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-030.md)。
 
 ### S-DOC-031：F02 container rootfs 与隔离网络
 
@@ -531,7 +531,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：隔离网络配置使简单容器命令无法正常启动或完成。
 
-运行与断言：[Scrut S-DOC-031](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-031.md)。
+运行与断言：[Scrut S-DOC-031](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-031.md)。
 
 ### S-DOC-032：F03 使用宿主 rootfs 的 OCI bundle
 
@@ -546,7 +546,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：宿主 rootfs 的 OCI bundle 没有作为 container 正常完成。
 
-运行与断言：[Scrut S-DOC-032](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-032.md)。
+运行与断言：[Scrut S-DOC-032](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-032.md)。
 
 ### S-DOC-033：F04 显式 OCI runtime 与高级 container 参数
 
@@ -561,7 +561,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：高级 OCI 参数被接受但容器失败，或被错误记为其他 executor。
 
-运行与断言：[Scrut S-DOC-033](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-033.md)。
+运行与断言：[Scrut S-DOC-033](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-033.md)。
 
 ## G. OverlayNet
 
@@ -579,7 +579,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：默认 proxy 请求没有记录 explicit-proxy/cooperative，或 capture 产物缺失。
 
-运行与断言：[Scrut S-DOC-034](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-034.md)。
+运行与断言：[Scrut S-DOC-034](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-034.md)。
 
 ### S-DOC-035：G02 自定义 proxy 监听地址
 
@@ -592,7 +592,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：实际监听地址与所请求的 loopback 地址不一致。
 
-运行与断言：[Scrut S-DOC-035](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-035.md)。
+运行与断言：[Scrut S-DOC-035](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-035.md)。
 
 ### S-DOC-036：G03 allow、deny 和带宽限制组合
 
@@ -605,7 +605,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：allow、deny 或带宽规则中的主机、端口、速率被丢失或改写。
 
-运行与断言：[Scrut S-DOC-036](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-036.md)。
+运行与断言：[Scrut S-DOC-036](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-036.md)。
 
 ### S-DOC-037：G04 deny-all 不可通过环境变量绕过
 
@@ -620,7 +620,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：清除代理环境变量后 curl 成功连到外网，或安全产物未声明强制边界。
 
-运行与断言：[Scrut S-DOC-037](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-037.md)。
+运行与断言：[Scrut S-DOC-037](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-037.md)。
 
 ### S-DOC-038：G05 VM OverlayNet auto
 
@@ -635,7 +635,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：VM 网络被记录为 cooperative proxy 而非 vm-smoltcp 强制边界。
 
-运行与断言：[Scrut S-DOC-038](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-038.md)。
+运行与断言：[Scrut S-DOC-038](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-038.md)。
 
 ### S-DOC-039：G06 关闭 OverlayNet 时拒绝策略参数
 
@@ -648,7 +648,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：关闭 OverlayNet 后仍静默接受 allow 策略。
 
-运行与断言：[Scrut S-DOC-039](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-039.md)。
+运行与断言：[Scrut S-DOC-039](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-039.md)。
 
 ### S-DOC-040：G07 审查被代理拒绝的具体目标
 
@@ -661,7 +661,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：请求失败，但审查记录没有 blocked.example:80 的具体拒绝目标和次数。
 
-运行与断言：[Scrut S-DOC-040](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/network/S-DOC-040.md)。
+运行与断言：[Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md)。
 
 ## H. Gateway 与记录
 
@@ -680,7 +680,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：Gateway/stage 未建立，或 gateway_listen 不是有效的 loopback 地址。
 
-运行与断言：[Scrut S-DOC-041](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/gateway/S-DOC-041.md)。
+运行与断言：[Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md)。
 
 ### S-DOC-042：H02 JSON 记录
 
@@ -693,7 +693,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：事件文件为空，或首行不是 JSON 对象。
 
-运行与断言：[Scrut S-DOC-042](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/gateway/S-DOC-042.md)。
+运行与断言：[Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)。
 
 ## I. Spec 与控制面
 
@@ -710,7 +710,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：配置文件中的命令被忽略，运行名称或终态不符。
 
-运行与断言：[Scrut S-DOC-043](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-043.md)。
+运行与断言：[Scrut S-DOC-043](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-043.md)。
 
 ### S-DOC-044：I02 JSON RunSpec
 
@@ -725,7 +725,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：委托运行没有生成结果文件，或被误记成隔离的普通 Session。
 
-运行与断言：[Scrut S-DOC-044](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-044.md)。
+运行与断言：[Scrut S-DOC-044](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-044.md)。
 
 ### S-DOC-045：I03 无扩展名 spec
 
@@ -738,7 +738,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：相同 TOML 因文件没有扩展名而不能执行。
 
-运行与断言：[Scrut S-DOC-045](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/config/S-DOC-045.md)。
+运行与断言：[Scrut S-DOC-045](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-045.md)。
 
 ## J. 复杂组合
 
@@ -757,7 +757,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：多能力组合让 result.txt 穿透工作区，或轨迹、资源、网络证据缺失。
 
-运行与断言：[Scrut S-DOC-046](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-046.md)。
+运行与断言：[Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md)。
 
 ### S-DOC-047：J02 VM + image rootfs + stage + OverlayNet + Gateway
 
@@ -772,7 +772,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：组合 VM 没有保留 stage/trajectory，或丢失 4GiB 内存请求。
 
-运行与断言：[Scrut S-DOC-047](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-047.md)。
+运行与断言：[Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md)。
 
 ### S-DOC-048：J03 Container + stage + read-only root + no network
 
@@ -787,7 +787,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **违反示例**：组合 container 没有正常结束并保留 stage。
 
-运行与断言：[Scrut S-DOC-048](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/container/S-DOC-048.md)。
+运行与断言：[Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md)。
 
 ## K. Session 的审查与生命周期
 
@@ -804,7 +804,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **违反示例**：inspect 可以写暂存视图，或原工作区出现 note.txt。
 
-运行与断言：[Scrut S-DOC-049](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-049.md)。
+运行与断言：[Scrut S-DOC-049](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-049.md)。
 
 ### S-DOC-050：K02 选择性 apply 后丢弃剩余改动
 
@@ -817,7 +817,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **违反示例**：仅选 one.txt 却把 two.txt 一并落地，或剩余 stage 未被丢弃。
 
-运行与断言：[Scrut S-DOC-050](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-050.md)。
+运行与断言：[Scrut S-DOC-050](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-050.md)。
 
 ### S-DOC-051：K03 从已停止 Session fork
 
@@ -830,7 +830,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **违反示例**：fork 读不到源 Session 变更，或子 Session 写入穿透原工作区。
 
-运行与断言：[Scrut S-DOC-051](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/checkpoint/S-DOC-051.md)。
+运行与断言：[Scrut S-DOC-051](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-DOC-051.md)。
 
 ### S-DOC-052：K04 终止运行中的 Session
 
@@ -843,7 +843,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **违反示例**：kill 后 Session 继续 live，或终态不是 cancelled。
 
-运行与断言：[Scrut S-DOC-052](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-DOC-052.md)。
+运行与断言：[Scrut S-DOC-052](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-052.md)。
 
 ## L. 已移除的环境命令
 
@@ -860,4 +860,4 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **违反示例**：prepare-only 执行了历史命令，创建 marker，或报告回放过工具调用。
 
-运行与断言：[Scrut S-DOC-055](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/replay/S-DOC-055.md)。
+运行与断言：[Scrut S-DOC-055](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/replay/S-DOC-055.md)。

@@ -116,7 +116,7 @@ pvisor compose down
 每个服务运行在独立 VM 中，可通过名称在项目默认网络内互访。启动时可等待声明的
 依赖条件，包括健康检查和成功退出。把 `-f FILE` 和 `-p PROJECT` 放在子命令前。
 `down` 默认保留镜像与托管卷。迁移现有 Compose 项目前请核对支持的参数和示例。
-[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
+[Compose 命令范围](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### 容器绑定挂载暂存（仅 Linux） {#container-staged-binds}
 

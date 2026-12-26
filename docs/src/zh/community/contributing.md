@@ -1,6 +1,6 @@
 # 贡献指南
 
-这里是完整版；仓库根目录的 [`CONTRIBUTING.md`](https://github.com/DeepLink-org/pvisor/blob/main/CONTRIBUTING.md) 是它的英文摘要，两处修改需同步。
+这里是完整版；仓库根目录的 [`CONTRIBUTING.md`](https://github.com/DeepLinkNext/pVisor/blob/main/CONTRIBUTING.md) 是它的英文摘要，两处修改需同步。
 
 ## 从哪里开始
 
@@ -36,4 +36,4 @@ mise run docs-build       # 构建并检查文档站点
 - 运行 `mise run ci -- "fmt-rust --check" "fmt-py --check"`、`mise run lint` 和相关的 `mise run test`；
 - 同步更新负责该行为的权威文档页，遵守 `docs/README.md` 的约定：每个主题只有一篇权威页面，其他页面一句话加链接。
 
-贡献内容按 [Apache License 2.0](https://github.com/DeepLink-org/pvisor/blob/main/LICENSE) 授权。
+贡献内容按 [Apache License 2.0](https://github.com/DeepLinkNext/pVisor/blob/main/LICENSE) 授权。

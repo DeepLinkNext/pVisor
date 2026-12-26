@@ -1,6 +1,6 @@
 # Filesystem performance: technical analysis and experiment records
 
-> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
+> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
 
 > Note: "local original records" and paths such as `docs/src/assets/benchmarks/.data/` and `benchmark/.data/` refer to local measurement archives that are not published with the repository or the site; they are kept for batch provenance only.
 
@@ -90,7 +90,7 @@ and 1 MiB writes.
 
 2026-11-22: Fedora x86_64/KVM, Ryzen 7 9700X, Linux `7.3.3-300.fc45.x86_64`
 and Btrfs. One pVisor VM API runner boots either the source-built Linux 6.12.109
-firmware or RNGK from [PR #188](https://github.com/DeepLink-org/pvisor/pull/188).
+firmware or RNGK from [PR #188](https://github.com/DeepLinkNext/pVisor/pull/188).
 Both use the same immutable rootfs lower, private upper/work directories,
 static workloads and toolchain. Both configure 2 vCPUs and 512 MiB RAM, use
 CPUs 0–1, and disable guest writeback, host writeback and DAX. Linux and RNGK
@@ -165,7 +165,7 @@ to the median. These two working-set sizes do not locate a capacity threshold.
 Local artifacts, source receipts, trial logs and independent host
 verification are under `benchmark/filesystem/.data/rngk-linux-fw-20261122/`.
 The earlier before/after RNGK cache comparison remains in
-[PR #188](https://github.com/DeepLink-org/pvisor/pull/188) and is separate
+[PR #188](https://github.com/DeepLinkNext/pVisor/pull/188) and is separate
 from this firmware comparison.
 
 ## Documentation workloads: revision and opt-in cache retest {#docs-workload-retest}
@@ -226,7 +226,7 @@ The combination enables directory names, prepared copy-up, logical directories,
 resolved lazy-node reuse, logical DATA and direct lazy copy-up. Streaming reads,
 scoped invalidation and object READ barriers remain disabled, as do both
 writeback modes and DAX. Exact switches and reproduction commands are in the
-[engineering manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/filesystem/README.md).
+[engineering manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/filesystem/README.md).
 Multiple mechanisms change together, so their individual contributions are not
 established; read-only tasks do not establish copy-up benefits. Initialization
 cost may offset saved reads for short tasks, but this cohort has no decomposition
@@ -1629,7 +1629,7 @@ Long-operation tails remain uncertain: the read cohort's no-journal writable-ope
 
 The copy-up, read-dispatch and journal-lock statistics CSVs remain in the corresponding local batches or archives. They directly copy committed derived results, retaining cohorts, sample counts, distributions, relative/absolute intervals and raw-report digests; artifact digests and source receipts are in the source reports. Complete idle controls, reference tails and extrema remain in the CSVs.
 
-Sources: [copy-up engineering report](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/HOST_COPY_UP_REPORT.md), [read-dispatch and journal-lock engineering report](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/HOST_READ_JOURNAL_REPORT.md). Raw logs, sources and artifacts remain in the measurement workspace's `benchmark/pvisor/.data/host-copy-up-*`, `.data/read-*` and `.data/journal-*`, without site downloads. Reproduce using the [host copy-up manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#host-copy-up-scheduling-ab-on-macos) and [read-dispatch/journal-lock manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#read-dispatch-and-journal-fingerprint-locks-on-macos). macOS/macFUSE is required; Linux harness tests cannot replace mounted measurements.
+Sources: [copy-up engineering report](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/HOST_COPY_UP_REPORT.md), [read-dispatch and journal-lock engineering report](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/HOST_READ_JOURNAL_REPORT.md). Raw logs, sources and artifacts remain in the measurement workspace's `benchmark/pvisor/.data/host-copy-up-*`, `.data/read-*` and `.data/journal-*`, without site downloads. Reproduce using the [host copy-up manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#host-copy-up-scheduling-ab-on-macos) and [read-dispatch/journal-lock manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#read-dispatch-and-journal-fingerprint-locks-on-macos). macOS/macFUSE is required; Linux harness tests cannot replace mounted measurements.
 
 ## Current Linux HOST kernel caching and evidence {#host-kernel-cache}
 
@@ -1697,7 +1697,7 @@ The independent profile retains 90 fresh diagnostic cases, 5 persistent correctn
 
 Counts support extended TTL avoiding repeated LOOKUP in this window and read-only KEEP_CACHE eliminating warm-operation READ callbacks. Writable Metadata does not eliminate GETATTR/OPEN/READ. The full lifecycle still includes initial reads; zero warm READ does not mean no physical reads or zero task cost. Diagnostic elapsed times do not enter formal distributions, rejected batches are not pooled, and earlier-source noatime performance cannot substitute for current-source acceptance. The separate valid immutable-cache results below retain their original measurement scope.
 
-Formal acceptance status and independent request-counter CSVs remain in the local batch or archive; see the [engineering report](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/KERNEL_CACHE_REPORT.md) · [Reproduction and evidence contract](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#extended-linux-host-api-kernel-cache). Both CSVs are directly copied derived data retaining source/binary digests and statistical scope. Raw samples, logs, frozen sources and receipts stay in `benchmark/pvisor/.data/`, without site publication or rewriting historical results.
+Formal acceptance status and independent request-counter CSVs remain in the local batch or archive; see the [engineering report](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/KERNEL_CACHE_REPORT.md) · [Reproduction and evidence contract](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#extended-linux-host-api-kernel-cache). Both CSVs are directly copied derived data retaining source/binary digests and statistical scope. Raw samples, logs, frozen sources and receipts stay in `benchmark/pvisor/.data/`, without site publication or rewriting historical results.
 
 ## Physical metadata caching for immutable lowers {#immutable-lower-cache}
 
@@ -1727,7 +1727,7 @@ Hot traversal has untimed priming. TTL conditions wait 1.1 seconds after priming
 
 An independent profile has 24 instances, all with final records; instrumentation is excluded from timing. Persistent cache-on reduces physical parent-stat counts by 49.2% and leaf-stat counts by 84.3% versus off, with equal open/read counts. This supports less repeated server resolution, not proof of eliminating all FUSE requests or physical disk reads; inclusive spans are not summed. Cache-on remains substantially slower than native. Long kernel caching, upper consistency and mapping/fault paths need separate validation.
 
-Formal statistics and all-instance counter CSVs remain in the local batch or archive; see the [engineering report and reproduction](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md). Frozen sources, build receipts, input inventories, failed preflight, formal samples and independent profiles stay in `benchmark/.data/immutable-cache-*`, separate from user performance distributions.
+Formal statistics and all-instance counter CSVs remain in the local batch or archive; see the [engineering report and reproduction](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md). Frozen sources, build receipts, input inventories, failed preflight, formal samples and independent profiles stay in `benchmark/.data/immutable-cache-*`, separate from user performance distributions.
 
 ## Independent counters for pinned artifacts {#current-counters}
 
@@ -1758,7 +1758,7 @@ Median `fingerprint_bytes` is 69,375,893 B for seven tools and 11,286 B for fixe
 
 All six VM diagnostics have zero rootfs CREATE, RENAME and WRITE requests with default scratch, supported by complete final records. Rootfs READ still totals roughly six thousand requests; its spans include service, locking and scheduling and cannot be read as disk or transport wait. Investigate path resolution, read observation, tool loading and cache writes separately. Repair reads hash little data but still incur rootfs resolution; the [execution-mapping probe](#exec-mapping) establishes only a short-process mapping-path difference. DAX, long attribute caching and individual functions' causal gains remain unverified, requiring engineering A/B that preserves access/staging semantics and independent formal timing.
 
-The local derived counter CSV retains three-run statistics and call ranges per filesystem scope, complete coverage and source digests. Original logs, frozen harness, build receipts and the summary script stay in local `.data/`. An earlier pipe-captured diagnostic with the same binary had five VM aborts from stderr EAGAIN printing panics; failed evidence is retained and excluded from this table. Regular-file capture is diagnostic only, and differences between capture conditions do not establish performance gains; see the [counter manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#engineering-and-diagnostics).
+The local derived counter CSV retains three-run statistics and call ranges per filesystem scope, complete coverage and source digests. Original logs, frozen harness, build receipts and the summary script stay in local `.data/`. An earlier pipe-captured diagnostic with the same binary had five VM aborts from stderr EAGAIN printing panics; failed evidence is retained and excluded from this table. Regular-file capture is diagnostic only, and differences between capture conditions do not establish performance gains; see the [counter manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#engineering-and-diagnostics).
 
 
 ## Rootfs requests from the npm compile cache {#node-cache}

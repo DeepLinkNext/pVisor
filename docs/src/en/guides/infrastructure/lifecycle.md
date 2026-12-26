@@ -144,7 +144,7 @@ and filesystem state. Use a disk-backed container store for reclamation.
 After commands in child `a` finish, run `pvisor container offload a` and wait for
 success, then `pvisor container resume a` before the next guest command.
 A child can outlive its source but cannot cold-restart from these files.
-[Container branch contract](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/README.md#fork-a-running-oci-session-on-one-host)
+[Container branch contract](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/README.md#fork-a-running-oci-session-on-one-host)
 
 For ordinary Linux x86_64 OCI container VMs, `pvisor run --managed-memory`
 selects raw file-backed RAM with offload/resume controls. A cooperating owner
@@ -153,4 +153,4 @@ delegated cgroup v2 subtree. The owner marks safe waits and obtains a ready
 permit before dispatching work. Keep direct exec and background guest work out
 of those waits. The service applies only to enrolled VMs and retains their
 original execution identity. OpenSandbox/E2B SDK lifecycle calls remain separate.
-[Pressure scheduling and owner protocol](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)
+[Pressure scheduling and owner protocol](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#opt-in-pressure-scheduling-for-ordinary-oci-executions)

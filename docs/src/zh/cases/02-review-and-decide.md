@@ -10,7 +10,7 @@ Agent 会修改代码时，先加 `--stage`，再用 `review` 和 `inspect` 看�
 
 **违反示例**：写入穿透原件或 review 漏报改动。
 
-运行与断言：[Scrut S-USE-005](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-USE-005.md)。
+运行与断言：[Scrut S-USE-005](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-005.md)。
 
 ### S-USE-006：只接受需要的文件
 
@@ -20,7 +20,7 @@ Agent 同时修改正文和实验文件时，可以只接受正文，再丢弃�
 
 **违反示例**：选择性 apply 提交所有文件，或 drop 删除记录。
 
-运行与断言：[Scrut S-USE-006](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-USE-006.md)。
+运行与断言：[Scrut S-USE-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-006.md)。
 
 ### S-USE-007：宿主已修改时拒绝覆盖
 
@@ -30,7 +30,7 @@ Agent 同时修改正文和实验文件时，可以只接受正文，再丢弃�
 
 **违反示例**：用旧提案覆盖人类的新改动，或失败时丢掉提案。
 
-运行与断言：[Scrut S-USE-007](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-USE-007.md)。
+运行与断言：[Scrut S-USE-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-007.md)。
 
 ### S-USE-008：终止任务后再决定
 
@@ -40,6 +40,6 @@ Agent 同时修改正文和实验文件时，可以只接受正文，再丢弃�
 
 **违反示例**：live apply 成功，kill 后仍在运行或文件穿透。
 
-运行与断言：[Scrut S-USE-008](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-USE-008.md)。
+运行与断言：[Scrut S-USE-008](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-008.md)。
 
 [返回学习路线](index.md) · [3. 保存提案，探索另一条分支](03-checkpoint-and-fork.md)

@@ -169,7 +169,7 @@ managed PTY, not `cd` into private stage directories or an ordinary Host shell.
 Register the remote marketplace and bind the tools from your project directory:
 
 ```sh
-codex plugin marketplace add DeepLink-org/pvisor --ref plugins-v0.1.12
+codex plugin marketplace add DeepLinkNext/pVisor --ref plugins-v0.1.12
 codex plugin add pvisor@pvisor
 codex mcp add pvisor -- npx --yes --package pvisor-agent-plugins@0.1.12 pvisor-agent-mcp --project "$PWD"
 ```
@@ -522,7 +522,7 @@ Those checks cover package/schema loading, not interactive user decisions.
 
 No cloud-model or interactive acceptance result is claimed by those loader tests.
 Developer tests, source installs and publication instructions live in
-[CONTRIBUTING.md](https://github.com/DeepLink-org/pvisor/blob/main/plugins/CONTRIBUTING.md).
+[CONTRIBUTING.md](https://github.com/DeepLinkNext/pVisor/blob/main/plugins/CONTRIBUTING.md).
 
 ## Upgrade and uninstall
 

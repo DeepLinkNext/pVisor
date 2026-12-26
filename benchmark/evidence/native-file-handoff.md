@@ -7,7 +7,7 @@
 
 ## 基线与归因
 
-以已合入 #212 的 `4ee9e3d2` 为基线，不沿用 #209 的数字。[#212 最终 CI](https://github.com/DeepLink-org/pvisor/pull/212#issuecomment-7196945266) 的 Rust 顺序/乱序热读为 19.32/19.51 ms，顺序写/乱序覆写加 `fsync` 为 61.24/56.71 ms。那次 CI 为 PASS；PR 描述里的 25/30 是另一台机器上的另一批测量。Firecracker 使用私有 ext4/virtio-blk，没有监视一个宿主可写目录的义务，不能把两列直接当作传输层 A/B。
+以已合入 #212 的 `4ee9e3d2` 为基线，不沿用 #209 的数字。[#212 最终 CI](https://github.com/DeepLinkNext/pVisor/pull/212#issuecomment-7196945266) 的 Rust 顺序/乱序热读为 19.32/19.51 ms，顺序写/乱序覆写加 `fsync` 为 61.24/56.71 ms。那次 CI 为 PASS；PR 描述里的 25/30 是另一台机器上的另一批测量。Firecracker 使用私有 ext4/virtio-blk，没有监视一个宿主可写目录的义务，不能把两列直接当作传输层 A/B。
 
 在本机 Linux x86_64/KVM、Ryzen 7 9700X、btrfs 上，用新 VM 和保留数据校验的 [原探针](../vm/probe.c) 重测，每次访问 1,024 个 4 KiB 块。两次暂停/`fstat` 间的同一协议实例计数用于 FUSE 归因（减去标记的一个 `GETATTR`）；另在 guest 握手边界读取该 vCPU 的 `KVM_GET_STATS_FD`。包含握手产生的少量退出。计数实验不作为时延样本。
 

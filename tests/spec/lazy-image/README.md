@@ -10,7 +10,7 @@ No new high-level cache command tree is proposed.
 
 These specifications are unreviewed drafts. The cases require PASS, including
 both retired daemon spellings. Passing execution is separate from human approval.
-The feature follows [issue #161](https://github.com/DeepLink-org/pvisor/issues/161).
+The feature follows [issue #161](https://github.com/DeepLinkNext/pVisor/issues/161).
 Do not edit historical approval records or weaken existing tests to pass them.
 
 ## Native Scrut execution

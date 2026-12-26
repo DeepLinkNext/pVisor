@@ -32,8 +32,8 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 须为 Linux 程序。
 
 参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py)。
-同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/companions.rs)，
-内存池调用见[自动池发现](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/host/daemon.rs)。
+同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs)，
+内存池调用见[自动池发现](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs)。
 
 ## 当前机制与准备条件
 
@@ -146,13 +146,13 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 | Linux | 构建与原生测试 | KVM API 驱动；独立的产品容器/Session 套件 |
 | macOS | 构建与常规测试 | 在具备能力的宿主上手动运行 HVF |
 
-能力门禁和覆盖边界见[测试架构](https://github.com/DeepLink-org/pvisor/blob/main/tests/README.md#capability-gates-and-coverage)。
+能力门禁和覆盖边界见[测试架构](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md#capability-gates-and-coverage)。
 
 ### 用例和结果检查
 
-[API 驱动](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_api_contract.py)通过
+[API 驱动](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_api_contract.py)通过
 测试专用 `vm_api_case` example 和公开 VM API 执行同一份
-[guest 负载](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_guest.rs)，
+[guest 负载](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_guest.rs)，
 不能替代产品容器或 Session 验收。
 默认 3 轮，每轮检查 `(1 CPU, exit 0)`、`(2, 0)`、`(2, 7)`、`(1, 255)`，共 12 次启动。
 每次运行 8 个线程，每个线程做 32 次 4 至 8 KiB 写入、fsync、rename、读取和删除，

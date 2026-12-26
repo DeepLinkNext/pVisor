@@ -39,7 +39,7 @@ Ready ends at the checked first shell marker. Firecracker is stopped under contr
 
 In the serial pairs, the median time saved was 65.63 ms to `Running` (95% bootstrap interval: 63.48–66.76 ms) and 56.72 ms to command completion (54.98–58.59 ms). No request returned `Running` in under 1 ms. Of the 82 requests in the two-request experiment, 41 hit and 41 fell back. This is what happens with one slot available for each burst, not a production hit rate. The difference between the concurrent fallback and serial cold timings cannot be attributed to pooling alone.
 
-Measured on 2026-11-22, with no failures or valid operations excluded. Treat P95 as indicative. These timings cover a local daemon, not SDK or remote network overhead, and **do not form a cross-runtime ranking with the command-line results below**. See the [warm-pool reproduction steps](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md#daemon-vm-warm-pool).
+Measured on 2026-11-22, with no failures or valid operations excluded. Treat P95 as indicative. These timings cover a local daemon, not SDK or remote network overhead, and **do not form a cross-runtime ranking with the command-line results below**. See the [warm-pool reproduction steps](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md#daemon-vm-warm-pool).
 
 ### Environment Ready time {#ready}
 
@@ -64,6 +64,6 @@ For cold-image client waiting and content downloads, see the separate [on-demand
 
 ### Sources and reproduction {#run}
 
-Complete statistics, source and artifact provenance, and raw records remain in their local cohorts or the documentation data archive. See the [startup manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md) to reproduce the experiment, and the [provenance JSON](../assets/benchmarks/startup-timing.provenance.json) for the measured artifacts.
+Complete statistics, source and artifact provenance, and raw records remain in their local cohorts or the documentation data archive. See the [startup manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md) to reproduce the experiment, and the [provenance JSON](../assets/benchmarks/startup-timing.provenance.json) for the measured artifacts.
 
 [Comparison method](index.md#interpretation)

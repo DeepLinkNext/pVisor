@@ -269,7 +269,7 @@ downloaders, installation scripts or same-name CLI launchers.
 3. Download the verified workflow artifact and publish only its plugin tarball:
    `npm publish pvisor-agent-plugins-X.Y.Z.tgz --access public`.
 4. Configure npm Trusted Publisher for the plugin:
-   repository `DeepLink-org/pvisor`, workflow `agent-plugins.yml`, environment
+   repository `DeepLinkNext/pVisor`, workflow `agent-plugins.yml`, environment
    `npm`. Configure that GitHub environment's required reviewers.
 5. Future `plugins-vX.Y.Z` tag runs publish with OIDC and npm provenance.
    `workflow_dispatch` defaults to build-only; publishing requires explicitly

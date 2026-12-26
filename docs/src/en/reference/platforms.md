@@ -38,8 +38,8 @@ for Linux containerd integration. Guest workloads must be Linux programs.
 See the [product binary inventory](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)
 and [build targets](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py).
 Adjacent-program permission checks and dispatch live in
-[companion discovery and trust checks](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/companions.rs);
-pool calls live in [automatic pool discovery](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/host/daemon.rs).
+[companion discovery and trust checks](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs);
+pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs).
 
 ## Mechanisms and prerequisites today
 
@@ -165,13 +165,13 @@ CI artifacts record results for each revision and runner. The configured coverag
 | Linux | Builds and native tests | KVM API driver; separate product container/Session suites |
 | macOS | Builds and conventional tests | Manual HVF execution on a capable host |
 
-See the [test architecture](https://github.com/DeepLink-org/pvisor/blob/main/tests/README.md#capability-gates-and-coverage)
+See the [test architecture](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md#capability-gates-and-coverage)
 for capability gates and coverage boundaries.
 
 ### Workload and result checks
 
-The [API driver](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_api_contract.py)
-executes the same [guest workload](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_guest.rs)
+The [API driver](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_api_contract.py)
+executes the same [guest workload](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_guest.rs)
 through the test-only `vm_api_case` example and the public VM API.
 This does not substitute for product container or Session acceptance.
 Three default rounds each check

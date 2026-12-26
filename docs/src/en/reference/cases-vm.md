@@ -33,7 +33,7 @@ They do not require resident memory to reach zero.
 
 **Violation example**: The file is absent, accessible by other users, or deleted at normal exit.
 
-Execution and assertions: [Scrut S-DOC-057](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-057.md).
+Execution and assertions: [Scrut S-DOC-057](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-057.md).
 
 ### S-DOC-058: N02 Startup cannot overwrite an existing RAM file
 
@@ -42,7 +42,7 @@ Execution and assertions: [Scrut S-DOC-057](https://github.com/DeepLink-org/pvis
 
 **Violation example**: The existing file is truncated or the guest executes after rejection.
 
-Execution and assertions: [Scrut S-DOC-058](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-058.md).
+Execution and assertions: [Scrut S-DOC-058](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-058.md).
 
 ### S-DOC-059: N03 Idempotent pause/resume and startup backing reclamation
 
@@ -51,7 +51,7 @@ Execution and assertions: [Scrut S-DOC-058](https://github.com/DeepLink-org/pvis
 
 **Violation example**: Heartbeat progresses while paused, resume fails to advance execution, or repeated reclamation corrupts guest memory.
 
-Execution and assertions: [Scrut S-DOC-059](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-059.md).
+Execution and assertions: [Scrut S-DOC-059](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-059.md).
 
 ### S-DOC-060: N04 Offload publishes a new name for the live inode
 
@@ -60,7 +60,7 @@ Execution and assertions: [Scrut S-DOC-059](https://github.com/DeepLink-org/pvis
 
 **Violation example**: Publication copies into another inode, reports the wrong path, corrupts guest RAM, or unexpectedly reverts to the original filename.
 
-Execution and assertions: [Scrut S-DOC-060](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-060.md).
+Execution and assertions: [Scrut S-DOC-060](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-060.md).
 
 ### S-DOC-061: N05 Rejected overwrite leaves the VM running
 
@@ -69,7 +69,7 @@ Execution and assertions: [Scrut S-DOC-060](https://github.com/DeepLink-org/pvis
 
 **Violation example**: Rejection truncates the destination, pauses or cancels the VM, or desynchronizes later acknowledgements.
 
-Execution and assertions: [Scrut S-DOC-061](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-061.md).
+Execution and assertions: [Scrut S-DOC-061](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-061.md).
 
 ### S-DOC-062: N06 Seekable incremental backing reclaims and restores RAM
 
@@ -80,10 +80,10 @@ Linux requires FUSE; macOS requires the macFUSE kernel backend.
 
 **Violation example**: The file is raw RAM, a missing parent is read as zero, no new head is committed, the Seekable index is corrupt, page faults return compressed bytes, mutable guest pages are lost after reclamation, or old layers accumulate after compaction.
 
-Execution and assertions: [Scrut S-DOC-062](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-062.md).
+Execution and assertions: [Scrut S-DOC-062](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-062.md).
 
 ## VM check preparation
 
 This preparation declares hardware prerequisites and preserves SDK failure diagnostics.
 
-Preparation and assertion source: [fixtures/vm.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/vm.bash).
+Preparation and assertion source: [fixtures/vm.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/vm.bash).

@@ -1,6 +1,6 @@
 # Reproduce the Run lifecycle
 
-[`examples/`](https://github.com/DeepLink-org/pvisor/tree/main/examples) follows the pVisor CLI. Each `run.sh` manages its own `.work/` directory and reports persistent outputs. Examples follow documentation order: execute first, then govern effects.
+[`examples/`](https://github.com/DeepLinkNext/pVisor/tree/main/examples) follows the pVisor CLI. Each `run.sh` manages its own `.work/` directory and reports persistent outputs. Examples follow documentation order: execute first, then govern effects.
 
 ```bash
 mise run examples

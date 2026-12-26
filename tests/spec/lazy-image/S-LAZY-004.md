@@ -1,6 +1,6 @@
 # S-LAZY-004: Image pull imports a publication lazily and preserves failure state
 
-**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: A locally built image is published, then imported into an
 independent image catalog without fetching data objects. Ordinary image inspect

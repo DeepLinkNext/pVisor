@@ -24,7 +24,7 @@ V1 固定可辨认的格式家族、reader 边界和打包顺序。一个 pVisor
 | 存储与传输适配器 | 有界 GET / Range、不可变写入、CAS、镜像站与连接 | 选择解码规则、解释 inode 或改变引用 |
 | Host FUSE / VM direct lower | 消费 `Open / Stat / List / Read`，维护挂载和投影生命周期 | 重解析标签、修改镜像包内容；写入由独立 upper 承接 |
 
-实现归属是 `pvisor` 的镜像缓存模块。先用一个私有分派入口和具体的 `v1` 实现；有第二个实际格式时再扩展分派。沿用现有 [`PortableCache`](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/src/image/cache/portable.rs#L250-L340)、[对象存储适配](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/src/image/cache/client.rs#L263-L342)和 [direct lower](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/src/image/cache/direct.rs#L529-L573) 的职责边界，不把版本化 DTO 暴露给 CLI、daemon 或 OverlayFS。
+实现归属是 `pvisor` 的镜像缓存模块。先用一个私有分派入口和具体的 `v1` 实现；有第二个实际格式时再扩展分派。沿用现有 [`PortableCache`](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/src/image/cache/portable.rs#L250-L340)、[对象存储适配](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/src/image/cache/client.rs#L263-L342)和 [direct lower](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/src/image/cache/direct.rs#L529-L573) 的职责边界，不把版本化 DTO 暴露给 CLI、daemon 或 OverlayFS。
 
 ### 格式身份与版本分派 {#versions}
 
@@ -113,7 +113,7 @@ JSON 控制对象使用 UTF-8，V1 schema 拒绝未知或重复字段。摘要�
 ### 迁移与验证门槛 {#validation}
 
 1. **格式与分派。** 冻结一个最小完整制品及字节向量，覆盖 `COMMIT`、raw basename、目录分裂与冲突、slot 和块边界；独立断言句柄与每级摘要。
-2. **端到端保持。** 用已有的 [Lazy Image Scrut 场景](https://github.com/DeepLink-org/pvisor/tree/main/tests/spec/lazy-image) 扩展覆盖新的身份与显式迁移。保留幂等、精确读取、原子刷新、只读、CAS 冲突、丢失 ACK 和未引用 slot 不泄漏的断言。验证文件系统、loopback HTTP、签名 S3 fixture 和 socket；真实 S3、KVM / HVF 另行记录。
+2. **端到端保持。** 用已有的 [Lazy Image Scrut 场景](https://github.com/DeepLinkNext/pVisor/tree/main/tests/spec/lazy-image) 扩展覆盖新的身份与显式迁移。保留幂等、精确读取、原子刷新、只读、CAS 冲突、丢失 ACK 和未引用 slot 不泄漏的断言。验证文件系统、loopback HTTP、签名 S3 fixture 和 socket；真实 S3、KVM / HVF 另行记录。
 3. **聚合。** 核对 32/64 MiB 制品的对象数、尾表帧数、跨帧与跨对象读取，以及空池与已有 HEAD 时句柄一致。真实 S3 上的读放大、延迟和相邻镜像新增上传量需单独测量。
 
 旧 raw/paged V1 仍拒绝。已固定的 radix V2 镜像和分发引用仍可读取；更新或重发为新格式时，从 OCI 准备到新池，再发布和重绑引用。不原地改名、不删除旧池或改写已存在的实例。

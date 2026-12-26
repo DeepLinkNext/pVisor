@@ -117,4 +117,4 @@ The pinned platform manifests follow; full config/layer receipts are in batch in
 | memory summary | 70100c63051c078eaf5cb16f461ba7503b3ac3a3c875f6e74c9ec955a5f05376 |
 
 
-Experiments are registered separately as B-IMAGE-STORAGE-ENG and B-NATIVE-DOCKER-ENG. See the [storage experiment manual](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/storage/README.md) for commands/prerequisites. Runner link/permission-boundary tests and benchmark registration/documentation contracts pass. No storage implementation, semantic approval ledger or snapshot is changed.
+Experiments are registered separately as B-IMAGE-STORAGE-ENG and B-NATIVE-DOCKER-ENG. See the [storage experiment manual](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/README.md) for commands/prerequisites. Runner link/permission-boundary tests and benchmark registration/documentation contracts pass. No storage implementation, semantic approval ledger or snapshot is changed.

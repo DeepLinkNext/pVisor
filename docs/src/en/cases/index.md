@@ -65,4 +65,4 @@ The full execution gate currently targets Linux. On macOS, select applicable cas
 
 The product fixture creates separate `CASE_ROOT`, `WS`, HOME, XDG and Session data directories for every scenario. Checks run in a fresh `bash -euo pipefail` and do not inherit a preceding Scrut check's shell state. `--subject-bin` selects an existing product binary. When running Scrut directly, set `SUBJECT_BIN` to its absolute path; USE scenarios otherwise resolve `pvisor` through PATH.
 
-Preparation and assertion source: [fixtures/use.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/use.bash).
+Preparation and assertion source: [fixtures/use.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/use.bash).

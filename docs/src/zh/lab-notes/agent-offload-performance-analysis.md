@@ -1,6 +1,6 @@
 # Agent 等待期间的内存卸载与恢复
 
-这组工程实验回答：Agent 等待模型响应时，暂停和卸载 VM 内存能减少多少资源占用，又会增加多少执行成本？实现来自 [PR #33](https://github.com/DeepLink-org/pvisor/pull/33)，数据来自冻结版本的 SWE 轨迹回放，不代表当前版本或生产集群的性能承诺。
+这组工程实验回答：Agent 等待模型响应时，暂停和卸载 VM 内存能减少多少资源占用，又会增加多少执行成本？实现来自 [PR #33](https://github.com/DeepLinkNext/pVisor/pull/33)，数据来自冻结版本的 SWE 轨迹回放，不代表当前版本或生产集群的性能承诺。
 
 ## 当前问题：CPU 空闲，内存仍然驻留 {#motivation}
 
@@ -51,7 +51,7 @@ OverlayNet 与 Gateway 提供网络、模型请求的等待线索，OverlayCore 
 | 0052／0053 PSI | 限制无压力空闲后的无效重启，安全时延后聚合 | 保存压力记账与触发器，按原时间补算；受限单核条件 |
 | 0055 网络 watchdog | 延后确认无未完成发送时的空检查，交接结束恢复到期时间 | 不关闭网卡、不丢包、不延后 TCP 或应用 timer |
 
-[PR #33 的实现与验证说明](https://github.com/DeepLink-org/pvisor/pull/33)保留代码与内核修改的具体边界；这些机制并不意味着三种等待场景已经完成同等性能验证。
+[PR #33 的实现与验证说明](https://github.com/DeepLinkNext/pVisor/pull/33)保留代码与内核修改的具体边界；这些机制并不意味着三种等待场景已经完成同等性能验证。
 
 ## SWE 轨迹回放：配置与结果 {#results}
 
@@ -106,7 +106,7 @@ OverlayNet 与 Gateway 提供网络、模型请求的等待线索，OverlayCore 
 
 ### 来源与后续验证 {#sources}
 
-实验对应已登记的 SWE resident 工程对照；[注册说明](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/REGISTRY.md#b-swe-resident-eng)与 [PR 冻结版本的运行说明](https://github.com/DeepLink-org/pvisor/blob/7b9110b7a66ec8e2b7b1b97414ea42fce3bb61ca/benchmark/pvisor/sweeval/README.md)提供背景。下列原始文件保留在本地 outputs 归档，不随网站发布，也未被修改：
+实验对应已登记的 SWE resident 工程对照；[注册说明](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/REGISTRY.md#b-swe-resident-eng)与 [PR 冻结版本的运行说明](https://github.com/DeepLinkNext/pVisor/blob/7b9110b7a66ec8e2b7b1b97414ea42fce3bb61ca/benchmark/pvisor/sweeval/README.md)提供背景。下列原始文件保留在本地 outputs 归档，不随网站发布，也未被修改：
 
 - `pvisor-swe-reload-diag-20261021/cohort/summary.json`：表中单 VM baseline／pause；最初 `pvisor-swe-replay-20261021` 是另一批，不混入此表。
 - `pvisor-swe-ssd-offload-20261021/cohort/receipt.json` 与 `summary.json`：SSD 三次对照。

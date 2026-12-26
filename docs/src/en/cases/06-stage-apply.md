@@ -8,7 +8,7 @@ These specifications describe design promises. Passing checks remain separate fr
 
 **Violation example**: Deletion reaches the lower layer, or exceptional cleanup merges the upper layer into the workspace.
 
-Execution and assertions: [Scrut S-STAGE-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-001.md).
+Execution and assertions: [Scrut S-STAGE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-001.md).
 
 ### S-STAGE-002: Sessions read their own changes
 
@@ -16,7 +16,7 @@ Execution and assertions: [Scrut S-STAGE-001](https://github.com/DeepLink-org/pv
 
 **Violation example**: Reading returns old content after a write, a deleted path remains visible, or a renamed file cannot be found.
 
-Execution and assertions: [Scrut S-STAGE-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-002.md).
+Execution and assertions: [Scrut S-STAGE-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-002.md).
 
 ### S-STAGE-003: Review describes the exact net effect
 
@@ -24,7 +24,7 @@ Execution and assertions: [Scrut S-STAGE-002](https://github.com/DeepLink-org/pv
 
 **Violation example**: Temporary files leak into review, deletions are missing, or touched paths with no net effect are reported.
 
-Execution and assertions: [Scrut S-STAGE-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-003.md).
+Execution and assertions: [Scrut S-STAGE-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-003.md).
 
 ### S-STAGE-004: Apply all equals direct execution
 
@@ -32,7 +32,7 @@ Execution and assertions: [Scrut S-STAGE-003](https://github.com/DeepLink-org/pv
 
 **Violation example**: Contents match but permissions or symlinks are lost, or rename and directory deletion have different results.
 
-Execution and assertions: [Scrut S-STAGE-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-004.md).
+Execution and assertions: [Scrut S-STAGE-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-004.md).
 
 ### S-STAGE-005: Drop preserves the workspace and refuses later apply
 
@@ -40,7 +40,7 @@ Execution and assertions: [Scrut S-STAGE-004](https://github.com/DeepLink-org/pv
 
 **Violation example**: Drop publishes changes, or discarded changes can still be applied.
 
-Execution and assertions: [Scrut S-STAGE-005](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-005.md).
+Execution and assertions: [Scrut S-STAGE-005](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-005.md).
 
 ### S-STAGE-006: Selective apply changes only the selected subtree
 
@@ -48,7 +48,7 @@ Execution and assertions: [Scrut S-STAGE-005](https://github.com/DeepLink-org/pv
 
 **Violation example**: Selecting a directory changes sibling files, or the first apply consumes unselected changes.
 
-Execution and assertions: [Scrut S-STAGE-006](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-006.md).
+Execution and assertions: [Scrut S-STAGE-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-006.md).
 
 ### S-STAGE-007: Repeated apply has no additional effects
 
@@ -56,7 +56,7 @@ Execution and assertions: [Scrut S-STAGE-006](https://github.com/DeepLink-org/pv
 
 **Violation example**: Repeated deletion or copying introduces another modification.
 
-Execution and assertions: [Scrut S-STAGE-007](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-007.md).
+Execution and assertions: [Scrut S-STAGE-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-007.md).
 
 ### S-STAGE-008: External changes cause conflicts
 
@@ -64,7 +64,7 @@ Execution and assertions: [Scrut S-STAGE-007](https://github.com/DeepLink-org/pv
 
 **Violation example**: Apply overwrites external modifications or new files, or restores externally deleted files.
 
-Execution and assertions: [Scrut S-STAGE-008](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-008.md).
+Execution and assertions: [Scrut S-STAGE-008](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-008.md).
 
 ### S-STAGE-009: A conflict leaves the entire selection unchanged
 
@@ -72,7 +72,7 @@ Execution and assertions: [Scrut S-STAGE-008](https://github.com/DeepLink-org/pv
 
 **Violation example**: Apply publishes conflict-free paths before detecting a conflict and exits with partial changes.
 
-Execution and assertions: [Scrut S-STAGE-009](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-009.md).
+Execution and assertions: [Scrut S-STAGE-009](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-009.md).
 
 ### S-STAGE-010: External changes on untouched paths do not block apply
 
@@ -80,7 +80,7 @@ Execution and assertions: [Scrut S-STAGE-009](https://github.com/DeepLink-org/pv
 
 **Violation example**: A whole-tree conflict check refuses unrelated changes, or apply restores an unrelated external deletion.
 
-Execution and assertions: [Scrut S-STAGE-010](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-010.md).
+Execution and assertions: [Scrut S-STAGE-010](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-010.md).
 
 ### S-STAGE-011: Deleting a directory preserves external additions
 
@@ -88,7 +88,7 @@ Execution and assertions: [Scrut S-STAGE-010](https://github.com/DeepLink-org/pv
 
 **Violation example**: Only old directory files are checked and newly added files are recursively deleted.
 
-Execution and assertions: [Scrut S-STAGE-011](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-011.md).
+Execution and assertions: [Scrut S-STAGE-011](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-011.md).
 
 ### S-STAGE-012: Apply stays within the workspace
 
@@ -96,7 +96,7 @@ Execution and assertions: [Scrut S-STAGE-011](https://github.com/DeepLink-org/pv
 
 **Violation example**: Apply follows the replacement link and writes staged content outside the workspace.
 
-Execution and assertions: [Scrut S-STAGE-012](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-012.md).
+Execution and assertions: [Scrut S-STAGE-012](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-012.md).
 
 ### S-STAGE-013: Symlink results agree with observable effects
 
@@ -105,7 +105,7 @@ Execution and assertions: [Scrut S-STAGE-012](https://github.com/DeepLink-org/pv
 
 **Violation example**: ln returns EPERM but creates a link that can be applied.
 
-Execution and assertions: [Scrut S-STAGE-013](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-013.md).
+Execution and assertions: [Scrut S-STAGE-013](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-013.md).
 
 ### S-STAGE-014: Apply preserves executable bits and symlink targets
 
@@ -113,7 +113,7 @@ Execution and assertions: [Scrut S-STAGE-013](https://github.com/DeepLink-org/pv
 
 **Violation example**: An executable loses its execute bit, or a link becomes a copy of /etc/hosts.
 
-Execution and assertions: [Scrut S-STAGE-014](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-014.md).
+Execution and assertions: [Scrut S-STAGE-014](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-014.md).
 
 ## Preparation and execution
 
@@ -124,4 +124,4 @@ mise run cases -- --suite stage
 mise run cases -- --suite stage --case S-STAGE-008 --keep
 ```
 
-Preparation and assertion source: [fixtures/stage.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/stage.bash).
+Preparation and assertion source: [fixtures/stage.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/stage.bash).

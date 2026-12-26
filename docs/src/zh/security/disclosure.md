@@ -3,7 +3,7 @@
 ## 如何报告
 
 **不要在公开 issue 中披露漏洞。** 请通过 GitHub 私密漏洞报告提交：
-[Report a vulnerability](https://github.com/DeepLink-org/pvisor/security/advisories/new)（仓库 Security → Advisories → Report a vulnerability）。
+[Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new)（仓库 Security → Advisories → Report a vulnerability）。
 
 请附上：
 
@@ -38,4 +38,4 @@
 
 安全修复针对最新发布版本和 `main` 分支。
 
-仓库根目录的 [`SECURITY.md`](https://github.com/DeepLink-org/pvisor/blob/main/SECURITY.md) 与这份政策内容一致；修改需同步两处。
+仓库根目录的 [`SECURITY.md`](https://github.com/DeepLinkNext/pVisor/blob/main/SECURITY.md) 与这份政策内容一致；修改需同步两处。
