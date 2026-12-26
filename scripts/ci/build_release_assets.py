@@ -43,6 +43,9 @@ def native_archive(wheel: Path, destination: Path) -> None:
             if len(matches) != 1:
                 raise ValueError(f"{wheel.name}: expected exactly one native payload {name}")
             payloads[f"bin/{name}"] = archive.read(matches[0])
+    payloads["product-binaries.txt"] = (
+        ROOT / "scripts/packaging/product-binaries.txt"
+    ).read_bytes()
     for name in ("LICENSE", "NOTICE"):
         payloads[name] = (ROOT / name).read_bytes()
     # Fixed timestamps, ownership and ordering make retries byte-identical.
