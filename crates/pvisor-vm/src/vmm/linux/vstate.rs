@@ -24,7 +24,7 @@ use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
 
-use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
+use super::super::{VcpuExitStatus, FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 
 #[cfg(feature = "amd-sev")]
 use super::tee::amdsnp::{AmdSnp, Error as SnpError};
@@ -82,6 +82,7 @@ const FC_EXIT_CODE_GUEST_PANIC: u8 = 151;
 /// Errors associated with the wrappers over KVM ioctls.
 #[derive(Debug)]
 pub enum Error {
+    VcpuChannelClosed,
     Snapshot(String),
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
@@ -328,6 +329,7 @@ impl Display for Error {
             #[cfg(feature = "amd-sev")]
             SnpSecVirtAttest(e) => write!(f, "Error attesting the Secure VM (SNP): {e:?}"),
 
+            VcpuChannelClosed => write!(f, "vCPU control channel closed"),
             SignalVcpu(e) => write!(f, "Failed to signal Vcpu: {e}"),
             #[cfg(feature = "tdx")]
             TdxSecVirtPrepare(e) => write!(
@@ -1030,6 +1032,7 @@ pub struct Vcpu {
     #[allow(dead_code)]
     #[cfg_attr(all(test, target_arch = "aarch64"), allow(unused))]
     exit_evt: EventFd,
+    exit_status: VcpuExitStatus,
 
     #[cfg(target_arch = "x86_64")]
     io_bus: crate::devices::Bus,
@@ -1209,6 +1212,7 @@ impl Vcpu {
             id,
             mmio_bus: None,
             exit_evt,
+            exit_status: VcpuExitStatus::default(),
             io_bus,
             pvpanic_enabled: false,
             panic_trace: None,
@@ -1248,6 +1252,7 @@ impl Vcpu {
             id,
             mmio_bus: None,
             exit_evt,
+            exit_status: VcpuExitStatus::default(),
             mpidr: 0,
             event_receiver,
             event_sender: Some(event_sender),
@@ -1277,6 +1282,7 @@ impl Vcpu {
             id,
             mmio_bus: None,
             exit_evt,
+            exit_status: VcpuExitStatus::default(),
             event_receiver,
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
@@ -1464,6 +1470,7 @@ impl Vcpu {
     pub fn start_threaded(mut self) -> Result<VcpuHandle> {
         let event_sender = self.event_sender.take().unwrap();
         let response_receiver = self.response_receiver.take().unwrap();
+        let exit_status = self.exit_status.clone();
         let (init_tls_sender, init_tls_receiver) = unbounded();
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
@@ -1495,6 +1502,7 @@ impl Vcpu {
         Ok(VcpuHandle::new(
             event_sender,
             response_receiver,
+            exit_status,
             vcpu_thread,
         ))
     }
@@ -2005,7 +2013,10 @@ impl Vcpu {
     // Transition to the exited state.
     fn exit(&mut self, exit_code: u8) -> StateMachine<Self> {
         self.observe(crate::api::VcpuObservedState::Stopped);
-        if !notify_vcpu_exit(&self.response_sender, &self.exit_evt, exit_code) {
+        if !self
+            .exit_status
+            .notify(&self.response_sender, &self.exit_evt, exit_code)
+        {
             // Startup may be aborted by on_ready after vCPU threads are installed.
             // With no owner left, neither panic nor wait for process-wide exit.
             return StateMachine::finish();
@@ -2046,18 +2057,6 @@ impl Vcpu {
 fn pvpanic_exit_code(enabled: bool, port: u16, data: &[u8]) -> Option<u8> {
     (enabled && port == PVPANIC_PORT && matches!(data, [event] if event & PVPANIC_PANICKED != 0))
         .then_some(FC_EXIT_CODE_GUEST_PANIC)
-}
-
-// A disconnected response channel means the VMM owner has already gone away.
-// Return whether that owner was notified and will arrange process-wide exit.
-fn notify_vcpu_exit(sender: &Sender<VcpuResponse>, event: &EventFd, exit_code: u8) -> bool {
-    if sender.send(VcpuResponse::Exited(exit_code)).is_err() {
-        return false;
-    }
-    if let Err(e) = event.write(1) {
-        error!("Failed signaling vcpu exit event: {e}");
-    }
-    true
 }
 
 impl Drop for Vcpu {
@@ -2150,6 +2149,7 @@ pub enum VcpuResponse {
 pub struct VcpuHandle {
     event_sender: Sender<VcpuEvent>,
     response_receiver: Receiver<VcpuResponse>,
+    pub(in crate::vmm) exit_status: VcpuExitStatus,
     // Rust JoinHandles have to be wrapped in Option if you ever plan on 'join()'ing them.
     // We want to be able to join these threads in tests.
     vcpu_thread: Option<thread::JoinHandle<()>>,
@@ -2175,23 +2175,24 @@ impl Drop for VcpuHandle {
 }
 
 impl VcpuHandle {
-    pub fn new(
+    fn new(
         event_sender: Sender<VcpuEvent>,
         response_receiver: Receiver<VcpuResponse>,
+        exit_status: VcpuExitStatus,
         vcpu_thread: thread::JoinHandle<()>,
     ) -> Self {
         Self {
             event_sender,
             response_receiver,
+            exit_status,
             vcpu_thread: Some(vcpu_thread),
         }
     }
 
     pub fn send_event(&self, event: VcpuEvent) -> Result<()> {
-        // Use expect() to crash if the other thread closed this channel.
         self.event_sender
             .send(event)
-            .expect("event sender channel closed on vcpu end.");
+            .map_err(|_| Error::VcpuChannelClosed)?;
         // Kick the vcpu so it picks up the message.
         self.vcpu_thread
             .as_ref()
@@ -2269,13 +2270,14 @@ mod tests {
         let code = pvpanic_exit_code(true, 0x505, &[1]).unwrap();
         let (sender, receiver) = unbounded();
         let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
-        assert!(notify_vcpu_exit(&sender, &event, code));
+        let cpu = VcpuExitStatus::default();
+        let handle = cpu.clone();
+        assert!(cpu.notify(&sender, &event, code));
+        assert_eq!(receiver.try_recv().unwrap(), VcpuResponse::Exited(151));
         assert_eq!(event.read().unwrap(), 1);
-        let VcpuResponse::Exited(code) = receiver.try_recv().unwrap() else {
-            panic!("expected a vCPU exit response");
-        };
+        assert!(receiver.is_empty());
         assert_eq!(
-            super::super::super::shutdown_exit_code(guest_status, code),
+            super::super::super::shutdown_exit_code(guest_status, handle.code().unwrap()),
             151
         );
     }
@@ -2285,11 +2287,7 @@ mod tests {
         let (sender, receiver) = unbounded();
         let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
         drop(receiver);
-        assert!(!notify_vcpu_exit(
-            &sender,
-            &event,
-            FC_EXIT_CODE_GENERIC_ERROR
-        ));
+        assert!(!VcpuExitStatus::default().notify(&sender, &event, FC_EXIT_CODE_GENERIC_ERROR));
         assert_eq!(
             event.read().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -2300,7 +2298,7 @@ mod tests {
     fn exit_notification_preserves_status_and_wakes_live_owner() {
         let (sender, receiver) = unbounded();
         let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
-        assert!(notify_vcpu_exit(&sender, &event, 7));
+        assert!(VcpuExitStatus::default().notify(&sender, &event, 7));
         assert_eq!(receiver.try_recv().unwrap(), VcpuResponse::Exited(7));
         assert_eq!(event.read().unwrap(), 1);
     }

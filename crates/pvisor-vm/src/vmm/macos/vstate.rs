@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
+use super::super::{VcpuExitStatus, FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
 
 use crate::arch::ArchMemoryInfo;
@@ -203,6 +203,7 @@ pub struct Vcpu {
     mmio_bus: Option<crate::devices::Bus>,
     #[cfg_attr(all(test, target_arch = "aarch64"), allow(unused))]
     exit_evt: EventFd,
+    exit_status: VcpuExitStatus,
 
     #[cfg(target_arch = "aarch64")]
     mpidr: u64,
@@ -316,6 +317,7 @@ impl Vcpu {
             fdt_addr: 0,
             mmio_bus: None,
             exit_evt,
+            exit_status: VcpuExitStatus::default(),
             mpidr: id as u64,
             event_receiver,
             event_sender: Some(event_sender),
@@ -387,6 +389,7 @@ impl Vcpu {
     pub fn start_threaded(mut self) -> Result<VcpuHandle> {
         let event_sender = self.event_sender.take().unwrap();
         let response_receiver = self.response_receiver.take().unwrap();
+        let exit_status = self.exit_status.clone();
         let (init_tls_sender, init_tls_receiver) = unbounded();
 
         let vcpu_thread = thread::Builder::new()
@@ -414,6 +417,7 @@ impl Vcpu {
         Ok(VcpuHandle::new(
             event_sender,
             response_receiver,
+            exit_status,
             hvf_id,
             vcpu_thread,
         ))
@@ -737,12 +741,8 @@ impl Vcpu {
 
     fn exit(&mut self, exit_code: u8) {
         self.observe(crate::api::VcpuObservedState::Stopped);
-        // A dropped handle closes the response channel during normal teardown.
-        let _ = self.response_sender.send(VcpuResponse::Exited(exit_code));
-
-        if let Err(e) = self.exit_evt.write(1) {
-            error!("Failed signaling vcpu exit event: {e}");
-        }
+        self.exit_status
+            .notify(&self.response_sender, &self.exit_evt, exit_code);
     }
 }
 
@@ -799,6 +799,7 @@ impl CpuSnapshot {
 pub struct VcpuHandle {
     event_sender: Sender<VcpuEvent>,
     response_receiver: Receiver<VcpuResponse>,
+    pub(in crate::vmm) exit_status: VcpuExitStatus,
     hvf_id: u64,
     vcpu_thread: Option<thread::JoinHandle<()>>,
 }
@@ -820,15 +821,17 @@ impl Drop for VcpuHandle {
 }
 
 impl VcpuHandle {
-    pub fn new(
+    fn new(
         event_sender: Sender<VcpuEvent>,
         response_receiver: Receiver<VcpuResponse>,
+        exit_status: VcpuExitStatus,
         hvf_id: u64,
         vcpu_thread: thread::JoinHandle<()>,
     ) -> Self {
         Self {
             event_sender,
             response_receiver,
+            exit_status,
             hvf_id,
             vcpu_thread: Some(vcpu_thread),
         }

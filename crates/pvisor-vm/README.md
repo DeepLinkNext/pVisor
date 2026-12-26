@@ -560,6 +560,9 @@ PID 1 禁用普通 dump，token 仅存在于 PID 1 内存，不写 launch JSON �
 自定义 init 必须实现同一协议，旧无认证退出报告不再兼容。
 缺失认证状态的正常停机以 125 失败；宿主 vCPU 异常优先于 guest 成功结果，
 不会通过退出码截断将非法数值转换为成功。真实 HVF/KVM 验收与协议单测分别报告。
+KVM/HVF 在通知控制通道前单独保存每个 vCPU 的退出码，暂停等待者取走通知
+不会改变最终退出结果。暂停或恢复只收到部分确认时，`is_paused()` 返回错误；
+调用方必须终止该 runner，不能用上一次的状态继续调度。
 
 On x86_64/KVM, only the Rust native profile advertises ISA `pvpanic`. After
 the kernel discovers the device, `poweroff(Failure)` reports `PANICKED` with a
