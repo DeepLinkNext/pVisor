@@ -72,12 +72,22 @@ pub(crate) enum Command {
     Fork(fork::ForkArgs),
 }
 
+#[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
   pvisor run --rm alpine:3.20 echo hello
+  pvisor run --network none @host sh -c 'echo hello > hello.txt'
+  pvisor review last --diff
   pvisor run -it -v ../stage-review:/:stage @root /bin/sh
   pvisor review ../stage-review --diff
   pvisor apply ../stage-review --path src --dry-run
-  pvisor spawn --safe --stage ../stage-review -- claude
+
+Use pvisor -- COMMAND for default Session execution (spawn).
+Use pvisor help COMMAND for command details.";
+
+#[cfg(not(target_os = "linux"))]
+const ROOT_EXAMPLES: &str = "Examples:
+  pvisor run --rm alpine:3.20 echo hello
+  pvisor run -it --rm alpine:3.20 sh
 
 Use pvisor -- COMMAND for default Session execution (spawn).
 Use pvisor help COMMAND for command details.";
@@ -413,6 +423,7 @@ mod feature_parser_tests {
         let command = Cli::command();
         for words in [
             "pvisor run alpine help --help",
+            "pvisor run @host help --help",
             "pvisor container exec web help -h",
             "pvisor spawn -- help --help",
             "pvisor -- help --help",
@@ -601,12 +612,19 @@ mod feature_parser_tests {
     }
 
     #[test]
-    fn root_help_includes_the_host_root_example() {
+    fn root_help_only_offers_host_targets_on_linux() {
         let help = root_command(Cli::command())
             .unwrap()
             .render_help()
             .to_string();
-        assert!(help.contains("pvisor run -it -v ../stage-review:/:stage @root /bin/sh"));
+        assert_eq!(
+            help.contains("pvisor run -it -v ../stage-review:/:stage @root /bin/sh"),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            help.contains("pvisor run --network none @host"),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

@@ -67,7 +67,8 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 `--config` 加载 TOML `RunConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
 `run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `RunConfig`
 应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
-`--container-image` 与 `--rootfs` 可以推断执行器；自动化场景建议显式指定 `--executor`。
+只有 `--executor` 或其 VM 简写 `--vm` 可以覆盖 `run.executor`（默认 `host`）。
+镜像、rootfs 和资源选项只配置已选定的执行器。
 
 `--spec` 接受准备好的 JSON `RunSpec`，不参与配置合并。必须指定 `--result-file`，
 另可指定 `--stage` 和 `--executor host`。

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmod, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ import { registerDsh } from "../dsh.mjs";
 import { callTool, tools } from "../tools.mjs";
 
 async function fixture(t) {
+  t.mock.method(os, "platform", () => "linux");
   const root = await mkdtemp(path.join(tmpdir(), "pvisor-plugin-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = path.join(root, "project with spaces");
@@ -368,7 +369,8 @@ test("MCP initializes, reports tools, contains malformed input, and refuses muta
   assert.equal(invalid.error.code, -32600);
   assert.equal((await request("nonexistent")).error.code, -32601);
   const doctor = await request("tools/call", { name: "pvisor_doctor" });
-  assert.equal(doctor.result.isError, false);
+  // The real MCP child runs on the current platform, not the mocked Linux backend.
+  assert.equal(doctor.result.isError, process.platform !== "linux");
   assert.equal(JSON.parse(doctor.result.content[0].text).project, await f.backend.project());
   const mutation = await request("tools/call", { name: "pvisor_apply", arguments: {} });
   assert.equal(mutation.result.isError, true);

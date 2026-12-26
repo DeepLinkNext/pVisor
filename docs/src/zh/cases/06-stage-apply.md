@@ -117,7 +117,7 @@
 
 ## 准备与执行
 
-先按第二章学习 stage、review、apply 与 drop，再运行这些独立检查验证净效果、冲突与链接行为。macOS 需要 macFUSE；Linux 需要 /dev/fuse 和 user/mount namespace。缺少前提时原检查退出 77，产品 fixture 报告 SKIP 并使门禁失败；S-STAGE-013 保留已知 macOS XFAIL，实际通过则以 XPASS 失败。检查和准备函数仍需人工审核。
+先按第二章学习 stage、review、apply 与 drop，再运行这些独立检查验证净效果、冲突与链接行为。Host 暂存需要 Linux、/dev/fuse 和 user/mount namespace。缺少前提时原检查退出 77，产品 fixture 报告 SKIP 并使门禁失败。S-STAGE-013 中历史的 macOS XFAIL 不代表当前平台支持。检查和准备函数仍需人工审核。
 
 ```bash
 mise run cases -- --suite stage

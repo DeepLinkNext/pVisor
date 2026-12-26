@@ -1,4 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 function overlaps(a, b) {
@@ -19,9 +20,17 @@ export function executionPolicy(mode = "auto", allowHostFallback = "false", root
   return { mode, allowHostFallback: allowHostFallback === "true", rootfs };
 }
 
+export function supportsHostStaging() {
+  return os.platform() === "linux";
+}
+
 /** Preflight selects once, before user argv starts. Never retry after launch. */
 export async function selectExecution(policy, { binary, project, state, execute, signal, hostToolchain = false }) {
+  const hostUnavailable = "Host staging requires Linux; configure a VM with PVISOR_PLUGIN_VM_ROOTFS";
   if (policy.mode === "host") {
+    if (!supportsHostStaging()) {
+      return { requested: "host", selected: null, ready: false, fallback: false, reason: hostUnavailable };
+    }
     return { requested: "host", selected: "host", ready: true, fallback: false };
   }
   let rootfs;
@@ -38,7 +47,7 @@ export async function selectExecution(policy, { binary, project, state, execute,
     cwd: project, signal, deadlineMs: 10_000, outputLimit: 256 * 1024,
   });
   if (observed.exit_code !== 0 || observed.interrupted || observed.truncated) {
-    throw new Error("VM preflight unavailable; upgrade the native runtime for vm-check. No automatic downgrade or task launch occurred; explicitly select host only if intended");
+    throw new Error("VM preflight unavailable; upgrade the native runtime for vm-check. No automatic downgrade or task launch occurred");
   }
   let capability;
   try { capability = JSON.parse(observed.stdout); } catch { throw new Error("Invalid native VM preflight; no downgrade allowed"); }
@@ -56,7 +65,9 @@ export async function selectExecution(policy, { binary, project, state, execute,
   if (ready && hostToolchain) {
     throw new Error("Host Rust toolchain shares are not a VM toolchain; prepare tools inside the VM rootfs and unset PVISOR_PLUGIN_RUST_TOOLCHAIN");
   }
-  const fallback = !ready && policy.mode === "auto" && policy.allowHostFallback;
+  const requestedFallback = !ready && policy.mode === "auto" && policy.allowHostFallback;
+  const fallback = requestedFallback && supportsHostStaging();
+  if (requestedFallback && !fallback) reasons.push(hostUnavailable);
   return { requested: policy.mode, selected: ready ? "vm" : fallback ? "host" : null,
     ready: ready || fallback, fallback, reason: reasons.join("; ") || null,
     rootfs: rootfs ?? null, virtualization: capability,

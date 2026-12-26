@@ -69,15 +69,16 @@ rootfs tar。未知命令直接报错，不会作为主机任务执行。原生�
 文件执行入口；`inspect --files` 选择任务的文件系统视图。
 Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查找的可执行文件。
 
-#### 用 Agent 命令审查任务改动
+#### 在 Linux 上审查本机工具的改动
 
-如果工具已安装在本机，`pvisor spawn --safe` 可以直接启动暂存写入的 Host Session，不经过 VM。Linux x86_64 需要 FUSE 和 user namespace；
-Apple Silicon macOS 需要启用 FSKit 的 macFUSE 5.4.0 或更新版本。在新建的演示目录中运行：
+Linux x86_64 上，`pvisor run @host` 使用本机工具并暂存工作区写入，不经过 VM，
+需要 FUSE 和 user namespace。Apple Silicon macOS 上请用 [VM 工作区](docs/src/zh/guides/executors/vm.md)暂存。
+使用 `main` 构建的 CLI 运行：
 
 ```bash
 mkdir pvisor-demo
 cd pvisor-demo
-pvisor spawn --safe --overlaynet-deny-all -- sh -c '
+pvisor run --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
@@ -101,7 +102,7 @@ cat hello.txt
 > 开发者预览：Agent 免审批运行仍需验证云模型和审批行为，
 > 已有的受控客户端测试见 Agent 指南。pVisor 不会自动关闭 Agent 或 IDE 的审批。
 
-`--safe` 无法落实所需控制时会拒绝启动。普通 Host Session 默认直接写入工作区。
+`@host` 使用 `spawn --safe` 预设，无法落实所需控制时会拒绝启动。普通 `spawn` 的 Host Session 默认直接写入工作区。
 接收或丢弃文件不会撤销远端 API 调用、数据库写入、费用，也不会撤销已经合入的文件。
 详见[安全边界](https://deeplinknext.github.io/pVisor/zh/security/)。
 
@@ -135,7 +136,7 @@ pvisor rm edit
 pVisor 也为 Agent 推理、评测和 RL 后训练提供执行环境。资源共享和空闲内存回收用于管理机器容量，
 执行记录和暂存改动用于检查结果。具体能力取决于接口、执行器和平台。
 
-- 原生 Session：使用 `pvisor spawn` 选择 Host、OCI 或 VM 执行，显式启用暂存后进行 review/apply。
+- 原生 Session：`pvisor spawn` 保留 Host 和 VM 高级选项。`--executor container` 将原生 OCI 执行转发给 `runc` 或 `crun`。
 - Agent 插件：[Pi、DSH 和 Codex 任务适配器](docs/src/zh/guides/agents/plugins.md)沿用原生 `spawn → review → apply/drop`；不接管 Agent 内置工具。
 - 嵌入式运行时：集成 [Rust runtime](crates/pvisor/README.md)。
 - 平台 API：使用[本地 daemon](apps/cli/DAEMON.md)接入 Linux/KVM 上部分 OpenSandbox/E2B SDK profile，或使用 [containerd shim](apps/shim/README.md)。

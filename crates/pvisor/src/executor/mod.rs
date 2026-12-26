@@ -10,8 +10,8 @@ pub mod sandbox;
 pub(crate) mod vm;
 
 use async_trait::async_trait;
+use pvisor_core::ExecutorPlan;
 use pvisor_core::StdioMode;
-use pvisor_core::{ExecutorPlan, RunInvocation};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -53,7 +53,6 @@ pub trait RunExecutor: Send + Sync {
     ) -> Option<(crate::VmSettings, crate::features::FeatureSettings)> {
         None
     }
-    fn supports(&self, invocation: &RunInvocation) -> bool;
     /// Whether this executor consumes pVisor's VM network attachment.
     ///
     /// A virtual-machine descriptor alone is not sufficient to claim that the

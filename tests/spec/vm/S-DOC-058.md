@@ -10,7 +10,7 @@ $ python3 "$TESTDIR/../fixture.py" vm S-DOC-058 --timeout 180 <<'CASE'
 > require_vm_case
 > vm_case_setup
 > printf 'keep-existing-ram' > "$CASE_ROOT/startup.ram"
-> expect_refused pvisor spawn --no-agent-defaults --gateway-mode off --rootfs "$PVISOR_CASE_ROOTFS" \
+> expect_refused pvisor spawn --vm --no-agent-defaults --gateway-mode off --rootfs "$PVISOR_CASE_ROOTFS" \
 >   --vm-ram-backing "$CASE_ROOT/startup.ram" --stdio capture -- /bin/sh -c 'printf unexpected-guest'
 > assert_content "$CASE_ROOT/startup.ram" 'keep-existing-ram'
 > bundle_expect run.state failed

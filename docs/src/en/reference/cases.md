@@ -57,7 +57,7 @@ These specifications and fixtures still await human review; passing checks are n
 | Automatically selected OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`; otherwise crun then runc; F04 explicitly requires runc |
 | VM agent | `PVISOR_CASE_AGENT`; must execute inside the guest |
 
-Linux host staging requires user/mount namespaces and FUSE; macOS requires working macFUSE. These VM cases require Linux and `/dev/kvm`. An OCI executable alone does not prove permission to run containers. Actual execution/assertions still verify these requirements rather than treating them as passes.
+Host staging requires Linux, user/mount namespaces and FUSE. These VM cases require Linux and `/dev/kvm`. An OCI executable alone does not prove permission to run containers. Actual execution/assertions still verify these requirements rather than treating them as passes.
 
 ## Executable cases
 
@@ -493,7 +493,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Semantics**: Container executes /bin/true, succeeds and records isolation type container.
 
-**Rationale**: --container-image selects both container executor and image source.
+**Rationale**: `--executor container` selects native OCI execution; `--container-image` supplies the image.
 
 **Violation example**: Minimal container exits nonzero or records a different executor.
 

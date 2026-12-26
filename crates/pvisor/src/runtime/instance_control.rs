@@ -903,13 +903,9 @@ mod tests {
     use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, RunInvocation, RunSpec};
     use std::sync::Arc;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn inspection_mounts_clean_owned_roots_on_unmount_table_clear_and_failed_creation() {
-        #[cfg(target_os = "macos")]
-        if !Path::new("/Library/Filesystems/macfuse.fs").is_dir() {
-            eprintln!("skipping inspection mount integration: macFUSE is not installed");
-            return;
-        }
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let target = temp.path().join("target");
@@ -1141,9 +1137,6 @@ mod tests {
         fn descriptor(&self) -> ExecutorPlan {
             MockVm.descriptor()
         }
-        fn supports(&self, _: &RunInvocation) -> bool {
-            true
-        }
         async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
             let record =
                 crate::RunRecord::read(&session.drivers.as_ref().unwrap().record().stage_dir())
@@ -1176,7 +1169,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let handle = PVisor::builder()
             .storage(temp.path())
-            .executors(vec![Arc::new(PublishedVm)])
+            .executor(Arc::new(PublishedVm))
             .network(crate::NetworkDriverConfig {
                 mode: crate::OverlayNetMode::Off,
                 ..Default::default()
@@ -1247,7 +1240,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = PVisor::builder()
             .storage(root.path())
-            .executors(vec![Arc::new(MockVm)])
+            .executor(Arc::new(MockVm))
             .network(crate::NetworkDriverConfig {
                 mode: crate::OverlayNetMode::Off,
                 ..Default::default()
@@ -1344,9 +1337,6 @@ mod tests {
             plan.isolation = IsolationKind::VirtualMachine;
             plan
         }
-        fn supports(&self, _: &RunInvocation) -> bool {
-            true
-        }
         async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
             ProcessExecutor::default().execute(session).await
         }
@@ -1400,12 +1390,13 @@ mod tests {
         spec.runtime.timeout_ms = Some(10_000);
         // The process-backed fixture does not consume a VM network transport.
         // Disable that driver rather than claiming attachment support it lacks.
-        let mut builder = PVisor::builder().executors(vec![Arc::new(MockVm)]).network(
-            crate::NetworkDriverConfig {
-                mode: crate::OverlayNetMode::Off,
-                ..Default::default()
-            },
-        );
+        let mut builder =
+            PVisor::builder()
+                .executor(Arc::new(MockVm))
+                .network(crate::NetworkDriverConfig {
+                    mode: crate::OverlayNetMode::Off,
+                    ..Default::default()
+                });
         if let Some(path) = path {
             builder = builder.control_socket(path);
         }
@@ -1453,7 +1444,7 @@ mod tests {
     #[tokio::test]
     async fn mock_without_network_attachment_still_rejects_default_vm_network() {
         let result = PVisor::builder()
-            .executors(vec![Arc::new(MockVm)])
+            .executor(Arc::new(MockVm))
             .build()
             .run(RunSpec::process(
                 "mock-network-admission",
@@ -1476,9 +1467,6 @@ mod tests {
         fn descriptor(&self) -> ExecutorPlan {
             MockVm.descriptor()
         }
-        fn supports(&self, _: &RunInvocation) -> bool {
-            true
-        }
         async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
             session.execution().ready().await;
             self.trigger.notified().await;
@@ -1490,9 +1478,9 @@ mod tests {
     async fn execution_task_panic_removes_endpoint_without_terminal_status() {
         let trigger = Arc::new(tokio::sync::Notify::new());
         let handle = PVisor::builder()
-            .executors(vec![Arc::new(PanickingVm {
+            .executor(Arc::new(PanickingVm {
                 trigger: trigger.clone(),
-            })])
+            }))
             .network(crate::NetworkDriverConfig {
                 mode: crate::OverlayNetMode::Off,
                 ..Default::default()
@@ -1736,9 +1724,6 @@ mod tests {
             fn descriptor(&self) -> ExecutorPlan {
                 MockVm.descriptor()
             }
-            fn supports(&self, _: &RunInvocation) -> bool {
-                true
-            }
             async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
                 assert!(
                     !session
@@ -1759,7 +1744,7 @@ mod tests {
             serde_json::to_value(directory.path()).unwrap(),
         );
         let handle = PVisor::builder()
-            .executors(vec![Arc::new(NoEndpointVm)])
+            .executor(Arc::new(NoEndpointVm))
             .network(crate::NetworkDriverConfig {
                 mode: crate::OverlayNetMode::Off,
                 ..Default::default()
@@ -1805,7 +1790,7 @@ mod tests {
                 .control_socket(&path),
         ] {
             let result = builder
-                .executors(vec![Arc::new(MockVm)])
+                .executor(Arc::new(MockVm))
                 .build()
                 .run(RunSpec::process(
                     "disabled-custom-control",

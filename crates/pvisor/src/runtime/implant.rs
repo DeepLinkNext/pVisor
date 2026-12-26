@@ -19,6 +19,9 @@ pub struct OverlayHint {
     pub lower_mutability: Vec<pvisor_overlay_core::LayerMutability>,
     /// Durable staging root containing upper storage and the merged mount.
     pub stage_dir: Option<PathBuf>,
+    /// Maximum total logical bytes of staged regular-file paths at completion.
+    /// Requires a retained stage with manual apply/drop. Not a live disk quota.
+    pub stage_size_bytes: Option<u64>,
     /// Writable upper directory for this Execution.
     pub upper_dir: Option<PathBuf>,
     /// Work directory required by overlay implementations.

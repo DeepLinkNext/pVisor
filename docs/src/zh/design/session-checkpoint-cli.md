@@ -17,7 +17,8 @@
 原生执行捕获要求 Linux x86_64 或 Apple Silicon macOS、完整自有的 rootfs、私有 RAM 且无网络设备。
 不支持宿主根目录 `/`、可写 RAM backing、内存池或冷页压缩。运行时拒绝不兼容的配置，不会自行修改。
 恢复要求相同的宿主启动周期、二进制和固件，保留捕获时的 guest 环境。
-`--eager-ram` 在启动前读完全部 RAM，默认按需加载。详见 [CLI 限制](../reference/cli.md#full-vm-execution-checkpoints)。
+`--eager-ram` 在启动前读完全部 RAM。Linux 本地恢复默认按需加载；macOS 本地恢复始终只物化一次 RAM。
+详见 [CLI 限制](../reference/cli.md#full-vm-execution-checkpoints)。
 
 ## 归属与重试
 

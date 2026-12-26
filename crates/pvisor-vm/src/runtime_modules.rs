@@ -110,7 +110,7 @@ mod cold_ram_linux;
 ))]
 mod cold_ram_scan;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[path = "ram_file.rs"]
 mod ram_file;
 
@@ -135,8 +135,8 @@ mod memory;
 #[path = "windows/portable.rs"]
 mod portable;
 
-#[cfg(windows)]
-#[path = "windows/ram_file.rs"]
+#[cfg(not(target_os = "linux"))]
+#[path = "unsupported_ram_file.rs"]
 mod ram_file;
 
 mod ram_delta;

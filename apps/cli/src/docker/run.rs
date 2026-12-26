@@ -16,6 +16,7 @@ pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
         "--ip requires a user-defined network"
     );
     let (env, unset_env) = environment(&args.env, &args.env_files)?;
+    let (cpus, memory_mib) = args.vm_resources();
     let config = docker::Create {
         name: args.name,
         image: args.invocation[0].clone(),
@@ -36,8 +37,8 @@ pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
             .iter()
             .map(|p| port(p))
             .collect::<anyhow::Result<_>>()?,
-        cpus: args.cpus,
-        memory_mib: args.memory,
+        cpus,
+        memory_mib,
         memory_pool: args
             .memory_pool
             .or_else(|| args.shared_memory_pool.then(|| PathBuf::from("auto")))

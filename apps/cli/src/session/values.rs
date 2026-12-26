@@ -31,11 +31,6 @@ pub(super) fn overlay_net_policy() -> impl TypedValueParser<Value = pvisor::Over
         .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
 }
 
-pub(super) fn gateway_profile() -> impl TypedValueParser<Value = pvisor::GatewayProfile> {
-    PossibleValuesParser::new(["zcode-bigmodel"])
-        .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
-}
-
 pub(super) fn gateway_mode() -> impl TypedValueParser<Value = pvisor::GatewayMode> {
     PossibleValuesParser::new(["off", "capture"])
         .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
@@ -67,7 +62,6 @@ mod tests {
         check(container_network(), &["host", "bridge", "none"]);
         check(overlay_net_mode(), &["auto", "off", "proxy"]);
         check(overlay_net_policy(), &["public", "deny", "allowlist"]);
-        check(gateway_profile(), &["zcode-bigmodel"]);
         check(gateway_mode(), &["off", "capture"]);
     }
 }

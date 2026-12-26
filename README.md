@@ -72,16 +72,17 @@ or `pvisor [SESSION_OPTIONS] -- COMMAND`; options-only `--config` / `--spec`
 invocations remain supported. `inspect --files` selects a task filesystem view.
 A shell alias does not redirect SDK Docker sockets or subprocess executable lookup.
 
-#### Review an agent task with native commands
+#### Review local changes on Linux
 
-If your tools are already installed locally, `pvisor spawn --safe` starts a Host Session with staged writes and no VM. Prepare FUSE and user
-namespaces on Linux x86_64, or macFUSE 5.4.0+ with FSKit on Apple Silicon macOS.
-Run these commands in a new demo directory:
+On Linux x86_64, `pvisor run @host` uses installed tools and stages workspace
+writes without a VM. It requires FUSE and user namespaces. On Apple Silicon
+macOS, use a [VM workspace](docs/src/en/guides/executors/vm.md) for staging.
+With a build from `main`, run:
 
 ```bash
 mkdir pvisor-demo
 cd pvisor-demo
-pvisor spawn --safe --overlaynet-deny-all -- sh -c '
+pvisor run --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
@@ -108,7 +109,8 @@ files you want or discard the stage. For a practice project, follow the
 > for cloud models and approval behavior. The agent guide lists the recorded
 > controlled-client tests. pVisor does not automatically disable agent or IDE approvals.
 
-`--safe` fails if required controls cannot be installed. Ordinary Host Sessions write
+`@host` uses the `spawn --safe` preset and refuses to start if required controls
+cannot be installed. Ordinary `spawn` Host Sessions write
 through by default. File acceptance does not undo remote API calls, database
 writes, charges, or previously applied files. See
 [security boundaries](https://deeplinknext.github.io/pVisor/security/).
@@ -148,7 +150,7 @@ and RL post-training. Resource sharing and idle-memory reclamation help manage
 machine capacity; execution records and staged changes help you review results.
 Capabilities depend on the interface, executor, and platform.
 
-- Native Sessions: use `pvisor spawn` with Host, OCI, or VM execution and explicit staging for review/apply.
+- Native Sessions: `pvisor spawn` retains advanced Host and VM options. `--executor container` forwards native OCI execution to `runc` or `crun`.
 - Agent plugins: [Pi, DSH and Codex task adapters](plugins/README.md) use native `spawn → review → apply/drop`; built-in Agent tools remain separate.
 - Embedded runtime: integrate the [Rust runtime](crates/pvisor/README.md).
 - Platform APIs: use the [local daemon](apps/cli/DAEMON.md) for partial OpenSandbox/E2B SDK profiles on Linux/KVM, or the [containerd shim](apps/shim/README.md).

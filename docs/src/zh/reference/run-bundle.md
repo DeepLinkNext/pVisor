@@ -133,7 +133,7 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 | JSON 路径 | Rust 类型 | 出现规则 | 含义 |
 | --- | --- | --- | --- |
 | `environment.inherits_host` | `bool` | 可省略，有默认值 | 是否继承宿主环境；默认 false |
-| `environment.projected_keys` | `Vec<String>` | 可省略，有默认值 | 传入任务的宿主变量名；默认空 |
+| `environment.projected_keys` | `Vec<String>` | 可省略，有默认值 | 准入时进程环境中的变量名，不含运行时后续注入，不代表宿主变量继承授权；默认空 |
 | `environment.runtime_injected_keys` | `Vec<String>` | 可省略，有默认值 | 运行时注入的变量名；默认空 |
 
 | JSON 路径 | Rust 类型 | 出现规则 | 含义 |

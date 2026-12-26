@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-031 --timeout 180 <<'CASE'
 > require_container
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --container-runtime "$CASE_CONTAINER_RUNTIME" --container-image "$CASE_CONTAINER_IMAGE" \
+> pvisor --executor container --container-runtime "$CASE_CONTAINER_RUNTIME" --container-image "$CASE_CONTAINER_IMAGE" \
 >   --container-network none \
 >   -- "$CASE_TRUE"
 > CASE_COMMAND

@@ -2,8 +2,8 @@ Install the pVisor task plugin for the Agent host the user selects: Pi, DeepSeek
 Harness (DSH), or Codex. Use the registry release, not a source checkout.
 
 1. Detect OS, architecture, Node version and installed Agent hosts. Node.js
-   22.19+ is required. Host staging supports Linux x64 and macOS arm64. Check
-   FUSE/FSKit and namespace prerequisites from the pVisor installation guide:
+   22.19+ is required. Host staging requires Linux x64 with FUSE and user
+   namespaces. On Apple Silicon macOS use a VM with a prepared Linux rootfs:
    https://deeplinknext.github.io/pVisor/start/installation/
    Do not infer working staging from successful package installation.
 2. Confirm that pvisor-agent-plugins is published on npm. The first release may
@@ -29,7 +29,7 @@ Harness (DSH), or Codex. Use the registry release, not a source checkout.
    A client without plugins may use MCP alone. Do not register duplicate servers
    or infer the project from an installed plugin's cwd.
 6. Never print keys or put credentials in plugin config or task records. Do not
-   change host approval settings. OS-level FUSE/FSKit installation or privileged
+   change host approval settings. OS-level Linux FUSE installation or privileged
    policy changes require separate user permission; do not install them silently.
 7. Restart the host. Confirm pvisor_doctor checks required CLI capabilities and
    reports the intended binary path, project, runtime version and task-only scope.

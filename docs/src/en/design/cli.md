@@ -60,8 +60,8 @@ Embedded callers can use the cooperative AgentCtl protocol to quiesce participat
 after `--` replaces `run.command`. The CLI resolves the program, executor and
 Gateway routes before applying the safe preset directly to `RunConfig`. Explicit
 CLI settings override preset and file defaults. File rules append unless cleared.
-`--container-image` and `--rootfs` can infer an executor; automation should set
-`--executor` explicitly.
+Only `--executor` or its VM shorthand `--vm` overrides `run.executor` (default
+`host`). Image, rootfs and resource options configure the selected executor.
 
 `--spec` takes a prepared JSON `RunSpec` and bypasses configuration merging.
 It requires `--result-file` and permits only `--stage` and `--executor host` in addition.

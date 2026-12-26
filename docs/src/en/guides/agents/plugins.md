@@ -10,7 +10,7 @@ Registry installation requires the npm package to be published. Remote marketpla
 
 ## Install {#install}
 
-Prepare Node.js 22.19+, your Agent host and a separate pVisor installation through [Homebrew or pip](../../start/installation.md). Host staging supports Linux x64 and macOS arm64 and requires the [Host staging prerequisites](../../start/installation.md#local-prerequisites). The plugin does not install a runtime, elevate privileges to install FUSE, enable extensions or change namespace policy.
+Prepare Node.js 22.19+, your Agent host and a separate pVisor installation through [Homebrew or pip](../../start/installation.md). [Host staging](../../start/installation.md#local-prerequisites) requires Linux x64. On Apple Silicon macOS, use a VM with a prepared Linux rootfs. The plugin does not install a runtime, elevate privileges to install FUSE or change namespace policy.
 
 Launch the Agent host with `pvisor` on its PATH. Desktop apps may not inherit your terminal PATH; set `PVISOR_PLUGIN_BINARY` in the host environment to the absolute installed CLI path if needed. The plugin ignores empty and relative PATH entries and checks required CLI flags before work.
 

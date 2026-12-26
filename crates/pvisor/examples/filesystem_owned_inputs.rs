@@ -265,7 +265,7 @@ async fn run(command: Command) -> anyhow::Result<i32> {
     fs::create_dir_all(&run_home)?;
     let run_id = format!("run-{}", uuid::Uuid::new_v4());
     let runtime = PVisor::builder()
-        .executors(vec![Arc::new(executor)])
+        .executor(Arc::new(executor))
         .storage(run_home.join(&run_id))
         .network(NetworkDriverConfig {
             mode: OverlayNetMode::Off,

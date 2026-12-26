@@ -52,7 +52,7 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 应输出 `x86_64` 和 `KVM accessible`。设备缺失或无权限时，请管理员配置虚拟化和账号权限；在虚拟化服务器内还需开放嵌套虚拟化。Linux 的 VMM 限制也可能受 namespace 策略影响，启动权限错误见 [VM 指南](../guides/executors/vm.md)。
 
-Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。这个 VM 路径不要求安装用于 Host 暂存的 macFUSE。
+Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。VM 工作区直接使用 virtio-fs。
 
 检查当前进程能否创建 VM：
 
@@ -66,7 +66,7 @@ pvisor vm-check --json
 
 ### Agent 任务：Host 文件暂存 {#local-prerequisites}
 
-`--safe` 需要能挂载暂存文件视图。如果还没有[安装 CLI](#install-cli)，先完成安装。然后按自己的平台准备环境，再[继续离线暂存演示](first-run.md#before-you-start)。
+Host 暂存（`run @host` 或 `spawn --safe --executor host`）仅支持 Linux。请先[安装 CLI](#install-cli)，再检查下列前提并[继续离线暂存演示](first-run.md#before-you-start)。
 
 #### Linux x86_64 {#linux-setup}
 
@@ -90,21 +90,7 @@ unshare --user --map-root-user true
 
 #### Apple Silicon macOS {#macos-setup}
 
-确认架构：
-
-```bash
-uname -m
-```
-
-应输出 `arm64`。安装 macFUSE 5.4.0 或更新版本：
-
-```bash
-brew install --cask macfuse
-```
-
-在“系统设置 → 通用 → 登录项与扩展 → 文件系统扩展”中启用 macFUSE，按系统提示完成后续操作。pVisor 使用 FSKit，无需加载内核扩展或降低启动安全级别。若 FSKit 不可用，暂存启动会失败。
-
-普通 Host Session 默认直接写入工作区。教程使用 `--safe` 启用暂存；不要通过移除它绕过挂载失败。
+请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通 Host Session 默认直接写入工作区，删掉 `--safe` 不是等价替代。
 
 ??? note "可选：Linux VM 工具执行环境"
 
@@ -142,7 +128,7 @@ pvisor spawn --help
 | 找不到 `pvisor` | 重新激活虚拟环境；原生包用户将包内 `bin` 加入 `PATH`。 |
 | pip 报 Python 环境受系统管理 | 使用上方虚拟环境安装。 |
 | 没有匹配当前平台的安装包 | 核对 Python 版本与系统架构；见[平台矩阵](../reference/platforms.md)。 |
-| CLI 可用，但任务启动失败 | 按[本地前置条件](#local-prerequisites)检查 FUSE、FSKit 和 user namespace，保留 `--safe`。 |
+| CLI 可用，但任务启动失败 | 检查 [Linux FUSE 和 user namespace](#local-prerequisites)。在 macOS 上请使用 VM 暂存改动。 |
 
 ## 4. 完成首次任务 {#next-steps}
 

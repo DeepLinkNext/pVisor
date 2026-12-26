@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Backend } from "../backend.mjs";
@@ -11,6 +11,7 @@ import registerPi from "../pi.mjs";
 import { callTool, failed } from "../tools.mjs";
 
 async function fixture(t) {
+  t.mock.method(os, "platform", () => "linux");
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "pvisor-workflows-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = path.join(root, "project");

@@ -27,18 +27,6 @@ fail-fast = false
 [profile.rootless.junit]
 path = "junit.xml"
 
-[profile.macos-fuse]
-# Run with --run-ignored only; the Seatbelt-only macos_safe test stays default.
-default-filter = '''
-binary(=macos_safe) |
-(binary(=run_config_cli) & test(=safe_preset_reaches_the_run_and_reports_its_limits)) |
-(binary(=session_checkpoint_cli) &
- (test(=inspect_launch_errors_clean_owned_mount_roots_and_preserve_the_proposal) |
-  test(=workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint)))
-'''
-retries = 0
-fail-fast = false
-
 # The real-time TCP recovery contract needs both guest stacks and backend threads.
 [[profile.default.overrides]]
 filter = 'package(=pvisor-overlaynet) & binary(=peer_network) & test(=tcp_guests::tcp_duplex_recovers_from_loss_duplication_and_reordering)'

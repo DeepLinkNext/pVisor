@@ -81,7 +81,7 @@ Use your local shell to create two candidate files and hand only the greeting ba
 
 ### Before you start {#before-you-start}
 
-If `pvisor` is not installed or Host staging is not set up, follow the [Host staging prerequisites](installation.md#local-prerequisites) and return here. Linux x86_64 needs FUSE and user namespaces; Apple Silicon macOS needs macFUSE 5.4.0+ with FSKit enabled. Skip the VM prerequisites for this demo.
+This demo requires Linux x86_64 with FUSE and user namespaces. Follow the [Host staging prerequisites](installation.md#local-prerequisites). On Apple Silicon macOS, use a [VM workspace](../guides/executors/vm.md) instead.
 
 If you installed the CLI with pip, activate the virtual environment you used. With the dedicated environment in the installation guide, run:
 
@@ -111,13 +111,13 @@ Run the remaining commands here. If the directory exists, choose a new name so f
 Run this command:
 
 ```bash
-pvisor spawn --safe --overlaynet-deny-all -- sh -c '
+pvisor run --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
 ```
 
-Wait for the command to finish and return to your terminal prompt. `spawn` starts and records a Session; `--safe` requests isolation and workspace staging; `--overlaynet-deny-all` disables networking for this offline task; everything after `--` is the program and its arguments.
+Wait for the terminal prompt. `@host` starts a Host Session with the `spawn --safe` preset. `--network none` denies egress and disables Gateway capture. The program and its arguments follow `@host`. If your release predates `@host`, use `pvisor spawn --safe --executor host --overlaynet-deny-all --gateway-mode off --` before `sh`.
 
 The command writes to files without printing their contents. Both files should remain staged. Check that neither appeared in the original directory:
 
@@ -131,7 +131,7 @@ Expected output:
 Workspace unchanged
 ```
 
-If this line is absent, stop before applying anything. Check that the launch command included `--safe`, that the Session started successfully, and that you are in the right directory. For startup failures, see [troubleshooting](#troubleshooting) below.
+If this line is absent, stop before applying anything. Check that the staged Session started successfully and that you are in the right directory. For startup failures, see [troubleshooting](#troubleshooting) below.
 
 ### 3. Review the staged changes {#review-changes}
 
@@ -197,7 +197,7 @@ Expect the same two lines again. `drop` leaves the accepted `hello.txt` in place
 
 | Operation | Files in the Session | Files in the original directory |
 | --- | --- | --- |
-| `spawn --safe` completes | Both files are candidates | Neither file exists |
+| `run @host` completes | Both files are candidates | Neither file exists |
 | `apply --path hello.txt` completes | Temporary notes still await a decision | Only `hello.txt` |
 | `drop` completes | Remaining candidates discarded | Still only `hello.txt` |
 
@@ -208,12 +208,12 @@ File staging controls acceptance of file changes. `drop` does not undo accepted 
 | Symptom | Check and next action |
 | --- | --- |
 | `pvisor: command not found` | Activate the installation environment or put the native package's `bin` on `PATH`; see [installation checks](installation.md#verify-installation). |
-| FUSE, FSKit, or mount failure | Complete [platform setup](installation.md#local-prerequisites). Check the device and mount helper on Linux or the filesystem extension on macOS. |
+| FUSE or mount failure | Check the Linux device and mount helper under [platform setup](installation.md#local-prerequisites). |
 | `setgroups`, `uid_map`, or user namespace permission error | Check system user namespace and AppArmor policies; see the [Host executor](../guides/executors/host.md). |
 | `last` is missing or selects another task | Return to the launch directory and use the recorded Session identity; see [Sessions and storage](../reference/sessions.md). |
 | `apply` refuses to run | Check that the Session stopped, then inspect conflicts or incomplete records; see [review and apply](../guides/review-apply.md). |
 
-`--safe` refuses to start if required controls cannot be installed. Keep the flag while fixing setup: ordinary Host Sessions write directly to the original workspace by default.
+`@host` refuses to start if required controls cannot be installed. Do not substitute plain `spawn`: ordinary Host Sessions write directly to the original workspace by default.
 
 ## Next steps {#next-steps}
 

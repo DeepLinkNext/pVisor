@@ -9,7 +9,7 @@
 $ python3 "$TESTDIR/../fixture.py" vm S-DOC-057 --timeout 180 <<'CASE'
 > require_vm_case
 > vm_case_setup
-> pvisor spawn --no-agent-defaults --gateway-mode off --rootfs "$PVISOR_CASE_ROOTFS" \
+> pvisor spawn --vm --no-agent-defaults --gateway-mode off --rootfs "$PVISOR_CASE_ROOTFS" \
 >   --vm-ram-backing "$CASE_ROOT/startup.ram" --stdio capture -- /bin/sh -c 'printf ram-startup-ok'
 > bundle_expect run.state completed
 > bundle_expect run.exit_code 0

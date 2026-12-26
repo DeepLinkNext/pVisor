@@ -71,7 +71,7 @@ L01、L02 和 S-DOC-053、S-DOC-054 随 `env` 功能移除；这些 ID 不再复
 | 自动选择的 OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`；未设置时依次查找 crun/runc；F04 显式要求 runc |
 | VM 内 Agent | `PVISOR_CASE_AGENT`；需在 guest 中可执行 |
 
-Linux host stage 需要 user/mount namespace 和 FUSE，macOS stage 需要可用 macFUSE。
+Host 暂存需要 Linux、user/mount namespace 和 FUSE。
 VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保证具备运行容器的权限。
 这些限制仍会由实际运行和断言检验，不自动当作测试通过。
 
@@ -512,7 +512,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：pVisor 准备 OCI bundle，运行时直接执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
 
-**理由**：以 OCI 镜像启动最小容器运行。`--container-image` 同时选择容器 executor 和镜像来源。
+**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
 
 **违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
 

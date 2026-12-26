@@ -35,4 +35,4 @@ pvisor status --review run-20260102-abc  # or the Session ID
 
 - 记录与暂存改动在执行后保留，直到全部合入或丢弃。
 - 合入全部剩余改动或丢弃是终态：一次性的 `upper`／`work` 数据被删除，而紧凑的 Run／Overlay 元数据、`apply-ledger.json` 与 capture 产物保留。
-- safe HOME 与显式 `CODEX_HOME` 使用私有暂存，执行后丢弃；不计入工作区 Run Bundle。
+- Linux Host `--safe` 在执行后丢弃 HOME 和 XDG 私有视图中的状态改动，不计入工作区 Run Bundle。

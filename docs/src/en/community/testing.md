@@ -16,7 +16,7 @@ specifications state product promises and require human review.
 | `mise run test-benchmark-tools` | Benchmark tooling correctness without performance measurements |
 | `mise run test-doc` | Native Cargo API doctests |
 | `mise run test-isolation` | Strict Linux rootless/FUSE acceptance |
-| `mise run test-macos-fuse` | Explicit macOS mount acceptance |
+| `mise run test -- pvisor-cli -- --test macos_safe` | macOS Seatbelt and Host staging refusal |
 | `mise run examples -- SCENARIO` | End-to-end product example |
 | `mise run cases -- --suite stage` | STAGE semantic specifications |
 | `mise run test-spec-fixtures` | Native Scrut parsing, preservation, isolation and exceptional cleanup |

@@ -418,10 +418,6 @@ impl RunExecutor for ContainerExecutor {
         }
     }
 
-    fn supports(&self, invocation: &RunInvocation) -> bool {
-        matches!(invocation, RunInvocation::Process(_))
-    }
-
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
         let spec = context.spec();
         context

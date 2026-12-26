@@ -7,7 +7,7 @@ import { resolveRuntime, supportsLifecycleStatus } from "./runtime.mjs";
 import { rustEnvironment, rustTaskEnvironment } from "./environment.mjs";
 import { presentApplyPreview } from "./presentation.mjs";
 import { structuredReview } from "./review.mjs";
-import { executionPolicy, selectExecution } from "./execution.mjs";
+import { executionPolicy, selectExecution, supportsHostStaging } from "./execution.mjs";
 
 const OUTPUT_LIMIT = 256 * 1024;
 const REVIEW_LIMIT = 8 * 1024 * 1024;
@@ -286,7 +286,7 @@ export class Backend {
       execution,
       environment: profile ? { kind: "rust-offline", toolchain: profile.root, dependencies: "project-vendored; no host Cargo HOME shared" } : { kind: "system" },
       capabilities: {
-        fork: "Host workspace only; stopped retained source, native policy reconstruction; inherited timeout",
+        fork: "Linux Host workspace only; stopped retained source, native policy reconstruction; inherited timeout",
         export: { configured: this.exportDirectory !== undefined,
           root: this.exportDirectory === undefined ? null : await this.exportRoot(project),
           scope: "Linux directory uppers; explicit paths to a new artifact subdirectory; no acceptance" },
@@ -315,6 +315,7 @@ export class Backend {
   /** Branch retained Host file state, never a process or conversational continuation. */
   async fork(input, signal) {
     fields(input, ["selector", "argv"]);
+    if (!supportsHostStaging()) throw new Error("Host workspace fork requires Linux staging");
     const { argv } = taskInput({ argv: input.argv });
     const parent = await this.task(input.selector);
     const observed = await this.operate("status", { selector: parent.selector }, signal);
@@ -378,7 +379,10 @@ export class Backend {
         await selectExecution(executionPolicy(this.execution, this.allowHostFallback, this.vmRootfs), {
           binary, project, state: root, execute, signal, hostToolchain: !!profile,
         });
-      if (!execution.ready) throw new Error(`VM execution not ready: ${execution.reason}. Host fallback is disabled by this policy; explicitly select PVISOR_PLUGIN_EXECUTION=host, or auto with PVISOR_PLUGIN_ALLOW_HOST_FALLBACK=true`);
+      if (!execution.ready) {
+        const hint = supportsHostStaging() ? "Host fallback is disabled by this policy" : "Use a VM with a prepared Linux rootfs";
+        throw new Error(`Execution not ready: ${execution.reason}. ${hint}`);
+      }
       if (!parent && execution.selected === "vm") {
         args[args.indexOf("--executor") + 1] = "vm";
         args.splice(args.indexOf("--"), 0, "--rootfs", execution.rootfs);

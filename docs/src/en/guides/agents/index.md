@@ -58,7 +58,7 @@ Network presets match the executable filename and allow its model API destinatio
 | Claude Code | `claude` | `api.anthropic.com` | [Claude Code](claude-code.md) |
 | Codex CLI | `codex` | `api.openai.com`, `chatgpt.com`, `ab.chatgpt.com` | [Codex CLI](codex.md) |
 | Gemini CLI | `gemini` | `generativelanguage.googleapis.com` | See [`--safe` presets](../../reference/cli.md#safe-参数预设) |
-| ZCode | `zcode` | `api.z.ai`, `open.bigmodel.cn` | See [`--safe` presets](../../reference/cli.md#safe-参数预设) |
+| ZCode | `zcode` | No preset; needs `--overlaynet-allow` | See "Agents without presets" below |
 | aider | `aider` | No preset; needs `--overlaynet-allow` | See "Agents without presets" below |
 | OpenCode | `opencode` | No preset; needs `--overlaynet-allow` | See "Agents without presets" below |
 | Any script | Any | None; `bash`, `sh`, `zsh`, `fish` reuse the Codex destinations | [Any script](custom-scripts.md) |

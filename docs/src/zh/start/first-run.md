@@ -81,7 +81,7 @@ pvisor ps -a
 
 ### 开始前 {#before-you-start}
 
-如果还没安装 `pvisor` 或没配置 Host 暂存，先完成 [Host 暂存准备](installation.md#local-prerequisites)，再回到这里。Linux x86_64 需要 FUSE 和 user namespace；Apple Silicon macOS 需要启用 FSKit 的 macFUSE 5.4.0+。本演示不需要准备 VM。
+本演示需要 Linux x86_64、FUSE 和 user namespace。请先完成 [Host 暂存准备](installation.md#local-prerequisites)。Apple Silicon macOS 上请改用 [VM 工作区](../guides/executors/vm.md)。
 
 如果用 pip 安装，先激活安装时使用的虚拟环境。使用安装指南中的专用环境时，运行：
 
@@ -111,13 +111,13 @@ pwd
 运行下面的命令：
 
 ```bash
-pvisor spawn --safe --overlaynet-deny-all -- sh -c '
+pvisor run --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
 ```
 
-等待命令结束并回到终端提示符。`spawn` 启动并记录一次 Session；`--safe` 请求隔离和工作区暂存；`--overlaynet-deny-all` 为这个离线任务禁用网络；`--` 后面是要执行的程序及其参数。
+等待命令结束并回到终端提示符。`@host` 用 `spawn --safe` 预设启动 Host Session。`--network none` 拒绝出站网络并关闭 Gateway 捕获。`@host` 后面是程序及其参数。如果安装的版本尚不支持 `@host`，请在 `sh` 前使用 `pvisor spawn --safe --executor host --overlaynet-deny-all --gateway-mode off --`。
 
 命令将内容写入文件，没有终端输出。两个文件应留在暂存区。检查它们是否都没有出现在原目录：
 
@@ -131,7 +131,7 @@ test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
 Workspace unchanged
 ```
 
-如果没有这行输出，请先停止后续合入操作，确认启动命令包含 `--safe`、Session 成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
+如果没有这行输出，请先停止后续合入操作，确认暂存 Session 成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
 
 ### 3. 审查暂存改动 {#review-changes}
 
@@ -197,7 +197,7 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 
 | 操作 | Session 中的文件 | 原目录中的文件 |
 | --- | --- | --- |
-| `spawn --safe` 完成 | 两个文件均为候选改动 | 两个文件均不存在 |
+| `run @host` 完成 | 两个文件均为候选改动 | 两个文件均不存在 |
 | `apply --path hello.txt` 完成 | 临时笔记仍待处理 | 只有 `hello.txt` |
 | `drop` 完成 | 剩余候选改动已丢弃 | 仍只有 `hello.txt` |
 
@@ -208,12 +208,12 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 | 现象 | 检查与下一步 |
 | --- | --- |
 | `pvisor: command not found` | 激活安装环境，或检查原生包的 `bin` 是否在 `PATH`；见[安装检查](installation.md#verify-installation)。 |
-| FUSE、FSKit 或挂载失败 | 完成[平台准备](installation.md#local-prerequisites)。Linux 检查设备与挂载工具，macOS 检查文件系统扩展。 |
+| FUSE 或挂载失败 | 按[平台准备](installation.md#local-prerequisites)检查 Linux 设备与挂载工具。 |
 | `setgroups`、`uid_map` 或 user namespace 权限错误 | 检查系统的 user namespace 与 AppArmor 策略；见 [Host 执行器](../guides/executors/host.md)。 |
 | `last` 找不到任务或指向别的任务 | 回到启动 Session 的目录，用记录的 Session 身份定位；见 [Session 与存储](../reference/sessions.md)。 |
 | `apply` 拒绝执行 | 确认 Session 已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
 
-`--safe` 无法落实所需控制时会拒绝启动。不要通过删掉这个参数继续教程：普通 Host Session 默认直接写入原工作区。
+`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：普通 Host Session 默认直接写入原工作区。
 
 ## 下一步 {#next-steps}
 

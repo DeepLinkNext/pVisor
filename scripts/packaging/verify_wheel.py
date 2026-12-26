@@ -197,11 +197,28 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
 
     hello = workspace / "hello.txt"
     scratch = workspace / "scratch.txt"
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            [str(executable), "run", "@host", "/usr/bin/touch", "hello.txt"],
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        record("host-staging-unsupported", result.returncode, result.stdout + result.stderr)
+        if (
+            result.returncode != 125
+            or "@host requires Linux" not in result.stderr
+            or hello.exists()
+        ):
+            raise RuntimeError("macOS must reject Host staging without running the command")
+        return
     run(
-        "spawn",
-        "--safe",
-        "--overlaynet-deny-all",
-        "--",
+        "run",
+        "--network",
+        "none",
+        "@host",
         "sh",
         "-c",
         'echo "Hello from pVisor" > hello.txt; echo "Temporary notes" > scratch.txt',

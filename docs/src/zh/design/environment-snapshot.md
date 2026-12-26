@@ -30,11 +30,13 @@ VM runtime 提供这个窗口，存储所有者在窗口内完成必要捕获，
 
 SDK `SnapshotStore` 保留对象校验、引用与 GC；`open_for_restore`/`ram_reader` 提供带租约的按需读。`open_owned_stage_for_restore` 与 `materialize_owned_stage` 提供已由本地发布校验的 stage 复制，仍要求兼容性、基底 pin、拓扑检查与发布对象租约；不适用于有外部写者的 payload。完整审计继续使用 `open`/`open_for_restore`。
 
-RAM server 和 watchdog 使用 native runner 的私有启动路径，提供 EOF 排空与清理。
+Linux 的 RAM server 和 watchdog 使用 native runner 的私有启动路径，提供 EOF 排空与清理。
 
-### 仅宿主可用的 snapshot RAM 挂载 {#ram-runtime}
+### 仅宿主可用的快照 RAM 后备存储 {#ram-runtime}
 
-快照数据与临时 RAM 挂载分别管理生命周期。原生恢复和 node 共享在经过验证的私有宿主运行时目录创建 RAM 挂载，不放进 snapshot store 或 node 状态目录。Linux 优先选择所有者正确、权限为 `0700` 的 `/run/user/<effective-UID>`，再尝试 root 所有、权限为 `1777` 的固定 `/tmp`；macOS 使用 `/private/tmp`。每个挂载目录权限为 `0700`。选择过程拒绝符号链接祖先，以及与已知 workspace、HOME/XDG、状态根的重叠；不使用 `TMPDIR` 或 `XDG_RUNTIME_DIR` 决定挂载位置。没有安全位置时准备失败，不退回持久状态目录。
+快照数据与临时 RAM 后备存储分别管理生命周期。Linux 本地恢复使用只读 FUSE 挂载。macOS 本地恢复校验完整 RAM 镜像并以只读方式打开私有文件；`--eager-ram` 复用该文件，不再复制。虚拟机使用私有映射。节点提供的文件没有本地完整读取保证，指定该选项时仍需完整读取。
+
+本地后备存储不放进快照或节点状态目录。Linux 优先选择所有者正确、权限为 `0700` 的 `/run/user/<effective-UID>`，再尝试 root 所有、权限为 `1777` 的固定 `/tmp`；macOS 使用 `/private/tmp`。每个私有目录权限为 `0700`。选择过程拒绝符号链接祖先，以及与已知 workspace、HOME/XDG、状态根的重叠；忽略 `TMPDIR` 和 `XDG_RUNTIME_DIR`。没有安全位置时准备失败，不退回持久状态目录。
 
 `SnapshotRamMount::new` 和 `PublishedEnvironment::ram_mount` 的 `directory` 参数表示需要避开的状态根，而不是挂载点的父目录。调用方不能通过枚举该目录发现挂载。所有 RAM 文件和 VM 映射释放之前必须保留挂载 owner。外部 pager 的 spec 使用独立私有运行时目录，文件权限为 `0600`，在 readiness 或启动失败后移除。Owner EOF 触发清理；helper 等待有上限，helper 异常退出时只清理该 owner 的私有挂载。挂载清理不删除持久快照数据，也不自动接管或卸载已有旧挂载。
 

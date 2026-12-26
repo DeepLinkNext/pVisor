@@ -3,6 +3,7 @@ use anyhow::ensure;
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 pub(crate) const HOST_ROOT_SELECTOR: &str = "@root";
+pub(crate) const HOST_PROCESS_SELECTOR: &str = "@host";
 
 pub(crate) fn batch(
     values: &[String],

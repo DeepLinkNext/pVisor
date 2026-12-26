@@ -22,12 +22,7 @@ impl RestoredExecution {
         let environment = executor
             .restored_guest_environment()
             .context("missing captured guest environment")?;
-        project_spec(
-            &mut spec,
-            environment,
-            &stage,
-            serde_json::to_value(&checkpoint)?,
-        )?;
+        project_spec(&mut spec, environment, serde_json::to_value(&checkpoint)?);
         let visor = build(&config, &stage, executor, overlay)?;
         super::SessionService::start_managed(&visor, spec, config).await
     }
@@ -36,25 +31,15 @@ impl RestoredExecution {
 fn project_spec(
     spec: &mut RunSpec,
     environment: BTreeMap<String, String>,
-    stage: &Path,
     checkpoint: serde_json::Value,
-) -> anyhow::Result<()> {
+) {
     spec.metadata
         .remove(crate::runtime::session_execution::STORE_KEY);
     let RunInvocation::Process(process) = &mut spec.invocation;
     process.inherit_env = false;
     process.env = environment;
-    spec.metadata.insert(
-        "pvisor.environment".into(),
-        serde_json::json!({
-            "inherits_host": false, "projected_keys": process.env.keys().collect::<Vec<_>>()
-        }),
-    );
-    spec.metadata
-        .insert("pvisor.stage".into(), serde_json::to_value(stage)?);
     spec.metadata
         .insert("pvisor.orchestration.execution_restore".into(), checkpoint);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -77,10 +62,8 @@ mod tests {
         project_spec(
             &mut spec,
             [("CAPTURED".into(), "saved".into())].into(),
-            Path::new("/restored/stage"),
             checkpoint.clone(),
-        )
-        .unwrap();
+        );
         let RunInvocation::Process(process) = &spec.invocation;
         assert!(!process.inherit_env);
         assert_eq!(process.env, [("CAPTURED".into(), "saved".into())].into());
@@ -89,15 +72,12 @@ mod tests {
                 .metadata
                 .contains_key(crate::runtime::session_execution::STORE_KEY)
         );
-        assert_eq!(spec.metadata["pvisor.stage"], "/restored/stage");
+        assert!(!spec.metadata.contains_key("pvisor.stage"));
         assert_eq!(
             spec.metadata["pvisor.orchestration.execution_restore"],
             checkpoint
         );
-        assert_eq!(
-            spec.metadata["pvisor.environment"]["projected_keys"],
-            serde_json::json!(["CAPTURED"])
-        );
+        assert!(!spec.metadata.contains_key("pvisor.environment"));
         assert_eq!(spec.metadata["lineage-kept"], true);
     }
 }

@@ -182,12 +182,12 @@ print('daemon-pool-guest-ok', index, flush=True)
                 fs::create_dir(&workspace)?;
                 let stage = root.join(format!("t{index}"));
                 let runtime = PVisor::builder()
-                    .executors(vec![Arc::new(VmExecutor::new(VmSettings {
+                    .executor(Arc::new(VmExecutor::new(VmSettings {
                         rootfs: Some(std::env::var_os("PVISOR_CASE_ROOTFS").map(PathBuf::from).unwrap_or_else(|| "/".into())),
                         library_dir: std::env::var_os("PVISOR_CASE_VM_LIBRARY_DIR").map(PathBuf::from),
                         memory_pool: Some(socket.clone()), memory_mib: 256, cpus: 1,
                         ..Default::default()
-                    })?)])
+                    })?))
                     .network(pvisor::NetworkDriverConfig::new(pvisor::OverlayNetMode::Off,
                         pvisor_core::NetworkConfig { mode: pvisor_core::NetworkMode::NoNetwork, ..Default::default() }))
                     .storage(root.join(format!("s{index}")))

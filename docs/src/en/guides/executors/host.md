@@ -1,12 +1,12 @@
 # Host executor
 
-Host is the default executor: the command uses the host kernel and installed toolchain directly. It fits best when you want to run an agent unattended on your own machine and review the changes afterward.
+Host processes use the host kernel and installed tools. Plain `spawn` writes directly by default. On Linux, run a staged command with `@host`:
 
 ```bash
-pvisor spawn --executor host --stage ../stage-host -- /bin/sh
+pvisor run --network none @host /bin/sh
 ```
 
-## Three independent switches
+## Three independent switches for `spawn`
 
 | Need | Option | Effect |
 | --- | --- | --- |
@@ -21,11 +21,11 @@ None of the three implies another: enabling staging does not restrict reads, and
 | Platform | Filesystem controls | Network boundary | Stage mounting |
 | --- | --- | --- | --- |
 | Linux | rootless launcher: user/mount/PID namespaces, a projected root, `chroot`, and a kernel-negotiated Landlock | `--overlaynet-deny-all` creates a private network namespace | FUSE |
-| macOS | Seatbelt read/write scope | `--overlaynet-deny-all` blocks non-loopback IPs and the host's ambient Unix sockets with Seatbelt, keeping loopback proxies, AgentCtl, and Run-private IPC | macFUSE |
+| macOS | Seatbelt write restrictions | `--overlaynet-deny-all` blocks non-loopback IPs and the host's ambient Unix sockets with Seatbelt, keeping loopback proxies, AgentCtl, and Run-private IPC | Unsupported |
 
-What `--safe` combines on each platform:
+Where to run a staged workload:
 
-- **macOS**: Seatbelt installs filesystem and network policies for the safe preset. Check the Bundle observations and actual path grants before relying on the read scope. [Executor boundaries](../../security/executor-boundaries.md)
+- **macOS**: use a [VM workspace](vm.md). Seatbelt does not stage writes. `@host`, Host `--safe` and Host `--stage` fail before execution.
 - **Linux**: requires rootless namespaces, a synthetic root, chroot, Landlock, and a copy-on-write HOME view. Selective egress is forwarded cooperatively through a supervisor loopback proxy, and a **direct socket can still bypass it**; use a VM or deny-all when you need a non-bypassable network boundary.
 
 ## Known gaps

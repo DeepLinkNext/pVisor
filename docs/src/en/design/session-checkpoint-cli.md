@@ -20,7 +20,8 @@ complete rootfs, private RAM and no network devices. Host root `/`, writable RAM
 backing, memory pools and cold-page compression are unsupported. The runtime
 rejects incompatible configurations instead of changing them. Restoration binds
 to the same host boot, binary and firmware and preserves the captured guest
-environment. `--eager-ram` reads all RAM before startup; the default is demand loading.
+environment. `--eager-ram` reads all RAM before startup. Local Linux restore
+defaults to demand loading. Local macOS restore always materializes RAM once.
 See [CLI limits](../reference/cli.md#full-vm-execution-checkpoints).
 
 ## Ownership and retries

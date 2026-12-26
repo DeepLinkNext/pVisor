@@ -56,9 +56,7 @@ async fn run() -> anyhow::Result<()> {
         "first"
     };
     let runtime = PVisor::builder()
-        .executors(vec![Arc::new(
-            VmExecutor::new(settings)?.with_private_ram()?,
-        )])
+        .executor(Arc::new(VmExecutor::new(settings)?.with_private_ram()?))
         .storage(dir.join("records"))
         .network(NetworkDriverConfig {
             mode: OverlayNetMode::Off,

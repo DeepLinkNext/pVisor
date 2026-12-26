@@ -1,6 +1,7 @@
 //! Docker command syntax; storage, image preparation and VM ownership live in pvisor.
 use crate::container_args::{
-    HOST_ROOT_SELECTOR, PsRow, batch, batch_results, environment, ps_header, ps_row,
+    HOST_PROCESS_SELECTOR, HOST_ROOT_SELECTOR, PsRow, batch, batch_results, environment, ps_header,
+    ps_row,
 };
 use crate::terminal::unix::{Terminal, current_terminal_size, terminal_size};
 use anyhow::{Context, bail, ensure};
@@ -54,7 +55,7 @@ pub(super) enum DockerCommand {
     Compose(compose::ComposeArgs),
     #[command(
         disable_help_flag = true,
-        override_usage = "pvisor run [OPTIONS] IMAGE [COMMAND [ARG...]]"
+        override_usage = "pvisor run [OPTIONS] TARGET [COMMAND [ARG...]]"
     )]
     Run(Box<Run>),
     /// Manage containers.
@@ -126,7 +127,7 @@ pub(super) enum ContainerCommand {
     },
     #[command(
         disable_help_flag = true,
-        override_usage = "pvisor container run [OPTIONS] IMAGE [COMMAND [ARG...]]"
+        override_usage = "pvisor container run [OPTIONS] TARGET [COMMAND [ARG...]]"
     )]
     Run(Box<Run>),
     Exec(Exec),
@@ -214,7 +215,12 @@ impl DockerCommand {
     }
 }
 
-/// Run an image in its own VM or use @root for Linux x86_64 host tools.
+/// Run an image in a VM, or use @root (VM) or @host (staged Host process) on Linux.
+///
+/// @host requires a command and uses the Host sandbox with staged writes, not a VM.
+/// It accepts --name, -i, -t (existing terminal), and --network none.
+/// Without --network none, Agent network defaults and configured Gateway routes apply.
+/// @root uses a Linux x86_64 VM with a live, readable host root and staged writes.
 #[derive(Debug, Args)]
 pub(super) struct Run {
     /// Print help; -h is reserved for Docker's currently unsupported hostname option.
@@ -259,12 +265,12 @@ pub(super) struct Run {
     /// Publish a TCP port ([[HOST_IP:]HOST_PORT:]PORT).
     #[arg(short = 'p', long = "publish")]
     ports: Vec<String>,
-    /// Native vCPU count; fractional Docker CPU quotas are unsupported.
-    #[arg(long, default_value_t = 2)]
-    cpus: u8,
-    /// Set total guest RAM.
-    #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
-    memory: u32,
+    /// Native vCPU count (default 2); fractional Docker CPU quotas are unsupported.
+    #[arg(long)]
+    cpus: Option<u8>,
+    /// Set total guest RAM (default 512m).
+    #[arg(short = 'm', long, value_parser = memory)]
+    memory: Option<u32>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
     #[arg(long, value_name = "auto|SOCKET")]
     memory_pool: Option<PathBuf>,
@@ -301,78 +307,95 @@ pub(super) struct Run {
     /// Permit a detached guest to fork into independent children.
     #[arg(long)]
     branchable: bool,
-    /// Image and optional command. Use @root for host tools on Linux x86_64.
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_names = ["IMAGE", "COMMAND"])]
+    /// Image, @root or @host, followed by the literal workload arguments.
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_names = ["TARGET", "COMMAND"])]
     invocation: Vec<String>,
 }
 
 impl Run {
-    fn into_root_stage(self) -> anyhow::Result<crate::session::stage::StageArgs> {
+    fn vm_resources(&self) -> (u8, u32) {
+        (self.cpus.unwrap_or(2), self.memory.unwrap_or(512))
+    }
+
+    fn validate_session_options(&self) -> anyhow::Result<()> {
+        for (flag, given) in [
+            ("--platform", self.platform.is_some()),
+            ("--detach", self.detach),
+            ("--rm", self.rm),
+            ("--user", self.user.is_some()),
+            ("--entrypoint", self.entrypoint.is_some()),
+            ("--publish", !self.ports.is_empty()),
+            (
+                "--memory-pool/-M",
+                self.memory_pool.is_some() || self.shared_memory_pool,
+            ),
+            ("--managed-memory", self.managed_memory),
+            ("--shared-kernel-base", self.shared_kernel_base.is_some()),
+            ("--ip", self.ip.is_some()),
+            ("--label", !self.labels.is_empty()),
+            ("--restart", self.restart != docker::RestartPolicy::No),
+            ("--stop-signal", self.stop_signal.is_some()),
+            ("--stop-timeout", self.stop_timeout.is_some()),
+            ("--no-healthcheck", self.no_healthcheck),
+            ("--branchable", self.branchable),
+        ] {
+            ensure!(!given, "{flag} is unsupported with {}", self.invocation[0]);
+        }
+        Ok(())
+    }
+
+    fn into_host_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
+        ensure!(
+            cfg!(target_os = "linux"),
+            "@host requires Linux Host staging (no fallback)"
+        );
+        self.validate_session_options()?;
+        for (flag, given) in [
+            ("--cpus", self.cpus.is_some()),
+            ("--memory", self.memory.is_some()),
+            ("--env", !self.env.is_empty()),
+            ("--env-file", !self.env_files.is_empty()),
+            ("--workdir", self.cwd.is_some()),
+            ("--volume", !self.volumes.is_empty()),
+        ] {
+            ensure!(!given, "{flag} is unsupported with @host");
+        }
+        ensure!(
+            self.invocation
+                .get(1)
+                .is_some_and(|program| !program.is_empty()),
+            "@host requires a command"
+        );
+        ensure!(
+            matches!(self.network.as_deref(), None | Some("none")),
+            "@host only supports --network none or the default Agent policy"
+        );
+        ensure!(
+            !self.tty || crate::terminal::unix::available(),
+            "@host -t requires an interactive terminal"
+        );
+        Ok(crate::session::args::RunArgs::safe_host(
+            self.invocation.split_off(1),
+            self.name,
+            self.network.is_some(),
+            self.interactive || self.tty,
+        ))
+    }
+
+    fn into_root_stage(mut self) -> anyhow::Result<crate::session::stage::StageArgs> {
         ensure!(
             cfg!(all(target_os = "linux", target_arch = "x86_64")),
             "@root requires Linux x86_64 host-root VM support (no fallback)"
         );
-        let Self {
-            help: _,
-            platform,
-            name,
-            detach,
-            rm,
-            interactive,
-            tty,
-            env,
-            env_files,
-            cwd,
-            user,
-            entrypoint,
-            volumes,
-            ports,
-            cpus,
-            memory,
-            memory_pool,
-            managed_memory,
-            shared_memory_pool,
-            shared_kernel_base,
-            network,
-            ip,
-            labels,
-            restart,
-            stop_signal,
-            stop_timeout,
-            no_healthcheck,
-            branchable,
-            mut invocation,
-        } = self;
-        for (flag, given) in [
-            ("--platform", platform.is_some()),
-            ("--detach", detach),
-            ("--rm", rm),
-            ("--user", user.is_some()),
-            ("--entrypoint", entrypoint.is_some()),
-            ("--publish", !ports.is_empty()),
-            (
-                "--memory-pool/-M",
-                memory_pool.is_some() || shared_memory_pool,
-            ),
-            ("--managed-memory", managed_memory),
-            ("--shared-kernel-base", shared_kernel_base.is_some()),
-            ("--ip", ip.is_some()),
-            ("--label", !labels.is_empty()),
-            ("--restart", restart != docker::RestartPolicy::No),
-            ("--stop-signal", stop_signal.is_some()),
-            ("--stop-timeout", stop_timeout.is_some()),
-            ("--no-healthcheck", no_healthcheck),
-            ("--branchable", branchable),
-        ] {
-            ensure!(!given, "{flag} is unsupported with @root");
-        }
+        self.validate_session_options()?;
+        let (cpus, memory) = self.vm_resources();
         ensure!((1..=8).contains(&cpus), "@root --cpus must be 1 through 8");
-        let network = network.unwrap_or_else(|| "none".into());
+        let network = self.network.unwrap_or_else(|| "none".into());
         ensure!(
             matches!(network.as_str(), "bridge" | "none"),
             "@root --network must be bridge or none"
         );
-        let stage = match volumes.as_slice() {
+        let stage = match self.volumes.as_slice() {
             [] => None,
             [value] => {
                 let path = value
@@ -383,19 +406,18 @@ impl Run {
             }
             _ => bail!("@root accepts at most one --volume PATH:/:stage"),
         };
-        let command = invocation.split_off(1);
         Ok(crate::session::stage::StageArgs {
-            interactive,
-            tty,
-            env,
-            env_files,
-            cwd,
-            name,
+            interactive: self.interactive,
+            tty: self.tty,
+            env: self.env,
+            env_files: self.env_files,
+            cwd: self.cwd,
+            name: self.name,
             cpus,
             memory,
             network,
             stage,
-            command,
+            command: self.invocation.split_off(1),
         })
     }
 }
@@ -659,8 +681,17 @@ fn port(value: &str) -> anyhow::Result<docker::Port> {
 
 pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
     let command = match command.ungroup() {
-        DockerCommand::Run(args) if args.invocation[0] == HOST_ROOT_SELECTOR => {
-            let run = Box::new(args.into_root_stage()?.into_run()?);
+        DockerCommand::Run(args)
+            if matches!(
+                args.invocation[0].as_str(),
+                HOST_ROOT_SELECTOR | HOST_PROCESS_SELECTOR
+            ) =>
+        {
+            let run = Box::new(if args.invocation[0] == HOST_PROCESS_SELECTOR {
+                args.into_host_run()?
+            } else {
+                args.into_root_stage()?.into_run()?
+            });
             return crate::host::frontend::Frontend::new()?
                 .call(crate::host::SessionCommand::Run(run));
         }
@@ -765,6 +796,64 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         command: DockerCommand,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_target_uses_safe_session_and_preserves_the_literal_command() {
+        for (options, spawn_options) in [
+            (vec![], vec![]),
+            (
+                vec!["--net=none"],
+                vec!["--overlaynet-deny-all", "--gateway-mode", "off"],
+            ),
+            (
+                vec!["-i", "--name", "test"],
+                vec!["--stdio", "inherit", "--name", "test"],
+            ),
+        ] {
+            for prefix in [vec!["run"], vec!["container", "run"]] {
+                let command = ["claude", "--help", "--network", "host", "@root", "a b"];
+                let argv = ["pvisor"]
+                    .into_iter()
+                    .chain(prefix)
+                    .chain(options.clone())
+                    .chain(["@host"])
+                    .chain(command);
+                let DockerCommand::Run(run) = Cli::try_parse_from(argv).unwrap().command.ungroup()
+                else {
+                    panic!("missing run");
+                };
+                let crate::cli::Command::Spawn(expected) = crate::cli::Cli::try_parse_from(
+                    ["pvisor", "spawn", "--safe", "--executor", "host"]
+                        .into_iter()
+                        .chain(spawn_options.clone())
+                        .chain(["--"])
+                        .chain(command),
+                )
+                .unwrap()
+                .command
+                else {
+                    panic!("missing spawn");
+                };
+                assert_eq!(
+                    serde_json::to_value(run.into_host_run().unwrap()).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_vm_resources_apply_only_to_vm_targets() {
+        let DockerCommand::Run(run) = Cli::try_parse_from(["pvisor", "run", "alpine", "@host"])
+            .unwrap()
+            .command
+        else {
+            panic!("missing run");
+        };
+        assert_eq!(run.vm_resources(), (2, 512));
+        assert_eq!(run.invocation, ["alpine", "@host"]);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -915,7 +1004,7 @@ mod tests {
         };
         assert!(args.shared_memory_pool);
         assert!(args.memory_pool.is_none());
-        assert_eq!(args.memory, 256);
+        assert_eq!(args.memory, Some(256));
         assert_eq!(args.invocation, ["alpine", "echo", "-M"]);
         assert!(
             Cli::try_parse_from(["pvisor", "run", "-M", "--memory-pool", "auto", "alpine"])

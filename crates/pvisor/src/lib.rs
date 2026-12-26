@@ -22,7 +22,6 @@ pub use runtime::VmNetworkAttachment;
 mod execution_inputs;
 pub use execution_inputs::{GuestOverlay, VmExecutionInputs, VmStageStdio};
 
-mod agent;
 mod config;
 #[doc(hidden)]
 pub mod diagnostics;
@@ -118,7 +117,7 @@ pub use util::unix_now_ms;
 pub use runtime::{RunRecord, RunRecordState, SessionDirectoryLock, control_observations};
 
 // Explicit frontend/embedding APIs; runtime implementation stays private.
-pub use config::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMount, GatewayProfile};
+pub use config::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMount};
 /// Result envelope for caller-supplied prepared JSON RunSpecs.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct DelegatedRunOutput {

@@ -105,11 +105,17 @@ that directory must remain executable regular files owned by the current user or
 root, with no group/world write permission; the installation directory has the
 same ownership and write-permission requirements. Lookup does not search `PATH`.
 
-Client preset admission belongs to the private Agent adapter.
-`--gateway-profile`, `[gateway].profile` and `zcode_builtin_config` retain their
-syntax. The adapter validates client-specific restrictions. The runtime projects
-launch metadata and resolves model routes; generic Run assembly does not read
-provider catalogs or implement provider schemas.
+The CLI selects command presets and optional Gateway argument injection.
+`--no-agent-defaults` skips personal files and command-specific defaults.
+The former ZCode Gateway profile has been removed. Set routes explicitly
+with `--gateway-route` and configure the client endpoint separately.
+Fresh CLI commands, including Codex and ZCode, receive a baseline environment
+and named `--pass-env` values. The executable name no longer adds persistent
+write grants or disables a client's own sandbox.
+`CODEX_HOME` is not part of the baseline. Keep disposable application state
+under HOME or an XDG state root on Linux `--safe`. `--pass-env` alone does not
+mount an external directory. If a tool needs libraries outside the projected
+roots, grant the required path explicitly with `--safe --mount PATH:read`.
 
 Recording callers import `Journal` and `JournalStore` from `pvisor_journal::api`;
 durable stage preparation uses its `Persistence` and `DurableFiles` contracts.
@@ -135,6 +141,15 @@ pvisor spawn --safe -- claude
 pvisor review last
 pvisor apply last --path src
 ```
+
+`spawn` selects the executor once: `--executor` (`--vm` means `--executor vm`),
+then `run.executor`, otherwise Host. Executor-specific flags never select a
+backend. Use `--rootfs` only with VM or native OCI. Session proxy and Gateway
+admin listeners default to `127.0.0.1:0`; fixed ports are used as supplied.
+
+`--overlayfs-max-size` checks the sum of regular-file sizes in the final
+changeset, not peak disk usage. An over-limit successful command produces a
+failed Session and a nonzero CLI status; its staged changes remain reviewable.
 
 `spawn --result-file FILE` atomically publishes the finalized Core `RunResult`
 as plain JSON, including failed workloads and nonzero exit codes. Relative paths
@@ -296,11 +311,33 @@ there is no user-wide digest admission or generation socket. Before replacing an
 installation, drain Sessions and stop `--pvisor-internal-host` using its owning executable.
 Records without live control expose disk state only.
 
+## Run a staged Host command (Linux)
+
+```sh
+pvisor run --network none @host sh -c 'echo hello > hello.txt'
+pvisor review last --diff
+pvisor apply last --path hello.txt
+```
+
+`run @host COMMAND ...` and `container run @host COMMAND ...` select a foreground
+Host process, not a VM or a Docker-store container. Both reuse `spawn --safe
+--executor host`: Linux FUSE staging, required sandbox controls and personal
+Agent defaults, including Gateway. Selective proxy policies remain cooperative.
+`--network none` denies ordinary egress and turns off Gateway capture; incompatible
+configured routes or profiles are errors. `--name` labels the Session; `-i` and
+`-t` request inherited stdio (`-t` requires an existing terminal). Other container
+options, including bind mounts, detached operation and guest limits, are rejected.
+Use `spawn` for advanced options. No VM failure selects `@host`.
+
+On macOS, Host writes are direct; `--filesystem sandbox` can restrict writes
+with Seatbelt but does not stage them. Use a VM image or prepared Linux rootfs
+for a staged workspace. `@host` and Host staging requests fail before execution.
+
 ## Staged system experiments (Linux preview)
 
 On Linux x86_64 with KVM, put `@root` in the image position to run host-installed
 tools without pulling an image. This creates a foreground Session in a VM with
-host `/` as a live, read-only lower. Unlike `spawn --rootfs host`, it retains
+host `/` as a live, read-only lower. Unlike `spawn --vm --rootfs host`, it retains
 **whole-rootfs changes** after exit, not just workspace edits. Concurrent host
 changes remain visible.
 
@@ -349,7 +386,7 @@ HOME, PATH and TMPDIR.
 The legacy `pvisor stage` command stays compatible: it uses `--stage PATH` for
 storage and still defaults to `--network bridge`.
 
-Accepted `spawn`, `stage` and `run @root` launches register discovery in the
+Accepted `spawn`, `stage`, `run @host` and `run @root` launches register discovery in the
 selected default Run home even when storage points elsewhere. `last` selects
 the enclosing stage when invoked inside it. Elsewhere it selects the latest
 Session in the nearest registered workspace. Both apply while running and
@@ -528,7 +565,7 @@ Opt in to the shared daemon memory pool on Apple Silicon macOS or Linux:
 # Optional: start explicitly; auto also starts it when absent.
 pvisor daemon start --memory-pool
 pvisor run -d -M --name redis redis:7
-pvisor spawn -M --rootfs image=alpine:3.20 -- /bin/echo hello
+pvisor spawn --vm -M --rootfs image=alpine:3.20 -- /bin/echo hello
 pvisor daemon status
 pvisor daemon stop # Stops only the manager; retains the pool and live VMs.
 
@@ -538,7 +575,7 @@ pvisor daemon serve --memory-pool --state /tmp/pvisor-pool
 pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis redis:7
 ```
 
-`-M` is shorthand for `run --memory-pool auto` or `spawn --vm-memory-pool auto`.
+`-M` is shorthand for `run --memory-pool auto` or `spawn --vm --vm-memory-pool auto` on a VM.
 It takes no argument, so `pvisor run -M alpine` keeps `alpine` as the image.
 It conflicts with an explicit pool option. The long forms remain supported.
 `auto` discovers a same-user daemon independent of the current directory, or
@@ -563,7 +600,7 @@ The private same-user socket is canonicalized and saved with the container;
 the pool directory or an ancestor. Apple Silicon uses a private, unlinked RAM
 backing file. The default daemon mode compresses cold blocks and restores private
 RAM on access. Opt-in `--memory-pool-mode physical-pages` on the daemon instead
-merges equal resident 16 KiB pages: reads stay shared and writes use COW. No macFUSE RAM mount is required. **On macOS,
+merges equal resident 16 KiB pages: reads stay shared and writes use COW. **On macOS,
 pool loss terminates dependent VMs.** Stopping the service manager leaves its
 detached pool alive; drain containers before stopping that pool. Linux negotiates
 the existing physical or sealed-compressed protocol. Omitting `--memory-pool`
@@ -1283,7 +1320,7 @@ is a subreaper before the workload starts. Its watchdog discovers descendants at
 cleanup rather than scanning `/proc` while the workload runs. It uses pidfds,
 observes stopped forkers before rescanning, and reaps adopted descendants.
 The frontend reaps its own owner child. After
-Execution terminal publication, the owner allows the existing bounded RAM/macFUSE
+Execution terminal publication, the owner allows the existing bounded RAM and storage
 cleanup window before escalating. macOS keeps
 birth-identity checks, polling and its existing limitations for missed reparented
 orphans. These paths require platform-specific integration coverage.
@@ -1413,10 +1450,8 @@ discovery and execution to one native nextest run. Its `rootless` profile select
 namespaces or writable FUSE access fail before the build. These tests also fail
 when run directly without those capabilities.
 
-Run `mise run test-macos-fuse` on a Mac with working macFUSE. It checks
-prerequisites and selects the ignored mount-dependent tests through the
-`macos-fuse` nextest profile. The Seatbelt-only test runs by default.
-Hosted macOS CI does not supply real macFUSE coverage. See the
+On macOS, `macos_safe` tests Seatbelt and refusal of Host staging by default.
+Real VM acceptance requires an HVF-capable machine. See the
 [test architecture](../../tests/README.md#capability-gates-and-coverage)
 for capability gates and coverage boundaries.
 

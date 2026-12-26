@@ -728,6 +728,13 @@ does not authorize execution. This lets pickers refuse global failures while
 still allowing users to adjust a conflicting selection; full preview and
 execution remain mandatory.
 
+`apply::CompiledApplySelection` owns path and glob matching, including ancestor
+exclusions. Pickers use the same matcher as the planner. For a stopped stage,
+`apply::ApplyInventory::read` supplies the classified changes for one request;
+`preview` checks that same inventory in overlay coordinates. Keep writers
+excluded and discard the inventory before publication. Execution and recovery
+never accept a caller-supplied inventory as authority.
+
 The returned `ApplyPreview` separates `selected` (requested matches after
 exclusions) from `required` (implicit dependency entries). Their union is the
 execution plan. `candidates` is the scope's full change list before selection and

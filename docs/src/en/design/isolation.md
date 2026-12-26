@@ -7,7 +7,7 @@ A copy-on-write workspace and a security boundary solve different problems. Over
 | Executor | Mechanism | Limits to state explicitly |
 | --- | --- | --- |
 | Linux host | `--filesystem sandbox` enables a rootless launcher, user/mount/PID namespaces, projected root and negotiated Landlock; `--overlaynet-deny-all` independently enables a private network namespace | Depends on kernel and host configuration; selective proxy networking remains cooperative; default host filesystem view is unrestricted |
-| macOS host | `--filesystem sandbox` enables Seatbelt filesystem controls; `--overlaynet-deny-all` independently enables deny-all socket policy; `--stage` independently selects a staged workspace | Without corresponding policies, reads and selective networking remain ambient/cooperative; staging mounts require macFUSE |
+| macOS host | `--filesystem sandbox` enables Seatbelt filesystem controls; `--overlaynet-deny-all` independently enables deny-all socket policy | Reads and selective networking remain ambient/cooperative; no Host staging. Use a VM for staged writes |
 | Native OCI container | Linux OCI runtime, image userspace and configured mounts/network | Does not claim complete enforcement across all capability dimensions |
 | libkrun VM | Separate Linux guest kernel, virtio-fs workspace and smoltcp network path | Requires KVM or HVF; host connectors and shared files remain part of the boundary |
 
@@ -26,7 +26,7 @@ pvisor spawn --stage ../stage-001 -- codex
 pvisor spawn --filesystem sandbox --overlaynet-deny-all -- codex
 ```
 
-See [Staging and storage](../reference/cli.md#暂存与存储) for default writes/cleanup and [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for staging coverage. ZCode's Linux host adapter grants persistent write access to application state directories; see [CLI reference](../reference/cli.md).
+The Linux sandbox projects the executable and standard system runtime paths. Selecting an executable grants no additional access to neighboring files. If a tool needs libraries outside the projected roots, use [read-only shares](../guides/policies/files.md). See [Staging and storage](../reference/cli.md#暂存与存储) for default writes and cleanup and [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for staging coverage.
 
 The host process executor creates a process group, signals the group on completion/cancellation and escalates termination after a grace period. Reads also have a deadline when descendants retain output pipes. Processes that deliberately leave the group need stronger platform controls; group cleanup alone is not a complete descendant isolation boundary.
 

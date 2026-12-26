@@ -58,7 +58,7 @@ description: 用原生任务命令接入现有 Agent，配置凭据和网络，�
 | Claude Code | `claude` | `api.anthropic.com` | [Claude Code](claude-code.md) |
 | Codex CLI | `codex` | `api.openai.com`、`chatgpt.com`、`ab.chatgpt.com` | [Codex CLI](codex.md) |
 | Gemini CLI | `gemini` | `generativelanguage.googleapis.com` | 见 [`--safe` 参数预设](../../reference/cli.md#safe-参数预设) |
-| ZCode | `zcode` | `api.z.ai`、`open.bigmodel.cn` | 见 [`--safe` 参数预设](../../reference/cli.md#safe-参数预设) |
+| ZCode | `zcode` | 无预设，需要 `--overlaynet-allow` | 见下方无预设 Agent 的示例 |
 | aider | `aider` | 无预设，需 `--overlaynet-allow` | 见下方「无预设 Agent」 |
 | OpenCode | `opencode` | 无预设，需 `--overlaynet-allow` | 见下方「无预设 Agent」 |
 | 任意脚本 | 任意 | 无；`bash`、`sh`、`zsh`、`fish` 沿用 Codex 的目标 | [任意脚本](custom-scripts.md) |

@@ -27,6 +27,122 @@ fn launch<'a>(workspace: &'a Path, storage: &'a Path) -> ConfiguredLaunch<'a> {
     }
 }
 
+#[rstest::rstest]
+#[case::hidden("pvisor.sandbox.hidden_paths", serde_json::json!(["/opt/tool/helper"]))]
+#[case::gpu("pvisor.sandbox.no_gpu", serde_json::json!(true))]
+fn retired_sandbox_restrictions_are_rejected_before_startup(
+    #[case] key: &str,
+    #[case] value: serde_json::Value,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("stage");
+    let visor = PVisor::builder().storage(&stage).build();
+    let mut spec = RunSpec::process("retired", "test", "/bin/true");
+    spec.metadata.insert(key.into(), value);
+    let error = visor.resolve_operation(spec).unwrap_err();
+    assert!(error.to_string().contains(key), "{error}");
+    assert!(!stage.exists());
+}
+
+#[tokio::test]
+async fn configured_application_home_requires_explicit_projection() {
+    // Supply real environment variables without mutating a shared test process.
+    const CHILD: &str = "PVISOR_TEST_STATE_ROOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "configured_application_home_requires_explicit_projection",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", root.path())
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("CODEX_HOME", root.path().join("codex"))
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.status())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = root.path().join("stage");
+    for program in ["/bin/true", "codex"] {
+        let mut config = RunConfig::default();
+        config.run.command = vec![program.into()];
+        config.run.inherit_env = false;
+        for pass in [false, true] {
+            if pass {
+                config.run.pass_env.push("CODEX_HOME".into());
+            }
+            let spec =
+                SessionService::configured_spec(&config, launch(root.path(), &storage)).unwrap();
+            let RunInvocation::Process(process) = &spec.invocation;
+            assert_eq!(process.env["HOME"], std::env::var("HOME").unwrap());
+            assert_eq!(
+                process.env["XDG_STATE_HOME"],
+                std::env::var("XDG_STATE_HOME").unwrap()
+            );
+            assert_eq!(
+                process.env.get("CODEX_HOME").cloned(),
+                pass.then(|| std::env::var("CODEX_HOME").unwrap())
+            );
+            assert!(!spec.metadata.contains_key("pvisor.environment"));
+            assert!(!spec.metadata.contains_key("pvisor.stage"));
+            assert!(spec.capabilities.filesystem.is_empty());
+            let runtime = PVisor::new();
+            let plan = SessionService::prepare_managed(&runtime, spec, config.clone()).unwrap();
+            assert_eq!(plan.config().run.pass_env, config.run.pass_env);
+        }
+    }
+}
+
+#[test]
+fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
+    let visor = PVisor::new();
+    let mut config = RunConfig::default();
+    config.run.pass_env = vec!["REMOVED".into(), "EXPLICIT".into()];
+    let mut spec = RunSpec::process("projection", "test", "true");
+    let RunInvocation::Process(process) = &mut spec.invocation;
+    process.inherit_env = false;
+    process.env.insert("EXPLICIT".into(), "provided".into());
+    process.env.insert("LITERAL".into(), "sdk-only".into());
+    spec.metadata.insert(
+        "pvisor.environment".into(),
+        serde_json::json!({"inherits_host": true, "projected_keys": ["REMOVED"]}),
+    );
+    let plan = SessionService::prepare_managed(&visor, spec, config).unwrap();
+    assert!(!plan.config().run.inherit_env);
+    assert_eq!(plan.config().run.pass_env, ["EXPLICIT"]);
+    let RunInvocation::Process(admitted) = &plan.spec().invocation;
+    assert_eq!(admitted.env["LITERAL"], "sdk-only");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn rootless_admission_does_not_infer_grants_or_arguments_from_the_program() {
+    let executor =
+        ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
+    let visor = PVisor::builder().executor(Arc::new(executor)).build();
+    for program in ["agent", "codex", "/opt/client/zcode"] {
+        let mut spec = RunSpec::process("client", "test", program);
+        spec.runtime.profile = RunProfile::Safe;
+        spec.capabilities.network = pvisor_core::NetworkCapability::Deny;
+        let RunInvocation::Process(process) = &mut spec.invocation;
+        process.inherit_env = false;
+        process.args = vec!["--literal".into()];
+        let prepared = SessionService::prepare_managed(&visor, spec, RunConfig::default()).unwrap();
+        let RunInvocation::Process(process) = &prepared.spec().invocation;
+        assert!(!process.inherit_env);
+        assert_eq!(process.args, ["--literal"]);
+        assert!(prepared.spec().capabilities.filesystem.is_empty());
+    }
+}
+
 #[test]
 fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_starting() {
     let root = tempfile::tempdir().unwrap();
@@ -117,12 +233,17 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         spec.metadata["pvisor.workspace"],
         serde_json::json!(workspace)
     );
-    assert_eq!(
-        spec.metadata["pvisor.stage"],
-        serde_json::json!({
-            "scope": "whole-rootfs", "path": storage, "size_limit_bytes": 4096
-        })
-    );
+    assert!(!spec.metadata.contains_key("pvisor.stage"));
+    let drivers = PVisorConfig::from_run_config(
+        &config,
+        &storage,
+        OverlayHint {
+            stage_dir: Some(storage.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(drivers.overlay.stage_size_bytes, Some(4096));
     assert_eq!(
         spec.metadata[pvisor::session_service::PROJECT_APPLY_SCOPE_KEY]["root"],
         serde_json::json!(workspace)
@@ -180,12 +301,7 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
     assert!(!process.inherit_env);
     assert_eq!(process.env["HOME"], "/image/home");
     assert_eq!(process.cwd, None);
-    assert_eq!(
-        spec.metadata["pvisor.environment"],
-        serde_json::json!({
-            "inherits_host": false, "projected_keys": process.env.keys().collect::<Vec<_>>()
-        })
-    );
+    assert!(!spec.metadata.contains_key("pvisor.environment"));
     assert_eq!(spec.metadata["pvisor.vm.overlay_target"], "/project");
     assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/project");
     assert_eq!(spec.metadata["pvisor.vm.image_digest"], "image-digest");
@@ -356,8 +472,9 @@ impl RunExecutor for SelectedExecutor {
         }
         plan
     }
-    fn supports(&self, _: &RunInvocation) -> bool {
-        self.selections.fetch_add(1, Ordering::SeqCst) == 0
+    fn capability_plan(&self, _: &RunSpec, _: bool) -> pvisor_core::CapabilityEnforcementPlan {
+        self.selections.fetch_add(1, Ordering::SeqCst);
+        self.descriptor().capability_plan
     }
     fn continuation_settings(&self) -> Option<(VmSettings, pvisor::features::FeatureSettings)> {
         self.vm
@@ -380,10 +497,10 @@ fn runtime(
             pvisor::OverlayNetMode::Off,
             Default::default(),
         ))
-        .executors(vec![Arc::new(SelectedExecutor {
+        .executor(Arc::new(SelectedExecutor {
             selections: selections.clone(),
             vm,
-        })])
+        }))
         .build()
 }
 
@@ -397,9 +514,7 @@ async fn admitted_executor_is_selected_once_and_plan_has_no_startup_effects() {
     let RunInvocation::Process(process) = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 7".into()];
     spec.runtime.timeout_ms = Some(10_000);
-    let mut unrelated = RunConfig::default();
-    unrelated.run.executor = RunExecutorKind::Vm;
-    let plan = SessionService::prepare_managed(&visor, spec, unrelated).unwrap();
+    let plan = SessionService::prepare_managed(&visor, spec, RunConfig::default()).unwrap();
     assert_eq!(plan.config().run.executor, RunExecutorKind::Host);
     assert!(!stage.exists());
     assert_eq!(plan.spec().runtime.timeout_ms, Some(10_000));
@@ -409,6 +524,23 @@ async fn admitted_executor_is_selected_once_and_plan_has_no_startup_effects() {
     assert_eq!(result.state, RunState::Failed);
     assert_eq!(result.exit_code, Some(7));
     assert_eq!(selections.load(Ordering::SeqCst), 1);
+}
+
+#[rstest::rstest]
+#[case::vm_to_host(RunExecutorKind::Vm)]
+#[case::container_to_host(RunExecutorKind::Container)]
+fn host_refuses_foreign_continuation_before_startup(#[case] requested: RunExecutorKind) {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("stage");
+    let visor = PVisor::builder().storage(&stage).build();
+    let mut config = RunConfig::default();
+    config.run.executor = requested;
+    let spec = RunSpec::process("host-session", "test", "/bin/true");
+    let error = SessionService::prepare_managed(&visor, spec, config)
+        .err()
+        .expect("the bound Host cannot satisfy another executor kind");
+    assert!(error.to_string().contains("executor=host"), "{error:#}");
+    assert!(!stage.exists());
 }
 
 #[test]

@@ -19,7 +19,7 @@ mise run lint             # clippy 与 ruff
 mise run docs-build       # 构建并检查文档站点
 ```
 
-See [Development environment and engineering](development.md) for FUSE/macFUSE, KVM/HVF and OCI runtime preparation, and [Testing and Scrut](testing.md) for test responsibilities.
+See [Development environment and engineering](development.md) for Linux FUSE, KVM/HVF and OCI runtime preparation, and [Testing and Scrut](testing.md) for test responsibilities.
 
 ## Semantic specification rules
 

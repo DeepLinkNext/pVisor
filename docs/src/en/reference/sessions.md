@@ -35,4 +35,4 @@ If the default root falls inside the workspace lower layer, pVisor uses a system
 
 - Records and staged changes remain after execution until all changes are applied or dropped.
 - Applying all remaining changes or dropping is terminal: disposable `upper`/`work` data is deleted, while compact Run/Overlay metadata, `apply-ledger.json`, and captured artifacts remain.
-- Safe HOME and explicit `CODEX_HOME` use private stages discarded after execution; they are not included in the workspace Bundle.
+- Linux Host `--safe` discards private HOME and XDG state changes after execution. They are not included in the workspace Bundle.

@@ -1,10 +1,15 @@
 //! Bounded, per-path observations from operations that reached the FUSE view.
 
-use pvisor_core::operation::{FilesystemObservation, PathOperationCounters};
+use pvisor_core::operation::FilesystemObservation;
+#[cfg(any(target_os = "linux", test))]
+use pvisor_core::operation::PathOperationCounters;
+#[cfg(any(target_os = "linux", test))]
 use pvisor_core::overlay::FileAccessDecision;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(target_os = "linux", test))]
 const MAX_PATHS: usize = 8192;
 
 /// Opaque, cloneable metrics sink. Clones share mutex-protected counters;
@@ -23,6 +28,7 @@ impl crate::api::FilesystemMetrics for FsMetrics {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl FsMetrics {
     pub(crate) fn observe(
         &self,
@@ -70,6 +76,7 @@ impl FsMetrics {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn update(
     counters: &mut PathOperationCounters,
     operation: &str,

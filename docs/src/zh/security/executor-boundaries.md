@@ -8,7 +8,7 @@
 
 | 维度 | host（Linux） | host（macOS） | container | VM |
 | --- | --- | --- | --- | --- |
-| 工作区写入 | 暂存时经 OverlayFS（FUSE），apply 前不落地 | 暂存时经 OverlayFS（macFUSE） | 暂存时经 OverlayFS | 经 virtio-fs 服务的写时复制工作区 |
+| 工作区写入 | `@host` 经 FUSE 暂存；普通 `spawn` 默认直写 | 仅直写，Seatbelt 不提供暂存 | 可选 Linux FUSE 暂存 | 经 virtio-fs 服务的写时复制工作区 |
 | 宿主其他路径的写入 | `--filesystem sandbox`：namespace、投影根目录与 Landlock | `--filesystem sandbox`：Seatbelt 写入范围 | 镜像用户空间与配置的挂载 | 独立 guest；根目录写入进临时 upper，退出丢弃 |
 | 读取 | 默认 ambient；`--filesystem sandbox` 下受投影根目录与 Landlock 约束 | 默认保留宿主读取权限。配置文件系统策略后，核对已安装的 Seatbelt 读取机制与授权路径。[已知限制](known-limitations.md) | 镜像内容与配置的挂载 | 只有 rootfs 与声明的挂载；`--rootfs host` 会暴露宿主内容 |
 | 视图内敏感路径 | `--access` 规则与 `--safe` 预设，经 OverlayFS 执行 | 同左 | 同左 | 同左，并作用于根视图 |

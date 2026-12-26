@@ -9,6 +9,57 @@ use pvisor_core::{
 };
 use std::collections::BTreeMap;
 
+#[test]
+fn executor_records_preserve_supported_identities_and_reject_retired_kinds() {
+    use pvisor_core::{ExecutorIdentity, ExecutorKind, ExecutorPlan, IsolationKind};
+    use serde_json::json;
+
+    for (kind, wire) in [
+        (ExecutorKind::Process, "process"),
+        (ExecutorKind::Container, "container"),
+        (ExecutorKind::VirtualMachine, "virtual_machine"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ExecutorKind>(json!(wire)).unwrap(),
+            kind
+        );
+    }
+    for (isolation, wire) in [
+        (IsolationKind::HostProcess, "host_process"),
+        (IsolationKind::RootlessProcess, "rootless_process"),
+        (IsolationKind::SandboxedProcess, "sandboxed_process"),
+        (IsolationKind::Container, "container"),
+        (IsolationKind::VirtualMachine, "virtual_machine"),
+    ] {
+        assert_eq!(serde_json::to_value(isolation).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<IsolationKind>(json!(wire)).unwrap(),
+            isolation
+        );
+    }
+
+    for (kind, isolation) in [
+        ("process", "host_process"),
+        ("wasm", "host_process"),
+        ("remote", "host_process"),
+        ("process", "wasm"),
+    ] {
+        let mut record = json!({"name": "custom", "kind": kind, "isolation": isolation});
+        let supported = kind == "process" && isolation == "host_process";
+        assert_eq!(
+            serde_json::from_value::<ExecutorIdentity>(record.clone()).is_ok(),
+            supported
+        );
+        record["supports_checkpoint"] = json!(false);
+        record["supports_migration"] = json!(false);
+        assert_eq!(
+            serde_json::from_value::<ExecutorPlan>(record).is_ok(),
+            supported
+        );
+    }
+}
+
 fn plan() -> Operation {
     Operation {
         version: OPERATION_VERSION,

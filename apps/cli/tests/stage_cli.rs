@@ -310,6 +310,56 @@ fn validation_and_literal_workload_options_do_not_start_a_session() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn host_run_rejects_invalid_requests_before_opening_any_store() {
+    for (options, expected) in [
+        (&[][..], "requires a command"),
+        (&["--rm"], "--rm"),
+        (&["-d"], "--detach"),
+        (&["--network=bridge"], "--network none"),
+        (&["--cpus=2"], "--cpus"),
+        (&["--memory=512m"], "--memory"),
+        (&["-v", ".:/work:stage"], "--volume"),
+        (&["--env-file=missing"], "--env-file"),
+        (&["-t"], "interactive terminal"),
+    ] {
+        for prefix in [vec!["run"], vec!["container", "run"]] {
+            let fixture = Fixture::new();
+            let mut command = fixture.command();
+            command.args(prefix).args(options).arg("@host");
+            if !options.is_empty() {
+                command.args(["/bin/sh", "-c", "touch unexpected"]);
+            }
+            let output = fixture.run(&mut command);
+            assert_eq!(output.status.code(), Some(125), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{output:?}"
+            );
+            fixture.assert_inert();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn host_run_requires_linux_and_never_falls_back() {
+    for prefix in [vec!["run"], vec!["container", "run"]] {
+        let fixture = Fixture::new();
+        let output =
+            fixture.run(
+                fixture
+                    .command()
+                    .args(prefix)
+                    .args(["@host", "touch", "unexpected"]),
+            );
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("@host requires Linux"));
+        fixture.assert_inert();
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn root_run_rejects_unsupported_options_without_creating_storage() {

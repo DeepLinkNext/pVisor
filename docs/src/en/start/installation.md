@@ -52,7 +52,7 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 Expect `x86_64` and `KVM accessible`. If the device is missing or inaccessible, ask the administrator to configure virtualization and account permissions. Virtualized servers also need nested virtualization. Namespace policy can affect Linux VMM restrictions; see the [VM guide](../guides/executors/vm.md) for startup permission failures.
 
-On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). This VM path does not require macFUSE for Host staging.
+On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). VM workspaces use virtio-fs directly.
 
 Check whether the current process can create a VM:
 
@@ -66,7 +66,7 @@ First use needs Docker Hub access and image-cache space. Start a VM with the [Do
 
 ### Agent tasks: Host file staging {#local-prerequisites}
 
-`--safe` needs to mount a staged file view. If you have not yet [installed the CLI](#install-cli), do that first. Follow the steps for your platform, then [continue the offline staging demo](first-run.md#before-you-start).
+Host staging (`run @host` or `spawn --safe --executor host`) requires Linux. [Install the CLI](#install-cli), then check the prerequisites before [trying the offline demo](first-run.md#before-you-start).
 
 #### Linux x86_64 {#linux-setup}
 
@@ -90,21 +90,7 @@ Success produces no output and exits 0. For `Operation not permitted`, `setgroup
 
 #### Apple Silicon macOS {#macos-setup}
 
-Check the architecture:
-
-```bash
-uname -m
-```
-
-Expect `arm64`. Install macFUSE 5.4.0 or newer:
-
-```bash
-brew install --cask macfuse
-```
-
-Enable macFUSE in System Settings → General → Login Items & Extensions → File System Extensions, and complete any system prompts. pVisor uses FSKit without loading a kernel extension or reducing boot security. Staging startup fails if FSKit is unavailable.
-
-Ordinary Host Sessions write directly to the workspace by default. The tutorial uses `--safe` for staging; keep it while resolving mount failures.
+Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary Host Sessions write directly to the workspace. Removing `--safe` is not an equivalent replacement.
 
 ??? note "Optional: Linux VM tool execution setup"
 
@@ -142,7 +128,7 @@ Expect the CLI path, version number, and help for both entry points. The selecte
 | `pvisor` is missing | Reactivate the virtual environment; native-package users should add the package's `bin` to `PATH`. |
 | pip reports a system-managed Python environment | Install in the virtual environment above. |
 | No package matches the platform | Check Python version and system architecture; see the [platform matrix](../reference/platforms.md). |
-| CLI works but task startup fails | Check FUSE, FSKit, and user namespaces under [local prerequisites](#local-prerequisites), keeping `--safe`. |
+| CLI works but task startup fails | Check [Linux FUSE and user namespaces](#local-prerequisites). On macOS use a VM for staged changes. |
 
 ## 4. Complete your first task {#next-steps}
 
