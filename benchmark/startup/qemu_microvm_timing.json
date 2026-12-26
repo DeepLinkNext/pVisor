@@ -1,6 +1,0 @@
-{
-  "engine": "criterion",
-  "entry": "startup/qemu_microvm_timing.json",
-  "implementation": "../criterion/src/startup/mod.rs",
-  "config_env": "PVISOR_BENCH_OUTPUT"
-}

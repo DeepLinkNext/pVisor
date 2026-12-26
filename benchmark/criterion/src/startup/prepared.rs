@@ -1,8 +1,9 @@
 use super::{
     evidence::{self, digest, read, save},
     observer::{self, Observation},
-    subjects::{self, Backend, Inputs},
+    subjects::{self, Inputs},
 };
+use crate::startup_plan::{self, Backend, Plan};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
@@ -109,7 +110,7 @@ impl Drop for ChildGroup {
 }
 
 impl Cohort {
-    pub(super) fn new(output: PathBuf, backends: &[Backend]) -> Result<Self> {
+    pub(super) fn new(output: PathBuf, plan: &Plan) -> Result<Self> {
         ensure!(
             output.components().any(|part| part.as_os_str() == ".data"),
             "evidence must be retained under a .data directory"
@@ -129,7 +130,7 @@ impl Cohort {
             output.join("status.json"),
             &json!({"status":"preparing","engine":"rust-instant/criterion-0.7"}),
         )?;
-        let result = Self::prepare(output.clone(), backends);
+        let result = Self::prepare(output.clone(), plan);
         if let Err(error) = &result {
             save(
                 output.join("status.json"),
@@ -139,9 +140,10 @@ impl Cohort {
         result
     }
 
-    fn prepare(output: PathBuf, backends: &[Backend]) -> Result<Self> {
+    fn prepare(output: PathBuf, plan: &Plan) -> Result<Self> {
+        let backends = &plan.backends;
         let (affinity, cpus) = Affinity::set(env::var("PVISOR_BENCH_CPUS").ok())?;
-        let assets = if backends.iter().any(|backend| *backend != Backend::Native) {
+        let assets = if backends.iter().any(|backend| backend.needs_assets()) {
             Some(
                 PathBuf::from(
                     env::var_os("PVISOR_BENCHMARK_ASSETS")
@@ -156,7 +158,8 @@ impl Cohort {
             .as_ref()
             .map(|path| evidence::verify_inputs(path))
             .transpose()?;
-        let binary = if backends.iter().any(|backend| backend.pvisor()) {
+        let needs_pvisor = backends.iter().any(|backend| backend.pvisor());
+        let binary = if needs_pvisor {
             PathBuf::from(
                 env::var_os("PVISOR_BENCH_BINARY")
                     .unwrap_or_else(|| "target/release/pvisor".into()),
@@ -196,13 +199,13 @@ impl Cohort {
                     .insert(assets.join(name), digest(&assets.join(name))?);
             }
         }
-        if backends.iter().any(|backend| backend.pvisor()) {
+        if needs_pvisor {
             cohort.preserve_listener()?;
             cohort
                 .artifacts
                 .insert(cohort.input.binary.clone(), digest(&cohort.input.binary)?);
         }
-        if backends.iter().any(|backend| backend.guest()) {
+        if backends.iter().any(|backend| backend.stock_guest()) {
             let receipt = PathBuf::from(
                 env::var_os("PVISOR_BENCHMARK_KERNEL_RECEIPT")
                     .context("stock kernel receipt required: PVISOR_BENCHMARK_KERNEL_RECEIPT")?,
@@ -212,10 +215,7 @@ impl Cohort {
             cohort.input.kernel = kernels.get("kernel").cloned();
             cohort.input.vmlinuz = kernels.get("vmlinuz").cloned();
             cohort.input.initrd = kernels.get("initrd").cloned();
-            if backends
-                .iter()
-                .any(|backend| matches!(backend, Backend::Qemu | Backend::QemuMicrovm))
-            {
+            if backends.iter().any(|backend| backend.needs_initrd()) {
                 ensure!(
                     cohort.input.initrd.is_some(),
                     "QEMU templates require prepared stock initrd"
@@ -255,14 +255,7 @@ impl Cohort {
             cohort.input.image = Some(image);
         }
         for backend in backends {
-            let executable = match backend {
-                Backend::Native | Backend::PvisorHost | Backend::PvisorStaged => Some("/bin/sh"),
-                Backend::Docker => Some("docker"),
-                Backend::FcSystem => Some("firecracker"),
-                Backend::Qemu | Backend::QemuMicrovm => Some("qemu-system-x86_64"),
-                _ => None,
-            };
-            if let Some(program) = executable {
+            if let Some(program) = backend.host_program() {
                 let path = if let Some(path) = cohort.input.programs.get(program) {
                     path.clone()
                 } else {
@@ -276,6 +269,13 @@ impl Cohort {
         fs::create_dir(&harness)?;
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
+            ("main.rs", include_str!("../main.rs")),
+            ("registry.rs", include_str!("../registry.rs")),
+            ("registry.csv", crate::registry::CSV),
+            ("startup_plan.rs", include_str!("../startup_plan.rs")),
+            ("command.rs", include_str!("../command.rs")),
+            ("report.rs", include_str!("report.rs")),
+            ("estimates.rs", include_str!("../estimates.rs")),
             ("observer.rs", include_str!("observer.rs")),
             ("subjects.rs", include_str!("subjects.rs")),
             ("evidence.rs", include_str!("evidence.rs")),
@@ -294,9 +294,14 @@ impl Cohort {
             cohort.output.join("manifest.json"),
             &json!({
                 "schema":"pvisor-startup-criterion/v1","benchmark":"B-STARTUP",
+                "entry":startup_plan::ENTRY,
                 "engine":"Rust Instant; Criterion 0.7.0","backends":backends,
-                "sampling":"Criterion adaptive; 60 statistical samples, each containing >=1 checked fresh invocation",
-                "minimum_protocol_warmups":3,"cpu_affinity":cohort.input.cpus,
+                "criterion_streams":plan.streams().map(|stream| stream.id()).collect::<Vec<_>>(),
+                "sampling":format!("Criterion adaptive; {} statistical samples, each containing >=1 checked fresh invocation", startup_plan::SAMPLES),
+                "sample_size":startup_plan::SAMPLES,
+                "criterion_warmup_seconds":startup_plan::WARMUP_SECS,
+                "criterion_measurement_seconds":startup_plan::MEASUREMENT_SECS,
+                "minimum_protocol_warmups":startup_plan::WARMUPS,"cpu_affinity":cohort.input.cpus,
                 "metric_scope":"spawn to exact Ready line and same launch to normal zero exit",
                 "criterion_metrics":"Ready and normal Exit, separate fresh-invocation streams; both clocks retained for every invocation",
                 "cache":"warm host page cache; no global eviction",
@@ -442,7 +447,7 @@ impl Cohort {
             )?;
         }
         fs::write(directory.join("workspace/startup-canary"), CANARY)?;
-        if backend.guest() {
+        if backend.stock_guest() {
             let source = self.input.assets.as_ref().unwrap().join("agent-env.ext4");
             self.command(
                 &[
@@ -485,7 +490,7 @@ impl Cohort {
         if backend == Backend::FcSystem {
             stderr.push_str(&fs::read_to_string(directory.join("firecracker.log"))?);
         }
-        evidence::validate_output(&stdout, &stderr, backend.guest())?;
+        evidence::validate_output(&stdout, &stderr, backend.stock_guest())?;
         ensure!(
             fs::read(directory.join("workspace/startup-canary"))? == CANARY,
             "host canary changed"
@@ -640,7 +645,7 @@ impl Cohort {
                     "stdout_sha256":digest(&directory.join("stdout"))?,
                     "stderr_sha256":digest(&directory.join("stderr"))?}),
                 )?;
-                if backend.guest() {
+                if backend.stock_guest() {
                     // Only a fully checked disk is disposable. Failed disks stay
                     // beside their logs for diagnosis.
                     fs::remove_file(directory.join("rootfs.ext4"))?;
@@ -672,8 +677,9 @@ impl Cohort {
         save(self.output.join(filename), value)
     }
 
-    pub(super) fn finish(&self) -> Result<()> {
+    pub(super) fn finish(&self, report: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         self.check_sources()?;
+        report(&self.output)?;
         save(
             self.output.join("status.json"),
             &json!({"status":"complete","trials":self.sequence}),
@@ -684,11 +690,24 @@ impl Cohort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native() -> Plan {
+        Plan::select(&["native".into()]).unwrap()
+    }
+
     #[test]
     fn native_trial_is_fresh_checked_and_retained() {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join(".data/native");
-        let mut cohort = Cohort::new(output.clone(), &[Backend::Native]).unwrap();
+        let mut cohort = Cohort::new(output.clone(), &native()).unwrap();
+        let manifest = read(output.join("manifest.json")).unwrap();
+        assert_eq!(manifest["backends"], json!(["native"]));
+        assert_eq!(
+            manifest["criterion_streams"],
+            json!(["startup/native/ready", "startup/native/exit"])
+        );
+        assert_eq!(manifest["sample_size"], 60);
+        assert_eq!(manifest["minimum_protocol_warmups"], 3);
         let a = cohort.trial(Backend::Native, "fixture").unwrap();
         let b = cohort.trial(Backend::Native, "fixture").unwrap();
         assert!(a.ready_ns > 0 && a.ready_ns <= a.exit_ns);
@@ -705,21 +724,21 @@ mod tests {
             );
             assert!(trial.join("timing.json").is_file());
         }
-        cohort.finish().unwrap();
-        assert!(Cohort::new(output, &[Backend::Native]).is_err());
+        cohort.finish(|_| Ok(())).unwrap();
+        assert!(Cohort::new(output, &native()).is_err());
     }
 
     #[test]
     fn evidence_rejects_output_outside_data() {
         let root = tempfile::tempdir().unwrap();
-        assert!(Cohort::new(root.path().join("unretained"), &[Backend::Native]).is_err());
+        assert!(Cohort::new(root.path().join("unretained"), &native()).is_err());
     }
     #[test]
     fn evidence_rejects_data_symlink_escape_before_creating_cohort() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("outside")).unwrap();
         std::os::unix::fs::symlink(root.path().join("outside"), root.path().join(".data")).unwrap();
-        assert!(Cohort::new(root.path().join(".data/new"), &[Backend::Native]).is_err());
+        assert!(Cohort::new(root.path().join(".data/new"), &native()).is_err());
         assert!(!root.path().join("outside/new").exists());
     }
 }

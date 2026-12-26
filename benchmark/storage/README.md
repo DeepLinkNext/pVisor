@@ -19,6 +19,14 @@ fixtures use the default `storage-tls` feature; static guest workers use
 | `storage/lazy_remote.json` | Paired cold then warm supply for both products | `pvisor-cold.requests`, `docker-cold.ready_ns` |
 | `storage/image_format.json` | New-process storage-reader pair | `candidate.open_ns`, `baseline.scan_ns` |
 
+`runtime/native-container` and `capacity/native-container` select the same
+`native_runtime` registration; `runtime/lazy-container` and `capacity/lazy-container`
+select `lazy_runtime`. For either pair, `runtime` requires `ready_ns` or `exit_ns`;
+`capacity` requires `empty`, `one`, `four`, `one_increment` or `four_increment`.
+`--list` shows the rule without opening a configuration. At execution, an
+incompatible metric fails before evidence creation or product preparation.
+The original `storage/…` names still select the protocol from the metric alone.
+
 ## Engineering read-path and metadata A/B
 
 [LAZY_READ_PATH_REPORT.md](LAZY_READ_PATH_REPORT.md) records the 2026-11-25/26

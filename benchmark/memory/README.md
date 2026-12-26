@@ -101,10 +101,12 @@ cgroup, DAX/PTE or whole-VM accounting coverage.
 
 ## Retained evidence readers
 
-`plot_pool.py` and `analyze_pool.py` read saved curves through `pool_evidence.py`,
-`scanner_evidence.py` and `tree_evidence.py`. Those modules contain no sampling,
+[plot_pool.py](../history/memory/plot_pool.py) and
+[analyze_pool.py](../history/memory/analyze_pool.py) read saved curves through
+`pool_evidence.py`, `scanner_evidence.py` and `tree_evidence.py` in
+[history/memory](../history/README.md#memory). Those modules contain no sampling,
 process launch or preparation loops. Exact schema names describe saved records,
-not selectable engines. `library_protocol.py`, `library_evidence.py` and
-`docker_support.py` retain the independent page-identity, container ownership and
+not selectable engines. `library_evidence.py` and `docker_evidence.py`
+retain the independent page-identity, container ownership and
 userspace verification used by these readers; they are not called by Criterion.
 New input preparation is `pvisor-memory-prepare`, not a Python coordinator.
