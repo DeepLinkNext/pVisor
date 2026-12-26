@@ -90,7 +90,7 @@ if(args[0]==="status"&&args.includes("--review")){
   writeFileSync(countFile,String(count));
   console.log(JSON.stringify({schema_version:1,operation:"apply",mode:"preview",status:"ready",
    source:{stage},scope:{kind:"project",target:process.cwd()},
-   selected:[{path:args[args.indexOf("--path")+1],kind:"modified",size_bytes:14}],required:[],
+   selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
    plan:config.plan_change?String(count):"stable-plan"}));
  }else{
@@ -350,6 +350,21 @@ test("apply preview binds scoped diff to a stable native plan and refuses races 
   const broken = await f.backend.operate("preview", input);
   assert.equal(broken.approval_ready, false);
   assert.match(broken.summary, /text preview failed/);
+});
+
+test("preview, diff and apply pass leading hyphens as literal path values", async (t) => {
+  const f = await fixture(t);
+  const run = await f.backend.run({ argv: ["true"] });
+  const input = { selector: run.selector, paths: ["-draft.txt", "a b"] };
+  const preview = await f.backend.operate("preview", input);
+  assert.equal(preview.approval_ready, true);
+  assert.match(preview.summary, /MODIFY "-draft.txt"/);
+  await f.backend.operate("apply", input);
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
+  assert.equal(calls.length, 4);
+  for (const { args } of calls) {
+    assert.deepEqual(args.slice(-2), ["--path=-draft.txt", "--path=a b"]);
+  }
 });
 
 test("output cannot select foreign tasks, record files, or relative paths", async (t) => {

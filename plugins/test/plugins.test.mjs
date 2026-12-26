@@ -93,7 +93,7 @@ test("failure retains exact task identity and never retries or accepts", async (
   assert.deepEqual(calls[1].args, ["status", result.stage, "--json"]);
   assert.deepEqual(calls[2].args, ["review", result.stage, "--json"]);
   assert.deepEqual(calls[3].args, ["status", result.stage, "--json"]);
-  assert.deepEqual(calls[4].args, ["apply", result.stage, "--json", "--dry-run", "--path", "file with spaces", "--path", "src"]);
+  assert.deepEqual(calls[4].args, ["apply", result.stage, "--json", "--dry-run", "--path=file with spaces", "--path=src"]);
 });
 
 test("reject config overrides, invalid argv, deadlines and selectors before execution", async (t) => {

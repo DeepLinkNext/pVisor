@@ -365,7 +365,6 @@ fn command(
         selection.includes.push("/".into());
     }
     let scope_selection = CompiledApplySelection::compile(&selection)?;
-    let mapped = map_selection(&selection, &scope_selection, &changes, prefix)?;
     response.plan = Some(plan_token(
         &record,
         &overlay,
@@ -414,10 +413,9 @@ fn command(
         .into();
         return Ok(());
     }
-    let compiled = CompiledApplySelection::compile(&mapped)?;
-    let has_matches = changes.iter().any(|change| {
+    let has_matches = response.candidates.iter().any(|change| {
         let path = change.relative_path();
-        in_scope(&path, prefix) && compiled.requested(&path) && !compiled.excluded(&path)
+        scope_selection.requested(&path) && !scope_selection.excluded(&path)
     });
     if !has_matches {
         // Core treats an empty match as an error. Here it is a confirmed empty
@@ -437,6 +435,7 @@ fn command(
         .into();
         return Ok(());
     }
+    let mapped = map_selection(&selection, &scope_selection, prefix)?;
     let preview = if let Some(boundary) = &boundary {
         core::preview_overlay_apply_scoped(&overlay, &lowers, &mapped, boundary)?
     } else {
@@ -668,8 +667,7 @@ fn validate_selection(request: &ApplyCommandRequest) -> anyhow::Result<()> {
     }
     Ok(())
 }
-// Same GlobBuilder options and ancestor-exclusion semantics as the core's private
-// CompiledApplySelection. Match relative to the scope before mapping to root paths.
+// Keep picker matching consistent with OverlayCore's ancestor exclusions.
 struct CompiledApplySelection {
     paths: Vec<PathBuf>,
     includes: globset::GlobSet,
@@ -716,40 +714,37 @@ impl CompiledApplySelection {
 fn map_selection(
     selection: &ApplySelection,
     compiled: &CompiledApplySelection,
-    changes: &[ChangeEntry],
     prefix: Option<&Path>,
 ) -> anyhow::Result<ApplySelection> {
     let Some(prefix) = prefix else {
         return Ok(selection.clone());
     };
-    let mut paths = vec![];
-    let mut excludes = vec![];
-    for change in changes {
-        let path = change.relative_path();
-        if !in_scope(&path, Some(prefix)) {
-            continue;
-        }
-        let relative = path.strip_prefix(prefix)?;
-        if compiled.excluded(relative) {
-            // Literal escaped full path prevents dependency closure from reviving
-            // excluded hardlinks, ancestors or opaque-directory descendants.
-            let text = path.to_str().context(
-                "excluded non-UTF8 path cannot be represented safely in core glob selection",
-            )?;
-            excludes.push(globset::escape(text));
-        } else if compiled.requested(relative) {
-            paths.push(path);
-        }
-    }
-    // Empty core selection means all: use an impossible positive include instead.
-    let includes = if paths.is_empty() {
-        vec!["/".into()]
+    // A path selects its descendants; a glob matching a directory does not.
+    let paths = if compiled.positive {
+        compiled
+            .paths
+            .iter()
+            .map(|path| prefix.join(path))
+            .collect()
     } else {
-        vec![]
+        vec![prefix.to_path_buf()]
     };
+    if selection.includes.is_empty() && selection.excludes.is_empty() {
+        return Ok(ApplySelection {
+            paths,
+            ..Default::default()
+        });
+    }
+    let text = prefix.to_str().context("project prefix is not UTF-8")?;
+    let literal = globset::escape(text).replace('\\', "\\\\");
+    let scoped = |pattern: &String| format!("{literal}/{pattern}");
+    let mut excludes: Vec<_> = selection.excludes.iter().map(scoped).collect();
+    if compiled.excludes.is_match("") {
+        excludes.push(literal.clone());
+    }
     Ok(ApplySelection {
         paths,
-        includes,
+        includes: selection.includes.iter().map(scoped).collect(),
         excludes,
     })
 }
@@ -869,6 +864,64 @@ mod selection_contract_tests {
 
     use super::*;
 
+    #[rstest::rstest]
+    #[case::directory_glob(vec![], vec!["out"], vec!["out"])]
+    #[case::wildcard(vec![], vec!["*"], vec!["out", "other"])]
+    #[case::recursive_path(vec!["out"], vec![], vec!["out", "out/note"])]
+    #[case::mixed(vec!["other"], vec!["out"], vec!["out", "other", "other/note"])]
+    fn project_mapping_preserves_scope_relative_selection(
+        #[case] paths: Vec<&str>,
+        #[case] includes: Vec<&str>,
+        #[case] expected: Vec<&str>,
+    ) {
+        let prefix = Path::new(r"work/[app]*\test");
+        let selection = ApplySelection {
+            paths: paths.into_iter().map(PathBuf::from).collect(),
+            includes: includes.into_iter().map(String::from).collect(),
+            excludes: vec!["**/private".into()],
+        };
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let stage = root.path().join("stage");
+        let upper = stage.join("upper");
+        std::fs::create_dir_all(target.join(prefix)).unwrap();
+        for name in ["out/note", "out/private", "other/note"] {
+            let path = upper.join(prefix).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"candidate").unwrap();
+        }
+        let record = core::OverlayRecord {
+            id: "selection".into(),
+            generation: 0,
+            target: target.clone(),
+            baseline_lower: None,
+            upper: core::OverlayUpper {
+                upper_dir: upper,
+                work_dir: stage.join("work"),
+            },
+            merged_dir: stage.join("merged"),
+            stage_dir: stage,
+            excluded_paths: vec![],
+            access_policy: Default::default(),
+            auto_apply: false,
+            auto_discard: false,
+            protect_target: false,
+            state: OverlayState::Staged,
+        };
+        let compiled = CompiledApplySelection::compile(&selection).unwrap();
+        let mapped = map_selection(&selection, &compiled, Some(prefix)).unwrap();
+        let plan = core::plan_overlay_apply(&record, &[target], &mapped).unwrap();
+        let selected = plan
+            .selected
+            .iter()
+            .map(ChangeEntry::relative_path)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            selected,
+            expected.iter().map(|name| prefix.join(name)).collect()
+        );
+    }
+
     #[test]
     fn picker_and_rootstage_mapping_share_scope_relative_ancestor_exclusions() {
         let selection = ApplySelection {
@@ -889,7 +942,7 @@ mod selection_contract_tests {
         })
         .collect();
         let prefix = Some(Path::new("project"));
-        let mapped = map_selection(&selection, &compiled, &changes, prefix).unwrap();
+        let mapped = map_selection(&selection, &compiled, prefix).unwrap();
         let mapped = CompiledApplySelection::compile(&mapped).unwrap();
         let mut excluded = vec![];
         for change in &changes {

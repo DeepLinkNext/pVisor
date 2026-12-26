@@ -354,8 +354,10 @@ must be scope-relative without absolute paths or `..`. Execution needs `all` or 
 positive path/include; `all` permits exclusions but not paths/includes. Empty and
 exclude-only selections are permitted for picker preview, not implicit interactive
 execution. Without `all` or positive paths/includes, preview only inventories
-candidates: it never interprets an empty selection as an all-changes plan. Glob matching uses scope-relative coordinates before mapping to exact
-root-overlay paths, retaining exclusions through dependency closure. Hardlink or
+candidates: it never interprets an empty selection as an all-changes plan.
+Project selection maps paths and globs separately into root-overlay coordinates.
+An included directory does not implicitly select descendants; an explicit path
+does. Exclusions remain in force through dependency closure. Hardlink or
 other dependencies cannot enlarge project authority or revive excluded paths.
 
 Apply sources are Session IDs, stage directories or registered workspaces (including
