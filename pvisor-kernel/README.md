@@ -1206,7 +1206,7 @@ A read DMA timeout still stalls the generation. SIGKILL interrupts the
 wait without freeing queue-owned buffers. An outstanding release hint blocks
 further hints until its reply arrives, without revoking a committed prefix. Unpublished WAL is not crash-recoverable.
 
-WAL ABI 10 adds regular-file user attributes (opcode 22) and accepts
+WAL ABI 10 supports regular-file user attributes (opcode 22) and
 no-follow timestamp updates on symbolic links. The host and guest must
 use the same ABI. Names in `user.pvisor.*`, `user.overlay.*`,
 `user.fuseoverlayfs.*` and `user.containers.override_stat` are reserved.
@@ -1215,13 +1215,13 @@ return `E2BIG`. The journal records changes to writable regular objects.
 Removing the last link leaves open handles with private attributes until
 the inode is released. Directory overlay markers keep their existing limits.
 
-WAL ABI 9 added named pipes to the root upper. The guest owns the pipe and
+For named pipes in the root upper, the guest owns the pipe and
 its data; only the FIFO inode and permissions are journaled. Modes are limited
 to `0777` and hard links to FIFOs are unsupported. Run
 `mise run linux-compat -- check --staged --filter vfs/fifo` to check fork, token exchange, rename,
 unlink and reuse of a path while the old descriptor remains open.
 
-WAL ABI 8 added pathname Unix sockets to the root upper. The guest owns the
+For pathname Unix sockets in the root upper, the guest owns the
 endpoint; only the socket inode and guest metadata are published. Unlinking
 the path permits a new bind without disconnecting existing peers. To check
 this, build `tests/socket_path.rs` like `tests/guest.rs` and run the static
@@ -1229,12 +1229,12 @@ probe under a 30-second deadline in a fresh image with writable `/tmp` and
 `/app`. Set `PVISOR_GUEST_KERNEL=rust-native` and `PVISOR_REQUIRE_ROOT_WAL=1`
 on the host. Expect `SOCKET_PATH_OK` and exit zero.
 
-As in ABI 7, the window reserves bytes 16 through 47 for a private restore seed
-and moves the root mask length to byte 48. On x86-64 WAL fork boots,
+The window reserves bytes 16 through 47 for a private restore seed.
+The root mask length starts at byte 48. On x86-64 WAL fork boots,
 the first random request after restore consumes and clears this seed
 under the kernel generator lock. It mixes the seed with prior generator
 output before serving the request. This does not alter userspace state
-inherited in RAM. The block release hints from ABI 6 remain available. The VMM supplies the launch epoch on WAL boots.
+inherited in RAM. The VMM supplies the launch epoch on WAL boots.
 Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
