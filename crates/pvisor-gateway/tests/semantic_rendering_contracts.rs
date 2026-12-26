@@ -214,6 +214,53 @@ fn streamed_chat_usage_keeps_the_shared_usage_wire_shape() {
     );
 }
 
+#[rstest::rstest]
+#[case::stop(&["STOP"], "completed")]
+#[case::limited(&["MAX_TOKENS"], "incomplete")]
+#[case::safety(&["SAFETY"], "failed")]
+#[case::recitation(&["RECITATION"], "failed")]
+#[case::blocked(&["BLOCKLIST"], "failed")]
+#[case::prohibited(&["PROHIBITED_CONTENT"], "failed")]
+#[case::failure_wins(&["SAFETY", "MAX_TOKENS", "STOP"], "failed")]
+#[case::failure_last(&["MAX_TOKENS", "SAFETY"], "failed")]
+#[case::incomplete_wins(&["MAX_TOKENS", "STOP"], "incomplete")]
+fn gemini_responses_share_one_terminal_status(#[case] reasons: &[&str], #[case] expected: &str) {
+    let candidates: Vec<_> = reasons.iter().enumerate().map(|(index, reason)| json!({
+        "index": index, "content": {"role":"model", "parts":[{"text":"ok"}]}, "finishReason": reason
+    })).collect();
+    let body = json!({"responseId":"test","candidates":candidates});
+    let bridge = ProtocolBridge::ResponsesToGemini;
+    let protocol = ProtocolKind::Responses;
+    let response =
+        translate_response_for_bridge(bridge, &Bytes::from(body.to_string()), protocol, "test")
+            .unwrap();
+    let response: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response["status"], expected);
+
+    let mut stream = StreamTranslator::new(bridge, protocol, "test").unwrap();
+    let mut wire = Vec::new();
+    for chunk in format!("data: {body}\n\n").as_bytes().chunks(5) {
+        wire.extend_from_slice(&stream.push_chunk(chunk).unwrap());
+    }
+    wire.extend_from_slice(&stream.finish_stream().unwrap());
+    assert!(stream.finish_stream().unwrap().is_empty());
+    let terminals: Vec<Value> = std::str::from_utf8(&wire)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+        .filter(|value| {
+            matches!(
+                value["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        })
+        .collect();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["type"], format!("response.{expected}"));
+    assert_eq!(terminals[0]["response"]["status"], expected);
+}
+
 proptest! {
     #[test]
     fn generated_gemini_tool_results_keep_call_order_and_text_boundaries(

@@ -74,6 +74,8 @@ of other panic sources; tests retain assertion-oriented unwrapping.
 and translation entry points without HTTP services or model calls. It checks
 cached-content fields, merged message boundaries, ordered tool results, complete
 usage and the shared SSE usage encoding with fixed and generated inputs.
+Responses JSON and SSE use the same terminal status across candidates:
+filtering or failure takes precedence over truncation, then normal completion.
 
 Messages streaming usage is an instance-owned JSON map. Updates retain omitted
 fields, replace supplied fields (including zero), and replace nested objects

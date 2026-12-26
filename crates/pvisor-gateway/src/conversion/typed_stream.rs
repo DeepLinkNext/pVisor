@@ -860,6 +860,7 @@ struct StreamRenderer {
     finished: bool,
     usage: LlmUsage,
     finish_reason: Option<String>,
+    responses_status: super::semantic::ResponsesStatus,
     blocks: HashMap<String, usize>,
     tool_names: HashMap<String, String>,
     tool_arguments: HashMap<String, String>,
@@ -882,6 +883,7 @@ impl StreamRenderer {
             finished: false,
             usage: LlmUsage::default(),
             finish_reason: None,
+            responses_status: Default::default(),
             blocks: HashMap::new(),
             tool_names: HashMap::new(),
             tool_arguments: HashMap::new(),
@@ -1146,7 +1148,9 @@ impl StreamRenderer {
             }
             LlmStreamEvent::ReasoningDelta { .. } => {}
             LlmStreamEvent::Usage { usage } => self.usage = usage.clone(),
-            LlmStreamEvent::Finish { reason, .. } => self.finish_reason = reason.clone(),
+            LlmStreamEvent::Finish { reason, .. } => {
+                self.responses_status.observe(reason.as_deref())
+            }
             _ => {}
         }
         Ok(())
@@ -1220,11 +1224,7 @@ impl StreamRenderer {
             .into_iter()
             .map(|(_, item)| item)
             .collect::<Vec<_>>();
-        let status = match self.finish_reason.as_deref() {
-            Some("length" | "max_tokens" | "MAX_TOKENS" | "incomplete") => "incomplete",
-            Some("failed" | "content_filter") => "failed",
-            _ => "completed",
-        };
+        let status = self.responses_status.as_str();
         let usage = self.usage.clone();
         let event_type = format!("response.{status}");
         self.emit_response_event(&event_type, json!({"type":event_type,"response":{"id":self.id,"object":"response","status":status,"model":self.model,"output":completed_output,"usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,"total_tokens":usage.total_tokens}}}), output)
