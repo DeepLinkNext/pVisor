@@ -242,5 +242,5 @@ guest 网络旁路。
 | VM 的 `proxy` 模式被拒绝 | 使用 `auto` 选择 smoltcp，或使用 `off` 让 guest 离线 |
 
 可以运行
-[`examples/pvisor/03-network-isolation`](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/03-network-isolation)
-离线复现 allowlist、deny-all 和 direct-socket bypass。
+[`examples/pvisor/03-network-isolation`](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/03-network-isolation)
+对比选择性允许、拒绝规则和直连同一本地服务的结果。这个示例验证的是协作式代理，而不是 `--overlaynet-deny-all`。

@@ -2,6 +2,10 @@ name: Linux compatibility
 
 on:
   workflow_call:
+    inputs:
+      shared_inputs:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -36,12 +40,24 @@ jobs:
           mise exec -- rustup target add x86_64-unknown-linux-musl
       - name: Check inventory, selectors and result validation
         run: mise run test -- pvisor-linux-compat
+      - uses: actions/download-artifact@v4
+        if: inputs.shared_inputs
+        with:
+          pattern: linux-input-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/guest
       - name: Compare the same static binary on all three kernels
         env:
           PVISOR_REFERENCE_KERNEL: ${{ runner.temp }}/linux.bzImage
+          SHARED: ${{ inputs.shared_inputs }}
         run: |
-          native="$(mise run kernel -- build --prepare-toolchain)"
-          firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+          if [[ "$SHARED" == true ]]; then
+            native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
+            firmware="$(realpath "$RUNNER_TEMP"/guest/fw/*/libkrunfw.so.*)"
+          else
+            native="$(mise run kernel -- build --prepare-toolchain)"
+            firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+          fi
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" PVISOR_CASE_VM_FIRMWARE_PATH="$firmware"
           status=0
           for cpus in 1 2 4; do

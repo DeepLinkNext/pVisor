@@ -71,7 +71,7 @@ class FeatureMatrixTests(unittest.TestCase):
             DISCOVER(self.root)
 
     def test_ci_keeps_case_roots_in_the_host_private_tmp_namespace(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / ".github/workflows/ci-product.yml").read_text()
         self.assertIn("PVISOR_CASE_ARTIFACTS: /tmp/pvisor-feature-", workflow)
         self.assertNotIn("PVISOR_CASE_ARTIFACTS: ${{ runner.temp }}", workflow)
         self.assertIn('--output "$RUNNER_TEMP/feature-evidence/report.json"', workflow)

@@ -1,23 +1,10 @@
 name: WAL repository first scan
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/wal-cold-scan.yml"
-      - "benchmark/REGISTRY.md"
-      - "benchmark/criterion/Cargo.toml"
-      - "benchmark/filesystem/README.md"
-      - "benchmark/filesystem/wal_scan_*"
-      - "benchmark/filesystem/wal_scan_launch.py"
-      - "benchmark/filesystem/wal_zlib_build_*"
-      - "benchmark/filesystem/wal_scan_driver.rs"
-      - "crates/pvisor/src/docker*/**"
-      - "crates/pvisor/src/docker.rs"
-      - "crates/pvisor/src/image/**"
-      - "crates/pvisor-vm/**"
-      - "crates/pvisor-overlayfs/**"
-      - "crates/pvisor-overlay-core/**"
-      - "pvisor-kernel/kernel/core/src/fs/**"
-      - "pvisor-kernel/kernel/core/src/vm/page_cache/**"
+  workflow_call:
+    inputs:
+      shared_kernel:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -32,8 +19,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/setup-build-env
         with:
           static-musl: "true"
@@ -41,9 +26,20 @@ jobs:
         with:
           workspaces: benchmark/criterion -> ../../target
           shared-key: wal-scan
+      - uses: actions/download-artifact@v4
+        if: inputs.shared_kernel
+        with:
+          name: linux-input-kernel
+          path: ${{ runner.temp }}/guest
       - name: Build the candidate and static guest
+        env:
+          SHARED: ${{ inputs.shared_kernel }}
         run: |
-          native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
+          if [[ "$SHARED" == true ]]; then
+            native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
+          else
+            native="$(mise run kernel -- build --prepare-toolchain)"
+          fi
           rustup target add x86_64-unknown-linux-musl
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
           cargo build --locked --release \

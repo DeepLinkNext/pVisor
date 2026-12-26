@@ -150,6 +150,11 @@ echo 'PASS: nightly wheel selection, checksum rejection before pip, CLI inventor
 [test-scripts]
 description = "Conventional script regressions. Loaded by mise.toml."
 hide = true
+depends = ["test-script-contracts", "test-spec-fixtures"]
+
+[test-script-contracts]
+description = "Task and installer regressions independent of Scrut"
+hide = true
 run = '''
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -157,7 +162,6 @@ if [[ $# -gt 0 ]]; then echo "too many arguments for test-scripts" >&2; exit 2; 
 mise run test-task-routing --
 mise run test-feature-matrix --
 mise run test-vocabulary --
-mise run test-spec-fixtures --
 mise run test-nightly-installer --
 mise run test-nightly-version --
 mise run test-fw-make --

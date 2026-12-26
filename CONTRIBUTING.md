@@ -108,28 +108,47 @@ unchanged. Details: [testing](https://deeplinknext.github.io/pVisor/community/te
 - Update the documentation that owns the behavior you changed, and keep
   `docs/README.md` conventions (one canonical page per subject).
 
-For pull requests and pushes to `main`, `develop`, and `next`, the
-[benchmark workflow](.github/workflows/pvisor-benchmark.yml) selects checks
-before requesting runners. The baseline and candidate builds run in parallel
-with the selected [macOS jobs](.github/workflows/macos.yml). Core runs Rust
-contracts, Scrut and both Node plugin suites;
-Runtime shares one signed product build across VM, CLI, Docker, Compose and
-Gateway tests. The VM benchmark gates run before the process report and the
-remaining product tests, even when a benchmark reports a regression. The final `CI`
-check requires both the performance and correctness phases. The standalone
-[`CI` workflow](.github/workflows/ci.yml) remains callable for releases and
-available for manual correctness-only runs.
+### CI execution plan
 
-On PRs, [CI scope](scripts/ci/ci_scope.py) evaluates the whole change against
-the base, then looks for passing Benchmark, macOS Core and macOS Runtime
-results independently on earlier commits of the same PR and base SHA.
-For example, documentation-only changes need none of these groups, while a
-CLI integration test change needs Runtime, not a fresh performance comparison.
-Product sources (including inline tests), build inputs and unfamiliar paths
-default to full coverage. A failed or incomplete group must run again. The
-job summary links to reused results. A full PR re-run checks previous attempts
-first; prefer **Re-run failed jobs** to leave unrelated Linux and Windows jobs
-untouched too. Pushes and manual `workflow_dispatch` runs use full coverage.
+The [PR and push entry point](.github/workflows/pvisor-benchmark.yml) keeps
+its workflow identity for existing reports and retries. On `main`, `develop`
+and `next`, [CI scope](scripts/ci/ci_scope.py) examines the entire PR merge
+diff or the push's before/after trees. Renames count as removal and addition.
+Preview a committed diff locally (without GitHub history or artifact lookup):
+
+```sh
+mise run ci-plan -- --base "$(git merge-base origin/main HEAD)"
+mise run ci-plan                 # full inventory
+mise run ci-fast                 # task, workflow, format and Python lint
+mise run ci-clippy               # workspace Clippy and strict API docs
+```
+
+1. Documentation PRs build the site without a product build or Pages credentials.
+   Only the separate [documentation workflow](.github/workflows/docs.yml) deploys.
+2. [Preflight](.github/workflows/ci-preflight.yml) runs cheap checks before
+   selected Rust, Python, Node and Scrut fixture jobs. For source-only workspace
+   changes Clippy follows Cargo's reverse dependencies, including optional, target
+   and test edges. Runtime contracts also cover non-Cargo consumers.
+3. After preflight, [product checks](.github/workflows/ci-product.yml),
+   [macOS](.github/workflows/macos.yml) and performance checks run independently.
+   The Linux smoke build supplies frozen binaries, firmware and a kernel bundle.
+   Changes confined to `tests/spec/<feature>/S-*.md` select those features;
+   changing shared inputs or removing an owner widens discovery.
+4. Each gate checks required successes and expected skips. The final `CI` check
+   also compares the forwarded plan to the original. A missing prerequisite,
+   cancellation or unexpected skip cannot satisfy a selected check.
+
+Unknown inputs and unavailable dependency information retain broad coverage.
+PRs can reuse complete Benchmark, macOS Core, macOS Runtime and Windows
+results independently for an unchanged group on the same PR and base.
+The summary links the evidence. A failed or incomplete group must run again.
+Benchmark builds can restore the exact baseline from a successful `main`
+push; both revisions are still measured on the same runner per suite.
+Prefer **Re-run failed jobs** for targeted retries.
+
+[Manual correctness](.github/workflows/ci.yml), nightly and release verification
+use full preflight and product plans without PR history. Manually dispatch the
+PR entry point to include performance comparisons.
 
 For PRs, [allocation retries](.github/workflows/retry-macos.yml) require a
 cancelled macOS job with no runner or steps and a GitHub hosted-runner

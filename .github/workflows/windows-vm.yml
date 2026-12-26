@@ -152,8 +152,6 @@ jobs:
   whp:
     name: WHP / ${{ matrix.suite }}
     # Disposable hosted runner: PR code never executes on a persistent machine.
-    # Keep this independent of contract-test failures; missing artifacts fail too.
-    if: ${{ !cancelled() && needs.firmware.result == 'success' }}
     needs: [native, firmware]
     runs-on: windows-2025
     timeout-minutes: 20

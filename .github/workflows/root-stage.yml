@@ -1,19 +1,10 @@
 name: RNGK root stage
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/root-stage.yml"
-      - "crates/pvisor/**"
-      - "apps/cli/**"
-      - "crates/pvisor-vm/**"
-      - "crates/pvisor-guest/**"
-      - "pvisor-kernel/**"
-      - "tests/hardware/root_stage.py"
-      - "tests/hardware/root_wal_barrier.c"
-      - "tests/hardware/root_wal_fork.py"
-      - "tests/root_wal_fork_guest.rs"
-      - "tests/root_stage_guest.rs"
-      - "tests/root_wal_chaos_guest.rs"
+  workflow_call:
+    inputs:
+      shared_kernel:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -30,20 +21,29 @@ jobs:
       PVISOR_GUEST_KERNEL: rust-native
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/setup-build-env
         with:
           static-musl: "true"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: root-stage-kvm
+      - uses: actions/download-artifact@v4
+        if: inputs.shared_kernel
+        with:
+          name: linux-input-kernel
+          path: ${{ runner.temp }}/guest
       - name: Prepare KVM and build product entry points
+        env:
+          SHARED: ${{ inputs.shared_kernel }}
         run: |
           test "$(uname -sm)" = "Linux x86_64"
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
-          native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --prepare-toolchain)"
+          if [[ "$SHARED" == true ]]; then
+            native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
+          else
+            native="$(mise run kernel -- build --prepare-toolchain)"
+          fi
           rustup target add x86_64-unknown-linux-musl
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_stage_guest.rs -o "$RUNNER_TEMP/probe"
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
