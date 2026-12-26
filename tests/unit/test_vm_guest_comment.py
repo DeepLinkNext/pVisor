@@ -375,12 +375,12 @@ class VmGuestCommentTests(unittest.TestCase):
 
     @patch.object(reporter, "gh")
     def test_skipped_benchmark_on_fork_does_not_replace_previous_tables(self, gh):
-        self.run["display_title"] = "PR #7 / base abc"
-        gh.side_effect = [json.dumps(self.pull)] + [
-            '{"artifacts":[]}',
-            '{"jobs":[{"name":"VM guest regression gate","conclusion":"skipped"}]}',
-        ] * 3
-        self.assertEqual(reporter.prepare(self.event, {}), {"pr": "7"})
+        self.run["event"] = "pull_request"
+        gh.side_effect = [
+            json.dumps(self.pull),
+            '{"jobs":[{"name":"Build benchmark / main","conclusion":"skipped"}]}',
+        ]
+        self.assertEqual(reporter.prepare(self.event, {}), {})
 
     @patch.object(reporter, "gh")
     def test_rerunning_other_jobs_preserves_original_table(self, gh):

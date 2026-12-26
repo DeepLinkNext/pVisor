@@ -42,8 +42,8 @@ class ScopeTests(unittest.TestCase):
         self.run = {
             "id": 8,
             "head_sha": "old",
-            "display_title": "PR #303 / base base",
             "head_repository": {"id": 42},
+            "referenced_workflows": [{"ref": "refs/pull/303/merge", "sha": "merge"}],
             "html_url": "previous",
         }
         self.jobs = [
@@ -51,13 +51,25 @@ class ScopeTests(unittest.TestCase):
             for names in ci_scope.JOBS.values()
             for name in names
         ]
+        self.jobs.append(
+            {
+                "name": "Repository cleanliness",
+                "conclusion": "success",
+                "steps": [{"name": "Select checks / base base", "conclusion": "success"}],
+            }
+        )
         self.changes = self.enterContext(patch.object(ci_scope, "changes"))
+        self.enterContext(
+            patch.object(ci_scope.subprocess, "check_output", return_value="merged\n")
+        )
+        self.commit = {"parents": [{"sha": "merged"}, {"sha": "old"}]}
         self.changes.side_effect = [set(ci_scope.JOBS), set()]
         self.ancestor = self.enterContext(patch.object(ci_scope.subprocess, "run"))
         self.ancestor.return_value.returncode = 0
         self.api = self.enterContext(patch.object(ci_scope, "api"))
         self.api.side_effect = [
             {"workflow_runs": [self.run]},
+            self.commit,
             {"jobs": self.jobs, "total_count": len(self.jobs)},
         ]
 
@@ -68,6 +80,10 @@ class ScopeTests(unittest.TestCase):
 
     @patch.dict("os.environ", GITHUB_SERVER_URL="https://github.com")
     def test_full_rerun_keeps_completed_groups_and_retries_unassigned_runtime(self):
+        self.api.side_effect = [
+            {"workflow_runs": [self.run]},
+            {"jobs": self.jobs, "total_count": len(self.jobs)},
+        ]
         for job in self.jobs:
             if job["name"] in ci_scope.JOBS["runtime"]:
                 job["conclusion"] = "cancelled"
@@ -80,6 +96,7 @@ class ScopeTests(unittest.TestCase):
         self.jobs.pop(0)
         self.api.side_effect = [
             {"workflow_runs": [self.run]},
+            self.commit,
             {"jobs": self.jobs, "total_count": len(self.jobs)},
         ]
         reused, _ = ci_scope.plan(self.event, 9)
@@ -102,18 +119,25 @@ class ScopeTests(unittest.TestCase):
         self.jobs[0]["conclusion"] = "failure"
         self.api.side_effect = [
             {"workflow_runs": [self.run, dict(self.run, id=7)]},
+            self.commit,
             {"jobs": self.jobs, "total_count": len(self.jobs)},
         ]
         reused, _ = ci_scope.plan(self.event, 9)
         self.assertNotIn("benchmark", reused)
-        self.assertEqual(self.api.call_count, 2)
+        self.assertEqual(self.api.call_count, 3)
 
-    def test_new_baseline_or_fork_never_supplies_results(self):
+    def test_same_reported_baseline_but_changed_merge_parent_requires_fresh_run(self):
+        self.commit["parents"][0]["sha"] = "other"
+        self.assertEqual(ci_scope.plan(self.event, 9)[0], {})
+
+    def test_changed_benchmark_baseline_requires_fresh_run(self):
+        self.jobs[-1]["steps"][0]["name"] = "Select checks / base other"
+        self.assertEqual(ci_scope.plan(self.event, 9)[0], {})
+
+    def test_another_fork_or_current_run_never_supplies_results(self):
         self.api.side_effect = [
             {
                 "workflow_runs": [
-                    dict(self.run, display_title="PR #303 / base changed"),
-                    dict(self.run, display_title="PR #302 / base base"),
                     dict(self.run, head_repository={"id": 99}),
                     dict(self.run, id=9),
                 ]

@@ -1,6 +1,4 @@
 name: pVisor Benchmark
-run-name: >-
-  ${{ github.event_name == 'pull_request' && format('PR #{0} / base {1}', github.event.pull_request.number, github.event.pull_request.base.sha) || github.ref_name }}
 
 on:
   push:
@@ -34,7 +32,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select benchmark and macOS checks
+      - name: Select checks / base ${{ github.event.pull_request.base.sha || github.sha }}
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}

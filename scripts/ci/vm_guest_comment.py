@@ -208,7 +208,7 @@ def comparison(repo, run, kind):
         "artifacts"
     ]
     if not artifacts:
-        if run["run_attempt"] > 1 or run.get("display_title", "").startswith("PR #"):
+        if run["run_attempt"] > 1:
             jobs = json.loads(
                 gh(
                     f"{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
@@ -247,6 +247,13 @@ def prepare(event, env):
     if "workflow_run" in event:
         run = event["workflow_run"]
         pr = pull_number(repo, run)
+        if pr and run.get("event") == "pull_request":
+            jobs = json.loads(gh(f"{repo}/actions/runs/{run['id']}/jobs?per_page=100"))["jobs"]
+            if not any(
+                job["name"].startswith("Build benchmark / ") and job["conclusion"] != "skipped"
+                for job in jobs
+            ):
+                return {}
     else:
         pull = event["pull_request"]
         if pull["head"]["repo"]["id"] != event["repository"]["id"]:

@@ -32,6 +32,7 @@ def affected(path):
         ".github/workflows/docs.yml",
         ".github/workflows/retry-macos.yml",
         "scripts/ci/retry_macos.py",
+        "scripts/ci/ci_scope.py",
     }:
         return set()
     if path.startswith(("benchmark/", "scripts/ci/vm_guest_")) or path in {
@@ -74,22 +75,31 @@ def api(path):
 def plan(event, current_id, attempt=1):
     pr = event["pull_request"]
     base, head = pr["base"]["sha"], pr["head"]["sha"]
-    # Checkout is the PR merge commit. Ignore unrelated work on the base branch.
-    needed = changes(base, "HEAD")
+    # The benchmark baseline and the base actually merged into the checkout
+    # can differ. Both must match before reusing a previous measurement.
+    merged_base = subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip()
+    needed = changes(merged_base, "HEAD")
     if not needed:
         return {}, needed
     repo = f"repos/{event['repository']['full_name']}/actions"
     query = urlencode({"event": "pull_request", "branch": pr["head"]["ref"], "per_page": 15})
     runs = api(f"{repo}/workflows/pvisor-benchmark.yml/runs?{query}")["workflow_runs"]
-    # GitHub's pull_requests[].base.sha can change after a run. The run title
-    # records the exact baseline selected at dispatch instead.
-    title = f"PR #{pr['number']} / base {base}"
+    # GitHub's pull_requests[].base.sha can change after a run. The planner
+    # step records the exact benchmark baseline selected at dispatch instead.
     reuse = {}
     pending = needed.copy()
 
-    def inspect(path, url):
+    def inspect(path, url, *, same_run=False):
         jobs = api(f"{repo}/{path}/jobs?per_page=100")
         if jobs["total_count"] != len(jobs["jobs"]):
+            pending.clear()
+            return
+        if not same_run and not any(
+            step["name"] == f"Select checks / base {base}" and step["conclusion"] == "success"
+            for job in jobs["jobs"]
+            if job["name"] == "Repository cleanliness"
+            for step in job["steps"]
+        ):
             pending.clear()
             return
         for group in pending.copy():
@@ -111,6 +121,7 @@ def plan(event, current_id, attempt=1):
         inspect(
             path,
             f"{os.environ['GITHUB_SERVER_URL']}/{event['repository']['full_name']}/actions/{path}",
+            same_run=True,
         )
 
     for run in runs:
@@ -118,7 +129,6 @@ def plan(event, current_id, attempt=1):
             break
         if (
             run["id"] >= current_id
-            or run["display_title"] != title
             or run["head_repository"] is None
             or run["head_repository"]["id"] != pr["head"]["repo"]["id"]
         ):
@@ -130,6 +140,16 @@ def plan(event, current_id, attempt=1):
         ancestor.check_returncode()
         pending -= changes(previous, head)
         if not pending:
+            break
+        merges = {
+            ref["sha"]
+            for ref in run.get("referenced_workflows", [])
+            if ref.get("ref") == f"refs/pull/{pr['number']}/merge"
+        }
+        if len(merges) != 1:
+            break
+        commit = api(f"repos/{event['repository']['full_name']}/git/commits/{merges.pop()}")
+        if [parent["sha"] for parent in commit["parents"]] != [merged_base, previous]:
             break
         inspect(f"runs/{run['id']}", run["html_url"])
     return reuse, needed
