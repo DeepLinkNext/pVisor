@@ -351,7 +351,7 @@ mod prepared_tests {
                 tags: vec![],
                 build_args: BTreeMap::new(),
                 target: None,
-                platform: Some("linux/amd64".into()),
+                platform: None,
                 pull: false,
                 no_cache: false,
                 cpus: 1,

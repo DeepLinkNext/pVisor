@@ -101,7 +101,7 @@ pub(crate) struct RunArgs {
     #[arg(long = "feature", value_name = "NAME", value_delimiter = ',')]
     #[serde(default)]
     pub(crate) features: Vec<pvisor::features::Feature>,
-    /// Prepared JSON RunSpec; requires --result-file. Only --stage and --executor host may accompany it.
+    /// Prepared JSON RunSpec for delegated execution; requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
     /// TOML RunConfig layered beneath explicit CLI values; replaces personal Agent defaults.
