@@ -128,6 +128,7 @@ impl StatFileOps {
             0usize,                                             // Reserved
         )?;
 
+        super::super::copy_stats::print(printer)?;
         for cpu in ostd::cpu::all_cpus() {
             if let Some(writes) = ostd::timer::tsc_deadline_writes(cpu) {
                 writeln!(

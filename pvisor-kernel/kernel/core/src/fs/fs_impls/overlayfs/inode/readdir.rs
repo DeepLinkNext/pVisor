@@ -21,12 +21,15 @@ use core::hash::BuildHasher;
 
 use hashbrown::{HashTable, hash_map::DefaultHashBuilder};
 
-use super::{OverlayInode, RealObject, xattr::OverlayXattrType};
+use super::{OverlayInode, xattr::OverlayXattrType};
 use crate::{
     fs::{
         file::InodeType,
         utils::DirentVisitor,
-        vfs::path::{Dentry, is_dot_or_dotdot},
+        vfs::{
+            inode::Metadata,
+            path::{Dentry, is_dot_or_dotdot},
+        },
     },
     prelude::*,
 };
@@ -39,8 +42,6 @@ pub(super) struct ReaddirEntry {
     /// The inode number to publish; `0` means the emit path must resolve it through the overlay.
     overlay_ino: u64,
     is_whiteout: bool,
-    /// Whether the winner's identity comes from a lower layer; gates the marker clear.
-    is_origin_preserved: bool,
 }
 
 impl ReaddirEntry {
@@ -61,7 +62,6 @@ impl ReaddirEntry {
         self.is_whiteout
     }
 
-    /// Creates a candidate from one layer's enumeration answer; the probes fill in both flags.
     fn new(name: &str, type_: InodeType, layer_index: usize, overlay_ino: u64) -> Self {
         Self {
             name: String::from(name),
@@ -69,7 +69,6 @@ impl ReaddirEntry {
             layer_index,
             overlay_ino,
             is_whiteout: false,
-            is_origin_preserved: false,
         }
     }
 }
@@ -101,13 +100,12 @@ impl OverlayInode {
             return Ok(current.clone());
         }
         // The rebuild runs under the transaction lock, where every other reader of the slot runs.
-        let entries = self.build_merged_entries()?;
-        let has_origin_preserved = entries.iter().any(|entry| entry.is_origin_preserved);
+        let (entries, has_origin) = self.build_merged_entries()?;
         let snapshot = Arc::new(ReaddirCache {
             entries: entries.into_boxed_slice(),
         });
         *slot = Some(snapshot.clone());
-        if !has_origin_preserved && let Some(upper_real) = self.upper.get() {
+        if !has_origin && let Some(upper_real) = self.upper.get() {
             // The durable marker mirrors this predicate, so it may go once the predicate is false.
             let namespace = self.fs_arc().policy().xattr_namespace();
             let _ = OverlayXattrType::Impure.remove_from(upper_real.dentry(), namespace);
@@ -124,15 +122,15 @@ impl OverlayInode {
         let entries: &[ReaddirEntry] = match payload {
             Some(snapshot) => snapshot.entries(),
             None => {
-                rebuilt = self.build_merged_entries()?;
+                rebuilt = self.build_merged_entries()?.0;
                 &rebuilt
             }
         };
         Ok(!entries.iter().any(|entry| !entry.is_whiteout))
     }
 
-    /// Merges every layer of this directory into one list of entries, lowest layer first.
-    fn build_merged_entries(&self) -> Result<Vec<ReaddirEntry>> {
+    /// Returns the merged entries and whether the directory must keep its impure marker.
+    fn build_merged_entries(&self) -> Result<(Vec<ReaddirEntry>, bool)> {
         let fs = self.fs_arc();
         let namespace = fs.policy().xattr_namespace();
         // Without pass-through identity every published number may differ from the layer's own.
@@ -161,10 +159,8 @@ impl OverlayInode {
         }
         drop(index);
         self.resolve_entry_whiteouts(&mut entries)?;
-        if dir_is_impure {
-            self.resolve_entry_origins(&mut entries)?;
-        }
-        Ok(entries)
+        let has_origin = dir_is_impure && self.has_preserved_origin(&entries)?;
+        Ok((entries, has_origin))
     }
 
     /// Probes each position's winner for whiteout form, so emit can suppress it in place.
@@ -178,62 +174,54 @@ impl OverlayInode {
                 continue;
             }
             let layer_dir = self.layer_dir(entry.layer_index)?;
-            // A nonempty immutable file cannot be a whiteout. Project its
-            // number without pinning a dentry and inode for every listed name.
-            if stable_lower
-                && entry.layer_index != 0
-                && entry.type_ == InodeType::File
+            let stable_file =
+                stable_lower && entry.layer_index != 0 && entry.type_ == InodeType::File;
+            // A nonempty immutable file cannot be a whiteout.
+            let ino = if stable_file
                 && let Some(metadata) = layer_dir.inode().immutable_child_metadata(&entry.name)?
-                && metadata.type_ == InodeType::File
-                && metadata.size != 0
-                && metadata.nr_hard_links == 1
+                && can_project_file(&metadata)
             {
-                if entry.overlay_ino == 0 {
-                    let id = fs.identity().layer_id(entry.layer_index, metadata.ino);
-                    entry.overlay_ino = fs.identity().project(id, false).ino;
+                metadata.ino
+            } else {
+                let (child, observed) = match layer_dir
+                    .as_dir_dentry_or_err()?
+                    .lookup_child_observed(&entry.name, None)
+                {
+                    Ok(child) => child,
+                    // A name the layer no longer holds is no whiteout; the merge owns that verdict.
+                    Err(err) if err.error() == Errno::ENOENT => continue,
+                    Err(err) => return Err(err),
+                };
+                if entry.layer_index == 0 || !stable_lower {
+                    entry.is_whiteout = fs.is_whiteout(&child)?;
+                    continue;
                 }
-                continue;
-            }
-            let (child, observed) = match layer_dir
-                .as_dir_dentry_or_err()?
-                .lookup_child_observed(&entry.name, None)
-            {
-                Ok(child) => child,
-                // A name the layer no longer holds is no whiteout; the merge owns that verdict.
-                Err(err) if err.error() == Errno::ENOENT => continue,
-                Err(err) => return Err(err),
+                let metadata = match observed {
+                    Some(metadata) => metadata,
+                    None => child.inode().metadata()?,
+                };
+                entry.is_whiteout = fs.is_whiteout_with_metadata(&child, &metadata)?;
+                if !stable_file || !can_project_file(&metadata) {
+                    continue;
+                }
+                child.inode().ino()
             };
-            if entry.layer_index == 0 || !stable_lower {
-                entry.is_whiteout = fs.is_whiteout(&child)?;
-                continue;
-            }
-            let metadata = match observed {
-                Some(metadata) => metadata,
-                None => child.inode().metadata()?,
-            };
-            entry.is_whiteout = fs.is_whiteout_with_metadata(&child, &metadata)?;
-            // A lower-only file projects without an origin lookup or directory allocation.
-            if entry.overlay_ino == 0
-                && entry.type_ == InodeType::File
-                && metadata.type_ == InodeType::File
-                && metadata.size != 0
-                && metadata.nr_hard_links == 1
-            {
-                let real = RealObject::new_lower(entry.layer_index, child);
-                let id = fs.identity().real_id_of(&real);
+            if entry.overlay_ino == 0 {
+                let id = fs.identity().layer_id(entry.layer_index, ino);
                 entry.overlay_ino = fs.identity().project(id, false).ino;
             }
         }
         Ok(())
     }
 
-    /// Probes each winner for an origin record resolving into this mount, feeding the marker clear.
-    fn resolve_entry_origins(&self, entries: &mut [ReaddirEntry]) -> Result<()> {
+    fn has_preserved_origin(&self, entries: &[ReaddirEntry]) -> Result<bool> {
         let fs = self.fs_arc();
+        // Probe every winner so an earlier match cannot hide a later lookup error.
+        let mut found = false;
         for entry in entries {
             if entry.layer_index != 0 {
                 // A lower winner is its own identity source, so it is origin-preserved already.
-                entry.is_origin_preserved = true;
+                found = true;
                 continue;
             }
             let layer_dir = self.layer_dir(entry.layer_index)?;
@@ -243,9 +231,9 @@ impl OverlayInode {
                 Err(err) if err.error() == Errno::ENOENT => continue,
                 Err(err) => return Err(err),
             };
-            entry.is_origin_preserved = fs.origin_of(&child).is_some();
+            found |= fs.origin_of(&child).is_some();
         }
-        Ok(())
+        Ok(found)
     }
 
     fn layer_dir(&self, layer_index: usize) -> Result<&Arc<Dentry>> {
@@ -265,6 +253,10 @@ impl OverlayInode {
             )
         })
     }
+}
+
+fn can_project_file(metadata: &Metadata) -> bool {
+    metadata.type_ == InodeType::File && metadata.size != 0 && metadata.nr_hard_links == 1
 }
 
 /// The index stores positions, not a second copy of each name.

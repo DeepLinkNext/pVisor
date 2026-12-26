@@ -76,6 +76,7 @@ impl OverlayInode {
     }
 
     pub(super) fn sync_impl(&self, mode: SyncMode) -> Result<()> {
+        self.flush_times()?;
         self.real_object().real_inode().sync(mode)
     }
 

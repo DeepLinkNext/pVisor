@@ -1159,6 +1159,66 @@ handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
 
+On a pinned WAL lower without a mapped index or the image-read extension,
+OverlayFS scans the directory with one open handle through EOF. It uses
+the single-page hint and demand-based READINDEX policy described above.
+
+Run [the directory probe](tests/pinned_readdir.py) only in a disposable
+WAL guest. Pass a multi-page source directory such as
+`/usr/local/go/src/runtime` with more than 256 entries and at least three
+writable Go files. It compares inode numbers, then deletes, renames and
+modifies files before checking the merged view across sync. Expect
+`PINNED_READDIR_OK` and exit 0.
+
+On a writable overlay with a WAL upper and a stable image lower, explicit
+timestamp changes to a single-link regular file can stay in the guest.
+Each mount can defer up to 4,096 dirty dentries and 32 MiB of lower file
+contents. The byte budget bounds the copy work deferred to sync and fork.
+The first update charges the file's logical size once. Promotion or unlink
+returns the charge. A file that would exceed either budget follows ordinary
+interruptible copy-up before its timestamps change.
+
+While timestamps are pending, reads and private mappings keep using the lower
+data. A writable open, rename or link promotion transfers the pending times
+to the upper. Removing the last name cancels pending writeback without changing
+what an existing handle can read. Further timestamp changes on that handle
+remain private to the unlinked inode, even after the name is reused.
+
+Writeback copies ownership from the lower inode into the workdir temp even
+if the thread calling sync has dropped privileges. The internal rename keeps
+file ctime and parent directory times intact. For a non-root WAL destination,
+the rename and parent timestamp restoration share one journal admission.
+User timestamp changes and renames retain their ordinary checks and effects.
+
+File sync materializes a pending file before syncing it. Merged `syncfs`
+(including the pre-fork root sync) takes a snapshot of the dirty dentries,
+stages the copies and waits for one enclosing WAL barrier. This can still
+copy the contents of every surviving file. A failed promotion leaves that
+entry pending and a failed barrier uses the usual WAL retry path. Pending
+timestamps have no separate crash-recoverable format.
+
+Subtract guest `/proc/stat` samples taken on the same branch. The
+`pvisor_copyup_calls` and `pvisor_copyup_ns` counters cover staging attempts
+including directory promotion. `pvisor_copyup_bytes` counts completed data
+copies. `pvisor_metadata_updates` counts timestamp-only updates.
+`pvisor_wal_sync_calls` includes already acknowledged syncs, while
+`pvisor_wal_sync_requests` counts requests actually submitted to the host.
+`pvisor_wal_sync_ns` sums elapsed time across callers and can overlap
+copy-up time and other callers' waits.
+
+Run [the timestamp probe](tests/metadata_copyup.py) inside a fresh,
+disposable WAL guest with six different nonempty, single-link regular files
+from the immutable image. Pass the six paths as positional arguments to
+`python3 metadata_copyup.py`. The probe modifies or removes those files.
+Expect `METADATA_COPYUP_OK` and exit 0.
+
+Run [the sync probe](tests/metadata_sync.py) as root in a separate fresh WAL
+guest with three expendable single-link image files below the deferral budget.
+Use files owned by a UID other than 65534. It checks file and mount sync
+after dropping privileges, including parent timestamps and a subsequent
+rename, and checks an open descriptor after unlink and name reuse.
+Expect `METADATA_SYNC_OK` and exit zero.
+
 A journal write to a page dirtied by a shared overlay mapping keeps the
 page dirty. Replaying just the logged bytes cannot reconstruct unrelated
 mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable

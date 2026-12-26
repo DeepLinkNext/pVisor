@@ -59,6 +59,7 @@ impl MountPermissions {
 
 pub(crate) mod cgroupfs;
 pub(crate) mod configfs;
+mod copy_stats;
 pub(crate) mod devpts;
 pub mod devtmpfs;
 pub(crate) mod overlayfs;

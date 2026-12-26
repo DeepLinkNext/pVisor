@@ -88,6 +88,7 @@ pub(super) fn config() -> Option<(u64, u64)> {
 pub(super) struct WalStage {
     writer: Writer,
     readdir_hint: Option<ReaddirHint>,
+    copy_up_temps: BTreeSet<u64>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
     mapped: BTreeSet<u64>,
     pub(super) idle_pages: IdlePages,
@@ -783,6 +784,7 @@ impl WalStage {
         Ok(Self {
             writer: Writer::new(namespace, FRAME_BUFFER_BYTES),
             readdir_hint: None,
+            copy_up_temps: BTreeSet::new(),
             objects,
             mapped: BTreeSet::new(),
             idle_pages: Arc::new_cyclic(|weak: &Weak<WalCache>| WalCache {
@@ -1632,6 +1634,16 @@ impl WalStage {
         self.set_attrs(ino, attrs.uid, attrs.gid, mode)
     }
 
+    pub(super) fn stage_copy_up_attributes(&mut self, ino: u64, source: Metadata) -> Result<()> {
+        let temp = self.metadata(ino)?;
+        if temp.type_ != source.type_ || temp.nr_hard_links == 0 || ino & LOCAL_INO == 0 {
+            return_errno!(Errno::EINVAL);
+        }
+        self.set_attrs(ino, source.uid, source.gid, source.mode)?;
+        self.copy_up_temps.insert(ino);
+        Ok(())
+    }
+
     fn set_attrs(&mut self, ino: u64, uid: Uid, gid: Gid, mode: InodeMode) -> Result<()> {
         let attrs = self.metadata(ino)?;
         if !matches!(
@@ -1684,6 +1696,11 @@ impl WalStage {
         let to_parent = new_dir.inode().ino();
         let from_directory = self.directory(from_parent)?.id;
         let to_directory = self.directory(to_parent)?.id;
+        let copy_up = mode == RenameMode::Replace
+            && !self.copy_up_temps.is_empty()
+            && self
+                .copy_up_temps
+                .contains(&self.lookup(from_parent, from)?.ino());
         let from = from.as_bytes().to_vec();
         self.check_entry_name(to)?;
         let to = to.as_bytes().to_vec();
@@ -1706,7 +1723,20 @@ impl WalStage {
                 whiteout,
             }
         };
-        let outcome = self.commit(op)?;
+        // An internal copy-up preserves the merged directory's timestamps.
+        let outcome = if copy_up && to_directory != ROOT {
+            let parent = self.metadata(to_parent)?;
+            self.writer
+                .commit_copy_up(op, parent.last_access_at, parent.last_modify_at, |frames| {
+                    self.idle_pages
+                        .journal
+                        .append(frames)
+                        .map_err(StageError::Kernel)
+                })
+                .map_err(StageError::into_kernel)?
+        } else {
+            self.commit(op)?
+        };
         if let Outcome::Renamed { object, replaced } = outcome {
             if let Some(id) = whiteout {
                 self.install_node(
@@ -1721,12 +1751,16 @@ impl WalStage {
             } else {
                 self.touch_directory(from_parent);
             }
-            if to_parent != from_parent {
-                self.touch_directory(to_parent);
-            }
             let ino = self.objects[&object].ino();
-            self.metadata.get_mut(&ino).unwrap().last_meta_change_at =
-                RealTimeCoarseClock::get().read_time();
+            if copy_up {
+                self.copy_up_temps.remove(&ino);
+            } else {
+                if to_parent != from_parent {
+                    self.touch_directory(to_parent);
+                }
+                self.metadata.get_mut(&ino).unwrap().last_meta_change_at =
+                    RealTimeCoarseClock::get().read_time();
+            }
             if let Some(dir) = self.directories.get_mut(&ino) {
                 dir.parent_ino = to_parent;
                 self.metadata.get_mut(&from_parent).unwrap().nr_hard_links -= 1;
@@ -1837,11 +1871,16 @@ impl WalStage {
         let name = name.as_bytes().to_vec();
         match target {
             XattrTarget::Directory(directory) => {
+                let impure = name == b"user.overlay.impure";
                 self.commit(Operation::DirectoryXattr {
                     directory,
                     name,
                     value,
                 })?;
+                // OverlayFS maintains this marker even during deferred timestamp writeback.
+                if impure {
+                    return Ok(());
+                }
             }
             XattrTarget::File(object) => {
                 self.commit(Operation::FileXattr {
@@ -1882,27 +1921,7 @@ impl WalStage {
             }
             .map_err(StageError::Kernel)
         });
-        let outcome = result.map_err(|err| match err {
-            StageError::Kernel(error) => error,
-            StageError::Wire(WireError::Capacity | WireError::State(NamespaceError::Full)) => {
-                Error::new(Errno::ENOSPC)
-            }
-            StageError::Wire(WireError::State(NamespaceError::Missing)) => {
-                Error::new(Errno::ENOENT)
-            }
-            StageError::Wire(WireError::State(NamespaceError::Exists)) => Error::new(Errno::EEXIST),
-            StageError::Wire(WireError::State(NamespaceError::IsDir)) => Error::new(Errno::EISDIR),
-            StageError::Wire(WireError::State(NamespaceError::NotDir)) => {
-                Error::new(Errno::ENOTDIR)
-            }
-            StageError::Wire(WireError::State(NamespaceError::NotEmpty)) => {
-                Error::new(Errno::ENOTEMPTY)
-            }
-            StageError::Wire(WireError::State(NamespaceError::UnknownDirectory)) => {
-                Error::new(Errno::ENOENT)
-            }
-            StageError::Wire(_) => Error::new(Errno::EINVAL),
-        })?;
+        let outcome = result.map_err(StageError::into_kernel)?;
         if let Outcome::Unlinked(object)
         | Outcome::Renamed {
             replaced: Some(object),
@@ -1921,6 +1940,7 @@ impl WalStage {
             // Open files and private mappings own the detached inode independently.
             if attrs.nr_hard_links == 0 && inode.ino() & LOCAL_INO != 0 {
                 let ino = inode.ino();
+                self.copy_up_temps.remove(&ino);
                 let attrs = self.metadata.remove(&ino).unwrap();
                 let directory = self.directories.remove(&ino);
                 let xattrs = self.writer.take_unlinked_xattrs(object).map(Arc::new);
@@ -1943,6 +1963,32 @@ impl WalStage {
 enum StageError {
     Kernel(Error),
     Wire(WireError),
+}
+
+impl StageError {
+    fn into_kernel(self) -> Error {
+        match self {
+            StageError::Kernel(error) => error,
+            StageError::Wire(WireError::Capacity | WireError::State(NamespaceError::Full)) => {
+                Error::new(Errno::ENOSPC)
+            }
+            StageError::Wire(WireError::State(NamespaceError::Missing)) => {
+                Error::new(Errno::ENOENT)
+            }
+            StageError::Wire(WireError::State(NamespaceError::Exists)) => Error::new(Errno::EEXIST),
+            StageError::Wire(WireError::State(NamespaceError::IsDir)) => Error::new(Errno::EISDIR),
+            StageError::Wire(WireError::State(NamespaceError::NotDir)) => {
+                Error::new(Errno::ENOTDIR)
+            }
+            StageError::Wire(WireError::State(NamespaceError::NotEmpty)) => {
+                Error::new(Errno::ENOTEMPTY)
+            }
+            StageError::Wire(WireError::State(NamespaceError::UnknownDirectory)) => {
+                Error::new(Errno::ENOENT)
+            }
+            StageError::Wire(_) => Error::new(Errno::EINVAL),
+        }
+    }
 }
 
 impl From<WireError> for StageError {

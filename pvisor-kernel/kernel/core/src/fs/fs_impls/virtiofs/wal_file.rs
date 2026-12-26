@@ -44,6 +44,21 @@ pub(super) struct WalInode {
     detached: Weak<DetachedInodes>,
 }
 
+/// Initialize a fresh, unpublished workdir copy from its lower inode.
+/// The thread flushing an authorized timestamp need not own the file.
+pub(in crate::fs::fs_impls) fn stage_copy_up_attributes(
+    temp: &dyn Inode,
+    lower: &dyn Inode,
+) -> Result<()> {
+    let inode = temp.downcast_ref::<WalInode>().ok_or(Errno::EINVAL)?;
+    let attrs = lower.metadata()?;
+    let fs = inode.fs_ref();
+    fs.wal_stage()
+        .unwrap()
+        .lock()
+        .stage_copy_up_attributes(inode.ino(), attrs)
+}
+
 impl WalInode {
     pub(super) fn new(
         fs: &Arc<VirtioFs>,

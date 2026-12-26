@@ -165,6 +165,8 @@ impl RealObject {
                 offset += written;
             }
         }
+        super::super::copy_stats::DATA_BYTES
+            .fetch_add(offset as u64, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

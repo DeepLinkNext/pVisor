@@ -52,6 +52,7 @@ mod lookup;
 mod metadata;
 mod open;
 mod readdir;
+mod times;
 mod xattr;
 
 use core::{
@@ -63,7 +64,7 @@ use spin::Once;
 
 pub(super) use self::{
     dir::whiteout::WhiteoutCache, identity::IdentityPolicy, inode_cache::InodeCache,
-    xattr::OverlayXattrType,
+    times::DirtyTimes, xattr::OverlayXattrType,
 };
 use self::{
     identity::ObjectVisibleId,
@@ -94,6 +95,7 @@ pub(super) struct OverlayInode {
     /// A directory keeps its whole merge stack; a non-directory only its visible topmost lower.
     lowers: Vec<RealObject>,
     upper: Once<RealObject>,
+    times: Once<Box<SpinLock<times::Times>>>,
     /// One-way name-taken latch, set under this object's lock: its name binding was taken away.
     name_taken: AtomicBool,
     object_id: ObjectVisibleId,
@@ -146,6 +148,7 @@ impl OverlayInode {
     fn mark_name_taken(&self) {
         // Only the transaction lock orders this against `is_name_taken`: no lock-free read exists.
         self.name_taken.store(true, Ordering::Relaxed);
+        self.unpin_times();
     }
 
     /// Reads the name-taken latch; the caller must hold this object's transaction lock.
@@ -294,6 +297,14 @@ impl Inode for OverlayInode {
         {
             metadata.nr_hard_links = 1;
         }
+        if real.layer_index() != 0
+            && let Some(slot) = self.times.get()
+        {
+            let times = *slot.lock();
+            metadata.last_access_at = times.atime;
+            metadata.last_modify_at = times.mtime;
+            metadata.last_meta_change_at = times.ctime;
+        }
         metadata.ino = self.object_id.ino;
         metadata.container_dev_id = self.object_id.dev;
         Ok(metadata)
@@ -320,15 +331,24 @@ impl Inode for OverlayInode {
     }
 
     fn atime(&self) -> Duration {
-        self.real_object().real_inode().atime()
+        self.private_times().map_or_else(
+            || self.real_object().real_inode().atime(),
+            |times| times.atime,
+        )
     }
 
     fn mtime(&self) -> Duration {
-        self.real_object().real_inode().mtime()
+        self.private_times().map_or_else(
+            || self.real_object().real_inode().mtime(),
+            |times| times.mtime,
+        )
     }
 
     fn ctime(&self) -> Duration {
-        self.real_object().real_inode().ctime()
+        self.private_times().map_or_else(
+            || self.real_object().real_inode().ctime(),
+            |times| times.ctime,
+        )
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
@@ -432,6 +452,9 @@ impl Inode for OverlayInode {
         mtime: Option<Duration>,
         ctime: Duration,
     ) -> Result<()> {
+        if self.try_set_times(dentry, atime, mtime, ctime)? {
+            return Ok(());
+        }
         let upper = self.writable_real_object(dentry)?;
         upper
             .real_inode()

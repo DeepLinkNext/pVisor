@@ -65,9 +65,20 @@ use crate::{
 
 pub(super) mod workdir;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyUp {
+    Ordinary,
+    // The enclosing fsync or syncfs acknowledges both the data and rename.
+    TimestampWriteback,
+}
+
 impl OverlayFs {
     /// Promotes every lower-only ancestor above `dentry`, then the object behind it.
     pub(super) fn copy_up_at(&self, dentry: &Dentry) -> Result<()> {
+        self.promote_chain(dentry, CopyUp::Ordinary)
+    }
+
+    pub(super) fn promote_chain(&self, dentry: &Dentry, cause: CopyUp) -> Result<()> {
         let promoted = Arc::downcast::<OverlayInode>(dentry.inode().clone())
             .expect("the copy-up operation dentry is not an overlay inode");
 
@@ -97,7 +108,7 @@ impl OverlayFs {
 
         // Top-down: each round publishes into the object promoted by the round above it.
         for (promoted_object, name) in chain.iter().rev() {
-            self.promote_level(&publication_parent, promoted_object, name)?;
+            self.promote_level(&publication_parent, promoted_object, name, cause)?;
             publication_parent = Arc::clone(promoted_object);
         }
         Ok(())
@@ -114,7 +125,7 @@ impl OverlayFs {
         if self.policy().is_effective_read_only() {
             return_errno_with_message!(Errno::EROFS, "the overlay mount is read-only");
         }
-        self.promote_level(publication_parent, promoted_object, name)
+        self.promote_level(publication_parent, promoted_object, name, CopyUp::Ordinary)
     }
 
     /// Promotes one level of a copy-up chain under the publication parent's lock, then this object's.
@@ -123,6 +134,7 @@ impl OverlayFs {
         publication_parent: &Arc<OverlayInode>,
         promoted_object: &Arc<OverlayInode>,
         name: &str,
+        cause: CopyUp,
     ) -> Result<()> {
         // The publication parent's lock precedes the object's: never a child-to-parent edge.
         let _parent_guard = publication_parent.lock();
@@ -167,10 +179,11 @@ impl OverlayFs {
             (None, None) => {}
         }
 
+        let _sample = crate::fs::fs_impls::copy_stats::COPY.start();
         let source = promoted_object.real_object();
         let staged = promoted_object.stage_in_workdir(name)?;
         // An early `?` here drops the temp unconsumed, so its guard removes it from the workspace.
-        let origin_record_landed = promoted_object.stage_temp_contents(&staged, source)?;
+        let origin_record_landed = promoted_object.stage_temp_contents(&staged, source, cause)?;
         self.commit_copyup_publication(
             promoted_object,
             name,
@@ -201,6 +214,7 @@ impl OverlayFs {
         // Without a durable record the identity is the upper's own pair, so the entry keys on it.
         let upper_key = self.identity().real_id_of(&published_upper);
         promoted_object.upper.call_once(|| published_upper);
+        promoted_object.unpin_times();
         // A record the round did not land leaves the instance's identity on its own upper.
         if !origin_record_landed
             && !promoted_object.type_().is_directory()
@@ -327,8 +341,27 @@ impl OverlayInode {
 
     /// Fills one staged temp from `source` and reports whether the origin-record step landed; `source`
     /// is the source-side object, while the temp and its dentry are the destination of the copy.
-    fn stage_temp_contents(&self, temp: &WorkdirTemp, source: &RealObject) -> Result<bool> {
-        source.copy_metadata_to(temp.dentry())?;
+    fn stage_temp_contents(
+        &self,
+        temp: &WorkdirTemp,
+        source: &RealObject,
+        cause: CopyUp,
+    ) -> Result<bool> {
+        let private_times = self.private_times();
+        if (cause == CopyUp::TimestampWriteback || private_times.is_some())
+            && temp.inode().fs().is_wal_stage()
+        {
+            crate::fs::fs_impls::virtiofs::stage_copy_up_attributes(
+                temp.inode().as_ref(),
+                source.real_inode().as_ref(),
+            )?;
+            if temp.inode().type_().is_regular_file() {
+                temp.inode()
+                    .resize(temp.dentry(), source.real_inode().size())?;
+            }
+        } else {
+            source.copy_metadata_to(temp.dentry())?;
+        }
 
         self.copy_eligible_xattrs(source, temp, false)?;
 
@@ -345,7 +378,16 @@ impl OverlayInode {
             false
         };
 
-        source.copy_timestamps_to(temp.dentry())?;
+        if let Some(times) = private_times {
+            temp.inode().set_times(
+                temp.dentry(),
+                Some(times.atime),
+                Some(times.mtime),
+                times.ctime,
+            )?;
+        } else {
+            source.copy_timestamps_to(temp.dentry())?;
+        }
 
         // WAL replay orders the staged data before the publishing rename.
         // Other uppers must flush the data before the name can become durable.

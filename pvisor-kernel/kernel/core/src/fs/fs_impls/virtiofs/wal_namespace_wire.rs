@@ -90,6 +90,62 @@ impl Writer {
         self.append(operation, stage)
     }
 
+    /// Admit the internal rename and the destination directory time restoration
+    /// together. Neither frame may reach a sync boundary on its own.
+    pub(in super::super) fn commit_copy_up<E: From<WireError>>(
+        &mut self,
+        operation: Operation,
+        atime: core::time::Duration,
+        mtime: core::time::Duration,
+        stage: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<Outcome, E> {
+        let Operation::Rename {
+            to_directory,
+            whiteout: None,
+            ..
+        } = &operation
+        else {
+            return Err(WireError::Invalid.into());
+        };
+        let restore = Operation::SetTimes {
+            object: to_directory.checked_sub(1).ok_or(WireError::Invalid)?,
+            atime,
+            mtime,
+        };
+        let outcome = self.view.outcome(&operation).map_err(WireError::from)?;
+        if !matches!(outcome, Outcome::Renamed { replaced: None, .. }) {
+            return Err(WireError::Invalid.into());
+        }
+        let restored = self.view.outcome(&restore).map_err(WireError::from)?;
+        drop(self.view.drain_records());
+        self.bytes.clear();
+        self.view.reserve(2).map_err(WireError::from)?;
+        let rename = Record {
+            baseline: self.view.baseline,
+            generation: self.view.generation,
+            sequence: self.view.record_count(),
+            operation,
+            outcome,
+        };
+        let times = Record {
+            sequence: rename.sequence + 1,
+            operation: restore,
+            outcome: restored,
+            ..rename
+        };
+        let result = encode(&rename, &mut self.bytes, self.capacity)
+            .and_then(|()| encode(&times, &mut self.bytes, self.capacity))
+            .map_err(E::from)
+            .and_then(|()| stage(&self.bytes));
+        if let Err(error) = result {
+            self.bytes.clear();
+            return Err(error);
+        }
+        self.view.apply_reserved(rename);
+        self.view.apply_reserved(times);
+        Ok(outcome)
+    }
+
     fn append<E: From<WireError>>(
         &mut self,
         operation: Operation,
@@ -107,7 +163,7 @@ impl Writer {
             outcome,
         };
         let start = self.bytes.len();
-        self.view.reserve().map_err(WireError::from)?;
+        self.view.reserve(1).map_err(WireError::from)?;
         let result = encode(&record, &mut self.bytes, self.capacity)
             .map_err(E::from)
             .and_then(|()| before_apply(&self.bytes[start..]));
@@ -828,6 +884,72 @@ mod tests {
         }
         assert_eq!(writer.bytes(), frame);
         assert_eq!(writer.view().lookup(2, b"alias"), Ok(None));
+    }
+
+    #[test]
+    fn copy_up_retries_both_frames_and_preserves_the_parent_times() {
+        use core::time::Duration;
+        let namespace = |limit| {
+            Namespace::new(
+                17,
+                27,
+                vec![1, 2],
+                vec![(1, b"dir".to_vec(), 1), (1, b"temp".to_vec(), 2)],
+                limit,
+            )
+            .unwrap()
+        };
+        let publish = Operation::Rename {
+            from_directory: 1,
+            from: b"temp".to_vec(),
+            to_directory: 2,
+            to: b"file".to_vec(),
+            replace: true,
+            whiteout: None,
+        };
+        let atime = Duration::from_nanos(11);
+        let mtime = Duration::from_nanos(29);
+        let mut writer = Writer::new(namespace(2), MAX_FRAME);
+        let mut rejected = Vec::new();
+        assert_eq!(
+            writer.commit_copy_up(publish.clone(), atime, mtime, |bytes| {
+                rejected.extend_from_slice(bytes);
+                Err(WireError::Capacity)
+            }),
+            Err(WireError::Capacity)
+        );
+        assert!(writer.bytes().is_empty());
+        assert_eq!(writer.view().lookup(1, b"temp"), Ok(Some(2)));
+        assert_eq!(writer.view().record_count(), 0);
+        for (limit, capacity) in [(1, MAX_FRAME), (2, rejected.len() - 1)] {
+            let mut short = Writer::new(namespace(limit), capacity);
+            assert!(
+                short
+                    .commit_copy_up::<WireError>(publish.clone(), atime, mtime, |_| unreachable!())
+                    .is_err()
+            );
+            assert!(short.bytes().is_empty());
+            assert_eq!(short.view().record_count(), 0);
+            assert_eq!(short.view().lookup(2, b"file"), Ok(None));
+        }
+        writer
+            .commit_copy_up::<WireError>(publish, atime, mtime, |bytes| {
+                assert_eq!(bytes, rejected);
+                Ok(())
+            })
+            .unwrap();
+        let mut host = namespace(2);
+        replay_prefix(&mut host, writer.bytes(), &mut 0).unwrap();
+        assert_eq!(host.lookup(2, b"file"), Ok(Some(2)));
+        assert_eq!(host.records(), writer.view().records());
+        assert_eq!(
+            host.records()[1].operation(),
+            &Operation::SetTimes {
+                object: 1,
+                atime,
+                mtime
+            }
+        );
     }
 
     #[test]

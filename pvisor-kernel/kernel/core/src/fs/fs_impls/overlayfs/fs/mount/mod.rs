@@ -152,6 +152,7 @@ impl OverlayFs {
             upper_workdir_inuse,
             whiteout_cache,
             inodes,
+            dirty_times: super::super::inode::DirtyTimes::new(),
             fs_event_stats: FsEventSubscriberStats::new(),
             self_weak: weak.clone(),
         });

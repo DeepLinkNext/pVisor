@@ -40,6 +40,7 @@ pub(super) struct OverlayFs {
     upper_workdir_inuse: Option<UpperWorkdirInuse>,
     whiteout_cache: WhiteoutCache,
     inodes: InodeCache,
+    pub(super) dirty_times: super::inode::DirtyTimes,
     fs_event_stats: FsEventSubscriberStats,
     self_weak: Weak<OverlayFs>,
 }
@@ -101,10 +102,13 @@ impl FileSystem for OverlayFs {
 
     /// Syncs the upper layer; a mount without an upper has nothing to sync.
     fn sync(&self) -> Result<()> {
-        match self.layer_stack.upper_layer().ok() {
-            Some(upper) => upper.fs().sync(),
-            None => Ok(()),
-        }
+        let Ok(upper) = self.layer_stack.upper_layer() else {
+            return Ok(());
+        };
+        // Flush already staged files even when a later promotion failed.
+        let promoted = self.dirty_times.flush(self);
+        let barrier = upper.fs().sync();
+        promoted.and(barrier)
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

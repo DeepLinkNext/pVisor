@@ -1226,21 +1226,32 @@ impl FileOps for VirtioFsInode {
 
     fn read_all_dirents(&self, visitor: &mut dyn DirentVisitor) -> Result<()> {
         let fs = self.fs_ref();
-        if fs.image().is_some() || !fs.session().supports_image_dir_eof() {
-            let mut pages = 0;
-            read_dir_to_end(|offset| {
-                let advance = self.readdir_at(offset, visitor)?;
-                if advance != 0 {
-                    pages += 1;
-                }
-                Ok((advance, false))
-            })?;
-            if pages == 1 && fs.has_stable_namespace() && fs.image().is_none() {
-                fs.dir_index().note_single_page(self.nodeid());
-            }
-            return Ok(());
+        if fs.image().is_none() && fs.session().supports_image_dir_eof() {
+            return self.read_image_dir_to_end(visitor);
         }
-        self.read_image_dir_to_end(visitor)
+
+        // Keep directory cookies on one handle for the entire pinned lower scan.
+        let pinned = fs.has_stable_namespace() && fs.image().is_none();
+        let handle = if pinned && !fs.session().supports_image_read() {
+            Some(self.open_directory_for_read()?)
+        } else {
+            None
+        };
+        let mut pages = 0;
+        read_dir_to_end(|offset| {
+            let (advance, complete) = match &handle {
+                Some(handle) => self.readdir(handle, offset, visitor, false)?,
+                None => (self.readdir_at(offset, visitor)?, false),
+            };
+            if advance != 0 {
+                pages += 1;
+            }
+            Ok((advance, complete))
+        })?;
+        if pinned && pages == 1 {
+            fs.dir_index().note_single_page(self.nodeid());
+        }
+        Ok(())
     }
 }
 
