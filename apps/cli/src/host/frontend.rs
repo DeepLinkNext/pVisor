@@ -200,7 +200,7 @@ fn launch(
                     pool_pending = true;
                     let tx = pool_tx.clone();
                     // Keep the event loop responsive to cancellation while the
-                    // companion serializes startup or waits for readiness.
+                    // daemon resolver serializes startup or waits for readiness.
                     std::thread::spawn(move || {
                         let result =
                             daemon::resolve_auto_pool().map_err(|error| format!("{error:#}"));

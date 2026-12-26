@@ -92,7 +92,7 @@ upstream files and license notices; update the adaptation map for new ports.
 | `cli_chaos.py` | CLI and memory-pool transitions under systemd resource limits |
 | `soak.py` | Linux image/compiler workloads, application chaos and Go contracts |
 
-For CLI chaos, freeze the CLI, daemon and matching firmware. Run the whole
+For CLI chaos, freeze the CLI with built-in daemon commands and matching firmware. Run the whole
 process tree in a test-owned systemd user service:
 
 ```sh

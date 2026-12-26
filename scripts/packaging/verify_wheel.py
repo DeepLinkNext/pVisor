@@ -21,9 +21,8 @@ from pathlib import Path
 EXPECTED_BINARIES = (
     "pvisor",
     "pvisor-replay",
-    "pvisor-daemon",
 )
-COMPANION_BINARIES = EXPECTED_BINARIES[1:-1]
+COMPANION_BINARIES = EXPECTED_BINARIES[1:]
 FIRMWARE_NAMES = ("libkrunfw.so.5", "libkrunfw.5.dylib")
 # Exact public contracts emitted by the runtime being released. Keep the
 # acceptance oracle strict when protocol migrations change these versions.
@@ -544,8 +543,8 @@ def install_smoke(
                 )
             _run([str(executable), "--help"], env=env)
 
-        _run([str(scripts / "pvisor-daemon"), "serve", "--help"], env=env)
-        _run([str(scripts / "pvisor-daemon"), "protocol"], env=env)
+        _run([str(scripts / "pvisor"), "daemon", "serve", "--help"], env=env)
+        _run([str(scripts / "pvisor"), "daemon", "protocol"], env=env)
 
         _run([str(scripts / "pvisor"), "run", "--help"], env=env)
         _run([str(scripts / "pvisor"), "spawn", "--help"], env=env)

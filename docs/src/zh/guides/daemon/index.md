@@ -16,26 +16,26 @@
 
 ## 安装与启动 {#install}
 
-Linux x86_64 和 macOS ARM64 wheel 都会随 `pvisor` 安装 `pvisor-daemon`。缓存服务支持两个平台；以下 sandbox 服务需要 Linux x86_64：
+Linux x86_64 和 macOS ARM64 wheel 都会在 `pvisor` 中内置 `daemon` 子命令。缓存服务支持两个平台；以下 sandbox 服务需要 Linux x86_64：
 
 ```bash
 pip install pvisor-sandbox
-pvisor-daemon --help
-pvisor-daemon protocol
+pvisor daemon --help
+pvisor daemon protocol
 ```
 
-需要最新构建时使用 [nightly wheel 安装器](../../start/installation.md)；源码构建用 `mise run build -- performance daemon`。将 daemon revision、SDK 版本与镜像内容一并固定。准备两个独立协议模板：
+需要最新构建时使用 [nightly wheel 安装器](../../start/installation.md)；源码构建用 `mise run build -- performance product`。将 daemon revision、SDK 版本与镜像内容一并固定。准备两个独立协议模板：
 
 ```bash
-pvisor-daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor-daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
+pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
 ```
 
 `serve` 使用已实现且必需的 `--images-dir` 与 `--cgroup-root` 构造 `NativeRuntime`：
 
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor-daemon serve --sandbox \
+pvisor daemon serve --sandbox \
   --images-dir /srv/pvi \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
@@ -63,7 +63,7 @@ EOF
 
 ## OpenSandbox 接口范围 {#profile}
 
-兼容基线固定为 OpenSandbox **1.1.0**（`release-1.1.0`）；未修改的官方 Python SDK 已验证下列核心流程。完整 API、notebook/session kernel 和所有 SDK 功能不在支持范围，逐项合同见[协议与测试](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#protocol-baseline)。
+兼容基线固定为 OpenSandbox **1.1.0**（`release-1.1.0`）；未修改的官方 Python SDK 已验证下列核心流程。完整 API、notebook/session kernel 和所有 SDK 功能不在支持范围，逐项合同见[协议与测试](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#protocol-baseline)。
 
 | 能力 | 当前行为 |
 | --- | --- |
@@ -125,7 +125,7 @@ finally:
     sandbox.kill()
 ```
 
-E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 PTY。原生适配器支持 JSON/Connect，不支持二进制 protobuf、云端模板构建、notebook kernel、任意应用端口或自动 pause/resume。Pause 保留 live VM 与资源预留，TTL 继续计时；不生成持久快照。详见[部分协议合同](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#local-e2b-sdk-interface)。
+E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 PTY。原生适配器支持 JSON/Connect，不支持二进制 protobuf、云端模板构建、notebook kernel、任意应用端口或自动 pause/resume。Pause 保留 live VM 与资源预留，TTL 继续计时；不生成持久快照。详见[部分协议合同](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#local-e2b-sdk-interface)。
 
 ## 查询、删除与过期 {#operations}
 
@@ -152,13 +152,13 @@ E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 
 - 默认模式在端点 `headers` 中提供随机、沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`。客户端必须保留这些 header；该 token 不授权生命周期操作或访问其他沙箱。
 - 转发到 guest 前会移除控制凭据。调用方提供的 guest execd access token 不会被生命周期 key 替换。
 
-OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败；显式上游后端保留其服务配额。边界值见[原生引擎合同](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#native-guest-execution-default-for-new-templates)。
+OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败；显式上游后端保留其服务配额。边界值见[原生引擎合同](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates)。
 
 默认拒绝非 loopback 监听；推荐在可信反向代理终止 TLS，daemon 后端保留 loopback，并用 `--public-endpoint HOST:PORT` 指定外部 authority。显式 `--allow-insecure-listen` 允许远程明文监听，但不安装 TLS。通配地址必须提供 public endpoint；loopback `127.0.0.1:0` 会公布实际分配端口。
 
 ## 可选缓存与内存池 {#memory-pool}
 
-添加 `--cache` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor-daemon serve --cache`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
+添加 `--cache` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor daemon serve --cache`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
 
 ## 自动镜像维护 {#image-maintenance}
 

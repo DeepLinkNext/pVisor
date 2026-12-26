@@ -1,8 +1,8 @@
 //! Metadata queries, selector resolution and filter validation.
 use super::format::{Format, write_table};
 use super::*;
+use crate::daemon::contracts::PreparedCatalog;
 use crate::host::{SessionCommand, frontend::Frontend};
-use pvisor_daemon::api::{PreparedCatalog, PreparedCatalogService};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::path::Path;

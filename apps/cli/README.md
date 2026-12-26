@@ -92,10 +92,12 @@ snapshot-store reader fences even while the Session runs; suspended heads and ch
 references remain protected. Workspace checkpoint deletion still requires a
 stopped source and its Execution lease.
 
-The separate `pvisor-daemon` owns shared services, including the cache server and memory pool.
+The built-in [`pvisor daemon`](DAEMON.md) command manages shared services in separate processes.
+Run `mise run setup` before building on Unix to install the guest adapter's Linux musl target.
+Replace `pvisor-daemon ...` in existing scripts with `pvisor daemon ...`.
 Use `pvisor push` to publish images and the Rust cache client to query files.
-`pvisor-daemon serve --cache` serves the shared pool. `pvisor daemon start/status/stop` dispatch to the same-installation
-daemon companion. Replay is also a root companion. Use `pvisor -- COMMAND`
+`pvisor daemon serve --cache` serves the shared pool. Replay is the only
+companion. Use `pvisor -- COMMAND`
 for explicit workload execution.
 
 Companion lookup resolves the running executable's real installation directory,
@@ -119,11 +121,11 @@ On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two group
 each sorted alphabetically. **Docker-compatible Commands** covers
 the container CLI, including `inspect`, `kill` and `export`. **Agent Commands**
 covers Session workflows and pVisor tools, including `feature`, `vm-check` and
-the installed `daemon` and `replay` companions.
+the built-in `daemon` command and installed `replay` companion.
 
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show the
-same options and examples. The same applies to nested companion commands
+same options and examples. The same applies to nested built-in commands
 such as `pvisor help daemon registry list`. Each option section is sorted by
 long name. Unknown CLI options exit with 125. Missing arguments and invalid
 values retain their command-specific exit codes. Options following the
@@ -483,7 +485,7 @@ On Linux x86-64, `pvisor run --managed-memory IMAGE ...` opts the ordinary
 container VM into host-only native offload/resume controls with private raw RAM
 backing. This does not start a pressure scheduler, import templates, change OCI
 cache lookup, or trigger offload merely because a VM is idle. A cooperative
-replay owner reserves/binds it through `pvisor-daemon pressure-serve`, reports
+replay owner reserves/binds it through `pvisor daemon pressure-serve`, reports
 safe waits and obtains a request permit before using the existing guest exec
 channel. Do not mix direct interactive/exec/background access with those waits.
 The flag conflicts with `--memory-pool`, `-M` and `--shared-kernel-base`; omission
@@ -532,7 +534,7 @@ pvisor daemon status
 pvisor daemon stop # Stops only the manager; retains the pool and live VMs.
 
 # Explicit instances/sockets remain supported:
-pvisor-daemon serve --memory-pool --state /tmp/pvisor-pool
+pvisor daemon serve --memory-pool --state /tmp/pvisor-pool
 # In another terminal, using the socket printed by the daemon:
 pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis redis:7
 ```
@@ -541,8 +543,8 @@ pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis 
 It takes no argument, so `pvisor run -M alpine` keeps `alpine` as the image.
 It conflicts with an explicit pool option. The long forms remain supported.
 `auto` discovers a same-user daemon independent of the current directory, or
-starts a detached manager with a memory pool. It requires the installed
-`pvisor-daemon` beside `pvisor`; PATH cannot supply a replacement. Omission of the
+starts a detached manager with a memory pool. It re-executes the current
+`pvisor` binary; PATH cannot supply a replacement. Omission of the
 pool option starts no daemon. An explicit socket is never auto-started/replaced.
 The default private instance directory is canonical `/tmp/pvisor-daemon-UID`;
 export `PVISOR_DAEMON_HOME=/absolute/private/directory` in all client shells to
@@ -1356,6 +1358,8 @@ semantics. These interface changes do not establish a performance result.
 - `src/features.rs`: runtime feature listing frontend; registry/settings
   remain in `pvisor::features`.
 - `src/companions.rs`: trusted same-installation companion discovery/dispatch.
+- `src/daemon/`: service commands, prepared image catalog, sandbox lifecycle,
+  cache workers, pressure scheduling and detached memory pools.
 - `src/api.rs`: uniform process-entry contracts; implementations live in
   `src/application.rs`.
 - `src/replay.rs`: replay argument parsing and managed-run frontend;
@@ -1715,8 +1719,8 @@ builds use `cargo build --locked -p pvisor-cli --bin pvisor`; parser tests use
 `mise run test -- pvisor-cli -- --lib --bin pvisor`. Unix runtime dependencies
 are excluded; Windows container commands use the native profile below.
 
-Full Unix installations also include `pvisor-replay` for replay and
-`pvisor-daemon` for automatic pools and shared services.
+Full Unix installations include `pvisor-replay` for replay. Automatic pools
+and shared services use `pvisor daemon`.
 Companion dispatch checks trusted adjacent executables. These components,
 Session workflows and Windows packaging remain unported. `whp_smoke.exe`
 is a test probe; embedded `pvisor-guest` runs inside Linux guests.

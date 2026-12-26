@@ -9,7 +9,7 @@ Choose the CLI for native Sessions and file review, the Runtime when a Rust appl
 | `pvisor spawn` CLI | Developers, scripts, CI, and evaluators integrating through subprocesses | Native Session/Execution; commands manage execution, review, and state operations | Prepare the selected host, OCI, or VM executor; associate tasks through machine-readable output |
 | Docker-style CLI | Container users and multi-service tool workloads | Container-profile Session per VM on Unix, project resources through experimental Compose | VM support, images for the host architecture and the selected [container command set](../../reference/cli.md#container-commands) |
 | Rust `pvisor` Runtime | Rust applications requiring direct execution and cleanup control | `PVisor`, `RunHandle`, and Session service; the application owns the runtime and completes waiting and cleanup | Pin crate versions, configure executors/drivers, and follow lifecycle and persistence contracts |
-| `pvisor-daemon serve --sandbox` | Platform services using an HTTP lifecycle API | Daemon sandbox ID; local admission, TTL, supervisors, and persistent state | Linux x86_64, KVM, delegated cgroup v2, trusted prepared images, and a supported guest execution engine |
+| `pvisor daemon serve --sandbox` | Platform services using an HTTP lifecycle API | Daemon sandbox ID; local admission, TTL, supervisors, and persistent state | Linux x86_64, KVM, delegated cgroup v2, trusted prepared images, and a supported guest execution engine |
 | `containerd-shim-pvisor-v2` | containerd / CRI call chains | containerd task / exec identity and the corresponding task lifecycle | Linux and containerd configuration; VM execution also needs the `vm` build feature and KVM |
 
 The CLI column describes native Sessions created with `pvisor spawn`. Unix containers use `pvisor run` and the container-profile Session lifecycle, with their own selectors and command scope; see the [CLI reference](../../reference/cli.md).
@@ -55,7 +55,7 @@ Use pod NetworkPolicy and service-level authentication for reachability.
 
 ## Image caching is a shared service {#cache}
 
-Publish images with `pvisor push` and use Rust CacheClient for cache diagnostics. The service entry point is `pvisor-daemon serve --cache`, which can run alongside `--sandbox`. The cache service supports Linux x86_64 and macOS ARM64; cache-only operation does not require KVM or sandbox cgroup prerequisites.
+Publish images with `pvisor push` and use Rust CacheClient for cache diagnostics. The service entry point is `pvisor daemon serve --cache`, which can run alongside `--sandbox`. The cache service supports Linux x86_64 and macOS ARM64; cache-only operation does not require KVM or sandbox cgroup prerequisites.
 
 Cache endpoints, storage, and authentication are independent of the sandbox API. Preparing a cached image does not create the prepared-image manifest and guest bootstrap required by the daemon. See the [shared image cache reference](../../reference/shared-image-cache.md) for configuration and backend contracts.
 

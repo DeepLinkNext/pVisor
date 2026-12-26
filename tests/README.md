@@ -186,7 +186,7 @@ the Linux CLI tests. The plugin scenarios, Scrut jobs and Bats/Go shards reuse i
 Each Scrut job prepares real Host/KVM prerequisites and uploads its own report,
 log and case resources.
 The artifact includes `pvisor-replay`, the matching repository-built firmware
-library and its source receipt, as well as the static CLI and daemon.
+library and its source receipt, as well as the static CLI with built-in daemon commands.
 Linux VM/SDK cases explicitly use host rootfs `/` and `/usr/bin/python3`;
 image cases use `mirror.gcr.io/library/ubuntu:24.04`. The `container` feature
 installs both crun and runc and selects crun. J02 explicitly supplies

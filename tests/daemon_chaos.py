@@ -171,6 +171,7 @@ def serve(config):
     save(Path(cfg["output"]) / "service-group.json", {"path": str(group)})
     argv = [
         cfg["binary"],
+        "daemon",
         "serve",
         "--sandbox",
         "--listen",

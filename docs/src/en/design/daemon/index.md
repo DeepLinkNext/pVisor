@@ -1,6 +1,6 @@
 # Single-node daemon architecture
 
-`pvisor-daemon` provides OpenSandbox/E2B lifecycle and data interfaces for VMs on one machine. The API process persists admission and intentions; independent supervisors own live VMs, guest control and protocol adapters, preserving sandboxes across API restarts. External orchestration owns host selection and business workflows.
+`pvisor daemon` provides OpenSandbox/E2B lifecycle and data interfaces for VMs on one machine. The API process persists admission and intentions; independent supervisors own live VMs, guest control and protocol adapters, preserving sandboxes across API restarts. External orchestration owns host selection and business workflows.
 
 ## Responsibilities {#architecture}
 
@@ -16,7 +16,7 @@
 | Native pVisor | VM execution embedded by supervisors; public Session workflow remains separate | Automatic exposure of stage/checkpoint APIs |
 | Native node runtime | Separate immutable backing protocols | Automatic daemon acquisition/sharing |
 | Daemon pool component | Optional detached pool enabled by `serve --sandbox --memory-pool` | Pool-process/host-reboot recovery; node acquire/release |
-| Rust CacheClient / `pvisor-daemon serve --cache` | OCI preparation/publication/reads and cache serving | Sandbox lifecycle |
+| Rust CacheClient / `pvisor daemon serve --cache` | OCI preparation/publication/reads and cache serving | Sandbox lifecycle |
 
 The Runtime trait has one implementation: VM-only NativeRuntime. Detached supervisors embed `pvisor::PVisor` with only VmExecutor and retain RunHandles across daemon restart. Execution starts through `SessionService`; in-process `Execution` handles live status/pause/resume/termination, while supervisors separately verify ownership, readiness and confirmed deletion. No host/OCI/pull fallback exists. The executable's `serve` command constructs NativeRuntime using required `--images-dir`/`--cgroup-root`; synchronous internal VM dispatch runs before Tokio, and the hidden supervisor command is dispatched. See [operations](operations.md#deployment).
 
@@ -113,4 +113,4 @@ The pressure service has its own validation scope and provides no node-wide memo
 
 Implementation ownership: `daemon/models.rs` defines schemas/resource validation; `daemon/store.rs` persists per-sandbox records; `daemon/mod.rs` orchestrates admission/lifecycle; `daemon/http.rs` and `daemon/e2b.rs` provide the HTTP profiles. `runtime.rs` owns native supervisors, IPC/cgroups and VM ownership; `native.rs`/`native/` adapt guest process/file protocols; `prepared_image.rs` publishes templates; `cache_component.rs` and `memory_pool.rs` supervise independent components.
 
-Rust consumers use only `pvisor_daemon::api`. It declares the owner-bound runtime, input records and service traits; opaque daemon/native owners keep state private. Sandbox mutations use the authenticated HTTP router, while `DaemonService` owns open, routing and maintenance. [The crate contract](https://github.com/DeepLink-org/pvisor/blob/main/apps/daemon/README.md#package-and-evidence-scope) specifies shutdown, failure and platform behavior.
+Daemon services are private to `pvisor-cli`. Use `pvisor daemon` for local administration and authenticated HTTP routes for sandbox lifecycle operations. See the [service contracts](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md).

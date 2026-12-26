@@ -114,7 +114,7 @@ EOF
     actual=$("$@" < "$work/$asset") || fail "could not hash $asset"
     [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $asset"
 
-    binaries='pvisor pvisor-replay pvisor-daemon'
+    binaries='pvisor pvisor-replay'
     files='LICENSE NOTICE bin/libkrunfw.SOURCE'
     for binary in $binaries; do files="$files bin/$binary"; done
     mkdir -p "$work/payload/bin"

@@ -144,7 +144,9 @@ jobs:
           (
             cd "$build/release"
             shopt -s nullglob
-            tar -chzf "$artifact/runtime.tgz" pvisor pvisor-replay pvisor-daemon libkrunfw*
+            binaries=(pvisor pvisor-replay)
+            if [[ "$COHORT" == main && -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
+            tar -chzf "$artifact/runtime.tgz" "${binaries[@]}" libkrunfw*
           )
           (cd "$artifact" && sha256sum runtime.tgz > runtime.sha256)
       - name: Report sccache statistics
@@ -353,7 +355,7 @@ jobs:
           set -euo pipefail
           for cohort in main candidate; do
             src="$RUNNER_TEMP/builds/benchmark-build-$cohort"
-            (cd "$src" && sha256sum -c runtime.sha256 && tar -xzf runtime.tgz -C vm pvisor-daemon)
+            (cd "$src" && sha256sum -c runtime.sha256 && tar -xzf runtime.tgz -C vm --wildcards 'pvisor*')
             # Warm runners re-exec this daemon and need an unprivileged user namespace.
             preflight="$(command -v unshare)"
             if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
@@ -361,14 +363,14 @@ jobs:
               preflight="$src/vm/namespace-check"
               sudo apparmor_parser -r <<PROFILE
           abi <abi/4.0>,
-          profile pvisor-benchmark-$cohort "$src/vm/{pvisor-daemon,namespace-check}" flags=(unconfined) {
+          profile pvisor-benchmark-$cohort "$src/vm/{pvisor,pvisor-daemon,namespace-check}" flags=(unconfined) {
             userns,
           }
           PROFILE
             fi
             "$preflight" --user --map-root-user --mount --net /bin/true
           done
-          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor-daemon" prepare-image \
+          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor" daemon prepare-image \
             --name ubuntu --images-dir "$RUNNER_TEMP/images" \
             --image mirror.gcr.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
           mise exec -- cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml --bin pvisor-benchmarks
@@ -393,12 +395,14 @@ jobs:
               mise run benchmark -- "${args[@]}"
             else
               cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')"
+              daemon="$src/vm/pvisor"
+              if [[ "$cohort" == main && -x "$src/vm/pvisor-daemon" ]]; then daemon="$src/vm/pvisor-daemon"; fi
               sudo systemd-run --wait --pipe --collect --unit="pvisor-warm-$cohort-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
                 -p User="$(id -un)" -p Group="$(id -gn)" -p Delegate=yes -p CPUQuota=400% \
                 -p MemoryMax=2G -p MemorySwapMax=0 -p AllowedCPUs="${cpus//,/ }" \
                 /usr/bin/env PVISOR_BENCH_GUEST="$PVISOR_BENCH_GUEST" PVISOR_BENCH_FIRECRACKER="$PVISOR_BENCH_FIRECRACKER" \
                 PVISOR_BENCH_FC_KERNEL="$PVISOR_BENCH_FC_KERNEL" PVISOR_BENCH_LINUX_FW="$PVISOR_BENCH_LINUX_FW" \
-                PVISOR_BENCH_DAEMON="$src/vm/pvisor-daemon" PVISOR_BENCH_DAEMON_IMAGES="$RUNNER_TEMP/images" \
+                PVISOR_BENCH_DAEMON="$daemon" PVISOR_BENCH_DAEMON_IMAGES="$RUNNER_TEMP/images" \
                 PVISOR_BENCH_DAEMON_IMAGE=ubuntu "$GITHUB_WORKSPACE/target/release/pvisor-benchmarks" "${args[@]}"
             fi
           done

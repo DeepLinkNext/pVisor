@@ -15,11 +15,8 @@ pub(crate) fn resolve_pool(selector: PathBuf) -> anyhow::Result<PathBuf> {
 // Only the frontend starts user-wide services. Session owners delegate over their
 // private bootstrap channel so request descendant cleanup cannot kill the pool.
 pub(crate) fn resolve_auto_pool() -> anyhow::Result<PathBuf> {
-    let (executable, _) = crate::companions::find("daemon")?
-        .context("pvisor-daemon is not installed beside pvisor; required by memory-pool auto")?;
-    // The companion owns discovery, peer authentication, version negotiation,
-    // serialization and readiness. Explicit paths never invoke the companion.
-    let output = std::process::Command::new(executable)
+    let output = std::process::Command::new(std::env::current_exe()?.canonicalize()?)
+        .arg("daemon")
         .arg("resolve-memory-pool")
         .stdin(std::process::Stdio::null())
         .output()
@@ -30,7 +27,7 @@ pub(crate) fn resolve_auto_pool() -> anyhow::Result<PathBuf> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     let socket: PathBuf = serde_json::from_slice(&output.stdout)
-        .context("invalid pvisor-daemon memory-pool response")?;
+        .context("invalid pvisor daemon memory-pool response")?;
     ensure!(
         socket.is_absolute(),
         "daemon returned a non-absolute pool socket"

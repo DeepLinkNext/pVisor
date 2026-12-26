@@ -13,6 +13,8 @@ mod cli;
 mod companions;
 mod container_args;
 #[cfg(unix)]
+mod daemon;
+#[cfg(unix)]
 mod docker;
 #[cfg(unix)]
 mod features;

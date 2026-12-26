@@ -77,7 +77,7 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 ## 核心命令与服务边界
 
-顶层按对象组织：容器命令管理独立 VM，Session 生命周期与工作区命令保持扁平。Sandbox 生命周期及可选池所有权使用独立 `pvisor-daemon` 程序；镜像通过 `pvisor push` 发布，缓存服务通过 `pvisor-daemon serve --cache` 提供。`replay` 从轨迹创建 Session。根帮助分成三组：Commands 提供兼容 Docker 的容器操作，Agent Commands 提供 Session 执行、审查和检查点操作，Tools 提供 daemon 服务、回放和特性查询工具。完整命令见 [CLI 参考](../reference/cli.md)，参数用 `pvisor help COMMAND` 查看。
+根帮助分为 Docker 兼容命令和 Agent Commands 两组。后者包括 Session 操作、内置的 `pvisor daemon` 命令和已安装的 `replay` 伴随程序。管理器、内存池、缓存 worker 和 VM supervisor 使用同一个 `pvisor` 可执行文件，分别在独立进程中运行。普通 Session 不依赖常驻服务。完整命令见 [CLI 参考](../reference/cli.md)，参数用 `pvisor help COMMAND` 查看。
 
 | 职责 | 入口 |
 |---|---|
@@ -85,22 +85,22 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 | 查看、审查与接受文件变化 | `inspect`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
-| 本机 sandbox 生命周期 | `pvisor-daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
-| 不可变镜像缓存 | Rust CacheClient; `pvisor-daemon serve --cache` |
-| 可选 daemon 自有共享页 | `pvisor-daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
+| 本机 sandbox 生命周期 | `pvisor daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
+| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon serve --cache` |
+| 可选 daemon 自有共享页 | `pvisor daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
 资源工具使用各自的可执行文件。原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。直接调用 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl` 会明确拒绝并给出迁移提示，不会按默认规则运行工作负载；`pvisor spawn -- ctrl` 仍表达显式工作负载意图，不是控制 API 别名。
 
 ```bash
-pvisor-daemon serve --help
-pvisor-daemon protocol
+pvisor daemon serve --help
+pvisor daemon protocol
 pvisor push --help
-pvisor-daemon memory-pool --help
+pvisor daemon memory-pool --help
 ```
 
-Sandbox 生命周期及可选池所有权直接调用 `pvisor-daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
+Sandbox 生命周期及可选池所有权直接调用 `pvisor daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
 
 工具来自静态表，只查可信安装目录，不搜索 PATH 或执行 discovery。安装目录与可执行文件归当前用户或 root 所有，不得 group/world 可写，拒绝符号链接。Unix `exec` 保留参数、stdio、信号和退出码；子命令自己的 `--help`/`--version` 原样转交，工具不能覆盖 Session 命令。Sandbox 部署与原生资源预算见 [daemon 架构](daemon/index.md)与[运维](daemon/operations.md)。
 

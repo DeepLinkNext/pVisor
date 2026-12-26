@@ -31,7 +31,7 @@ Explicit `serve --sandbox --memory-pool` enables raw-page sharing in the daemon-
 
 References pin slots until mappings are removed; disconnects retain them until pidfd confirms peer exit. The pool owns live shared pages, so its loss fails dependent VMs. It does not supply durable snapshots or process-restart recovery. See [Shared working sets](../daemon/shared-working-set.md) for budgets and failure scope.
 
-Apple Silicon's independent physical-sharing entry is `pvisor-daemon serve --memory-pool --memory-pool-mode physical-pages`, with the socket passed to VMs. It shares 16 KiB host pages using read-only descriptors, immutable slot references and CPU/device barriers for COW mappings. A kqueue process-exit watch protects live references after disconnect. It neither compresses nor supports snapshot/offload or RAM reconstruction after pool loss. Equal guest content can occupy different 16 KiB boundaries, so not all of it is mergeable. See [memory architecture](index.md#direction) for deployment and acceptance links. The region-scanning parameters below describe Linux.
+Apple Silicon's independent physical-sharing entry is `pvisor daemon serve --memory-pool --memory-pool-mode physical-pages`, with the socket passed to VMs. It shares 16 KiB host pages using read-only descriptors, immutable slot references and CPU/device barriers for COW mappings. A kqueue process-exit watch protects live references after disconnect. It neither compresses nor supports snapshot/offload or RAM reconstruction after pool loss. Equal guest content can occupy different 16 KiB boundaries, so not all of it is mergeable. See [memory architecture](index.md#direction) for deployment and acceptance links. The region-scanning parameters below describe Linux.
 
 ### Adaptive region scanning {#adaptive-scan}
 
@@ -71,7 +71,7 @@ and metadata bounds. The Linux x86_64 two-VM correctness probe passed on
 logs recorded scans, successful merges and COW breaks. Reproduce it with:
 
 ```bash
-cargo build --locked -p pvisor-daemon --example compressed_pool_case
+cargo build --locked -p pvisor-cli --example compressed_pool_case
 PVISOR_CASE_VM_LIBRARY_DIR=/absolute/firmware \
   PVISOR_EXPERIMENTAL_MEMORY_METRICS=1 \
   target/debug/examples/compressed_pool_case /tmp/pv-scan-check --physical

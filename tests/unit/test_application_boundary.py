@@ -29,7 +29,8 @@ class ApplicationBoundaryTests(unittest.TestCase):
     def test_application_owns_cli_entry_points_without_leaking_into_engines(self):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
         self.assertEqual(workspace["default-members"], ["apps/cli"])
-        for name in ("cli", "daemon", "shim"):
+        self.assertNotIn("apps/daemon", workspace["members"])
+        for name in ("cli", "shim"):
             self.assertIn(f"apps/{name}", workspace["members"])
             manifest = tomllib.loads((ROOT / f"apps/{name}/Cargo.toml").read_text())
             self.assertEqual(manifest["package"]["name"], f"pvisor-{name}")

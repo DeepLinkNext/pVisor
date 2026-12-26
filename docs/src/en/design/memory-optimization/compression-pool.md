@@ -7,7 +7,7 @@ encoding work save more than coordination and service overhead cost.
 ## Target and current status {#status}
 
 Linux has an experimental sealed compressed pool selected by
-`pvisor-daemon serve --sandbox --memory-pool --memory-pool-mode compressed`. The default
+`pvisor daemon serve --sandbox --memory-pool --memory-pool-mode compressed`. The default
 pool mode remains raw physical-page sharing. Compressed handoff, deduplication,
 budgets, disconnected-reference lifetime and recovery after service exit have
 process-level tests. A Linux x86_64/KVM two-VM correctness probe passed on
@@ -70,7 +70,7 @@ session's references. These counters do not measure physical-memory savings.
 
 ## Validation and constraints {#direction}
 
-`mise run test -- pvisor-daemon` includes actual pool subprocesses, cross-session sharing,
+`mise run test -- pvisor-cli` includes actual pool subprocesses, cross-session sharing,
 service termination followed by local restore, stale-socket preservation and
 pidfd-confirmed release after client exit. `mise run test -- pvisor` covers codecs,
 immutable descriptor validation, content comparison, budgets and transport
@@ -87,7 +87,7 @@ payload blocks in the pool, terminates the service, then checks guest memory
 and virtio-fs round trips. Use fresh short output paths and local firmware:
 
 ```bash
-cargo build --locked -p pvisor-daemon --example compressed_pool_case
+cargo build --locked -p pvisor-cli --example compressed_pool_case
 PVISOR_CASE_VM_LIBRARY_DIR=/absolute/firmware \
   PVISOR_EXPERIMENTAL_MEMORY_METRICS=1 \
   target/debug/examples/compressed_pool_case /tmp/pv-cmp-check

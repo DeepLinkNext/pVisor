@@ -74,8 +74,8 @@ Linux 默认在 `~/.local/share/pvisor/docker/images/image-pack-v1`，macOS 在 
 | 显式 `pvisor pull` | 用户命令 | — | **同步** | 命令返回时镜像已在池中 |
 | 一次性运行 | `PVISOR_OCI_EPHEMERAL=1` | 解包目录 | 不发布 | 省去后台发布的 CPU 和池空间，适合只跑一次的镜像 |
 | 远程导入 | `pvisor image pull NAME --from URI` | 远程发布点，按需 Range 读取 | — | 只下载索引和配置；内容首次访问时从 `file:///`、`s3://`、`gs://` 或 HTTP(S) 镜像站读取，并缓存在用户缓存目录（`~/.cache/pvisor/`）下 |
-| 缓存服务 | `pvisor-daemon serve --cache` | 共享池 | 服务端 prepare | 多个客户端共用一个池；客户端通过 Unix socket 或 loopback TCP 访问 |
-| daemon 预制模板 | `pvisor-daemon prepare-image` | 池，固定 revision | 预制时同步 | 创建沙箱时不访问 registry、不解包镜像 |
+| 缓存服务 | `pvisor daemon serve --cache` | 共享池 | 服务端 prepare | 多个客户端共用一个池；客户端通过 Unix socket 或 loopback TCP 访问 |
+| daemon 预制模板 | `pvisor daemon prepare-image` | 池，固定 revision | 预制时同步 | 创建沙箱时不访问 registry、不解包镜像 |
 
 补充说明：
 
@@ -158,11 +158,11 @@ daemon 在创建沙箱时不拉取、不解包镜像。运维人员先准备模�
 
 ```bash
 # 准备模板：下载基础镜像、写入 daemon 的共享压缩存储，并固定 revision
-pvisor-daemon prepare-image --name py --image python:3.12-slim --images-dir /srv/pvisor/images
+pvisor daemon prepare-image --name py --image python:3.12-slim --images-dir /srv/pvisor/images
 
 # 启动 sandbox 服务
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor-daemon serve --sandbox \
+pvisor daemon serve --sandbox \
   --images-dir /srv/pvisor/images \
   --cgroup-root /sys/fs/cgroup/pvisor \
   --listen 127.0.0.1:8080 \
@@ -209,11 +209,11 @@ curl --fail-with-body -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \
 
 ### 5.3 缓存服务
 
-`pvisor-daemon serve --cache` 单独提供一个共享的镜像池服务，供同机或经 SSH 隧道连接的多个 `pvisor` 客户端使用。客户端设置 `PVISOR_CACHE_SERVER` 后，`pvisor spawn --executor vm` 等入口会自动通过它读取镜像；服务端在 `prepare` 时完成下载和解包，客户端仍然只按需读取。
+`pvisor daemon serve --cache` 单独提供一个共享的镜像池服务，供同机或经 SSH 隧道连接的多个 `pvisor` 客户端使用。客户端设置 `PVISOR_CACHE_SERVER` 后，`pvisor spawn --executor vm` 等入口会自动通过它读取镜像；服务端在 `prepare` 时完成下载和解包，客户端仍然只按需读取。
 
 ```bash
 # 服务端
-pvisor-daemon serve --cache --cache-listen tcp://127.0.0.1:7447
+pvisor daemon serve --cache --cache-listen tcp://127.0.0.1:7447
 
 # 客户端经 SSH 隧道访问
 ssh -N -L 7447:127.0.0.1:7447 server

@@ -326,9 +326,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - component: daemon
-            package: pvisor-daemon
-            test_args: ""
           - component: shim
             package: pvisor-shim
             test_args: ""
@@ -690,7 +687,7 @@ jobs:
 
       - name: Test portable daemon cache service on macOS
         if: runner.os == 'macOS' && matrix.shard == 'core'
-        run: mise run test -- pvisor-daemon -- --test cache
+        run: mise run test -- pvisor-cli -- --test cache
 
       - name: Report macOS Hypervisor availability
         if: runner.os == 'macOS'

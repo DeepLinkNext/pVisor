@@ -311,7 +311,7 @@ The runner must bound the callback's wait and keep the selected image/overlay
 owners alive through teardown. Failure aborts the guest launch; the slot is
 not reusable. Snapshot/restore, guest-idle handoff and non-Linux firmware
 profiles are unsupported. Existing `overlay` attachments remain eager.
-The daemon uses this primitive for its [opt-in VM pool](../../apps/daemon/README.md#opt-in-vm-warm-pool).
+The daemon uses this primitive for its [opt-in VM pool](../../apps/cli/DAEMON.md#opt-in-vm-warm-pool).
 
 Run the hardware regression with trusted Linux firmware and the
 `x86_64-unknown-linux-musl` Rust target installed:
@@ -912,7 +912,7 @@ Linux 快照分支的物理页扫描器按 VM 记录连续有采样但未提交�
 确定性测试覆盖两种页大小的完整遍历、公平性、升降级、负载变化、字节预算
 一致性、查询错误传播与元数据上限；已有真实
 映射测试也断言 COW/复核失败的反馈。双 VM correctness driver 的 `--physical`
-模式见 [daemon README](../../apps/daemon/README.md#validation)。
+模式见 [daemon README](../../apps/cli/DAEMON.md#validation)。
 
 daemon sealed store 的编码、IPC 和描述符校验在 pVisor 中；本 crate 仅持有
 `ColdRamStore` 引用。对象交付后 restore/release 不执行 IPC，池丢失停止新发布但

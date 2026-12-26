@@ -329,7 +329,7 @@ semantics.
 ## Exec-in-VM through the guest control protocol (feature `vm`)
 
 Exec into a VM task rides the same `pvisor-guest` control protocol the CLI
-and `pvisor-daemon` use — there is no shim-specific guest agent any more.
+and `pvisor daemon` use — there is no shim-specific guest agent any more.
 The guest supervisor starts its host-only vsock listener (port 1025) from
 `/.pvisor-guest.json` whenever `control` is enabled (`io.pvisor.vm.exec=off`
 disables exec: neither the listener nor the host proxy exists, and the shim

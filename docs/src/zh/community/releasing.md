@@ -8,7 +8,7 @@ wheel 不包含 PyO3 扩展，也不使用 Maturin。
 
 - Python `pvisor` 版本标记，不是启动器；
 - 两个原生脚本 `pvisor`、`pvisor-replay`，直接安装到环境的 bin 目录；
-- 独立构建的 `pvisor-daemon`，Linux x86_64 和 macOS ARM64 wheel 均包含；
+- 内置的 `pvisor daemon`，Linux x86_64 和 macOS ARM64 wheel 均包含；
 - `libkrunfw.SOURCE` 来源记录；两个平台都内嵌压缩 guest 内核，不交付固件共享库。
 
 发布集包含 Linux x86_64 和 Apple Silicon macOS wheel、原生 `.tar.gz` 归档、
@@ -197,7 +197,7 @@ daemon 与固件作为一个安装单元升级，避免部分更新造成不兼�
 最终布局 smoke test 覆盖原生归档软链接和 Python 环境中的 companion 定位；
 稳定发布还在 macOS 执行 Homebrew 安装测试。安装器应支持指定版本、用户级目录、校验、升级、回退和
 卸载；卸载保留 Session 与用户缓存。包管理器安装的程序由该包管理器升级。
-安装 daemon 可执行文件与注册、启动系统服务分开进行。
+安装 CLI与注册、启动系统服务分开进行。
 
 首批继续覆盖 Linux x86_64 与 macOS arm64。扩大平台支持前，增加相应原生验收。
 渠道验收除版本输出外，还需覆盖首次有效执行、已有暂存审查流程、升级和卸载；

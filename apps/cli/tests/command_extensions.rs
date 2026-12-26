@@ -52,7 +52,8 @@ fn linked_frontend_dispatches_companions_from_the_real_installation() {
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), installation.join("pvisor")).unwrap();
     let kernel = links.join("pvisor");
     symlink(installation.join("pvisor"), &kernel).unwrap();
-    for name in ["daemon", "replay"] {
+    {
+        let name = "replay";
         let filename = format!("pvisor-{name}");
         let companion = installation.join(&filename);
         fs::write(&companion, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 42\n").unwrap();
@@ -158,7 +159,7 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
 }
 
 #[test]
-fn daemon_companion_is_discovered_inertly_and_forwards_management_commands() {
+fn daemon_is_builtin_and_never_executes_a_sibling() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
@@ -179,31 +180,114 @@ fn daemon_companion_is_discovered_inertly_and_forwards_management_commands() {
         command_names(&String::from_utf8_lossy(&help.stdout), "Agent Commands").contains(&"daemon")
     );
     assert!(!marker.exists());
-    for (args, expected) in [
-        (
-            vec![
-                "daemon",
-                "start",
-                "--memory-pool",
-                "--state",
-                "space argument",
-            ],
-            "start\n--memory-pool\n--state\nspace argument\n",
-        ),
-        (vec!["help", "daemon"], "--help\n"),
-        (
-            vec!["help", "daemon", "registry", "list"],
-            "help\nregistry\nlist\n",
-        ),
-        (vec!["help", "daemon", "stop"], "help\nstop\n"),
-        (vec!["daemon", "status"], "status\n"),
-        (vec!["daemon", "stop"], "stop\n"),
+    let state = temporary.path().join("space argument");
+    for args in [
+        vec!["daemon", "--help"],
+        vec!["help", "daemon"],
+        vec!["help", "daemon", "registry", "list"],
+        vec!["help", "daemon", "stop"],
+        vec![
+            "daemon",
+            "start",
+            "--memory-pool",
+            "--state",
+            "space argument",
+            "--help",
+        ],
+        vec!["daemon", "protocol"],
     ] {
-        let output = Command::new(&kernel).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(42));
-        assert_eq!(output.stdout, expected.as_bytes());
+        let output = Command::new(&kernel)
+            .args(&args)
+            .current_dir(temporary.path())
+            .env("PVISOR_DAEMON_HOME", &state)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(!output.stdout.is_empty());
     }
-    assert!(marker.exists());
+    for command in ["status", "stop"] {
+        let output = Command::new(&kernel)
+            .args(["daemon", command, "--state"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_ne!(output.status.code(), Some(42));
+    }
+    assert!(!marker.exists() && !state.exists());
+}
+
+fn pool_endpoint(root: &std::path::Path) -> std::os::unix::net::UnixListener {
+    let socket = root.join("control.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn wait_for_resolver(
+    listener: &std::os::unix::net::UnixListener,
+    child: &mut std::process::Child,
+) -> std::os::unix::net::UnixStream {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let request: serde_json::Value =
+                    pvisor::host_transport::read_host_frame_sync(&mut stream).unwrap();
+                assert_eq!(request["operation"], "status");
+                assert_eq!(request["protocol"], 1);
+                // The resolver is a child of the frontend, not the Session owner.
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()
+                    .unwrap();
+                let _guard = runtime.enter();
+                let cloned = stream.try_clone().unwrap();
+                cloned.set_nonblocking(true).unwrap();
+                let resolver = tokio::net::UnixStream::from_std(cloned)
+                    .unwrap()
+                    .peer_cred()
+                    .unwrap()
+                    .pid()
+                    .unwrap();
+                stream.set_nonblocking(false).unwrap();
+                let ps = Command::new("ps")
+                    .args(["-p", &resolver.to_string(), "-o", "ppid="])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&ps.stdout).trim(),
+                    child.id().to_string()
+                );
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("accept resolver: {e}"),
+        }
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            use std::io::Read;
+            let mut error = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            panic!("resolver did not connect: {error}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -211,13 +295,9 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
-    let marker = temporary.path().join("executed");
-    let parent_marker = temporary.path().join("parent");
-    let companion = temporary.path().join("pvisor-daemon");
-    fs::write(&companion, format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$PPID\" > '{}'\nprintf 'pool-unavailable-canary\\n' >&2\nexit 7\n", marker.display(), parent_marker.display()
-    )).unwrap();
-    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+    let state = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = pool_endpoint(&state);
     for args in [
         vec!["run", "--memory-pool", "auto", "unused-image"],
         vec!["run", "-M", "unused-image"],
@@ -232,15 +312,22 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
             "/bin/true",
         ],
     ] {
-        let child = Command::new(&kernel)
+        let mut child = Command::new(&kernel)
             .args(args)
+            .env("PVISOR_DAEMON_HOME", &state)
             .env("PVISOR_DOCKER_HOME", temporary.path().join("containers"))
             .env("PVISOR_RUN_HOME", temporary.path().join("sessions"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let frontend_pid = child.id();
+        let mut resolver = wait_for_resolver(&listener, &mut child);
+        pvisor::host_transport::write_host_frame_sync(
+            &mut resolver,
+            &serde_json::json!({"Err":"pool-unavailable-canary"}),
+        )
+        .unwrap();
+        drop(resolver);
         let output = child.wait_with_output().unwrap();
         assert!(!output.status.success());
         assert!(
@@ -248,13 +335,6 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read(&marker).unwrap(), b"resolve-memory-pool\n");
-        assert_eq!(
-            fs::read_to_string(&parent_marker).unwrap(),
-            frontend_pid.to_string(),
-            "user-wide services must start outside the Session owner's cleanup tree"
-        );
-        fs::remove_file(&marker).unwrap();
     }
     // Explicit sockets preserve the old fail-closed path and do not bootstrap.
     let socket = temporary.path().join("missing.sock");
@@ -262,73 +342,46 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
         .args(["run", "--memory-pool"])
         .arg(socket)
         .arg("unused-image")
+        .env("PVISOR_DAEMON_HOME", &state)
         .env("PVISOR_DOCKER_HOME", temporary.path().join("containers"))
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(!marker.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let output = Command::new(&kernel)
         .args(["images", "-q"])
+        .env("PVISOR_DAEMON_HOME", &state)
         .env("PVISOR_DOCKER_HOME", temporary.path().join("containers"))
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(!marker.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
-fn session_pool_startup_remains_cancellable_while_the_companion_waits() {
+fn session_pool_startup_remains_cancellable_while_the_resolver_waits() {
     use std::time::{Duration, Instant};
     let temporary = tempfile::tempdir().unwrap();
     let binary = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &binary).unwrap();
-    let ready = temporary.path().join("ready");
-    let release = temporary.path().join("release");
-    let done = temporary.path().join("done");
-    struct Release(std::path::PathBuf, std::path::PathBuf);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            let _ = fs::write(&self.0, b"");
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !self.1.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-    let _release = Release(release.clone(), done.clone());
-    let companion = temporary.path().join("pvisor-daemon");
-    fs::write(
-        &companion,
-        format!(
-            "#!/bin/sh\n: > '{}'\nn=0\nwhile test ! -f '{}' && test \"$n\" -lt 3000; do sleep 0.02; n=$((n+1)); done\n: > '{}'\nexit 7\n",
-            ready.display(),
-            release.display(),
-            done.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+    let state = temporary.path().canonicalize().unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = pool_endpoint(&state);
     let mut child = Command::new(binary)
+        .env("PVISOR_DAEMON_HOME", &state)
         .args(["spawn", "-M", "--rootfs", "/", "--", "/bin/true"])
         .env("PVISOR_RUN_HOME", temporary.path().join("sessions"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // Cold copied executables can take longer to launch on macOS CI.
-    // This is setup time; the SIGINT response deadline below stays at five seconds.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !ready.exists() {
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        panic!(
-            "resolver did not start: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let resolver = wait_for_resolver(&listener, &mut child);
     // The child is still ours and has not been reaped, so its PID cannot recycle.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -343,9 +396,9 @@ fn session_pool_startup_remains_cancellable_while_the_companion_waits() {
     if !finished {
         let _ = child.kill();
     }
-    fs::write(release, b"").unwrap();
+    drop(resolver);
     let output = child.wait_with_output().unwrap();
-    assert!(finished, "cancellation waited for companion startup");
+    assert!(finished, "cancellation waited for resolver startup");
     assert_eq!(
         output.status.code(),
         Some(130),
@@ -551,13 +604,10 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
         docker.join(" "),
         "build builder compose container cp exec export help image images inspect kill logs network ps pull push restart rm rmi run start stop volume wait"
     );
-    let core: Vec<_> = agent
-        .into_iter()
-        .filter(|name| !matches!(*name, "daemon" | "replay"))
-        .collect();
+    let core: Vec<_> = agent.into_iter().filter(|name| *name != "replay").collect();
     assert_eq!(
         core.join(" "),
-        "apply checkpoint drop feature fork resume review spawn stage status suspend vm-check"
+        "apply checkpoint daemon drop feature fork resume review spawn stage status suspend vm-check"
     );
     let positions = [
         "Docker-compatible Commands:",
@@ -755,20 +805,12 @@ fn isolated_core_keeps_session_commands_and_runs_without_extensions() {
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     for name in [
-        "run", "build", "spawn", "status", "kill", "pull", "images", "rmi", "exec", "ps", "start",
-        "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help",
+        "daemon", "run", "build", "spawn", "status", "kill", "pull", "images", "rmi", "exec", "ps",
+        "start", "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help",
     ] {
         assert!(help.contains(&format!("\n  {name} ")), "{help}");
     }
-    for name in [
-        "env",
-        "service",
-        "daemon",
-        "memory-pool",
-        "tui",
-        "replay",
-        "cache",
-    ] {
+    for name in ["env", "service", "memory-pool", "tui", "replay", "cache"] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
     let output = Command::new(&kernel)
@@ -805,7 +847,7 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
     let untrusted = tempfile::tempdir().unwrap();
     let kernel = installation.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
-    for name in ["daemon", "tui", "probe"] {
+    for name in ["replay", "tui", "probe"] {
         let path = untrusted.path().join(format!("pvisor-{name}"));
         fs::write(&path, "#!/bin/sh\nexit 42\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -816,7 +858,7 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
             .unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
-        if name == "daemon" {
+        if name == "replay" {
             assert!(error.contains("companion is not installed"), "{error}");
         } else {
             assert!(!error.contains("was removed"), "{error}");

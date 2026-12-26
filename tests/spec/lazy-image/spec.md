@@ -100,7 +100,7 @@ full OCI metadata queries then fail explicitly. Ordinary import requires it.
 
 Prepared templates preserve engine/profile flags, entrypoint, cmd, environment,
 E2B resource/version settings and the pinned image. Reject invalid launch
-profiles before updating the record. Rebind only host-local paths. `pvisor-daemon prepare-image` and `registry` remain available until a
+profiles before updating the record. Rebind only host-local paths. `pvisor daemon prepare-image` and `registry` remain available until a
 separate equivalent migration is specified; this request retires only `image`.
 The image commands access the prepared catalog in-process through the daemon
 crate's Rust API. Daemon serve consumes the same prepared records.
@@ -138,7 +138,7 @@ The CLI no longer prepares local VM baselines through `cache prepare-rootfs`
 or `cache prepare-workspace`. The Rust SDK can prepare either base, and VM
 launches can still select a prepared base by store and ID.
 
-## pvisor-daemon image retirement
+## pvisor daemon image retirement
 
 | Legacy operation | Replacement |
 | --- | --- |
@@ -147,9 +147,9 @@ launches can still select a prepared base by store and ID.
 | `image NAME --pull` | `pvisor image pull NAME --images-dir DIR --refresh` |
 | Local `image NAME` query | `pvisor image inspect NAME --images-dir DIR` |
 
-These rows refer to both `pvisor-daemon image` and `pvisor daemon image`.
+These rows refer to `pvisor daemon image`.
 
-Daemon help omits `image`. Invoking either old spelling fails with a
+Daemon help omits `image`. Invoking `pvisor daemon image` fails with a
 `pvisor image` migration diagnostic before creating state or starting a
 service. `prepare-image`, `registry` and service start/status/stop/serve
 remain available.
@@ -183,7 +183,7 @@ prepare-image fixes its build platform to linux/amd64, including no-RUN builds.
 An arm64 host reports that prerequisite failure.
 
 Retain `pvisor-cli/tests/cache_backends.rs` and
-`pvisor-daemon/tests/image_repository.rs` as the evidence owners for signed S3,
+`apps/cli/tests/image_repository.rs` as the evidence owners for signed S3,
 conditional writes, lost acknowledgements, bounded faults/retries, mirror trust,
 atomic refresh and concurrent configuration. Their TLS and KVM
 guest/mmap/credential tests require explicit native runs.

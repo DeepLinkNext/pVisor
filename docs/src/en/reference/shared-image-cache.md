@@ -1,6 +1,6 @@
 # Shared image cache and storage backends
 
-Use `pvisor push` to distribute a local image, and use the Rust cache client to inspect immutable image contents. `pvisor-daemon serve --cache` prepares OCI images for VM clients and stores their indexes and content in the local Image Pack pool. File queries select a pinned `image_handle` and do not contact an OCI registry.
+Use `pvisor push` to distribute a local image, and use the Rust cache client to inspect immutable image contents. `pvisor daemon serve --cache` prepares OCI images for VM clients and stores their indexes and content in the local Image Pack pool. File queries select a pinned `image_handle` and do not contact an OCI registry.
 
 ## Local image directory {#local-image-store}
 
@@ -37,7 +37,7 @@ Image records bind the selected platform and the content-pool revision.
 
 Filesystem, S3, Google Cloud Storage and cache servers write [Image Pack V1](../design/experimental/image-pack/index.md). New pools default to a 32 MiB blob target; to initialize a separate pool at 64 MiB, set `PVISOR_IMAGE_BLOB_TARGET_MIB=64` on the writer. Existing pools keep their initialized policy.
 
-For `PVISOR_CACHE_LOCATION`, the URL scheme selects the backend; `PVISOR_CACHE_BACKEND` is unnecessary. Direct storage backends do not require `pvisor-daemon serve --cache`. Without a repository URL, existing cache server discovery applies.
+For `PVISOR_CACHE_LOCATION`, the URL scheme selects the backend; `PVISOR_CACHE_BACKEND` is unnecessary. Direct storage backends do not require `pvisor daemon serve --cache`. Without a repository URL, existing cache server discovery applies.
 
 | URL | Access | Use case |
 |---|---|---|
@@ -109,7 +109,7 @@ Actual S3 traffic includes control objects, metadata pages, and complete data ch
 
 Implementation lives in `crates/pvisor/src/image/cache/`:
 
-`pvisor-daemon serve --cache` owns the server entry point. The runtime exports the Rust client.
+`pvisor daemon serve --cache` owns the server entry point. The runtime exports the Rust client.
 
 ```text
 cache/
@@ -141,14 +141,14 @@ cache/
 Start the cache server, then send a Prepare request through the Rust client. The source example `cache_probe` takes a request as JSON, or reads a whole file by handle and path. Its process uses `CacheClient::from_env()`. Use `Request::List`, `Request::Stat` and `Request::Read` for file-level diagnosis in your own tools.
 
 ```sh
-pvisor-daemon serve --cache
+pvisor daemon serve --cache
 
 # From a checkout, in a separate terminal on an amd64 host:
 cargo run --locked -p pvisor --example cache_probe -- \
   '{"op":"prepare","image":"alpine:3.20","architecture":"amd64"}'
 ```
 
-`PVISOR_CACHE_SERVER` selects the endpoint for client/server; `pvisor-daemon serve --cache --cache-listen` overrides it on the server. The default is `unix://<dirs::cache_dir()>/pvisor/cache.sock`:
+`PVISOR_CACHE_SERVER` selects the endpoint for client/server; `pvisor daemon serve --cache --cache-listen` overrides it on the server. The default is `unix://<dirs::cache_dir()>/pvisor/cache.sock`:
 
 - macOS: `~/Library/Caches/pvisor/cache.sock`
 - Linux: `$XDG_CACHE_HOME/pvisor/cache.sock`, usually `~/.cache/pvisor/cache.sock`
@@ -180,7 +180,7 @@ For remote servers, use authenticated loopback TCP through SSH:
 ```sh
 # 服务端：通过你的密钥管理/命令行设置一个强共享密钥。
 export PVISOR_CACHE_TOKEN='YOUR_RANDOM_SECRET'
-pvisor-daemon serve --cache --cache-listen tcp://127.0.0.1:7447
+pvisor daemon serve --cache --cache-listen tcp://127.0.0.1:7447
 
 # 客户端机器上，保持该隧道运行：
 ssh -N -L 7447:127.0.0.1:7447 your-server

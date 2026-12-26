@@ -30,7 +30,7 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor/` | 可嵌入运行时、Session/Execution 编排、执行器、持久化 Session 服务、镜像准备和缓存机制 |
 | `apps/cli/` | 两个应用二进制、CLI 命令、终端适配和 replay 伴随程序分派 |
 | `crates/pvisor-vm/` | 原生 VM 运行时、跨平台 API、私有 VMM／平台实现、内嵌 guest 和内核／固件接入 |
-| `apps/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
+| `apps/cli/src/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
 | `crates/pvisor-core/` | Operation、Placement、策略、对外交互和 Event 契约 |
 | `crates/pvisor-journal/` | 共享事实 Journal 存储与读取 |
 | `crates/pvisor-gateway/` | Agent 协议转发、转换、采集与投影 |
@@ -83,8 +83,8 @@ core, guest ──> 不依赖其他 workspace crate
 | `pvisor/src/session*`、`runtime/execution/mod.rs` | 一次 Execution 的驱动准备、执行与收尾 |
 | `pvisor/src/runtime/completion.rs` | Bundle 字节与终态结果绑定的完成提交及读取验证 |
 | `pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
-| `apps/daemon/src/daemon/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
-| `apps/daemon/src/native/`、`prepared_image.rs` | OpenSandbox/E2B guest 协议适配与模板发布 |
+| `apps/cli/src/daemon/sandbox/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
+| `apps/cli/src/daemon/native/`、`prepared_image.rs` | OpenSandbox/E2B guest 协议适配与模板发布 |
 | `pvisor-replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
 
 CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件系统和网络实现分别留在所属 crate。共享策略与 wire DTO 由 Core 定义，普通 Session 与 daemon 复用进程内控制，但保留各自鉴权、准入、存储与确认清理。

@@ -116,7 +116,7 @@ owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
 bootstrap, terminal/rendering code and companion discovery.
 Cache storage, CacheClient and the optional node resource client remain runtime
-components. `pvisor-daemon serve --cache` owns the server entry point.
+components. `pvisor daemon serve --cache` owns the server entry point.
 Dockerfile builds have a separate, user-private RUN checkpoint cache under
 `PVISOR_DOCKER_HOME/build-cache-v1`. Its identity includes the native base digest,
 instruction prefix, in-scope arguments, selected COPY inputs, execution settings,
@@ -168,7 +168,7 @@ therefore reach captured output instead of failing with EBUSY; PID 1 drains the
 existing relays before reporting workload completion.
 With `run -t` and no `-i`, all three workload descriptors use the PTY, but no
 host-input attachment is opened. Non-TTY closed stdin still receives EOF.
-Session commands use `pvisor`; `pvisor-daemon` owns cache and sandbox services and its optional
+Session commands use `pvisor`; `pvisor daemon` owns cache and sandbox services and its optional
 pool. Replay is a
 Session frontend, not a runtime dependency. Cross-node placement and distributed scheduling
 belong to external orchestrators, not this crate.
@@ -1185,14 +1185,14 @@ CLI/daemon controls or per-source timing thresholds in this revision.
 
 ## Resource ownership and local cold compression
 
-`pvisor-daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
-the daemon starts or reuses its detached `pvisor-daemon memory-pool --directory DIR`
+`pvisor daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
+the daemon starts or reuses its detached `pvisor daemon memory-pool --directory DIR`
 component. Linux `--memory-pool-mode compressed` selects shared sealed compressed
 objects instead of default physical-page sharing. Compressed clients retain
 validated handles and local recovery after pool loss, while new publication
 stops. Physical/legacy pool loss still fails dependent VMs. API restart does not
 provide pool-process or host-reboot recovery. Reserve pool/host overhead outside
-sandbox admission limits. See the [daemon boundary](../../apps/daemon/README.md).
+sandbox admission limits. See the [daemon boundary](../../apps/cli/DAEMON.md).
 
 Physical pool publication computes the complete page identity once per incoming
 page. Existing slots are compared byte-for-byte through the owner's read-only
@@ -1230,7 +1230,7 @@ window. This exercises the physical pager's successful-file-READ hints through
 the normal rootfs path, with full payload and private-write validation.
 
 The Rust `pvisor::cache::CacheClient` exposes the cache protocol, and
-`pvisor-daemon serve --cache` serves the cache. The optional `vm.node_socket`
+`pvisor daemon serve --cache` serves the cache. The optional `vm.node_socket`
 connects to a caller-provided same-host resource service; the runtime retains its
 client protocol and connection pins for restored RAM. No node server, owner
 registry or bounded-warming service is bundled. The daemon has no node
@@ -1598,7 +1598,7 @@ bind the returned generations to the pressure owner before dispatch. Only
 the owner may transition these children. Use Wait/Acquire at model wait
 boundaries and check guest readiness again before dispatch. The CLI does
 not infer wait times or select a pressure threshold. See the
-[pressure owner workflow](../../apps/daemon/README.md#pressure-managed-live-oci-fork-linux-x86-64).
+[pressure owner workflow](../../apps/cli/DAEMON.md#pressure-managed-live-oci-fork-linux-x86-64).
 
 With pressure management, `--memory-pool SOCKET` enables physical sharing
 of private pages across children in the same trust domain. The parent has
@@ -1983,7 +1983,7 @@ Application sources live under `../../apps/cli/`: `src/cli.rs`, `src/session/`,
 `src/docker/`, `src/host/`, `src/terminal/`, `src/companions.rs`,
 and two entries in `src/bin/`: `pvisor`
 and `pvisor-replay`. Daemon pool lifecycle belongs in
-`../../apps/daemon/src/memory_pool.rs`; the node client remains in `src/node.rs`.
+`../../apps/cli/src/daemon/memory_pool.rs`; the node client remains in `src/node.rs`.
 Feature listing and cache argument
 parsing also live in the application. Executable-dependent integration tests
 live in its `tests/`; runtime-only tests remain here. Tests combining command

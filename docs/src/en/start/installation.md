@@ -261,4 +261,4 @@ To modify or build the native programs, follow the [development instructions](..
 
 ### Single-node Daemon {#daemon}
 
-Release packages include `pvisor-daemon`. For OpenSandbox/E2B SDK access, follow the [Daemon guide](../guides/daemon/index.md) to prepare a Linux/KVM node and delegated cgroup v2, and check support for your chosen APIs. Both quick-start examples use the CLI and require no running Daemon.
+Release packages include `pvisor daemon`. For OpenSandbox/E2B SDK access, follow the [Daemon guide](../guides/daemon/index.md) to prepare a Linux/KVM node and delegated cgroup v2, and check support for your chosen APIs. Both quick-start examples use the CLI and require no running Daemon.

@@ -96,6 +96,7 @@ fn decorate(command: Command) -> Command {
             "pvisor" => "container run",
             "pvisor builder" => "prune",
             "pvisor checkpoint" => "list",
+            "pvisor daemon" => "registry list",
             "pvisor compose" => "up",
             _ => "ls",
         };
@@ -189,6 +190,17 @@ fn examples(path: &str) -> &'static [&'static str] {
         _ => {}
     }
     match path {
+        "daemon" => &["status"],
+        "daemon start" | "daemon stop" | "daemon status" => &["--state .pvisor/daemon"],
+        "daemon serve" => &["--cache --cache-listen unix:///tmp/pvisor-cache.sock"],
+        "daemon protocol" | "daemon registry list" => &[""],
+        "daemon prepare-image" => &["--name ubuntu --image ubuntu:24.04"],
+        "daemon pressure-serve" => &["--state ./pressure --config pressure.json"],
+        "daemon pressure-request" => &["--socket ./pressure/pressure.sock --request request.json"],
+        "daemon registry" => &["list"],
+        "daemon registry add" => &["mirror https://mirror.example/pvisor --download-only"],
+        "daemon registry move" => &["mirror 1"],
+        "daemon registry remove" => &["mirror"],
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],

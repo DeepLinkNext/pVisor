@@ -70,7 +70,7 @@ The public workflow is simple: start a Session, inspect evidence, then decide wh
 
 ## Core commands and service boundaries
 
-Top-level commands follow their objects: container commands manage independent VMs, while Session/workspace operations remain flat. Sandbox lifecycle and optional pool ownership use the separate `pvisor-daemon` executable; Image publication uses `pvisor push`. Cache serving uses `pvisor-daemon serve --cache`. `replay` creates Sessions from trajectories. Root help has three groups: Commands for Docker-compatible container operations, Agent Commands for Session execution, review and checkpoints, and Tools for daemon services, replay and feature queries. See the [CLI reference](../reference/cli.md) for the command list and `pvisor help COMMAND` for options.
+Root help separates Docker-compatible commands from Agent Commands. The latter include Session operations, the built-in `pvisor daemon` command and the installed `replay` companion. The manager, memory pool, cache worker and VM supervisors run as separate processes using the same `pvisor` executable. Ordinary Sessions do not require a running daemon. See the [CLI reference](../reference/cli.md) for the command list and `pvisor help COMMAND` for options.
 
 | Responsibility | Entry |
 |---|---|
@@ -78,22 +78,22 @@ Top-level commands follow their objects: container commands manage independent V
 | Inspect, review and accept file changes | `inspect`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
-| Local sandbox lifecycle | `pvisor-daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
-| Immutable image cache | Rust CacheClient; `pvisor-daemon serve --cache` |
-| Optional daemon-owned shared pages | `pvisor-daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
+| Local sandbox lifecycle | `pvisor daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
+| Immutable image cache | Rust CacheClient; `pvisor daemon serve --cache` |
+| Optional daemon-owned shared pages | `pvisor daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
 Resource tools use their own executables. Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. Direct `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` explicitly reject with migration guidance instead of default-running a workload; `pvisor spawn -- ctrl` remains explicit workload intent, not a control API alias.
 
 ```bash
-pvisor-daemon serve --help
-pvisor-daemon protocol
+pvisor daemon serve --help
+pvisor daemon protocol
 pvisor push --help
-pvisor-daemon memory-pool --help
+pvisor daemon memory-pool --help
 ```
 
-Use `pvisor-daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.
+Use `pvisor daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.
 
 Tools come from a static table and only a trusted installation directory; discovery neither searches PATH nor executes companions. The directory/executables belong to the current user or root, must not be group/world writable, and reject symlinks. Unix `exec` preserves argv, stdio, signals and exit codes. Tool `--help`/`--version` arguments pass through unchanged, and tools cannot shadow Session commands. See the [daemon architecture](daemon/index.md) and [operations](daemon/operations.md) for sandbox deployment and native resource budgets.
 

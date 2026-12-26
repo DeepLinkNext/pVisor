@@ -8,12 +8,7 @@ while IFS= read -r key; do
 done < <(compgen -e)
 export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 export PVISOR_DAEMON_HOME="$CASE_ROOT/daemon"
-LAZY_DAEMON_BIN="$(dirname "$SUBJECT_BIN")/pvisor-daemon"
 cp "${BASH_SOURCE[0]}" "$CASE_ROOT/lazy-fixtures.bash"
-
-lazy_require_daemon() {
-  test -x "$LAZY_DAEMON_BIN" || { echo 'missing sibling pvisor-daemon' >&2; exit 77; }
-}
 
 lazy_require_cache_client() {
   test -x "${PVISOR_CASE_CACHE_PROBE:-}" || { echo 'missing Rust cache client fixture' >&2; exit 77; }

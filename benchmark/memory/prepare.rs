@@ -422,9 +422,9 @@ fn pool(
                 "--offline",
                 "--release",
                 "-p",
-                "pvisor-daemon",
+                "pvisor-cli",
                 "--bin",
-                "pvisor-daemon",
+                "pvisor",
             ]),
             900,
         )?;
@@ -482,7 +482,7 @@ fn pool(
                 target.join("x86_64-unknown-linux-musl/release/pvisor-memory-guest"),
                 "worker",
             ),
-            (repository.join("target/release/pvisor-daemon"), "daemon"),
+            (repository.join("target/release/pvisor"), "daemon"),
             (firmware, "firmware"),
             (kernel, "kernel"),
             (firecracker, "firecracker"),
@@ -699,9 +699,9 @@ fn scanner(output: PathBuf, rootfs: PathBuf, firmware: PathBuf) -> Result<()> {
                 "--example",
                 "vm_memory_scale",
                 "-p",
-                "pvisor-daemon",
+                "pvisor-cli",
                 "--bin",
-                "pvisor-daemon",
+                "pvisor",
             ]),
             900,
         )?;
@@ -711,10 +711,7 @@ fn scanner(output: PathBuf, rootfs: PathBuf, firmware: PathBuf) -> Result<()> {
                 repository.join("target/release/examples/vm_memory_scale"),
                 "probe",
             ),
-            (
-                repository.join("target/release/pvisor-daemon"),
-                "pool-daemon",
-            ),
+            (repository.join("target/release/pvisor"), "pool-daemon"),
             (firmware, "firmware"),
         ] {
             copy_file(&source, &root.join(name))?;

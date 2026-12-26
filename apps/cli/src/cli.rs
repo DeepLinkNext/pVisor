@@ -38,6 +38,8 @@ pub(crate) enum Command {
     },
     #[command(flatten)]
     Container(docker::DockerCommand),
+    /// Manage same-user shared services and native sandboxes.
+    Daemon(Box<crate::daemon::Args>),
     /// List runtime experiments.
     Feature(crate::features::FeatureArgs),
     #[command(about = args::RUN_COMMAND_ABOUT, long_about = args::RUN_COMMAND_LONG_ABOUT)]
@@ -160,7 +162,7 @@ fn reject_retired_command(args: &[OsString]) -> anyhow::Result<()> {
             "`pvisor ctrl` has been retired; use status SESSION, suspend SESSION --vm-pause/--vm-offload, or resume SESSION"
         ),
         Some("service") => anyhow::bail!(
-            "`pvisor service` has been retired; invoke pvisor-daemon directly; the daemon manages shared services and the memory pool"
+            "`pvisor service` has been retired; use pvisor daemon to manage shared services and the memory pool"
         ),
         _ => {}
     }
@@ -290,6 +292,9 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     }
     let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
+    if matches!(options, [group, child, ..] if group == "daemon" && child == "image") {
+        eprintln!("Use pvisor image --help for image commands.");
+    }
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")
     {
@@ -332,7 +337,7 @@ fn dispatch(
 ) -> anyhow::Result<()> {
     if !matches!(
         command,
-        Command::Feature(_) | Command::VmCheck { .. } | Command::Container(_)
+        Command::Feature(_) | Command::VmCheck { .. } | Command::Container(_) | Command::Daemon(_)
     ) {
         mark_session_start(startup_entry);
     }
@@ -356,6 +361,7 @@ fn dispatch(
     let request = match command {
         Command::VmCheck { json } => return vm_check::print(json),
         Command::Feature(query) => return query.print(&features),
+        Command::Daemon(args) => return crate::daemon::dispatch(*args),
         Command::Container(command) => {
             let failure_code = command.failure_exit_code();
             match docker::run(command) {

@@ -9,7 +9,6 @@ description = "Run a coding agent in a staged workspace, review its file changes
 resolver = "3"
 members = [
     "apps/cli",
-    "apps/daemon",
     "apps/shim",
     "crates/pvisor-vm",
     "crates/pvisor-core",
@@ -66,7 +65,6 @@ pvisor-journal = { path = "crates/pvisor-journal" }
 pvisor-core = { path = "crates/pvisor-core" }
 pvisor-containers = { path = "crates/pvisor-containers" }
 pvisor-cli = { path = "apps/cli" }
-pvisor-daemon = { path = "apps/daemon", default-features = false }
 pvisor-gateway = { path = "crates/pvisor-gateway", default-features = false }
 pvisor-overlayfs = { path = "crates/pvisor-overlayfs", default-features = false }
 pvisor-overlay-core = { path = "crates/pvisor-overlay-core" }

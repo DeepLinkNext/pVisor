@@ -3,7 +3,7 @@ use super::{
     format::{Format, write_table},
     query::Filters,
 };
-use pvisor_daemon::api::{PreparedCatalog, PreparedCatalogService};
+use crate::daemon::contracts::PreparedCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 

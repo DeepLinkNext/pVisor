@@ -9,16 +9,10 @@ pub(crate) struct Companion {
     pub description: &'static str,
 }
 
-const ROOT_COMMANDS: &[Companion] = &[
-    Companion {
-        name: "daemon",
-        description: "Manage same-user shared services",
-    },
-    Companion {
-        name: "replay",
-        description: "Replay an agent-native trajectory",
-    },
-];
+const ROOT_COMMANDS: &[Companion] = &[Companion {
+    name: "replay",
+    description: "Replay an agent-native trajectory",
+}];
 
 fn companion(name: &str) -> Option<&'static Companion> {
     ROOT_COMMANDS.iter().find(|command| command.name == name)
@@ -100,12 +94,6 @@ pub(crate) fn dispatch_if_installed(args: &[OsString], has_features: bool) -> an
         };
         if rest.len() == 1 {
             return dispatch(target.name, &["--help".into()]);
-        }
-        if target.name == "daemon" {
-            // Keep mutating subcommands in clap's help-only lookup.
-            let mut path = vec![OsString::from("help")];
-            path.extend_from_slice(&rest[1..]);
-            return dispatch(target.name, &path);
         }
         return Ok(());
     }

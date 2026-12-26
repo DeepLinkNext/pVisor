@@ -109,7 +109,7 @@ def render(report, *, startup=False):
                 + " | ".join(table["direct-command-start"][b] for b in BACKENDS)
                 + " |",
                 f"| Daemon: Create → guest entrypoint starts (confirmed pool hit) | {table['warm-command-start']['linux']} "
-                "| N/A: no deferred root | N/A: not managed by pvisor-daemon |",
+                "| N/A: no deferred root | N/A: not managed by pvisor daemon |",
                 "",
                 "Both clocks stop when the host observes a marker written by the first guest command. "
                 "Neither VMM startup, API Running nor command completion is the stop event.",

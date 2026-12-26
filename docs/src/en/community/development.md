@@ -29,7 +29,7 @@ The Cargo workspace has 13 crates organized by product responsibility. Its defau
 | `crates/pvisor/` | Embeddable runtime, Session/Execution orchestration, executors, durable Session service, image preparation and cache mechanisms |
 | `apps/cli/` | Two application binaries, CLI commands, terminal adapters and replay companion dispatch |
 | `crates/pvisor-vm/` | Native VM runtime, portable API, private VMM/platform implementations, embedded guest and kernel/firmware integration |
-| `apps/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
+| `apps/cli/src/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
 | `crates/pvisor-core/` | Operation, Placement, policies, external interactions and Event contracts |
 | `crates/pvisor-journal/` | Shared fact Journal storage and readers |
 | `crates/pvisor-gateway/` | Agent protocol forwarding/conversion, capture and projections |
@@ -81,8 +81,8 @@ core, guest ──> no other workspace crates
 | `pvisor/src/session*`, `runtime/execution/mod.rs` | Per-Execution driver preparation, execution and finalization |
 | `pvisor/src/runtime/completion.rs` | Commit and validate completion binding Bundle bytes to terminal results |
 | `pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
-| `apps/daemon/src/daemon/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
-| `apps/daemon/src/native/`, `prepared_image.rs` | OpenSandbox/E2B guest protocol adaptation and template publication |
+| `apps/cli/src/daemon/sandbox/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
+| `apps/cli/src/daemon/native/`, `prepared_image.rs` | OpenSandbox/E2B guest protocol adaptation and template publication |
 | `pvisor-replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
 
 The CLI owns arguments/display; the runtime owns execution and durable Sessions. VM, filesystem and network implementations stay in their owning crates. Core defines shared policies and wire DTOs. Sessions and daemon reuse in-process control while retaining their own authentication, admission, storage and confirmed cleanup.

@@ -1,6 +1,6 @@
 # 共享镜像缓存与存储后端
 
-用 `pvisor push` 分发本地镜像，用 Rust 缓存客户端查询不可变镜像中的文件。`pvisor-daemon serve --cache` 为 VM 客户端准备 OCI 镜像，并将索引和内容写入本地镜像包池。文件查询使用固定的 `image_handle`，不会访问 OCI registry。
+用 `pvisor push` 分发本地镜像，用 Rust 缓存客户端查询不可变镜像中的文件。`pvisor daemon serve --cache` 为 VM 客户端准备 OCI 镜像，并将索引和内容写入本地镜像包池。文件查询使用固定的 `image_handle`，不会访问 OCI registry。
 
 ## 本地镜像目录 {#local-image-store}
 
@@ -36,7 +36,7 @@ Docker Hub 短名和完整名共用一个 canonical catalog 身份，pull/build 
 
 文件系统、S3、Google Cloud Storage 和缓存服务写入 [Image Pack V1](../design/experimental/image-pack/index.md)。新池默认 blob 目标为 32 MiB；需要 64 MiB 时，在写入端设置 `PVISOR_IMAGE_BLOB_TARGET_MIB=64` 初始化独立池。已初始化的池保留原策略。
 
-设置 `PVISOR_CACHE_LOCATION` 时，URL 的 scheme 决定后端，不需要设置 `PVISOR_CACHE_BACKEND`。直接存储后端不需要启动 `pvisor-daemon serve --cache`。未设置仓库 URL 时，使用原有的缓存服务发现规则。
+设置 `PVISOR_CACHE_LOCATION` 时，URL 的 scheme 决定后端，不需要设置 `PVISOR_CACHE_BACKEND`。直接存储后端不需要启动 `pvisor daemon serve --cache`。未设置仓库 URL 时，使用原有的缓存服务发现规则。
 
 | URL | 权限 | 适用场景 |
 |---|---|---|
@@ -108,7 +108,7 @@ S3 实际流量包括控制对象、元数据页和完整数据块。cache 接�
 
 实现位于 `crates/pvisor/src/image/cache/`：
 
-`pvisor-daemon serve --cache` 提供服务入口。运行时导出 Rust 客户端。
+`pvisor daemon serve --cache` 提供服务入口。运行时导出 Rust 客户端。
 
 ```text
 cache/
@@ -140,14 +140,14 @@ cache/
 启动缓存服务后，通过 Rust 客户端发送 Prepare 请求。源码示例 `cache_probe` 接收 JSON 请求，也可按句柄和路径读取完整文件。它使用 `CacheClient::from_env()`。自己的诊断工具可使用 `Request::List`、`Request::Stat` 和 `Request::Read`。
 
 ```sh
-pvisor-daemon serve --cache
+pvisor daemon serve --cache
 
 # From a checkout, in a separate terminal on an amd64 host:
 cargo run --locked -p pvisor --example cache_probe -- \
   '{"op":"prepare","image":"alpine:3.20","architecture":"amd64"}'
 ```
 
-`PVISOR_CACHE_SERVER` 为客户端和服务端选择端点。服务端用 `pvisor-daemon serve --cache --cache-listen` 覆盖它。没有覆盖时端点为 `unix://<dirs::cache_dir()>/pvisor/cache.sock`：
+`PVISOR_CACHE_SERVER` 为客户端和服务端选择端点。服务端用 `pvisor daemon serve --cache --cache-listen` 覆盖它。没有覆盖时端点为 `unix://<dirs::cache_dir()>/pvisor/cache.sock`：
 
 - macOS：`~/Library/Caches/pvisor/cache.sock`
 - Linux：`$XDG_CACHE_HOME/pvisor/cache.sock`，通常为
@@ -177,7 +177,7 @@ Unix socket 权限为 0600，并要求两端为同一有效用户。锁可防止
 ```sh
 # 服务端：通过你的密钥管理/命令行设置一个强共享密钥。
 export PVISOR_CACHE_TOKEN='YOUR_RANDOM_SECRET'
-pvisor-daemon serve --cache --cache-listen tcp://127.0.0.1:7447
+pvisor daemon serve --cache --cache-listen tcp://127.0.0.1:7447
 
 # 客户端机器上，保持该隧道运行：
 ssh -N -L 7447:127.0.0.1:7447 your-server

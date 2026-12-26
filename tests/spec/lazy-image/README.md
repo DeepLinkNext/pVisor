@@ -2,7 +2,7 @@
 
 This feature specifies publication of local Image Pack V1 images through
 `pvisor push IMAGE --to URI` (equivalently `pvisor image push`), lazy import
-through explicit image pull options, and retirement of `pvisor-daemon image`.
+through explicit image pull options, and retirement of `pvisor daemon image`.
 Read [spec.md](spec.md) for
 the contract and migration boundaries. Ordinary build/pull output,
 image queries and daemon service lifecycle retain their existing meanings.
@@ -15,8 +15,7 @@ Do not edit historical approval records or weaken existing tests to pass them.
 
 ## Native Scrut execution
 
-Run from the repository root with matching `pvisor` and `pvisor-daemon`
-executables in the same directory:
+Run from the repository root with a `pvisor` executable with built-in daemon commands:
 
 ```sh
 mise run cases -- --feature lazy-image --list
@@ -54,7 +53,7 @@ or broader contracts without duplicated fixture implementations:
 
 ```sh
 mise run test -- pvisor-cli -- --test cache_backends
-mise run test -- pvisor-daemon -- --test image_repository
+mise run test -- pvisor-cli -- --test image_repository
 ```
 
 The signed S3 fixture, conditional writes, corruption, retry and failure recovery

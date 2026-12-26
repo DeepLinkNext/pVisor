@@ -18,7 +18,7 @@ pVisor 将 Agent CLI、脚本和自动化命令组织成可管理的 Session：�
 | `pvisor-overlaynet` | 网络解析、代理转发和 VM 网络接入；落实 core 定义的策略 |
 | `pvisor-guest` | VM 内 PID 1 与命令启动契约 |
 | `pvisor-gateway` | 可选的模型协议路由、转换和调用观察 |
-| `pvisor-daemon` | 单节点 sandbox API、持久归属、原生 VM supervisor 与 guest 协议适配 |
+| `pvisor daemon` | 单节点 sandbox API、持久归属、原生 VM supervisor 与 guest 协议适配 |
 | `pvisor-cli` | CLI、cache/replay 前端与 Host Session 应用适配；消费 runtime |
 | `pvisor-shim` | containerd Runtime v2 shim（`io.containerd.pvisor.v2`）；OCI container 与可选 VM 两种执行层的生命周期、exec 与 FIFO/PTY IO |
 | `pvisor-vm` | VM、设备、冻结、snapshot 与 RAM 映射；统一 api、私有平台实现 |
@@ -60,7 +60,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 
 ## API 边界与迁移状态 {#api-boundaries}
 
-`pvisor-vm`、`pvisor-overlayfs`、`pvisor-journal`、`pvisor-containers`、`pvisor-replay`、`pvisor-overlaynet`、`pvisor-guest`、`pvisor-daemon`、`pvisor-shim` 和 `pvisor-cli` 已采用唯一 `api` 入口；其他 crate 保留既有接口。
+`pvisor-vm`、`pvisor-overlayfs`、`pvisor-journal`、`pvisor-containers`、`pvisor-replay`、`pvisor-overlaynet`、`pvisor-guest`、`pvisor-shim` 和 `pvisor-cli` 已采用唯一 `api` 入口；其他 crate 保留既有接口。
 
 | crate | 当前公开边界 | 实现与资源归属 |
 | --- | --- | --- |
@@ -73,7 +73,6 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`；代理、出口、VM 传输和观测 trait | connector、peer 成员、计数器和 worker 生命周期私有；策略记录归 Core 所有 |
 | `pvisor-replay` | `pvisor_replay::api`；拥有请求、统一加载/执行 trait 与结果/错误记录 | 适配器、校验、进程监管和 journal 所有权私有 |
 | `pvisor-containers` | `pvisor_containers::api`；目录和生命周期 trait | store、镜像和原生传输实现私有 |
-| `pvisor-daemon` | `pvisor_daemon::api`；运行时、预制模板目录、压力调度与服务契约 | 沙箱注册表、supervisor 与服务实现私有 |
 | `pvisor-shim` | `pvisor_shim::api`；`Shim` 与 `ShimRuntime` | containerd 注册、任务与 VM 适配器私有 |
 | `pvisor-cli` | `pvisor_cli::api`；`Application` 与 `CommandLine` | 解析、分派、终端处理与伴随程序定位私有 |
 | `pvisor`、Gateway 等 | 保留各自既有入口，未统一成单一 `api` 模型 | 继续按实际生命周期与领域边界演进 |

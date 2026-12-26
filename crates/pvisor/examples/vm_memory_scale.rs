@@ -53,7 +53,7 @@ enum Pattern {
     about = "B-MEMORY-SCALE: bounded real-VM SDK worker; parent must supply a disk output and delegated cgroup"
 )]
 struct Args {
-    /// Frozen pvisor-daemon executable for the daemon-owned pool arm.
+    /// Frozen pvisor executable for the daemon-owned pool arm.
     #[arg(long)]
     pool_daemon: Option<PathBuf>,
     #[arg(skip)]
@@ -1183,7 +1183,7 @@ async fn run(mut a: Args) -> anyhow::Result<()> {
             fs::DirBuilder::new().mode(0o700).create(&directory)?;
             fs::write(directory.join("config.json"), serde_json::to_vec(&json!({"max_bytes":536870912,"max_objects":32768,"max_connections":32,"max_references":32768}))?)?;
             let log = fs::File::create(root.join("pool.log"))?;
-            pool_child = Some(tokio::process::Command::new(&daemon).args(["memory-pool", "--directory"]).arg(&directory)
+            pool_child = Some(tokio::process::Command::new(&daemon).args(["daemon", "memory-pool", "--directory"]).arg(&directory)
                 .stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).kill_on_drop(true).spawn()?);
             let socket = directory.join("pool.sock");
             for _ in 0..100 {

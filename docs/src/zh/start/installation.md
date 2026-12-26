@@ -251,4 +251,4 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 
 ### 单节点 Daemon {#daemon}
 
-发布包包含 `pvisor-daemon`。需要通过 OpenSandbox／E2B SDK 接入时，按 [Daemon 指南](../guides/daemon/index.md)准备 Linux/KVM 节点与委派的 cgroup v2，并确认所用 API 的支持范围。两个快速开始示例使用 CLI，无需启动 Daemon。
+发布包包含 `pvisor daemon`。需要通过 OpenSandbox／E2B SDK 接入时，按 [Daemon 指南](../guides/daemon/index.md)准备 Linux/KVM 节点与委派的 cgroup v2，并确认所用 API 的支持范围。两个快速开始示例使用 CLI，无需启动 Daemon。

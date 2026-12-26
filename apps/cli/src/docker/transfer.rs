@@ -1,6 +1,6 @@
 //! Image transfers for ordinary images and prepared templates.
 use super::*;
-use pvisor_daemon::api::{PreparedCatalog, PreparedCatalogService};
+use crate::daemon::contracts::PreparedCatalog;
 
 /// Publish a lazy image to a directory, S3 or GCS.
 #[derive(Debug, Args)]

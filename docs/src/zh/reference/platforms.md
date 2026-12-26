@@ -19,7 +19,7 @@ Linux/macOS 的完整 wheel 和 native archive 包含三个同版本、同目录
 | --- | --- | --- |
 | `pvisor` / `pvisor-cli` | Docker 兼容和 Agent 命令；自行启动普通 Session owner | `pvisor.exe`：原生容器命令子集；不支持 Session |
 | `pvisor-replay` / `pvisor-cli` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用 Session/轨迹契约 | 未移植 |
-| `pvisor-daemon` / 独立 crate | `pvisor daemon`、cache/sandbox 服务；`--vm-memory-pool auto` 通过它发现或启动共享内存池 | 未移植 |
+| `pvisor daemon` / 内置子命令 | `pvisor daemon`、cache/sandbox 服务；`--vm-memory-pool auto` 通过它发现或启动共享内存池 | 未移植 |
 
 只复制主程序会使依赖 companion 的命令不可用。Windows CI 使用 `--bin pvisor`；
 `cargo build -p pvisor-cli` 的全部目标和完整 Windows 安装包尚未支持。

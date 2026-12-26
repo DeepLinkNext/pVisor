@@ -116,6 +116,7 @@ class Campaign:
         self.step = "prepare"
         self.started = time.monotonic()
         driver = Path(__file__).read_bytes()
+        binary_sha256 = hashlib.sha256(args.binary.read_bytes()).hexdigest()
         write_evidence(self.root / "runner.py", driver)
         save(
             self.root / "manifest.json",
@@ -125,10 +126,8 @@ class Campaign:
                 "scenarios": list(selected) if selected is not None else None,
                 "image": args.image,
                 "binary": str(args.binary),
-                "sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
-                "daemon_sha256": hashlib.sha256(
-                    args.binary.with_name("pvisor-daemon").read_bytes()
-                ).hexdigest(),
+                "sha256": binary_sha256,
+                "daemon_sha256": binary_sha256,
                 "driver_sha256": hashlib.sha256(driver).hexdigest(),
                 "started_unix": time.time(),
                 "pid": os.getpid(),
