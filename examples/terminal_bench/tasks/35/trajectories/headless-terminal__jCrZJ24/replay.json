@@ -1,0 +1,328 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/README.md\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "find . -name \"*.py\" -type f\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "grep -R \"BaseTerminal\" -n . | head -20\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat base_terminal.py\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m pexpect --help 2>&1 | head -5\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip list | grep -i pexpect\n",
+            "duration": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip install pexpect\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which pexpect 2>&1 | head -1\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > headless_terminal.py << 'EOF'\nfrom base_terminal import BaseTerminal\nimport pexpect\nimport time\nimport os\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"Headless terminal that mimics an interactive bash shell.\"\"\"\n    def __init__(self, shell_path: str = '/bin/bash', shell_opts=None, env=None, encoding='utf-8'):\n        \"\"\"Initialize the terminal.\n\n        Args:\n            shell_path: Path to the shell binary.\n            shell_opts: List of options for the shell. Defaults to ['--login', '-i'].\n            env: Environment variables. Defaults to os.environ.copy().\n            encoding: Encoding for communication.\n        \"\"\"\n        if shell_opts is None:\n            shell_opts = ['--login', '-i']\n        if env is None:\n            env = os.environ.copy()\n        # Set TERM to detect terminal capabilities\n        env.setdefault('TERM', 'xterm-256color')\n        self.child = pexpect.spawn(shell_path, shell_opts, encoding=encoding, env=env, timeout=None, echo=False)\n        # Wait for the initial shell prompt\n        # Since we don't know the exact prompt, just wait a short time and clear buffer\n        time.sleep(0.2)\n        if self.child.before:\n            self.child.before = ''\n        if self.child.after:\n            self.child.after = ''\n        # Optionally, we can read until we see a prompt, but that may be slow. We'll assume ready.\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\n\n        Args:\n            keystrokes: The keystrokes to send.\n            wait_sec: The number of seconds to wait after sending.\n        \"\"\"\n        # Send the keystrokes\n        self.child.send(keystrokes)\n        # Wait for the specified time, if any\n        if wait_sec > 0:\n            time.sleep(wait_sec)\n\n    def close(self) -> None:\n        \"\"\"Close the terminal session.\"\"\"\n        if self.child.isalive():\n            self.child.close(force=True)\n\n    def __del__(self):\n        self.close()\n\n# Simple test to ensure the class works when imported\nif __name__ == '__main__':\n    t = HeadlessTerminal()\n    print('Send keystrokes...')\n    t.send_keystrokes('echo Hello world\\n', wait_sec=0.5)\n    print('Finished')\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import headless_terminal; print('Imported successfully')\"\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_headless_terminal.py << 'EOF'\nfrom headless_terminal import HeadlessTerminal\n\nimport time\n\ndef main():\n    t = HeadlessTerminal()\n    print('Sending command: echo hello world')\n    t.send_keystrokes('echo hello world\\n', wait_sec=0.5)\n    # Read output. We can get the most recent output using child.before after a wait.\n    # We'll assume the output is in t.child.before.\n    output = t.child.before.strip()\n    print('Captured output:', output)\n    # Send Ctrl+C\n    t.send_keystrokes('\\x03', wait_sec=0.2)\n    # Send a command after interrupt\n    t.send_keystrokes('echo after interrupt\\n', wait_sec=0.5)\n    output2 = t.child.before.strip()\n    print('Captured output after interrupt:', output2)\n    # Test environment variable $HOME (should be preserved)\n    t.send_keystrokes('echo $HOME\\n', wait_sec=0.5)\n    output3 = t.child.before.strip()\n    print('Home directory:', output3)\n    t.close()\n    print('Test completed')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless_terminal.py\n",
+            "duration": 3.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_headless_terminal.py << 'EOF'\nfrom headless_terminal import HeadlessTerminal\n\nimport time\n\ndef main():\n    t = HeadlessTerminal()\n    print('Sending command: echo hello world')\n    t.send_keystrokes('echo hello world\\n', wait_sec=1.0)\n    # Wait a bit for output\n    time.sleep(0.2)\n    output = t.child.before.strip()\n    print('Captured output:', output)\n    # Send Ctrl+C\n    t.send_keystrokes('\\x03', wait_sec=0.2)\n    # Send a command after interrupt\n    t.send_keystrokes('echo after interrupt\\n', wait_sec=1.0)\n    time.sleep(0.2)\n    output2 = t.child.before.strip()\n    print('Captured output after interrupt:', output2)\n    # Test environment variable $HOME (should be preserved)\n    t.send_keystrokes('echo $HOME\\n', wait_sec=1.0)\n    time.sleep(0.2)\n    output3 = t.child.before.strip()\n    print('Home directory:', output3)\n    t.close()\n    print('Test completed')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless_terminal.py\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_headless_terminal.py << 'EOF'\nfrom headless_terminal import HeadlessTerminal\n\nimport time\n\ndef main():\n    t = HeadlessTerminal()\n    print('Sending command: echo hello world')\n    t.send_keystrokes('echo hello world\\n', wait_sec=1.0)\n    # Wait for the output and the prompt\n    t.child.expect('hello world')\n    # Read until the prompt (e.g., newline)\n    lines = t.child.before.strip().split('\\n')\n    print('Captured output lines:', lines)\n    # Send Ctrl+C (which should interrupt the terminal)\n    t.send_keystrokes('\\x03', wait_sec=0.5)\n    # Send a command after interrupt\n    t.send_keystrokes('echo after interrupt\\n', wait_sec=1.0)\n    t.child.expect('after interrupt')\n    lines2 = t.child.before.strip().split('\\n')\n    print('Captured output after interrupt:', lines2)\n    # Test environment variable $HOME (should be preserved)\n    t.send_keystrokes('echo $HOME\\n', wait_sec=1.0)\n    t.child.expect(os.path.expanduser('~'))  # but we can just read until newline\n    t.child.expect('\\n')\n    lines3 = t.child.before.strip().split('\\n')\n    print('Home directory lines:', lines3)\n    t.close()\n    print('Test completed')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless_terminal.py\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 10,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_headless_terminal.py << 'EOF'\nimport os\nfrom headless_terminal import HeadlessTerminal\n\ndef clean_output(text):\n    import re\n    # Remove ANSI escape sequences\n    ansi_escape = re.compile(r'\\x1b\\[[0-9;]*[mhl]')\n    return ansi_escape.sub('', text).strip()\n\ndef main():\n    t = HeadlessTerminal()\n    print('Sending command: echo hello world')\n    t.send_keystrokes('echo hello world\\n', wait_sec=1.0)\n    # Expect output and newline prompt\n    t.child.expect('hello world')\n    t.child.expect('\\n')\n    output = t.child.before.strip()\n    print('Captured output:', clean_output(output))\n    # Send Ctrl+C\n    t.send_keystrokes('\\x03', wait_sec=0.5)\n    # Send a command after interrupt\n    t.send_keystrokes('echo after interrupt\\n', wait_sec=1.0)\n    t.child.expect('after interrupt')\n    t.child.expect('\\n')\n    output2 = t.child.before.strip()\n    print('Captured output after interrupt:', clean_output(output2))\n    # Test environment variable $HOME\n    home = os.path.expanduser('~')\n    t.send_keystrokes(f'echo {home}\\n', wait_sec=1.0)\n    t.child.expect(home)\n    t.child.expect('\\n')\n    output3 = t.child.before.strip()\n    print('Home directory output:', clean_output(output3))\n    t.close()\n    print('Test completed')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless_terminal.py\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 11,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_detailed.py << 'EOF'\nimport os\nfrom headless_terminal import HeadlessTerminal\n\ndef main():\n    t = HeadlessTerminal()\n    print('--- Test: Raw output capture')\n    t.send_keystrokes('echo \"raw output test\"\\n', wait_sec=0.5)\n    import time\n    time.sleep(0.2)\n    print('Before:', repr(t.child.before))\n    print('After:', repr(t.child.after))\n    # Read a line from the buffer\n    t.send_keystrokes('cat /etc/os-release\\n', wait_sec=0.5)\n    t.child.expect('\\n')\n    print('Captured raw again:', repr(t.child.before))\n    t.close()\n    print('--- End of raw capture')\n\nif __name__ == '__main__':\n    main()\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_detailed.py\n",
+            "duration": 3.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

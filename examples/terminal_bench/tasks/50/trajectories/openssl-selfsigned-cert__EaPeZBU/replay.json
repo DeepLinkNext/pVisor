@@ -1,0 +1,197 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /app/ssl\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl genrsa -out /app/ssl/server.key 2048\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod 600 /app/ssl/server.key\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl req -new -x509 -key /app/ssl/server.key -out /app/ssl/server.crt -days 365 -subj \"/O=DevOps Team/CN=dev-internal.company.local\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/ssl/server.key /app/ssl/server.crt > /app/ssl/server.pem\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl x509 -noout -subject -in /app/ssl/server.crt > /app/ssl/verification.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl x509 -noout -dates -in /app/ssl/server.crt >> /app/ssl/verification.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "openssl x509 -noout -fingerprint -sha256 -in /app/ssl/server.crt >> /app/ssl/verification.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/check_cert.py << 'EOF'\n#!/usr/bin/env python3\nimport subprocess, sys, os, re\nCERT_PATH = '/app/ssl/server.crt'\nif not os.path.exists(CERT_PATH):\n    print(f'Certificate not found at {CERT_PATH}')\n    sys.exit(1)\ntry:\n    def run(cmd):\n        return subprocess.check_output(cmd, shell=True, text=True).strip()\n    subj = run(f'openssl x509 -noout -subject -in {CERT_PATH}')\n    cn_match = re.search(r'/CN=([^/]+)', subj)\n    common_name = cn_match.group(1) if cn_match else 'N/A'\n    expiration = run(f'openssl x509 -noout -enddate -in {CERT_PATH}')\n    print(f'Common Name: {common_name}')\n    print(f'Expiration Date: {expiration}')\nexcept Exception as e:\n    print(f'Certificate verification failed: {e}')\n    sys.exit(1)\nprint('Certificate verification successful')\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "chmod +x /app/check_cert.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 /app/check_cert.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/ssl/verification.txt\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/check_cert.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/check_cert.py << 'EOF'\n#!/usr/bin/env python3\nimport subprocess, sys, os\nCERT_PATH = '/app/ssl/server.crt'\nif not os.path.exists(CERT_PATH):\n    print(f'Certificate not found at {CERT_PATH}')\n    sys.exit(1)\ntry:\n    def run(cmd):\n        return subprocess.check_output(cmd, shell=True, text=True).strip()\n    subj = run(f'openssl x509 -noout -subject -in {CERT_PATH}')\n    # Example subject: '/O=DevOps Team/CN=dev-internal.company.local'\n    common_name = None\n    for part in subj.split('/'):\n        if part.startswith('CN='):\n            common_name = part[3:]\n            break\n    if not common_name:\n        raise ValueError(f'CN not found in subject: {subj}')\n    expiration = run(f'openssl x509 -noout -enddate -in {CERT_PATH}')\n    print(f'Common Name: {common_name}')\n    print(f'Expiration Date: {expiration}')\nexcept Exception as e:\n    print(f'Certificate verification failed: {e}')\n    sys.exit(1)\nprint('Certificate verification successful')\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 /app/check_cert.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Contents of verification.txt:'\necho '----------------------------------'\ncat /app/ssl/verification.txt\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Checking file permissions:'\nlss -l /app/ssl/*.key /app/ssl/*.crt /app/ssl/*.pem 2>/dev/null\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_1_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'All done.'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

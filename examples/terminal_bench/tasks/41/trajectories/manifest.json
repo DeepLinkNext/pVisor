@@ -1,0 +1,27 @@
+{
+  "make-doom-for-mips__ZgKh8yT": {
+    "source_sha256": "011e972fb930320cb41c776cf548fc7d06b9ddd468e1d38de693d5cda52a94c7",
+    "sha256": "631136b093cee65d9a264176a89deb3f66cdf85e598e45c183de88f6bde3ca87",
+    "calls": 144
+  },
+  "make-doom-for-mips__3Fh8Xo4": {
+    "source_sha256": "7f5a3b4e194c2dfb5310f091af179271035b7a2a8c101d991d8070ab178b4091",
+    "sha256": "1fe2a1961d709a01a433fdaf1b25d5e3f3fdf88ca6adc4455e5b5be782cb7cfe",
+    "calls": 269
+  },
+  "make-doom-for-mips__Vx4WXkg": {
+    "source_sha256": "4bc428c83754e7594a4d61a954dbb9ecd034ccb81ed139c732a4915c95918718",
+    "sha256": "5e4d310d57fafd749271d491f79379e9ec361539b617855fe94432a7bdb6636b",
+    "calls": 169
+  },
+  "make-doom-for-mips__hzJ9Jqo": {
+    "source_sha256": "d794c9b6056521749cbb2119e936f312b0c9ba88a2ae804c4e09cfac204ac64b",
+    "sha256": "4d05d674524a269db42d7e7e084c7272fa036885098caf0e62fc6f0b2e5ce5d1",
+    "calls": 242
+  },
+  "make-doom-for-mips__nHeDP7a": {
+    "source_sha256": "3ca9fdbe04c73935c10c021ef0497443d6b9b3e38d1a19ad39f06f8c254f1590",
+    "sha256": "3885e0741b559ff9fcb13e6ad634d80d6db3e411d951b93e0ee2c12f9f0c930b",
+    "calls": 99
+  }
+}

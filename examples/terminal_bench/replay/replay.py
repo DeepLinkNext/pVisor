@@ -6,9 +6,11 @@ import math
 import os
 import re
 import runpy
+import select
 import shlex
 import subprocess
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 SHELL = re.compile(r"pvisor-(replay|outer)\[(\d+):(\d+)(?::(\d+))?\]>$")
@@ -54,6 +56,22 @@ def sync_turns(trajectory):
             if kind:
                 states[calls[-1]["tool_call_id"]] = kind
     return states
+
+
+def confirmed_shell(calls, trajectory):
+    """A final pair of completion calls sends no keys after the last command."""
+    final = trajectory["steps"][-1]
+    if (
+        len(calls) < 3
+        or calls[-3]["function_name"] != "bash_command"
+        or not calls[-3]["arguments"]["keystrokes"].endswith(("\n", "\r"))
+        or any(c["function_name"] != "mark_task_complete" for c in calls[-2:])
+        or calls[-1]["agent_turn"] != calls[-2]["agent_turn"] + 1
+        or final.get("step_id") != calls[-1]["step_id"]
+        or recorded_prompt(final) != "shell"
+    ):
+        raise ValueError("Expected a final command followed by confirmed shell completion")
+    return calls[-3]["tool_call_id"]
 
 
 class PromptMismatch(RuntimeError):
@@ -149,10 +167,13 @@ def load_calls(trajectory):
     return calls
 
 
+# Directory-backed rootfs paths report host ownership; use a guest-only socket.
+TMUX = ("tmux", "-S", "/tmp/pvisor-trajectory-replay.sock")
+
+
 def tmux(*args, check=True, **kwargs):
-    # Directory-backed rootfs paths report host ownership; use a guest-only socket.
     return subprocess.run(
-        ["tmux", "-S", "/tmp/pvisor-trajectory-replay.sock", *args],
+        [*TMUX, *args],
         check=check,
         timeout=10,
         env={**os.environ, "SHELL": "/bin/bash"},
@@ -181,6 +202,28 @@ def send_keys(keys):
     elif keys:
         tmux("load-buffer", "-", input=keys, text=True)
         tmux("paste-buffer", "-d", "-t", "replay")
+
+
+@contextmanager
+def held_paste(keys):
+    """Keep the dispatch PID alive while a command walks /proc."""
+    tmux("load-buffer", "-", input=keys, text=True)
+    channel = "pvisor-paste-complete"
+    command = [*TMUX, "paste-buffer", "-d", "-t", "replay"]
+    command += [";", "display-message", "-p", "pasted", ";", "wait-for", channel]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as client:
+        try:
+            if not select.select([client.stdout], [], [], 10)[0]:
+                raise TimeoutError("No tmux paste acknowledgement")
+            if client.stdout.readline() != b"pasted\n":
+                raise RuntimeError("tmux did not paste the command")
+            yield
+            tmux("wait-for", "-S", channel)
+            if client.wait(timeout=10) != 0:
+                raise RuntimeError("tmux paste client failed")
+        finally:
+            if client.poll() is None:
+                client.kill()
 
 
 def send_heredoc(keys, previous):
@@ -240,6 +283,9 @@ def main():
         "--pace-heredoc", metavar="CALL_ID", help="Wait for PS2 between heredoc lines"
     )
     parser.add_argument(
+        "--hold-paste-client", metavar="CALL_ID", help="Keep the tmux client until a shell prompt"
+    )
+    parser.add_argument(
         "--require-probe-exit",
         action="store_true",
         help="Require a fresh successful shell prompt for a single local probe",
@@ -252,7 +298,14 @@ def main():
     parser.add_argument("--workdir")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--confirmed-shell",
+        action="store_true",
+        help="Use the final confirmation's recorded shell prompt for the last command",
+    )
     args = parser.parse_args()
+    if args.confirmed_shell and not args.sync_commands:
+        parser.error("--confirmed-shell requires --sync-commands")
     if args.require_probe_exit:
         args.sync_commands = True
     if args.sync_commands:
@@ -267,6 +320,8 @@ def main():
     ):
         raise ValueError("Unknown heredoc call")
     states = sync_turns(trajectory) if args.sync_prompts else {}
+    if args.confirmed_shell:
+        states[confirmed_shell(calls, trajectory)] = "shell"
     if args.require_probe_exit:
         if len(calls) != 1 or calls[0]["function_name"] != "bash_command":
             raise ValueError("Expected a single shell probe")
@@ -275,6 +330,15 @@ def main():
     if args.sync_commands:
         boundary = last_shell_boundary(calls, states)
         result["command_sync_through"] = boundary + 1
+    if args.hold_paste_client is not None and (
+        not args.sync_commands
+        or not any(
+            c["tool_call_id"] == args.hold_paste_client and c["function_name"] == "bash_command"
+            for c in calls[: boundary + 1]
+        )
+        or args.hold_paste_client == args.pace_heredoc
+    ):
+        parser.error("--hold-paste-client requires a synchronized shell boundary")
 
     def save():
         output.write_text(json.dumps(result, indent=2) + "\n")
@@ -300,6 +364,8 @@ def main():
 
     def shell(label):
         env = ["env", "PS1=pvisor-" + label + suffix]
+        if args.sync_commands:
+            env.append("__pvisor_line=0")
         if args.sync_commands or args.pace_heredoc:
             env.append("PS2=pvisor-" + label + "-more[$((++__pvisor_line))]> ")
         return shlex.join([*env, "/bin/bash", "--noprofile", "--norc", "-i"])
@@ -334,6 +400,7 @@ def main():
         for index, call in enumerate(calls):
             observation = {}
             target = None
+            dispatch = nullcontext()
             call_id = call["tool_call_id"]
             kind = states.get(call_id)
             name, arguments = call["function_name"], call["arguments"]
@@ -360,7 +427,12 @@ def main():
                     target = command_target(terminal, keys, next_keys)
                     if target is not None:
                         kind = kind or "command"
-                if call_id == args.pace_heredoc:
+                if call_id == args.hold_paste_client:
+                    if target is None:
+                        raise ValueError("Expected a complete command at a fresh shell prompt")
+                    kind = "shell"
+                    dispatch = held_paste(keys)
+                elif call_id == args.pace_heredoc:
                     try:
                         send_heredoc(keys, terminal)
                     except PromptMismatch as error:
@@ -368,21 +440,24 @@ def main():
                         raise
                 else:
                     send_keys(keys)
-                time.sleep(arguments["duration"])
                 outcome = "executed" if keys else "waited"
             else:
                 turn = call["agent_turn"]
                 completed = last_confirmation_turn == turn - 1
                 last_confirmation_turn = turn
                 outcome = "completed" if completed else "confirmation_requested"
+            with dispatch:
+                if name == "bash_command":
+                    time.sleep(arguments["duration"])
+                if kind:
+                    try:
+                        terminal, elapsed = await_state(
+                            kind, terminal if keys else None, budget, target
+                        )
+                    except PromptMismatch as error:
+                        divergence(call_id, kind, error)
+                        raise
             if kind:
-                try:
-                    terminal, elapsed = await_state(
-                        kind, terminal if keys else None, budget, target
-                    )
-                except PromptMismatch as error:
-                    divergence(call_id, kind, error)
-                    raise
                 budget -= elapsed
                 if kind == "command":
                     kind = prompt_kind(terminal)

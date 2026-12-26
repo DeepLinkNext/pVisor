@@ -1,5 +1,6 @@
 """Build offline replay inputs from already downloaded, pinned ATIF files."""
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -42,8 +43,17 @@ def project(data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("numbers", nargs="*", type=int, help="Only refresh these numbered tasks")
+    args = parser.parse_args()
+    paths = sorted(ROOT.glob("[0-9]*/task.json"))
+    if args.numbers:
+        paths = [ROOT / str(n) / "task.json" for n in args.numbers]
+        for path in paths:
+            if not path.is_file():
+                parser.error(f"unknown task: {path.parent.name}")
     rows = run.inventory()
-    for config_path in sorted(ROOT.glob("[0-9]*/task.json")):
+    for config_path in paths:
         config = json.loads(config_path.read_text())
         if "skip_reason" in config:
             continue
@@ -51,11 +61,17 @@ def main():
         directory = task / "trajectories"
         manifest = {}
         for trial in run.trials(task):
-            raw = directory / trial / "trajectory.json"
-            digest = config["probe_sha256"] if "image_trial" in config else rows[trial]["sha256"]
+            if "image_trial" in config:
+                raw = task / "probe.json"
+                digest = config["probe_sha256"]
+            else:
+                raw = directory / trial / "trajectory.json"
+                digest = rows[trial]["sha256"]
             if run.sha(raw) != digest:
                 raise ValueError(f"Unexpected input: {raw}")
             data = json.loads(raw.read_bytes())
+            replay = directory / trial / "replay.json"
+            replay.parent.mkdir(parents=True, exist_ok=True)
             if trial == config["trial"]:
                 statement = (
                     data.get("description")
@@ -72,7 +88,6 @@ def main():
                 (directory / "task.md").write_text(
                     "\n".join(s.rstrip() for s in statement.splitlines()) + "\n"
                 )
-            replay = raw.with_name("replay.json")
             projected = project(data)
             run.save(replay, projected)
             manifest[trial] = {

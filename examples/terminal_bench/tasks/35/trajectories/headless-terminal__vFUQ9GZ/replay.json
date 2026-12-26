@@ -1,0 +1,204 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "find . -type f -name '*Base*' -or -name '*terminal*'\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat base_terminal.py\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > headless_terminal.py << 'EOF'\nimport os\nimport pty\nimport threading\nimport subprocess\nimport time\nimport select\nfrom .base_terminal import BaseTerminal\n\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"A headless terminal that starts an interactive bash shell.\n    It mimics a terminal by using a pseudo-terminal and feeding keystrokes.\n    \"\"\"\n    def __init__(self):\n        # Create a pseudo terminal\n        self.master_fd, self.slave_fd = pty.openpty()\n        self.env = os.environ.copy()\n        # Ensure terminal type is set\n        self.env['TERM'] = 'xterm-256color'\n        # Start an interactive login shell (reads ~/.bashrc)\n        self.process = subprocess.Popen(\n            ['bash', '--login'],\n            stdin=self.slave_fd,\n            stdout=self.slave_fd,\n            stderr=self.slave_fd,\n            env=self.env,\n            preexec_fn=os.setsid,\n            close_fds=True\n        )\n        # Start a background thread to read output and print to stdout\n        self._output_buffer = []\n        self._stop_thread = False\n        self.output_thread = threading.Thread(target=self._read_output, daemon=True)\n        self.output_thread.start()\n\n    def _read_output(self):\n        \"\"\"Read from the master fd and print to stdout.\"\"\"\n        while not self._stop_thread:\n            try:\n                # Use select to wait for data\n                rlist, _, _ = select.select([self.master_fd], [], [], 0.1)\n                if self.master_fd in rlist:\n                    data = os.read(self.master_fd, 1024)\n                    if not data:\n                        break\n                    decoded = data.decode(errors='replace')\n                    self._output_buffer.append(decoded)\n                    print(decoded, end='', flush=True)\n            except OSError:\n                break\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\n        ``keystrokes`` are written as bytes to the master fd.\n        \"\"\"\n        # Convert to bytes preserving any escape sequences\n        self._write(keystrokes.encode('utf-8'))\n        if wait_sec > 0:\n            time.sleep(wait_sec)\n\n    def _write(self, data: bytes):\n        os.write(self.master_fd, data)\n\n    def close(self):\n        \"\"\"Terminate the terminal.\"\"\"\n        self._stop_thread = True\n        try:\n            os.close(self.master_fd)\n            os.close(self.slave_fd)\n        except OSError:\n            pass\n        self.process.terminate()\n        self.process.wait(timeout=5)\n        self.output_thread.join(timeout=5)\n\n    def get_output(self) -> str:\n        \"\"\"Return the captured output.\"\"\"\n        return ''.join(self._output_buffer)\n\nEOF\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 --version\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_terminal.py << 'EOF'\nimport time\nfrom headless_terminal import HeadlessTerminal\n\n# Instantiate\nterm = HeadlessTerminal()\n# Wait a moment for startup output\nprint('--- Starting terminal ---')\ntime.sleep(1)\n# Send echo command\nterm.send_keystrokes('echo hello\\r', wait_sec=1)\n# Send exit command to terminate shell\nterm.send_keystrokes('exit\\r', wait_sec=1)\n# Wait a bit for cleanup\nterm.close()\nprint('\\n--- Captured output ---')\nprint(term.get_output())\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_terminal.py\n",
+            "duration": 3.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > headless_terminal.py << 'EOF'\nimport os\nimport pty\nimport threading\nimport subprocess\nimport time\nimport select\nfrom base_terminal import BaseTerminal\n\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"A headless terminal that starts an interactive bash shell.\n    It mimics a terminal by using a pseudo-terminal and feeding keystrokes.\n    \"\"\"\n    def __init__(self):\n        # Create a pseudo terminal\n        self.master_fd, self.slave_fd = pty.openpty()\n        self.env = os.environ.copy()\n        # Ensure terminal type is set\n        self.env['TERM'] = 'xterm-256color'\n        # Start an interactive login shell (reads ~/.bashrc)\n        self.process = subprocess.Popen(\n            ['bash', '--login'],\n            stdin=self.slave_fd,\n            stdout=self.slave_fd,\n            stderr=self.slave_fd,\n            env=self.env,\n            preexec_fn=os.setsid,\n            close_fds=True\n        )\n        # Start a background thread to read output and print to stdout\n        self._output_buffer = []\n        self._stop_thread = False\n        self.output_thread = threading.Thread(target=self._read_output, daemon=True)\n        self.output_thread.start()\n\n    def _read_output(self):\n        \"\"\"Read from the master fd and print to stdout.\"\"\"\n        while not self._stop_thread:\n            try:\n                # Use select to wait for data\n                rlist, _, _ = select.select([self.master_fd], [], [], 0.1)\n                if self.master_fd in rlist:\n                    data = os.read(self.master_fd, 1024)\n                    if not data:\n                        break\n                    decoded = data.decode(errors='replace')\n                    self._output_buffer.append(decoded)\n                    print(decoded, end='', flush=True)\n            except OSError:\n                break\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\n        ``keystrokes`` are written as bytes to the master fd.\n        \"\"\"\n        # Convert to bytes preserving any escape sequences\n        self._write(keystrokes.encode('utf-8'))\n        if wait_sec > 0:\n            time.sleep(wait_sec)\n\n    def _write(self, data: bytes):\n        os.write(self.master_fd, data)\n\n    def close(self):\n        \"\"\"Terminate the terminal.\"\"\"\n        self._stop_thread = True\n        try:\n            os.close(self.master_fd)\n            os.close(self.slave_fd)\n        except OSError:\n            pass\n        self.process.terminate()\n        self.process.wait(timeout=5)\n        self.output_thread.join(timeout=5)\n\n    def get_output(self) -> str:\n        \"\"\"Return the captured output.\"\"\"\n        return ''.join(self._output_buffer)\n\n# Allow running as a standalone script\nif __name__ == \"__main__\":\n    import sys\n    term = HeadlessTerminal()\n    try:\n        for line in sys.stdin:\n            term.send_keystrokes(line.rstrip('\\n') + '\\r')\n    finally:\n        term.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_terminal.py\n",
+            "duration": 3.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > test_interactive.py << 'EOF'\nimport time\nfrom headless_terminal import HeadlessTerminal\n\nterm = HeadlessTerminal()\nprint('\\n--- Test interactive ---')\ntime.sleep(1)\n# Send a command that sleeps and prints\nterm.send_keystrokes('echo start\\r', wait_sec=0.5)\nterm.send_keystrokes('sleep 5 &\\r', wait_sec=0.5)\n# Wait a bit and then send Ctrl-C\nterm.send_keystrokes('\\x03', wait_sec=1)\n# Send exit\nterm.send_keystrokes('exit\\r', wait_sec=1)\nterm.close()\nprint('\\n--- Captured output ---')\nprint(term.get_output())\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_interactive.py\n",
+            "duration": 8.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

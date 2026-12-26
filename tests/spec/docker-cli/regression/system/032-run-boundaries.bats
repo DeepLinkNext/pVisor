@@ -45,3 +45,11 @@ load helpers
 @test "run --network none has no ethernet device" {
     run_cli 0 run --name "$NAME" --rm --network none "$IMAGE" sh -c 'test "$(ls /sys/class/net)" = lo'
 }
+
+@test "run can traverse procfs and inspect its own process" {
+    run_cli 0 run --name "$NAME" --rm --network none "$IMAGE" sh -ec '
+        test -r /proc/self/status
+        find /proc -path "/proc/$$/status" -print
+    '
+    [[ "$output" =~ ^/proc/[0-9]+/status$ ]]
+}

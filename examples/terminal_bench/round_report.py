@@ -118,6 +118,8 @@ def render_round(root, round_id):
             mode, "探针" if "image_trial" in data else "回放"
         )
         groups[kind].append((runs, wait, files, terminal))
+        if "cohort_image" in data:
+            kind += "（重建镜像）"
         rows.append(
             f"| {number} | `{config['trial'].partition('__')[0]}` | {kind} | {state} | "
             + " | ".join(times)

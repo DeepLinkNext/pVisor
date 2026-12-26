@@ -12,6 +12,29 @@ import replay
 
 
 class PromptTests(unittest.TestCase):
+    def test_completion_prompt_only_confirms_the_last_submitted_command(self):
+        shell = {"results": [{"content": "root@guest:/#"}]}
+        final = {"step_id": 3, "observation": shell}
+        trace = {"steps": [final]}
+        command = dict(
+            tool_call_id="cmd", function_name="bash_command", arguments={"keystrokes": "ls\n"}
+        )
+        confirm = dict(function_name="mark_task_complete", agent_turn=1, step_id=2)
+        done = dict(confirm, agent_turn=2, step_id=3)
+        calls = [command, confirm, done]
+        self.assertEqual(replay.confirmed_shell(calls, trace), "cmd")
+        for invalid in (
+            calls[:-1],
+            [command, confirm, dict(done, agent_turn=3)],
+            [command, confirm, command],
+            [dict(command, arguments={"keystrokes": "ls"}), confirm, done],
+        ):
+            with self.subTest(calls=invalid), self.assertRaises(ValueError):
+                replay.confirmed_shell(invalid, trace)
+        for step in ({"step_id": 3}, dict(final, step_id=4)):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                replay.confirmed_shell(calls, {"steps": [step]})
+
     def test_recorded_environment_prompt_must_end_the_turn(self):
         for text, expected in [
             ("output\n(.venv) root@modal:/app# \n", "shell"),
@@ -46,6 +69,26 @@ class PromptTests(unittest.TestCase):
             patch.object(replay, "pane_dead", return_value=False),
         ):
             self.assertEqual(replay.await_state("command", before, 1, target)[0], after)
+
+    def test_held_paste_aborts_if_tmux_does_not_acknowledge(self):
+        for ready, reply, error in (
+            ([], b"", TimeoutError),
+            ([1], b"", RuntimeError),
+            ([1], b"unexpected\n", RuntimeError),
+        ):
+            with (
+                self.subTest(reply=reply, ready=ready),
+                patch.object(replay, "tmux") as tmux,
+                patch.object(replay.subprocess, "Popen") as popen,
+                patch.object(replay.select, "select", return_value=(ready, [], [])),
+            ):
+                client = popen.return_value.__enter__.return_value
+                client.poll.return_value = None
+                client.stdout.readline.return_value = reply
+                with self.assertRaises(error), replay.held_paste("echo hello\n"):
+                    self.fail("unconfirmed paste was treated as sent")
+                client.kill.assert_called_once_with()
+                tmux.assert_called_once_with("load-buffer", "-", input="echo hello\n", text=True)
 
     def test_heredoc_waits_for_fresh_continuations_without_changing_keys(self):
         keys = "cat > file << 'END'\n  indented\n\nC-c\nEND\n"
@@ -120,7 +163,7 @@ class PromptTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("REPLAY_GUEST_TEST") == "1", "requires a disposable guest")
 class GuestTests(unittest.TestCase):
-    def replay_turns(self, turns, mode="--sync-prompts"):
+    def replay_turns(self, turns, mode="--sync-prompts", *options):
         with tempfile.TemporaryDirectory() as tmp:
             steps = [
                 {
@@ -145,6 +188,7 @@ class GuestTests(unittest.TestCase):
                     str(Path(replay.__file__).with_name("guest-replay.sh")),
                     "--calls-only",
                     mode,
+                    *options,
                 ],
                 cwd=tmp,
                 capture_output=True,
@@ -152,6 +196,26 @@ class GuestTests(unittest.TestCase):
                 timeout=20,
             )
             return run, json.loads(Path(tmp, "replay.json").read_text())
+
+    def test_held_paste_outlives_command_and_preserves_failure(self):
+        run, result = self.replay_turns(
+            [
+                (
+                    "sleep 0.2; grep -al '[p]visor-paste-complete' /proc/[0-9]*/cmdline "
+                    "2>/dev/null; (exit 7)\n",
+                    "working",
+                ),
+                ("echo previous=$?\n", "root@modal:/app#"),
+            ],
+            "--sync-commands",
+            "--hold-paste-client",
+            "1",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        held, following = result["calls"]
+        self.assertRegex(held["terminal"], r"(?m)^/proc/\d+/cmdline$")
+        self.assertEqual(held["shell_status"], 7)
+        self.assertIn("\nprevious=7\n", following["terminal"])
 
     def test_single_probe_waits_for_exit_without_recorded_prompt(self):
         for status in (0, 7):

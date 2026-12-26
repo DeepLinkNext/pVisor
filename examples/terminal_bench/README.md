@@ -26,11 +26,16 @@ python3 -B status.py
 ## 输入和隔离
 
 - 目录名与 `task.json` 的 `number` 一致，报告中的题名取自 `trial`。收录轨迹不代表已完成测试，实测情况见
-  [三端报告](terminal-bench-single.md)。#13 `browser-startup` 只执行自编的本地静态页验证，
-  使用原镜像，不包含或执行过滤绕过轨迹，也不作为原题成绩。
+  [三端报告](terminal-bench-single.md)。含 `image_trial` 的目录使用原题的资源配置执行本地独立探针，
+  不作为原题成绩。例如 #13 `browser-startup` 只验证本地静态页，不包含或执行过滤绕过轨迹。
 - `task.json` 标明题号、固定 trial 和待提取的绝对路径。镜像摘要、内存、CPU 和
   轨迹 SHA-256 来自 [cohort.txt](replay/cohort.txt)。
-  `prepare.sh` 只准备并检查默认输入；`prepare.sh --all-trajectories` 准备本题全部轨迹。
+  `prepare.sh` 只检查默认输入；`prepare.sh --all-trajectories` 检查本题全部已收录轨迹。
+  `replay_trials` 显式列出的子集同时限制预检和实际回放，不补跑未收录的上游轨迹。
+  #61、#62 的原镜像带有 Image Pack V1 不支持的 `security.capability`。两题改用
+  [无图形界面的重建镜像](qemu.Dockerfile)，参照[上游配方](https://github.com/harbor-framework/terminal-bench-2/blob/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c/qemu-startup/environment/Dockerfile)
+  固定 Debian 基础镜像并核对 Alpine ISO 摘要。`summary.json` 分别记录原镜像 `cohort_image`、
+  实际基础镜像 `image` 和三端共用的构建结果 `manifest`。不验证原镜像的导入兼容性。
   [按题号保存的快照](tasks/README.md#本地题面与轨迹)位于 `tasks/<题号>/trajectories/<trial>/replay.json`。
   轨迹和验收文件仅从仓库读取，缺失或校验失败不会自动下载。
   `summary.json` 的 `source_sha256` 是原始记录摘要，`sha256` 是本地回放快照摘要。
@@ -63,6 +68,12 @@ python3 -B status.py
 运行 `python3 -B test_run.py` 检查题目入口、全部本地轨迹和报告逻辑，不启动容器。
 
 ## 命令同步专项复测
+
+#3 的 `7MG37GK` 在最后一条断言后只有两次完成确认。同步回放等到实际 Shell 返回，
+核对 29 次命令状态（包括调试中的 3 次预期失败），并从三个输入源重算用户与冲突。
+#49、#50 的 `test.sh` 分别验证真实 Nginx 请求日志和随机签发证书的属性，
+不把时间戳、进程号或每次随机生成的指纹作为跨端相等条件。`run.sh` 仍保留原始回放；
+两种模式的测量不混用。
 
 #9 `fix-git` 的 `Cfsbvzb` 直接使用下述命令同步，保留 58 次调用及原等待。
 镜像禁用 Git 分页并固定新提交的作者和提交者时间。第 56 次为最后的 Shell 边界；

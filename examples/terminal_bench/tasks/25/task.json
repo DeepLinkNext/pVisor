@@ -1,6 +1,7 @@
 {
   "number": 25,
   "trial": "custom-memory-heap-crash__EeNF35C",
+  "pull_timeout": 1800,
   "solution_verifier_sha256": "4e1cb33f777fa7fb5e1536f9bea9eace6deccd515c67d4f87570adbe692914ba",
   "outputs": [
     "/app/user.cpp",

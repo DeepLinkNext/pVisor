@@ -1,0 +1,27 @@
+{
+  "make-mips-interpreter__2xaUkM4": {
+    "source_sha256": "3f8f237ae33c4ef6d8ce6ef04987263805d954ab4cf30bde24361a1bbb61becd",
+    "sha256": "26a55c6df3a4d142e33250a12e184a94e5d90ceec64bc2346fc44e0edf9844ce",
+    "calls": 339
+  },
+  "make-mips-interpreter__6j2xHvf": {
+    "source_sha256": "51d1fd8629cd57ce2552a4bc1282b04dadf06f8737c6c0cbfb88420b82a44705",
+    "sha256": "946a87205e0d2976917bad347e017a5d7054f104d9712e291464fe5374151e83",
+    "calls": 645
+  },
+  "make-mips-interpreter__CVtVvCX": {
+    "source_sha256": "d8acd93605cc634ffd067102aa9006308c0fe22edd766c3e71bce88ec8870e7a",
+    "sha256": "32cb1c3ef82435bc0e43c7395ece2d640fb7d37fb7e6d9ca8531e2a2ab5571ac",
+    "calls": 194
+  },
+  "make-mips-interpreter__aDU97m8": {
+    "source_sha256": "d1a2bee9ce3a8be20cee9c9c10ff4d0835ac7e3a2dbb0ed6298b1665fe3b5c0a",
+    "sha256": "0a8ed5fe53d07aa8d70b5c8c1e7f9eeb74bdff9ecb530a404abd22e21c0645d9",
+    "calls": 74
+  },
+  "make-mips-interpreter__sKQsNdG": {
+    "source_sha256": "ab8e8f7167fa3ce64fd1b5eb57dacdeec0ccc20ad6c755d1938ab6814f5f5b67",
+    "sha256": "0309ad76955a1128305009659883acc7a71fb009bd26dd14ee1203f767fdda59",
+    "calls": 285
+  }
+}

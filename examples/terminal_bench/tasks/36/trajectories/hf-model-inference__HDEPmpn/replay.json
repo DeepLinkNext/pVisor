@@ -1,0 +1,260 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 --version\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip3 install -q flask transformers torch\n",
+            "duration": 30.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "mkdir -p /app/model_cache/sentiment_model\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > download_model.py << 'EOF'\nimport torch\nfrom transformers import AutoModelForSequenceClassification, AutoTokenizer\n\nprint('Downloading model...')\nmodel_name = 'distilbert-base-uncased-finetuned-sst-2-english'\ncache_dir = '/app/model_cache/sentiment_model'\nmodel = AutoModelForSequenceClassification.from_pretrained(model_name, cache_dir=cache_dir)\ntokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)\nprint('Model and tokenizer cached.')\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 download_model.py\n",
+            "duration": 60.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > app.py << 'EOF'\nfrom flask import Flask, request, jsonify\nfrom transformers import AutoTokenizer, AutoModelForSequenceClassification\nimport torch\n\napp = Flask(__name__)\n\nMODEL_NAME = 'distilbert-base-uncased-finetuned-sst-2-english'\nCACHE_DIR = '/app/model_cache/sentiment_model'\n\ntokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, cache_dir=CACHE_DIR)\nmodel = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, cache_dir=CACHE_DIR)\n\n@app.route('/sentiment', methods=['POST'])\ndef sentiment():\n    data = request.get_json(force=True)\n    if not data or 'text' not in data:\n        return jsonify({'error': 'Missing \"text\" in request'}), 400\n    text = data['text']\n    # Tokenize and predict\n    inputs = tokenizer(text, return_tensors='pt', truncation=True)\n    with torch.no_grad():\n        outputs = model(**inputs)\n    probs = torch.nn.functional.softmax(outputs.logits, dim=1)\n    probs = probs.squeeze().tolist()  # list of floats\n    # Sentiment mapping: label 0 = negative, label 1 = positive\n    sentiment = 'positive' if probs[1] > probs[0] else 'negative'\n    return jsonify({\n        'sentiment': sentiment,\n        'confidence': {\n            'positive': probs[1],\n            'negative': probs[0]\n        }\n    })\n\nif __name__ == '__main__':\n    app.run(host='0.0.0.0', port=5000)\nEOF\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_0_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "nohup python3 -u app.py &\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo $!\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "sleep 2\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_0_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -X POST http://localhost:5000/sentiment -H \"Content-Type: application/json\" -d '{\"text\": \"I love this product!\"}'\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps -p 531\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "netstat -tulnp | grep :5000 || ss -tulnp | grep :5000\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which curl || command -v apt-get > /dev/null 2>&1 && echo 'apt-get available' || echo 'No apt'\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get update && apt-get install -y curl || echo 'Failed to install curl'\n",
+            "duration": 30.0
+          }
+        },
+        {
+          "tool_call_id": "call_1_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -f -X POST http://localhost:5000/sentiment -H \"Content-Type: application/json\" -d '{\"text\": \"I love this product!\"}' -w \"\\nStatus: %{http_code}\\n\" -v 2>&1 | head -20\n",
+            "duration": 5.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -s http://localhost:5000/sentiment -H \"Content-Type: application/json\" -d '{\"text\": \"I love this product!\"}'\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "curl -s -o /tmp/error.json -w \"\\n%ncode:%{http_code}\\n\" http://localhost:5000/sentiment -H \"Content-Type: application/json\" -d '{}' | tail -1\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/error.json\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "apt-get install -y procps iproute2 2>&1 | tail -5\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -i app.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ss -tulnp | grep 5000\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_2_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Service is running and should be accessible from any host. Task complete.'\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_task_complete",
+          "function_name": "mark_task_complete",
+          "arguments": {}
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

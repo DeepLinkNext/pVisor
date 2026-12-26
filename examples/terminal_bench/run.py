@@ -41,15 +41,37 @@ def checked_input(path, digest):
 
 
 def trials(task):
-    """Preserve the original default, then follow the pinned inventory order."""
     config = json.loads((task / "task.json").read_text())
+    return selected_trials(config, inventory())
+
+
+def selected_trials(config, pinned):
+    """Keep the default first; an explicit list can only narrow the pinned cohort."""
     if "skip_reason" in config:
         return []
     first = config["trial"]
     if "image_trial" in config:
+        if not first or first == ".." or Path(first).name != first or first in pinned:
+            raise ValueError("expected a distinct local probe name")
+        if "replay_trials" in config:
+            raise ValueError("a local probe cannot select upstream trials")
         return [first]
     prefix = first.partition("__")[0] + "__"
-    return [first, *(key for key in inventory() if key.startswith(prefix) and key != first)]
+    available = [key for key in pinned if key.startswith(prefix)]
+    if first not in available:
+        raise ValueError(f"unknown default trial: {first}")
+    if "replay_trials" not in config:
+        return [first, *(key for key in available if key != first)]
+    selected = config["replay_trials"]
+    if (
+        not isinstance(selected, list)
+        or not selected
+        or selected[0] != first
+        or any(key not in available for key in selected)
+        or len(set(selected)) != len(selected)
+    ):
+        raise ValueError(f"invalid replay_trials for {first}")
+    return selected
 
 
 def fixtures(task, config):
@@ -64,15 +86,19 @@ def inputs(task, *, solution=False, trial=None):
     if "skip_reason" in config:
         raise ValueError(config["skip_reason"])
     default = config["trial"]
-    trial = trial or default
+    pinned = inventory()
+    if trial is None:
+        trial = default
+    if trial not in selected_trials(config, pinned):
+        raise ValueError("trial does not belong to this task's selected inputs")
     config["trial"] = trial
     if trial != default:
         config.pop("pace_heredoc", None)
-    spec = inventory()[config.get("image_trial", trial)]
-    if trial.partition("__")[0] != default.partition("__")[0] or (
-        "image_trial" in config and trial != default
-    ):
-        raise ValueError("trial does not belong to this task")
+    image_trial = config.get("image_trial", trial)
+    spec = pinned[image_trial]
+    if image_trial.partition("__")[0] in {"qemu-alpine-ssh", "qemu-startup"}:
+        base = (HERE / "qemu.Dockerfile").read_text().splitlines()[0].removeprefix("FROM ")
+        spec = dict(spec, cohort_image=spec["image"], image=base)
     if solution:
         config["outputs"].extend(config.get("solution_outputs", []))
     elif trial in config.get("checked_replay", {}):
@@ -106,7 +132,12 @@ def command(args, log, seconds):
 
 
 def image_recipe(task, spec, *, solution):
-    recipe = "FROM " + spec["image"] + "\n" + (HERE / "tools.Dockerfile").read_text()
+    recipe = "FROM " + spec["image"] + "\n"
+    if "cohort_image" in spec:
+        recipe = (HERE / "qemu.Dockerfile").read_text()
+        if not recipe.startswith("FROM " + spec["image"] + "\n"):
+            raise ValueError("QEMU base image changed during preparation")
+    recipe += (HERE / "tools.Dockerfile").read_text()
     extra = task / "prepare.Dockerfile"
     if extra.exists():
         recipe += "\n" + extra.read_text()
@@ -116,7 +147,19 @@ def image_recipe(task, spec, *, solution):
     return recipe
 
 
-def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pull_timeout=900):
+def prepare(
+    task,
+    spec,
+    runtime,
+    record,
+    tag,
+    cli,
+    docker,
+    *,
+    solution=False,
+    pull_timeout=900,
+    build_timeout=900,
+):
     context = runtime / "context"
     context.mkdir()
     recipe = image_recipe(task, spec, solution=solution)
@@ -144,7 +187,7 @@ def prepare(task, spec, runtime, record, tag, cli, docker, *, solution=False, pu
                 str(context),
             ],
             "build",
-            900,
+            build_timeout,
         ),
     ]
     if docker:
@@ -383,7 +426,7 @@ def main():
     mode.add_argument(
         "--all-trajectories",
         action="store_true",
-        help="Replay every pinned trajectory for this task, default first",
+        help="Replay every locally selected trajectory for this task, default first",
     )
     mode.add_argument(
         "--check-probe", action="store_true", help="Wait for a local probe's exit status"
@@ -469,6 +512,7 @@ def main():
                 "docker" in arms,
                 solution=args.solution,
                 pull_timeout=attempt.get("pull_timeout", 900),
+                build_timeout=attempt.get("build_timeout", 900),
             )
             if args.compare_sync_commands:
                 diagnostic = Path(tempfile.mkdtemp(prefix="sync-", dir=work))

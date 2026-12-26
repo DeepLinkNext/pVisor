@@ -1,0 +1,998 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "agent": {
+    "name": "terminus-2"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "step_id": 2,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_0_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "find . -name '*BaseTerminal*'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_0_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "find . -type f | grep -i 'terminal' | head -20\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 3,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_1_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat base_terminal.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pexpect; print('pexpect available')\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which pexpect 2>/dev/null || echo 'pexpect missing'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_1_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip list | grep -i pexpect\n",
+            "duration": 0.1
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 4,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "pip install pexpect\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo 'Installing pexpect...'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_2_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nfrom base_terminal import BaseTerminal\nimport pexpect\nimport sys\nimport os\nimport time\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"\n    Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\n    \"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 2.0):\n        \"\"\"Start an interactive bash session.\n\n        Args:\n            bash_path: Path to the bash executable.\n            source_rc: Whether to source the user's rc files.\n            encoding: Encoding for communication.\n            buffer_timeout: Time to wait for output each time.\n        \"\"\"\n        # Start interactive bash\n        # If source_rc is True, we start bash as interactive to automatically source rc files.\n        # The '-i' flag ensures interactive, which reads ~/.bashrc.\n        command = bash_path\n        args = ['-i'] if source_rc else []\n        self.child = pexpect.spawn(command, args, encoding=encoding, timeout=buffer_timeout, logfile=None)\n        self.encoding = encoding\n        self.buffer_timeout = buffer_timeout\n        self.output_buffer = ''\n        # Wait for initial prompt\n        if self._wait_for_prompt():\n            # Consume any startup output (like fortune or MOTD) and store in buffer\n            self._consume_output()\n        else:\n            # If no prompt detected, we may still be at a prompt that is not standard; treat as ok.\n            pass\n        # We'll set a logfile to capture all output for debugging\n        self.child.logfile_read = sys.stdout.buffer\n\n    def _wait_for_prompt(self, timeout: float = None) -> bool:\n        \"\"\"Wait for the shell prompt to appear. Returns True if matched.\n        We look for typical bash prompt patterns: '$', '#', or any pattern containing '$' or '#'.\n        \"\"\"\n        if timeout is None:\n            timeout = self.buffer_timeout\n        # Use regex to match typical bash prompt (very simple)\n        try:\n            # Use a timeout slightly larger than buffer_timeout\n            self.child.expect(['\\$|# '], timeout=timeout)\n            return True\n        except pexpect.TIMEOUT:\n            return False\n        except pexpect.EOF:\n            return False\n\n    def _consume_output(self) -> None:\n        \"\"\"Consume and store any output from the child until prompt appears.\"\"\"\n        # Capture output up to the current prompt\n        # We don't want to block forever, so we'll set a short timeout.\n        try:\n            self.child.expect(['\\$|# '], timeout=1.0)\n            output = self.child.before\n            if output is not None:\n                self.output_buffer += output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            # No output or EOF; ignore\n            pass\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"\n        Sends keystrokes to the terminal.\n\n        Args:\n            keystrokes: The keystrokes to send to the terminal.\n            wait_sec: The number of seconds to wait for the command to complete.\n        \"\"\"\n        # Send keystrokes (raw). Use send(keystrokes) which takes bytes/str.\n        self.child.send(keystrokes)\n        # If wait_sec > 0, we wait that many seconds.\n        if wait_sec > 0:\n            time.sleep(wait_sec)\n        # After sending, try to consume output until next prompt.\n        # We'll read non-blockingly with a short timeout.\n        try:\n            # We expect the next prompt or a newline. We'll wait for either.\n            # Use timeout 0.1 seconds to avoid blocking.\n            idx = self.child.expect([self._prompt_pattern(), '\\n'], timeout=0.1)\n            # Capture output before the matched pattern\n            output = self.child.before\n            if output:\n                self.output_buffer += output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            # No output captured\n            pass\n\n    \"\"\"\n    Added helpers for demonstration and API convenience.\n    \"\"\"\n\n    def _prompt_pattern(self):\n        \"\"\"Return a regex pattern to match bash prompts.\"\"\"\n        # Simple pattern: either $ or # followed by space\n        return '\\$|# '\n\n    def read(self, timeout: float = 0.5) -> str:\n        \"\"\"Read any current output from the terminal and return it.\n\n        Args:\n            timeout: Time to wait for output.\n\n        Returns:\n            The output read from the terminal.\n        \"\"\"\n        # Use a short non-blocking read\n        try:\n            self.child.expect([self._prompt_pattern(), '\\n'], timeout=timeout)\n            output = self.child.before\n            if output:\n                self.output_buffer += output\n            # Consume the prompt character (or newline)\n            # We don't include the prompt itself\n            if self.child.after:\n                pass\n            return output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return ''\n\n    def get_output(self) -> str:\n        \"\"\"Return any captured output and clear the buffer.\"\"\"\n        out = self.output_buffer\n        self.output_buffer = ''\n        return out\n\n    def close(self) -> None:\n        \"\"\"Close the terminal session.\"\"\"\n        self.child.close()\n\n# If run as script, do a simple demo\nif __name__ == '__main__':\n    t = HeadlessTerminal()\n    t.send_keystrokes('echo hello\\n')\n    # Wait for command to finish\n    time.sleep(0.5)\n    output = t.get_output()\n    print(f'Output: {output}')\n    t.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_2_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 headless_terminal.py\n",
+            "duration": 3.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 5,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nfrom base_terminal import BaseTerminal\nimport pexpect\nimport sys\nimport time\nimport os\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"\n    Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\n    \"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 2.0):\n        \"\"\"Start an interactive bash session.\"\"\"\n        args = ['-i'] if source_rc else []\n        self.child = pexpect.spawn(bash_path, args, encoding=encoding, timeout=buffer_timeout, logfile_read=None)\n        self.output_buffer = ''\n        # Wait for initial prompt\n        self._wait_for_prompt()\n        # Optionally store any startup output\n        self._consume_output()\n\n    def _wait_for_prompt(self, timeout: float = None) -> bool:\n        \"\"\"Wait for the shell prompt to appear. Returns True if matched.\"\"\"\n        if timeout is None:\n            timeout = 5.0\n        try:\n            # Use simple regex for typical bash prompt\n            # Pattern: a dollar sign or hash sign followed by space\n            # The '$' and '#' are literal characters\n            self.child.expect(r'\\$|# ', timeout=timeout)\n            return True\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return False\n\n    def _consume_output(self) -> None:\n        \"\"\"Consume output up to the next prompt and store in buffer.\"\"\"\n        try:\n            self.child.expect([r'\\$|# ', '\\n'], timeout=1.0)\n            output = self.child.before\n            if output:\n                self.output_buffer += output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            pass\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\"\"\"\n        # Send keystrokes (raw). Use .send to send bytes/str.\n        self.child.send(keystrokes)\n        if wait_sec > 0:\n            time.sleep(wait_sec)\n        # Attempt to consume output until next prompt or newline\n        try:\n            self.child.expect([r'\\$|# ', '\\n'], timeout=0.1)\n            output = self.child.before\n            if output:\n                self.output_buffer += output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            pass\n\n    # Additional helpers for interaction\n    def read(self, timeout: float = 0.5) -> str:\n        \"\"\"Read any current output from the terminal and return it.\"\"\"\n        try:\n            self.child.expect([r'\\$|# ', '\\n'], timeout=timeout)\n            output = self.child.before\n            if output:\n                self.output_buffer += output\n            # Discard the matched prompt/newline\n            return output\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return ''\n\n    def get_output(self) -> str:\n        \"\"\"Return captured output and clear buffer.\"\"\"\n        out = self.output_buffer\n        self.output_buffer = ''\n        return out\n\n    def close(self) -> None:\n        \"\"\"Close the terminal session.\"\"\"\n        self.child.close()\n\n# Simple demo if run as script\nif __name__ == '__main__':\n    t = HeadlessTerminal()\n    t.send_keystrokes('echo hello\\n')\n    time.sleep(0.5)\n    print('Output:', t.get_output())\n    t.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 headless_terminal.py\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_3_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/test_headless.py << 'EOF'\nfrom headless_terminal import HeadlessTerminal\nimport time\n\ndef test():\n    print('--- Starting test ---')\n    term = HeadlessTerminal()\n    print('--- Sending ls command ---')\n    term.send_keystrokes('ls\\n', wait_sec=1.0)\n    output = term.get_output()\n    print('--- Output of ls:', repr(output))\n    # Test Ctrl+C by sending a hanging command\n    print('--- Sending sleep 5 command ---')\n    term.send_keystrokes('sleep 5\\n', wait_sec=0.5)\n    time.sleep(0.5)\n    print('--- Sending Ctrl+C (\\x03) ---')\n    term.send_keystrokes('\\x03')\n    time.sleep(0.5)\n    print('--- Output after Ctrl+C:', repr(term.get_output()))\n    # Test newline only\n    print('--- Sending newline ---')\n    term.send_keystrokes('\\n')\n    time.sleep(0.5)\n    print('--- Output after newline:', repr(term.get_output()))\n    term.close()\n    print('--- Test complete ---')\nif __name__ == '__main__':\n    test()\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_3_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless.py\n",
+            "duration": 10.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 6,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -u test_headless.py\n",
+            "duration": 15.0
+          }
+        },
+        {
+          "tool_call_id": "call_4_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking for lingering pexpect processes ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_4_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ps aux | grep -E 'bash|pexpect' | grep -v grep\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 7,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo hello\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"print('test')\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_5_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/tmp.py << 'EOF'\nprint('hi')\nEOF\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_5_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 tmp.py\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 8,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_6_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 debug_script.py\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 9,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_7_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "find . -maxdepth 1 -type f -name '*.py' -print\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 12,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_8_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cd /app && ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat headless_terminal.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat base_terminal.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pexpect; print('pexpect version:', pexpect.__version__)\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls test_*.py 2>/dev/null\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking for ps command ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "which ps || echo 'ps not installed'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_8_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- End of state dump ---'\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 13,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat test_headless.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Starting new implementation ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nimport pexpect\nimport sys\nimport time\nimport os\n\n# BaseTerminal class from base_terminal.py\nfrom base_terminal import BaseTerminal\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 5.0):\n        \"\"\"Start an interactive bash session.\n\n        Args:\n            bash_path: Path to bash executable.\n            source_rc: Whether to source startup files (interactive shell).\n            encoding: Encoding for pexpect.\n            buffer_timeout: Timeout for pexpect expect calls.\n        \"\"\"\n        # Determine arguments for bash\n        args = ['-i'] if source_rc else []\n        # Spawn pexpect child process\n        # Note: logfile_read is not a valid argument in pexpect 4.9.0; we simply omit it.\n        self.child = pexpect.spawn(bash_path, args, encoding=encoding, timeout=buffer_timeout)\n        # Initialize output buffer\n        self.output_buffer = ''\n        # Wait until the initial prompt appears to ensure interactivity\n        self._wait_for_prompt()\n        # Consume any startup output that may appear before the prompt\nevent: missing newline\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nimport pexpect\nimport sys\nimport time\nimport os\n\nfrom base_terminal import BaseTerminal\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 5.0):\n        \"\"\"Start an interactive bash session.\n\n        Args:\n            bash_path: Path to bash executable.\n            source_rc: Whether to source startup files (interactive shell).\n            encoding: Encoding for pexpect.\n            buffer_timeout: Timeout for pexpect expect calls.\n        \"\"\"\n        # Determine arguments for bash\n        args = ['-i'] if source_rc else []\n        # Spawn pexpect child process\n        # Note: logfile_read is not a valid argument in pexpect 4.9.0; we simply omit it.\n        try:\n            self.child = pexpect.spawn(bash_path, args, encoding=encoding, timeout=buffer_timeout)\n        except Exception as e:\n            print(f'Failed to spawn bash: {e}', file=sys.stderr)\n            raise\n        # Initialize output buffer\n        self.output_buffer = ''\n        # Wait until the initial prompt appears to ensure interactivity\n        self._wait_for_prompt()\n        # Consume any startup output that may appear before the prompt\n        self._consume_startup_output()\n\n    # ---------------------------------------------------------------------\n    # Helper methods\n    def _prompt_pattern(self) -> str:\n        \"\"\"Return a regex pattern that matches a typical bash prompt.\n\n        Common bash prompts end with a dollar sign (user) or hash sign (root) followed by a space.\n        \"\"\"\n        return r'[$#] '\n\n    def _wait_for_prompt(self, timeout: float = None) -> bool:\n        \"\"\"Wait for the shell prompt to appear. Returns True if matched.\n\n        Args:\n            timeout: Timeout in seconds. If None, use the object's buffer_timeout.\n        \"\"\"\n        if timeout is None:\n            timeout = self.child.timeout\n        try:\n            # Use regex pattern for prompt\n            self.child.expect(self._prompt_pattern(), timeout=timeout)\n            # Consume prompt line to avoid echoing the command\n            # The matched prompt is in self.child.after\n            return True\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return False\n\n    def _consume_startup_output(self) -> None:\n        \"\"\"Consume any output that appears before the prompt (e.g., from .bashrc).\n\n        This sets the output buffer to empty after the prompt.\n        \"\"\"\n        try:\n            # Expect either prompt or newline to drain output before prompt\n            # Using a short timeout to not block\n            self.child.expect([self._prompt_pattern(), '\\n'], timeout=0.1)\n        except pexpect.TIMEOUT:\n            # No output yet; ignore\n            return\n        except pexpect.EOF:\n            # Process ended; ignore\n            return\n        # Set output buffer to the text before the prompt (if any)\n        self.output_buffer = self.child.before\n\n    # ---------------------------------------------------------------------\n    # Override abstract method\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 1.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\n\n        Args:\n            keystrokes: string of keystrokes.\n            wait_sec: time to wait after sending (in seconds).\n        \"\"\"\n        if self.child is None:\n            raise RuntimeError('Terminal is not spawned')\n        # Ensure timeout is set appropriately\n        self.child.timeout = wait_sec if wait_sec >= 0 else 0.1\n        # Send the keystrokes\n        self.child.send(keystrokes)\n        # Wait for output to appear (including pressing return)\n        try:\n            self.child.expect([self._prompt_pattern(), '\\n'], timeout=wait_sec)\n        except pexpect.EOF:\n            # Child exited\n            self.child = None\n            return\n        except pexpect.TIMEOUT:\n            # No prompt yet; we may be in the middle of a command.\n            pass\n        # Capture any output that appears before the prompt\n        self.output_buffer += self.child.before\n\n    # ---------------------------------------------------------------------\n    # Additional methods for interaction\n    def get_output(self) -> str:\n        \"\"\"Return captured output and clear buffer.\n\n        The output buffer contains text captured after the previous call to send_keystrokes.\n        \"\"\"\n        out = self.output_buffer\n        self.output_buffer = ''\n        return out\n\n    # The BaseTerminal only requires send_keystrokes; we can add more if needed.\n\n    def close(self) -> None:\n        \"\"\"Terminate the terminal session.\"\"\"\n        if self.child is not None:\n            self.child.close()\n            self.child = None\nEOF\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import headless_terminal; print('Imported OK')\"\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_9_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from headless_terminal import HeadlessTerminal; t = HeadlessTerminal(); t.send_keystrokes('echo hello world\\n', wait_sec=0.5); time.sleep(0.5); out = t.get_output(); print('Output:', repr(out.strip())); t.close()\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Testing interactive echo command (press return) ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from headless_terminal import HeadlessTerminal; t = HeadlessTerminal(); t.send_keystrokes('\\n', wait_sec=0.5); time.sleep(0.5); print('Prompt output:\n',t.get_output()[:200]); t.close()\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Testing Ctrl+C (kill sleep) ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_9_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from headless_terminal import HeadlessTerminal; t = HeadlessTerminal(); t.send_keystrokes('sleep 10\\n', wait_sec=1); time.sleep(1); print('Sending Ctrl+C'); t.send_keystrokes('\\x03'); time.sleep(0.5); print('Output after Ctrl+C:', t.get_output()); t.close()\"\n",
+            "duration": 10.0
+          }
+        },
+        {
+          "tool_call_id": "call_9_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Task complete ---'\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 14,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_10_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nimport pexpect\nimport sys\nimport time\nimport os\n\nfrom base_terminal import BaseTerminal\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 5.0):\n        \"\"\"Start an interactive bash session.\n\n        Args:\n            bash_path: Path to bash executable.\n            source_rc: Whether to source startup files (interactive shell).\n            encoding: Encoding for pexpect.\n            buffer_timeout: Timeout for pexpect expect calls.\n        \"\"\"\n        args = ['-i'] if source_rc else []\n        try:\n            self.child = pexpect.spawn(bash_path, args, encoding=encoding, timeout=buffer_timeout)\n        except Exception as e:\n            print(f'Failed to spawn bash: {e}', file=sys.stderr)\n            raise\n        self.output_buffer = ''\n        # Wait for initial prompt\n        self._wait_for_prompt()\n        # Consume any startup output before first prompt\n        self._consume_startup_output()\n\n    def _prompt_pattern(self) -> str:\n        \"\"\"Return a regex pattern that matches a typical bash prompt.\"\"\"\n        return r'[$#] '\n\n    def _wait_for_prompt(self, timeout: float = None) -> bool:\n        if timeout is None:\n            timeout = self.child.timeout\n        try:\n            self.child.expect(self._prompt_pattern(), timeout=timeout)\n            return True\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return False\n\n    def _consume_startup_output(self) -> None:\n        try:\n            self.child.expect([self._prompt_pattern(), '\\n'], timeout=0.1)\n        except pexpect.TIMEOUT:\n            return\n        except pexpect.EOF:\n            return\n        self.output_buffer = self.child.before\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\"\"\"\n        if self.child is None:\n            raise RuntimeError('Terminal is not spawned')\n        self.child.timeout = wait_sec if wait_sec >= 0 else 0.1\n        self.child.send(keystrokes)\n        try:\n            self.child.expect([self._prompt_pattern(), '\\n'], timeout=wait_sec)\n        except pexpect.EOF:\n            self.child = None\n            return\n        except pexpect.TIMEOUT:\n            pass\n        self.output_buffer += self.child.before\n\n    def get_output(self) -> str:\n        out = self.output_buffer\n        self.output_buffer = ''\n        return out\n\n    def close(self) -> None:\n        if self.child is not None:\n            self.child.close()\n            self.child = None\n\n# Demo\nif __name__ == '__main__':\n    t = HeadlessTerminal()\n    t.send_keystrokes('echo hello\\n', wait_sec=0.5)\n    time.sleep(0.5)\n    print('Output:', t.get_output())\n    t.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile headless_terminal.py 2>&1\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_10_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless.py 2>&1\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Checking if terminal sourced rc files (by checking $PS1) ---'\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_10_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from headless_terminal import HeadlessTerminal; import time; t=HeadlessTerminal(); t.send_keystrokes('echo $PS1\\n', wait_sec=0.5); time.sleep(0.5); print('PS1:', t.get_output()); t.close()\"\n",
+            "duration": 5.0
+          }
+        },
+        {
+          "tool_call_id": "call_10_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo '--- Task complete ---'\n",
+            "duration": 0.1
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 15,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 18,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_12_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_12_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat headless_terminal.py\n",
+            "duration": 0.2
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 19,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 20,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_14_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nimport sys\nfrom headless_terminal import HeadlessTerminal\n\nt = HeadlessTerminal()\nt.send_keystrokes('ls\\n', wait_sec=2)\nprint('Captured:', repr(t.get_output()))\nt.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_14_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pexpect; child = pexpect.spawn('bash -i', encoding='utf-8'); child.expect(r'\\$ '); print('prompt pattern expects newline', repr(child.after)); child.send('ls\\n'); child.expect(r'\\$ '); print('before:', repr(child.before)); child.close();\"\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 21,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 22,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_16_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -m py_compile headless_terminal.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_16_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless.py\n",
+            "duration": 2.0
+          }
+        },
+        {
+          "tool_call_id": "call_16_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nimport pexpect\nchild = pexpect.spawn('bash -i', encoding='utf-8')\nchild.expect(r'\\$ ')\nprint('Initial prompt:', repr(child.after))\nchild.send('ls\\n')\nchild.expect(r'\\$ ')\nprint('Output before pattern:', repr(child.before))\nprint('After pattern:', repr(child.after))\nchild.close()\nEOF\n",
+            "duration": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "step_id": 25,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_17_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "ls -la /app\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/headless_terminal.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_17_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/base_terminal.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_17_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import headless_terminal; print('Import successful')\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"from headless_terminal import HeadlessTerminal; print('Class defined')\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_17_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nimport headless_terminal\nimport base_terminal\nfrom headless_terminal import HeadlessTerminal\n\n# Simple test\nterm = HeadlessTerminal()\nprint('Sending echo test')\neq_output = term.send_keystrokes('echo test\\n', 2)\nprint('Output:', eq_output)\nterm.close()\nEOF\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 26,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_18_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/test_headless.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_18_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nfrom headless_terminal import HeadlessTerminal\n\n# Simple debug: capture raw output from a command and print internal buffers\nterm = HeadlessTerminal()\nprint('--- Sending echo hello ---')\nterm.child.send('echo hello\\n')\nterm.child.expect(r'[$#] ')\nprint('child.before (repr):', repr(term.child.before))\nprint('child.after (repr):', repr(term.child.after))\nprint('Full captured output before processing:', repr(term.child.before))\n# Let's see what the current send_keystrokes does\nprint('\\n--- Using send_keystrokes captured output (without return) ---')\nterm2 = HeadlessTerminal()\noutput = term2.send_keystrokes('echo test\\n', 2)\nprint('Returned output:', output)\nprint('Internal buffer after send:', repr(term2.output_buffer))\nprint('--- Now getting output via get_output() after closing ---')\nterm2.close()\nEOF\n",
+            "duration": 3.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 27,
+      "tool_calls": []
+    },
+    {
+      "source": "agent",
+      "step_id": 28,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_20_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/headless_terminal.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_20_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "echo \"--- Let's see if echo removal is present ---\"\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_20_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nimport re\nANSI_ESCAPE = re.compile(r'\\x1b\\[[0-?]*[ -/]*[@-~]')\n# Let's define a mock of the method\n\ndef process(before: str) -> str:\n    # Strip ANSI\n    stripped = ANSI_ESCAPE.sub('', before)\n    # Split on the first carriage return or newline that indicates echo ended\n    # We can split on '\\r\\n' or '\\n' and take the part after the echo? We'll implement as per earlier summary:\n    parts = stripped.split('\\r')\n    last = parts[-1]\n    return last\n\n# Test with the raw before from earlier\nraw = 'echo hello\\r\\n\\x1b[?2004l\\rhello\\r\\n\\x1b[?2004hroot@modal:/app'\nclean = process(raw)\nprint('Cleaned:', repr(clean))\nEOF\n",
+            "duration": 0.5
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 31,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_21_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 1. View headless_terminal.py content\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/headless_terminal.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 2. View base_terminal.py content\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /app/base_terminal.py\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_21_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 3. Run test_headless.py and capture output (with timeout)\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless.py > /tmp/output.txt 2>&1\n",
+            "duration": 8.0
+          }
+        },
+        {
+          "tool_call_id": "call_21_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/output.txt\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_21_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 4. Diagnostic script for raw before/after\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nimport pexpect\nchild = pexpect.spawn('bash', ['-i'], encoding='utf-8', timeout=5)\nchild.expect(r'[$#] ')\nchild.send('ls\\n')\nchild.expect(r'[$#] ')\nprint('--- Raw before (repr) ---')\nprint(repr(child.before))\nprint('--- Raw before (full) ---')\nprint(child.before)\nprint('--- Raw after (repr) ---')\nprint(repr(child.after))\nchild.close()\nEOF\n",
+            "duration": 3.0
+          }
+        },
+        {
+          "tool_call_id": "call_21_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 5. Check pexpect installation\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"import pexpect; print('pexpect version:', pexpect.__version__)\"\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_21_12",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# 6. Check PS1 value after startup\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_21_13",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 -c \"child = pexpect.spawn('bash', ['-i'], encoding='utf-8', timeout=5); child.expect(r'[$#] '); child.send('echo $PS1\\n'); child.expect(r'[$#] '); print('PS1:', child.before); child.close()\"\n",
+            "duration": 1.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    },
+    {
+      "source": "agent",
+      "step_id": 32,
+      "tool_calls": [
+        {
+          "tool_call_id": "call_22_1",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Backup current headless_terminal.py\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_2",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cp /app/headless_terminal.py /app/headless_terminal.py.bak\n",
+            "duration": 0.5
+          }
+        },
+        {
+          "tool_call_id": "call_22_3",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Write new implementation\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_4",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat > /app/headless_terminal.py << 'EOF'\nimport pexpect\nimport sys\nimport time\nimport os\nimport re\n\nfrom base_terminal import BaseTerminal\n\n# Regular expression to strip ANSI escape codes\nANSI_ESCAPE = re.compile(r'\\x1b\\[[0-?]*[ -/]*[@-~]')\n\nclass HeadlessTerminal(BaseTerminal):\n    \"\"\"Implementation of BaseTerminal using pexpect to spawn an interactive bash shell.\"\"\"\n    def __init__(self, bash_path: str = 'bash', source_rc: bool = True, encoding: str = 'utf-8', buffer_timeout: float = 5.0):\n        \"\"\"Start an interactive bash session.\n\n        Args:\n            bash_path: Path to bash executable.\n            source_rc: Whether to source startup files (interactive shell).\n            encoding: Encoding for pexpect.\n            buffer_timeout: Timeout for pexpect expect calls.\n        \"\"\"\n        args = ['-i'] if source_rc else []\n        try:\n            self.child = pexpect.spawn(bash_path, args, encoding=encoding, timeout=buffer_timeout)\n        except Exception as e:\n            print(f'Failed to spawn bash: {e}', file=sys.stderr)\n            raise\n        self.output_buffer = ''\n        # Wait for initial prompt\n        self._wait_for_prompt()\n        # Consume any startup output before first prompt\n        self._consume_startup_output()\n\n    def _prompt_pattern(self) -> str:\n        \"\"\"Return a regex pattern that matches a typical bash prompt.\"\"\"\n        return r'[$#] '\n\n    def _wait_for_prompt(self, timeout: float = None) -> bool:\n        if timeout is None:\n            timeout = self.child.timeout\n        try:\n            self.child.expect(self._prompt_pattern(), timeout=timeout)\n            return True\n        except (pexpect.TIMEOUT, pexpect.EOF):\n            return False\n\n    def _consume_startup_output(self) -> None:\n        \"\"\"Consume any startup output before the first prompt.\"\"\"\n        try:\n            self.child.expect([self._prompt_pattern(), '\\\\n'], timeout=0.1)\n        except pexpect.TIMEOUT:\n            return\n        except pexpect.EOF:\n            return\n        self.output_buffer = self.child.before\n\n    def _clean_output(self, before: str) -> str:\n        \"\"\"Strip ANSI codes and remove the echoed command.\"\"\"\n        # Remove ANSI escape codes\n        cleaned = ANSI_ESCAPE.sub('', before)\n        # Split on carriage return to remove echoed command\n        # The echoed command is the first line, often ending with '\\r'\n        # We take the part after the last '\\r' that is not the prompt line\n        # Also handle '\n' as line separator used in some shells\n        # We'll split on '\\r' and take the last element if there are multiple\n        if '\\r' in cleaned:\n            parts = cleaned.split('\\\\r')\n            # The last part may contain the output and the prompt\n            # But note that after a command, the prompt appears on a new line, preceded by '\\n'\n            # So we take the part after the last '\\r' that is not empty and does not contain the prompt pattern\n            # We'll strip leading/trailing whitespace\n            for part in reversed(parts):\n                if part.strip() and not re.search(self._prompt_pattern(), part):\n                    cleaned = part\n                    break\n        # Remove the prompt at the end if present\n        cleaned = re.sub(self._prompt_pattern(), '', cleaned)\n        cleaned = cleaned.strip()\n        return cleaned\n\n    def send_keystrokes(self, keystrokes: str, wait_sec: float = 0.0) -> None:\n        \"\"\"Send keystrokes to the terminal.\"\"\"\n        if self.child is None:\n            raise RuntimeError('Terminal is not spawned')\n        original_timeout = self.child.timeout\n        self.child.timeout = wait_sec if wait_sec >= 0 else 0.1\n        self.child.send(keystrokes)\n        try:\n            # Only expect the prompt pattern\n            self.child.expect(self._prompt_pattern(), timeout=wait_sec)\n        except pexpect.EOF:\n            self.child = None\n            return\n        except pexpect.TIMEOUT:\n            # If timeout, we still want to capture whatever has been output so far\n            # However, we cannot rely on the prompt being present\n            # We'll clean the current buffer without waiting for the prompt\n            cleaned = self._clean_output(self.child.before)\n            self.output_buffer += cleaned\n            # Reset timeout to original\n            self.child.timeout = original_timeout\n            return\n        # After the prompt has appeared, everything before it is output\n        cleaned = self._clean_output(self.child.before)\n        self.output_buffer += cleaned\n        # Reset timeout to original\n        self.child.timeout = original_timeout\n\n    def get_output(self) -> str:\n        out = self.output_buffer\n        self.output_buffer = ''\n        return out\n\n    def close(self) -> None:\n        if self.child is not None:\n            self.child.close()\n            self.child = None\n\n# Demo\nif __name__ == '__main__':\n    t = HeadlessTerminal()\n    t.send_keystrokes('echo hello\\n', wait_sec=0.5)\n    time.sleep(0.5)\n    print('Output:', t.get_output())\n    t.close()\nEOF\n",
+            "duration": 1.0
+          }
+        },
+        {
+          "tool_call_id": "call_22_5",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Check new file\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_6",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "head -20 /app/headless_terminal.py\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_22_7",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Run test_headless.py again\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_8",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 test_headless.py > /tmp/output2.txt 2>&1\n",
+            "duration": 8.0
+          }
+        },
+        {
+          "tool_call_id": "call_22_9",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "cat /tmp/output2.txt\n",
+            "duration": 0.2
+          }
+        },
+        {
+          "tool_call_id": "call_22_10",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "# Diagnostic: use new HeadlessTerminal for ls command\n",
+            "duration": 0.1
+          }
+        },
+        {
+          "tool_call_id": "call_22_11",
+          "function_name": "bash_command",
+          "arguments": {
+            "keystrokes": "python3 - << 'EOF'\nfrom headless_terminal import HeadlessTerminal\nimport time\n\n# Show detailed output\nterm = HeadlessTerminal()\ntime.sleep(0.2)\nterm.send_keystrokes('ls\\n', wait_sec=2.0)\nprint('Raw before (repr):', repr(term.child.before))\nprint('Raw before (full):', term.child.before)\noutput = term.get_output()\nprint('Cleaned output:', repr(output))\nprint('Lines:', output.split('\\n'))\nterm.close()\nEOF\n",
+            "duration": 2.0
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "content": "root@guest:/#"
+          }
+        ]
+      }
+    }
+  ]
+}

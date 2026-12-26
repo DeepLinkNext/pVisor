@@ -125,6 +125,16 @@ When devtmpfs provides `/dev/ptmx` as a symlink, PID 1 mounts devpts with
 `ptmxmode=0666` so unprivileged users can open the multiplexor. This option
 does not change the permissions of individual PTY slaves.
 
+For an explicit capability bounding set without `CAP_SYS_PTRACE`, the
+supervisor mounts Linux procfs with `hidepid=4` (`ptraceable`). Each reader
+sees only processes it can inspect under Linux's ptrace read check. This
+keeps the non-dumpable supervisor and kernel threads out of recursive
+workload directory walks without granting access to their descriptors.
+It also limits `ps` visibility for other users and non-dumpable processes.
+It does not renumber PIDs or create a PID namespace. Launches without
+capability bounds or retaining `CAP_SYS_PTRACE` keep the default mount.
+The Rust guest kernel currently ignores this procfs option.
+
 After mounting devtmpfs and proc, initialization installs `/dev/fd` and the
 `/dev/stdin`, `/dev/stdout`, `/dev/stderr` aliases to `/proc/self/fd` and descriptors
 0/1/2. devtmpfs does not create these userspace links. Each alias resolves in the

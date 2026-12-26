@@ -30,11 +30,28 @@ mise run build
 ```
 
 - `test.sh [all|docker|linux-fw|rngk|prepare]` 自动选择一种模式。有 `solution.sh`
-  时运行独立验收，否则回放默认轨迹。#13 只做静态页面探针，不计为原题成绩。
-  #10、#26、#75 仅允许 `prepare`。底层回放工具见[执行器说明](../README.md)。
+  时运行独立验收，有 `probe.json` 时运行独立探针，否则回放默认轨迹。
+  底层回放工具见[执行器说明](../README.md)。
 - 每次运行打印结果目录。查看其中的 `summary.json` 和各端 `run.log`。
   #7 修复版还保存 `artifact-0`（源码）与 `artifact-1`（计算结果和通过的用例）。
   不要在宿主直接运行原题的 `solution.sh`。
+
+## 题号与覆盖范围
+
+上游清单有 89 题，本地 #1–79 是稳定编号，不是清单行号。目录存在不代表已完成三端实测。
+其中 55 题有独立解法和上游用例，15 题默认回放（仅 #1 有上游评分）。
+运行 #21 前须[确认 CompCert 许可](21/README.md)。
+
+| 模式 | 新接入的题号 | 比较范围 |
+|---|---|---|
+| 独立验收 | 20、27、32、35、36、38、40、43、49、50、62 | 图片伪代码、分布求解、OCaml 自举、交互终端、情感分类、gRPC 服务、本地邮件列表、RStan 采样、Nginx 日志、证书签发和 QEMU 启动；同时比较产物和 pytest 用例 |
+| 默认回放 | 22、28、29、34、41、42、47、48 | 比较记录中的文件、末帧及调用状态。包含只生成中间脚本或候选结果的轨迹，不保证完成原题 |
+| 独立探针 | 30、45、61、69 | HTML 清洗、数值插值、SSH 横幅、工作树脱敏；与 #13 一样不计原题成绩 |
+| 跳过 | 37 | 含 Windows 磁盘的镜像未授权，不拉取或执行 |
+
+#10、#75 仅允许 `test.sh prepare`；#26、#37 预检时报告跳过。
+另外 10 道上游题没有本地目录，涉及凭据恢复、漏洞发现、密码分析或生物序列操作。
+上述项目不应作为运行失败或三端一致计入原题统计。
 
 ## 离线验证与排查
 
@@ -96,8 +113,11 @@ mise run build
 排查时先看 `summary.json` 的 `outputs`、`runs[].copy_errors` 与 `exit`，再看对应
 后端的 `artifact-N`（按 `outputs` 从 0 编号）、`replay.json` 或 `run.log`。
 镜像准备失败时，在本轮根目录查看 `stages.json` 和 `pull.log`、`build.log`、`load.log`。
-每个已返回的阶段记录耗时、退出码和时限。拉取默认上限 900 秒，#60 和 #66 为
-1,800 秒；镜像准备不计入后端耗时。独立验收 `solution_timeout` 默认 600 秒，
+每个已返回的阶段记录耗时、退出码和时限。拉取默认上限 900 秒，#25 和 #66 为
+1,800 秒。#36、#60 含超过 5 GiB 的镜像层，拉取上限 3,600 秒；#47、#48 各含 8.0 GiB
+镜像层，拉取上限 5,400 秒。这四题构建与导出镜像的总时限为 2,700 秒，其他题默认
+900 秒。每条 `RUN` 仍限 600 秒。镜像准备不计入后端耗时。
+独立验收 `solution_timeout` 默认 600 秒，#32 编译和测试上限为 3,600 秒，#43 为 1,800 秒。
 #16 按上游时限设置为 1,200 秒。其训练日志在语义比较时忽略迭代速率、计时和整行
 `Waiting for data` 预取等待提示，保留步数、损失、准确率和错误。严格比较仍核对原始字节。
 例如 #7 原始回放三端即使取得相同文件，也会因第 50 行 Python 语法错误被拒绝；
@@ -119,8 +139,13 @@ python3 -B examples/terminal_bench/status.py --round "$TB_ROUND" --update
 
 ## 本地题面与轨迹
 
-常规题目的 `trajectories/` 各有 5 条轨迹，#13 仅有 1 条独立探针。
-#26 只保留题号，不提供轨迹，`prepare` 会明确显示跳过。
+上游每题有 5 条固定轨迹。只收录部分轨迹时，`task.json` 的 `replay_trials` 按回放顺序
+列出完整 trial ID，首项必须是 `trial`，不得重复、跨题或引用清单外的 ID。
+不指定该字段时默认轨迹排首位，其余按 `cohort.txt` 顺序排列。
+`test.sh prepare` 和 `run.sh --all-trajectories` 只处理收录的轨迹。
+独立探针只收录本地输入，`image_trial` 指定上游镜像和资源配置。
+#61、#62 使用[重建镜像](../qemu.Dockerfile)，报告单独标明。
+含 `skip_reason` 的题目不提供轨迹，`prepare` 明确显示跳过。
 无需下载轨迹或验收脚本。镜像拉取和构建依赖仍可能需要网络。
 
 - `task.md`：默认输入的题面。
@@ -132,6 +157,8 @@ python3 -B examples/terminal_bench/status.py --round "$TB_ROUND" --update
 轨迹来自 [Terminus-2 固定版本](https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/tree/572b2614be2c0cb2527e14f5b1e4026f1072e6c1/submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon)
 （Apache-2.0）。`snapshot.py` 仅用于维护：从本地 `<trial>/trajectory.json`、
 本题目录的 `test_outputs.py` 重新生成快照，校验源文件摘要、调用和同步边界。
+可指定题号只刷新对应目录，例如 `python3 -B examples/terminal_bench/tasks/snapshot.py 13`。
+独立探针从本题 `probe.json` 生成，不需要上游轨迹。不传题号时处理全部目录。
 原始文件不入库。日常使用只需校验随附快照，缺失或摘要不符会报错，不联网修复：
 
 ```bash

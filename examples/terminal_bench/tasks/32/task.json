@@ -1,0 +1,14 @@
+{
+  "number": 32,
+  "trial": "fix-ocaml-gc__mPsTEEo",
+  "solution_timeout": 3600,
+  "solution_verifier_sha256": "e6031cd07c9962f024f2ae232d0645126bd399df0cd8d3df6a46475b68aa4959",
+  "solution_outputs": ["/app/ocaml/runtime/shared_heap.c", "/app/ocaml/tests.txt"],
+  "replay_trials": [
+    "fix-ocaml-gc__mPsTEEo",
+    "fix-ocaml-gc__SsZqRjk",
+    "fix-ocaml-gc__gySFkX8",
+    "fix-ocaml-gc__q4NNHWp"
+  ],
+  "outputs": ["/app/ocaml/runtime/major_gc.c", "/tmp/full_patch.patch"]
+}

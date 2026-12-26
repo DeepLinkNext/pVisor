@@ -1,0 +1,7 @@
+{
+  "number": 30,
+  "trial": "filter-js-from-html-local-sanitize",
+  "image_trial": "filter-js-from-html__kS4U66v",
+  "probe_sha256": "257edad7f99456154cd806809acb8d5ed38e51cc99d5845279a94fc815753767",
+  "outputs": ["/app/filter.py", "/app/filtered.html"]
+}

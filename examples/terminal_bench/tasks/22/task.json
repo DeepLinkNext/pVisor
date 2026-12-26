@@ -1,0 +1,8 @@
+{
+  "number": 22,
+  "trial": "configure-git-webserver__ThffFS2",
+  "replay_trials": [
+    "configure-git-webserver__ThffFS2"
+  ],
+  "outputs": ["/git/server/hooks/post-receive"]
+}
