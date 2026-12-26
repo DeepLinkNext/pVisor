@@ -2901,7 +2901,8 @@ mod tests {
     #[tokio::test]
     async fn startup_signal_triggers_inspect_but_does_not_prove_readiness() {
         for state in [HostSupervisorState::Running, HostSupervisorState::Stopped] {
-            let temp = tempfile::tempdir().unwrap();
+            // macOS TMPDIR plus state/<sandbox UUID>/control.sock can exceed SUN_LEN.
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
             let (identity, directory) = identity_fixture(temp.path());
             let runtime = runtime_fixture(&identity, &directory);
             publish_new(
