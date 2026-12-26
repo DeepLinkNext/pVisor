@@ -67,7 +67,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(gate["needs"]), set(jobs) - {"ci"})
         self.assertEqual(len(gate["needs"]), len(set(gate["needs"])))
 
-    def test_product_checks_wait_for_benchmarks_but_not_for_a_green_result(self):
+    def test_only_macos_product_checks_start_alongside_benchmarks(self):
         workflows = ROOT / ".github/workflows"
         pipeline = yaml.safe_load((workflows / "pvisor-benchmark.yml").read_text())
         jobs = pipeline["jobs"]
@@ -81,17 +81,65 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertFalse(jobs["vm-guest"]["strategy"]["fail-fast"])
         self.assertLessEqual(jobs["vm-guest"]["timeout-minutes"], 30)
         self.assertEqual(dependencies(jobs["compare"]), {"build", "vm-guest"})
+        self.assertEqual(dependencies(jobs["macos"]), set())
+        self.assertEqual(jobs["macos"]["uses"], "./.github/workflows/macos.yml")
+        self.assertIs(jobs["product-tests"]["with"]["external_macos"], True)
         self.assertEqual(dependencies(jobs["product-tests"]), {"vm-guest", "compare"})
         self.assertEqual(jobs["product-tests"]["if"], "${{ !cancelled() }}")
         self.assertEqual(jobs["product-tests"]["uses"], "./.github/workflows/ci.yml")
         self.assertEqual(
             dependencies(jobs["ci"]),
-            {"repository-checks", "build", "vm-guest", "compare", "product-tests"},
+            {"repository-checks", "build", "vm-guest", "compare", "product-tests", "macos"},
         )
         for event in ("push", "pull_request"):
             self.assertEqual(set(pipeline[True][event]), {"branches"})
         standalone = yaml.safe_load((workflows / "ci.yml").read_text())
         self.assertEqual(set(standalone[True]), {"workflow_call", "workflow_dispatch"})
+        self.assertIs(
+            standalone[True]["workflow_call"]["inputs"]["external_macos"]["default"], False
+        )
+        self.assertEqual(standalone["jobs"]["macos"]["uses"], jobs["macos"]["uses"])
+        self.assertEqual(standalone["jobs"]["macos"]["if"], "${{ !inputs.external_macos }}")
+        self.assertNotIn("macos-latest", str(standalone["jobs"]))
+
+    def test_macos_shares_one_product_build_across_runtime_suites(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos.yml").read_text())["jobs"]
+        self.assertEqual(set(jobs), {"core", "runtime"})
+        for job in jobs.values():
+            self.assertEqual(job["runs-on"], "macos-latest")
+            self.assertNotIn("strategy", job)
+            self.assertEqual(dependencies(job), set())
+            self.assertFalse(any("continue-on-error" in step for step in job["steps"]))
+        core = jobs["core"]["steps"]
+        runtime = jobs["runtime"]["steps"]
+        commands = [step.get("run", "") for step in core + runtime]
+        self.assertEqual(commands.count("mise run smoke"), 1)
+        self.assertIn("mise run test-spec-fixtures", commands)
+        self.assertIn("mise run test-doc", commands)
+        self.assertIn("mise run test -- pvisor-journal", commands)
+        self.assertIn("mise run test-rust -- pvisor pvisor-vm", commands)
+        self.assertTrue(
+            any(cmd.startswith("mise run test-rust -- pvisor-cli -- -E") for cmd in commands)
+        )
+        self.assertTrue(
+            any("--features pvisor/gateway,pvisor-cli/gateway" in cmd for cmd in commands)
+        )
+        self.assertEqual(
+            [
+                s["with"]["node"]
+                for s in core
+                if s.get("uses") == "./.github/actions/test-agent-plugins"
+            ],
+            ["22.19.0", "24"],
+        )
+        self.assertEqual(
+            [
+                s["with"]["feature"]
+                for s in runtime
+                if s.get("uses") == "./.github/actions/test-feature-native"
+            ],
+            ["docker-cli", "docker-compose"],
+        )
 
     def test_publication_consumes_shared_verified_artifacts_after_acceptance(self):
         workflows = ROOT / ".github/workflows"

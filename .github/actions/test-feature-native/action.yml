@@ -1,0 +1,22 @@
+name: Test native feature
+description: Run a Cargo feature regression suite and retain its log
+inputs:
+  feature:
+    description: docker-cli or docker-compose
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FEATURE: ${{ inputs.feature }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/$FEATURE"
+        mise run test-feature-native -- "$FEATURE" 2>&1 | tee "$RUNNER_TEMP/$FEATURE/task.log"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: feature-${{ inputs.feature }}-cargo-${{ runner.os == 'macOS' && 'macos-latest' || 'ubuntu-latest' }}
+        path: ${{ runner.temp }}/${{ inputs.feature }}
+        if-no-files-found: error
+        retention-days: 7

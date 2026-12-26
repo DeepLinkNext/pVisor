@@ -480,15 +480,21 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/vm-guest-comment.yml
 
+  macos:
+    name: macOS
+    uses: ./.github/workflows/macos.yml
+
   product-tests:
     name: Product tests after benchmarks
     needs: [vm-guest, compare]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/ci.yml
+    with:
+      external_macos: true
 
   ci:
     name: CI
-    needs: [repository-checks, build, vm-guest, compare, product-tests]
+    needs: [repository-checks, build, vm-guest, compare, product-tests, macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

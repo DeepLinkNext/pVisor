@@ -1,0 +1,88 @@
+name: macOS checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  core:
+    name: macOS Core
+    runs-on: macos-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+      - uses: ./.github/actions/setup-build-env
+        id: setup
+        with:
+          native-firmware: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-macos-core
+      - name: Scrut fixtures
+        run: mise run test-spec-fixtures
+      - name: Test Journal without workspace feature unification
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: mise run test -- pvisor-journal
+      - name: Test public API documentation
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: mise run test-doc
+      - name: Core Rust tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: >-
+          mise run test-rust -- pvisor-journal pvisor-guest pvisor-containers pvisor-shim
+          pvisor-core pvisor-gateway pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
+      - name: Agent plugins / Node 22
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: ./.github/actions/test-agent-plugins
+        with:
+          node: "22.19.0"
+      - name: Agent plugins / Node 24
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: ./.github/actions/test-agent-plugins
+        with:
+          node: "24"
+
+  runtime:
+    name: macOS Runtime
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          native-firmware: "true"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-macos-runtime
+      - name: Build, sign and smoke-test the shared product
+        id: smoke
+        run: mise run smoke
+      # Hosted Apple Silicon runners cannot create nested HVF VMs.
+      - name: Report Hypervisor availability
+        run: sysctl kern.hv_support
+      - name: Runtime and VM
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        run: mise run test-rust -- pvisor pvisor-vm
+      - name: CLI including the portable daemon cache
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        run: mise run test-rust -- pvisor-cli -- -E 'not (binary(=docker_cli) | binary(=docker_p0_cli) | binary(=docker_staged_cli) | binary(=docker_staged_native) | binary(=compose_cli))'
+      - name: Docker CLI
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        uses: ./.github/actions/test-feature-native
+        with:
+          feature: docker-cli
+      - name: Compose
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        uses: ./.github/actions/test-feature-native
+        with:
+          feature: docker-compose
+      - name: Gateway-enabled runtime and CLI
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        run: mise run test -- pvisor pvisor-cli -- --features pvisor/gateway,pvisor-cli/gateway
