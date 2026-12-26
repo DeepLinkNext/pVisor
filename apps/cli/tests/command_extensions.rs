@@ -336,7 +336,7 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    // Explicit sockets preserve the old fail-closed path and do not bootstrap.
+    // Explicit sockets must fail closed without starting an owner.
     let socket = temporary.path().join("missing.sock");
     let output = Command::new(&kernel)
         .args(["run", "--memory-pool"])

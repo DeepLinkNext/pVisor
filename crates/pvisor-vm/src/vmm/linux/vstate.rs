@@ -2471,8 +2471,7 @@ mod tests {
         });
         let completed = finished.recv_timeout(Duration::from_secs(1)).is_ok();
         if !completed {
-            // Recover the old implementation without stranding our own CPUs.
-            // Its one-shot kick remains set while the idle loop ignores it.
+            // Unblock the test CPUs before reporting the teardown timeout.
             idle.enable(false);
             finished
                 .recv_timeout(Duration::from_secs(1))

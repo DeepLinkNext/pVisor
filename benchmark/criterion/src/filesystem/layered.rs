@@ -1106,9 +1106,8 @@ pub fn register(c: &mut Criterion) {
         "unknown selected layered case/backend"
     );
     let mut group = c.benchmark_group("filesystem/user_workloads");
-    // One actual iteration is a randomized full nineteen-case/nine-mode cohort.
-    // Criterion's >=10 samples are a new protocol, never relabelled historical
-    // N3. The raw independent unit remains each fresh case environment.
+    // Each iteration randomizes all 19 cases across nine modes. The independent
+    // unit is a fresh case environment, not a Criterion sample.
     group.sample_size(10).sampling_mode(SamplingMode::Flat);
     group.bench_function(
         format!("{selected_case}/{selected_backend}/three-rounds-ns"),

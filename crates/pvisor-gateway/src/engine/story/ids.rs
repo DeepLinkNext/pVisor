@@ -13,7 +13,7 @@ impl RunId {
     }
 }
 
-/// One agent narrative line (≈ former `seq_key` / one trajectory file).
+/// Identifies one agent narrative within a run.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StoryId(pub String);

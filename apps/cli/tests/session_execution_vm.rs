@@ -1,4 +1,4 @@
-//! Native Session CLI acceptance. No legacy snapshot frontend or substitute runner.
+//! Native Session CLI acceptance on Linux x86_64/KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::{
     fs,

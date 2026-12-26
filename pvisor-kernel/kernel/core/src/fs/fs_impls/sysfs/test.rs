@@ -28,7 +28,6 @@ use crate::{
 // Sysfs acts as a view layer over the systree component.
 // These mocks simulate the systree interface (SysNode, SysBranchNode, etc.)
 
-// Refactor MockLeafNode to use NormalNodeFields
 #[derive(Debug)]
 struct MockLeafNode {
     fields: NormalNodeFields<Self>,
@@ -119,7 +118,6 @@ inherit_sys_leaf_node!(MockLeafNode, fields, {
     }
 });
 
-// Refactor MockBranchNode to use BranchNodeFields
 #[derive(Debug)]
 struct MockBranchNode {
     fields: BranchNodeFields<dyn SysObj, Self>,

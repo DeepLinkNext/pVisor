@@ -121,8 +121,7 @@ fn probe(socket: &Path, mode: PoolMode) -> Result<()> {
             )?;
         }
     }
-    // Older macOS configurations called the legacy compressed backend physical.
-    // Keep those records usable without changing their persisted ownership.
+    // On macOS only PhysicalPages requires shared mapping; Physical can name a compressed pool.
     #[cfg(target_os = "macos")]
     if mode == PoolMode::PhysicalPages {
         client

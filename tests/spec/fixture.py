@@ -173,9 +173,7 @@ def main(argv=None):
         parser.error("timeout must be positive")
     if bool(args.xfail_platform) != bool(args.xfail_reason):
         parser.error("xfail platform and reason must be specified together")
-    # Keep scenario roots in the host temporary area, as before the migration.
-    # In particular --safe gives /tmp a private writable view; moving an
-    # outside-workspace probe under the checkout changes the tested policy.
+    # --safe gives /tmp a private view. Moving a probe into the checkout changes its policy.
     # Do not use Scrut's TMPDIR: Scrut removes it even after test failure.
     artifact_root = Path(
         os.environ.get("PVISOR_CASE_ARTIFACTS", f"/tmp/pvisor-cases-{os.getuid()}")

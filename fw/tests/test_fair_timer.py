@@ -83,7 +83,7 @@ static void reset(struct rq *r, bool running, bool is_idle) {
 }
 int main(void) {
     struct rq r; struct sched_dl_entity *s=&r.fair_server;
-    /* Previously: update queued a future timer, stop returned -1, queue survived. */
+    /* An idle callback must not leave a timer queued after stop. */
     reset(&r,true,true); update_curr_dl_se(&r,s,20);
     assert(periods==1 && s->runtime==50 && s->deadline==2000);
     assert(s->dl_defer_idle && arms==0 && !s->dl_timer.queued);

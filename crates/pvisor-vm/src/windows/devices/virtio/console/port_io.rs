@@ -222,8 +222,7 @@ impl AsRawFd for PortInputFd {
 #[cfg(unix)]
 impl PortInput for PortInputFd {
     fn read_volatile(&mut self, buf: &mut VolatileSlice) -> io::Result<usize> {
-        // This source code is copied from vm-memory, except it fixes an issue, where
-        // the original code does not handle EWOULDBLOCK.
+        // Adapted from vm-memory for nonblocking I/O (EWOULDBLOCK).
 
         let fd = self.as_raw_fd();
         let guard = buf.ptr_guard_mut();

@@ -1,4 +1,4 @@
-"""Rust process migration guards and read-only historical comparison contracts."""
+"""Rust process benchmarks and read-only comparison contracts."""
 
 import csv
 import importlib.util

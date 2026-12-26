@@ -451,9 +451,7 @@ impl<SecuritySensitivity> HasSize for IoMem<SecuritySensitivity> {
 
 impl<SecuritySensitivity> Drop for IoMem<SecuritySensitivity> {
     fn drop(&mut self) {
-        // TODO: Multiple `IoMem` instances should not overlap, we should refactor the driver code and
-        // remove the `Clone` and `IoMem::slice`. After refactoring, the `Drop` can be implemented to recycle
-        // the `IoMem`.
+        // Clones and slices can overlap, so dropping one handle cannot recycle the range.
     }
 }
 

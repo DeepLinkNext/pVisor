@@ -1,7 +1,7 @@
 //! OverlayNet public contracts for explicit HTTP proxying and framed VM networking.
 //!
-//! Core owns policy definitions; import them from `pvisor_core::network` until its
-//! own API migration. Proxy interception is cooperative; VM IPv4 TCP/DNS egress
+//! Import policy definitions from `pvisor_core::network`.
+//! Proxy interception is cooperative; VM IPv4 TCP/DNS egress
 //! is non-bypassable only when installed as the workload's network path. General
 //! UDP/IPv6/ICMP egress, QUIC and inbound forwarding are unsupported and fail closed.
 //! Explicit private peer links separately support IPv4 TCP/UDP/ICMP and targeted ARP.

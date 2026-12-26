@@ -60,7 +60,7 @@ impl ReasoningScope {
                 })
             })
         }
-        // Preserve the former JSON tuple's byte limit without serializing its key.
+        // Four JSON fields require two brackets and three commas.
         5usize
             .saturating_add(quoted_len(&self.agent))
             .saturating_add(quoted_len(&self.story))

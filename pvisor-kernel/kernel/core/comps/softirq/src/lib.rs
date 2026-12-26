@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Software interrupt.
-//
-// TODO: Move the `softirq` crate into `aster-core` as a subsystem.
-// The `softirq` crate relies on `aster-core` for spawning daemon kernel threads (`softirqd`).
-// After this refactoring,
-// the new `softirq` subsystem can further absorb the highly-related `softirqd` module.
 
 #![no_std]
 #![deny(unsafe_code)]
