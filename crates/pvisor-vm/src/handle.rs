@@ -60,7 +60,7 @@ impl VmmHandle {
             if locked.has_branch_ram() {
                 return Err("snapshot capture cannot use live branch delta mappings".into());
             }
-            if (resume_source && locked.is_paused())
+            if (resume_source && locked.is_paused()?)
                 || locked.device_memory_gate().has_prepare()
                 || self
                     .cold_pager_started
@@ -130,7 +130,7 @@ impl VmmHandle {
                 .map_err(|_| "VM transition lock poisoned")?;
             let vmm = self.vmm.upgrade().ok_or("VMM has stopped")?;
             let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
-            if locked.is_paused() {
+            if locked.is_paused()? {
                 if !locked.fresh_boot_parked() {
                     return Ok(None);
                 }
@@ -176,7 +176,7 @@ impl VmmHandle {
         let pause_started = std::time::Instant::now();
         let gate = {
             let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
-            if locked.is_paused() {
+            if locked.is_paused()? {
                 return Ok(None);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -278,7 +278,7 @@ impl VmmHandle {
         let vmm = self.vmm.upgrade().ok_or("VMM has stopped")?;
         let gate = {
             let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
-            if locked.is_paused() {
+            if locked.is_paused()? {
                 return Err("RAM fault registration requires a running VM".into());
             }
             locked.pause().map_err(|e| e.to_string())?;
@@ -342,14 +342,15 @@ impl VmmHandle {
                     "whole-VM offload is incompatible with experimental RAM preparation".into(),
                 );
             }
-            if allow_refusal && (locked.is_paused() || locked.device_memory_gate().is_idle_closed())
+            if allow_refusal
+                && (locked.is_paused()? || locked.device_memory_gate().is_idle_closed())
             {
                 return Err(
                     "conditional offload requires a running VM with an open RAM gate".into(),
                 );
             }
             if idle_epoch.is_some() {
-                if !locked.is_paused() {
+                if !locked.is_paused()? {
                     return Err("guest idle offload requires an acknowledged pause".into());
                 }
                 if locked.device_memory_gate().is_idle_closed() {
@@ -460,7 +461,7 @@ impl VmControl for VmmHandle {
             .map_err(|_| "VM transition lock poisoned")?;
         let vmm = self.vmm.upgrade().ok_or("VMM has stopped")?;
         let locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
-        Ok(locked.is_paused())
+        locked.is_paused()
     }
 
     fn offload_ram(&self) -> Result<RamReclaim, String> {

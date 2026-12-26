@@ -22,8 +22,7 @@ pub(super) fn sys_mkdirat(
 
     let fs_ref = ctx.thread_local.borrow_fs();
     let (dir_path, name) = {
-        let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dirfd, &path, EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(dirfd, path.to_str()?, EmptyPathStr::Reject)?;
         fs_ref
             .resolver()
             .read()

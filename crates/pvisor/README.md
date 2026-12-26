@@ -201,6 +201,9 @@ schema 4 `session.json`, written/read by the same Session implementation.
 These bounded private records use compact JSON. Offline status reconciles and
 projects one freshly leased Session snapshot, without caching file authority or
 carrying that snapshot into later mutations.
+Completion callbacks and receipt recovery can settle only the active stage and
+Execution in Running, Suspending or Unknown. Late callbacks cannot restore a
+withdrawn continuation or overwrite a successor admission.
 Repeated reads may reuse pure parsing of identical bytes for one task record of
 at most 256 KiB. The current file, permissions, link count, byte bound and root
 binding are still checked on every read; larger records are parsed without caching.
@@ -354,8 +357,10 @@ must be scope-relative without absolute paths or `..`. Execution needs `all` or 
 positive path/include; `all` permits exclusions but not paths/includes. Empty and
 exclude-only selections are permitted for picker preview, not implicit interactive
 execution. Without `all` or positive paths/includes, preview only inventories
-candidates: it never interprets an empty selection as an all-changes plan. Glob matching uses scope-relative coordinates before mapping to exact
-root-overlay paths, retaining exclusions through dependency closure. Hardlink or
+candidates: it never interprets an empty selection as an all-changes plan.
+Project selection maps paths and globs separately into root-overlay coordinates.
+An included directory does not implicitly select descendants; an explicit path
+does. Exclusions remain in force through dependency closure. Hardlink or
 other dependencies cannot enlarge project authority or revive excluded paths.
 
 Apply sources are Session IDs, stage directories or registered workspaces (including
@@ -1361,6 +1366,8 @@ as successor admission. Admission/transport failures and health state are not
 restart events; owner/host death requires explicit start. Policies conflict with
 auto-removal and staged binds. Effective stop signal/grace are recorded in Create,
 so changed Compose source cannot silently change an old member's shutdown.
+A signal that kills the host VM runner records an infrastructure failure
+(125), not a workload exit. A guest returning 137 remains eligible for retry.
 Explicit `restart` retains the pinned image, upper and volumes. `wait` observes
 one exact generation; private per-generation completion receipts avoid losing a
 fast exit to a later retry. These receipts currently have no automatic GC.

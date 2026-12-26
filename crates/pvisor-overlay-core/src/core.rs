@@ -3426,19 +3426,22 @@ impl OverlayCore {
         Ok(())
     }
 
-    fn create_whiteout(&self, rel: &Path) -> io::Result<()> {
+    // Only the creator may roll back the marker on a later failure.
+    fn create_whiteout(&self, rel: &Path) -> io::Result<bool> {
         self.ensure_upper_parents(rel)?;
         let name = rel.file_name().ok_or_else(|| error(libc::EINVAL))?;
         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let marker = self.whiteout_path(parent, name);
-        if !exists(&marker) {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(marker)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(marker)
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     pub fn clear_whiteout(&self, rel: &Path) -> io::Result<()> {
@@ -3600,18 +3603,25 @@ impl OverlayCore {
         } else if metadata.is_dir() {
             return Err(error(libc::EISDIR));
         }
+        let shadows_lower = self.exists_in_lower_checked(rel)?;
         self.record_logical_tree_mapping(rel, rel)?;
-
+        let created = shadows_lower && self.create_whiteout(rel)?;
         if resolved.is_upper {
-            if directory {
-                fs::remove_dir_all(&resolved.path)?;
+            let removal = if directory {
+                fs::remove_dir_all(&resolved.path)
             } else {
-                fs::remove_file(&resolved.path)?;
+                fs::remove_file(&resolved.path)
+            };
+            if let Err(failure) = removal {
+                if created && let Err(restore) = self.clear_whiteout(rel) {
+                    return Err(io::Error::new(
+                        failure.kind(),
+                        format!("{failure}; whiteout rollback failed: {restore}"),
+                    ));
+                }
+                return Err(failure);
             }
             self.forget_copied_hard_links(&resolved.path);
-        }
-        if self.exists_in_lower(rel) {
-            self.create_whiteout(rel)?;
         }
         Ok(())
     }
@@ -3836,6 +3846,7 @@ impl OverlayCore {
                 }
             }
         }
+        let source_needs_whiteout = self.exists_in_lower_checked(old)?;
         self.record_logical_tree_mapping(old, old)?;
         self.record_logical_tree_mapping(old, new)?;
         let source = if source_meta.is_dir() {
@@ -3849,10 +3860,12 @@ impl OverlayCore {
                 new.parent().unwrap_or_else(|| Path::new("")),
                 new.file_name().ok_or_else(|| error(libc::EINVAL))?,
             );
-        self.clear_whiteout(new)?;
-        let source_needs_whiteout = self.exists_in_lower(old);
-        if source_needs_whiteout {
-            self.create_whiteout(old)?;
+        let created = source_needs_whiteout && self.create_whiteout(old)?;
+        if let Err(error) = self.clear_whiteout(new) {
+            if created {
+                self.clear_whiteout(old)?;
+            }
+            return Err(error);
         }
         let backup = replaced_upper
             .as_ref()
@@ -3860,7 +3873,7 @@ impl OverlayCore {
         if let (Some(destination), Some(backup)) = (&replaced_upper, &backup)
             && let Err(error) = fs::rename(destination, backup)
         {
-            if source_needs_whiteout {
+            if created {
                 let _ = self.clear_whiteout(old);
             }
             return Err(error);
@@ -3869,7 +3882,7 @@ impl OverlayCore {
             if let (Some(destination), Some(backup)) = (&replaced_upper, &backup) {
                 let _ = fs::rename(backup, destination);
             }
-            if source_needs_whiteout {
+            if created {
                 let _ = self.clear_whiteout(old);
             }
             return Err(error);

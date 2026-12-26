@@ -653,7 +653,7 @@ impl GuestIdleControl for VmmHandle {
             .map_err(|_| "VM transition lock poisoned")?;
         let vm = self.vmm.upgrade().ok_or("VMM stopped")?;
         let mut vm = vm.lock().map_err(|_| "VMM lock poisoned")?;
-        if !vm.is_paused() {
+        if !vm.is_paused()? {
             return Err("resume-rearm requires paused VM".into());
         }
         let next = self.idle.resume_arm(epoch, maximum)?;
@@ -696,7 +696,7 @@ impl GuestIdleControl for VmmHandle {
             .map_err(|_| "VM transition lock poisoned")?;
         let vm = self.vmm.upgrade().ok_or("VMM stopped")?;
         let mut vm = vm.lock().map_err(|_| "VMM lock poisoned")?;
-        if vm.is_paused() || !self.idle.claim(epoch) {
+        if vm.is_paused()? || !self.idle.claim(epoch) {
             return Ok(false);
         }
         vm.pause().map_err(|e| e.to_string())?;

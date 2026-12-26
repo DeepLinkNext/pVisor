@@ -259,12 +259,6 @@ pub(super) fn execute(
         &replayed,
     )?;
     write_comparison(context, plan, &observations)?;
-    if continued_steps == 0 {
-        return Err(ReplayError::continuation(format!(
-            "{} produced no continuation turns; see logs",
-            agent.label()
-        )));
-    }
     let mut metadata = Map::from_iter([("native_cli".into(), json!(agent.label()))]);
     if matches!(agent, NativeJsonlAgent::Opencode) && step_limited {
         metadata.insert(
@@ -1323,6 +1317,12 @@ fn continue_native_cli(
         return Err(ReplayError::continuation(
             "native CLI produced no JSONL trajectory",
         ));
+    }
+    if continued_steps == 0 {
+        return Err(ReplayError::continuation(format!(
+            "{} produced no continuation turns; see logs",
+            agent.label()
+        )));
     }
     write_jsonl(&output_path, &continued_events)?;
     journal.append("continuation_finished", [])?;

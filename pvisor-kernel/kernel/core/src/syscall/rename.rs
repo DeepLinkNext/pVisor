@@ -49,7 +49,8 @@ pub(super) fn sys_renameat2(
     let fs_ref = ctx.thread_local.borrow_fs();
     let path_resolver = fs_ref.resolver().read();
 
-    let old_path_name = old_path_name.to_string_lossy();
+    let old_path_name = old_path_name.to_str()?;
+    let new_path_name = new_path_name.to_str()?;
     let (old_parent_path, old_name) = {
         let (old_parent_path_name, old_name) = old_path_name
             .split_dirname_and_basename()
@@ -63,7 +64,6 @@ pub(super) fn sys_renameat2(
         return_errno_with_message!(Errno::ENOTDIR, "the old path is not a directory");
     }
 
-    let new_path_name = new_path_name.to_string_lossy();
     let (new_parent_path, new_name) = {
         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {
             return_errno_with_message!(Errno::EISDIR, "the new path is a directory");

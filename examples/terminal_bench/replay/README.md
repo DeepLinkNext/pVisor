@@ -53,7 +53,13 @@ requires the full distribution checks. Replay does not gate PR CI or publishing.
 If the shared build, replay or chaos fails, the workflow opens or updates a
 KVM regression issue with the job results and a link to the run and artifacts.
 
-Within each shard, trials run sequentially in fresh offline VMs. `--pilot`
+`--list` retains all 445 trials. A task's `skip_reason` excludes every trial
+using its pinned image before any download or execution. Currently #26 and
+#37 exclude ten trials, leaving 435 eligible across the ten shards. Exclusions
+are logged and recorded in `excluded.json`, never in `summary.json` as passes.
+Selecting an excluded trial individually exits with status 2.
+
+Within each shard, admitted trials run sequentially in fresh offline VMs. `--pilot`
 selects three short trials, and `--trial TRIAL_ID` reruns an individual failure.
 The terminal starts in the task image's working directory. If its shell exits
 at startup, the retained pane is included in the VM log. As in the source

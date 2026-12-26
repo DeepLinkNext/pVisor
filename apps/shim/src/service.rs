@@ -76,6 +76,16 @@ fn notify_exit(sender: &watch::Sender<Option<ExitInfo>>, exit: ExitInfo) {
     sender.send_replace(Some(exit));
 }
 
+fn delete_event(id: String, exec_id: String, response: &DeleteResponse) -> TaskDelete {
+    let mut event = TaskDelete::new();
+    event.set_container_id(id);
+    event.set_id(exec_id);
+    event.set_pid(response.pid);
+    event.set_exit_status(response.exit_status);
+    event.exited_at = response.exited_at.clone();
+    event
+}
+
 async fn open_container_io(
     io: crate::plan::IoPlan,
     label: &'static str,
@@ -121,7 +131,7 @@ fn already_started_exec_pid(entry: &ExecEntry, vm: bool) -> Option<u32> {
 /// process without ever touching host PIDs. The exec's IO connection is
 /// owned by its relay threads; control requests open their own short-lived
 /// connections.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "vm"), allow(dead_code))]
 struct VmExecIdentity {
     pid: u32,
@@ -342,10 +352,7 @@ impl PvisorTask {
             response.set_exited_at(timestamp_from(exit.exited_at));
         }
 
-        let mut event = TaskDelete::new();
-        event.set_container_id(id);
-        event.set_pid(response.pid);
-        event.set_exited_at(response.exited_at.clone().into_option().unwrap_or_default());
+        let event = delete_event(id, exec_id, &response);
         self.publish(TASK_DELETE_EVENT_TOPIC, Box::new(event)).await;
         Ok(response)
     }
@@ -458,7 +465,7 @@ impl PvisorTask {
             let exec_id = req.exec_id.clone();
             tokio::spawn(async move {
                 while let Some(status) = events_rx.recv().await {
-                    vm_exec_exited(&inner, &container_id, &exec_id, pid, status).await;
+                    vm_exec_exited(&inner, &container_id, &exec_id, identity, status).await;
                 }
             });
         }
@@ -728,42 +735,36 @@ async fn vm_exec_exited(
     inner: &Arc<TaskInner>,
     container_id: &str,
     exec_id: &str,
-    pid: u32,
+    identity: VmExecIdentity,
     status: u32,
 ) {
-    let notified = {
+    let exit = ExitInfo {
+        status,
+        exited_at: SystemTime::now(),
+    };
+    {
         let mut tasks = inner.tasks.lock().expect("tasks mutex");
         let Some(live) = tasks.get_mut(container_id) else {
             return;
         };
-        if !live
-            .entry
-            .record_exec_exit(exec_id, status, SystemTime::now())
-        {
+        let Some(exec) = live.execs.get(exec_id) else {
+            return;
+        };
+        if exec.vm != Some(identity) || !live.entry.record_guest_exit(exec_id, exit) {
             return;
         }
-        live.execs.get_mut(exec_id).map(|exec| {
-            notify_exit(
-                &exec.exit_tx,
-                ExitInfo {
-                    status,
-                    exited_at: SystemTime::now(),
-                },
-            )
-        })
-    };
-    if notified.is_some() {
-        let mut event = TaskExit::new();
-        event.set_container_id(container_id.to_string());
-        event.set_id(exec_id.to_string());
-        event.set_pid(pid);
-        event.set_exit_status(status);
-        event.set_exited_at(timestamp_from(SystemTime::now()));
-        let task = PvisorTask {
-            inner: inner.clone(),
-        };
-        task.publish(TASK_EXIT_EVENT_TOPIC, Box::new(event)).await;
+        notify_exit(&exec.exit_tx, exit);
     }
+    let mut event = TaskExit::new();
+    event.set_container_id(container_id.to_string());
+    event.set_id(exec_id.to_string());
+    event.set_pid(identity.pid);
+    event.set_exit_status(exit.status);
+    event.set_exited_at(timestamp_from(exit.exited_at));
+    let task = PvisorTask {
+        inner: inner.clone(),
+    };
+    task.publish(TASK_EXIT_EVENT_TOPIC, Box::new(event)).await;
 }
 
 fn timestamp_from(system_time: SystemTime) -> Timestamp {
@@ -836,10 +837,7 @@ async fn run_exit_watcher(inner: Arc<TaskInner>, mut subscription: Subscription)
             let mut tasks = inner.tasks.lock().expect("tasks mutex");
             let mut found = None;
             for (id, live) in tasks.iter_mut() {
-                match live
-                    .entry
-                    .record_exit_by_pid(pid as u32, exit.status, exit.exited_at)
-                {
+                match live.entry.record_host_exit(pid as u32, exit, live.vm) {
                     Some(ExitTarget::Init) => {
                         notify_exit(&live.exit_tx, exit);
                         found = Some((id.clone(), String::new()));
@@ -1737,10 +1735,7 @@ impl Task for PvisorTask {
             warn!("remove task cgroup for {}: {error}", req.id);
         }
 
-        let mut event = TaskDelete::new();
-        event.set_container_id(req.id.clone());
-        event.set_pid(response.pid);
-        event.set_exited_at(response.exited_at.clone().into_option().unwrap_or_default());
+        let event = delete_event(req.id, req.exec_id, &response);
         self.publish(TASK_DELETE_EVENT_TOPIC, Box::new(event)).await;
         Ok(response)
     }
@@ -2487,6 +2482,23 @@ async fn reap_children_loop() {
 #[cfg(test)]
 mod lifecycle_regression_tests {
     use super::*;
+    #[test]
+    fn delete_event_matches_rpc_identity_and_exit_on_the_wire() {
+        for (exec_id, pid, status) in [("exec-1", 42, 7), ("", 40, 9)] {
+            let mut response = DeleteResponse::new();
+            response.set_pid(pid);
+            response.set_exit_status(status);
+            response.set_exited_at(timestamp_from(SystemTime::now()));
+            let event = delete_event("task".into(), exec_id.into(), &response);
+            let decoded = TaskDelete::parse_from_bytes(&event.write_to_bytes().unwrap()).unwrap();
+            assert_eq!(decoded.container_id, "task");
+            assert_eq!(decoded.id, exec_id);
+            assert_eq!(decoded.pid, response.pid);
+            assert_eq!(decoded.exit_status, response.exit_status);
+            assert_eq!(decoded.exited_at, response.exited_at);
+        }
+    }
+
     #[tokio::test]
     async fn exit_is_retained_for_early_and_late_waiters() {
         let (sender, initial) = watch::channel(None);

@@ -245,6 +245,30 @@ impl Store {
         ensure!(valid_id(id), "invalid container identity");
         Ok(self.root.join("instances").join(id))
     }
+
+    /// The caller holds catalog.lock through publication and owner launch.
+    #[cfg(any(windows, test))]
+    pub(crate) fn publish_instance(
+        &self,
+        record: &Record,
+        create_disk: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let destination = self.directory(&record.info.id)?;
+        ensure!(
+            !destination.try_exists()?,
+            "container identity already exists"
+        );
+        let pending = tempfile::Builder::new()
+            .prefix(".creating-")
+            .tempdir_in(self.root.join("instances"))?;
+        fs::create_dir(pending.path().join("bootstrap"))?;
+        create_disk(&pending.path().join("root.ext4"))?;
+        publish(&pending.path().join("record.json"), record)?;
+        fs::rename(pending.path(), destination)?;
+        let _ = pending.keep();
+        Ok(())
+    }
+
     pub(crate) fn records(&self) -> anyhow::Result<Vec<Record>> {
         let mut records = Vec::new();
         for entry in fs::read_dir(self.root.join("instances"))? {
@@ -253,7 +277,19 @@ impl Store {
             if !valid_id(&id) {
                 continue;
             }
-            let record: Record = read(&entry.path().join("record.json"))?;
+            ensure!(entry.file_type()?.is_dir(), "invalid container directory");
+            let path = entry.path().join("record.json");
+            let record: Record = match read(&path) {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && unfinished_preparation(&entry.path())? =>
+                {
+                    continue;
+                }
+                result => result.with_context(|| format!("read {}", path.display()))?,
+            };
             ensure!(
                 record.schema == 1 && record.info.id == id,
                 "invalid container record binding"
@@ -307,6 +343,22 @@ impl Store {
         );
         Ok(Some(record))
     }
+}
+
+// Old writers prepared the disk under its final ID before starting the owner.
+// A missing record alone is not evidence that the instance was never launched.
+fn unfinished_preparation(directory: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some("bootstrap") if kind.is_dir() && fs::read_dir(entry.path())?.next().is_none() => {}
+            Some("root.ext4") if kind.is_file() => {}
+            Some(name) if name.starts_with(".tmp") && kind.is_file() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 impl Containers for Store {
@@ -820,6 +872,63 @@ mod tests {
         fs::write(dir.join("stdout.log"), b"initial-out\n").unwrap();
         fs::write(dir.join("stderr.log"), b"initial-err\n").unwrap();
         (dir, record)
+    }
+
+    #[test]
+    fn preparing_instance_is_invisible_until_disk_and_record_are_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(temp.path().to_owned())).unwrap();
+        let (_, mut record) = logs_fixture(&store);
+        record.info.id = "b".repeat(32);
+        record.info.name = "new".into();
+        record.info.state = State::Starting;
+        record.prepared = false;
+        let destination = store.directory(&record.info.id).unwrap();
+        let _catalog = lock(&store.root.join("catalog.lock")).unwrap();
+        for fail in [true, false] {
+            let result = store.publish_instance(&record, |path| {
+                fs::write(path, b"disk")?;
+                assert!(!destination.exists());
+                assert_eq!(store.records()?.len(), 1);
+                assert!(store.resolve("new").is_err());
+                ensure!(!fail, "injected disk error");
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(destination.exists(), !fail);
+        }
+        assert_eq!(store.resolve("new").unwrap().info.id, record.info.id);
+        assert!(destination.join("bootstrap").is_dir());
+        assert_eq!(fs::read(destination.join("root.ext4")).unwrap(), b"disk");
+        assert!(
+            store
+                .publish_instance(&record, |_| panic!("ID reused"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn interrupted_preparation_does_not_hide_committed_instances() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(temp.path().to_owned())).unwrap();
+        let (_, existing) = logs_fixture(&store);
+        let id = "a".repeat(32);
+        let orphan = store.directory(&id).unwrap();
+        fs::create_dir_all(orphan.join("bootstrap")).unwrap();
+        fs::write(orphan.join("root.ext4"), b"partial").unwrap();
+        drop(store);
+        let store = Store::open(Some(temp.path().to_owned())).unwrap();
+        assert_eq!(store.list(true).unwrap().len(), 1);
+        assert_eq!(store.resolve("logs").unwrap().info.id, existing.info.id);
+        assert!(store.resolve(&id).is_err());
+        assert_eq!(fs::read(orphan.join("root.ext4")).unwrap(), b"partial");
+        fs::write(orphan.join("owner.lock"), b"").unwrap();
+        assert!(store.list(true).is_err());
+        fs::remove_file(orphan.join("owner.lock")).unwrap();
+        fs::write(orphan.join("record.json"), b"corrupt").unwrap();
+        assert!(store.list(true).is_err());
+        publish(&orphan.join("record.json"), &existing).unwrap();
+        assert!(store.list(true).is_err());
     }
 
     #[cfg(windows)]

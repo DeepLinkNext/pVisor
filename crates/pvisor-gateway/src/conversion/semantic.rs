@@ -535,6 +535,34 @@ fn render_messages_response(
     })
 }
 
+#[derive(Default)]
+pub(super) enum ResponsesStatus {
+    #[default]
+    Completed,
+    Incomplete,
+    Failed,
+}
+
+impl ResponsesStatus {
+    pub(super) fn observe(&mut self, reason: Option<&str>) {
+        match (reason, chat_finish_reason(reason, false)) {
+            (Some("failed"), _) | (_, "content_filter") => *self = Self::Failed,
+            (Some("incomplete"), _) | (_, "length") if !matches!(self, Self::Failed) => {
+                *self = Self::Incomplete;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 fn render_responses_response(response: &LlmResponse, fallback_model: &str) -> Value {
     let suffix = response
         .id
@@ -544,16 +572,9 @@ fn render_responses_response(response: &LlmResponse, fallback_model: &str) -> Va
         .unwrap_or_else(|| "proxy".into());
     let response_id = format!("resp_{suffix}");
     let mut output = Vec::new();
-    let mut status = "completed";
+    let mut status = ResponsesStatus::default();
     for candidate in &response.candidates {
-        match chat_finish_reason(
-            candidate.finish_reason.as_deref(),
-            candidate_has_tools(candidate),
-        ) {
-            "content_filter" => status = "failed",
-            "length" if status != "failed" => status = "incomplete",
-            _ => {}
-        }
+        status.observe(candidate.finish_reason.as_deref());
         let text = candidate_text(candidate);
         if !text.is_empty() {
             output.push(json!({
@@ -607,7 +628,7 @@ fn render_responses_response(response: &LlmResponse, fallback_model: &str) -> Va
         "id":response_id,
         "object":"response",
         "created_at":chrono::Utc::now().timestamp(),
-        "status":status,
+        "status":status.as_str(),
         "model":fallback_model,
         "output":output,
         "usage":{

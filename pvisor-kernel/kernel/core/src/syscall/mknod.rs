@@ -34,8 +34,7 @@ pub(super) fn sys_mknodat(
     );
 
     let (dir_path, name) = {
-        let path_name = path_name.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(dirfd, path_name.to_str()?, EmptyPathStr::Reject)?;
         fs_ref
             .resolver()
             .read()

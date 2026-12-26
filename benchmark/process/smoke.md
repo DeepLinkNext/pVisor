@@ -14,6 +14,11 @@ Benchmark: B-PROCESS ([注册表](../REGISTRY.md#b-process)), role engineering A
 计时从启动到正常退出及管道 EOF；输入准备、Bundle/JSON 校验、摘要和证据写入不计时。
 每次（包括预热和校准）必须成功；host-run 恰好新增一个成功 Bundle，读取条件不得
 改变 Bundle 集合，二进制与工作区 sentinel 前后不变。失败保留记录并中止。
+首次成功的 Host Bundle 固定读取对象。两条读取命令都必须匹配其 Run、Session、
+Execution、命令和完成状态。`status` 还必须报告离线、无暂存区；`review` 必须
+确认退出码 0、相同回顾上下文以及空的各类交接清单。无暂存区不等于已检查过
+一个空暂存区。读取后核对原 Bundle 内容；错误响应保留在 `command-*.json`，
+不记为 `operations.jsonl` 中的有效样本。
 
 Criterion 0.7.0 使用 Flat 采样，50 个统计样本、每条件5秒目标测量预算；
 每条件另有至少2个正确性预热，Criterion额外预热100ms。

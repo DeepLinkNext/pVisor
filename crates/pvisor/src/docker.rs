@@ -2666,6 +2666,12 @@ fn generation_stderr(path: &Path, offset: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn runner_exit(status: std::process::ExitStatus) -> anyhow::Result<i32> {
+    status
+        .code()
+        .with_context(|| format!("container VM runner exited without a workload status: {status}"))
+}
+
 fn run_owner_generation(
     store: &Store,
     instance: &mut Instance,
@@ -2738,7 +2744,7 @@ fn run_owner_generation(
                     generation_stderr(&directory.join("stderr.log"), stderr_offset)
                         .unwrap_or_default()
                 );
-                return Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(9)));
+                return runner_exit(status);
             }
             if let Some(health) = &mut health {
                 health::Monitor::check(health)?;

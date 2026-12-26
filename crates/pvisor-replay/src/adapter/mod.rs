@@ -181,11 +181,10 @@ fn run_sdk_bridge(
         observations_path,
     ) = match agent {
         AgentKind::MiniSweAgent => {
-            let source = context.state_dir.join("mini-source.json");
             let reconstructed = native_dir.join("reconstructed-trajectory.json");
             let continued = native_dir.join("continued-trajectory.json");
             let observations = context.state_dir.join("mini-fresh-observations.json");
-            atomic_write_json(&source, &plan.native)?;
+            let batches = mini_swe_agent::runner_batches(plan)?;
             let runtime = mini_python_runtime(&launch.entrypoint)?;
             let program = runtime
                 .loader
@@ -196,7 +195,8 @@ fn run_sdk_bridge(
                 include_str!("../../assets/mini_swe_agent_runner.py"),
                 "mini-swe-agent-runner.py",
                 json!({
-                    "source": source,
+                    "source": native_dir.join("prepared-prefix.json"),
+                    "batches": batches,
                     "reconstructed": reconstructed,
                     "continued": continued,
                     "observations": observations,
@@ -433,6 +433,9 @@ fn run_sdk_bridge(
                     agent.as_str()
                 )));
             }
+            if agent == AgentKind::MiniSweAgent {
+                mini_swe_agent::validate_observations(plan, &raw_observations)?;
+            }
             let observations = plan
                 .calls()
                 .zip(raw_observations)
@@ -476,8 +479,10 @@ fn run_sdk_bridge(
                             })
                             .count()
                     })
-                    .unwrap_or_default()
-                    .saturating_sub(plan.after_step)
+                    .and_then(|count| count.checked_sub(plan.after_step))
+                    .ok_or_else(|| {
+                        ReplayError::trajectory("mini-swe-agent output lost replayed batches")
+                    })?
             } else {
                 let raw = read_regular_file(&runner_trajectory)?;
                 let turns = String::from_utf8_lossy(&raw)

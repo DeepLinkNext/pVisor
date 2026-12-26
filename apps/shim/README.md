@@ -150,7 +150,10 @@ containerd ──ttrpc── PvisorTask (Task service)
   guest execs are signalled through the guest control protocol.
 - `service.rs` implements the ttrpc Task service and publishes
   `TaskCreate/TaskStart/TaskExit/TaskDelete` events through the containerd
-  event publisher.
+  event publisher. `TaskDelete` carries the Delete response's PID, status
+  and timestamp. Its ID is the exec ID, or empty for init. Host child
+  notifications can finish a VM runner but never a guest exec; guest exits
+  require the matching exec registration.
 
 Task readiness transfers an owned pidfd over a private socket before reporting
 success. Start retains that handle until Delete; init/exec and sandbox signals

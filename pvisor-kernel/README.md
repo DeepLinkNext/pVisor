@@ -931,6 +931,14 @@ in three disposable VMs, not on the host. `mise run linux-compat -- list` shows
 every `category/subject/case` and its scope. `mise run linux-compat -- check`
 compares Linux FW and RNGK independently with a stock Linux kernel.
 
+RNGK's VFS uses UTF-8 path components. Until the VFS and backing filesystems
+support byte paths end to end, invalid UTF-8 path arguments return `EINVAL`
+instead of aliasing a literal U+FFFD. This includes symlink targets and pathname
+Unix sockets, not abstract socket addresses. Build `tests/byte_names.c` with
+`cc -static -O2 -Wall -Wextra -Werror` and run it in a fresh writable directory
+with argument `rngk` (or `linux` for the Linux byte-preserving control).
+Expect `BYTE_NAMES_OK` and no remaining names.
+
 `openat2` accepts `resolve=0`, `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS` and
 their combination. Other resolution flags return `EINVAL`. With
 `RESOLVE_NO_SYMLINKS`, following any link returns `ELOOP`. A final link can
@@ -1158,6 +1166,10 @@ wait for the ordered prefix and the host backing-filesystem barrier. A lower-onl
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
+`writev`, `pwritev` and `pwritev2` combine descriptor and per-call sync flags
+and sync the accepted prefix once. A data fault can still produce a short
+write, but a failed barrier returns its error, not a length to resume from.
+Retry the sync, not the append.
 
 A journal write to a page dirtied by a shared overlay mapping keeps the
 page dirty. Replaying just the logged bytes cannot reconstruct unrelated
@@ -1320,7 +1332,12 @@ In a disposable native WAL guest, run
 `python3 tests/wal_copyup_writes.py FILE1 FILE2 FILE3` with three distinct, writable,
 single-link regular files from the image (1 to 65536 bytes each). The
 [probe](tests/wal_copyup_writes.py) overwrites them. It checks truncation, partial
-writes, `fsync`, `fdatasync` and `O_SYNC`. Expect `WAL_COPYUP_OK`.
+writes, `fsync`, `fdatasync` and `O_SYNC`. It also creates `vector-dsync` and
+`vector-sync` next to FILE3, appending `A` and `B` in one `writev` to each.
+Expect `WAL_COPYUP_OK`. In a separate fault run, inject one `EIO` in the host
+barrier's `finish` when `vector-sync` first contains `AB`. Pass
+`--vector-barrier-error`: `writev` must fail, then `fsync` alone must succeed.
+After reopening the published upper, verify both files contain exactly `AB`.
 
 To reproduce a slow host, use a test build that delays the first call to
 `finish` in [barrier.rs](../crates/pvisor-vm/src/root_stage/barrier.rs)

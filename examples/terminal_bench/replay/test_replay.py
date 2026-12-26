@@ -8,7 +8,45 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import corpus
 import replay
+
+
+class CorpusTests(unittest.TestCase):
+    def test_skipped_images_are_not_scheduled_or_counted_as_passes(self):
+        rows = corpus.inventory()
+        blocked = {
+            trial
+            for trial in rows
+            if trial.startswith(("install-windows-3.11__", "db-wal-recovery__"))
+        }
+        self.assertEqual(len(blocked), 10)
+        self.assertEqual({trial for trial, row in rows.items() if row.get("skip_reason")}, blocked)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, WORK_ROOT=directory),
+            patch.object(corpus.subprocess, "run") as run,
+            patch("builtins.print"),
+        ):
+            run.return_value.returncode = 0
+            for shard in range(corpus.SHARD_COUNT):
+                with patch("sys.argv", ["corpus.py", "--shard", str(shard)]):
+                    self.assertEqual(corpus.main(), 0)
+            scheduled = [Path(call.args[0][2]).name for call in run.call_args_list]
+            self.assertCountEqual(scheduled, set(rows) - blocked)
+            summaries = Path(directory).glob("*/summary.json")
+            self.assertCountEqual(
+                [key for path in summaries for key in json.loads(path.read_text())], scheduled
+            )
+            exclusions = Path(directory).glob("*/excluded.json")
+            self.assertCountEqual(
+                [key for path in exclusions for key in json.loads(path.read_text())], blocked
+            )
+            run.reset_mock()
+            for trial in blocked:
+                with patch("sys.argv", ["corpus.py", "--trial", trial]):
+                    self.assertNotEqual(corpus.main(), 0)
+            run.assert_not_called()
 
 
 class PromptTests(unittest.TestCase):

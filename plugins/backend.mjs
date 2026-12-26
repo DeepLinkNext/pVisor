@@ -686,7 +686,7 @@ export class Backend {
     if (action === "review" && input.include_diff !== undefined && typeof input.include_diff !== "boolean") {
       throw new Error("include_diff must be a boolean");
     }
-    const paths = selecting ? selection(input.paths) : [];
+    const pathArgs = selecting ? selection(input.paths).map((item) => `--path=${item}`) : [];
     const task = await this.task(input.selector);
     if (action === "review") {
       const binary = await resolveRuntime(this.binary);
@@ -709,7 +709,7 @@ export class Backend {
     if (selecting) {
       args = ["apply", task.stage, "--json"];
       if (action === "preview") args.push("--dry-run");
-      for (const item of paths) args.push("--path", item);
+      args.push(...pathArgs);
     } else {
       args = [action, task.stage];
       if (action === "status") args.push("--json");
@@ -741,8 +741,7 @@ export class Backend {
     const initial = presentApplyPreview(result, input);
     if (!initial.approval_ready) return initial;
     // JSON and diff require separate reads; bind the display to a revalidated native plan.
-    const detailArgs = ["apply", task.stage, "--dry-run", "--diff"];
-    for (const item of paths) detailArgs.push("--path", item);
+    const detailArgs = ["apply", task.stage, "--dry-run", "--diff", ...pathArgs];
     const detail = await execute(binary, detailArgs, { cwd: task.project, signal, outputLimit: REVIEW_LIMIT });
     if (detail.interrupted || detail.signal || signal?.aborted) {
       return { ...initial, approval_ready: false, preview_state: "unavailable", interrupted: true,

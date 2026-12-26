@@ -167,7 +167,6 @@ fn mini_replay_only_executes_prefix_without_live_model() {
                         }]
                     }
                 },
-                {"role": "tool", "content": "old observation", "extra": {}}
             ]
         }))
         .unwrap(),
@@ -188,6 +187,9 @@ fn mini_replay_only_executes_prefix_without_live_model() {
             "result": result_path,
             "workspace": temporary.path(),
             "after_step": 1,
+            "batches": [{"message_index":1, "actions":[{
+                "command":"printf historical", "tool_call_id":"call-1", "marker":historical_marker,
+            }]}],
             "max_steps": 1,
             "session_id": "session",
             "mode": "replay_only",
@@ -235,7 +237,6 @@ fn mini_boundary_prompt_is_persisted_after_the_fresh_observation() {
                         "actions": [{"tool_call_id": "call-1", "marker": historical_marker}]
                     }
                 },
-                {"role": "tool", "content": "old observation", "extra": {}}
             ]
         }))
         .unwrap(),
@@ -254,6 +255,9 @@ fn mini_boundary_prompt_is_persisted_after_the_fresh_observation() {
             "result": result_path,
             "workspace": temporary.path(),
             "after_step": 1,
+            "batches": [{"message_index":1, "actions":[{
+                "command":"printf historical", "tool_call_id":"call-1", "marker":historical_marker,
+            }]}],
             "max_steps": 2,
             "session_id": "session",
             "mode": "replay_and_continue",

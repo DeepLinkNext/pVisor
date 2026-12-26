@@ -47,7 +47,7 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_arch = "x86_64")]
@@ -199,6 +199,79 @@ impl Display for Error {
 /// Shorthand result type for internal VMM commands.
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuControl {
+    Running,
+    Paused,
+    Failed,
+}
+
+impl CpuControl {
+    fn is_paused(self) -> std::result::Result<bool, String> {
+        match self {
+            Self::Running => Ok(false),
+            Self::Paused => Ok(true),
+            Self::Failed => Err("previous transition failed; terminate VMM".into()),
+        }
+    }
+
+    fn transition(&mut self, paused: bool, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.is_paused().map_err(Error::VcpuControl)? == paused {
+            return Ok(());
+        }
+        // Late acknowledgements must never satisfy a subsequent transition.
+        *self = Self::Failed;
+        change()?;
+        *self = if paused { Self::Paused } else { Self::Running };
+        Ok(())
+    }
+}
+
+fn await_vcpu_responses<'a>(
+    receivers: impl IntoIterator<Item = &'a crossbeam_channel::Receiver<VcpuResponse>>,
+    expected: VcpuResponse,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    for receiver in receivers {
+        match receiver.recv_deadline(deadline) {
+            Ok(response) if response == expected => (),
+            response => {
+                return Err(Error::VcpuControl(format!(
+                    "expected {expected:?}, unexpected response: {response:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Control waiters may consume Exited before the shutdown event is dispatched.
+#[derive(Clone, Default)]
+struct VcpuExitStatus(Arc<OnceLock<u8>>);
+
+impl VcpuExitStatus {
+    fn notify(
+        &self,
+        sender: &crossbeam_channel::Sender<VcpuResponse>,
+        event: &EventFd,
+        code: u8,
+    ) -> bool {
+        let code = *self.0.get_or_init(|| code);
+        if sender.send(VcpuResponse::Exited(code)).is_err() {
+            return false;
+        }
+        if let Err(e) = event.write(1) {
+            error!("Failed signaling vcpu exit event: {e}");
+        }
+        true
+    }
+
+    fn code(&self) -> Option<u8> {
+        self.0.get().copied()
+    }
+}
+
 /// Identity recorded only by the fresh bundled-kernel raw-mapping path, never
 /// inferred from guest-provided topology or snapshot metadata.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -230,10 +303,9 @@ pub struct Vmm {
     exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
     exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
     exit_code: Arc<AtomicI32>,
-    paused: bool,
+    control: CpuControl,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     initial_resume_pending: bool,
-    control_failed: bool,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -282,7 +354,7 @@ impl Vmm {
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     pub fn freeze_for_snapshot(&mut self) -> std::result::Result<bool, String> {
-        if self.control_failed || self.device_memory_gate.has_prepare() {
+        if self.control == CpuControl::Failed || self.device_memory_gate.has_prepare() {
             return Err("snapshot requires healthy mapped VM".into());
         }
         #[cfg(target_os = "macos")]
@@ -293,7 +365,7 @@ impl Vmm {
             return Ok(true);
         }
         if !self.snapshot_freeze_requested {
-            if self.device_memory_gate.is_idle_closed() && !self.paused {
+            if self.device_memory_gate.is_idle_closed() && !self.is_paused()? {
                 return Err("closed RAM gate requires parked CPUs before snapshot".into());
             }
             self.pause()
@@ -350,7 +422,7 @@ impl Vmm {
         all(target_os = "linux", target_arch = "x86_64")
     ))]
     fn require_ram_quiesced(&self) -> std::result::Result<(), String> {
-        if !self.paused || !self.device_memory_gate.is_idle_closed() || self.control_failed {
+        if self.control != CpuControl::Paused || !self.device_memory_gate.is_idle_closed() {
             return Err("RAM block access requires a healthy quiescent VM".into());
         }
         #[cfg(target_os = "macos")]
@@ -393,15 +465,14 @@ impl Vmm {
         ram::page_inventory(&self.guest_memory)
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused
+    pub(crate) fn is_paused(&self) -> std::result::Result<bool, String> {
+        self.control.is_paused()
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn fresh_boot_parked(&self) -> bool {
-        self.paused
+        self.control == CpuControl::Paused
             && self.initial_resume_pending
-            && !self.control_failed
             && !self.device_memory_gate.is_idle_closed()
     }
 
@@ -425,16 +496,12 @@ impl Vmm {
     }
 
     fn resume_with_timeout(&mut self, timeout: Duration) -> Result<()> {
-        if self.control_failed {
-            return Err(Error::VcpuControl(
-                "previous transition failed; terminate VMM".into(),
-            ));
-        }
+        self.is_paused().map_err(Error::VcpuControl)?;
         // Pause does not freeze guest time. Frozen-time semantics require
         // coordinated HVF WFE offsets and KVM clock handling.
         #[cfg(target_os = "macos")]
-        if self.ram_unmapped && !self.control_failed {
-            self.control_failed = true;
+        if self.ram_unmapped {
+            self.control = CpuControl::Failed;
             for region in self
                 .guest_memory
                 .iter()
@@ -450,7 +517,7 @@ impl Vmm {
                     .map_err(|e| Error::VcpuControl(format!("restore RAM mapping: {e:?}")))?;
             }
             self.ram_unmapped = false;
-            self.control_failed = false;
+            self.control = CpuControl::Paused;
         }
         self.device_memory_gate.open();
         #[cfg(any(
@@ -460,10 +527,11 @@ impl Vmm {
         if self.snapshot_freeze_requested {
             // A failed thaw is a partial transition. Keep CPU parked and
             // poison control rather than running it against missing workers.
-            if let Err(error) = self.mmio_device_manager.bus.thaw_snapshot_devices() {
-                self.control_failed = true;
-                return Err(Error::VcpuControl(format!("snapshot thaw failed: {error}")));
-            }
+            self.control = CpuControl::Failed;
+            self.mmio_device_manager
+                .bus
+                .thaw_snapshot_devices()
+                .map_err(|error| Error::VcpuControl(format!("snapshot thaw failed: {error}")))?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             self.pio_device_manager
                 .io_bus
@@ -471,6 +539,7 @@ impl Vmm {
                 .map_err(Error::VcpuControl)?;
             self.snapshot_devices_frozen = false;
             self.snapshot_freeze_requested = false;
+            self.control = CpuControl::Paused;
         }
         self.set_paused_with_timeout(false, timeout)
     }
@@ -518,7 +587,7 @@ impl Vmm {
         &mut self,
         handler: Arc<crate::hvf::MemoryFaultHandler>,
     ) -> Result<()> {
-        if !self.paused || !self.device_memory_gate.is_idle_closed() || self.control_failed {
+        if self.control != CpuControl::Paused || !self.device_memory_gate.is_idle_closed() {
             return Err(Error::VcpuControl(
                 "RAM fault registration requires paused CPUs and drained devices".into(),
             ));
@@ -529,7 +598,7 @@ impl Vmm {
     }
 
     pub fn fail_control(&mut self) {
-        self.control_failed = true;
+        self.control = CpuControl::Failed;
     }
 
     /// Pause and flush/reclaim file-backed RAM. Host device mappings stay valid.
@@ -567,12 +636,12 @@ impl Vmm {
             return Err(Error::VcpuControl("VM has no file-backed RAM".into()));
         }
         self.pause()?;
-        self.control_failed = true;
+        self.control = CpuControl::Failed;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(branch) = &mut self.branch_ram {
             // CPUs are parked, device writers drained, and the gate stays closed until resume.
             let report = unsafe { branch.offload() }.map_err(Error::VcpuControl)?;
-            self.control_failed = false;
+            self.control = CpuControl::Paused;
             return Ok(report.map(|report| ram::RamReclaim {
                 backed_bytes: report.logical_bytes,
                 resident_before_bytes: Some(report.resident_before),
@@ -597,7 +666,7 @@ impl Vmm {
         }
         let backed_bytes = ram::reclaim(&self.guest_memory).map_err(Error::VcpuControl)?;
         let after = ram::residency(&self.guest_memory);
-        self.control_failed = false;
+        self.control = CpuControl::Paused;
         Ok(Some(ram::RamReclaim {
             backed_bytes,
             resident_before_bytes: before,
@@ -610,60 +679,45 @@ impl Vmm {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn pause_for_ram_maintenance(&mut self) -> Result<bool> {
-        if self.control_failed || self.paused {
+        if self.control != CpuControl::Running {
             return Err(Error::VcpuControl("invalid RAM maintenance state".into()));
         }
-        self.control_failed = true;
-        self.paused = prepare_ram_pause(&self.vcpus_handles, Duration::from_secs(3))?;
-        self.control_failed = false;
-        Ok(self.paused)
+        self.control = CpuControl::Failed;
+        let paused = prepare_ram_pause(&self.vcpus_handles, Duration::from_secs(3))?;
+        self.control = if paused {
+            CpuControl::Paused
+        } else {
+            CpuControl::Running
+        };
+        Ok(paused)
     }
 
     fn set_paused_with_timeout(&mut self, paused: bool, timeout: Duration) -> Result<()> {
-        if self.control_failed {
-            return Err(Error::VcpuControl(
-                "previous transition failed; terminate VMM".into(),
-            ));
-        }
-        if self.paused == paused {
-            return Ok(());
-        }
-        // A partial transition is not safe to retry: late acknowledgements could
-        // otherwise be mistaken for the next request's response.
-        self.control_failed = true;
-        for handle in &self.vcpus_handles {
-            let event = if paused {
-                VcpuEvent::Pause
-            } else {
-                VcpuEvent::Resume
-            };
-            handle.send_event(event).map_err(Error::VcpuEvent)?;
-        }
-        let deadline = Instant::now() + timeout;
-        let expected = if paused {
-            VcpuResponse::Paused
-        } else {
-            VcpuResponse::Resumed
-        };
-        for handle in &self.vcpus_handles {
-            match handle
-                .response_receiver()
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(response) if response == expected => (),
-                response => {
-                    return Err(Error::VcpuControl(format!(
-                        "expected {expected:?}, unexpected response: {response:?}"
-                    )));
-                }
+        let handles = &self.vcpus_handles;
+        self.control.transition(paused, || {
+            for handle in handles {
+                let event = if paused {
+                    VcpuEvent::Pause
+                } else {
+                    VcpuEvent::Resume
+                };
+                handle.send_event(event).map_err(Error::VcpuEvent)?;
             }
-        }
-        self.paused = paused;
+            let expected = if paused {
+                VcpuResponse::Paused
+            } else {
+                VcpuResponse::Resumed
+            };
+            await_vcpu_responses(
+                handles.iter().map(VcpuHandle::response_receiver),
+                expected,
+                timeout,
+            )
+        })?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if !paused {
             self.initial_resume_pending = false;
         }
-        self.control_failed = false;
         Ok(())
     }
 
@@ -703,22 +757,14 @@ impl Vmm {
             all(target_os = "linux", target_arch = "x86_64")
         ))]
         if self.snapshot_devices_frozen || cfg!(target_os = "macos") {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            for handle in &self.vcpus_handles {
-                match handle
-                    .response_receiver()
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    Ok(VcpuResponse::Paused) => (),
-                    response => {
-                        return Err(Error::VcpuControl(format!(
-                            "initial CPU not parked: {response:?}"
-                        )));
-                    }
-                }
-            }
+            await_vcpu_responses(
+                self.vcpus_handles.iter().map(VcpuHandle::response_receiver),
+                VcpuResponse::Paused,
+                Duration::from_secs(3),
+            )
+            .map_err(|error| Error::VcpuControl(format!("initial CPU not parked: {error}")))?;
         }
-        self.paused = true;
+        self.control = CpuControl::Paused;
 
         Ok(())
     }
@@ -903,17 +949,11 @@ impl Subscriber for Vmm {
 
         if source == self.exit_evt.as_raw_fd() && event_set == EventSet::IN {
             let _ = self.exit_evt.read();
-            // Query each vcpu for the exit_code.
-            // An abnormal vCPU exit overrides guest status, including an
-            // already authenticated success. Inspect all available vCPU exits.
+            // An abnormal vCPU exit overrides even an authenticated guest success.
             let vcpu_exit_code = self
                 .vcpus_handles
                 .iter()
-                .flat_map(|handle| handle.response_receiver().try_iter())
-                .filter_map(|response| match response {
-                    VcpuResponse::Exited(exit_code) => Some(exit_code),
-                    _ => None,
-                })
+                .filter_map(|handle| handle.exit_status.code())
                 .max();
             let vmm_exit_code = self.exit_code.load(Ordering::SeqCst);
             if vmm_exit_code == i32::MAX {
@@ -988,6 +1028,80 @@ fn shutdown_exit_code(guest: i32, vcpu: u8) -> i32 {
 
 #[cfg(test)]
 mod guest_exit_tests {
+    use super::*;
+
+    fn ack(pause: bool) -> VcpuResponse {
+        if pause {
+            VcpuResponse::Paused
+        } else {
+            VcpuResponse::Resumed
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::partial_pause(CpuControl::Running, true)]
+    #[case::partial_resume(CpuControl::Paused, false)]
+    fn partial_transition_never_reports_a_healthy_source(
+        #[case] mut control: CpuControl,
+        #[case] pause: bool,
+    ) {
+        let (first, acknowledged) = crossbeam_channel::bounded(1);
+        let (late, pending) = crossbeam_channel::bounded(1);
+        first.send(ack(pause)).unwrap();
+        let result = control.transition(pause, || {
+            await_vcpu_responses([&acknowledged, &pending], ack(pause), Duration::ZERO)
+        });
+        assert!(result.is_err());
+        assert!(acknowledged.is_empty());
+        assert!(control.is_paused().is_err());
+        late.send(ack(pause)).unwrap();
+        for target in [true, false] {
+            assert!(control
+                .transition(target, || panic!("retried a failed transition"))
+                .is_err());
+        }
+        assert!(!pending.is_empty());
+    }
+
+    #[test]
+    fn pause_and_resume_require_all_acknowledgements() {
+        let mut control = CpuControl::Running;
+        let (first, a) = crossbeam_channel::bounded(1);
+        let (second, b) = crossbeam_channel::bounded(1);
+        for pause in [true, false] {
+            first.send(ack(pause)).unwrap();
+            second.send(ack(pause)).unwrap();
+            control
+                .transition(pause, || {
+                    await_vcpu_responses([&a, &b], ack(pause), Duration::ZERO)
+                })
+                .unwrap();
+            assert!(a.is_empty() && b.is_empty());
+            assert_eq!(control.is_paused(), Ok(pause));
+            control
+                .transition(pause, || panic!("repeated a completed transition"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn pause_waiter_cannot_consume_the_shutdown_outcome() {
+        let mut control = CpuControl::Running;
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
+        let cpu = VcpuExitStatus::default();
+        let handle = cpu.clone();
+        assert!(cpu.notify(&sender, &event, 151));
+        let result = control.transition(true, || {
+            await_vcpu_responses([&receiver], VcpuResponse::Paused, Duration::ZERO)
+        });
+        assert!(result.is_err());
+        assert!(control.is_paused().is_err());
+        assert!(receiver.is_empty());
+        assert_eq!(event.read().unwrap(), 1);
+        assert_eq!(shutdown_exit_code(0, handle.code().unwrap()), 151);
+    }
+
     #[test]
     fn shutdown_requires_workload_status_to_report_success() {
         assert_eq!(super::shutdown_exit_code(0, 1), 1);

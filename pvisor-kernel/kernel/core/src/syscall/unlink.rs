@@ -25,7 +25,7 @@ pub(super) fn sys_unlinkat(
     let path_name = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
     debug!("dirfd = {}, path = {:?}", dirfd, path_name);
 
-    let path_name = path_name.to_string_lossy();
+    let path_name = path_name.to_str()?;
     let (dir_path, name, parent_observed) = {
         let (parent_path_name, target_name) = path_name
             .split_dirname_and_basename()

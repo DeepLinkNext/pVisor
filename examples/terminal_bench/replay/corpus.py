@@ -1,4 +1,4 @@
-"""Inventory and run one of ten stable, exhaustive Terminal-Bench shards."""
+"""Inventory Terminal-Bench trials and run admitted trials in stable shards."""
 
 import argparse
 import hashlib
@@ -61,6 +61,20 @@ def inventory():
         raise ValueError("Expected 445 distinct trials across 89 tasks and ten nonempty shards")
     if not (PILOT | {GRADED_TRIAL}).issubset(rows):
         raise ValueError("Required reference trials are missing")
+    excluded_images = {}
+    for task in (HERE.parent / "tasks").iterdir():
+        if not task.name.isdecimal():
+            continue
+        config = json.loads((task / "task.json").read_text())
+        if "skip_reason" in config:
+            trial = config.get("image_trial", config["trial"])
+            reason = config["skip_reason"]
+            if trial not in rows or not isinstance(reason, str) or not reason.strip():
+                raise ValueError(f"Invalid replay exclusion in {task}")
+            excluded_images[rows[trial]["image"]] = reason
+    for row in rows.values():
+        if row["image"] in excluded_images:
+            row["skip_reason"] = excluded_images[row["image"]]
     return rows
 
 
@@ -95,12 +109,26 @@ def main():
         selected = PILOT
     else:
         selected = {key for key, row in rows.items() if row["shard"] == args.shard}
+    excluded = {
+        trial: rows[trial]["skip_reason"]
+        for trial in sorted(selected)
+        if "skip_reason" in rows[trial]
+    }
+    admitted = selected.difference(excluded)
+    print(
+        f"Inventory: {len(rows)}; selected: {len(selected)}; admitted: {len(admitted)}", flush=True
+    )
+    for trial, reason in excluded.items():
+        print(f"Excluded {trial}: {reason}", flush=True)
+    if not admitted:
+        return 2
     work = Path(os.environ.get("WORK_ROOT", HERE / ".work")).resolve()
     work.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="cohort.", dir=work))
-    print(f"Records: {root}; selected {len(selected)} trials", flush=True)
+    print(f"Records: {root}", flush=True)
+    (root / "excluded.json").write_text(json.dumps(excluded, indent=2) + "\n")
     results = {}
-    for trial in sorted(selected):
+    for trial in sorted(admitted):
         row = rows[trial]
         record = root / trial
         record.mkdir()

@@ -147,6 +147,7 @@ jobs:
           path: |
             ${{ runner.temp }}/trajectory-replay/**/*.log
             ${{ runner.temp }}/trajectory-replay/**/summary.json
+            ${{ runner.temp }}/trajectory-replay/**/excluded.json
             ${{ runner.temp }}/trajectory-replay/**/replay.json
             ${{ runner.temp }}/trajectory-replay/**/container.json
           if-no-files-found: warn

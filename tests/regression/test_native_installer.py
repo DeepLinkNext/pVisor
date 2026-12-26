@@ -21,6 +21,8 @@ FILES = (
     "bin/pvisor",
     "bin/pvisor-replay",
 )
+LEGACY_FILES = (*FILES, "bin/pvisor-daemon")
+TUI_FILES = (*LEGACY_FILES, "bin/pvisor-tui")
 
 
 @unittest.skipUnless(PLATFORM, "native installer supports Linux x86_64 and Apple Silicon")
@@ -57,18 +59,36 @@ cp "$RELEASES/$path" "$2"
             "REQUESTS": str(self.requests),
         }
 
-    def release(self, version, *, checksum="valid", missing=None, latest=False, nightly=False):
+    def release(
+        self,
+        version,
+        *,
+        checksum="valid",
+        missing=None,
+        latest=False,
+        nightly=False,
+        files=None,
+        inventory=None,
+    ):
         filename = f"pvisor-{version}-{PLATFORM}.tar.gz"
         tag = "nightly" if nightly else f"v{version}"
         directory = self.releases / "download" / tag
         directory.mkdir(parents=True, exist_ok=nightly)
         archive = directory / filename
         with tarfile.open(archive, "w:gz") as bundle:
-            for name in FILES:
+            for name in files or (LEGACY_FILES if version == "0.4.0" else FILES):
                 if name == missing:
                     continue
                 executable = name.startswith("bin/pvisor")
-                payload = f"#!/bin/sh\nprintf '%s\\n' {version}\n" if executable else name
+                if name == "product-binaries.txt":
+                    payload = inventory
+                elif name == "bin/pvisor" and files is None and version == "0.4.0":
+                    payload = f"""#!/bin/sh
+if [ "$1" = daemon ]; then exec "$(dirname "$0")/pvisor-daemon" "$2"; fi
+printf '%s\\n' {version}
+"""
+                else:
+                    payload = f"#!/bin/sh\nprintf '%s\\n' {version}\n" if executable else name
                 data = payload.encode()
                 item = tarfile.TarInfo(name)
                 item.mode = 0o755 if executable else 0o644
@@ -99,9 +119,14 @@ cp "$RELEASES/$path" "$2"
             timeout=15,
         )
 
-    def assert_installed(self, root, version):
+    def assert_installed(self, root, version, files=None):
         self.assertEqual(os.readlink(root / "current"), f"versions/{version}")
-        for binary in ("pvisor", "pvisor-replay"):
+        expected = files or (LEGACY_FILES if version == "0.4.0" else FILES)
+        self.assertEqual(
+            {p.name for p in (root / "current/bin").iterdir()},
+            {name.split("/")[1] for name in expected if name.startswith("bin/")},
+        )
+        for binary in [name.split("/")[1] for name in expected if name.startswith("bin/pvisor")]:
             result = subprocess.check_output(
                 [str(root / "current" / "bin" / binary)], text=True, timeout=3
             )
@@ -184,7 +209,47 @@ cp "$RELEASES/$path" "$2"
                 result = self.install("--version", f"v{version}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_installed(self.install_dir, version)
+                self.assertEqual(
+                    subprocess.check_output(
+                        [self.install_dir / "current/bin/pvisor", "daemon", "protocol"],
+                        text=True,
+                        timeout=3,
+                    ).strip(),
+                    version,
+                )
         self.assertTrue((self.install_dir / "versions/0.4.1/bin/pvisor").exists())
+
+    def test_current_candidate_layout_is_independent_of_historical_version(self):
+        files = (*FILES, "product-binaries.txt")
+        self.release("0.4.0", latest=True, files=files, inventory="cli pvisor\ncli pvisor-replay\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(self.install_dir, "0.4.0", files)
+        self.release("0.4.1", files=files, inventory="cli pvisor\ncli unknown\n")
+        self.assertNotEqual(self.install("--version", "0.4.1").returncode, 0)
+        self.assert_installed(self.install_dir, "0.4.0", files)
+
+    def test_legacy_layouts_keep_every_executable(self):
+        for version, files in (("0.3.0", TUI_FILES), ("0.3.1", TUI_FILES), ("0.3.2", LEGACY_FILES)):
+            with self.subTest(version=version):
+                self.release(version, files=files)
+                result = self.install("--version", version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_installed(self.install_dir, version, files)
+
+    def test_incomplete_legacy_or_unknown_payload_keeps_active_version(self):
+        self.release("0.4.1")
+        self.assertEqual(self.install("--version", "0.4.1").returncode, 0)
+        for version, files in (
+            ("0.4.0", FILES),
+            ("0.3.1", LEGACY_FILES),
+            ("0.5.0", (*FILES, "bin/unknown")),
+        ):
+            with self.subTest(version=version):
+                self.release(version, files=files)
+                self.assertNotEqual(self.install("--version", version).returncode, 0)
+                self.assert_installed(self.install_dir, "0.4.1")
+                self.assertFalse((self.install_dir / "versions" / version).exists())
 
     def test_bad_release_does_not_change_the_active_installation(self):
         self.release("0.4.0")

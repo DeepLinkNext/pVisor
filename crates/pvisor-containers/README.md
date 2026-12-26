@@ -88,6 +88,17 @@ Windows atomic record replacement retains the same synced temporary file and
 retries access/sharing/lock conflicts within a two-second budget. It never
 removes the old record first; exhausted or other errors remain failures.
 
+Under `catalog.lock`, new instances prepare `bootstrap`, the synced disk and
+the initial record in `instances/.creating-*`. A same-directory rename publishes
+the ID before owner launch. An interrupted preparation is not selectable.
+Catalog reads also ignore legacy ID directories missing `record.json` only
+when empty or containing just preparation files (empty `bootstrap`, `root.ext4`,
+temporary record files). Owner leases, logs, unknown entries, malformed records
+and identity mismatches still fail closed. No leftovers are deleted on open.
+For manual cleanup, stop all users of the store, verify the directory contents
+and absence of an owner, and move the orphan outside `instances` for inspection
+before deleting any disk.
+
 Build `tools/build_template.py OUTPUT` on Linux to produce the sparse,
 gzip-compressed empty ext4 template. Windows installations place the resulting
 `pvisor-rootfs.bin.gz` and the matching `libkrunfw.dll` beside `pvisor.exe`.

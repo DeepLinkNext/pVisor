@@ -114,9 +114,32 @@ EOF
     actual=$("$@" < "$work/$asset") || fail "could not hash $asset"
     [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $asset"
 
+    tar -tzf "$work/$asset" > "$work/members" || fail "cannot list $asset"
     binaries='pvisor pvisor-replay'
     files='LICENSE NOTICE bin/libkrunfw.SOURCE'
+    if grep -qxF product-binaries.txt "$work/members"; then
+        # A candidate build may share its version with a pre-migration release.
+        tar -xOzf "$work/$asset" product-binaries.txt > "$work/inventory" ||
+            fail "cannot read binary inventory"
+        printf 'cli %s\n' $binaries > "$work/expected-inventory"
+        cmp -s "$work/inventory" "$work/expected-inventory" ||
+            fail "unsupported binary inventory in $asset"
+        files="$files product-binaries.txt"
+    else
+        case "$version" in
+            0.3.0|0.3.1) binaries="$binaries pvisor-daemon pvisor-tui" ;;
+            0.3.2|0.4.0) binaries="$binaries pvisor-daemon" ;;
+            *+g*)
+                if grep -qxF bin/pvisor-daemon "$work/members"; then
+                    binaries="$binaries pvisor-daemon"
+                fi ;;
+        esac
+    fi
     for binary in $binaries; do files="$files bin/$binary"; done
+    for file in $files; do printf '%s\n' "$file"; done | LC_ALL=C sort > "$work/expected"
+    LC_ALL=C sort "$work/members" > "$work/actual"
+    cmp -s "$work/expected" "$work/actual" ||
+        fail "archive is missing a required file or contains unexpected entries"
     mkdir -p "$work/payload/bin"
     for file in $files; do
         tar -xOzf "$work/$asset" "$file" > "$work/payload/$file" &&
@@ -147,7 +170,7 @@ EOF
         mv "$work/payload" "$release"
     fi
 
-    # Replace the link itself so the CLI and both companions change together.
+    # Switch the complete verified version together.
     ln -s "versions/$version" "$work/current"
     mv "$replace_link" "$work/current" "$install_dir/current"
     bin_dir="$install_dir/current/bin"

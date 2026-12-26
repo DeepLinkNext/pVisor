@@ -36,8 +36,7 @@ pub(super) fn sys_mount(
     );
 
     let dst_path = {
-        let dst_name = dst_name.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(AT_FDCWD, &dst_name, EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(AT_FDCWD, dst_name.to_str()?, EmptyPathStr::Reject)?;
         ctx.thread_local
             .borrow_fs()
             .resolver()
@@ -97,9 +96,9 @@ fn do_remount_mnt_and_fs(
     } else {
         Some(ctx.user_space().read_cstring(data_addr, MAX_FILENAME_LEN)?)
     };
-    let data = data.as_deref().map(CStr::to_string_lossy);
+    let data = data.as_deref().map(CStr::to_str).transpose()?;
 
-    path.remount(per_mount_flags, Some(fs_flags), data.as_deref(), ctx)
+    path.remount(per_mount_flags, Some(fs_flags), data, ctx)
 }
 
 /// Binds a mount to a dst location.
@@ -116,8 +115,7 @@ fn do_bind_mount(
         let src_name = ctx
             .user_space()
             .read_cstring(src_name_addr, MAX_FILENAME_LEN)?;
-        let src_name = src_name.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(AT_FDCWD, &src_name, EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(AT_FDCWD, src_name.to_str()?, EmptyPathStr::Reject)?;
         ctx.thread_local
             .borrow_fs()
             .resolver()
@@ -172,8 +170,7 @@ fn do_move_mount_old(src_name_addr: Vaddr, dst_path: Path, ctx: &Context) -> Res
         let src_name = ctx
             .user_space()
             .read_cstring(src_name_addr, MAX_FILENAME_LEN)?;
-        let src_name = src_name.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(AT_FDCWD, &src_name, EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(AT_FDCWD, src_name.to_str()?, EmptyPathStr::Reject)?;
         ctx.thread_local
             .borrow_fs()
             .resolver()
@@ -224,8 +221,8 @@ fn do_new_mount(
         let source = ctx
             .user_space()
             .read_cstring(src_name_addr, MAX_FILENAME_LEN)?
-            .to_string_lossy()
-            .into_owned();
+            .into_string()
+            .map_err(|_| Errno::EINVAL)?;
         Some(source)
     };
 
@@ -248,9 +245,9 @@ fn open_fs(
     } else {
         Some(user_space.read_cstring(data_addr, MAX_FILENAME_LEN)?)
     };
-    let data = data.as_deref().map(CStr::to_string_lossy);
+    let data = data.as_deref().map(CStr::to_str).transpose()?;
 
-    let fs_creation_ctx = FsCreationCtx::new(source, flags.into(), data.as_deref(), ctx);
+    let fs_creation_ctx = FsCreationCtx::new(source, flags.into(), data, ctx);
     fs_type.get_or_create(&fs_creation_ctx)
 }
 

@@ -351,6 +351,10 @@ class NativeReleaseTests(unittest.TestCase):
                         self.assertEqual(archive.getmember("bin/pvisor").mode, 0o755)
                         self.assertIn("LICENSE", archive.getnames())
                         self.assertIn("NOTICE", archive.getnames())
+                        self.assertEqual(
+                            archive.extractfile("product-binaries.txt").read(),
+                            (ROOT / "scripts/packaging/product-binaries.txt").read_bytes(),
+                        )
                         self.assertNotIn("../../unexpected", archive.getnames())
                         if platform == "macos-arm64":
                             self.assertNotIn("bin/libkrunfw.5.dylib", archive.getnames())

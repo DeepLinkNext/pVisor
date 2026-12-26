@@ -22,16 +22,17 @@ pub(super) fn sys_pivot_root(
         new_root_name, put_old_name
     );
 
-    let new_root_name = new_root_name.to_string_lossy();
-    let new_root_path = FsPath::try_from(new_root_name.as_ref())?;
-    let put_old_name = put_old_name.to_string_lossy();
-    let put_old_path = FsPath::try_from(put_old_name.as_ref())?;
+    let new_root_path = FsPath::try_from(new_root_name.to_str()?)?;
+    let put_old_path = FsPath::try_from(put_old_name.to_str()?)?;
 
     // Procfs lookup can itself need the PID table and the caller's resolver.
     let fs_ref = ctx.thread_local.borrow_fs();
     let (new_root_path, put_old_path) = {
         let resolver = fs_ref.resolver().read();
-        (resolver.lookup(&new_root_path)?, resolver.lookup(&put_old_path)?)
+        (
+            resolver.lookup(&new_root_path)?,
+            resolver.lookup(&put_old_path)?,
+        )
     };
 
     // TODO: Locking the global PID table here is a workaround. We need to use a

@@ -129,12 +129,9 @@ pub(super) fn supervise(
         if instance.config.restart == RestartPolicy::No {
             return Ok(());
         }
-        let result: Completion = serde_json::from_reader(File::open(
-            store
-                .root
-                .join("results")
-                .join(format!("{}.json", instance.id)),
-        )?)?;
+        let result = store
+            .completion(instance)?
+            .context("missing owner generation completion")?;
         if runtime >= Duration::from_secs(10) {
             attempts = 0;
         }
@@ -314,6 +311,17 @@ mod tests {
         assert!(retry(policy, 7, 0));
         assert!(retry(policy, 7, 1));
         assert!(!retry(policy, 7, 2));
+    }
+
+    #[test]
+    fn runner_signal_is_not_a_retryable_workload_exit() {
+        let policy = RestartPolicy::OnFailure { max_retries: 1 };
+        let signal = runner_exit(std::process::ExitStatus::from_raw(libc::SIGKILL));
+        assert!(signal.is_err());
+        let workload = runner_exit(std::process::ExitStatus::from_raw(137 << 8)).unwrap();
+        assert_eq!(workload, 137);
+        assert!(retry(policy, workload, 0));
+        assert!(!retry(policy, workload, 1));
     }
 
     #[test]

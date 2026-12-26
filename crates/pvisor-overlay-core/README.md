@@ -49,6 +49,9 @@ traversal and I/O errors and does not record an absence. The lossy `resolve`
 shortcut has been removed. Namespace mutations must propagate failed probes
 before publishing upper entries, rather than treating failures as missing names.
 Remove/replacement checks reuse metadata from their checked resolution.
+Remove and rename check physical lowers even for a copied-up source. A required
+whiteout is installed before removing the upper name. A failed removal rolls
+back only a marker created by that attempt; this is not crash atomic.
 
 An explicit drain of an open compact journal syncs only when records extend
 beyond its last durable prefix. Recovery still syncs on open, and a failed
@@ -604,6 +607,9 @@ publication dependencies. Child publication advances only their journaled mtime,
 not mode/owner/xattrs; interrupted-child recovery tolerates that timestamp change
 but still rejects parent permission/ownership/xattr changes. Opaque-directory and
 hardlink dependency checks remain unchanged.
+For directory backup and installation, each rename captures the parent identity
+and new timestamp through an open descriptor. Only those parents can use the
+updated timestamp on the next check; the original metadata fences still apply.
 The Linux `preview_existing_parent_conflicts_preserve_host_and_stage` regression
 documents this conservative fence with legacy and compact journals, file and
 directory-prefix selectors, sibling namespace changes and real metadata/content

@@ -1230,7 +1230,7 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             ));
         }
         if (locked.has_compact_restore_ram() && !branch)
-            || (locked.is_paused() && !locked.fresh_boot_parked())
+            || (locked.is_paused().map_err(io::Error::other)? && !locked.fresh_boot_parked())
             || locked.device_memory_gate().has_prepare()
             || locked.device_memory_gate().has_dedup_advice()
         {

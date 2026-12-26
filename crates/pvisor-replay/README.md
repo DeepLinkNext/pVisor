@@ -169,6 +169,9 @@ integer conversion and inclusive-prefix bounds. Missing batches or message
 arrays and invalid boundaries return `Internal` before prepared-file or
 `session_rebuilt` publication. PrepareOnly includes all selected batch results;
 live replay stops at the selected action so the SDK can reconstruct fresh results.
+The live bridge receives only this prefix and the planned message indices and
+actions. It does not rediscover batches from the original trajectory. Fresh
+observations must match the batch, ordinal and call ID before completion.
 The module denies non-test `unwrap`/`expect` through Clippy.
 
 `tests/mini_preparation.rs` exercises multi-call batches through the public API

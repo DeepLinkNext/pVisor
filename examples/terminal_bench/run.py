@@ -96,6 +96,8 @@ def inputs(task, *, solution=False, trial=None):
         config.pop("pace_heredoc", None)
     image_trial = config.get("image_trial", trial)
     spec = pinned[image_trial]
+    if "skip_reason" in spec:
+        raise ValueError(spec["skip_reason"])
     if image_trial.partition("__")[0] in {"qemu-alpine-ssh", "qemu-startup"}:
         base = (HERE / "qemu.Dockerfile").read_text().splitlines()[0].removeprefix("FROM ")
         spec = dict(spec, cohort_image=spec["image"], image=base)
