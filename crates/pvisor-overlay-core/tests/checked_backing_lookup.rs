@@ -120,6 +120,79 @@ fn namespace_operations_preserve_lower_errors_without_publishing_upper_changes()
 }
 
 #[test]
+fn copied_source_survives_lower_probe_failure_and_reopen_before_retry() {
+    let source = Path::new("source");
+    let destination = Path::new("destination");
+    for rename in [false, true] {
+        for errno in [libc::EIO, libc::EACCES] {
+            let temp = tempfile::tempdir().unwrap();
+            let lower = temp.path().join("lower");
+            fs::create_dir(&lower).unwrap();
+            let lower = lower.canonicalize().unwrap();
+            let upper = temp.path().join("upper");
+            fs::write(lower.join(source), b"original").unwrap();
+            fs::create_dir(&upper).unwrap();
+            fs::copy(lower.join(source), upper.join(source)).unwrap();
+            fs::write(upper.join(source), b"edited").unwrap();
+            fs::write(upper.join(destination), b"keep").unwrap();
+            let open = || {
+                OverlayCore::open_existing(vec![lower.clone()], upper.clone(), None, vec![], None)
+                    .unwrap()
+            };
+            let core = open();
+            let operation = |core: &OverlayCore| {
+                if rename {
+                    core.rename(source, destination, false)
+                } else {
+                    core.remove(source, false)
+                }
+            };
+            let attachment = BackendAttachment::new(
+                &lower,
+                Arc::new(MissingBackend(Arc::new(AtomicUsize::new(0)), errno)),
+            )
+            .unwrap();
+            assert_eq!(operation(&core).unwrap_err().raw_os_error(), Some(errno));
+            drop(attachment);
+            drop(core);
+            let core = open();
+            let resolved = core.resolve_checked(source).unwrap().unwrap();
+            assert_eq!(fs::read(resolved.path).unwrap(), b"edited");
+            assert_eq!(fs::read(upper.join(destination)).unwrap(), b"keep");
+            assert!(!upper.join(".wh.source").exists());
+            operation(&core).unwrap();
+            drop(core);
+            assert!(open().resolve_checked(source).unwrap().is_none());
+            assert!(upper.join(".wh.source").is_file());
+            assert_eq!(fs::read(lower.join(source)).unwrap(), b"original");
+            if rename {
+                assert_eq!(fs::read(upper.join(destination)).unwrap(), b"edited");
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_whiteout_creation_leaves_copied_file_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let lower = temp.path().join("lower");
+    fs::create_dir(&lower).unwrap();
+    let name = "x".repeat(255);
+    let source = Path::new(&name);
+    fs::write(lower.join(source), b"original").unwrap();
+    let upper = temp.path().join("upper");
+    fs::create_dir(&upper).unwrap();
+    let copied = upper.join(source);
+    fs::write(&copied, b"edited").unwrap();
+    let core = OverlayCore::open_existing(vec![lower], upper, None, vec![], None).unwrap();
+    assert_eq!(
+        core.remove(source, false).unwrap_err().raw_os_error(),
+        Some(libc::ENAMETOOLONG)
+    );
+    assert_eq!(fs::read(copied).unwrap(), b"edited");
+}
+
+#[test]
 fn checked_missing_result_publishes_absence_and_keeps_the_old_error_contract() {
     let temp = tempfile::tempdir().unwrap();
     let lower = temp.path().join("lower");

@@ -2108,15 +2108,54 @@ fn open_backup_dir(path: &Path) -> Result<File, OverlayError> {
     Ok(directory)
 }
 
+// Only renames performed by this attempt can advance a parent's expected mtime.
+#[derive(Default)]
+struct ReplacementParents(BTreeMap<PathBuf, fs::Metadata>);
+
+impl ReplacementParents {
+    fn check(&self, parent: &Path) -> Result<bool, OverlayError> {
+        let Some(expected) = self.0.get(parent) else {
+            return Ok(false);
+        };
+        let current = fs::symlink_metadata(parent)?;
+        if (
+            current.dev(),
+            current.ino(),
+            current.mtime(),
+            current.mtime_nsec(),
+        ) != (
+            expected.dev(),
+            expected.ino(),
+            expected.mtime(),
+            expected.mtime_nsec(),
+        ) {
+            return Err(OverlayError::Apply(format!(
+                "target changed after staging at {}; refusing to overwrite concurrent changes",
+                parent.display()
+            )));
+        }
+        Ok(true)
+    }
+
+    fn rename(&mut self, parent: &Path, from: &Path, to: &Path) -> Result<File, OverlayError> {
+        let directory = open_nofollow_directory(parent)?;
+        self.check(parent)?;
+        fs::rename(from, to)?;
+        self.0.insert(parent.to_owned(), directory.metadata()?);
+        Ok(directory)
+    }
+}
+
 fn back_up_replacements(
     record: &OverlayRecord,
     apply_id: &str,
     changes: &[ChangeEntry],
     verify_target: &mut dyn FnMut(&Path, bool) -> Result<(), OverlayError>,
-) -> Result<(), OverlayError> {
+) -> Result<ReplacementParents, OverlayError> {
+    let mut parents = ReplacementParents::default();
     let paths = replacement_paths(changes)?;
     if paths.is_empty() {
-        return Ok(());
+        return Ok(parents);
     }
     let backup = apply_backup_dir(record, apply_id)?;
     let directory = open_backup_dir(&backup)?;
@@ -2126,12 +2165,15 @@ fn back_up_replacements(
         let slot = backup.join(path_digest(&path));
         if !path_exists(&slot) && path_exists(&destination) {
             verify_target(&path, true)?;
-            fs::rename(&destination, &slot)?;
+            if !parents.0.contains_key(parent) {
+                verify_target(path.parent().unwrap_or(Path::new("")), false)?;
+            }
+            let parent_dir = parents.rename(parent, &destination, &slot)?;
             directory.sync_all()?;
-            File::open(parent)?.sync_all()?;
+            parent_dir.sync_all()?;
         }
     }
-    Ok(())
+    Ok(parents)
 }
 
 fn restore_interrupted_replacements(
@@ -2185,6 +2227,7 @@ fn install_replacement_directories(
     changes: &[ChangeEntry],
     selected: &BTreeSet<PathBuf>,
     hard_links: &mut HashMap<(u64, u64), PathBuf>,
+    parents: &mut ReplacementParents,
 ) -> Result<Vec<PathBuf>, OverlayError> {
     let roots = replacement_paths(changes)?
         .into_iter()
@@ -2233,13 +2276,13 @@ fn install_replacement_directories(
                 backup.display()
             )));
         }
-        fs::rename(&temporary, &destination)?;
+        let parent_dir = parents.rename(parent, &temporary, &destination)?;
         for linked in hard_links.values_mut() {
             if let Ok(suffix) = linked.strip_prefix(&temporary) {
                 *linked = destination.join(suffix);
             }
         }
-        File::open(parent)?.sync_all()?;
+        parent_dir.sync_all()?;
         directory.sync_all()?;
     }
     Ok(roots)
@@ -2389,7 +2432,7 @@ fn apply_prepared_target(
         .iter()
         .map(|preimage| (preimage.relative_path(), preimage))
         .collect::<BTreeMap<_, _>>();
-    back_up_replacements(record, apply_id, changes, &mut |path, recursive| {
+    let mut parents = back_up_replacements(record, apply_id, changes, &mut |path, recursive| {
         validate_target_path(
             record,
             &indexed_preimages,
@@ -2416,6 +2459,7 @@ fn apply_prepared_target(
             changes,
             selected_paths,
             &mut hard_links,
+            &mut parents,
         )?;
         let remaining_paths = selected_paths
             .iter()
@@ -2430,6 +2474,18 @@ fn apply_prepared_target(
             &remaining_paths,
             &mut hard_links,
             &mut |path, recursive| {
+                if !parents.0.is_empty()
+                    && !recursive
+                    && parents.check(&record.target.join(path))?
+                    && let Some(expected) = indexed_preimages.get(path)
+                    && matches!(expected.state, PathFingerprint::Directory { .. })
+                    && recovery_fingerprint_matches(
+                        &fingerprint_at(&record.target, path)?,
+                        &expected.state,
+                    )
+                {
+                    return Ok(());
+                }
                 // A replacement's original directory is in this transaction's
                 // backup. Its installation point must remain absent, unless
                 // recovery is validating an already-installed desired entry.
@@ -6405,6 +6461,136 @@ mod tests {
         assert_eq!(fs::read(upper.join("file")).unwrap(), b"staged");
     }
 
+    #[rstest::rstest]
+    #[case::timestamp(false)]
+    #[case::same_time_new_inode(true)]
+    fn replacement_parent_rejects_late_changes(#[case] rebind: bool) {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("p");
+        fs::create_dir_all(parent.join("old")).unwrap();
+        let mut parents = ReplacementParents::default();
+        parents
+            .rename(&parent, &parent.join("old"), &tmp.path().join("backup"))
+            .unwrap();
+        assert!(parents.check(&parent).unwrap());
+        let modified = if rebind {
+            let modified = fs::metadata(&parent).unwrap().modified().unwrap();
+            fs::rename(&parent, tmp.path().join("original")).unwrap();
+            fs::create_dir(&parent).unwrap();
+            modified
+        } else {
+            std::time::UNIX_EPOCH
+        };
+        File::open(&parent).unwrap().set_modified(modified).unwrap();
+        assert!(parents.check(&parent).is_err());
+        assert!(tmp.path().join("backup").is_dir());
+    }
+
+    #[rstest::rstest]
+    #[case::first_apply(false)]
+    #[case::recovery(true)]
+    fn prepared_nested_delete_rechecks_parent_after_its_own_rename(#[case] recovery: bool) {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let upper = tmp.path().join("upper");
+        fs::create_dir_all(target.join("p/old")).unwrap();
+        fs::create_dir_all(upper.join("p")).unwrap();
+        fs::write(upper.join("p/.wh.old"), b"").unwrap();
+        File::open(target.join("p"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let record = late_conflict_record(&target, &upper);
+        let changes = overlay_changes(&record, std::slice::from_ref(&target)).unwrap();
+        let preimages = ["p", "p/old"].map(|name| PathPreimage {
+            path: name.as_bytes().to_vec(),
+            state: fingerprint_at(&target, Path::new(name)).unwrap(),
+        });
+        if recovery {
+            back_up_replacements(&record, "nested", &changes, &mut |_, _| Ok(())).unwrap();
+        }
+        apply_prepared_target(
+            &record,
+            &[PathBuf::from("p/old")].into(),
+            &preimages,
+            &changes,
+            &ApplySelection::default(),
+            recovery,
+            ApplyTarget {
+                apply_id: "nested",
+                kind: ApplyTargetKind::Directory,
+            },
+        )
+        .unwrap();
+        assert!(!target.join("p/old").exists());
+        let persisted = load_preimages(&record.stage_dir.join("preimages")).unwrap();
+        assert_eq!(
+            persisted[0].state,
+            fingerprint_at(&target, Path::new("p")).unwrap()
+        );
+    }
+
+    #[rstest::rstest]
+    fn nested_directory_backup_only_advances_its_own_parent_time(
+        #[values(false, true)] compact: bool,
+        #[values(false, true)] conflict: bool,
+    ) {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let parent = target.join("p");
+        let upper = tmp.path().join("upper");
+        let mut record = late_conflict_record(&target, &upper);
+        fs::create_dir_all(parent.join("old")).unwrap();
+        fs::create_dir(parent.join("other")).unwrap();
+        fs::write(parent.join("keep"), b"untouched").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        File::open(&parent)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let journal = record.stage_dir.join("preimages");
+        fs::create_dir_all(journal.join("entries")).unwrap();
+        fs::create_dir(&upper).unwrap();
+        let core = OverlayCore::open_existing(
+            vec![target.clone()],
+            upper.clone(),
+            None,
+            vec![],
+            Some(journal),
+        )
+        .unwrap();
+        let core = if compact {
+            core.with_compact_preimages().unwrap()
+        } else {
+            core
+        };
+        core.observe_read(Path::new("p")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(upper.join("p"))
+            .unwrap();
+        core.remove(Path::new("p/old"), true).unwrap();
+        core.remove(Path::new("p/other"), true).unwrap();
+        drop(core);
+        if conflict {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o750)).unwrap();
+            let error = apply_overlay(&mut record).unwrap_err();
+            assert!(
+                error.to_string().contains("target changed after staging"),
+                "{error}"
+            );
+            assert!(parent.join("old").is_dir() && parent.join("other").is_dir());
+            assert!(load_apply_records(&record.stage_dir).unwrap().is_empty());
+        } else {
+            apply_overlay(&mut record).unwrap();
+            assert!(!parent.join("old").exists() && !parent.join("other").exists());
+            let ledger = load_apply_records(&record.stage_dir).unwrap();
+            assert_eq!(ledger.len(), 1);
+            assert_eq!(ledger[0].state, ApplyRecordState::Committed);
+        }
+        assert_eq!(fs::read(parent.join("keep")).unwrap(), b"untouched");
+    }
+
     #[test]
     fn interrupted_directory_replacement_restores_the_recorded_original() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6461,6 +6647,7 @@ mod tests {
             &changes,
             &selected,
             &mut HashMap::new(),
+            &mut ReplacementParents::default(),
         )
         .unwrap();
         assert_eq!(fs::read(target.join("replaced/new")).unwrap(), b"desired");
@@ -6472,6 +6659,7 @@ mod tests {
             &changes,
             &selected,
             &mut HashMap::new(),
+            &mut ReplacementParents::default(),
         )
         .unwrap();
         fs::write(target.join("replaced/external"), b"do not overwrite").unwrap();
@@ -6481,7 +6669,8 @@ mod tests {
                 "interrupted",
                 &changes,
                 &selected,
-                &mut HashMap::new()
+                &mut HashMap::new(),
+                &mut ReplacementParents::default(),
             )
             .is_err()
         );
