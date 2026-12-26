@@ -443,6 +443,8 @@ An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
 uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
 the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
 This does not enable mapped destinations outside loopback.
+A zero-length write to an open TCP stream returns zero even in nonblocking
+mode. Socket errors such as `EPIPE` after write shutdown still take precedence.
 TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
 After the listener closes, a new reusable bind can coexist with reusable
 accepted connections, including those in TIME_WAIT. Address reuse does not
@@ -691,6 +693,28 @@ clean pages and can borrow up to a total of `min(RAM / 8, 16 MiB)`. Admissions
 and buffered reads trim borrowed pages when free memory falls below
 `max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
+
+With free memory above the reserve, ordinary trimming gives frames with
+references outside the cache slot a second chance while the tracked queue
+fits in one quarter of guest usable RAM. This threshold allocates no memory
+up front. A reference can also belong to a transient reader. Each admission
+in this mode checks at most the number of new pages plus one, avoiding
+repeated scans of mapped pages. At or below the reserve, or over the queue
+limit, ordinary trimming can evict mapped pages again. Fault-driven reclaim
+and explicit discard retain their existing behavior.
+
+Dropping a WAL mapping schedules a per-mount pass after 250 ms. This batches
+teardown of many mappings without taking the cache lock during unmap. A
+worker checks at most one queue length in batches of 128 pages, skips busy
+and referenced frames, and stops at the ordinary clean-page ceiling. Splits,
+other mappings and pending TLB flushes can leave references, so the delay
+does not guarantee reclamation by a particular deadline.
+
+To check private mappings across fork and reclaim without a subsequent WAL
+write, run `python3 wal_mapped_reclaim.py` from a writable WAL directory in
+a quiet disposable RNGK guest with at least 2 GiB of RAM. The script is in
+`pvisor-kernel/tests/`. It checks page contents after reclaim and samples
+`MemAvailable`, which includes unrelated guest activity.
 
 Refaults read released bytes in the shared prefix locally and outstanding
 bytes from the guest queue. Within one read batch, adjacent file extents in
@@ -1023,6 +1047,14 @@ On host-certified immutable shares (bit 27), read-only buffered handles
 reuse the inode size for reads and `SEEK_END`. Ordinary read-only mounts
 and mutable shares do not gain this guarantee.
 
+On a pVisor mount, direct reads split the caller's buffer at the server's
+common payload limit and honor a smaller negotiated page limit. A short
+reply ends the read. A fault after a successful copy returns the copied
+prefix. To test these cases in a Linux native guest, run
+`python3 tests/image_read.py /path/to/image-file` with a regular file of
+at least 4 MiB + 17 bytes on the original image layer. Copying the file
+to the writable upper changes the read path.
+
 The standalone scatter probe checks contents, file position, short reads, EOF,
 and a fault after a completed segment. Run it in a fresh writable root:
 
@@ -1126,6 +1158,13 @@ wait for the ordered prefix and the host backing-filesystem barrier. A lower-onl
 handle does not flush unrelated upper writes. `syncfs` on the merged mount and
 PID 1's final sync cover the whole root prefix. Nonempty `O_SYNC` and `O_DSYNC`
 writes wait for the same barrier after releasing the file lock and queue credit.
+
+A journal write to a page dirtied by a shared overlay mapping keeps the
+page dirty. Replaying just the logged bytes cannot reconstruct unrelated
+mapped stores. Run `python3 tests/wal_mapped_write.py` in a disposable
+native guest with a WAL upper and a temporary directory on that overlay.
+It checks the live guest's file contents after cache pressure and reopen.
+It does not test recovery of mapped stores after VM shutdown.
 
 Each sync seals a complete frame prefix. When the queue is idle, the caller
 stages its own final segment (at most 64 KiB) before publication. It uses the
@@ -1264,6 +1303,32 @@ it with remote queues. After all flushes and RCU grace periods complete,
 each frame still drops its own metadata on its last reference. Adjacent
 released pages return to the allocator in one contiguous range.
 Total memory still depends on the number of pages and pending callbacks.
+
+On a root WAL upper, a regular file's copy-up writes the temporary data
+and metadata to the same ordered journal as the publishing rename. No
+implicit host barrier is needed between them. A checkpoint ending before
+the rename cannot publish the new name. Explicit file and filesystem
+syncs still wait for the host, and other uppers retain the pre-rename sync.
+To check each boundary in a disposable native WAL guest, run
+[`python3 tests/wal_copyup.py MODE FILE`](tests/wal_copyup.py) with
+`fsync`, `fdatasync` or `syncfs` and a fresh, nonempty, single-link image
+file. The probe changes the file and renames it in the `syncfs` case.
+Compare the printed digest with the named host upper file immediately
+after each run, before issuing another sync.
+
+In a disposable native WAL guest, run
+`python3 tests/wal_copyup_writes.py FILE1 FILE2 FILE3` with three distinct, writable,
+single-link regular files from the image (1 to 65536 bytes each). The
+[probe](tests/wal_copyup_writes.py) overwrites them. It checks truncation, partial
+writes, `fsync`, `fdatasync` and `O_SYNC`. Expect `WAL_COPYUP_OK`.
+
+To reproduce a slow host, use a test build that delays the first call to
+`finish` in [barrier.rs](../crates/pvisor-vm/src/root_stage/barrier.rs)
+by 34 seconds after the guest is ready. Arm the delay once immediately
+before running the probe with `--delayed-barrier` in an idle guest. Both
+ordinary opens must succeed. The first explicit `fsync` must return
+`ETIMEDOUT` and a retry must succeed.
+
 Overlayfs copy-up reserves up to 64 KiB of scratch space, limited by the
 file size. If that allocation fails, it retries with smaller chunks down
 to one page. Empty files skip the allocation. If no suitable buffer fits,

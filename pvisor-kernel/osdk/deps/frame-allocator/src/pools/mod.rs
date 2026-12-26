@@ -4,6 +4,7 @@ mod balancing;
 
 use core::{
     alloc::Layout,
+    ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -24,6 +25,79 @@ static GLOBAL_POOL: SpinLock<BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled> =
     SpinLock::new(BuddySet::new_empty());
 /// A snapshot of the total size of the global free buddies, not precise.
 static GLOBAL_POOL_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+// Keep one aligned run out of routine cache refills. It remains available to
+// every request after ordinary buddies (including remote CPUs) are exhausted.
+static CONTIGUOUS: SpinLock<BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled> =
+    SpinLock::new(BuddySet::new_empty());
+static CONTIGUOUS_RANGE: spin::Once<Range<Paddr>> = spin::Once::new();
+
+fn intersection(range: Range<Paddr>, reserve: &Range<Paddr>) -> Option<Range<Paddr>> {
+    let start = range.start.max(reserve.start);
+    let end = range.end.min(reserve.end);
+    (start < end).then_some(start..end)
+}
+
+// Check once per release. Cache drains and refill tails contain only ordinary frames.
+#[inline]
+pub(super) fn return_reserved(
+    guard: &DisabledLocalIrqGuard,
+    addr: Paddr,
+    size: usize,
+    reporting: bool,
+) -> bool {
+    let range = addr..addr + size;
+    let Some(part) = CONTIGUOUS_RANGE
+        .get()
+        .and_then(|r| intersection(range.clone(), r))
+    else {
+        return false;
+    };
+    release_split(guard, range, part, reporting);
+    true
+}
+
+#[cold]
+fn release_split(
+    guard: &DisabledLocalIrqGuard,
+    range: Range<Paddr>,
+    part: Range<Paddr>,
+    reporting: bool,
+) {
+    if reporting {
+        super::free_report::note_free();
+    }
+    {
+        let mut pool = CONTIGUOUS.lock();
+        for (addr, order) in split_to_chunks(part.start, part.len()) {
+            // Keep idle hints, but never send the reserve to the immediate backlog.
+            insert(&mut pool, addr, order, reporting, false);
+        }
+    }
+    if range != part {
+        let ordinary = [
+            (range.start, part.start - range.start),
+            (part.end, range.end - part.end),
+        ];
+        dealloc_impl(
+            guard,
+            ordinary.into_iter().filter(|&(_, size)| size != 0),
+            reporting,
+        );
+    }
+}
+
+fn alloc_exact(
+    pool: &mut BuddySet<MAX_BUDDY_ORDER>,
+    order: BuddyOrder,
+    size: usize,
+) -> Option<Paddr> {
+    let addr = pool.alloc_chunk(order)?;
+    for (tail, order) in split_to_chunks(addr + size, size_of_order(order) - size) {
+        pool.insert_chunk(tail, order);
+    }
+    Some(addr)
+}
 
 // CPU-local free buddies.
 cpu_local! {
@@ -60,7 +134,6 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     if order >= MAX_BUDDY_ORDER {
         return None;
     }
-    let allocated_size = size_of_order(order);
     // Buddies freed on different CPUs cannot coalesce until they share a pool.
     // Take one local lock at a time, always before taking the global lock.
     for cpu in all_cpus() {
@@ -68,18 +141,11 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
         let mut global = OnDemandGlobalLock::new();
         let global = global.get();
         local.drain_into(global);
-        if let Some(addr) = global.alloc_chunk(order) {
-            if allocated_size > layout.size() {
-                for (addr, order) in
-                    split_to_chunks(addr + layout.size(), allocated_size - layout.size())
-                {
-                    global.insert_chunk(addr, order);
-                }
-            }
+        if let Some(addr) = alloc_exact(global, order, layout.size()) {
             return Some(addr);
         }
     }
-    None
+    alloc_exact(&mut CONTIGUOUS.lock(), order, layout.size())
 }
 
 fn try_alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
@@ -133,7 +199,7 @@ fn allocate(
     Some((addr, taken))
 }
 
-pub(super) fn dealloc(
+pub(super) fn dealloc_ordinary(
     guard: &DisabledLocalIrqGuard,
     segments: impl Iterator<Item = (Paddr, usize)>,
 ) {
@@ -142,7 +208,9 @@ pub(super) fn dealloc(
 }
 
 pub(super) fn return_report(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
-    dealloc_impl(guard, [(addr, size)].into_iter(), false);
+    if !return_reserved(guard, addr, size, false) {
+        dealloc_impl(guard, [(addr, size)].into_iter(), false);
+    }
 }
 
 fn dealloc_impl(
@@ -166,9 +234,21 @@ fn dealloc_impl(
 pub(super) fn add_free_memory(_guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
     let mut global_pool = OnDemandGlobalLock::new();
 
-    split_to_chunks(addr, size).for_each(|(addr, order)| {
-        global_pool.get().insert_chunk(addr, order);
-    });
+    let global = global_pool.get();
+    for (addr, order) in split_to_chunks(addr, size) {
+        global.insert_chunk(addr, order);
+    }
+
+    // At most 1/64 of available RAM, capped at 64 MiB on 4 KiB pages.
+    if CONTIGUOUS_RANGE.get().is_none()
+        && let Some(order) = crate::chunk::lesser_order_of(global.total_size() / 64)
+        && order >= super::free_report::REPORT_ORDER
+        && let Some(base) = global.alloc_chunk(order.min(14))
+    {
+        let order = order.min(14);
+        CONTIGUOUS.lock().insert_chunk(base, order);
+        CONTIGUOUS_RANGE.call_once(|| base..base + size_of_order(order));
+    }
 }
 
 fn do_dealloc(
@@ -216,6 +296,9 @@ fn insert<const MAX_ORDER: BuddyOrder>(
 }
 
 pub(super) fn claim_idle(addr: Paddr, target: BuddyOrder) -> bool {
+    if CONTIGUOUS_RANGE.get().is_some_and(|r| r.contains(&addr)) {
+        return CONTIGUOUS.lock().try_reserve_at(addr, target);
+    }
     for cpu in all_cpus() {
         if LOCAL_POOL
             .get_on_cpu(cpu)
@@ -297,5 +380,42 @@ impl Drop for OnDemandGlobalLock {
         if let Some(guard) = self.guard.as_ref() {
             GLOBAL_POOL_SIZE.store(guard.total_size(), Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::test::MockMemoryRegion;
+    use ostd::{mm::PAGE_SIZE, prelude::ktest};
+
+    #[ktest]
+    fn batched_release_splits_at_both_reserve_boundaries() {
+        let reserve = 8..16;
+        assert_eq!(intersection(4..8, &reserve), None);
+        assert_eq!(intersection(16..17, &reserve), None);
+        assert_eq!(intersection(7..9, &reserve), Some(8..9));
+        assert_eq!(intersection(15..17, &reserve), Some(15..16));
+        assert_eq!(intersection(4..20, &reserve), Some(8..16));
+        assert_eq!(intersection(10..11, &reserve), Some(10..11));
+    }
+
+    #[ktest]
+    fn contiguous_tail_and_individually_returned_frames_coalesce() {
+        let block = size_of_order(4);
+        let region = MockMemoryRegion::alloc(2 * block);
+        let base = region.paddr().next_multiple_of(block);
+        let mut pool = BuddySet::new_empty();
+        pool.insert_chunk(base, 4);
+        let request = 11 * PAGE_SIZE;
+        assert_eq!(alloc_exact(&mut pool, 4, request), Some(base));
+        assert_eq!(pool.total_size(), block - request);
+        assert_eq!(alloc_exact(&mut pool, 4, request), None);
+        for addr in (base..base + request).step_by(PAGE_SIZE).rev() {
+            pool.insert_chunk(addr, 0);
+        }
+        assert_eq!(pool.total_size(), block);
+        assert_eq!(pool.alloc_chunk(4), Some(base));
+        assert_eq!(pool.total_size(), 0);
     }
 }

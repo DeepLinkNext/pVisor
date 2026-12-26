@@ -260,6 +260,9 @@ pub(crate) fn write_segments(
 
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
+    /// First uncopied byte, skipping empty vectors.
+    fn first_addr(&self) -> Option<Vaddr>;
+
     /// Visits the remaining readers in order, counting bytes consumed by `copy`.
     fn copy_with(
         &mut self,
@@ -293,6 +296,9 @@ pub(crate) trait MultiRead: ReadCString {
 
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
+    /// First uncopied byte, skipping empty vectors.
+    fn first_addr(&self) -> Option<Vaddr>;
+
     /// Visits the remaining writers in order, counting bytes produced by `copy`.
     fn copy_with(
         &mut self,
@@ -326,6 +332,13 @@ pub(crate) trait MultiWrite {
 }
 
 impl MultiRead for VmReaderArray<'_> {
+    fn first_addr(&self) -> Option<Vaddr> {
+        self.0
+            .iter()
+            .find(|v| v.has_remain())
+            .map(|v| v.cursor() as Vaddr)
+    }
+
     fn copy_with(
         &mut self,
         copy: &mut dyn FnMut(&mut VmReader) -> Result<usize, (OstdError, usize)>,
@@ -375,6 +388,10 @@ impl MultiRead for VmReaderArray<'_> {
 }
 
 impl MultiRead for VmReader<'_> {
+    fn first_addr(&self) -> Option<Vaddr> {
+        self.has_remain().then(|| self.cursor() as Vaddr)
+    }
+
     fn copy_with(
         &mut self,
         copy: &mut dyn FnMut(&mut VmReader) -> Result<usize, (OstdError, usize)>,
@@ -410,6 +427,13 @@ impl dyn MultiRead + '_ {
 }
 
 impl MultiWrite for VmWriterArray<'_> {
+    fn first_addr(&self) -> Option<Vaddr> {
+        self.0
+            .iter()
+            .find(|v| v.has_avail())
+            .map(|v| v.cursor() as Vaddr)
+    }
+
     fn copy_with(
         &mut self,
         copy: &mut dyn FnMut(&mut VmWriter) -> Result<usize, (OstdError, usize)>,
@@ -462,6 +486,10 @@ impl MultiWrite for VmWriterArray<'_> {
 }
 
 impl MultiWrite for VmWriter<'_> {
+    fn first_addr(&self) -> Option<Vaddr> {
+        self.has_avail().then(|| self.cursor() as Vaddr)
+    }
+
     fn copy_with(
         &mut self,
         copy: &mut dyn FnMut(&mut VmWriter) -> Result<usize, (OstdError, usize)>,

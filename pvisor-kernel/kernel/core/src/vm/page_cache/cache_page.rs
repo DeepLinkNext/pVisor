@@ -333,6 +333,11 @@ impl<PageRef: Borrow<CachePage>> LockedCachePage<PageRef> {
         self.restore_dirty_on_unlock = true;
     }
 
+    /// A synchronous backend has accepted this page while it is still locked.
+    pub(crate) fn finish_writeback(&mut self) {
+        self.restore_dirty_on_unlock = false;
+    }
+
     /// Hands off responsibility for restoring dirty state to the completion path.
     pub(crate) fn set_writing_back(&mut self) {
         self.metadata()

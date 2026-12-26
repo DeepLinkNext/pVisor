@@ -64,23 +64,26 @@ impl datagram_common::Bound for BoundDatagram {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, Self::Endpoint)> {
+        // recv holds the UDP spinlock across the callback. Snapshot only the
+        // requested prefix and fault in the destination after dropping it.
+        let limit = writer.sum_lens();
+        let mut data = Vec::new();
         let result = self
             .bound_socket
-            .recv(flags.receive_behavior(), |packet, udp_metadata| {
-                let message_len = packet.len();
-                let copied_res = writer
-                    .write(&mut VmReader::from(packet))
-                    .map_err(Into::into);
-                let endpoint = udp_metadata.endpoint;
-                (copied_res, endpoint, message_len)
+            .recv(flags.receive_behavior(), |packet, meta| {
+                let len = limit.min(packet.len());
+                data.try_reserve_exact(len)
+                    .map_err(|_| Error::new(Errno::ENOMEM))?;
+                data.extend_from_slice(&packet[..len]);
+                Ok::<_, Error>((meta.endpoint, packet.len()))
             });
 
         match result {
-            Ok((Ok(copied_len), endpoint, message_len)) => {
-                let output = RecvOutput::new_for_packet(flags, copied_len, message_len);
-                Ok((output, endpoint))
+            Ok(result) => {
+                let (endpoint, len) = result?;
+                let copied = writer.write(&mut VmReader::from(data.as_slice()))?;
+                Ok((RecvOutput::new_for_packet(flags, copied, len), endpoint))
             }
-            Ok((Err(e), _, _)) => Err(e),
             Err(RecvError::Exhausted) => {
                 return_errno_with_message!(Errno::EAGAIN, "the receive buffer is empty")
             }
@@ -96,21 +99,25 @@ impl datagram_common::Bound for BoundDatagram {
         remote: &Self::Endpoint,
         _flags: SendFlags,
     ) -> Result<usize> {
+        // Finish the fallible copy before reserving a packet in the socket.
+        let len = reader.sum_lens();
+        if len
+            > self
+                .bound_socket
+                .raw_with(|socket| socket.payload_send_capacity())
+        {
+            return_errno!(Errno::EMSGSIZE);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
+        data.resize(len, 0);
+        reader.read(&mut VmWriter::from(data.as_mut_slice()))?;
         let result = self
             .bound_socket
-            .send(reader.sum_lens(), *remote, |socket_buffer| {
-                // FIXME: If copy failed, we should not send any packet.
-                // But current smoltcp API seems not to support this behavior.
-                reader
-                    .read(&mut VmWriter::from(socket_buffer))
-                    .inspect_err(|e| {
-                        warn!("unexpected UDP packet {e:#?} will be sent");
-                    })
-                    .map_err(Into::into)
-            });
-
+            .send(len, *remote, |buf| buf.copy_from_slice(&data));
         match result {
-            Ok(inner) => inner,
+            Ok(()) => Ok(len),
             Err(SendError::TooLarge) => {
                 return_errno_with_message!(Errno::EMSGSIZE, "the message is too large");
             }

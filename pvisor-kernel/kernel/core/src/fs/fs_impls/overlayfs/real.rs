@@ -27,6 +27,7 @@ use core::cmp::min;
 use crate::{
     fs::{
         file::{InodeType, StatusFlags},
+        utils::DirentVisitor,
         vfs::{
             inode::Inode,
             path::{self, Dentry},
@@ -215,10 +216,41 @@ impl RealObjectStack {
     }
 }
 
-pub(super) fn read_child_names(real_dir: &Arc<dyn Inode>) -> Result<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
+// Keep the complete snapshot for validation before deletion, without a
+// directory-sized contiguous allocation.
+pub(super) struct ChildNames(LinkedList<Vec<String>>);
+
+impl ChildNames {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().flatten()
+    }
+}
+
+impl DirentVisitor for ChildNames {
+    fn visit(&mut self, name: &str, _: u64, _: InodeType, _: usize) -> Result<()> {
+        if path::is_dot_or_dotdot(name) {
+            return Ok(());
+        }
+        const COUNT: usize = PAGE_SIZE / size_of::<String>();
+        if self.0.back().is_none_or(|batch| batch.len() == COUNT) {
+            let mut batch = Vec::new();
+            batch
+                .try_reserve_exact(COUNT)
+                .map_err(|_| Error::new(Errno::ENOMEM))?;
+            self.0.push_back(batch);
+        }
+        self.0.back_mut().unwrap().push(name.into());
+        Ok(())
+    }
+}
+
+pub(super) fn read_child_names(real_dir: &Arc<dyn Inode>) -> Result<ChildNames> {
+    let mut names = ChildNames(LinkedList::new());
     real_dir.read_all_dirents(&mut names)?;
-    names.retain(|name| !path::is_dot_or_dotdot(name));
     Ok(names)
 }
 

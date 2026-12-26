@@ -24,19 +24,26 @@ fn tcp(ip: Ipv4Addr, port: u16, reuse: bool) -> io::Result<Socket> {
 fn exchange(client: &Socket, peer: &Socket, req: &[u8], reply: &[u8]) -> Result<()> {
     for (mut from, to, data) in [(client, peer, req), (peer, client, reply)] {
         from.write_all(data)?;
-        let mut bytes = vec![0; data.len()];
-        ensure!(
-            unsafe {
-                libc::recv(
-                    to.as_raw_fd(),
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len(),
-                    libc::MSG_WAITALL,
-                )
-            } == data.len() as isize
-        );
-        ensure!(bytes == data);
+        expect_bytes(to, data)?;
     }
+    Ok(())
+}
+
+fn expect_bytes(peer: &Socket, expected: &[u8]) -> Result<()> {
+    let mut bytes = vec![0; expected.len()];
+    // SAFETY: bytes is writable for the requested length.
+    let received = unsafe {
+        libc::recv(
+            peer.as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_WAITALL,
+        )
+    };
+    ensure!(
+        received == expected.len() as isize && bytes == expected,
+        "recv returned {received}, data={bytes:?}, expected={expected:?}"
+    );
     Ok(())
 }
 
@@ -160,6 +167,7 @@ pub(super) fn register(s: &mut Suite) {
             },
         );
     }
+    s.contract("syscall/write/tcp-empty", Scope::Portable, tcp_empty_write);
     s.contract("syscall/recv/udp-refused", Scope::Portable, refusal);
     s.contract("syscall/sendto/udp-self", Scope::Portable, || {
         let c = UdpSocket::bind((LOCAL, 0))?;
@@ -184,6 +192,62 @@ pub(super) fn register(s: &mut Suite) {
         ensure!(c.recv(&mut [0; 64]).unwrap_err().raw_os_error() == Some(libc::ECONNREFUSED));
         Ok(())
     });
+}
+
+fn tcp_empty_write() -> Result<()> {
+    use std::io::IoSlice;
+
+    let listener = tcp(LOCAL, 0, false)?;
+    listener.listen(1)?;
+    let client = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    client.connect(&listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    client.set_nonblocking(true)?;
+    let fd = client.as_raw_fd();
+    let mut event = libc::epoll_event {
+        events: libc::EPOLLOUT as u32,
+        u64: fd as u64,
+    };
+    // SAFETY: the new epoll descriptor is owned once and event holds one entry.
+    unsafe {
+        let ep = owned(libc::epoll_create1(libc::EPOLL_CLOEXEC))?;
+        ok(libc::epoll_ctl(
+            ep.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            fd,
+            &mut event,
+        ))?;
+        ensure!(ok(libc::epoll_wait(ep.as_raw_fd(), &mut event, 1, 2000))? == 1);
+    }
+    let (token, flags) = (event.u64, event.events);
+    ensure!(
+        token == fd as u64 && flags == libc::EPOLLOUT as u32,
+        "fd={token}, events={flags:#x}"
+    );
+
+    // Call write directly so a userspace empty-buffer fast path cannot mask EPIPE.
+    let empty_write = || unsafe { rc(libc::write(fd, b"".as_ptr().cast(), 0) as _) };
+    let written = empty_write();
+    ensure!(written == 0, "empty write returned {written}");
+    let sent = client.send(b"")?;
+    ensure!(sent == 0, "empty send returned {sent}");
+    let empty = [IoSlice::new(b""), IoSlice::new(b"")];
+    let sent = client.send_vectored(&empty)?;
+    ensure!(sent == 0, "empty sendmsg returned {sent}");
+    // SAFETY: IoSlice is ABI-compatible with iovec on Unix.
+    let written = unsafe { rc(libc::writev(fd, empty.as_ptr().cast(), 2) as _) };
+    ensure!(written == 0, "empty writev returned {written}");
+
+    let sent = client.send_vectored(&[IoSlice::new(b""), IoSlice::new(b"ok")])?;
+    ensure!(sent == 2, "mixed sendmsg returned {sent}");
+    expect_bytes(&peer, b"ok")?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    let written = empty_write();
+    ensure!(
+        written == -i64::from(libc::EPIPE),
+        "write after shutdown returned {written}"
+    );
+    Ok(())
 }
 
 fn mapped(ip: Ipv4Addr, refused: Option<Ipv4Addr>) -> Result<()> {

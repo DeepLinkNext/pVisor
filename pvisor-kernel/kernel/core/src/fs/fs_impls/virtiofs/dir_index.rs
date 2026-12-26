@@ -5,7 +5,7 @@ use core::time::Duration;
 use aster_fuse::{
     Attr, EntryReply, FUSE_ROOT_ID, FuseGeneration, FuseNodeId, LookupOperation,
     ops::read::MAX_IMAGE_BATCH_FILES,
-    ops::read_index::{DirPlusRecord, ReadIndexOperation},
+    ops::read_index::{DirPlusRecords, ReadIndexOperation},
 };
 use aster_virtio::device::filesystem::device::{AttrVersion, FuseSession};
 use hashbrown::HashMap;
@@ -115,7 +115,7 @@ impl DirIndex {
     pub(super) fn cache_image_page(
         &self,
         parent: FuseNodeId,
-        records: Vec<DirPlusRecord>,
+        records: DirPlusRecords,
         version: AttrVersion,
         started: Duration,
         valid: bool,

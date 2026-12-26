@@ -60,7 +60,7 @@ impl WalInode {
         }
     }
 
-    fn pages(&self) -> Result<&Mutex<WalPages>> {
+    pub(super) fn pages(&self) -> Result<&Mutex<WalPages>> {
         match &self.node {
             WalNode::File(pages) => Ok(pages),
             WalNode::Directory => Err(Error::new(Errno::EISDIR)),
@@ -118,7 +118,10 @@ impl FileOps for WalInode {
 
 impl Inode for WalInode {
     fn seek_extent(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
-        self.pages()?.lock().seek_extent(offset, eof, data)
+        let fs = self.fs_ref();
+        let pages = self.pages()?.lock();
+        pages.flush_mapped(fs.wal_stage().unwrap(), self.ino(), self.object)?;
+        pages.seek_extent(offset, eof, data)
     }
 
     fn size(&self) -> usize {
@@ -393,7 +396,9 @@ impl Inode for WalInode {
     }
 
     fn page_cache(&self) -> Option<Arc<Vmo>> {
-        self.pages().ok().map(|pages| pages.lock().vmo())
+        let pages = self.pages().ok()?;
+        self.fs_ref().wal_stage()?.lock().track_mapping(self.object);
+        Some(pages.lock().vmo())
     }
 
     fn advise_dontneed(&self, range: core::ops::Range<usize>) {

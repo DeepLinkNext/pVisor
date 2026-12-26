@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "manifest_sha256": "56a0800552874a1fbdffa34c6d3f8fed0ccab0516840fa5dddd2d952b4c39fbb",
+  "groups": {
+    "Original-113": [
+      113,
+      16697,
+      0
+    ],
+    "Table1-48x4": [
+      192,
+      12875,
+      1
+    ]
+  },
+  "smoke": {
+    "id": "smoke-v1",
+    "steps": 7,
+    "file_sha256": "5d130c467c3cd138a7a0021bb9c6e3145fd2acd4666c773c590b6d3bf7a750e8",
+    "commands_sha256": "bcbeb133305fabeee5450c3660c8a81644d8eddaebb2933f9c64c0cc1d59a05c"
+  }
+}

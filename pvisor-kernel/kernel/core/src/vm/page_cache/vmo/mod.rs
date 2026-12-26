@@ -480,6 +480,14 @@ impl Vmo {
     /// A delayed filesystem candidate must still identify the resident frame.
     /// The caller excludes buffered writes and resizing for this slot.
     pub(crate) fn reclaim_file_page(&self, idx: usize, expected: Option<usize>) -> bool {
+        self.reclaim_page(idx, expected, false)
+    }
+
+    pub(crate) fn try_reclaim_clean_page(&self, idx: usize, protect: bool) -> bool {
+        self.reclaim_page(idx, None, protect)
+    }
+
+    fn reclaim_page(&self, idx: usize, expected: Option<usize>, protect: bool) -> bool {
         let Some(mut mappings) = self.rmap.try_lock() else {
             return false;
         };
@@ -489,6 +497,11 @@ impl Vmo {
             let Some(page) = slot.load() else { return true };
             if expected.is_some_and(|paddr| paddr != page.paddr()) {
                 return true;
+            }
+            // References besides the cache slot are a hint only. This never
+            // substitutes for the lock and reverse-map checks on eviction.
+            if protect && page.reference_count() > 1 {
+                return false;
             }
             let Some(locked) = page.clone().try_lock() else {
                 return false;
@@ -663,6 +676,12 @@ impl Vmo {
         locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);
 
         Ok(())
+    }
+
+    pub(crate) fn mapping_dropped(&self) {
+        if let Some(backed) = self.as_backed_vmo() {
+            backed.backend.mapping_dropped();
+        }
     }
 
     /// Converts this VMO to a backend VMO wrapper if it has a backend.
@@ -1094,6 +1113,14 @@ impl PageSelection {
 impl<'a> BackedVmo<'a> {
     /// Writes back dirty pages in the specified byte range to the backend storage.
     pub(super) fn flush_dirty_pages(&self, range: &Range<usize>) -> Result<()> {
+        self.flush_dirty_pages_with(range, |pages| self.flush_batch(pages))
+    }
+
+    pub(super) fn flush_dirty_pages_with(
+        &self,
+        range: &Range<usize>,
+        mut flush: impl FnMut(&mut [(usize, LockedCachePage)]) -> Result<()>,
+    ) -> Result<()> {
         if range.start >= self.size() {
             return Ok(());
         }
@@ -1127,7 +1154,7 @@ impl<'a> BackedVmo<'a> {
         drop(locked_rmap);
 
         for mut pages in locked_dirty_pages {
-            self.flush_batch(&mut pages)?;
+            flush(&mut pages)?;
         }
         Ok(())
     }

@@ -242,8 +242,7 @@ impl VirtioFs {
 
     pub(super) fn sync_wal(&self) -> Result<()> {
         let wal = self.wal.get().ok_or(Errno::ENODEV)?;
-        // A frame enters the journal only after the operation is prepared.
-        // Capture its prefix without waiting for an unrelated writer's stage lock.
+        WalStage::flush_mappings(&wal.stage)?;
         wal.journal.sync()
     }
 
