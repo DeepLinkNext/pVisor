@@ -273,11 +273,8 @@ pub(crate) fn run(store: &Store, request: Run) -> anyhow::Result<Container> {
             serde_json::to_vec(&guest)?.len() <= 1 << 20,
             "guest launch message exceeds 1 MiB"
         );
-        fs::create_dir(&directory)?;
-        let preparation = (|| {
-            fs::create_dir(directory.join("bootstrap"))?;
-            disk::create(&directory.join("root.ext4"))?;
-            store.save(&Record {
+        store.publish_instance(
+            &Record {
                 schema: 1,
                 info: info.clone(),
                 request: request.clone(),
@@ -285,11 +282,10 @@ pub(crate) fn run(store: &Store, request: Run) -> anyhow::Result<Container> {
                 stop_signal: image.stop_signal,
                 prepared: false,
                 startup_error: None,
-            })?;
-            spawn::owner(&store.root, &id, &info.generation)?;
-            Ok::<_, anyhow::Error>(())
-        })();
-        if let Err(e) = preparation {
+            },
+            disk::create,
+        )?;
+        if let Err(e) = spawn::owner(&store.root, &id, &info.generation) {
             let _ = fs::remove_dir_all(&directory);
             return Err(e);
         }
