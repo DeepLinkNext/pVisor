@@ -1,6 +1,6 @@
 # 快照子系统：一致性与状态存储
 
-原生 VM 和存储 SDK 提供完整状态封存、RAM 编码、基底引用与恢复机制。CLI 通过普通 Session 提供原生完整执行捕获与恢复，不提供独立 `pvisor snapshot` 工作流；旧 store 不自动转换为 Session 检查点。
+原生 VM 和存储 SDK 提供完整状态封存、RAM 编码、基底引用与恢复机制。CLI 通过 Session 捕获与恢复执行状态。已有 store 不会自动转换为 Session 检查点。
 
 ## 一致性切面：CPU 停驻之后还有什么 {#consistent-cut}
 
@@ -27,7 +27,7 @@ VM runtime 提供这个窗口，存储所有者在窗口内完成必要捕获，
 
 SDK `SnapshotStore` 保留对象校验、引用与 GC；`open_for_restore`/`ram_reader` 提供带租约的按需读。`open_owned_stage_for_restore` 与 `materialize_owned_stage` 提供已由本地发布校验的 stage 复制，仍要求兼容性、基底 pin、拓扑检查与发布对象租约；不适用于有外部写者的 payload。完整审计继续使用 `open`/`open_for_restore`。
 
-RAM server/watchdog 使用 native runner 的私有启动路径，提供 EOF 排空与清理。它们不依赖公开 `snapshot` 命令，也不改变 `run` 的参数和默认执行行为。
+RAM server 和 watchdog 使用 native runner 的私有启动路径，提供 EOF 排空与清理。
 
 ### 仅宿主可用的 snapshot RAM 挂载 {#ram-runtime}
 
@@ -47,15 +47,9 @@ pvisor checkpoint list last --json
 pvisor fork last --state workspace --stage ./stage/branch -- codex
 ```
 
-原 `save` 对应 `suspend`；恢复当前执行点用 `resume`，恢复历史点或创建分支用 `fork --state execution --checkpoint ID`。原 `run` 使用普通 `run --executor vm`；list/delete/gc、基底导入和校验进入 Session 的 `checkpoint` 命令。无网络设备、私有 RAM、拥有完整 rootfs 的原生 VM 支持 capture-and-continue 和完整恢复；普通 `run` 的配置不会自动改变。接口和限制见 [CLI 参考](../reference/cli.md#full-vm-execution-checkpoints)，交接设计见[Session 检查点设计](session-checkpoint-cli.md#10-当前实现与验收边界)。
+用 `suspend` 保存执行状态，用 `resume` 继续挂起的执行。要从已保存的执行点创建分支，使用 `fork --state execution --checkpoint ID`。原生 VM 的捕获与恢复要求私有 RAM、拥有完整 rootfs 且无网络设备。限制见 [CLI 参考](../reference/cli.md#full-vm-execution-checkpoints)，交接设计见 [Session 检查点设计](session-checkpoint-cli.md#10-当前实现与验收边界)。
 
-[单节点 daemon](daemon/index.md) 使用原生 VM 执行，但没有捕获／恢复 API。其 pause/resume 是同一 Execution 上已确认的 live vCPU 控制，不是 cgroup freeze 或快照。Snapshot、checkpoint/fork、stage/apply 和 offload API 仍未实现。不要把已退役 Cluster 控制当作快照入口。
-
-原生 node backing 归属仍独立于 daemon 生命周期，见[daemon 架构](daemon/index.md)。
-
-## 历史证据 {#historical-evidence}
-
-2026-10-03/04 的独立 snapshot 正确性和时延记录属于当时的源码/制品。历史 harness 必须明确传入仍支持该旧命令的归档 binary，不能用当前 binary 复现；它们不是当前 Session execution profile 已交付的证据。原始数据保留在[VM 内存实验](../benchmarks/vm-memory/index.md)。
+[单节点 daemon](daemon/index.md) 的 pause/resume 控制同一 Execution 的在线 vCPU，不是 cgroup freeze 或快照。它不提供捕获／恢复、checkpoint/fork、stage/apply 或 offload API。
 
 ## 回到整体架构与源码 {#integration}
 

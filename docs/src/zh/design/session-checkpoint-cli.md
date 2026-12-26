@@ -1,13 +1,6 @@
 # 以 Session 为核心的检查点与分叉命令设计
 
-> CLI 更新：独立 `pvisor snapshot` 已删除。以下旧接口/测量属于记录中的历史制品，不是当前可执行指南；当前入口与能力范围见[CLI 参考](../reference/cli.md)。
-
-
-> 状态：普通 Session 原生执行捕获、暂停、恢复与分支已接入；支持范围和验收见第 10 节。
-> 约束：保持普通 `run` 的配置和默认执行行为；执行能力由实际 executor/profile 判断。
->
-> 阅读方式：第 1–9 节是 Session 核心命令树的目标态设计（设计契约），不是可用性承诺；
-> 某条能力是否已接入，一律以[第 10 节](#10-当前实现与验收边界)的实现边界为准。
+> 本设计说明 Session 如何管理检查点与分支。可用命令见 [CLI 参考](../reference/cli.md)和[实现与验收边界](#10-当前实现与验收边界)，具体能力取决于执行器和 VM 配置。
 
 ## 1. 对象与基本约束
 
@@ -15,7 +8,7 @@
 
 | 对象 | 身份与用途 | 可变性 |
 | --- | --- | --- |
-| Session | SessionId；被 run/status/kill/suspend/resume/fork 操作 | 生命周期、当前 Execution 和工作视图可变 |
+| Session | SessionId；通过 spawn/status/kill/suspend/resume/fork 操作 | 生命周期、当前 Execution 和工作视图可变 |
 | Execution | ExecutionId；一次 runner 生命周期 | 新 runner 必须取得新 ExecutionId 和执行权代际 |
 | workspace | 工作视图、staged changes、preimages、接受记录 | Session 运行或 apply/drop 时产生新代 |
 | checkpoint | CheckpointId；保存一致的文件或完整执行状态 | manifest 与内容不可变；可有增量父引用 |
@@ -32,7 +25,7 @@
 
 ```text
 pvisor
-├── run                    创建并运行 Session
+├── spawn                  创建并运行任务型 Session
 ├── status                 查看 Session 状态、能力和保留对象
 ├── review                 查看绑定文件版本的变更
 ├── inspect                在只读 Session / checkpoint 文件视图中检查
@@ -50,9 +43,7 @@ pvisor
 │   └── gc                 回收所在内容库的无引用对象与遗留暂存
 ```
 
-`replay/cache/memory-pool` 保持其工具定位，不产生与 Session 并行的产品实例身份。默认执行短写 `pvisor -- COMMAND` 继续等价于 `pvisor spawn -- COMMAND`。
-
-不新增 `session run`、`vm run` 或 `snapshot run` 作为目标公共工作流。
+`pvisor -- COMMAND` 是 `pvisor spawn -- COMMAND` 的简写。`pvisor run` 用于启动容器。
 
 ## 3. 选择 Session 与存储
 
@@ -62,11 +53,11 @@ pvisor
 - 名称 `--name` 是展示信息，不用名字代替稳定身份；多个同名 Session 不构成选择规则。
 - `status/review/inspect` 可省略 SESSION，等价于 `last`。
 - `apply/drop/kill/suspend/resume/fork` 必须显式给 SESSION；写 `last` 视为显式选择。
-- `--output-dir/-o` 继续控制现有 Session 查找根；显式 stage 路径不依赖另一个索引。它不代表把运行内容导出到新目录。
+- `status` 用 `--output-dir`（`-o`）指定查找 Session 的位置，`apply` 用 `--store`。两者都不改变写回目标。显式 stage 路径不依赖另一个索引。
 - `CHECKPOINT_ID` 在指定 Session 中解析；允许唯一摘要前缀，歧义或归属不符时拒绝。本版不引入 `latest` 检查点别名，历史选择必须明确。
 - `resume` 只使用 Session 持久记录的挂起 head，不接受 `latest` 或任意旧检查点；从旧状态运行必须 fork。
 
-逻辑布局如下；既有上层文件布局可以兼容映射，不要求一次迁移：
+逻辑存储布局：
 
 ```text
 stage/session-a/
@@ -87,24 +78,18 @@ checkpoint manifest、归属和引用位于 stage 内，共享内容可以位于
 
 ## 4. 命令语法与行为
 
-### 4.1 run：唯一启动入口
+### 4.1 spawn：启动任务型 Session
 
 ```sh
-pvisor spawn [现有运行、策略、记录与资源选项] \
+pvisor spawn [OPTIONS] \
   [--stage PATH] [--name NAME] -- COMMAND...
 ```
 
-保留现有 `--vm/--executor`、`--rootfs`、`--safe`、`--mount`、网络和 Gateway 选项及配置优先级。
-
-**不新增必需的启动标志，不要求 `--checkpointable`。** 保存能力由已经选择的 executor、rootfs、文件系统、设备和网络配置推导，在 Session 元数据与 status 中记录。用户仍通过原有方式启动 Session，在需要时请求 suspend、checkpoint 或 execution fork。
-
-run 的参数解析、默认 executor、命令与环境、CPU/内存、stdio、策略安装、stage 选择与结果接受语义尽可能保持。它不因“以后可能保存”而静默关闭 DAX、网络或设备，不把 rootfs 改成另一种视图，也不默认开启压缩/pager或完整复制所有输入。
-
-首版支持矩阵仍限定经过验收的配置；完整快照、Run/Execution/Bundle、stage、文件版本与前像归属接通后才声明对应能力。历史独立 snapshot runner 不构成普通 Session 已接通的依据。
+检查点能力由所选执行器、rootfs、文件系统、设备和网络配置决定。启动任务不需要检查点标志。不能为了后续可能的捕获而静默关闭 DAX、网络或设备，改变 rootfs 视图，开启压缩或分页，或完整复制所有输入。
 
 保存请求分两层检查：启动时记录静态能力；操作时核对动态条件（活跃连接、文件句柄、设备在途访问、兼容性、空间和执行权）。不满足时返回具体原因，保留原 Session 继续执行；不能重启工作负载来补装能力，也不能静默降低隔离政策。
 
-如果实现需要可选配置，应先复用现有 executor 配置，并单独讨论必要性；不要为了接入快照增加另一套 run 参数组。`--ram-storage raw|compressed` 放在实际捕获状态的命令上，不放在 run 上。
+`--ram-storage raw|compressed` 用于实际捕获状态的命令，不用于 `spawn`。
 
 
 ### 4.2 status 与 review
@@ -134,12 +119,12 @@ pvisor inspect [SESSION] [--checkpoint ID] -- COMMAND...
 ### 4.4 apply 与 drop
 
 ```sh
-pvisor apply SESSION [--path RELATIVE_PATH ...] \
-  [--include GLOB ...] [--exclude GLOB ...] [--all] [--target PATH]
+pvisor apply SESSION [--store DIR] --path RELATIVE_PATH
+pvisor apply SESSION [--store DIR] --all [--exclude GLOB ...]
 pvisor drop SESSION
 ```
 
-选择性 apply、原态/冲突检查、目标选择和原有接受记录合同继续保留。不自动 apply，不因 fork/suspend 改变审批或接受身份。
+`apply` 对记录中的目标核对前像和冲突。`fork` 和 `suspend` 都不会自动写回，也不改变审批或接受身份。参见[选择与输出](../reference/cli.md#apply-options)。
 
 两命令只允许已确认停止的 Session。运行、过渡、挂起和执行权 unknown 均拒绝。挂起 Session 必须先 `kill SESSION` 放弃在原 Session 内继续执行的资格，才可以处理其工作视图。
 
@@ -170,9 +155,9 @@ pvisor resume SESSION [--request-id ID]
 
 仅从 suspended head 继续同一 Session。保持 SessionId，生成新 ExecutionId 和执行权代际；验证兼容性与完整引用，创建可写工作视图，安装状态后执行。
 
-不接受新命令、rootfs、CPU/内存或策略覆盖。配置变化通过 fork workspace 或新 run 完成；首版不提供不可靠的执行态参数变更。
+`resume` 不接受新命令、rootfs、CPU、内存或策略覆盖。要更改配置，请创建工作区分支或新 Session。
 
-命令前台持有终端，与 run 类似；不能假装恢复旧宿主 TTY/管道或外部连接。允许的 console endpoint 重建须由 executor profile 声明。
+`resume` 与 `spawn` 一样在前台持有终端，无法恢复宿主 TTY、管道或外部连接。允许重建的控制台端点须由执行器配置声明。
 
 运行失败：开始执行之前失败时保留 suspended head，可重试；开始执行之后失败不能自动把 head 标为仍可无副作用重试。记录新 Execution 及实际状态，恢复到旧点需要显式 fork。
 
@@ -264,7 +249,7 @@ starting、failed和unknown沿用/扩展实际记录，不把所有失败压成 
 
 短控制/查看命令支持 `--json`，stdout输出单个结果对象，诊断到stderr。结构包括 schema_version、operation、request_id、session_id、execution_id、state、checkpoint_id以及适用字段；status还包括文件状态和capability。
 
-run/resume/fork为前台执行命令，保留 guest stdout/stderr，Session/stage信息写入宿主诊断通道；本版不提供会与工作负载输出混杂的 `--json`。自动化读取明确 stage的status JSON，run现有result-file合同继续保留。
+`spawn`、`resume` 和 `fork` 在前台执行，保留 guest stdout/stderr，Session/stage 信息写入宿主诊断通道。自动化流程读取指定 stage 的 status JSON 或 `spawn` 的结果文件，避免将 JSON 与工作负载输出混在一起。
 
 CLI语法错误退出2，管理操作失败退出1；前台工作负载退出码按原约定传播。成功挂起使前台runner返回管理成功，但Session记录为suspended，不记录“工作负载自然完成”。
 
@@ -341,7 +326,7 @@ pvisor apply ./stage/task --all
 | 请求重试 | capture/suspend/resume/execution fork 接受持久 `--request-id`；同 key 不重复启动或捕获，变更已绑定选项会拒绝；超时保留已接收请求 |
 | list/show/delete/verify | 检查 Session 归属；execution verify 使用 SnapshotStore 的完整兼容性与内容审计；删除检查 head、分支引用和存储读者租约 |
 | gc | 工作区事务与 Session 所属原生存储的 pending、tombstone、未引用 RAM 内容回收；不删除已发布对象，不是跨 Session/Cluster 的全库 GC |
-| import-base/verify-base | 复用 SnapshotStore 的不可变 rootfs 导入和审计；普通 run 可以使用导入返回的 rootfs 路径 |
+| import-base/verify-base | 复用 SnapshotStore 的不可变 rootfs 导入和审计；`spawn` 可以使用导入返回的 rootfs 路径 |
 | apply/drop/kill | 暂停、交接或执行状态不明时拒绝文件修改；kill 暂停 Session 撤销恢复权并保留历史，然后允许普通工作区决策 |
 
 当前 execution profile 要求 Linux x86_64 或 macOS ARM64、无网络设备、私有 RAM 和拥有完整 rootfs。宿主 `/`、联网、可写 RAM backing、共享内存池和冷页压缩明确返回能力拒绝；不会因此改变原来的 run 配置。恢复绑定相同宿主启动、binary 和固件。guest 的原始环境随检查点保存，发起 resume/fork 的 shell 环境不会替换它。
@@ -357,7 +342,7 @@ Session 元数据保存在 `session.json`，Execution 通过 `execution-session-
 验收测试 `session_execution_vm` 使用真实 KVM、普通 CLI 与静态 guest，检查外部/工作区内 stage、共享文件块池、eager RAM、capture-and-continue、raw/compressed RAM、同 Session 新 Execution、打开的文件描述符和内存计数器连续性、历史分支隔离、源 rootfs 删除后恢复、请求重试以及 head/分支删除保护。普通回归测试另外覆盖终止回执校验、未知/暂停状态拒绝工作区修改、稳定 Session 路径与历史 Execution 记录。该原生测试需要 KVM/FUSE，默认跳过，运行方式：
 
 ```bash
-PVISOR_TEST_LIBRARY_DIR=/path/to/firmware cargo nextest run --locked -p pvisor --test session_execution_vm --run-ignored only --test-threads 1
+PVISOR_TEST_LIBRARY_DIR=/path/to/firmware mise run test -- pvisor-cli -- --test session_execution_vm --run-ignored only --test-threads 1
 ```
 
 任务型 Session 记录使用 version 4，生命周期状态、恢复请求（路径与 RAM 策略一起保存）和分叉请求采用明确类型。工作区检查点清单使用 schema 3，必须显式记录 kind、Execution、generation、文件系统层和访问策略。原生检查点载荷仍执行独立的完整性与宿主绑定校验。

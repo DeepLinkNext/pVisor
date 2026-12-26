@@ -191,13 +191,12 @@ production density remain untested.
 ### CI configuration and manual execution
 
 GitHub's arm64 macOS runners [do not support nested virtualization](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#limitations-for-arm64-macos-runners).
-Real HVF cases are removed from hosted CI. macOS builds and conventional tests
-continue; their results do not establish real HVF acceptance.
+Hosted macOS builds and conventional tests do not establish real HVF acceptance.
 
 | CI path | Preparation and execution | Artifact |
 | --- | --- | --- |
-| `ci.yml` / Rust Test / Linux / pvisor | Build product, API probe and x86_64 musl guest, check `/dev/kvm`, execute shared API driver | `vm-api-Linux` |
-| `ci.yml` / Rust Test / macOS / pvisor | Build/sign product and run conventional tests; no real HVF workload | No VM execution artifact |
+| `ci-product.yml` / Rust Test / Linux / pvisor | Restore the shared runtime and kernel, build the API probe and x86_64 musl guest, check `/dev/kvm`, execute the shared API driver | `vm-api-Linux` |
+| `macos.yml` / macOS Runtime | Build/sign product and run conventional tests; no real HVF workload | No VM execution artifact |
 | `windows-vm.yml` / native + firmware + whp | Independent native checks; source-built DLL/guest/ext4 template; parallel WHP smoke, shared VM API workload and two product container campaigns | `windows-native-contracts`, `windows-vm-whp-smoke`, `windows-vm-whp-vm-api`, `windows-vm-whp-containers` |
 
 Existing Windows `whp_smoke` still checks pause/resume, rejected-ready-callback
@@ -238,4 +237,4 @@ The same executable's cache and memory-pool components support Linux and Apple S
 - Container cannot satisfy `--safe` controls and rejects `--safe`. All current executors reject `--strict` due to the subprocess gap.
 - Inspect `resources.effective` and `limitations`. macOS does not enforce RLIMIT_AS; ordinary host rlimits are not total process-tree budgets.
 
-Evidence entry points: `.github/workflows/ci.yml`, `docs/src/zh/cases/06-stage-apply.md`, `crates/pvisor/tests/`, and `tests/vm_api_contract.py`. Untested cells receive no maturity claim. See [boundaries](../security/executor-boundaries.md).
+Evidence entry points: [product CI](https://github.com/DeepLinkNext/pVisor/blob/main/.github/workflows/ci-product.yml), [stage and apply cases](../cases/06-stage-apply.md), `crates/pvisor/tests/`, and `tests/vm_api_contract.py`. Untested cells receive no maturity claim. See [boundaries](../security/executor-boundaries.md).

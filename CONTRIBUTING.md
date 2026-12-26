@@ -110,9 +110,8 @@ unchanged. Details: [testing](https://deeplinknext.github.io/pVisor/community/te
 
 ### CI execution plan
 
-The [PR and push entry point](.github/workflows/pvisor-benchmark.yml) keeps
-its workflow identity for existing reports and retries. On `main`, `develop`
-and `next`, [CI scope](scripts/ci/ci_scope.py) examines the entire PR merge
+The [PR and push workflow](.github/workflows/pvisor-benchmark.yml) runs on
+`main`, `develop` and `next`. [CI scope](scripts/ci/ci_scope.py) examines the entire PR merge
 diff or the push's before/after trees. Renames count as removal and addition.
 Preview a committed diff locally (without GitHub history or artifact lookup):
 
@@ -131,7 +130,8 @@ mise run ci-clippy               # workspace Clippy and strict API docs
    and test edges. Runtime contracts also cover non-Cargo consumers.
 3. After preflight, [product checks](.github/workflows/ci-product.yml),
    [macOS](.github/workflows/macos.yml) and performance checks run independently.
-   The Linux smoke build supplies frozen binaries, firmware and a kernel bundle.
+   Linux builds share the kernel and firmware. The smoke build supplies
+   frozen binaries and matching firmware to the selected runtime tests.
    Changes confined to `tests/spec/<feature>/S-*.md` select those features;
    changing shared inputs or removing an owner widens discovery.
 4. Each gate checks required successes and expected skips. The final `CI` check

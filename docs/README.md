@@ -373,9 +373,8 @@ extra server. JSON fixtures, recording tools and published figures use
 `docs/overrides/assets/` directly. Historical evidence paths include
 `docs/src/assets/benchmarks/.data/`, outside the locale article roots. These local
 archives are not distributed with a checkout; preserve their recorded identities
-without presenting absent files as public downloads. Do not replace the former tracked `docs/src/assets/` or
-`docs/src/stylesheets/` directories with symlinks: Git cannot stage individual
-old-file deletions through a symlink during the migration.
+without presenting absent files as public downloads. Do not create symlinks at
+`docs/src/assets/` or `docs/src/stylesheets/`.
 
 ### Publication readiness
 
@@ -447,10 +446,6 @@ Reference sections remain ordinary headings outside the step list.
 
 ### Page count, placement and conclusions
 
-Five hard rules distilled from the October 2026 restructure (161 → 124 pages).
-They exist because the failure modes below already happened once; do not
-reintroduce them.
-
 1. **Page count follows information content (页数随信息量).** A page shorter
    than ~30 substantive lines does not stand alone; fold it into its parent.
    Navigation depth must not exceed content depth. Never split one topic into
@@ -458,8 +453,7 @@ reintroduce them.
 2. **One fact, one home (一个事实一个家).** Each assertion lives on exactly
    one page; every other page states it in one sentence and links. Before
    adding a paragraph, grep for its key phrase — if it already exists, link,
-   do not restate. The 2026 review found the same three-command workflow on
-   ten pages and the same owner.json paragraph three times verbatim.
+   do not restate.
 3. **No pages for empty sets (空集合不建页).** No adopters page without
    adopters, no governance page for a single-maintainer project, no
    publications page without publications. If the set is empty, say so in one
@@ -563,11 +557,9 @@ state the current public record and keep engineering follow-ups below.
 
 ### Build reports success but produces no articles
 
-Zensical requires available inotify watches even for a one-time build. On this
-Linux host, Cursor occupied about 270,412 watches against a 271,298 limit;
-`inotify_add_watch` returned `ENOSPC`, while Zensical exited successfully without
-reading the article tree. This is a host resource failure, not a Markdown error.
-The page checker must still run after the generator.
+Zensical requires available inotify watches even for a one-time build.
+On Linux, `inotify_add_watch` can return `ENOSPC` while Zensical exits
+successfully without reading the article tree. Always run the page checker.
 
 `mise run docs-build` and `mise run docs-serve` check available native watches before
 invoking Zensical. The strict build stops on a failed preflight before deleting the existing site.

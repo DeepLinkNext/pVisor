@@ -7,23 +7,9 @@ for the host's built-in filesystem, terminal, or background-job tools. Each
 Put dependent edits and tests in one `argv`, or explicitly fork a stopped
 retained file candidate into a new Session for the next attempt.
 
-Use plugin version 0.1.1 or newer for a separately installed runtime. The
-published 0.1.0 package requires obsolete npm runtime packages; reinstalling it
-will not switch to Homebrew/pip. Remote marketplace refs require separate
-publication; npm publication does not publish a marketplace tag.
-
-The output, Rust profile, fanout and batch-cleanup additions started in 0.1.2.
-Version 0.1.3 removed additional drop confirmations; 0.1.4 added detailed previews.
-Version 0.1.5 made approval cards compact and required Agent intent in DSH.
-Version 0.1.6 added native Host workspace fork, scoped artifact export and
-structured review. Version 0.1.7 added a read-only DSH task monitor; 0.1.8 fixed
-its package-name discovery. Version 0.1.9 improved task browsing and ordering;
-Version 0.1.10 removed persistent explanations; 0.1.11 fixed refresh churn.
-The current 0.1.12 test build presents task runs with human-readable titles,
-one primary status and per-file inline diffs.
-Full diff stays in preview results; apply still requires approval.
-Registry commands require publication; source tests do not publish it.
-See [the changelog](CHANGELOG.md) for caller changes and acceptance scope.
+Use plugin version 0.1.1 or newer for a separately installed runtime.
+Remote marketplace tags and npm packages are published separately.
+See [the changelog](CHANGELOG.md) for version-specific features and acceptance scope.
 
 Node.js 22.19+ and a separately installed pVisor runtime are required. Install
 pVisor through Homebrew or pip before installing the plugin. Host staging still

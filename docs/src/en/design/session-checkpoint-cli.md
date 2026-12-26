@@ -1,12 +1,6 @@
 # Session-centered checkpoint and fork command design
 
-> CLI update: the standalone `pvisor snapshot` entry is removed. Old interfaces/measurements below belong to their historical artifacts, not current executable instructions. See [CLI reference](../reference/cli.md) for current entries and capability boundaries.
-
-
-> Status: native execution capture, suspension, continuation and branches are integrated with ordinary Sessions; section 10 defines support and acceptance.
-> Constraint: preserve ordinary run configuration and default execution behavior; actual executor/profile determines capability.
->
-> How to read: sections 1–9 are the target-state design (the design contract) of the Session-centered command tree, not an availability promise; whether a capability is integrated is governed by the implementation boundary in [section 10](#10-当前实现与验收边界).
+> This design describes how Sessions own checkpoints and branches. For available commands, consult the [CLI reference](../reference/cli.md) and the [implementation and acceptance boundary](#10-当前实现与验收边界). Support depends on the executor and VM profile.
 
 ## 1. Objects and basic constraints
 
@@ -14,7 +8,7 @@
 
 | Object | Identity and purpose | Mutability |
 | --- | --- | --- |
-| Session | SessionId; operated on by run/status/kill/suspend/resume/fork | Lifecycle, current Execution and working view are mutable |
+| Session | SessionId; operated on by spawn/status/kill/suspend/resume/fork | Lifecycle, current Execution and working view are mutable |
 | Execution | ExecutionId; one runner lifecycle | A new runner must obtain a new ExecutionId and execution-ownership generation |
 | workspace | Working view, staged changes, preimages and acceptance records | A new generation is produced when the Session runs or apply/drop executes |
 | checkpoint | CheckpointId; saves consistent files or full execution state | Manifest and content are immutable; incremental parent references are permitted |
@@ -31,7 +25,7 @@ Compression, deduplication and full/incremental capture are checkpoint storage m
 
 ```text
 pvisor
-├── run                    Create and run a Session
+├── spawn                  Create and run a task Session
 ├── status                 Inspect Session state, capabilities and retained objects
 ├── review                 Review changes bound to a file version
 ├── inspect                Inspect a read-only Session / checkpoint file view
@@ -49,9 +43,7 @@ pvisor
 │   └── gc                 Collect unreferenced content and leftover staging in the store
 ```
 
-`replay/cache/memory-pool` remain tools; they do not create product instance identities parallel to Sessions. The default execution shorthand `pvisor -- COMMAND` remains equivalent to `pvisor spawn -- COMMAND`.
-
-The target public workflow does not add `session run`, `vm run` or `snapshot run`.
+`pvisor -- COMMAND` is shorthand for `pvisor spawn -- COMMAND`. `pvisor run` starts a container.
 
 ## 3. Selecting Sessions and storage
 
@@ -61,11 +53,11 @@ The unified `SESSION` argument accepts a SessionId, stage directory, existing ru
 - `--name` is display information, not a substitute for stable identity; multiple Sessions with the same name do not form a selection rule.
 - `status/review/inspect` may omit SESSION, equivalent to `last`.
 - `apply/drop/kill/suspend/resume/fork` require an explicit SESSION; writing `last` counts as explicit selection.
-- `--output-dir/-o` continues to control the existing Session lookup root; explicit stage paths do not depend on another index. It does not export runtime content into a new directory.
+- `status` uses `--output-dir` (`-o`) for Session lookup; `apply` uses `--store`. Neither redirects writeback. Explicit stage paths do not depend on another index.
 - `CHECKPOINT_ID` resolves within the selected Session. Unique digest prefixes are accepted; ambiguity or mismatched ownership is refused. This version introduces no `latest` checkpoint alias; historical selection must be explicit.
 - `resume` uses only the suspended head durably recorded by the Session, accepting neither `latest` nor arbitrary old checkpoints. Running from an old state requires a fork.
 
-Logical layout; existing upper-level file layouts may map compatibly without a single migration:
+Logical storage layout:
 
 ```text
 stage/session-a/
@@ -86,24 +78,18 @@ Checkpoint manifests, ownership and references live within the stage; shared con
 
 ## 4. Command syntax and behavior
 
-### 4.1 run: the sole startup entry point
+### 4.1 spawn: start a task Session
 
 ```sh
-pvisor spawn [现有运行、策略、记录与资源选项] \
+pvisor spawn [OPTIONS] \
   [--stage PATH] [--name NAME] -- COMMAND...
 ```
 
-Keep existing `--vm/--executor`, `--rootfs`, `--safe`, `--mount`, networking and Gateway options and configuration precedence.
-
-**No new mandatory startup flags; no requirement for `--checkpointable`.** Save capabilities derive from the selected executor, rootfs, filesystem, devices and network configuration and are recorded in Session metadata and status. Users still start Sessions as before, requesting suspend, checkpoint or execution fork when needed.
-
-Preserve run argument parsing, default executor, command and environment, CPU/memory, stdio, policy installation, stage selection and result acceptance semantics as far as possible. Potential future saving must not silently disable DAX, networking or devices, change the rootfs view, enable compression/paging by default or fully copy all inputs.
-
-The initial support matrix remains limited to validated configurations. Declare capabilities only after full snapshots, Run/Execution/Bundle, stage, file versions and preimage ownership are connected. The historical standalone snapshot runner does not establish that ordinary Sessions are connected.
+Checkpoint capabilities derive from the selected executor, rootfs, filesystem, devices and network configuration. Starting a task does not require a checkpoint flag. A potential future capture must not silently disable DAX, networking or devices, change the rootfs view, enable compression or paging, or copy all inputs.
 
 Save requests use two checks: record static capabilities at startup, then check dynamic conditions at operation time (active connections, file handles, in-flight device access, compatibility, space and execution ownership). If conditions are unmet, return specific reasons while keeping the original Session running. Do not restart the workload to retrofit capabilities or silently reduce isolation policy.
 
-If implementation requires optional configuration, reuse existing executor configuration first and discuss its necessity separately; do not add another run option group merely to integrate snapshots. `--ram-storage raw|compressed` belongs on commands that actually capture state, not on run.
+`--ram-storage raw|compressed` belongs on commands that capture state, not on `spawn`.
 
 ### 4.2 status and review
 
@@ -132,12 +118,12 @@ Inspect the current stable file view or selected checkpoint read-only. This is n
 ### 4.4 apply and drop
 
 ```sh
-pvisor apply SESSION [--path RELATIVE_PATH ...] \
-  [--include GLOB ...] [--exclude GLOB ...] [--all] [--target PATH]
+pvisor apply SESSION [--store DIR] --path RELATIVE_PATH
+pvisor apply SESSION [--store DIR] --all [--exclude GLOB ...]
 pvisor drop SESSION
 ```
 
-Keep selective apply, original-state/conflict checks, target selection and existing acceptance-record contracts. Do not apply automatically or change approval or acceptance identity because of fork/suspend.
+`apply` checks preimages and conflicts against the recorded target. Neither `fork` nor `suspend` applies changes automatically or changes approval or acceptance identity. See [selection options](../reference/cli.md#apply-options).
 
 Both commands permit only confirmed stopped Sessions. Running, transitional, suspended and unknown execution-ownership states are refused. A suspended Session must first use `kill SESSION` to relinquish continuation within the original Session before its working view can be processed.
 
@@ -168,9 +154,9 @@ pvisor resume SESSION [--request-id ID]
 
 Continue the same Session only from its suspended head. Retain SessionId, create a new ExecutionId and execution-ownership generation, validate compatibility and complete references, create a writable working view, and execute after installing state.
 
-Do not accept a new command, rootfs, CPU/memory or policy overrides. Configuration changes use workspace fork or a new run; the first version does not offer unreliable execution-state parameter changes.
+`resume` rejects a new command, rootfs, CPU, memory or policy overrides. Change configuration with a workspace fork or a new Session.
 
-The command holds the terminal in the foreground, like run. It cannot restore old host TTYs/pipes or external connections. Executor profiles must declare permitted console endpoint reconstruction.
+Like `spawn`, `resume` holds the terminal in the foreground. It cannot restore host TTYs, pipes or external connections. Executor profiles must declare permitted console endpoint reconstruction.
 
 On failure before execution starts, retain the suspended head for retry. Failure after execution starts must not automatically mark the head safe for retry without side effects. Record the new Execution and actual state; returning to the old point requires explicit fork.
 
@@ -262,7 +248,7 @@ In-process locks, disk locks and control-plane leases have separate responsibili
 
 Short control/inspection commands support `--json`, writing one result object to stdout and diagnostics to stderr. Structures include schema_version, operation, request_id, session_id, execution_id, state, checkpoint_id and applicable fields; status also includes file state and capabilities.
 
-Run/resume/fork execute in the foreground, preserving guest stdout/stderr and writing Session/stage information to the host diagnostic channel. This version does not offer `--json` that would mix with workload output. Automation reads status JSON for an explicit stage; run retains its existing result-file contract.
+`spawn`, `resume` and `fork` execute in the foreground, preserving guest stdout/stderr and writing Session/stage information to the host diagnostic channel. Automation reads status JSON for an explicit stage or uses the `spawn` result file instead of mixing JSON with workload output.
 
 CLI syntax errors exit 2; management failures exit 1. Foreground workload exit codes propagate under the existing convention. Successful suspension makes the foreground runner return management success, while the Session records suspended rather than natural workload completion.
 
@@ -341,7 +327,7 @@ Task Sessions capture and restore native VM state through the Session owner.
 | request retries | Capture/suspend/resume/execution fork accept durable request IDs; a key never repeats startup or capture, bound-option changes refuse, and timeout retains admitted requests |
 | list/show/delete/verify | Checks Session ownership; execution verify runs full SnapshotStore compatibility and content audits; deletion checks heads, branch references and reader leases |
 | gc | Collects workspace transactions and pending objects, tombstones and unreferenced RAM in Session-owned native stores; no published object deletion or cross-Session/Cluster store-wide collection |
-| import-base/verify-base | Reuses immutable SnapshotStore rootfs import and auditing; ordinary run accepts the returned rootfs path |
+| import-base/verify-base | Reuses immutable SnapshotStore rootfs import and auditing; `spawn` accepts the returned rootfs path |
 | apply/drop/kill | Refuses workspace mutation while suspended, handing off or uncertain; killing a suspended Session withdraws continuation rights but retains history before allowing workspace decisions |
 
 The current execution profile requires Linux x86_64 or macOS ARM64, no network devices, private RAM and an owned complete rootfs. Host root /, networking, writable RAM backing, memory pools and cold-page compression return capability errors without changing run configuration. Restore binds to the same host boot, binary and firmware. The captured guest environment is retained instead of being replaced by the resume/fork shell environment.
@@ -357,7 +343,7 @@ Workspace branches use manifest hard links and require the same filesystem. Exec
 The session_execution_vm acceptance test uses real KVM, ordinary CLI commands and a static guest to check external/nested stages, shared filesystem pools, eager RAM, capture-and-continue, raw/compressed RAM, same-Session/new-Execution continuation, open descriptor and memory-counter continuity, historical branch isolation, restoration after deleting the source rootfs, request retries and head/branch deletion protection. Regular regressions additionally cover terminal receipt validation, refusing mutation of uncertain/suspended Sessions, stable Session selectors and retained Execution records. The native test requires KVM/FUSE and is skipped by default:
 
 ```bash
-PVISOR_TEST_LIBRARY_DIR=/path/to/firmware cargo nextest run --locked -p pvisor --test session_execution_vm --run-ignored only --test-threads 1
+PVISOR_TEST_LIBRARY_DIR=/path/to/firmware mise run test -- pvisor-cli -- --test session_execution_vm --run-ignored only --test-threads 1
 ```
 
 Task Session records use version 4 with typed lifecycle states, resume requests (stage and RAM policy together), and fork requests. Workspace checkpoint manifests use schema 3 and require explicit kind, Execution, generation, filesystem layers and access policy. Native checkpoint payloads retain their independent integrity and host-binding validation.

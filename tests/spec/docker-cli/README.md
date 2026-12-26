@@ -6,11 +6,9 @@ container and image commands; multi-service project behavior belongs to
 
 ## Regression tests
 
-The active Rust integration targets, Bats `system/`, Go `e2e/` and mocked
-adapter regressions now live in [regression/](regression/README.md). Cargo
-preserves the original target names through explicit source paths. CI and
-fixture paths use the relocated sources; vendored upstream references remain
-under `tests/podman/upstream/`.
+The [regression directory](regression/README.md) contains Rust integration
+targets, Bats `system/`, Go `e2e/` and mocked adapter tests. Vendored upstream
+references under `tests/podman/upstream/` are not executed.
 
 See [the runner instructions](../../podman/README.md) for Bats and Go
 commands, private-store ownership, image preparation, firmware and Linux/KVM or

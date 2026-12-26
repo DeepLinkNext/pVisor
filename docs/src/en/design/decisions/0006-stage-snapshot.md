@@ -1,9 +1,6 @@
 # 0006: Snapshot stages and reuse immutable bases
 
-> CLI update: the standalone `pvisor snapshot` entry is removed. Old interfaces/measurements below belong to their historical artifacts, not current executable instructions. See [CLI reference](../../reference/cli.md) for current entries and capability boundaries.
-
-
-**Status: accepted, initial CLI profile implemented.** 2026-10-04. Manifest v4/v5 and `pvisor snapshot` now persist complete stages with owned base references. Existing v1–v3 full-environment restore stays supported. Ordinary Session checkpoint transport, workspace integration and incremental stage/RAM persistence remain future work.
+**Status: accepted, 2026-10-04.** See [Session checkpoints](../session-checkpoint-cli.md#10-当前实现与验收边界) for implementation limits and the [CLI reference](../../reference/cli.md#full-vm-execution-checkpoints) for commands.
 
 ## Context
 
@@ -15,9 +12,9 @@ A file checkpoint preserves the writable stage and its restore/review semantics:
 
 Measure initial base import, identity verification, and cache preparation separately. A mutable host directory must first become a fixed revision or be rejected by this fast profile. Paths, image tags, and chmod do not prove immutability. Saved objects, restored instances, and branches pin their dependencies independently. Resolve a missing base by identity or fail explicitly.
 
-## Consequences and migration
+## Consequences
 
-A stage is logical state, not merely an upper-directory copy. Writable workspaces also require stage capture. External apply targets are rebound and remain subject to conflict checks. The first version preserves the complete stage; stage mutation increments come later. The existing preimage journal is not a complete dirty journal.
+A stage is logical state, not merely an upper-directory copy. Writable workspaces also require stage capture. External apply targets are rebound and remain subject to conflict checks. A preimage journal is not a complete dirty journal.
 
 Keep existing full-environment formats readable. New manifests/profiles distinguish base references from independent full copies; old readers reject unknown formats. Only after both stage and RAM have versions unaffected by further source writes may hashing, compression, and durable publication move outside the freeze window.
 

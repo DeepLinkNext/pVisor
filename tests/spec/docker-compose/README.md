@@ -6,11 +6,9 @@ multi-service orchestration, separately from individual
 
 ## Regression tests
 
-The `compose_cli` integration source and native acceptance, chaos and edge-case
-modules now live in [regression/](regression/README.md). Cargo retains the
-`compose_cli` target; native Compose modules retain their original `docker_cli`
-selection names and shared runtime fixture. Parser checks do not replace
-runtime checks.
+The [regression directory](regression/README.md) contains the `compose_cli`
+target and the native Compose modules selected through `docker_cli`.
+Parser checks do not replace runtime checks.
 
 See [the existing Compose instructions](../../COMPOSE_CHAOS.md) for exact
 selection commands, fixture preparation, fault oracles and evidence handling.
@@ -22,8 +20,8 @@ the real VM workflows pass.
 
 [Config export](S-COMPOSE-001.md) and [admission failure](S-COMPOSE-002.md)
 exercise the real frontend without a VM, registry or Docker Compose executable.
-They own their input files, stores and Session directory. These new IDs are
-separate from migrated DOC/USE/STAGE cases and from guest lifecycle acceptance.
+They own their input files, stores and Session directory. They do not
+establish guest lifecycle acceptance.
 
 ```sh
 mise run cases -- --feature docker-compose --list

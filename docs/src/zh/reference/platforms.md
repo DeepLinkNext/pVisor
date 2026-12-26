@@ -166,12 +166,12 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 ### CI 配置和手动运行
 
 GitHub 的 arm64 macOS 托管 runner [不支持嵌套虚拟化](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#limitations-for-arm64-macos-runners)。
-HVF 实机用例已从托管 CI 移除；macOS 构建和常规测试继续运行，结果不代表 HVF 实机验收。
+托管 macOS 构建和常规测试的结果不代表 HVF 实机验收。
 
 | CI 路径 | 准备与执行 | 制品 |
 | --- | --- | --- |
-| `ci.yml` / Rust Test / Linux / pvisor | 构建产品、API 探针和 x86_64 musl guest，检查 `/dev/kvm`，执行共同 API 驱动 | `vm-api-Linux` |
-| `ci.yml` / Rust Test / macOS / pvisor | 构建并签名产品，运行常规测试；不运行 HVF 实机负载 | 不生成 VM 运行制品 |
+| `ci-product.yml` / Rust Test / Linux / pvisor | 恢复共享运行时和内核，构建 API 探针和 x86_64 musl guest，检查 `/dev/kvm`，执行共同 API 驱动 | `vm-api-Linux` |
+| `macos.yml` / macOS Runtime | 构建并签名产品，运行常规测试；不运行 HVF 实机负载 | 不生成 VM 运行制品 |
 | `windows-vm.yml` / native + firmware + whp | 独立原生分组检查；源码构建 DLL/guest/ext4 模板；WHP smoke、共同 VM API 负载及两轮产品容器验收并行执行 | `windows-native-contracts`、`windows-vm-whp-smoke`、`windows-vm-whp-vm-api`、`windows-vm-whp-containers` |
 
 Windows 原有 `whp_smoke` 继续检查 pause/resume、ready 回调失败清理和旧退出 ioctl
@@ -208,4 +208,4 @@ Sandbox API 要求 Linux x86_64/KVM 和委派 cgroup v2；macOS HVF 与 Linux ar
 - container 目前不提供 safe 所需的完整控制，`--safe` 会拒绝；所有当前执行器在 `--strict` 下因 Subprocess 缺口拒绝。
 - 资源查看 `resources.effective` 与 `limitations`；macOS 不强制 RLIMIT_AS，普通 host rlimit 不是整棵进程树的总额度。
 
-验证入口：`.github/workflows/ci.yml`、`docs/src/zh/cases/06-stage-apply.md`、`crates/pvisor/tests/` 与 `tests/vm_api_contract.py`。尚未验证的矩阵格不作成熟度结论；安全范围见[执行器边界](../security/executor-boundaries.md)。
+验证入口：[产品 CI](https://github.com/DeepLinkNext/pVisor/blob/main/.github/workflows/ci-product.yml)、[暂存与写回用例](../cases/06-stage-apply.md)、`crates/pvisor/tests/` 与 `tests/vm_api_contract.py`。尚未验证的矩阵格不作成熟度结论；安全范围见[执行器边界](../security/executor-boundaries.md)。

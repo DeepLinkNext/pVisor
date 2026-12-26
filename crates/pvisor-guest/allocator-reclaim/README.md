@@ -179,13 +179,10 @@ boots the rebuilt PID 1 and uses real vsock on glibc 2.31: all 20 VMs passed
 refill/live-data integrity checks, with measured host footprint reductions.
 glibc 2.17 runtime coverage remains unverified.
 
-Rust migration validation (2026-11-08): eight existing allocator-reclaim tests
-passed with Rust fixtures in a minimal aarch64/glibc 2.31 VM. For that root, select
+For a minimal aarch64/glibc 2.31 VM, select
 `--include-ignored --test-threads=1 --nocapture allocator_reclaim`; the full guest
-suite additionally needs a shell and temporary directories. Host contracts passed
-12/12 and observer contracts 4/4; strict Clippy, rustdoc and formatting passed.
-x86_64 subject/payload compiled to objects, including startup/vfork assembly,
-but were not linked or executed. Other glibc versions remain unverified.
+suite additionally needs a shell and temporary directories. The Rust fixtures
+were exercised on aarch64, not on x86_64.
 
 Four Rust-payload preflight conditions (64/256 MiB, inspect/trim) passed retained
 heap, refill and live-data checks; evidence is in

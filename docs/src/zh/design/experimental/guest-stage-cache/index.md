@@ -424,8 +424,6 @@ M1 可不修改 guest 内核；它验证预热后的机制，不能证明已实�
 | 生命周期与接入 | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime)、[environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | 准入、freeze、恢复、fork、实验配置与 Host 权限边界 |
 | 验证与性能 | [规格](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)、[benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | 候选规格、故障与交错测试、真实 VM harness、原始证据和统计 |
 
-先共同评审对象模型、profile 和失败合同，再拆分工作包。共享接口由拥有者定义，不复制 DTO；`pvisor-vm`、`pvisor-overlayfs`、`pvisor-journal` 保持现有 API 边界。尚未迁移的 crate 只做必要的局部修改，不借实验改成全工作区重构。改文件前逐级阅读目录 README。
-
 #### 2.9.3 正确性验收矩阵
 
 以下是候选用例，不是已人工批准的规格。每例记录 profile、前置状态、并发顺序、结果、错误和资源释放；单元测试与真实 VM 测试分别标识。
@@ -604,7 +602,7 @@ EROFS 提供 guest 原生的只读 inode、目录和内容布局，可作为不�
 
 当前固件固定 [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile)，该系列 Rust kernel crate 未提供完整文件系统接口；内核 Rust 需要安全抽象和 no_std 工具链。[该系列源码](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs)、[Rust 内核接口说明](https://www.kernel.org/doc/html/v6.12/rust/general-information.html) 若选自研 Rust 内核模块，接口建设、回移和跨架构验证单独列项。
 
-跨 crate 合同集中于拥有者的 API，不复制等价 DTO，不暴露私有 VMM 或 Core 状态。一次只迁移一个边界，支持平台使用统一声明和明确 Unsupported。固件补丁遵循 Linux 许可证及对应源码交付流程。
+跨 crate 契约集中于拥有者的 API，使用统一声明和明确的 Unsupported 错误，不复制等价 DTO，不暴露私有 VMM 或 Core 状态。固件补丁遵循 Linux 许可证及对应源码交付流程。
 
 ### 3.4 资源预算与收益判断
 

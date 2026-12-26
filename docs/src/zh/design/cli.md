@@ -91,7 +91,7 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
-资源工具使用各自的可执行文件。原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。直接调用 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl` 会明确拒绝并给出迁移提示，不会按默认规则运行工作负载；`pvisor spawn -- ctrl` 仍表达显式工作负载意图，不是控制 API 别名。
+原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。CLI 拒绝 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl`。要运行名为 `ctrl` 的工作负载，请使用 `pvisor spawn -- ctrl`。
 
 ```bash
 pvisor daemon serve --help
@@ -114,14 +114,14 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 要求 offload。活 resume 继续同一 Execution；已停止 Session 的 resume 恢复封存
 检查点。见 [CLI 参考](../reference/cli.md#vm-instance-control)。
 
-嵌入调用方通过 `RunHandle` 查询状态、请求取消、创建 checkpoint 和订阅 Event。
+嵌入调用方通过 `RunHandle::execution()` 查询状态和请求取消，通过 `RunHandle` 创建 checkpoint 和订阅 Event。
 Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协作职责，
 与 Host 权限隔离。协议兼容、取消与升级限制见
 [Host 与 Guest AgentCtl](architecture.md#host-agentctl)。
 具体执行与终态处理见[核心架构](architecture.md)，记录与失败语义见 [Operation 与 Event](operations-events.md)。
 
 
-完整 VM 快照的 Session 接口见[Session 检查点与分叉 CLI 设计稿](session-checkpoint-cli.md)。工作区命令和原生 VM execution 保存/恢复通过 Session 命令提供；支持范围和验收见设计的第 10 节。[完整环境快照与迁移](environment-snapshot.md)说明存储 SDK 和历史证据的边界。
+工作区和原生 VM 执行状态的保存与恢复见 [Session 检查点支持范围](session-checkpoint-cli.md#10-当前实现与验收边界)。[完整环境快照](environment-snapshot.md)说明存储 SDK 的职责。
 
 帮助、版本和 feature 查询返回时不输出 startup 日志。执行命令仅在解析完成后、
 派发 Session 请求前打出 `process.entry` 和 `cli.parsed`。标记名称不代表已测量
@@ -135,13 +135,13 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 `host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
 核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
 有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-3`，
-独立于调用方二进制摘要。内部 `SessionCommand` DTO 目前覆盖全部命令，只有
-spawn、fork、resume 用于启动同一二进制的 owner；其他命令直接执行或向 owner
+独立于调用方二进制摘要。只有 `spawn`、`fork`、`resume` 用于启动同一二进制的 owner；
+其他命令直接执行或向 owner
 发送实例协议命令。
-Core 拥有共享 Host envelope 和 supervisor 定义，daemon 准入不变。
+Core 拥有共享 Host envelope 和 supervisor 定义。
 参见 [owner 生命周期](architecture.md#host-session-service)及
-[现存内部通道与清理顺序](architecture.md#owner-internal-control)。
+[owner 控制](architecture.md#owner-internal-control)。
 
 `session/args.rs` 和 `session/config.rs` 负责参数解析与配置合并。`session/spawn.rs` 启动配置好的 Session；`session/spec.rs` 执行已准备的 JSON 请求，不重新应用默认值。`session/layout.rs` 解析工作区与存储路径；`session/execution.rs` 组装驱动、报告执行器结果并等待完成。`session/fork.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
 
-Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。Gateway 保存规范事件，在 actor 分发前排除 draft，不再提供 live Markdown 兼容选项或旧草稿投影命令。
+Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。Gateway 保存规范事件，在 actor 分发前排除 draft。

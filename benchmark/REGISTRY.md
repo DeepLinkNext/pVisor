@@ -1,22 +1,18 @@
 # Benchmark requirements and publication rules
 
-早期 campaign 运行器已整体退役；`benchmark/` 统一维护当前入口、实验需求和发布规则。
-当前入口与准备状态以 [registry.csv](registry.csv) 为准，未准备的模板保持未测。
+实验入口与准备状态以 [registry.csv](registry.csv) 为准。`entry` 标识实验，
+`implementation` 指向 Rust 注册模块，`requires-single-condition-command` 条目拒绝执行。
 产品规格由 Scrut 执行，活动测量由 Rust/Criterion 执行。站点表格直接写在 Markdown 中，
 `benchmark/docs.py check` 校验保留的 JSON/CSV 与内联展示一致，不在构建时展开宏。
-下文提及的旧脚本、报告和协议属于历史记录，仅可用冻结制品或 Git 历史复现。
+下文的 Python 脚本名和固定采样次数标识原批次协议，复现需使用对应的冻结制品。
 当前复现方式见 [README.md](README.md)，支持模块见 [support/README.md](support/README.md)。
 原始 `.data/` 证据不参与活动代码依赖；保留时维持原位置与原字节，清理须有明确授权。
-本地制品清理后，历史来源清单不再代表可在本机完整复核原始测量。
+来源清单不能替代原始测量。
 
-**活动测量实现：** `registry.csv` 的 `entry` 保留原实验键，新增 `implementation`
-指向 Rust/Criterion 注册模块。30 个原活动入口使用锁定的 Criterion 0.7.0；
-33 个 `requires-single-condition-command` 条目仍拒绝执行。以下设计说明保留原协议、
-旧 Python 文件名和固定计数，作为实验出处及历史口径，不再是可执行入口。
-当前采样由 Criterion 自适应控制，统计样本不等于操作次数；必要预热、随机 pair、
-正确性、隔离与原始证据要求不因采样迁移而取消。新 cohort 不与旧计时器合并。
+**采样边界：** Criterion 0.7.0 自适应控制采样，统计样本不等于操作次数。
+必须满足预热、随机配对、正确性、隔离与原始证据要求，不合并不同计时器的样本。
 独立臂的 Criterion 基线区间不替代下述配对区间、双峰及尾延迟发布要求；不满足时禁止
-自动发布相关结论。新工具不会更新用户数字，Python 仅保留归档审计与展示用途。
+自动发布相关结论。
 
 **benchmark 的目的是给用户一个可以据此做决定的结论，再用实验支撑它。** 不回答用户问题的测量不写进用户文档；没有实验支撑的结论不写进任何文档。
 

@@ -10,7 +10,7 @@
 
 [试用文件暂存](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style) · [安装](https://deeplinknext.github.io/pVisor/zh/start/installation/) · [文档](https://deeplinknext.github.io/pVisor/zh/) · [示例](examples/pvisor/README.md) · [英文文档](https://deeplinknext.github.io/pVisor/)
 
-[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml)
+[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml/badge.svg?branch=main)](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml)
 [![文档](https://img.shields.io/badge/docs-latest-blue)](https://deeplinknext.github.io/pVisor/zh/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 

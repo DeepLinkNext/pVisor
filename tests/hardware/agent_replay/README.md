@@ -17,8 +17,8 @@ python3 -m unittest tests.unit.test_agent_replay tests.unit.test_agent_replay_cl
 ```
 
 For real execution use a disposable x86-64 Linux machine with KVM access,
-Docker, working pVisor Linux firmware and a CLI and daemon built together
-from this checkout. Both guests must be available. See the
+Docker, working pVisor Linux firmware and the CLI with built-in daemon
+commands. Both guests must be available. See the
 [kernel build instructions](../../../pvisor-kernel/README.md#experimental-selection).
 With the repository build prerequisites installed, a first build can use
 
@@ -161,5 +161,4 @@ all six selected cases (040, 044, 045, 052, 056 and 079). It matched 1,193
 of 1,218 step statuses and three of six patches. The sparse copy in 044
 matched the source. Cases 045, 052 and 079 still lacked 17 generated file
 changes in total. Background build completion remains an open question.
-Those earlier runs used separate tooling and are not a full-corpus result
-for this branch.
+These six cases do not establish full-corpus coverage.

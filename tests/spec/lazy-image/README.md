@@ -3,10 +3,7 @@
 This feature specifies publication of local Image Pack V1 images through
 `pvisor push IMAGE --to URI` (equivalently `pvisor image push`), lazy import
 through explicit image pull options, and retirement of `pvisor daemon image`.
-Read [spec.md](spec.md) for
-the contract and migration boundaries. Ordinary build/pull output,
-image queries and daemon service lifecycle retain their existing meanings.
-No new high-level cache command tree is proposed.
+Read [spec.md](spec.md) for the command contracts and supported replacements.
 
 These specifications are unreviewed drafts. The cases require PASS, including
 both retired daemon spellings. Passing execution is separate from human approval.
@@ -60,4 +57,4 @@ The signed S3 fixture, conditional writes, corruption, retry and failure recover
 remain owned by those suites. Their ignored TLS/hardware cases need their stated
 prerequisites and explicit selection; ordinary runs do not execute them.
 The KVM guest/mmap/credential test in `cache_backends` is not covered by these
-Scrut cases. Preserve its assertions when migrating the frontend.
+Scrut cases.

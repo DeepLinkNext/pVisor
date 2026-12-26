@@ -424,8 +424,6 @@ Expand only with scoped net benefit, permitted non-target regression and accepta
 | Lifecycle/integration | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime), [environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | Admission/freeze/restore/fork/configuration/Host authority |
 | Validation/performance | [specifications](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md), [benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | Candidate cases, fault/interleaving tests, real VM harness, raw evidence/statistics |
 
-Review shared identity/profile/failure contracts before splitting work. Owners define shared APIs without duplicate DTOs. `pvisor-vm`, `pvisor-overlayfs` and `pvisor-journal` retain current boundaries; unconverted crates receive necessary local changes rather than workspace-wide rewrites. Read each directory README before edits.
-
 #### 2.9.3 Correctness acceptance matrix
 
 These are candidate cases, not human-approved specifications. Record profile, initial state, interleavings, result, errors and release behavior; distinguish unit and real VM tests.
@@ -604,7 +602,7 @@ Use Rust for new host object management, data service, stage updates and restora
 
 Firmware pins [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
 
-Cross-crate contracts belong to owner APIs; avoid equivalent DTOs or exposure of private VMM/Core state. Migrate one boundary at a time, with uniform declarations and explicit Unsupported errors. Kernel patches follow Linux licensing and corresponding-source delivery.
+Cross-crate contracts belong to owner APIs. Use uniform declarations and explicit Unsupported errors without duplicating DTOs or exposing private VMM/Core state. Kernel patches follow Linux licensing and corresponding-source delivery.
 
 ### 3.4 Budgets and net benefit
 

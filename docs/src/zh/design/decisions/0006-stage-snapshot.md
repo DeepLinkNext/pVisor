@@ -1,9 +1,6 @@
 # 0006：文件快照保存 stage，复用不可变基底
 
-> CLI 更新：独立 `pvisor snapshot` 已删除。以下旧接口/测量属于记录中的历史制品，不是当前可执行指南；当前入口与能力范围见[CLI 参考](../../reference/cli.md)。
-
-
-**状态：accepted，首版 CLI profile 已实现。** 2026-10-04。manifest v4/v5 与 `pvisor snapshot` 已保存完整 stage 和独占基底引用；旧 v1–v3 完整环境恢复继续支持。普通 Session checkpoint transport、workspace 接入和 stage/RAM 增量保存仍未实现。
+**状态：accepted，2026-10-04。** 实现范围见 [Session 检查点](../session-checkpoint-cli.md#10-当前实现与验收边界)，命令见 [CLI 参考](../../reference/cli.md#full-vm-execution-checkpoints)。
 
 ## 背景
 
@@ -15,9 +12,9 @@
 
 基底的首次导入、身份验证和 cache 准备单独计量。可变宿主目录须先固定为 revision，或拒绝该快速 profile。路径、镜像 tag 和 chmod 不足以证明不可变。保存对象、恢复实例与分支各自 pin 依赖；基底缺失时按身份补齐或明确失败。
 
-## 后果与迁移
+## 后果
 
-stage 是逻辑状态，不等于仅复制 upper 目录。可写 workspace 也须保存 stage，外部 apply target 重新绑定并继续冲突校验。第一版保存完整 stage，后续才设计 stage mutation 增量；既有 preimage journal 不能替代完整 dirty journal。
+stage 是逻辑状态，不等于仅复制 upper 目录。可写 workspace 也须保存 stage，外部 apply target 重新绑定并继续冲突校验。preimage journal 不能替代完整 dirty journal。
 
 原 full-environment 格式维持读取兼容。新 manifest/profile 明确区分基底引用与独立完整副本，旧 reader 对不理解的格式拒绝。只有 stage 与 RAM 均取得不再受源写入影响的版本，才允许在 freeze 之外完成摘要、压缩和持久发布。
 

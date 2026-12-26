@@ -94,7 +94,6 @@ stopped source and its Execution lease.
 
 The built-in [`pvisor daemon`](DAEMON.md) command manages shared services in separate processes.
 Run `mise run setup` before building on Unix to install the guest adapter's Linux musl target.
-Replace `pvisor-daemon ...` in existing scripts with `pvisor daemon ...`.
 Use `pvisor push` to publish images and the Rust cache client to query files.
 `pvisor daemon serve --cache` serves the shared pool. Replay is the only
 companion. Use `pvisor -- COMMAND`
@@ -569,7 +568,7 @@ pool loss terminates dependent VMs.** Stopping the service manager leaves its
 detached pool alive; drain containers before stopping that pool. Linux negotiates
 the existing physical or sealed-compressed protocol. Omitting `--memory-pool`
 preserves ordinary container RAM behavior. The feature is experimental; encoded
-pool size does not establish net host-memory savings. See the [daemon contract](../daemon/README.md#optional-daemon-owned-memory-pool).
+pool size does not establish net host-memory savings. See the [daemon contract](DAEMON.md#optional-daemon-owned-memory-pool).
 
 On Apple Silicon, `--shared-kernel-base DIR` additionally enables a common,
 read-only boot-kernel baseline with private COW writes. The daemon creates a
@@ -692,7 +691,7 @@ Push, pull, ls and inspect access that catalog from the `pvisor` process.
 Pull without `--from` resolves the catalog's configured image registries; ordinary
 pulls use OCI. Queries never resolve missing names. For file-level diagnostics
 use the Rust cache client. See the [lazy-image specification](../../tests/spec/lazy-image/spec.md)
-and [daemon migration](../daemon/README.md#s3-and-httphttps-lazy-image-repositories).
+and [daemon image repositories](DAEMON.md#s3-and-httphttps-lazy-image-repositories).
 
 The first profile supports Apple Silicon macOS/HVF and Linux x86_64/KVM;
 Linux runtime acceptance must be validated separately. macOS binaries require
@@ -1119,9 +1118,8 @@ a failure should retain its diagnostic and be investigated rather than skipped.
 Real WordPress/MariaDB, Gitea/PostgreSQL and Nginx/Grafana HTTP/API and
 down/up persistence checks are available separately in
 [`examples/pvisor/08-compose-apps`](../../examples/pvisor/08-compose-apps/README.md).
-Their default socket paths are tested without the historical tmpfs workaround;
-original upstream Compose compatibility and adapted deployment outcomes remain
-separate in the recorded results.
+These checks use default database socket paths. Upstream Compose configuration
+validation and adapted deployment tests report separate results.
 
 ### Staged container binds (Linux only)
 
