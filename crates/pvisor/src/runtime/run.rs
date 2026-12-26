@@ -386,6 +386,7 @@ pub(crate) struct PreparedRun {
     pub operation: pvisor_core::operation::Operation,
     pub lineage: Option<crate::runtime::RunLineage>,
     pub environment: crate::runtime::EnvironmentProjection,
+    pub stage_size_bytes: Option<u64>,
     pub workspace: Option<std::path::PathBuf>,
     pub guest_workspace_overlay: bool,
     pub network: pvisor_core::NetworkConfig,
@@ -407,13 +408,10 @@ impl PreparedRun {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?;
         let RunInvocation::Process(process) = &spec.invocation;
-        let environment = match spec.metadata.get("pvisor.environment") {
-            Some(value) => serde_json::from_value(value.clone())?,
-            None => crate::runtime::EnvironmentProjection {
-                inherits_host: process.inherit_env,
-                projected_keys: process.env.keys().cloned().collect(),
-                runtime_injected_keys: Vec::new(),
-            },
+        let environment = crate::runtime::EnvironmentProjection {
+            inherits_host: process.inherit_env,
+            projected_keys: process.env.keys().cloned().collect(),
+            runtime_injected_keys: Vec::new(),
         };
         let workspace = spec
             .metadata
@@ -426,6 +424,7 @@ impl PreparedRun {
             operation,
             lineage,
             environment,
+            stage_size_bytes: None,
             workspace,
             guest_workspace_overlay,
             network,
@@ -492,6 +491,8 @@ impl PVisor {
 
         spec.metadata.remove("pvisor.executor");
         spec.metadata.remove("pvisor.operation");
+        spec.metadata.remove("pvisor.environment");
+        spec.metadata.remove("pvisor.stage");
         let requested_spec = spec.clone();
         let executor = Arc::clone(&self.executor);
         let mut descriptor = executor.descriptor();
@@ -585,6 +586,13 @@ impl PVisor {
             .iter()
             .any(|(_, layer)| layer.filesystem.is_some());
         let overlay = self.runtime.overlay_hint();
+        if overlay.stage_size_bytes.is_some()
+            && (overlay.stage_dir.is_none() || overlay.auto_apply || overlay.auto_discard)
+        {
+            return Err(PVisorError::InvalidSpec(
+                "overlayfs.max_size requires a retained stage with manual apply/drop".into(),
+            ));
+        }
         if has_file_policy
             && overlay.lower_dirs.is_empty()
             && overlay.stage_dir.is_none()
@@ -692,6 +700,7 @@ impl PVisor {
         )
         .map_err(PVisorError::Prepare)?;
         preparation.workspace_base = self.workspace_base.clone();
+        preparation.stage_size_bytes = overlay.stage_size_bytes;
         preparation.output_observer = self.output_observer.clone();
         Ok(ResolvedRun {
             preparation,
@@ -1162,7 +1171,7 @@ mod tests {
 
     #[test]
     fn preparation_rejects_malformed_provenance_and_ignores_metadata_plans() {
-        for key in ["pvisor.lineage", "pvisor.environment", "pvisor.workspace"] {
+        for key in ["pvisor.lineage", "pvisor.workspace"] {
             let mut spec = RunSpec::process("admission", "agent", "true");
             spec.metadata.insert(key.into(), serde_json::json!(42));
             assert!(PVisor::new().resolve_run(spec).is_err(), "{key}");
@@ -1174,7 +1183,21 @@ mod tests {
         );
         spec.metadata
             .insert("pvisor.operation".into(), serde_json::Value::Null);
+        spec.metadata.insert("pvisor.environment".into(), serde_json::json!({
+            "inherits_host": true, "projected_keys": ["STALE"], "runtime_injected_keys": ["FAKE"]
+        }));
+        spec.metadata
+            .insert("pvisor.stage".into(), serde_json::json!("/stale"));
+        let RunInvocation::Process(process) = &mut spec.invocation;
+        process.inherit_env = false;
+        process.env.insert("ADDED".into(), "value".into());
         let resolved = PVisor::new().resolve_run(spec).unwrap();
+        assert!(!resolved.spec.metadata.contains_key("pvisor.environment"));
+        assert!(!resolved.spec.metadata.contains_key("pvisor.stage"));
+        let environment = &resolved.preparation.environment;
+        assert!(!environment.inherits_host);
+        assert_eq!(environment.projected_keys, ["ADDED"]);
+        assert!(environment.runtime_injected_keys.is_empty());
         assert!(!resolved.preparation.guest_workspace_overlay);
         assert!(!resolved.spec.metadata.contains_key("pvisor.executor"));
         assert!(!resolved.spec.metadata.contains_key("pvisor.operation"));

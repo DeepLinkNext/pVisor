@@ -108,7 +108,7 @@ The first version does not combine KSM and userspace cold reclamation on the sam
 
 ## Current integration and evidence {#direction}
 
-`[vm].ram_dedup` is a default-off boolean; `--vm-ram-dedup` enables it and selects the VM executor. The runner explicitly calls `handle.advise_ram_dedup()` at VM startup and writes the best-effort installation report to stderr. Advice failures do not stop the VM. See the [CLI](../../reference/cli.md#vm-ram-dedup) and [configuration reference](../../reference/config.md#all-fields).
+`[vm].ram_dedup` is a default-off boolean; `--vm-ram-dedup` enables it for the selected VM. The runner explicitly calls `handle.advise_ram_dedup()` at VM startup and writes the best-effort installation report to stderr. Advice failures do not stop the VM. See the [CLI](../../reference/cli.md#vm-ram-dedup) and [configuration reference](../../reference/config.md#all-fields).
 
 On Linux, ordinary private anonymous RAM and private COW mappings restored from snapshots are eligible for `MADV_MERGEABLE`. Live `MAP_SHARED` RAM is skipped, not converted to a private or anonymous mapping. Device windows, huge-page, non-writable or unaligned mappings are excluded; active cold paging or device preparation also blocks advice. On macOS, advice for otherwise eligible mappings reports unsupported. The report records per-mapping accepted, skipped, unsupported or error status; `accepted_bytes` counts only the ranges for which advice was accepted, not merged bytes, memory savings or proof that the KSM scanner is enabled. pVisor changes no global KSM settings and starts no new service.
 

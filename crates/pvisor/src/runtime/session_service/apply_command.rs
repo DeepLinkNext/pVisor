@@ -1264,7 +1264,7 @@ mod tests {
                 "{:?}",
                 teardown.error_message()
             );
-            let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
+            let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
                 "run_id":spec.run_id,"execution_id":execution,"state":"completed",
                 "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
                 "finished_at_unix_ms":pvisor_core::unix_now_ms(),"exit_code":0
@@ -1272,7 +1272,7 @@ mod tests {
             .unwrap();
             teardown
                 .persist(
-                    &result,
+                    &mut result,
                     crate::AgentCtlSnapshot {
                         run_id: spec.run_id.to_string(),
                         execution_id: execution.to_string(),

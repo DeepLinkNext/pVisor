@@ -39,7 +39,7 @@ fn exit_code(state: pvisor_core::RunState, code: Option<i32>) -> i32 {
         RunState::Completed => code.unwrap_or(0),
         RunState::Hibernated => 0,
         RunState::Cancelled => 130,
-        _ => code.unwrap_or(1),
+        _ => code.filter(|code| *code != 0).unwrap_or(1),
     }
 }
 
@@ -84,6 +84,7 @@ mod test_support {
             (Completed, None, 0),
             (Completed, Some(17), 17),
             (Failed, None, 1),
+            (Failed, Some(0), 1),
             (Failed, Some(42), 42),
             (Cancelled, Some(143), 130),
             (Hibernated, None, 0),

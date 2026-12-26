@@ -301,9 +301,10 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
     for args in [
         vec!["run", "--memory-pool", "auto", "unused-image"],
         vec!["run", "-M", "unused-image"],
-        vec!["spawn", "-M", "--rootfs", "/", "--", "/bin/true"],
+        vec!["spawn", "--vm", "-M", "--rootfs", "/", "--", "/bin/true"],
         vec![
             "spawn",
+            "--vm",
             "--vm-memory-pool",
             "auto",
             "--rootfs",
@@ -375,7 +376,7 @@ fn session_pool_startup_remains_cancellable_while_the_resolver_waits() {
     let listener = pool_endpoint(&state);
     let mut child = Command::new(binary)
         .env("PVISOR_DAEMON_HOME", &state)
-        .args(["spawn", "-M", "--rootfs", "/", "--", "/bin/true"])
+        .args(["spawn", "--vm", "-M", "--rootfs", "/", "--", "/bin/true"])
         .env("PVISOR_RUN_HOME", temporary.path().join("sessions"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -472,7 +473,8 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
         .unwrap()
         .1
         .lines()
-        .take_while(|line| !line.is_empty())
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+        .filter(|line| line.trim_start().starts_with('-'))
         .filter_map(|line| line.split_whitespace().find(|s| s.starts_with("--")))
         .collect();
     assert!(options.contains(&"--workdir") && options.contains(&"--help"));

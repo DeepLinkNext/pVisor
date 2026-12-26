@@ -512,7 +512,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：pVisor 准备 OCI bundle，运行时直接执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
 
-**理由**：以 OCI 镜像启动最小容器运行。`--container-image` 同时选择容器 executor 和镜像来源。
+**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
 
 **违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
 

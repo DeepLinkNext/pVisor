@@ -460,6 +460,18 @@ ones; missing, unknown or contradictory completion is not review approval.
 
 Admission carries the final network configuration into every Execution driver;
 preparation does not re-resolve policy from mutable Run metadata or configuration.
+Session proxy and Gateway admin listeners default to `127.0.0.1:0`; an explicit
+port is never rewritten. Environment evidence comes from the admitted process
+invocation. Only projected names explicitly listed in `run.pass_env` are
+eligible for host reprojection on workspace fork. The historical
+`pvisor.environment` and `pvisor.stage` metadata are discarded at admission.
+
+`PVisorConfig::from_run_config` carries `overlayfs.max_size` into the typed
+overlay. A retained manual stage checks the sum of regular-file logical sizes
+per changed path before publishing successful completion. Excess bytes fail
+the Session without discarding the stage or changing the process exit code.
+This does not constrain peak disk usage or include Session logs and metadata.
+
 Guest workspace overlays require `RunExecutor::supports_guest_workspace_overlay`
 (default false), independently of VM network attachment support. Executor names
 remain persisted descriptions, not runtime capability checks.
@@ -524,7 +536,7 @@ workload-aware-memory-offloading = false
 Run configuration and personal Agent defaults are loaded during Run resolution;
 omitting `--feature` preserves their value, while CLI enables override `false`.
 There is no CLI disable switch yet. VM-only features require the resolved VM
-executor (`--executor vm`, `--vm`, or existing VM inference/config); otherwise
+executor (`--executor vm`, `--vm`, or `run.executor = "vm"`); otherwise
 execution is refused, never silently ignored or switched from host/container.
 Host-only delegated JSON `--spec` cannot enable this feature.
 
@@ -1001,8 +1013,7 @@ The exchange takes an `AgentCtlHostRequest<HostVmCommand>` and returns an
 | `--vm-snapshot-filesystem-pool DIR` | `snapshot_filesystem_pool` | Unset; Linux x86_64 no-network native checkpoint lower pool |
 
 Boolean flags accept bare=true or `=true` / `=false`; omission preserves config.
-True flags and explicit path options infer VM when `--executor` is omitted;
-`=false` alone does not. Explicit executors are not silently replaced. Path
+VM options require an explicitly selected VM, including `=false`. Path
 options override only their corresponding field. Custom CLI and embedded control
 paths must remain under the canonical private Host authority root, with checked
 `0700` ancestors. Existing sockets are never overwritten. The socket is removed
@@ -1262,7 +1273,7 @@ must release consumers before backing owners.
 
 Linux x86_64 also has default-off experimental instance-local live cold
 compression: `VmSettings.cold_ram_compression` / `[vm].cold_ram_compression` or
-`pvisor spawn --vm-cold-ram-compression -- COMMAND`. The flag selects VM execution;
+`pvisor spawn --vm --vm-cold-ram-compression -- COMMAND`. With the flag enabled,
 the runner automatically starts the runtime-owned userfaultfd pager over private
 anonymous ordinary RAM using `LocalColdRamStore`, without a live backing file,
 FUSE or a service. This is separate from `vm.ram_compression` (FUSE backing).
@@ -2132,7 +2143,7 @@ not establish macOS/HVF, live S3 or WAN coverage.
 
 Mountless stages targeting `/` with the single lower `/` select
 `OverlayLayout::with_private_backing()` before constructing Core. The VM adapter
-selects the same contract, including ordinary `spawn --rootfs host` with that
+selects the same contract, including ordinary `spawn --vm --rootfs host` with that
 layout. This keeps a mode-0555 host root from making the private upper unusable
 by a rootless server. Guest identity remains the host root's logical UID/GID/mode;
 only private physical backing uses owner-accessible directory/file permissions.

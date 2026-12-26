@@ -4,7 +4,7 @@ use super::{
     config::{
         ValidatedExecutor, apply_run_options, load_run_config, normalize_filesystem_config,
         personal_config_root, reject_ask_config, resolve_default_vm_rootfs, resolve_policy_drivers,
-        use_ephemeral_default_listeners, validate, warn_safe_preset,
+        validate, warn_safe_preset,
     },
     execution,
     layout::{
@@ -56,32 +56,6 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         },
     )
     .await
-}
-
-fn directory_size_bytes(root: &Path) -> anyhow::Result<u64> {
-    fn visit(path: &Path) -> anyhow::Result<u64> {
-        let metadata = std::fs::symlink_metadata(path)
-            .with_context(|| format!("stat stage entry {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            return Ok(0);
-        }
-        if metadata.is_file() {
-            return Ok(metadata.len());
-        }
-        if !metadata.is_dir() {
-            return Ok(0);
-        }
-        let mut total = 0u64;
-        for entry in std::fs::read_dir(path)
-            .with_context(|| format!("read stage directory {}", path.display()))?
-        {
-            total = total
-                .checked_add(visit(&entry?.path())?)
-                .ok_or_else(|| anyhow::anyhow!("stage size overflows u64"))?;
-        }
-        Ok(total)
-    }
-    visit(root)
 }
 
 // A workspace branch must use its parent's policy, never today's defaults.
@@ -157,7 +131,6 @@ pub(super) async fn execute_config(
         "Host staging requires Linux FUSE; use --executor vm with a Linux image or prepared rootfs"
     );
     let executor = validate(&config)?;
-    use_ephemeral_default_listeners(&mut config);
 
     #[cfg(target_os = "linux")]
     let filesystem_isolated = config.filesystem == FilesystemMode::Sandbox;
@@ -282,10 +255,6 @@ pub(super) async fn execute_config(
         landlock_only_boundary,
     );
     pvisor::startup_mark_run("cli.session_begin", &run_id);
-    let stage_limit = config
-        .overlayfs
-        .as_ref()
-        .and_then(|overlay| overlay.stage_size_bytes);
     let managed = SessionService::start_managed(&pvisor, spec, config).await?;
     drop(pvisor);
     let registration = resolve_run(Some(&storage), &storage)
@@ -311,21 +280,6 @@ pub(super) async fn execute_config(
     if let Some(path) = result_file {
         pvisor::write_private_json(&path, &result)
             .with_context(|| format!("write RunResult to {}", path.display()))?;
-    }
-    if result.state == RunState::Completed
-        && let Some(limit) = stage_limit
-        && overlay_enabled
-        && storage.exists()
-    {
-        let actual = directory_size_bytes(&storage).context("measure OverlayFS stage size")?;
-        if actual > limit {
-            bail!(
-                "stage size limit exceeded: {} uses {} bytes (limit {})",
-                storage.display(),
-                actual,
-                limit
-            );
-        }
     }
     report_result(&run_id, &storage, &result, stage_launch.is_some())
 }

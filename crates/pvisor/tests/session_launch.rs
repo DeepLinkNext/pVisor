@@ -91,13 +91,35 @@ async fn configured_application_home_requires_explicit_projection() {
                 process.env.get("CODEX_HOME").cloned(),
                 pass.then(|| std::env::var("CODEX_HOME").unwrap())
             );
-            let keys = spec.metadata["pvisor.environment"]["projected_keys"]
-                .as_array()
-                .unwrap();
-            assert_eq!(keys.iter().any(|key| key == "CODEX_HOME"), pass);
+            assert!(!spec.metadata.contains_key("pvisor.environment"));
+            assert!(!spec.metadata.contains_key("pvisor.stage"));
             assert!(spec.capabilities.filesystem.is_empty());
+            let runtime = PVisor::new();
+            let plan = SessionService::prepare_managed(&runtime, spec, config.clone()).unwrap();
+            assert_eq!(plan.config().run.pass_env, config.run.pass_env);
         }
     }
+}
+
+#[test]
+fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
+    let visor = PVisor::new();
+    let mut config = RunConfig::default();
+    config.run.pass_env = vec!["REMOVED".into(), "EXPLICIT".into()];
+    let mut spec = RunSpec::process("projection", "test", "true");
+    let RunInvocation::Process(process) = &mut spec.invocation;
+    process.inherit_env = false;
+    process.env.insert("EXPLICIT".into(), "provided".into());
+    process.env.insert("LITERAL".into(), "sdk-only".into());
+    spec.metadata.insert(
+        "pvisor.environment".into(),
+        serde_json::json!({"inherits_host": true, "projected_keys": ["REMOVED"]}),
+    );
+    let plan = SessionService::prepare_managed(&visor, spec, config).unwrap();
+    assert!(!plan.config().run.inherit_env);
+    assert_eq!(plan.config().run.pass_env, ["EXPLICIT"]);
+    let RunInvocation::Process(admitted) = &plan.spec().invocation;
+    assert_eq!(admitted.env["LITERAL"], "sdk-only");
 }
 
 #[test]
@@ -211,12 +233,17 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         spec.metadata["pvisor.workspace"],
         serde_json::json!(workspace)
     );
-    assert_eq!(
-        spec.metadata["pvisor.stage"],
-        serde_json::json!({
-            "scope": "whole-rootfs", "path": storage, "size_limit_bytes": 4096
-        })
-    );
+    assert!(!spec.metadata.contains_key("pvisor.stage"));
+    let drivers = PVisorConfig::from_run_config(
+        &config,
+        &storage,
+        OverlayHint {
+            stage_dir: Some(storage.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(drivers.overlay.stage_size_bytes, Some(4096));
     assert_eq!(
         spec.metadata[pvisor::session_service::PROJECT_APPLY_SCOPE_KEY]["root"],
         serde_json::json!(workspace)
@@ -274,12 +301,7 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
     assert!(!process.inherit_env);
     assert_eq!(process.env["HOME"], "/image/home");
     assert_eq!(process.cwd, None);
-    assert_eq!(
-        spec.metadata["pvisor.environment"],
-        serde_json::json!({
-            "inherits_host": false, "projected_keys": process.env.keys().collect::<Vec<_>>()
-        })
-    );
+    assert!(!spec.metadata.contains_key("pvisor.environment"));
     assert_eq!(spec.metadata["pvisor.vm.overlay_target"], "/project");
     assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/project");
     assert_eq!(spec.metadata["pvisor.vm.image_digest"], "image-digest");

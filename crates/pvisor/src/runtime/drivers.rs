@@ -54,6 +54,7 @@ pub(crate) struct SessionDrivers {
     agent_id: String,
     /// Staging record retained after unmount (for apply / discard).
     overlay_record: Option<OverlayRecord>,
+    stage_size_bytes: Option<u64>,
     #[cfg(feature = "gateway")]
     gateway: Option<InProcessCapture>,
     vm_network: Option<Arc<std::sync::Mutex<Option<VmNetworkAttachment>>>>,
@@ -324,6 +325,7 @@ impl SessionDrivers {
         self.run_record.overlay = self.overlay_record.clone();
         ExecutionTeardown {
             run_record: self.run_record,
+            stage_size_bytes: self.stage_size_bytes,
             errors,
             _lease: self._lease,
         }
@@ -350,7 +352,7 @@ impl SessionDrivers {
         if let Some(error) = teardown.error_message() {
             warnings.push(format!("execution teardown after startup failure: {error}"));
         }
-        let result = pvisor_core::RunResult {
+        let mut result = pvisor_core::RunResult {
             executor_observations: Default::default(),
             run_id,
             execution_id: execution_id.clone(),
@@ -371,7 +373,7 @@ impl SessionDrivers {
             event_stream_ref: None,
             warnings,
         };
-        teardown.persist(&result, agentctl, safe_profile_requested)?;
+        teardown.persist(&mut result, agentctl, safe_profile_requested)?;
         teardown.complete(&result)?;
         Ok(())
     }
@@ -407,6 +409,7 @@ fn finalize_overlay(
 
 pub(crate) struct ExecutionTeardown {
     run_record: RunRecord,
+    stage_size_bytes: Option<u64>,
     errors: Vec<String>,
     // Finalization is still a mutation of the Run. Keep its exclusive ownership
     // until both the durable result and terminal events have been committed.
@@ -424,13 +427,42 @@ impl ExecutionTeardown {
 
     pub(crate) fn persist(
         &mut self,
-        result: &pvisor_core::RunResult,
+        result: &mut pvisor_core::RunResult,
         agentctl: crate::AgentCtlSnapshot,
         safe: bool,
     ) -> anyhow::Result<()> {
-        crate::RunBundle::capture(self.run_record(), result, agentctl, safe)?
-            .write(&self.run_record().stage_dir())
-            .context("write durable Run Bundle failed")?;
+        let filesystem = crate::RunBundle::filesystem_summary(self.run_record())?;
+        if result.state == RunState::Completed
+            && let Some(limit) = self.stage_size_bytes
+        {
+            let stage = filesystem
+                .as_ref()
+                .context("missing staged filesystem for overlayfs.max_size")?;
+            let bytes: u128 = stage
+                .changes
+                .iter()
+                .filter_map(|change| change.size_bytes)
+                .map(u128::from)
+                .sum();
+            if bytes > u128::from(limit) {
+                result.state = RunState::Failed;
+                result.executor_observations.origin = pvisor_core::event::Origin::Runtime;
+                result.failure = Some(pvisor_core::RunFailure {
+                    kind: pvisor_core::RunFailureKind::Workload,
+                    message: format!("stage size limit exceeded: {bytes} bytes (limit {limit})"),
+                    retryable: false,
+                });
+            }
+        }
+        crate::RunBundle::capture_with_filesystem(
+            self.run_record(),
+            result,
+            agentctl,
+            safe,
+            filesystem,
+        )?
+        .write(&self.run_record().stage_dir())
+        .context("write durable Run Bundle failed")?;
         Ok(())
     }
 
@@ -768,6 +800,7 @@ pub(crate) fn prepare_execution(
         root_session: root_session.clone(),
         agent_id: config.agent_id.clone(),
         overlay_record: overlay_record.clone(),
+        stage_size_bytes: preparation.stage_size_bytes,
         gateway: Some(gateway),
         vm_network,
         network_metrics: Some(network_metrics),
@@ -909,6 +942,7 @@ pub(crate) fn prepare_overlay_execution(
         #[cfg(feature = "gateway")]
         agent_id: spec.agent.name.clone(),
         overlay_record: Some(overlay_record.clone()),
+        stage_size_bytes: preparation.stage_size_bytes,
         #[cfg(feature = "gateway")]
         gateway: None,
         vm_network,
@@ -1006,6 +1040,7 @@ pub(crate) fn prepare_storage_execution(
         #[cfg(feature = "gateway")]
         agent_id: spec.agent.name.clone(),
         overlay_record: None,
+        stage_size_bytes: preparation.stage_size_bytes,
         #[cfg(feature = "gateway")]
         gateway: None,
         vm_network,
@@ -1823,6 +1858,85 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::exact(7, pvisor_core::RunState::Completed)]
+    #[case::over(6, pvisor_core::RunState::Failed)]
+    fn staged_size_uses_the_changeset_before_publishing_completion(
+        #[case] limit: u64,
+        #[case] expected: pvisor_core::RunState,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("project");
+        let storage = temp.path().join("stage");
+        std::fs::create_dir(&target).unwrap();
+        let overlay = crate::OverlayHint {
+            lower_dirs: vec![target],
+            stage_dir: Some(storage.clone()),
+            stage_size_bytes: Some(limit),
+            ..Default::default()
+        };
+        let mut spec = pvisor_core::RunSpec::process("limited", "test", "true");
+        let preparation = crate::PVisor::builder()
+            .overlay(overlay)
+            .build()
+            .resolve_run(spec.clone())
+            .unwrap()
+            .preparation;
+        let execution = pvisor_core::ExecutionId::new("limited-execution");
+        let mut session =
+            super::prepare_storage_execution(&mut spec, &preparation, &storage, &execution, None)
+                .unwrap();
+        // Supply the sealed upper that a successful unmount hands to completion.
+        let mut record = crate::runtime::overlay::new_stage_record(
+            "limited",
+            temp.path().join("project"),
+            storage.clone(),
+        );
+        record.state = pvisor_core::overlay::OverlayState::Staged;
+        let upper = record.upper.path();
+        std::fs::create_dir(upper).unwrap();
+        std::fs::write(upper.join("one"), b"123").unwrap();
+        std::fs::write(upper.join("two"), b"4567").unwrap();
+        std::fs::write(storage.join("events.jsonl"), [0u8; 1024]).unwrap();
+        session.run_record.overlay_lowers = vec![record.target.clone()];
+        session.overlay_record = Some(record);
+        let mut teardown = session.teardown(Some(0), true, false);
+        assert!(teardown.error_message().is_none());
+        let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
+            "run_id":spec.run_id,"execution_id":execution,"state":"completed",
+            "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
+            "finished_at_unix_ms":pvisor_core::unix_now_ms(),"exit_code":0
+        }))
+        .unwrap();
+        let agentctl = crate::AgentCtlSnapshot {
+            run_id: spec.run_id.to_string(),
+            execution_id: execution.to_string(),
+            directive: crate::AgentDirective::Continue,
+            clients: vec![],
+        };
+        teardown.persist(&mut result, agentctl, false).unwrap();
+        teardown.complete(&result).unwrap();
+        drop(teardown);
+        assert_eq!(result.state, expected);
+        let bundle = crate::RunBundle::read(&storage).unwrap();
+        assert_eq!(bundle.run.state, expected);
+        assert_eq!(bundle.run.exit_code, Some(0));
+        let record = crate::RunRecord::read(&storage).unwrap();
+        assert_eq!(
+            record.state,
+            super::super::execution::record_state(expected).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(record.overlay.unwrap().upper.path().join("two")).unwrap(),
+            b"4567"
+        );
+        if expected == pvisor_core::RunState::Failed {
+            let failure = bundle.run.failure.unwrap();
+            assert!(!failure.retryable);
+            assert!(failure.message.contains("7 bytes (limit 6)"));
+        }
+    }
+
     #[test]
     fn hibernation_retains_partial_workspace_without_auto_apply_or_discard() {
         for discard in [false, true] {
@@ -1875,7 +1989,7 @@ mod tests {
                 crate::RunRecord::read(&storage).unwrap().state,
                 crate::RunRecordState::Unknown
             );
-            let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
+            let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
                 "run_id":spec.run_id, "execution_id":execution, "state":"hibernated",
                 "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
                 "finished_at_unix_ms":pvisor_core::unix_now_ms(),
@@ -1892,7 +2006,7 @@ mod tests {
                 directive: pvisor_core::AgentDirective::Continue,
                 clients: vec![],
             };
-            teardown.persist(&result, agentctl, false).unwrap();
+            teardown.persist(&mut result, agentctl, false).unwrap();
             teardown.complete(&result).unwrap();
             let record = crate::RunRecord::read(&storage).unwrap();
             assert_eq!(record.state, crate::RunRecordState::Hibernated);

@@ -133,7 +133,7 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 | JSON path | Rust type | Presence | Meaning |
 | --- | --- | --- | --- |
 | `environment.inherits_host` | `bool` | defaulted | Whether host environment is inherited; default false |
-| `environment.projected_keys` | `Vec<String>` | defaulted | Host variable names passed to task; default empty |
+| `environment.projected_keys` | `Vec<String>` | defaulted | Names in the admitted process environment before runtime injection, not a host inheritance grant; default empty |
 | `environment.runtime_injected_keys` | `Vec<String>` | defaulted | Names supplied by the runtime; default empty |
 
 | JSON path | Rust type | Presence | Meaning |

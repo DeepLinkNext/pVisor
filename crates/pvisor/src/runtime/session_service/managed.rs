@@ -86,7 +86,16 @@ impl SessionService {
         }
         config.run.workspace = resolved.preparation.workspace.clone();
         config.run.filesystem = resolved.spec.capabilities.filesystem.clone();
-        config.run.pass_env = resolved.preparation.environment.projected_keys.clone();
+        let limit = resolved.preparation.stage_size_bytes;
+        if let Some(requested) = config.overlayfs.as_ref().and_then(|fs| fs.stage_size_bytes) {
+            anyhow::ensure!(
+                limit == Some(requested),
+                "overlayfs.max_size must match the runtime overlay limit"
+            );
+        }
+        if let Some(limit) = limit {
+            config.overlayfs.get_or_insert_default().stage_size_bytes = Some(limit);
+        }
         visor.continuation_drivers(&mut config);
         let spec = &resolved.spec;
         config.policies = spec.policies.clone();
@@ -99,6 +108,11 @@ impl SessionService {
         config.run.resource_limits = spec.runtime.resource_limits.clone();
         config.run.agent = spec.agent.name.clone();
         let pvisor_core::RunInvocation::Process(process) = &spec.invocation;
+        // Literal invocation values and image defaults are not host environment grants.
+        config
+            .run
+            .pass_env
+            .retain(|key| process.env.contains_key(key));
         config.run.command = std::iter::once(process.program.clone())
             .chain(process.args.clone())
             .collect();
@@ -153,7 +167,7 @@ impl PreparedSession<'_> {
             config,
         } = self;
         let spec = resolved.spec.clone();
-        let policy = super::policy::prepare(&resolved)?;
+        let policy = super::policy::prepare(&resolved, &config.run.pass_env)?;
         let mut handle = visor.start_resolved(resolved).await?;
         let cancellation = handle.execution().cancellation();
         // No await between acceptance and completion ownership installation.

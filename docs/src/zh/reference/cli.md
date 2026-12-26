@@ -596,7 +596,7 @@ execution fork 不接受替换命令。指定历史检查点时可以保持父 S
 
 暂停期间拒绝 `apply/drop` 和工作区捕获；先 `kill SESSION` 可撤销恢复权，保留历史检查点，再处理文件变化。execution 检查点的 `list/show/delete` 与工作区检查点共用入口；删除会检查 suspended head、分支引用及存储租约。分支引用保守保留，尚无 Session 删除/归档接口来释放它们。GC 回收本 Session 存储中的未发布事务、删除残留和未引用 RAM 内容，不删除已发布检查点，也不是跨 Session 的全库清理，不清理 daemon 沙箱状态。
 
-不可变基底管理可通过 `checkpoint import-base SESSION ROOTFS --json`、`checkpoint verify-base SESSION BASE_ID --json` 使用；导入结果给出独立 rootfs 路径，后续普通 `spawn --rootfs` 可以使用该路径。实现与验收见[Session 检查点设计](../design/session-checkpoint-cli.md#10-当前实现与验收边界)。
+不可变基底管理可通过 `checkpoint import-base SESSION ROOTFS --json`、`checkpoint verify-base SESSION BASE_ID --json` 使用；导入结果给出独立 rootfs 路径，后续普通 `spawn --vm --rootfs` 可以使用该路径。实现与验收见[Session 检查点设计](../design/session-checkpoint-cli.md#10-当前实现与验收边界)。
 
 ## `--safe` 参数预设 {#safe-参数预设}
 
@@ -910,10 +910,18 @@ destination = "./capture"
 `[overlayfs]` 的序列化字段 `stage`、`mount`、`access`、`max_size`
 分别对应 `--stage`、`--mount`、`--access`、
 `--overlayfs-max-size`。`--` 之后的命令替换 `run.command`。
-大小限制在运行结束后检查，因此不限制 Agent 运行期间的峰值占用。
+运行时在发布成功结果之前，按路径累加最终变更清单中普通文件的逻辑大小。
+不计 Session 日志和元数据，也不限制运行期间的磁盘峰值。超限时 Session 失败，
+CLI 返回非零状态，保留暂存改动和子进程原始退出码。带此限制的暂存区不支持工作区 fork。
 
-`--container-image IMAGE` 自动选择原生 OCI container executor；
-`--executor container` 显式选择。pVisor 准备 OCI bundle，任务由 `process.args`
+`spawn` 优先使用 `--executor`（`--vm` 是 `--executor vm` 的简写），
+其次使用 `run.executor`，否则使用 `host`。执行器专用参数不会切换执行器。
+`--rootfs` 要求 VM 或 container；`--cpu` 和 `--image-store` 要求 VM。
+Session 代理和 Gateway 管理地址默认均为 `127.0.0.1:0`，端口 `0` 由操作系统分配；
+指定固定端口时原样绑定，绑定失败则报错。
+
+用 `--executor container` 选择原生 OCI 执行器，`--container-image IMAGE`
+指定镜像。pVisor 准备 OCI bundle，任务由 `process.args`
 直接启动。宿主 Session 管理执行结果，并提供 OverlayFS 工作区与 Gateway 配置；
 容器内不运行 pVisor。
 `--container-rootfs PATH` 可直接指定已有 rootfs；否则 pVisor 使用自带 OCI
@@ -921,7 +929,7 @@ image store 准备 `--container-image`。运行时默认 `runc`，可用
 `--container-runtime` 选择 `crun`。用户 mount 是可重复的 TOML inline table，例如：
 
 ```bash
-pvisor spawn \
+pvisor spawn --executor container \
   --container-image example/codex-agent:latest \
   --container-platform linux/amd64 \
   --container-network none \
@@ -978,10 +986,9 @@ live VM。offload 的新目标路径限于当前 backing 的同一文件系统�
 pvisor spawn --config run.toml --executor vm --vm-ram-dedup=false -- /bin/sleep 600
 ```
 
-省略 `--executor` 时，值为 true 的布尔选项或上述显式路径选项会选择 VM；
-仅 `=false` 不选择 VM。不会悄悄替换显式 executor。
-非 VM 执行不支持 live VM 控制；配置 control socket 且显式选择 host/container
-executor 时会被拒绝。路径选项只替换对应字段，省略的路径保持不变。
+VM 专用选项（包括显式 `=false`）要求 `--vm`、`--executor vm` 或
+`run.executor = "vm"`。其他执行器拒绝配置 VM 控制 socket。
+路径选项只替换对应字段，省略的路径保持不变。
 
 本地冷 pager 用一个选项同时启用回收与实例本地压缩；没有分离的冷回收和
 本地压缩开关。它与 backing/FUSE 压缩、去重、外部池、快照捕获/恢复、
@@ -1024,7 +1031,7 @@ Guest 发现文件。调试覆盖的取消限制见
 ### VM 本地 live 冷压缩 {#vm-cold-ram-compression}
 
 `--vm-cold-ram-compression` 设置 `[vm].cold_ram_compression = true`，
-在 Linux x86_64 选择 VM 执行。默认值为 `false`；省略参数保留配置值。
+适用于 Linux x86_64 VM。默认值为 `false`；省略参数保留配置值。
 runner 自动在私有匿名 RAM 上启动实验性 userfaultfd pager，使用有界
 实例本地 `LocalColdRamStore`。它不需要 FUSE 或池，也不是
 `--vm-ram-compression`。
@@ -1043,7 +1050,7 @@ guest 在短暂捕获/复核窗口之间持续运行，无需应用参与；这�
 
 ### VM RAM 去重建议 {#vm-ram-dedup}
 
-`--vm-ram-dedup` 设置 `[vm].ram_dedup = true` 并选择 VM executor。默认值为 `false`；省略该参数会保留配置值。这是对跨工作负载内容共享风险的显式启用，不承诺节省。它不能与 `--vm-memory-pool` / `vm.memory_pool`、`--vm-ram-compression` / `vm.ram_compression`、`--vm-cold-ram-compression` / `vm.cold_ram_compression` 或 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 组合。
+`--vm-ram-dedup` 为已选择的 VM 设置 `[vm].ram_dedup = true`。默认值为 `false`；省略该参数会保留配置值。这是对跨工作负载内容共享风险的显式启用，不承诺节省。它不能与 `--vm-memory-pool` / `vm.memory_pool`、`--vm-ram-compression` / `vm.ram_compression`、`--vm-cold-ram-compression` / `vm.cold_ram_compression` 或 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 组合。
 
 Linux 新 VM 在启用去重且未指定 `vm.ram_backing` 时使用私有匿名 RAM，能够接受 KSM 建议；此路径不支持整 VM offload。显式指定的可写 RAM backing 仍使用共享映射，会跳过去重建议。
 
@@ -1070,7 +1077,7 @@ Rootfs、guest 工具、暂存及生命周期能力需要单独检查。
 
 ### VM rootfs 与 executor 边界 {#vm-rootfs}
 
-`--rootfs image=<IMAGE>` 选择该 executor，并直接拉取 OCI/Docker 镜像，不调用 Docker、
+选择 `--vm` 后，`--rootfs image=<IMAGE>` 直接拉取 OCI/Docker 镜像，不调用 Docker、
 Podman 或 Buildah。未提供显式 rootfs 或镜像时，Linux 上默认通过 virtiofs 和
 OverlayFS 使用宿主 `/`，保留宿主运行环境、PATH 和 HOME，不拉取镜像。
 macOS 上需要显式提供 Linux rootfs 或镜像。
@@ -1080,8 +1087,8 @@ manifest 和 layer digest 会被校验，host 架构选择 `linux/arm64` 或
 checkpoint/fork 后仍然有效，因此 `pvisor apply` 不能改写被其他 Run 共享的
 rootfs。
 
-在 Linux 上，`--rootfs host` 选择 host `/` 作为 VM rootfs lower，并在省略
-`--executor` 时选择 VM executor。`--rootfs <PATH>` 使用准备好的目录，
+在 Linux 上，`--vm --rootfs host` 选择 host `/` 作为 VM rootfs lower。
+`--rootfs <PATH>` 使用准备好的目录，
 `--rootfs image=<PATH>` 使用 OCI 镜像或镜像路径；三者互斥，host rootfs 在
 macOS 上被拒绝。这是统一 rootfs 语法；
 `--mount SOURCE[:TARGET]:stage` 为 guest 工作区组合额外底层，当前工作区是隐式底层；
@@ -1246,6 +1253,6 @@ VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像�
 完整协议、限制和 SSH 远程访问方式见 [共享镜像缓存协议](shared-image-cache.md)。
 
 
-通过 `pvisor daemon serve --sandbox --memory-pool` 启用 daemon 自有实验池；独立 `memory-pool --directory DIR` 组件使用 daemon 准备的私有配置。原生 `pvisor spawn --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
+通过 `pvisor daemon serve --sandbox --memory-pool` 启用 daemon 自有实验池；独立 `memory-pool --directory DIR` 组件使用 daemon 准备的私有配置。原生 `pvisor spawn --vm --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
 
 物理/legacy 池丢失会使依赖 VM 失败；Linux sealed 压缩客户端保留本地恢复，停止新发布，通过 daemon `--memory-pool-mode compressed` 选择。启用与预算见 [daemon 池](../guides/daemon/index.md#memory-pool)；历史 macOS 压缩池结果保留其[版本范围](../design/memory-optimization/proof-of-concept.md#v1-integration)。

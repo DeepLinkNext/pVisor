@@ -707,7 +707,7 @@ When the stage is inside the workspace, capture storage is placed outside guest 
 
 Suspended Sessions refuse apply/drop and workspace capture. `kill SESSION` withdraws continuation rights while retaining checkpoint history, allowing subsequent workspace decisions. Execution checkpoints share list/show/delete entries with workspace checkpoints; deletion checks the suspended head, branch references and storage leases. Branch references are retained conservatively; Session deletion/archiving has no release interface yet. GC collects unpublished transactions, tombstones and unreferenced RAM content in this Session's stores, never published checkpoints. It is not cross-Session store-wide collection and does not clean daemon sandbox state.
 
-Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --rootfs`. See [Session checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
+Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --vm --rootfs`. See [Session checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
 
 ## `--safe` parameter preset {#safe-参数预设}
 
@@ -1086,11 +1086,19 @@ lists; filesystem `--mount` and `--access` entries are appended to configured
 entries. The serialized `[overlayfs]` fields `stage`, `mount`, `access` and
 `max_size` map to `--stage`, `--mount`, `--access` and
 `--overlayfs-max-size`. The command after `--` replaces `run.command`.
-The size limit is checked after execution, so it does not bound peak space used
-while the Agent is running.
+Before publishing success, the runtime sums the logical sizes of regular files
+in the final changeset, once per path. This excludes Session logs and metadata
+and does not bound peak disk use. Exceeding the limit fails the Session and
+returns a nonzero CLI status without discarding changes or replacing the
+child's exit code. Workspace fork refuses a stage with this limit.
 
-`--container-image IMAGE` selects the native OCI container executor
-automatically; `--executor container` makes the choice explicit. pVisor
+`spawn` uses `--executor` (`--vm` is short for `--executor vm`), then
+`run.executor`, otherwise `host`. Executor-specific flags never switch backends.
+`--rootfs` requires VM or container; `--cpu` and `--image-store` require VM.
+Session proxy and Gateway admin addresses default to `127.0.0.1:0`. Port `0`
+lets the OS choose; a fixed port is used as supplied or binding fails.
+
+Select `--executor container` to use `--container-image IMAGE`. pVisor
 prepares an OCI bundle whose `process.args` runs the workload directly.
 The host Session owns the result and provides the OverlayFS workspace and
 Gateway configuration without running pVisor inside the container.
@@ -1100,7 +1108,7 @@ defaults to `runc`; `--container-runtime` can select `crun`. User mounts are
 repeatable TOML inline tables, for example:
 
 ```bash
-pvisor spawn \
+pvisor spawn --executor container \
   --container-image example/codex-agent:latest \
   --container-platform linux/amd64 \
   --container-network none \
@@ -1163,10 +1171,8 @@ without clearing other settings:
 pvisor spawn --config run.toml --executor vm --vm-ram-dedup=false -- /bin/sleep 600
 ```
 
-A true boolean or one of these explicit path options selects VM execution when
-`--executor` is omitted; `=false` alone does not select VM. An explicit executor
-is not silently replaced. Non-VM execution does not support live VM controls;
-a configured control socket with an explicit host/container executor is rejected.
+VM options, including explicit `=false`, require `--vm`, `--executor vm` or
+`run.executor = "vm"`. A configured VM control socket is rejected on other executors.
 Path options replace only their matching field and leave omitted paths intact.
 
 The local cold pager combines reclaim and instance-local compression in one
@@ -1213,8 +1219,8 @@ discovery files. For the debug override's cancellation behavior, see
 
 ### VM local live cold compression {#vm-cold-ram-compression}
 
-`--vm-cold-ram-compression` sets `[vm].cold_ram_compression = true` and selects
-VM execution on Linux x86_64. The default is `false`; omitting the flag preserves
+`--vm-cold-ram-compression` sets `[vm].cold_ram_compression = true` for a
+Linux x86_64 VM. The default is `false`; omitting the flag preserves
 a configured value. The runner automatically starts an experimental userfaultfd
 pager over private anonymous RAM with bounded instance-local `LocalColdRamStore`.
 It needs neither FUSE nor a pool and is not `--vm-ram-compression`.
@@ -1233,7 +1239,7 @@ pause or a true read-access heat detector. No production-density gain is promise
 
 ### VM RAM dedup advice {#vm-ram-dedup}
 
-`--vm-ram-dedup` sets `[vm].ram_dedup = true` and selects the VM executor. The default is `false`; omitting the flag preserves a configured value. This is an explicit opt-in to cross-workload content-sharing risks, not a promise of savings. It cannot be combined with `--vm-memory-pool` / `vm.memory_pool`, `--vm-ram-compression` / `vm.ram_compression`, `--vm-cold-ram-compression` / `vm.cold_ram_compression`, or `PVISOR_EXPERIMENTAL_MEMORY_POOL`.
+`--vm-ram-dedup` sets `[vm].ram_dedup = true` for the selected VM. The default is `false`; omitting the flag preserves a configured value. This is an explicit opt-in to cross-workload content-sharing risks, not a promise of savings. It cannot be combined with `--vm-memory-pool` / `vm.memory_pool`, `--vm-ram-compression` / `vm.ram_compression`, `--vm-cold-ram-compression` / `vm.cold_ram_compression`, or `PVISOR_EXPERIMENTAL_MEMORY_POOL`.
 
 On Linux, a fresh VM with dedup enabled and no explicit `vm.ram_backing` uses private anonymous RAM eligible for KSM. This path does not support whole-VM offload. Explicit writable RAM backing keeps shared mappings and skips dedup advice.
 
@@ -1260,7 +1266,7 @@ authorization is defined in the [plugin policy](../guides/agents/plugins.md#exec
 
 ### VM rootfs and executor boundaries {#vm-rootfs}
 
-`--rootfs image=IMAGE` selects this executor and pulls an
+With `--vm`, `--rootfs image=IMAGE` pulls an
 OCI/Docker image directly, without invoking Docker, Podman or Buildah. When no
 explicit rootfs or image is supplied, Linux uses the host `/` through virtiofs
 and OverlayFS by default, preserving the host runtime, PATH and HOME without
@@ -1272,8 +1278,8 @@ directory. OCI cache targets are marked immutable, and this protection survives
 logical checkpoint/fork, so `pvisor apply` cannot mutate a rootfs shared by
 other Runs.
 
-On Linux, `--rootfs host` selects the host `/` as the VM rootfs lower and
-selects the VM executor when `--executor` is omitted. `--rootfs <PATH>` uses a
+On Linux, `--vm --rootfs host` selects the host `/` as the VM rootfs lower.
+`--rootfs <PATH>` uses a
 prepared directory and `--rootfs image=<PATH>` uses an OCI image or image path;
 the three are mutually exclusive, and host rootfs is rejected on macOS. This is
 the unified rootfs syntax; `--mount SOURCE[:TARGET]:stage` composes extra lower
@@ -1478,6 +1484,6 @@ and the native container executor keep their current behavior. See the
 limits and SSH remote access.
 
 
-Enable the daemon-owned experimental pool with `pvisor daemon serve --sandbox --memory-pool`; its detached `memory-pool --directory DIR` component uses daemon-provisioned private configuration. Native `pvisor spawn --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
+Enable the daemon-owned experimental pool with `pvisor daemon serve --sandbox --memory-pool`; its detached `memory-pool --directory DIR` component uses daemon-provisioned private configuration. Native `pvisor spawn --vm --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
 
 Physical/legacy pool loss fails dependent VMs; Linux sealed-compressed clients retain local recovery and stop new publication. Select it with daemon `--memory-pool-mode compressed`. See [daemon pool activation and budgets](../guides/daemon/index.md#memory-pool); historical macOS compressed-pool results retain their [version scope](../design/memory-optimization/proof-of-concept.md#v1-integration).

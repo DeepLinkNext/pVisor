@@ -493,7 +493,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Semantics**: Container executes /bin/true, succeeds and records isolation type container.
 
-**Rationale**: --container-image selects both container executor and image source.
+**Rationale**: `--executor container` selects native OCI execution; `--container-image` supplies the image.
 
 **Violation example**: Minimal container exits nonzero or records a different executor.
 

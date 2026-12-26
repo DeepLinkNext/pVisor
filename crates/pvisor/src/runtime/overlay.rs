@@ -242,6 +242,7 @@ pub fn hint_from_record(record: &OverlayRecord, lower_dirs: Vec<PathBuf>) -> Ove
         lower_dirs,
         lower_mutability: Vec::new(),
         stage_dir: Some(record.stage_dir.clone()),
+        stage_size_bytes: None,
         upper_dir: Some(record.upper.upper_dir.clone()),
         work_dir: Some(record.upper.work_dir.clone()),
         merged_dir: Some(record.merged_dir.clone()),

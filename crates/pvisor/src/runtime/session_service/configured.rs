@@ -14,7 +14,6 @@ use pvisor_core::{
     RunProfile, RunSpec, StdioMode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -114,22 +113,9 @@ impl SessionService {
         };
         project_environment(process, config, &launch)?;
         spec.metadata.insert(
-            "pvisor.environment".into(),
-            json!({
-                "inherits_host": process.inherit_env,
-                "projected_keys": process.env.keys().collect::<Vec<_>>(),
-            }),
-        );
-        spec.metadata.insert(
             "pvisor.workspace".into(),
             launch.workspace.display().to_string().into(),
         );
-        let overlay = config.overlayfs.as_ref();
-        spec.metadata.insert("pvisor.stage".into(), json!({
-            "scope": "whole-rootfs",
-            "path": overlay.and_then(|fs| fs.stage.as_ref()).map(|path| path.display().to_string()),
-            "size_limit_bytes": overlay.and_then(|fs| fs.stage_size_bytes),
-        }));
         spec.metadata.insert(
             "pvisor.filesystem.mode".into(),
             serde_json::to_value(config.filesystem)?,

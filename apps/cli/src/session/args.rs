@@ -255,7 +255,7 @@ pub(super) struct RunOverrides {
     /// Maximum memory for the Agent execution (for example `256MiB` or `4GB`).
     #[arg(long, visible_alias = "mem", value_name = "SIZE")]
     pub(super) memory: Option<ByteSize>,
-    /// CPU count allocated to the executor.
+    /// VM vCPU count; requires --vm or --executor vm.
     #[arg(long, value_name = "COUNT")]
     pub(super) cpu: Option<u16>,
     /// Project one host environment variable by name; repeat as needed.
@@ -279,13 +279,13 @@ pub(super) struct RunOverrides {
     pub(super) max_file_size: Option<ByteSize>,
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerOverrides {
     /// Native OCI runtime executable (defaults to `runc`).
     #[arg(long, value_name = "PATH")]
     pub(super) container_runtime: Option<PathBuf>,
-    /// OCI image containing the Agent command. Supplying this selects the container executor.
+    /// OCI image containing the Agent command; requires the container executor.
     #[arg(long, value_name = "IMAGE")]
     pub(super) container_image: Option<String>,
     /// Existing OCI rootfs directory (otherwise container image is prepared).
@@ -315,7 +315,7 @@ pub(super) struct ContainerOverrides {
     pub(super) container_mount: Vec<ContainerMountArg>,
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VmOverrides {
     /// Host-only VM control socket; requires an existing private (0700) parent and a new path.
@@ -350,7 +350,7 @@ pub(super) struct VmOverrides {
     /// Shorthand for `--executor vm`.
     #[arg(long)]
     pub(super) vm: bool,
-    /// VM rootfs source: host (Linux default), <PATH>, or image=<PATH>.
+    /// Rootfs for the selected VM or container: host (Linux), <PATH>, or image=<IMAGE>.
     #[arg(long)]
     pub(super) rootfs: Option<String>,
     /// Private SnapshotStore containing a durably prepared rootfs.
@@ -367,7 +367,7 @@ pub(super) struct VmOverrides {
     pub(super) vm_library_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ContainerMountArg(pub(super) ContainerMount);
 
 impl FromStr for ContainerMountArg {
@@ -514,8 +514,7 @@ pub(super) struct OverlayFsOverrides {
     /// Explicitly remove default/config file rules before adding --access rules.
     #[arg(long)]
     pub(super) clear_access: bool,
-    /// Aggregate byte budget for the staged filesystem; the Session fails once the
-    /// stage exceeds it.
+    /// Fail completion if staged regular files exceed SIZE in total. Not a live disk quota.
     #[arg(long = "overlayfs-max-size", value_name = "SIZE")]
     pub(super) max_size: Option<ByteSize>,
 }
@@ -532,7 +531,7 @@ pub(super) struct OverlayNetOverrides {
         default_missing_value = "proxy"
     )]
     pub(super) overlaynet: Option<OverlayNetMode>,
-    /// Explicit proxy listen address; supplying it enables OverlayNet.
+    /// Proxy listen address (default 127.0.0.1:0; port 0 lets the OS choose). Enables OverlayNet.
     #[arg(long, value_name = "ADDR")]
     pub(super) overlaynet_listen: Option<String>,
     #[arg(long, value_parser = super::values::overlay_net_policy(), hide = true)]
@@ -703,7 +702,7 @@ pub(super) struct GatewayOverrides {
     /// Enable the in-process Gateway for LLM traffic capture, or disable it.
     #[arg(long, value_parser = super::values::gateway_mode())]
     pub(super) gateway_mode: Option<GatewayMode>,
-    /// Gateway admin API listen address.
+    /// Gateway admin API listen address (default 127.0.0.1:0; port 0 lets the OS choose).
     #[arg(long, value_name = "ADDR")]
     pub(super) gateway_admin_listen: Option<String>,
     /// Gateway capture detail level.

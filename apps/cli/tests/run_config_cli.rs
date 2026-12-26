@@ -638,7 +638,7 @@ fn container_executor_rejects_runtime_success_without_init() {
     std::fs::write(&runtime, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--container-runtime"])
+        .args(["spawn", "--executor", "container", "--container-runtime"])
         .arg(runtime)
         .arg("--container-rootfs")
         .arg(&workspace)
@@ -722,6 +722,8 @@ int main(void) {
         .args([
             "spawn",
             "--no-agent-defaults",
+            "--executor",
+            "container",
             "--container-runtime",
             "runc",
             "--container-rootfs",
@@ -780,7 +782,14 @@ fn container_executor_deadline_stops_the_runtime_client() {
 
     let started = std::time::Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--timeout", "20ms", "--container-runtime"])
+        .args([
+            "spawn",
+            "--executor",
+            "container",
+            "--timeout",
+            "20ms",
+            "--container-runtime",
+        ])
         .arg(&runtime)
         .arg("--container-rootfs")
         .arg(&workspace)
@@ -826,7 +835,14 @@ fn container_executor_watchdog_stops_an_unresponsive_runtime() {
     let runtime_pid = temporary.path().join("runtime.pid");
     let started = std::time::Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--timeout", "250ms", "--container-runtime"])
+        .args([
+            "spawn",
+            "--executor",
+            "container",
+            "--timeout",
+            "250ms",
+            "--container-runtime",
+        ])
         .arg(&runtime)
         .arg("--container-rootfs")
         .arg(&workspace)

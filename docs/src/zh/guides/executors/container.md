@@ -8,7 +8,7 @@ pvisor spawn --executor container \
   --stage ../stage-container -- /bin/sh
 ```
 
-`--container-image IMAGE` 会自动选择 container 执行器；`--executor container` 让选择显式。`--container-rootfs PATH` 可以直接使用已有 rootfs，否则 pVisor 用自带的 OCI image store 准备镜像。
+用 `--executor container` 或 TOML 的 `run.executor = "container"` 选择执行器。用 `--container-rootfs PATH` 直接使用已有 rootfs，或用 `--container-image IMAGE` 通过自带的 OCI image store 准备镜像。
 
 `--container-platform linux/amd64` 或 `linux/arm64` 是可选的原生架构断言，不是跨架构执行或下载选择器。与宿主匹配的断言会被接受；不匹配时在启动前拒绝，即使设置了 `--container-rootfs`。host 和 VM 配置会拒绝此选项，不会静默忽略。TOML 使用 `container.platform = "linux-amd64"` 或 `"linux-arm64"`。
 
@@ -19,7 +19,7 @@ pvisor spawn --executor container \
 pVisor 在宿主准备工作区和代理，并把任务参数写入 OCI bundle。OCI 运行时直接启动任务。超时、输出、结果和可供审查的暂存改动都由同一个宿主 Session 管理。
 
 ```bash
-pvisor spawn \
+pvisor spawn --executor container \
   --container-image example/codex-agent:latest \
   --container-platform linux/amd64 \
   --container-network none \

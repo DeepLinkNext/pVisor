@@ -491,7 +491,8 @@ pub struct OverlayFsSettings {
     pub compose: Vec<PathBuf>,
     /// Durable writable stage root. Defaults to the generated per-Run storage directory.
     pub stage: Option<PathBuf>,
-    /// Aggregate byte budget for the whole staged filesystem.
+    /// Completion limit on the total logical size of staged regular-file paths.
+    /// This is not a runtime disk quota. Session metadata and logs are excluded.
     #[serde(rename = "max_size")]
     pub stage_size_bytes: Option<u64>,
     #[serde(skip)]
@@ -573,7 +574,7 @@ impl Default for OverlayNetSettings {
     fn default() -> Self {
         Self {
             mode: OverlayNetMode::Auto,
-            listen: "127.0.0.1:19081".into(),
+            listen: "127.0.0.1:0".into(),
             policy: OverlayNetPolicy::Public,
             allow: Vec::new(),
             rules: Vec::new(),
@@ -708,7 +709,7 @@ impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             mode: GatewayMode::Off,
-            admin_listen: "127.0.0.1:9876".into(),
+            admin_listen: "127.0.0.1:0".into(),
             level: CaptureLevel::Dialogue,
             session_header: "x-pvisor-session-id".into(),
             debug: false,
@@ -987,10 +988,19 @@ impl PVisorConfig {
     pub fn from_run_config(
         config: &RunConfig,
         storage: &Path,
-        overlay: OverlayHint,
+        mut overlay: OverlayHint,
     ) -> anyhow::Result<Self> {
         use pvisor_core::network::{NetworkConfig, NetworkMode};
 
+        if let Some(limit) = config.overlayfs.as_ref().and_then(|fs| fs.stage_size_bytes) {
+            anyhow::ensure!(
+                overlay
+                    .stage_size_bytes
+                    .is_none_or(|current| current == limit),
+                "conflicting overlayfs.max_size and prepared stage limit"
+            );
+            overlay.stage_size_bytes = Some(limit);
+        }
         let settings = &config.overlaynet;
         let network = NetworkConfig {
             capability: None,

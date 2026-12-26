@@ -165,7 +165,19 @@ impl RunBundle {
         agentctl: AgentCtlSnapshot,
         safe_profile_requested: bool,
     ) -> anyhow::Result<Self> {
-        let filesystem = record
+        Self::capture_with_filesystem(
+            record,
+            result,
+            agentctl,
+            safe_profile_requested,
+            Self::filesystem_summary(record)?,
+        )
+    }
+
+    pub(super) fn filesystem_summary(
+        record: &RunRecord,
+    ) -> anyhow::Result<Option<FilesystemSummary>> {
+        record
             .overlay
             .as_ref()
             .map(|overlay| {
@@ -189,7 +201,16 @@ impl RunBundle {
                     changes: overlay_changes(overlay, &record.overlay_lowers)?,
                 })
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    pub(super) fn capture_with_filesystem(
+        record: &RunRecord,
+        result: &RunResult,
+        agentctl: AgentCtlSnapshot,
+        safe_profile_requested: bool,
+        filesystem: Option<FilesystemSummary>,
+    ) -> anyhow::Result<Self> {
         let filesystem_changes_staged = filesystem
             .as_ref()
             .is_some_and(|fs| fs.state == OverlayState::Staged);

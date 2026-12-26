@@ -7,7 +7,7 @@
 
 **语义**：pVisor 准备 OCI bundle、注入自身并执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
 
-**理由**：以 OCI 镜像启动最小容器运行。`--container-image` 同时选择容器 executor 和镜像来源。
+**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
 
 **违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
 
@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-030 --timeout 180 <<'CASE'
 > require_container
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --container-runtime "$CASE_CONTAINER_RUNTIME" --container-image "$CASE_CONTAINER_IMAGE" -- "$CASE_TRUE"
+> pvisor --executor container --container-runtime "$CASE_CONTAINER_RUNTIME" --container-image "$CASE_CONTAINER_IMAGE" -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > bundle_expect run.executor.kind container

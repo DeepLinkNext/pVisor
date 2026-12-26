@@ -67,7 +67,7 @@ pub(super) struct LaunchPolicy {
     required_sandbox: bool,
 }
 
-pub(super) fn prepare(resolved: &ResolvedRun) -> anyhow::Result<LaunchPolicy> {
+pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Result<LaunchPolicy> {
     let spec = &resolved.spec;
     let RunInvocation::Process(process) = &spec.invocation;
     let filesystem = spec
@@ -109,12 +109,7 @@ pub(super) fn prepare(resolved: &ResolvedRun) -> anyhow::Result<LaunchPolicy> {
         || !matches!(process.stdout, StdioMode::Inherit | StdioMode::Capture)
     {
         Some("workspace launch policy cannot reconstruct process stdio".into())
-    } else if spec
-        .metadata
-        .get("pvisor.stage")
-        .and_then(|v| v.get("size_limit_bytes"))
-        .is_some_and(|v| !v.is_null())
-    {
+    } else if resolved.preparation.stage_size_bytes.is_some() {
         Some("workspace launch policy cannot attest an aggregate stage size budget".into())
     } else {
         None
@@ -135,7 +130,7 @@ pub(super) fn prepare(resolved: &ResolvedRun) -> anyhow::Result<LaunchPolicy> {
         policies: spec.policies.clone(),
         inherit_env: process.inherit_env,
         // Names only: never retain environment values, command, arbitrary metadata or config routes.
-        pass_env: resolved.preparation.environment.projected_keys.clone(),
+        pass_env: pass_env.to_vec(),
         stdio: if process.stdout == StdioMode::Capture {
             RunStdio::Capture
         } else {
@@ -173,7 +168,7 @@ impl LaunchPolicy {
 
 #[cfg(test)]
 fn persist(record: &RunRecord, resolved: &ResolvedRun) -> anyhow::Result<()> {
-    prepare(resolved)?.persist(record)
+    prepare(resolved, &[])?.persist(record)
 }
 
 pub fn workspace_config(record: &RunRecord) -> anyhow::Result<(RunConfig, bool)> {
@@ -254,9 +249,6 @@ impl LaunchPolicy {
         config.run.stdio = self.stdio;
         config.run.filesystem = self.grants;
         config.gateway.mode = GatewayMode::Off;
-        // Listeners are execution-local addresses, not policy. Do not reuse parent ports.
-        config.gateway.admin_listen = "127.0.0.1:0".into();
-        config.overlaynet.listen = "127.0.0.1:0".into();
         config.overlaynet.mode = if record.overlaynet_listen.is_some() {
             OverlayNetMode::Proxy
         } else {
@@ -399,7 +391,19 @@ mod tests {
             limits: vec![limit.clone()],
             ..Default::default()
         };
-        let record = save(root.path(), spec.clone(), network.clone());
+        let visor = PVisor::builder()
+            .network(NetworkDriverConfig::new(
+                OverlayNetMode::Proxy,
+                network.clone(),
+            ))
+            .build();
+        let resolved = visor.resolve_run(spec.clone()).unwrap();
+        let mut record = record(root.path());
+        record.overlaynet_listen = Some("127.0.0.1:1234".into());
+        prepare(&resolved, &["TOKEN".into()])
+            .unwrap()
+            .persist(&record)
+            .unwrap();
         let (child, safe) = workspace_config(&record).unwrap();
         assert!(!safe);
         assert_eq!(child.run.timeout_ms, spec.runtime.timeout_ms);
@@ -508,6 +512,27 @@ mod tests {
         }
         std::fs::write(path, b"{broken").unwrap();
         assert!(workspace_config(&record).is_err());
+    }
+
+    #[test]
+    fn workspace_launch_policy_refuses_a_typed_completion_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let visor = PVisor::builder()
+            .overlay(crate::OverlayHint {
+                stage_dir: Some(root.path().join("stage")),
+                stage_size_bytes: Some(0),
+                ..Default::default()
+            })
+            .build();
+        let resolved = visor.resolve_run(spec()).unwrap();
+        let record = record(root.path());
+        persist(&record, &resolved).unwrap();
+        assert!(
+            workspace_config(&record)
+                .unwrap_err()
+                .to_string()
+                .contains("stage size budget")
+        );
     }
 
     #[test]
@@ -876,7 +901,6 @@ mod tests {
         let mut requested = spec();
         requested.runtime.timeout_ms = Some(1234);
         let mut unrelated = RunConfig::default();
-        unrelated.run.executor = crate::RunExecutorKind::Vm;
         unrelated.run.timeout_ms = Some(9999);
         unrelated.gateway.routes = vec![];
         let run = super::super::SessionService::start_managed(&visor, requested, unrelated)

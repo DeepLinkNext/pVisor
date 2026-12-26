@@ -142,6 +142,15 @@ pvisor review last
 pvisor apply last --path src
 ```
 
+`spawn` selects the executor once: `--executor` (`--vm` means `--executor vm`),
+then `run.executor`, otherwise Host. Executor-specific flags never select a
+backend. Use `--rootfs` only with VM or native OCI. Session proxy and Gateway
+admin listeners default to `127.0.0.1:0`; fixed ports are used as supplied.
+
+`--overlayfs-max-size` checks the sum of regular-file sizes in the final
+changeset, not peak disk usage. An over-limit successful command produces a
+failed Session and a nonzero CLI status; its staged changes remain reviewable.
+
 `spawn --result-file FILE` atomically publishes the finalized Core `RunResult`
 as plain JSON, including failed workloads and nonzero exit codes. Relative paths
 use the launch directory; missing parent directories are created, and the result
@@ -328,7 +337,7 @@ for a staged workspace. `@host` and Host staging requests fail before execution.
 
 On Linux x86_64 with KVM, put `@root` in the image position to run host-installed
 tools without pulling an image. This creates a foreground Session in a VM with
-host `/` as a live, read-only lower. Unlike `spawn --rootfs host`, it retains
+host `/` as a live, read-only lower. Unlike `spawn --vm --rootfs host`, it retains
 **whole-rootfs changes** after exit, not just workspace edits. Concurrent host
 changes remain visible.
 
@@ -556,7 +565,7 @@ Opt in to the shared daemon memory pool on Apple Silicon macOS or Linux:
 # Optional: start explicitly; auto also starts it when absent.
 pvisor daemon start --memory-pool
 pvisor run -d -M --name redis redis:7
-pvisor spawn -M --rootfs image=alpine:3.20 -- /bin/echo hello
+pvisor spawn --vm -M --rootfs image=alpine:3.20 -- /bin/echo hello
 pvisor daemon status
 pvisor daemon stop # Stops only the manager; retains the pool and live VMs.
 
@@ -566,7 +575,7 @@ pvisor daemon serve --memory-pool --state /tmp/pvisor-pool
 pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis redis:7
 ```
 
-`-M` is shorthand for `run --memory-pool auto` or `spawn --vm-memory-pool auto`.
+`-M` is shorthand for `run --memory-pool auto` or `spawn --vm --vm-memory-pool auto` on a VM.
 It takes no argument, so `pvisor run -M alpine` keeps `alpine` as the image.
 It conflicts with an explicit pool option. The long forms remain supported.
 `auto` discovers a same-user daemon independent of the current directory, or

@@ -118,11 +118,6 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
             None
         }
     };
-    // Inherited policy omits execution-local endpoints. Follow the same
-    // default listener selection as a fresh execution.
-    if config.overlaynet.mode == pvisor::OverlayNetMode::Proxy {
-        config.overlaynet.listen = pvisor::OverlayNetSettings::default().listen;
-    }
     let parent_isolation = source
         .executor
         .as_ref()
