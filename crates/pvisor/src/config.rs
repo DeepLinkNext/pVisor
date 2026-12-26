@@ -686,6 +686,16 @@ pub struct GatewaySettings {
     pub routes: Vec<ModelRoute>,
 }
 
+impl GatewaySettings {
+    /// Return the selected profile's routes, or the explicit routes when no profile is set.
+    /// The caller must validate profile and command compatibility before launch.
+    pub fn resolved_routes(&self) -> Vec<ModelRoute> {
+        self.profile
+            .map(GatewayProfile::routes)
+            .unwrap_or_else(|| self.routes.clone())
+    }
+}
+
 impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
@@ -964,6 +974,68 @@ pub struct PVisorConfig {
 }
 
 impl PVisorConfig {
+    /// Assemble drivers from resolved settings and the caller's prepared overlay.
+    ///
+    /// Gateway capture uses the same network policy as OverlayNet and writes under
+    /// `storage`. Invalid proxy settings or unavailable capture support return an
+    /// error before any driver starts. This does not open storage, bind sockets,
+    /// select an executor or start a Session.
+    pub fn from_run_config(
+        config: &RunConfig,
+        storage: &Path,
+        overlay: OverlayHint,
+    ) -> anyhow::Result<Self> {
+        use pvisor_core::network::{NetworkConfig, NetworkMode};
+
+        let settings = &config.overlaynet;
+        let network = NetworkConfig {
+            capability: None,
+            mode: match settings.policy {
+                OverlayNetPolicy::Public => NetworkMode::Public,
+                OverlayNetPolicy::Deny => NetworkMode::NoNetwork,
+                OverlayNetPolicy::Allowlist => NetworkMode::Allowlist,
+            },
+            allowed_hosts: settings.allow.clone(),
+            rules: settings.rules.clone(),
+            deny_rules: settings.deny.clone(),
+            limits: settings.limits.clone(),
+        };
+        #[cfg(feature = "gateway")]
+        let gateway = if config.gateway.mode == GatewayMode::Capture {
+            let proxy = ProxyConfig {
+                listen: settings.listen.clone(),
+                admin_listen: config.gateway.admin_listen.clone(),
+                agent_id: config.run.agent.clone(),
+                session_header: config.gateway.session_header.clone(),
+                capture_level: config.gateway.level,
+                debug: config.gateway.debug,
+                network: network.clone(),
+                overlay: Default::default(),
+                models: config.gateway.resolved_routes(),
+            };
+            proxy.validate()?;
+            Some(GatewayDriverConfig::new(proxy).output_dir(storage))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gateway"))]
+        {
+            let _ = storage;
+            anyhow::ensure!(
+                config.gateway.mode != GatewayMode::Capture,
+                "Gateway capture requires a build with the gateway feature"
+            );
+        }
+        Ok(Self {
+            overlay,
+            network: NetworkDriverConfig::new(settings.mode, network)
+                .listen(&settings.listen)
+                .peer_network(settings.peers.clone()),
+            #[cfg(feature = "gateway")]
+            gateway,
+        })
+    }
+
     #[cfg(feature = "gateway")]
     pub fn with_gateway(mut self, gateway: GatewayDriverConfig) -> Self {
         self.gateway = Some(gateway);

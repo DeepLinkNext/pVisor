@@ -84,11 +84,10 @@ if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]
     if [[ "${args[$i]}" == --profile ]]; then profile=${args[$((i+1))]}; fi
   done
   if [[ "$profile" == dev ]]; then profile=debug; fi
-  names=(pvisor pvisor-replay pvisor-daemon)
+  names=(pvisor pvisor-replay)
   for arg in "$@"; do
     case "$arg" in
       --all) names+=(pvisor-guest containerd-shim-pvisor-v2) ;;
-      --daemon) names=(pvisor-daemon) ;;
       --shim|--shim-vm) names=(containerd-shim-pvisor-v2) ;;
     esac
   done
@@ -100,7 +99,7 @@ if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]
 fi
 if [[ "$name" == cargo && "$1" == nextest && "$2" == list ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_LIST:-0}" == 1 ]]; then exit 1; fi
-  jq -n --arg directory "${PVISOR_TASK_TEST_LOG%/*}/tests with spaces" '{"rust-suites": (["pvisor-vm", "pvisor", "pvisor-cli", "nativepvisor", "pvisor-daemon", "pvisor-core"] | map({key: ., value: {"package-name": ., "binary-path": ($directory + "/" + . + "\nfixture")}}) | from_entries)}'
+  jq -n --arg directory "${PVISOR_TASK_TEST_LOG%/*}/tests with spaces" '{"rust-suites": (["pvisor-vm", "pvisor", "pvisor-cli", "nativepvisor", "pvisor-core"] | map({key: ., value: {"package-name": ., "binary-path": ($directory + "/" + . + "\nfixture")}}) | from_entries)}'
 fi
 if [[ "$name" == cargo && "$1" == nextest && "$2" == run && "${PVISOR_TASK_TEST_BAD_NATIVE:-0}" == 1 ]]; then exit 1; fi
 if [[ "$name" == cargo && "$1" == run ]]; then
@@ -314,7 +313,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   mkdir -p "$CARGO_TARGET_DIR/release"
   printf retained > "$CARGO_TARGET_DIR/release/pvisor-memory-pool"
   run install-cli
-  installed_binaries=(pvisor pvisor-replay pvisor-daemon)
+  installed_binaries=(pvisor pvisor-replay)
   for binary in "${installed_binaries[@]}"; do test -x "$CARGO_INSTALL_ROOT/bin/$binary"; done
   test "$(find "$CARGO_INSTALL_ROOT/bin" -type f | wc -l)" -eq "${#installed_binaries[@]}"
   test ! -e "$CARGO_INSTALL_ROOT/bin/pvisor-memory-pool"

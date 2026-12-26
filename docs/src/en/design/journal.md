@@ -38,7 +38,7 @@ Figure annotations are in Chinese.
 └── events.trace.jsonl         One header line plus zero or more Record lines; writer mode 0600
 ```
 
-CLI `JournalRecording::open()` uses that filename when destination has no extension; otherwise destination itself is the file. Lock ownership resides on this FD, without a separate `.lock` or WAL. New parent directories use durable creation and directory-entry syncing, without guaranteeing private 0700 permissions for the entire path. Callers should select trusted directories.
+Fresh and restored CLI executions use the same Journal policy. An explicit local destination with an extension names the file; otherwise the CLI appends `events.trace.jsonl`. Without a destination, Gateway capture or OverlayNet proxy records under `.capture` in Session storage; other executions use an in-memory Journal. Lock ownership resides on the file descriptor, without a separate `.lock` or WAL. New parent directories use durable creation and directory-entry syncing, without guaranteeing private 0700 permissions for the entire path. Callers should select trusted directories.
 
 The file is UTF-8 JSON text without fixed binary pages, length prefixes or persisted hash footers. Indexes live in memory and are rebuilt by scanning. There is no sidecar index, segmentation or automatic GC. SHA-256 supports deduplication in the current handle rather than an on-disk tamper-evident chain.
 

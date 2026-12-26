@@ -77,7 +77,7 @@ Linux sandbox serving 通过 `--memory-pool` 显式启用物理页共享，默�
 
 Apple Silicon 可独立运行 daemon 池，再由 `pvisor run --memory-pool SOCKET` 或 Session 的 `--vm-memory-pool` 接入，不需要开启 Linux sandbox API。默认 `compressed` 使用 HVF 冷块池；显式 `physical-pages` 共享 16 KiB 宿主页并保留 COW，基于私有未链接文件而非 Linux memfd。临时文件系统必须支持映射与 hole punching；池的文件缓存和磁盘占用需要单独入账。macOS 没有 Linux sealed-local 的服务丢失恢复：这两种池模式都要求 owner 存活。
 
-物理共享已有 Apple Silicon 原生验收入口，见[共享内存验收记录](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/tests/MACOS_SHARED_MEMORY.md)。它不建立生产密度、扫描 CPU 或尾延迟结论。Snapshot、file backing、offload、KSM 与冷页模式有显式互斥约束；配置不自动热切换。
+物理共享已有 Apple Silicon 原生验收入口，见[共享内存验收记录](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/tests/MACOS_SHARED_MEMORY.md)。它不建立生产密度、扫描 CPU 或尾延迟结论。Snapshot、file backing、offload、KSM 与冷页模式有显式互斥约束；配置不自动热切换。
 
 新共享和offload证据按配置、样本和计费范围保留在[VM 内存基准](../../benchmarks/vm-memory/index.md)。Ready省内存不保证更低lifecycle peak，高写入会减少共享收益。[概念验证](proof-of-concept.md)保留历史机制和失败材料；完整状态合同见[环境快照](../environment-snapshot.md)。
 

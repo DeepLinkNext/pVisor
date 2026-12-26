@@ -27,9 +27,9 @@ The Cargo workspace has 13 crates organized by product responsibility. Its defau
 | Directory | Responsibility |
 | --- | --- |
 | `crates/pvisor/` | Embeddable runtime, Session/Execution orchestration, executors, durable Session service, image preparation and cache mechanisms |
-| `crates/pvisor-cli/` | Two application binaries, CLI commands, terminal adapters and replay companion dispatch |
+| `apps/cli/` | Two application binaries, CLI commands, terminal adapters and replay companion dispatch |
 | `crates/pvisor-vm/` | Native VM runtime, portable API, private VMM/platform implementations, embedded guest and kernel/firmware integration |
-| `crates/pvisor-daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
+| `apps/cli/src/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
 | `crates/pvisor-core/` | Operation, Placement, policies, external interactions and Event contracts |
 | `crates/pvisor-journal/` | Shared fact Journal storage and readers |
 | `crates/pvisor-gateway/` | Agent protocol forwarding/conversion, capture and projections |
@@ -37,15 +37,15 @@ The Cargo workspace has 13 crates organized by product responsibility. Its defau
 | `crates/pvisor-overlayfs/` | FUSE adaptation and mounts |
 | `crates/pvisor-overlaynet/` | Egress policy, HTTP proxy and VM virtio-net path |
 | `crates/pvisor-guest/` | Linux PID 1, shared launch contracts and native process/file control engine |
-| `crates/pvisor-shim/` | containerd Runtime v2 shim; optional VM execution |
+| `apps/shim/` | containerd Runtime v2 shim; optional VM execution |
 | `crates/pvisor-replay/` | Replay planning, native agent adapters and continuation protocol bridges |
 | `pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
-| `crates/*/tests/` | Rust integration tests; unit tests stay with their modules |
+| `apps/*/tests/`, `crates/*/tests/` | Rust integration tests; unit tests stay with their modules |
 | `tests/unit/`, `tests/regression/`, `tests/hardware/` | Python unit, real-process regression and explicit hardware tests; shared drivers/resources stay in `tests/` |
 | `examples/`, `benchmark/` | Executable product scenarios and performance measurements |
 | `scripts/ci/` | CI checks and smoke-test entry points |
 | `docs/src/zh/`, `docs/src/en/` | Documentation source; `docs/site/` is generated |
-| `vendor/` | Patched third-party dependencies; product orchestration belongs in `crates/` |
+| `vendor/` | Patched third-party dependencies; product orchestration belongs in `apps/` and `crates/` |
 
 Direct normal workspace dependencies (including target-specific edges; names below omit the `pvisor-` prefix):
 
@@ -73,15 +73,16 @@ core, guest ──> no other workspace crates
 
 | Implementation entry | Ownership |
 | --- | --- |
-| `pvisor-cli/src/cli/mod.rs` | Build parsing/dispatch for the selected command; root help describes command groups |
-| `pvisor-cli/src/cli/host*.rs`, `run/` | Frontend/owner startup, terminal, signals and Session command adaptation |
+| `apps/cli/src/cli.rs`, `windows.rs` | Root command parsing, help and dispatch |
+| `apps/cli/src/session/`, `docker/` | Session and Docker command adapters |
+| `apps/cli/src/host/`, `terminal/` | Frontend/owner startup, signals, terminal handling and output |
 | `pvisor/src/runtime/session_service/` | Durable Session lifecycle, workspace, forks, capture, views and policy |
 | `pvisor/src/runtime/execution_service.rs` | In-process live Execution status/pause/resume/termination shared by Sessions and daemon |
 | `pvisor/src/session*`, `runtime/execution/mod.rs` | Per-Execution driver preparation, execution and finalization |
 | `pvisor/src/runtime/completion.rs` | Commit and validate completion binding Bundle bytes to terminal results |
 | `pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
-| `pvisor-daemon/src/daemon/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
-| `pvisor-daemon/src/native/`, `prepared_image.rs` | OpenSandbox/E2B guest protocol adaptation and template publication |
+| `apps/cli/src/daemon/sandbox/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
+| `apps/cli/src/daemon/native/`, `prepared_image.rs` | OpenSandbox/E2B guest protocol adaptation and template publication |
 | `pvisor-replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
 
 The CLI owns arguments/display; the runtime owns execution and durable Sessions. VM, filesystem and network implementations stay in their owning crates. Core defines shared policies and wire DTOs. Sessions and daemon reuse in-process control while retaining their own authentication, admission, storage and confirmed cleanup.
@@ -130,7 +131,7 @@ Run `mise run check-application-boundaries` to check the default runtime and app
 
 `mise run test`/`mise run test-rust` accept Cargo package names and aliases `pvisor`, `cli` (`pvisor-cli`), `core`, `control`/`agentctl` (Core compatibility aliases), `capture` (Gateway) and `shim` (`pvisor-shim`). With package arguments, `mise run test` runs only those Rust tests. CI shards use `mise run test-rust` without additionally running Python tests.
 
-Runtime-only Rust tests remain in `crates/pvisor/tests/`. Executable/frontend integration test files, including mixed runtime/command tests, live in `crates/pvisor-cli/tests/`; mixed files retain their runtime-only cases in `pvisor`. Native VM and environment-dependent tests keep their existing prerequisites and skip/ignore gates; compile checks do not validate real guests.
+Runtime-only Rust tests remain in `crates/pvisor/tests/`. Executable/frontend integration test files, including mixed runtime/command tests, live in `apps/cli/tests/`; mixed files retain their runtime-only cases in `pvisor`. Native VM and environment-dependent tests keep their existing prerequisites and skip/ignore gates; compile checks do not validate real guests.
 
 Default `test-py` discovery includes `tests/unit/` and `tests/regression/`; CI runs those disjoint subsets separately. Benchmark tooling uses `test-benchmark-tools`, not a second discovery path in `test-py`. Rust tests in `pvisor-core` verify shared Operation/Overlay contracts. Benchmark tests requiring `/proc` and Linux rootfs tools run only on Linux.
 

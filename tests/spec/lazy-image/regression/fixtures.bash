@@ -8,12 +8,7 @@ while IFS= read -r key; do
 done < <(compgen -e)
 export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 export PVISOR_DAEMON_HOME="$CASE_ROOT/daemon"
-LAZY_DAEMON_BIN="$(dirname "$SUBJECT_BIN")/pvisor-daemon"
 cp "${BASH_SOURCE[0]}" "$CASE_ROOT/lazy-fixtures.bash"
-
-lazy_require_daemon() {
-  test -x "$LAZY_DAEMON_BIN" || { echo 'missing sibling pvisor-daemon' >&2; exit 77; }
-}
 
 lazy_require_cache_client() {
   test -x "${PVISOR_CASE_CACHE_PROBE:-}" || { echo 'missing Rust cache client fixture' >&2; exit 77; }
@@ -49,7 +44,7 @@ lazy_start_registry() {
     esac
   fi
   LAZY_PLATFORM="linux/$architecture"
-  cp "$PVISOR_PROJECT_ROOT/crates/pvisor-cli/tests/common/registry.py" "$CASE_ROOT/registry.py"
+  cp "$PVISOR_PROJECT_ROOT/apps/cli/tests/common/registry.py" "$CASE_ROOT/registry.py"
   python3 "$CASE_ROOT/registry.py" "$CASE_ROOT/registry" "$architecture" \
     > "$CASE_ROOT/registry-ready.json" 2> "$CASE_ROOT/registry.stderr" &
   LAZY_REGISTRY_PID=$!

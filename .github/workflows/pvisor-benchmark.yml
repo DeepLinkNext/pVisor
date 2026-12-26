@@ -20,10 +20,23 @@ jobs:
     name: Repository cleanliness
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      benchmark: ${{ steps.scope.outputs.benchmark }}
+      core: ${{ steps.scope.outputs.core }}
+      runtime: ${{ steps.scope.outputs.runtime }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Select checks / base ${{ github.event.pull_request.base.sha || github.sha }}
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/ci_scope.py
       - name: Check committed whitespace
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -38,6 +51,8 @@ jobs:
 
   build:
     name: Build benchmark / ${{ matrix.cohort }}
+    needs: repository-checks
+    if: needs.repository-checks.outputs.benchmark == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -144,7 +159,9 @@ jobs:
           (
             cd "$build/release"
             shopt -s nullglob
-            tar -chzf "$artifact/runtime.tgz" pvisor pvisor-replay pvisor-daemon libkrunfw*
+            binaries=(pvisor pvisor-replay)
+            if [[ "$COHORT" == main && -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
+            tar -chzf "$artifact/runtime.tgz" "${binaries[@]}" libkrunfw*
           )
           (cd "$artifact" && sha256sum runtime.tgz > runtime.sha256)
       - name: Report sccache statistics
@@ -299,7 +316,7 @@ jobs:
     name: VM ${{ matrix.kind }} regression gate
     needs: build
     # A failed prerequisite must not turn a required job into a skipped success.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -353,7 +370,7 @@ jobs:
           set -euo pipefail
           for cohort in main candidate; do
             src="$RUNNER_TEMP/builds/benchmark-build-$cohort"
-            (cd "$src" && sha256sum -c runtime.sha256 && tar -xzf runtime.tgz -C vm pvisor-daemon)
+            (cd "$src" && sha256sum -c runtime.sha256 && tar -xzf runtime.tgz -C vm --wildcards 'pvisor*')
             # Warm runners re-exec this daemon and need an unprivileged user namespace.
             preflight="$(command -v unshare)"
             if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
@@ -361,14 +378,14 @@ jobs:
               preflight="$src/vm/namespace-check"
               sudo apparmor_parser -r <<PROFILE
           abi <abi/4.0>,
-          profile pvisor-benchmark-$cohort "$src/vm/{pvisor-daemon,namespace-check}" flags=(unconfined) {
+          profile pvisor-benchmark-$cohort "$src/vm/{pvisor,pvisor-daemon,namespace-check}" flags=(unconfined) {
             userns,
           }
           PROFILE
             fi
             "$preflight" --user --map-root-user --mount --net /bin/true
           done
-          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor-daemon" prepare-image \
+          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor" daemon prepare-image \
             --name ubuntu --images-dir "$RUNNER_TEMP/images" \
             --image mirror.gcr.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
           mise exec -- cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml --bin pvisor-benchmarks
@@ -393,12 +410,14 @@ jobs:
               mise run benchmark -- "${args[@]}"
             else
               cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')"
+              daemon="$src/vm/pvisor"
+              if [[ "$cohort" == main && -x "$src/vm/pvisor-daemon" ]]; then daemon="$src/vm/pvisor-daemon"; fi
               sudo systemd-run --wait --pipe --collect --unit="pvisor-warm-$cohort-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
                 -p User="$(id -un)" -p Group="$(id -gn)" -p Delegate=yes -p CPUQuota=400% \
                 -p MemoryMax=2G -p MemorySwapMax=0 -p AllowedCPUs="${cpus//,/ }" \
                 /usr/bin/env PVISOR_BENCH_GUEST="$PVISOR_BENCH_GUEST" PVISOR_BENCH_FIRECRACKER="$PVISOR_BENCH_FIRECRACKER" \
                 PVISOR_BENCH_FC_KERNEL="$PVISOR_BENCH_FC_KERNEL" PVISOR_BENCH_LINUX_FW="$PVISOR_BENCH_LINUX_FW" \
-                PVISOR_BENCH_DAEMON="$src/vm/pvisor-daemon" PVISOR_BENCH_DAEMON_IMAGES="$RUNNER_TEMP/images" \
+                PVISOR_BENCH_DAEMON="$daemon" PVISOR_BENCH_DAEMON_IMAGES="$RUNNER_TEMP/images" \
                 PVISOR_BENCH_DAEMON_IMAGE=ubuntu "$GITHUB_WORKSPACE/target/release/pvisor-benchmarks" "${args[@]}"
             fi
           done
@@ -467,7 +486,7 @@ jobs:
     name: Publish benchmark reports
     needs: vm-guest
     if: >-
-      !cancelled() && github.event_name == 'pull_request' &&
+      !cancelled() && needs.vm-guest.result != 'skipped' && github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.actor != 'dependabot[bot]'
     permissions:
@@ -476,26 +495,39 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/vm-guest-comment.yml
 
+  macos:
+    name: macOS
+    needs: repository-checks
+    if: needs.repository-checks.outputs.core == 'true' || needs.repository-checks.outputs.runtime == 'true'
+    uses: ./.github/workflows/macos.yml
+    with:
+      run_core: ${{ needs.repository-checks.outputs.core == 'true' }}
+      run_runtime: ${{ needs.repository-checks.outputs.runtime == 'true' }}
+
   product-tests:
     name: Product tests after benchmarks
     needs: [vm-guest, compare]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/ci.yml
+    with:
+      external_macos: true
 
   ci:
     name: CI
-    needs: [repository-checks, build, vm-guest, compare, product-tests]
-    if: ${{ !cancelled() }}
+    needs: [repository-checks, build, vm-guest, compare, product-tests, macos]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require repository checks, benchmarks and product tests
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          for result in ${RESULTS}; do
-            if [[ "$result" != success ]]; then
-              echo "A required CI phase finished with: $result" >&2
-              exit 1
-            fi
-          done
+          jq -e '
+            .["repository-checks"].outputs as $plan |
+            (if $plan.benchmark == "true" then "success" else "skipped" end) as $bench |
+            (if $plan.core == "true" or $plan.runtime == "true" then "success" else "skipped" end) as $mac |
+            ([$plan.benchmark, $plan.core, $plan.runtime] | all(. == "true" or . == "false")) and
+            .["repository-checks"].result == "success" and .["product-tests"].result == "success" and
+            .build.result == $bench and .["vm-guest"].result == $bench and .compare.result == $bench and
+            .macos.result == $mac' <<< "$RESULTS"

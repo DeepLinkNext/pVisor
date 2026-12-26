@@ -166,6 +166,13 @@ impl Daemon {
         let state = temp.join(name);
         let log = output.join(format!("{name}.log"));
         let mut command = Command::new(binary);
+        // The comparison cohort may predate the built-in daemon command.
+        if binary
+            .file_name()
+            .is_none_or(|name| name != "pvisor-daemon")
+        {
+            command.arg("daemon");
+        }
         command
             .env_clear()
             .env("OPEN_SANDBOX_API_KEY", &key)
@@ -766,7 +773,7 @@ fn measure(criterion: &mut Criterion, output: &Path) -> Result<()> {
     let (images, image, manifest, image_record) = prepared_image()?;
     let bin_dir = output.join("binaries");
     fs::create_dir(&bin_dir)?;
-    let frozen = bin_dir.join("pvisor-daemon");
+    let frozen = bin_dir.join(binary.file_name().context("missing binary name")?);
     fs::copy(&binary, &frozen)?;
     let firmware = binary.with_file_name("libkrunfw.so.5");
     let dynamic = if firmware.is_file() {

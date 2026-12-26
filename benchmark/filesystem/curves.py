@@ -167,7 +167,7 @@ def prepare(args):
     source.mkdir()
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(REPO / name, source / name)
-    for name in ("crates", "vendor/fuser", ".cargo"):
+    for name in ("apps", "crates", "vendor/fuser", ".cargo"):
         if (REPO / name).exists():
             shutil.copytree(
                 REPO / name,

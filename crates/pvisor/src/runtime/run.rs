@@ -831,7 +831,7 @@ fn effective_capability_plan(
     plan
 }
 
-fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
+pub(super) fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
     if spec.schema_version != RUNTIME_SCHEMA_VERSION {
         return Err(PVisorError::InvalidSpec(format!(
             "unsupported schema_version {}; expected {}",

@@ -1,0 +1,238 @@
+use super::*;
+
+pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
+    ensure!(
+        !(args.tty && args.interactive && !args.detach) || unsafe { libc::isatty(0) } == 1,
+        "the input device is not a TTY"
+    );
+    let network = args.network.as_deref().unwrap_or("bridge");
+    ensure!(
+        !network.starts_with("container:") && network != "host",
+        "network mode is unsupported: {network}"
+    );
+    let selected_network = store.inspect_network(network)?;
+    ensure!(
+        !selected_network.builtin || args.ip.is_none(),
+        "--ip requires a user-defined network"
+    );
+    let (env, unset_env) = environment(&args.env, &args.env_files)?;
+    let config = docker::Create {
+        name: args.name,
+        image: args.invocation[0].clone(),
+        platform: args.platform,
+        command: args.invocation[1..].to_vec(),
+        entrypoint: args.entrypoint,
+        env,
+        unset_env,
+        cwd: args.cwd,
+        user: args.user,
+        mounts: args
+            .volumes
+            .iter()
+            .map(|v| volume(v, &store))
+            .collect::<anyhow::Result<_>>()?,
+        ports: args
+            .ports
+            .iter()
+            .map(|p| port(p))
+            .collect::<anyhow::Result<_>>()?,
+        cpus: args.cpus,
+        memory_mib: args.memory,
+        memory_pool: args
+            .memory_pool
+            .or_else(|| args.shared_memory_pool.then(|| PathBuf::from("auto")))
+            .map(crate::host::daemon::resolve_pool)
+            .transpose()?,
+        managed_memory: args.managed_memory,
+        shared_kernel_base: args.shared_kernel_base,
+        auto_remove: args.rm,
+        interactive: args.interactive,
+        tty: args.tty.then(terminal_size),
+        network: selected_network.name != "none",
+        network_name: Some(selected_network.name),
+        ipv4_address: args.ip,
+        peers: None,
+        labels: query::labels(&args.labels)?,
+        restart: args.restart,
+        stop_signal: args
+            .stop_signal
+            .as_deref()
+            .map(pvisor_guest::api::GuestSignal::parse_signal)
+            .transpose()?,
+        stop_timeout_ms: args
+            .stop_timeout
+            .unwrap_or(10)
+            .checked_mul(1000)
+            .context("stop timeout overflow")?,
+        healthcheck: None,
+        no_healthcheck: args.no_healthcheck,
+        branchable: args.branchable,
+    };
+    let instance = {
+        let mut display = progress::PullDisplay::new(&config.image);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let create = Store::create_for_run;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let create = Store::create_with_progress;
+        create(&store, config, &mut |event| display.update(event))?
+    };
+    let output = store.output(&instance)?;
+    let started = store.start(&instance.id)?;
+    let _terminal = Terminal::new(args.tty && !args.detach, args.interactive)?;
+    let _signals = if args.detach {
+        None
+    } else {
+        Some(Signals::forward(store.clone(), started.clone())?)
+    };
+    if args.interactive && !args.detach && started.state != "exited" {
+        forward_guest_stdin(&store, &started)?;
+    }
+    if args.detach {
+        println!("{}", instance.id);
+    } else {
+        return output.follow(&started.generation, &mut io::stdout(), &mut io::stderr());
+    }
+    Ok(0)
+}
+pub(super) struct Signals(libc::sigset_t);
+impl Signals {
+    pub(super) fn forward(store: Store, instance: docker::Instance) -> anyhow::Result<Self> {
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut signals);
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                libc::sigaddset(&mut signals, signal);
+            }
+            let error = libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous);
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error).into());
+            }
+        }
+        std::thread::spawn(move || {
+            loop {
+                let mut signal = 0;
+                if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+                    break;
+                }
+                let result = (|| -> anyhow::Result<()> {
+                    let mut stream = store.connect(&instance)?;
+                    GuestFrameWrite::write_frame(&mut stream, &GuestRequest::Stop { signal })?;
+                    ensure!(
+                        matches!(
+                            GuestFrameRead::read_frame::<GuestReply>(&mut stream)?,
+                            GuestReply::Ready
+                        ),
+                        "guest rejected signal"
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    eprintln!("Could not forward signal to container: {error:#}");
+                }
+            }
+        });
+        Ok(Self(previous))
+    }
+}
+impl Drop for Signals {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
+        }
+    }
+}
+
+fn forward_guest_stdin(store: &Store, started: &docker::Instance) -> anyhow::Result<()> {
+    let attach = || -> anyhow::Result<_> {
+        let mut input = store.connect(started)?;
+        GuestFrameWrite::write_frame(&mut input, &GuestRequest::Input {})?;
+        match GuestFrameRead::read_frame::<GuestReply>(&mut input)? {
+            GuestReply::Ready => {}
+            GuestReply::Error { message } | GuestReply::Failure { message, .. } => {
+                bail!("guest stdin unavailable: {message}");
+            }
+            _ => bail!("guest stdin unavailable"),
+        }
+        input.set_read_timeout(None)?;
+        input.set_write_timeout(None)?;
+        Ok(input)
+    };
+    let mut input = match attach() {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            let disconnected = error.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::UnexpectedEof
+                )
+            });
+            let completed = if disconnected {
+                store.wait_for_completion_after_disconnect(started)?
+            } else {
+                store.has_completed(started)?
+            };
+            if completed {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    let tty = started.config.tty;
+    std::thread::spawn(move || {
+        let _ = send_stdin(&mut input, tty);
+        let _ = GuestFrameRead::read_frame::<GuestReply>(&mut input);
+    });
+    Ok(())
+}
+
+pub(super) fn send_stdin(
+    stream: &mut std::os::unix::net::UnixStream,
+    mut tty: Option<[u16; 2]>,
+) -> anyhow::Result<()> {
+    let mut buffer = [0; 16384];
+    loop {
+        if let Some(previous) = &mut tty {
+            // Keep resize and keystrokes ordered on the attachment's single writer.
+            let mut stdin = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut stdin, 1, 50) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if let Some([rows, columns]) = current_terminal_size()
+                && [rows, columns] != *previous
+            {
+                GuestFrameWrite::write_frame(stream, &GuestStdin::Resize { rows, columns })?;
+                *previous = [rows, columns];
+            }
+            if ready == 0 {
+                continue;
+            }
+        }
+        let size = io::stdin().read(&mut buffer)?;
+        if size == 0 {
+            GuestFrameWrite::write_frame(stream, &GuestStdin::Eof {})?;
+            return Ok(());
+        }
+        GuestFrameWrite::write_frame(
+            stream,
+            &GuestStdin::Data {
+                bytes: buffer[..size].to_vec(),
+            },
+        )?;
+    }
+}

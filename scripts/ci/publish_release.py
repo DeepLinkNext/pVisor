@@ -126,7 +126,7 @@ def github_publish(directory: Path, version: str, repository: str, tag: str) -> 
                 f"`pvisor-{version}-linux-x86_64.tar.gz` or "
                 f"`pvisor-{version}-macos-arm64.tar.gz` and `SHA256SUMS`. "
                 "Verify the archive SHA-256, extract it, then add its `bin` directory "
-                "to PATH. Keep the CLI, companions, daemon and firmware together.\n\n"
+                "to PATH. Keep the CLI, replay companion and firmware together.\n\n"
                 "The generated Homebrew formula is attached as `pvisor.rb`; the "
                 "project tap is updated when configured and after Homebrew acceptance.\n\n"
                 "Corresponding firmware sources are attached. See the "

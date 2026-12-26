@@ -16,26 +16,26 @@ New templates use the Rust process/file engine in `pvisor-guest` by default. The
 
 ## Install and start {#install}
 
-Linux x86_64 and macOS ARM64 wheels install `pvisor-daemon` alongside `pvisor`. Cache serving works on both platforms; the sandbox service below requires Linux x86_64:
+Linux x86_64 and macOS ARM64 wheels include `pvisor daemon` in `pvisor`. Cache serving works on both platforms; the sandbox service below requires Linux x86_64:
 
 ```bash
 pip install pvisor-sandbox
-pvisor-daemon --help
-pvisor-daemon protocol
+pvisor daemon --help
+pvisor daemon protocol
 ```
 
-Use the [nightly wheel installer](../../start/installation.md) for recent builds, or `mise run build -- performance daemon` from source. Pin the daemon revision, SDK version and image contents together. Prepare separate protocol templates:
+Use the [nightly wheel installer](../../start/installation.md) for recent builds, or `mise run build -- performance product` from source. Pin the daemon revision, SDK version and image contents together. Prepare separate protocol templates:
 
 ```bash
-pvisor-daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor-daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
+pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
 ```
 
 `serve` constructs the `NativeRuntime` from the implemented and required `--images-dir` and `--cgroup-root`:
 
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor-daemon serve --sandbox \
+pvisor daemon serve --sandbox \
   --images-dir /srv/pvi \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
@@ -63,7 +63,7 @@ Expect a JSON sandbox list, empty on a fresh state. This query validates API acc
 
 ## OpenSandbox interface scope {#profile}
 
-Compatibility is pinned to OpenSandbox **1.1.0** (`release-1.1.0`). The unmodified official Python SDK has validated core flows below. Full API conformance, notebook/session kernels and all SDK features are outside the supported scope; see the [protocol and tests](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#protocol-baseline).
+Compatibility is pinned to OpenSandbox **1.1.0** (`release-1.1.0`). The unmodified official Python SDK has validated core flows below. Full API conformance, notebook/session kernels and all SDK features are outside the supported scope; see the [protocol and tests](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#protocol-baseline).
 
 | Capability | Current behavior |
 | --- | --- |
@@ -125,7 +125,7 @@ finally:
     sandbox.kill()
 ```
 
-E2B supports sync/async lifecycle, commands, stdin, background processes, files and PTYs. The native adapter accepts JSON/Connect, without binary protobuf, cloud template builds, notebook kernels, arbitrary app ports or automatic pause/resume. Pause retains the live VM and its reservation while TTL continues; it creates no durable snapshot. See the [partial protocol contract](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#local-e2b-sdk-interface).
+E2B supports sync/async lifecycle, commands, stdin, background processes, files and PTYs. The native adapter accepts JSON/Connect, without binary protobuf, cloud template builds, notebook kernels, arbitrary app ports or automatic pause/resume. Pause retains the live VM and its reservation while TTL continues; it creates no durable snapshot. See the [partial protocol contract](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#local-e2b-sdk-interface).
 
 ## Query, delete and expiration {#operations}
 
@@ -152,13 +152,13 @@ Resolve execd through `GET /v1/sandboxes/{id}/endpoints/44772` and egress throug
 - The default mode provides a random, sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in the endpoint `headers`. Clients must preserve these headers; the token authorizes neither lifecycle operations nor other sandboxes.
 - Control credentials are removed before forwarding to the guest. A caller-provided guest execd access token is not replaced by the lifecycle key.
 
-OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. Explicit upstream backends retain their service quotas. See the [native engine contract](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#native-guest-execution-default-for-new-templates) for limits.
+OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. Explicit upstream backends retain their service quotas. See the [native engine contract](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
 
 Non-loopback listeners are rejected by default. Prefer TLS termination at a trusted reverse proxy with the daemon backend on loopback, and set `--public-endpoint HOST:PORT` to the external authority. Explicit `--allow-insecure-listen` permits remote plaintext binding without installing TLS. Wildcard listeners require a public endpoint; loopback `127.0.0.1:0` publishes its actual allocated port.
 
 ## Optional cache and memory pool {#memory-pool}
 
-Add `--cache` for a separate cache endpoint, configured with `--cache-listen` and `--cache-image-store`, or run `pvisor-daemon serve --cache` alone. The daemon supervises its worker; unexpected worker exit fails the daemon, and daemon shutdown/crash stops the worker. Failed in-flight requests require reconciliation. HTTP shutdown waits at most ten seconds.
+Add `--cache` for a separate cache endpoint, configured with `--cache-listen` and `--cache-image-store`, or run `pvisor daemon serve --cache` alone. The daemon supervises its worker; unexpected worker exit fails the daemon, and daemon shutdown/crash stops the worker. Failed in-flight requests require reconciliation. HTTP shutdown waits at most ten seconds.
 
 ## Automatic image maintenance {#image-maintenance}
 

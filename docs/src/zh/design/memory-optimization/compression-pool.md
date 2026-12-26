@@ -6,7 +6,7 @@
 ## 目标与现状 {#status}
 
 Linux 已实现实验性 sealed 压缩池，通过
-`pvisor-daemon serve --sandbox --memory-pool --memory-pool-mode compressed` 显式选择。
+`pvisor daemon serve --sandbox --memory-pool --memory-pool-mode compressed` 显式选择。
 默认池模式仍为原文物理页共享。压缩对象交付、去重、预算、断连引用生命周期
 和服务退出后恢复已有进程级测试。2026-10-18 在获得内核缺页 userfaultfd
 授权后，Linux x86_64/KVM 双 VM 正确性探针通过，覆盖池终止后的 guest
@@ -55,7 +55,7 @@ VM 启动失败，不回退或修改全局策略。
 
 ## 验证与约束 {#direction}
 
-`mise run test -- pvisor-daemon` 包含真实池子进程、跨会话共享、终止服务后本地恢复、
+`mise run test -- pvisor-cli` 包含真实池子进程、跨会话共享、终止服务后本地恢复、
 遗留 socket 保留及 pidfd 确认客户端退出后的引用回收。
 `mise run test -- pvisor` 覆盖 codec、不可变描述符校验、内容比较、预算及传输所有权。
 这些测试不执行 guest 回收或 KVM/设备 refault。
@@ -68,7 +68,7 @@ VM 启动失败，不回退或修改全局策略。
 终止服务，再检查 guest 内存与 virtio-fs 文件往返。使用全新短输出路径和本地固件：
 
 ```bash
-cargo build --locked -p pvisor-daemon --example compressed_pool_case
+cargo build --locked -p pvisor-cli --example compressed_pool_case
 PVISOR_CASE_VM_LIBRARY_DIR=/absolute/firmware \
   PVISOR_EXPERIMENTAL_MEMORY_METRICS=1 \
   target/debug/examples/compressed_pool_case /tmp/pv-cmp-check

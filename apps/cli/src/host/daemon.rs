@@ -1,0 +1,47 @@
+//! Resolve the frontend-only `auto` selector before passing paths to the runtime.
+use anyhow::{Context, ensure};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn resolve_pool(selector: PathBuf) -> anyhow::Result<PathBuf> {
+    if selector != Path::new("auto") {
+        return Ok(selector);
+    }
+    match super::owner::current() {
+        Some(owner) => owner.resolve_memory_pool(),
+        None => resolve_auto_pool(),
+    }
+}
+
+// Only the frontend starts user-wide services. Session owners delegate over their
+// private bootstrap channel so request descendant cleanup cannot kill the pool.
+pub(crate) fn resolve_auto_pool() -> anyhow::Result<PathBuf> {
+    let output = std::process::Command::new(std::env::current_exe()?.canonicalize()?)
+        .arg("daemon")
+        .arg("resolve-memory-pool")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("start or discover same-user pvisor daemon")?;
+    ensure!(
+        output.status.success(),
+        "memory-pool auto: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let socket: PathBuf = serde_json::from_slice(&output.stdout)
+        .context("invalid pvisor daemon memory-pool response")?;
+    ensure!(
+        socket.is_absolute(),
+        "daemon returned a non-absolute pool socket"
+    );
+    Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn explicit_pool_selector_does_not_discover_or_start_services() {
+        for path in ["pool.sock", "./auto", "/unavailable/pool.sock"] {
+            let path = std::path::PathBuf::from(path);
+            assert_eq!(super::resolve_pool(path.clone()).unwrap(), path);
+        }
+    }
+}

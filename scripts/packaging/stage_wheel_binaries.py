@@ -26,18 +26,11 @@ PRODUCT = [
     for line in Path(__file__).with_name("product-binaries.txt").read_text().splitlines()
 ]
 CLI_BINARIES = tuple(name for component, name in PRODUCT if component == "cli")
-DAEMON_BINARIES = tuple(name for component, name in PRODUCT if component == "daemon")
-EXPECTED_BINARIES = tuple(name for _, name in PRODUCT)
-if (
-    not CLI_BINARIES
-    or not DAEMON_BINARIES
-    or EXPECTED_BINARIES != CLI_BINARIES + DAEMON_BINARIES
-    or len(set(EXPECTED_BINARIES)) != len(PRODUCT)
-):
-    raise ValueError("expected unique CLI binaries followed by daemon binaries")
+EXPECTED_BINARIES = CLI_BINARIES
+if not CLI_BINARIES or len(set(CLI_BINARIES)) != len(PRODUCT):
+    raise ValueError("expected unique CLI binaries")
 BUILD_COMPONENTS = {
     "cli": ("pvisor-cli", CLI_BINARIES),
-    "daemon": ("pvisor-daemon", DAEMON_BINARIES),
     "shim": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
     "shim-vm": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
     "guest": ("pvisor-guest", ("pvisor-guest",)),
@@ -225,9 +218,7 @@ def _build(
     firmware: firmware_build.ResolvedFirmware | None = None,
 ) -> dict[str, Path]:
     firmware = firmware if firmware is not None else _resolve_firmware(options)
-    artifacts = _build_component(options, firmware=firmware)
-    artifacts.update(_build_component(options, component="daemon", firmware=firmware))
-    return artifacts
+    return _build_component(options, firmware=firmware)
 
 
 def _build_component(
@@ -240,7 +231,7 @@ def _build_component(
     expected = BUILD_COMPONENTS[component][1]
     print(f"Building pVisor {component}: {shlex.join(command)}", file=sys.stderr)
     build_env = os.environ.copy()
-    if component in ("cli", "daemon", "shim-vm"):
+    if component in ("cli", "shim-vm"):
         firmware = firmware if firmware is not None else _resolve_firmware(options)
     for selector in (
         "PVISOR_LIBKRUNFW_PATH",
@@ -413,7 +404,7 @@ def main() -> None:
         const="all",
         help="build all supported workspace binaries",
     )
-    for name in ("daemon", "shim", "shim-vm"):
+    for name in ("shim", "shim-vm"):
         component.add_argument(f"--{name}", action="store_const", dest="component", const=name)
     args = parser.parse_args()
     target = _normalize_target(args.target) if args.target else None

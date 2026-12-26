@@ -1,0 +1,21 @@
+name: Test agent plugins
+description: Check adapter contracts and load the plugins in pinned Pi and DSH hosts
+inputs:
+  node:
+    description: Node.js version
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node }}
+        cache: npm
+        cache-dependency-path: plugins/test/hosts/package-lock.json
+    - shell: bash
+      run: |
+        npm test --prefix plugins
+        npm ci --prefix plugins/test/hosts --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+        npm run test:hosts --prefix plugins -- \
+          "$PWD/plugins/test/hosts/node_modules/@earendil-works/pi-coding-agent" \
+          "$PWD/plugins/test/hosts/node_modules/@deepseek-ai/dsh-tools"

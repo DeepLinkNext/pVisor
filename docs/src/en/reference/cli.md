@@ -15,7 +15,7 @@ On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two
 groups, each sorted alphabetically. **Docker-compatible Commands** lists
 container and image commands such as `run` and `inspect`. **Agent Commands**
 lists Session workflows such as `spawn` and `review`, along with pVisor tools
-such as `vm-check` and the installed `daemon` and `replay` companions.
+such as `vm-check` and the built-in `daemon` command and installed `replay` companion.
 Examples after the options show how to run a container and review staged changes.
 
 Use `pvisor container --help` to list commands and aliases. Both
@@ -134,7 +134,7 @@ project's default network. Startup can wait for declared dependency conditions,
 including health and successful completion. Place `-f FILE` and `-p PROJECT`
 before the subcommand. `down` retains images and managed volumes by default.
 Check the supported options and examples before moving an existing Compose
-project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/README.md#compose-command-profile-experimental)
+project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### Staged container binds (Linux only) {#container-staged-binds}
 
@@ -350,15 +350,15 @@ Feature enables apply to `spawn` and feature queries. Other lifecycle commands r
 
 ## Daemon and cache commands {#service}
 
-`pvisor spawn` and subsequent Session commands provide native execution and review; container commands such as `pvisor run` manage independent VMs. Invoke `pvisor-daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
+`pvisor spawn` and subsequent Session commands provide native execution and review; container commands such as `pvisor run` manage independent VMs. Invoke `pvisor daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
 
 ```bash
-pvisor-daemon prepare-image --help
-pvisor-daemon serve --help
-pvisor-daemon memory-pool --help
+pvisor daemon prepare-image --help
+pvisor daemon serve --help
+pvisor daemon memory-pool --help
 ```
 
-Add `--memory-pool` to `pvisor-daemon serve --sandbox` to enable its default-off detached pool component. `pvisor-daemon serve --cache` runs the optional cache service. Use the Rust client for file queries. Node runtime protocols serve native callers, without a daemon acquire/release adapter. NativeRuntime embeds VM execution; checkpoint/fork and stage/apply APIs are absent. See the [daemon guide](../guides/daemon/index.md) for ownership, installation and deployment boundaries.
+Add `--memory-pool` to `pvisor daemon serve --sandbox` to enable its default-off detached pool component. `pvisor daemon serve --cache` runs the optional cache service. Use the Rust client for file queries. Node runtime protocols serve native callers, without a daemon acquire/release adapter. NativeRuntime embeds VM execution; checkpoint/fork and stage/apply APIs are absent. See the [daemon guide](../guides/daemon/index.md) for ownership, installation and deployment boundaries.
 
 Other unknown names follow default execution rules. The `ctrl` name
 is an explicit exception: `pvisor ctrl`, `pvisor ctrl --help` and
@@ -990,12 +990,16 @@ execution.
 
 `pvisor spawn` has one canonical `RunConfig`. The CLI covers its common fields,
 but `run.inherit_env` currently has no direct CLI switch. Moreover,
-`apply_safe_defaults` currently clears environment inheritance for non-Codex
+the CLI currently clears environment inheritance for non-Codex
 CLI commands even without `--safe`; the ZCode host adapter re-enables it for
 direct `zcode`. Treat TOML `inherit_env` as ineffective on those CLI paths.
-`--config` reads an explicit TOML `RunConfig`; `--spec` requires a prepared
-JSON `RunSpec` for delegated execution and cannot be combined with other Run
-overrides. pVisor does not discover a hidden project configuration file.
+`--config` reads an explicit TOML `RunConfig`. pVisor does not discover a
+hidden project configuration file.
+
+`--spec` executes a prepared JSON `RunSpec` on the host. It requires
+`--result-file` and accepts only `--stage` and `--executor host` alongside it.
+Set timeouts, resource limits and policy in the JSON itself. Other options
+and replacement commands are rejected before execution.
 
 ```bash
 pvisor spawn \
@@ -1437,7 +1441,7 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 
 ### Shared image file cache
 
-`pvisor-daemon serve --cache` serves OCI image files on a Unix socket at
+`pvisor daemon serve --cache` serves OCI image files on a Unix socket at
 `pvisor/cache.sock` in the user cache directory by default. Use
 `--cache-image-store DIR` for an existing OCI store. The Rust cache client uses
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
@@ -1459,6 +1463,6 @@ and the native container executor keep their current behavior. See the
 limits and SSH remote access.
 
 
-Enable the daemon-owned experimental pool with `pvisor-daemon serve --sandbox --memory-pool`; its detached `memory-pool --directory DIR` component uses daemon-provisioned private configuration. Native `pvisor spawn --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
+Enable the daemon-owned experimental pool with `pvisor daemon serve --sandbox --memory-pool`; its detached `memory-pool --directory DIR` component uses daemon-provisioned private configuration. Native `pvisor spawn --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
 
 Physical/legacy pool loss fails dependent VMs; Linux sealed-compressed clients retain local recovery and stop new publication. Select it with daemon `--memory-pool-mode compressed`. See [daemon pool activation and budgets](../guides/daemon/index.md#memory-pool); historical macOS compressed-pool results retain their [version scope](../design/memory-optimization/proof-of-concept.md#v1-integration).

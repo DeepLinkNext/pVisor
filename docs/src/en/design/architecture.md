@@ -18,7 +18,7 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 | `pvisor-overlaynet` | Network parsing, proxy forwarding and VM networking; enforcement of core policy definitions |
 | `pvisor-guest` | VM PID 1 and command launch contract |
 | `pvisor-gateway` | Optional model protocol routing, conversion and call observation |
-| `pvisor-daemon` | Separate single-node sandbox admission, durable ownership, native VM supervisor lifecycle and endpoint proxy |
+| `pvisor daemon` | Separate single-node sandbox admission, durable ownership, native VM supervisor lifecycle and endpoint proxy |
 | `pvisor-cli` | CLI, cache/replay frontends and Host Session application adapters; consumes the runtime |
 | `pvisor-shim` | containerd Runtime v2 shim (`io.containerd.pvisor.v2`); lifecycle, exec and FIFO/PTY IO for OCI container and optional VM execution tiers |
 | `pvisor-vm` | VMs, devices, freezing, snapshots and RAM mappings; uniform api and private platform implementations |
@@ -60,7 +60,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 
 ## API boundaries and migration status {#api-boundaries}
 
-`pvisor-vm`, `pvisor-overlayfs`, `pvisor-journal`, `pvisor-containers`, `pvisor-replay`, `pvisor-overlaynet` `pvisor-guest`, `pvisor-daemon`, `pvisor-shim` and `pvisor-cli` use a sole `api` entry point. Other crates retain their existing interfaces.
+`pvisor-vm`, `pvisor-overlayfs`, `pvisor-journal`, `pvisor-containers`, `pvisor-replay`, `pvisor-overlaynet` `pvisor-guest`, `pvisor-shim` and `pvisor-cli` use a sole `api` entry point. Other crates retain their existing interfaces.
 
 | Crate | Current public boundary | Implementation and resource ownership |
 | --- | --- | --- |
@@ -73,7 +73,6 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`; proxy, egress, VM transport and observation traits | Private connectors, peer membership, counters and worker lifecycle; Core owns policy records |
 | `pvisor-replay` | `pvisor_replay::api`; owned requests, one loading/execution trait and result/error records | Private adapters, validation, process supervision and journal ownership |
 | `pvisor-containers` | `pvisor_containers::api`; catalog and lifecycle traits | Private store, image and native transport implementations |
-| `pvisor-daemon` | `pvisor_daemon::api`; runtime, prepared catalog, pressure scheduler and service contracts | Private sandbox registry, supervisor and service implementations |
 | `pvisor-shim` | `pvisor_shim::api`; `Shim` and `ShimRuntime` | Private containerd registration, task and VM adapters |
 | `pvisor-cli` | `pvisor_cli::api`; `Application` and `CommandLine` | Private parsers, dispatch, terminal and companion handling |
 | `pvisor`, Gateway and others | Retain existing entries; no uniform sole-`api` model yet | Continue evolving within actual lifecycle and domain boundaries |

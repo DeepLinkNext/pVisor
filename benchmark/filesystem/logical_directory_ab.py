@@ -135,7 +135,7 @@ def prepare(args):
         "crates/pvisor-overlay-core",
         "crates/pvisor-guest",
         "crates/pvisor",
-        "crates/pvisor-cli",
+        "apps/cli",
     ]:
         for source in (repo / root).rglob("*"):
             if source.is_file():

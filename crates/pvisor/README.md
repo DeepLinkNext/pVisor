@@ -40,7 +40,7 @@ effective runtime controls, and reviewable results.
 Owns one Session, its internal Run record and Executions, capability admission,
 filesystem Effects, and execution placement. It is an embeddable library, not
 an application frontend. The host CLI (`pvisor`) lives in
-[`pvisor-cli`](../pvisor-cli/README.md). The runtime can
+[`pvisor-cli`](../../apps/cli/README.md). The runtime can
 place Sessions on host, native OCI container, and `pvisor-vm` executors while preserving one
 Run contract.
 It is not an Agent framework, an OCI runtime, or an operating system.
@@ -116,7 +116,7 @@ owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
 bootstrap, terminal/rendering code and companion discovery.
 Cache storage, CacheClient and the optional node resource client remain runtime
-components. `pvisor-daemon serve --cache` owns the server entry point.
+components. `pvisor daemon serve --cache` owns the server entry point.
 Dockerfile builds have a separate, user-private RUN checkpoint cache under
 `PVISOR_DOCKER_HOME/build-cache-v1`. Its identity includes the native base digest,
 instruction prefix, in-scope arguments, selected COPY inputs, execution settings,
@@ -125,7 +125,7 @@ metadata-only publication reuses the sealed filesystem. Build-wide shared leases
 and per-key exclusive locks coordinate concurrent builds with `builder prune`.
 Pruning takes an exclusive lease, waits for builds, and never removes published
 image pool data. This is not the shared image cache service. See the
-[build command profile](../pvisor-cli/README.md#vm-isolated-image-builds-experimental)
+[build command profile](../../apps/cli/README.md#vm-isolated-image-builds-experimental)
 for invalidation, cleanup controls and compatibility limits.
 Native Sessions and Docker-style VM launches authenticate and negotiate a selected
 RAM pool before constructing the VMM, then transfer that same owned session to
@@ -168,7 +168,7 @@ therefore reach captured output instead of failing with EBUSY; PID 1 drains the
 existing relays before reporting workload completion.
 With `run -t` and no `-i`, all three workload descriptors use the PTY, but no
 host-input attachment is opened. Non-TTY closed stdin still receives EOF.
-Session commands use `pvisor`; `pvisor-daemon` owns cache and sandbox services and its optional
+Session commands use `pvisor`; `pvisor daemon` owns cache and sandbox services and its optional
 pool. Replay is a
 Session frontend, not a runtime dependency. Cross-node placement and distributed scheduling
 belong to external orchestrators, not this crate.
@@ -779,9 +779,28 @@ Executors returning no continuation settings are rejected by managed VM admissio
 before startup; bare `PVisor::run` remains available. Managed Sessions support the
 Host, OCI and VM kinds represented by `RunConfig`; Wasm/Remote descriptors use bare
 Execution startup rather than persisting an unrelated executor selector.
-Executor wrappers must forward
-this method, as the CLI's terminal observer does. Frontend restoration selections
+Executor wrappers must forward this method. For terminal reporting, use
+`PVisorBuilder::on_executor_output` before teardown without wrapping the executor.
+Frontend restoration selections
 are still validated against owned prepared-workspace resources.
+
+### Fresh configured launches
+
+`SessionService::configured_spec` converts a resolved `RunConfig` and
+`ConfiguredLaunch` into a process `RunSpec` before managed admission. Supply
+canonical workspace and storage paths and normalize mounts and access rules first.
+`LaunchFilesystem::prepare` resolves OCI defaults and authenticates prepared
+rootfs and workspace selectors. Borrow `image()` for projection, then consume the
+owner with `bind_vm` to attach the leases to the VM and workspace. The running
+execution retains them through teardown even if the frontend drops its runtime
+handle. Dropping an unbound owner releases its leases, not durable catalog pins.
+Projection reads the caller's
+environment and filesystem but does not create storage or start a workload.
+Prepared JSON requests and restored executions already have a spec and skip this step.
+
+`PVisorConfig::from_run_config` combines the prepared overlay with a single
+network policy for OverlayNet and Gateway. Pass it to `PVisorBuilder::config`
+and set storage and executors separately. Capture requires the `gateway` feature.
 
 ### Typed VM inputs and executor attachments
 
@@ -1166,14 +1185,14 @@ CLI/daemon controls or per-source timing thresholds in this revision.
 
 ## Resource ownership and local cold compression
 
-`pvisor-daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
-the daemon starts or reuses its detached `pvisor-daemon memory-pool --directory DIR`
+`pvisor daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
+the daemon starts or reuses its detached `pvisor daemon memory-pool --directory DIR`
 component. Linux `--memory-pool-mode compressed` selects shared sealed compressed
 objects instead of default physical-page sharing. Compressed clients retain
 validated handles and local recovery after pool loss, while new publication
 stops. Physical/legacy pool loss still fails dependent VMs. API restart does not
 provide pool-process or host-reboot recovery. Reserve pool/host overhead outside
-sandbox admission limits. See the [daemon boundary](../pvisor-daemon/README.md).
+sandbox admission limits. See the [daemon boundary](../../apps/cli/DAEMON.md).
 
 Physical pool publication computes the complete page identity once per incoming
 page. Existing slots are compared byte-for-byte through the owner's read-only
@@ -1211,7 +1230,7 @@ window. This exercises the physical pager's successful-file-READ hints through
 the normal rootfs path, with full payload and private-write validation.
 
 The Rust `pvisor::cache::CacheClient` exposes the cache protocol, and
-`pvisor-daemon serve --cache` serves the cache. The optional `vm.node_socket`
+`pvisor daemon serve --cache` serves the cache. The optional `vm.node_socket`
 connects to a caller-provided same-host resource service; the runtime retains its
 client protocol and connection pins for restored RAM. No node server, owner
 registry or bounded-warming service is bundled. The daemon has no node
@@ -1410,7 +1429,7 @@ directory shares or file copies. They require link permission and the store's
 filesystem; read-only VMM adapters deny guest mutation even after remount.
 Their internal empty mountpoint directories can be reused across cold launches
 of the same container; symlinks, files and nonempty directories fail bootstrap.
-See the [Compose command profile](../pvisor-cli/README.md#compose-command-profile-experimental)
+See the [Compose command profile](../../apps/cli/README.md#compose-command-profile-experimental)
 for supported fields, naming, environment resolution, orphan handling and limits.
 `Store::pull_with_progress` and `create_with_progress` emit synchronous OCI
 preparation observations for frontend rendering; existing `pull`/`create` callers
@@ -1579,7 +1598,7 @@ bind the returned generations to the pressure owner before dispatch. Only
 the owner may transition these children. Use Wait/Acquire at model wait
 boundaries and check guest readiness again before dispatch. The CLI does
 not infer wait times or select a pressure threshold. See the
-[pressure owner workflow](../pvisor-daemon/README.md#pressure-managed-live-oci-fork-linux-x86-64).
+[pressure owner workflow](../../apps/cli/DAEMON.md#pressure-managed-live-oci-fork-linux-x86-64).
 
 With pressure management, `--memory-pool SOCKET` enables physical sharing
 of private pages across children in the same trust domain. The parent has
@@ -1927,7 +1946,7 @@ preview, partial apply/drop and multiple-mount workflows, see the
 [staged-bind CLI contract](../../docs/src/en/reference/cli.md#container-staged-binds).
 
 The supported CLI profile and its explicit differences from Docker are in the
-[application README](../pvisor-cli/README.md#docker-command-profile-experimental).
+[application README](../../apps/cli/README.md#docker-command-profile-experimental).
 A passing catalog or protocol test does not establish Linux/KVM acceptance,
 Docker SDK conformance, database durability or performance.
 
@@ -1960,10 +1979,11 @@ and supplied through `Trace::with_id` when it must match a Run. Durable filesyst
 barriers call `Persistence` through `DurableFiles` directly, while runtime JSON
 publication and Run persistence diagnostics retain their own helpers.
 
-Application sources live under `../pvisor-cli/`: `src/cli/`, `src/companions.rs`,
+Application sources live under `../../apps/cli/`: `src/cli.rs`, `src/session/`,
+`src/docker/`, `src/host/`, `src/terminal/`, `src/companions.rs`,
 and two entries in `src/bin/`: `pvisor`
 and `pvisor-replay`. Daemon pool lifecycle belongs in
-`../pvisor-daemon/src/memory_pool.rs`; the node client remains in `src/node.rs`.
+`../../apps/cli/src/daemon/memory_pool.rs`; the node client remains in `src/node.rs`.
 Feature listing and cache argument
 parsing also live in the application. Executable-dependent integration tests
 live in its `tests/`; runtime-only tests remain here. Tests combining command
@@ -2599,7 +2619,7 @@ bare member names return NXDOMAIN and never become host egress grants. Default
 bridge permits IP connectivity without member-name DNS. Different stores have
 separate default bridges and network catalogs. The virtual gateway, resolver,
 DHCP and packet classification use the selected subnet/gateway. See the
-[Docker-compatible CLI subset](../pvisor-cli/README.md#same-host-peer-networks).
+[Docker-compatible CLI subset](../../apps/cli/README.md#same-host-peer-networks).
 
 ### Explicit guest control publication
 

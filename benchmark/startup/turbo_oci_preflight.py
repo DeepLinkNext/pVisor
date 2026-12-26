@@ -156,9 +156,9 @@ def inspect(args):
         check("tool_" + name, tools[name]["ready"], tools[name])
 
     binary_dir = args.binary_dir.expanduser().absolute()
-    for name in ("pvisor", "pvisor-daemon"):
-        tools[name] = inspect_binary(binary_dir / name)
-        check("tool_" + name, tools[name]["ready"], tools[name])
+    name = "pvisor"
+    tools[name] = inspect_binary(binary_dir / name)
+    check("tool_" + name, tools[name]["ready"], tools[name])
 
     ublk = {
         "module": "ublk_drv",
@@ -233,7 +233,7 @@ def main():
         "--binary-dir",
         type=Path,
         default=REPO / "target/release",
-        help="Exact directory containing executable pvisor and pvisor-daemon (default: repo/target/release)",
+        help="Exact directory containing executable pvisor (default: repo/target/release)",
     )
     parser.add_argument(
         "--frontend",

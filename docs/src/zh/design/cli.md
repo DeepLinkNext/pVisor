@@ -64,16 +64,20 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 ## 配置优先级
 
-`--config` 接受 TOML `RunConfig`，`--spec` 接受准备好的 JSON `RunSpec`。显式 scalar 选项覆盖文件值；
-重复的 list 选项替换整个列表；`--` 后的命令替换 `run.command`。`--container-image` 与
-`--rootfs` 可以推断匹配的 executor；自动化场景仍建议显式指定 `--executor`。
+`--config` 加载 TOML `RunConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
+`run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `RunConfig`
+应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
+`--container-image` 与 `--rootfs` 可以推断执行器；自动化场景建议显式指定 `--executor`。
+
+`--spec` 接受准备好的 JSON `RunSpec`，不参与配置合并。必须指定 `--result-file`，
+另可指定 `--stage` 和 `--executor host`。
 
 公共工作流保持简单：启动 Session，检查 Evidence，然后明确决定 staged effect 的去向。Provider
 行为见[执行环境](../guides/executors/index.md)，完整选项见 [CLI 参考](../reference/cli.md)。
 
 ## 核心命令与服务边界
 
-顶层按对象组织：容器命令管理独立 VM，Session 生命周期与工作区命令保持扁平。Sandbox 生命周期及可选池所有权使用独立 `pvisor-daemon` 程序；镜像通过 `pvisor push` 发布，缓存服务通过 `pvisor-daemon serve --cache` 提供。`replay` 从轨迹创建 Session。根帮助分成三组：Commands 提供兼容 Docker 的容器操作，Agent Commands 提供 Session 执行、审查和检查点操作，Tools 提供 daemon 服务、回放和特性查询工具。完整命令见 [CLI 参考](../reference/cli.md)，参数用 `pvisor help COMMAND` 查看。
+根帮助分为 Docker 兼容命令和 Agent Commands 两组。后者包括 Session 操作、内置的 `pvisor daemon` 命令和已安装的 `replay` 伴随程序。管理器、内存池、缓存 worker 和 VM supervisor 使用同一个 `pvisor` 可执行文件，分别在独立进程中运行。普通 Session 不依赖常驻服务。完整命令见 [CLI 参考](../reference/cli.md)，参数用 `pvisor help COMMAND` 查看。
 
 | 职责 | 入口 |
 |---|---|
@@ -81,22 +85,22 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 | 查看、审查与接受文件变化 | `inspect`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
-| 本机 sandbox 生命周期 | `pvisor-daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
-| 不可变镜像缓存 | Rust CacheClient; `pvisor-daemon serve --cache` |
-| 可选 daemon 自有共享页 | `pvisor-daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
+| 本机 sandbox 生命周期 | `pvisor daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
+| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon serve --cache` |
+| 可选 daemon 自有共享页 | `pvisor daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
 资源工具使用各自的可执行文件。原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。直接调用 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl` 会明确拒绝并给出迁移提示，不会按默认规则运行工作负载；`pvisor spawn -- ctrl` 仍表达显式工作负载意图，不是控制 API 别名。
 
 ```bash
-pvisor-daemon serve --help
-pvisor-daemon protocol
+pvisor daemon serve --help
+pvisor daemon protocol
 pvisor push --help
-pvisor-daemon memory-pool --help
+pvisor daemon memory-pool --help
 ```
 
-Sandbox 生命周期及可选池所有权直接调用 `pvisor-daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
+Sandbox 生命周期及可选池所有权直接调用 `pvisor daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
 
 工具来自静态表，只查可信安装目录，不搜索 PATH 或执行 discovery。安装目录与可执行文件归当前用户或 root 所有，不得 group/world 可写，拒绝符号链接。Unix `exec` 保留参数、stdio、信号和退出码；子命令自己的 `--help`/`--version` 原样转交，工具不能覆盖 Session 命令。Sandbox 部署与原生资源预算见 [daemon 架构](daemon/index.md)与[运维](daemon/operations.md)。
 
@@ -125,10 +129,11 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 
 ## 实现职责 {#implementation-ownership}
 
-`cli/host.rs` 负责类型化 owner 启动与 live VM 选项校验；
-`cli/host_service.rs` 负责前端/owner 生命周期、按记录路由和协议兼容。
-`cli/host_process.rs` 管理进程树与终端交接；`cli/host_image.rs` 保留 macOS
-已加载/磁盘 Mach-O UUID 校验。`runtime/host_transport.rs` 共享私有路径、
+在 `apps/cli/src/` 下，`host/protocol.rs` 定义类型化启动消息，
+`session/live_vm.rs` 校验 live VM 选项。`host/frontend.rs` 按记录路由请求，
+并启动 `host/owner.rs` 中的 owner。`host/process.rs` 管理进程树与终端交接；
+`host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
+核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
 有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-3`，
 独立于调用方二进制摘要。内部 `SessionCommand` DTO 目前覆盖全部命令，只有
 spawn、fork、resume 用于启动同一二进制的 owner；其他命令直接执行或向 owner
@@ -137,6 +142,6 @@ Core 拥有共享 Host envelope 和 supervisor 定义，daemon 准入不变。
 参见 [owner 生命周期](architecture.md#host-session-service)及
 [现存内部通道与清理顺序](architecture.md#owner-internal-control)。
 
-`cli/run.rs` 负责新 Session 的配置与启动；`cli/run/lifecycle.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
+`session/args.rs` 和 `session/config.rs` 负责参数解析与配置合并。`session/spawn.rs` 启动配置好的 Session；`session/spec.rs` 执行已准备的 JSON 请求，不重新应用默认值。`session/layout.rs` 解析工作区与存储路径；`session/execution.rs` 组装驱动、报告执行器结果并等待完成。`session/fork.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
 
 Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。Gateway 保存规范事件，在 actor 分发前排除 draft，不再提供 live Markdown 兼容选项或旧草稿投影命令。

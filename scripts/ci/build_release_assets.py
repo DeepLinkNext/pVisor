@@ -102,7 +102,7 @@ class Pvisor < Formula
     end
     # Homebrew's test sandbox cannot nest pVisor's Seatbelt; CI runs Sessions outside it.
     system bin/"pvisor", "replay", "--help"
-    system bin/"pvisor-daemon", "protocol"
+    system bin/"pvisor", "daemon", "protocol"
   end
 end
 '''

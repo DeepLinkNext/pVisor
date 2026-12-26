@@ -838,6 +838,7 @@ fn internal(cfg: &Value) -> Result<()> {
             let log = File::create(root.join("pool.log"))?;
             let mut child = OwnedChild::spawn(
                 Command::new(input.join("daemon"))
+                    .arg("daemon")
                     .arg("memory-pool")
                     .arg("--directory")
                     .arg(&directory)

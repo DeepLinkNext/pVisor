@@ -20,7 +20,6 @@ FILES = (
     "bin/libkrunfw.SOURCE",
     "bin/pvisor",
     "bin/pvisor-replay",
-    "bin/pvisor-daemon",
 )
 
 
@@ -102,7 +101,7 @@ cp "$RELEASES/$path" "$2"
 
     def assert_installed(self, root, version):
         self.assertEqual(os.readlink(root / "current"), f"versions/{version}")
-        for binary in ("pvisor", "pvisor-replay", "pvisor-daemon"):
+        for binary in ("pvisor", "pvisor-replay"):
             result = subprocess.check_output(
                 [str(root / "current" / "bin" / binary)], text=True, timeout=3
             )

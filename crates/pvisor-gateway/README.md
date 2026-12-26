@@ -182,7 +182,7 @@ arbitration. All authorized calls are observed; client headers cannot select or
 bypass observation. The M0 native adapter, declaration parser and compatibility
 switch are removed. Custom lifecycles must establish idleness and handle concurrency.
 Resource reservations remain held. See [probe scope and measurement limits](../pvisor/README.md#long-reasoning-engineering-probe).
-`pvisor-daemon` does not currently integrate this Gateway lifecycle; its execd
+`pvisor daemon` does not currently integrate this Gateway lifecycle; its execd
 proxy must not be described as native inference-wait coordination.
 
 The controlled [`model_wait_http`](tests/model_wait_http.rs) tests cover HTTP

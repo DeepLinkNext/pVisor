@@ -57,12 +57,12 @@ Callers reconcile terminal state and cleanup before releasing stages, snapshot l
 
 ## Source map {#source-map}
 
-| Entry, under `crates/` | Owned decisions |
+| Entry (under `crates/` unless prefixed with `apps/`) | Owned decisions |
 | --- | --- |
 | `pvisor/src/execution_context.rs`, `execution_context/lifecycle.rs` | Preparation, dispatch, cleanup and fact publication |
 | `pvisor/src/runtime/session_service/managed.rs` | Accepted Execution join, frontend cancellation and terminal publication |
 | `pvisor/src/runtime/completion.rs`, `session_service/views.rs` | Result/Bundle binding, projection reconciliation and review boundaries for Unknown |
-| `pvisor-cli/src/cli/host_service.rs` | Frontend/owner bootstrap, private cancellation channel, direct durable-operation routing and process cleanup |
+| `apps/cli/src/host/` | Frontend/owner bootstrap, private cancellation channel, direct durable-operation routing and process cleanup |
 | `pvisor/src/runtime/host_transport.rs`, `instance_control.rs` | Recorded endpoint validation, owner commands and response uncertainty |
 | `pvisor/src/runtime/registry.rs` | `session.lock`, Run records and the retained internal Overlay control |
 | `pvisor-journal/src/journal.rs` | Rejected/Unknown, poisoning, deduplication and reopen |

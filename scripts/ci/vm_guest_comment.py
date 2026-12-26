@@ -109,7 +109,7 @@ def render(report, *, startup=False):
                 + " | ".join(table["direct-command-start"][b] for b in BACKENDS)
                 + " |",
                 f"| Daemon: Create → guest entrypoint starts (confirmed pool hit) | {table['warm-command-start']['linux']} "
-                "| N/A: no deferred root | N/A: not managed by pvisor-daemon |",
+                "| N/A: no deferred root | N/A: not managed by pvisor daemon |",
                 "",
                 "Both clocks stop when the host observes a marker written by the first guest command. "
                 "Neither VMM startup, API Running nor command completion is the stop event.",
@@ -214,8 +214,11 @@ def comparison(repo, run, kind):
                     f"{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
                 )
             )["jobs"]
-            if not any(j["name"] == f"VM {kind} regression gate" for j in jobs):
-                return None  # Retrying an unrelated job does not supersede the VM result.
+            if not any(
+                j["name"] == f"VM {kind} regression gate" and j.get("conclusion") != "skipped"
+                for j in jobs
+            ):
+                return None  # An unrelated change or retry must not replace the last table.
         return "**No complete comparison for this attempt.** See the benchmark run for details."
     (artifact,) = artifacts
     if artifact["name"] != name or artifact["size_in_bytes"] > MAX_REPORT or artifact["expired"]:
@@ -244,6 +247,13 @@ def prepare(event, env):
     if "workflow_run" in event:
         run = event["workflow_run"]
         pr = pull_number(repo, run)
+        if pr and run.get("event") == "pull_request":
+            jobs = json.loads(gh(f"{repo}/actions/runs/{run['id']}/jobs?per_page=100"))["jobs"]
+            if not any(
+                job["name"].startswith("Build benchmark / ") and job["conclusion"] != "skipped"
+                for job in jobs
+            ):
+                return {}
     else:
         pull = event["pull_request"]
         if pull["head"]["repo"]["id"] != event["repository"]["id"]:

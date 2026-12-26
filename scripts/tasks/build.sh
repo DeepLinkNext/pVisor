@@ -12,24 +12,23 @@ esac
 component_args=()
 names=()
 case "$2" in
-  all|product|daemon)
-    while read -r component name; do
-      if [[ "$2" != daemon || "$component" == daemon ]]; then names+=("$name"); fi
+  all|product)
+    while read -r _ name; do
+      names+=("$name")
     done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
-    if [[ "$2" == daemon ]]; then component_args=(--daemon); fi
     if [[ "$2" == all ]]; then
       component_args=(--all)
       if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then names+=(containerd-shim-pvisor-v2 pvisor-guest); fi
     fi
     ;;
   shim|shim-vm) component_args=("--$2"); names=(containerd-shim-pvisor-v2) ;;
-  *) echo "expected all, product, daemon, shim or shim-vm, got: $2" >&2; exit 2 ;;
+  *) echo "expected all, product, shim or shim-vm, got: $2" >&2; exit 2 ;;
 esac
 python3 scripts/packaging/stage_wheel_binaries.py --profile "$cargo_profile" --target-dir "$CARGO_TARGET_DIR" ${component_args[@]+"${component_args[@]}"}
 for name in "${names[@]}"; do
   binary="$CARGO_TARGET_DIR/$1/$name"
   test -x "$binary"
-  if [[ ( "$2" == all || "$2" == product || "$2" == daemon ) && "$(uname -s)" == Darwin ]]; then
+  if [[ ( "$2" == all || "$2" == product ) && "$(uname -s)" == Darwin ]]; then
     codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$binary"
     codesign --verify --strict "$binary"
   fi

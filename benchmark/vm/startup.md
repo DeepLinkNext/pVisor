@@ -8,7 +8,7 @@ PR Conversation 的 **VM startup performance** 和 Actions 的 **VM startup regr
 | 启动方式 | pVisor VM + Linux 固件 | pVisor VM + Rust native | Firecracker |
 | --- | --- | --- | --- |
 | 直接启动 | 新 VM | 新 VM | 新 VM，参照 |
-| daemon 预热启动 | 命中一个已停泊的 VM | N/A：不支持延迟挂载根文件系统 | N/A：不由 pvisor-daemon 管理 |
+| daemon 预热启动 | 命中一个已停泊的 VM | N/A：不支持延迟挂载根文件系统 | N/A：不由 pvisor daemon 管理 |
 
 **直接启动（创建 → guest 命令开始执行）**：宿主从发起 VMM spawn 前开始计时，到读到完整的
 `VM_GUEST_COMMAND_STARTED` 行为止。这是首个用户命令进入 `main` 后的第一笔写入，意味着 guest
@@ -32,7 +32,7 @@ CI 在两个版本间复用同一预先准备的固定 Ubuntu 镜像，不把下
 ## 本地复现（Linux x86_64 / KVM）
 
 按 [guest 门禁准备说明](guest.md#本地复现) 准备两版 VM API 运行器、Linux 固件及固定 Firecracker 和 ELF 内核。
-另需两版 `pvisor-daemon`（带 warm pool），动态构建须将对应的 Linux 固件放在其旁并命名为 `libkrunfw.so.5`。
+另需两版 `pvisor`（带 warm pool），动态构建须将对应的 Linux 固件放在其旁并命名为 `libkrunfw.so.5`。
 从候选 checkout 执行，使用有 cpu、memory、pids 委派的 cgroup v2；`4-7` 替换为四个可用 CPU：
 
 ```bash

@@ -96,9 +96,9 @@ chmod +x "$work/python"
 installer="$MISE_PROJECT_ROOT/scripts/install-wheel-nightly.sh"
 unset PVISOR_GITHUB_REPO PVISOR_NIGHTLY_TAG
 for included in 1 0; do
-  for missing in none pvisor pvisor-replay pvisor-daemon; do
+  for missing in none pvisor pvisor-replay; do
     rm -f "$work/pip.log"
-    for binary in pvisor pvisor-replay pvisor-daemon; do
+    for binary in pvisor pvisor-replay; do
       printf '#!/bin/sh\necho "pvisor %s"\n' "$INSTALL_TEST_VERSION" > "$work/$binary"
       chmod +x "$work/$binary"
     done
@@ -131,7 +131,7 @@ for fault in missing-index duplicate-index ambiguous missing-entry duplicate-ent
   grep -Eq 'SHA256SUMS|checksum mismatch|ambiguous platform wheel' "$work/stderr"
   test ! -e "$work/pip.log"
 done
-cp "$work/pvisor" "$work/pvisor-daemon"
+cp "$work/pvisor" "$work/pvisor-replay"
 PYTHON="$work/python" bash "$MISE_PROJECT_ROOT/scripts/install-nightly.sh" > "$work/stdout" 2> "$work/stderr"
 grep -Fxq "pVisor $INSTALL_TEST_VERSION" "$work/stdout"
 cat > "$work/curl" <<'SH'

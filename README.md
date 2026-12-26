@@ -61,7 +61,7 @@ after exit. First use downloads the image. Follow the
 [Docker walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style)
 to keep a sandbox running, execute another command, inspect it, and clean up.
 The experimental command subset includes image-based
-[`pvisor compose`](crates/pvisor-cli/README.md#compose-command-profile-experimental);
+[`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental);
 it does not implement the Docker Engine API or the full Compose specification.
 
 For the supported Unix command profile, `alias docker=pvisor` uses the same
@@ -151,8 +151,8 @@ Capabilities depend on the interface, executor, and platform.
 - Native Sessions: use `pvisor spawn` with Host, OCI, or VM execution and explicit staging for review/apply.
 - Agent plugins: [Pi, DSH and Codex task adapters](plugins/README.md) use native `spawn → review → apply/drop`; built-in Agent tools remain separate.
 - Embedded runtime: integrate the [Rust runtime](crates/pvisor/README.md).
-- Platform APIs: use the [local daemon](crates/pvisor-daemon/README.md) for partial OpenSandbox/E2B SDK profiles on Linux/KVM, or the [containerd shim](crates/pvisor-shim/README.md).
-- Container workflows: the experimental [Docker-style CLI](crates/pvisor-cli/README.md#docker-command-profile-experimental) runs one VM per container.
+- Platform APIs: use the [local daemon](apps/cli/DAEMON.md) for partial OpenSandbox/E2B SDK profiles on Linux/KVM, or the [containerd shim](apps/shim/README.md).
+- Container workflows: the experimental [Docker-style CLI](apps/cli/README.md#docker-command-profile-experimental) runs one VM per container.
 
 These interfaces have separate lifecycle and capability contracts. Daemon APIs do not expose native Session stage/apply semantics. Container staged
 binds have their own review/apply/drop contract. Start with the

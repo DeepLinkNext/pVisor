@@ -139,7 +139,7 @@ def product_hashes():
     selected = [REPO / "Cargo.toml", REPO / "Cargo.lock", REPO / ".cargo/config.toml"]
     selected += [
         p
-        for base in ("crates", "vendor/fuser")
+        for base in ("apps", "crates", "vendor/fuser")
         for p in (REPO / base).rglob("*")
         if p.is_file()
         and ".data" not in p.parts

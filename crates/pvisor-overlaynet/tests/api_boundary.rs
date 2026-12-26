@@ -257,7 +257,9 @@ fn callers_use_declared_api_items_even_in_platform_specific_sources() {
             }
         }
     }
-    scan(manifest.parent().unwrap(), &names);
+    let workspace = manifest.parent().unwrap().parent().unwrap();
+    scan(&workspace.join("crates"), &names);
+    scan(&workspace.join("apps"), &names);
 }
 
 #[test]

@@ -1,16 +1,14 @@
 use super::{
     RestoredExecution, ServiceContext, SessionSelection, SessionService, check_selected_record,
-    paths::fork_stage_candidate, validate_request_id,
+    paths::{fork_stage_candidate, paths_overlap},
+    validate_request_id,
 };
 use crate::SessionState;
 use crate::VmExecutor;
 use crate::runtime::{RunRecord, default_run_home};
 use anyhow::Context;
 use pvisor_core::operation::SnapshotRamStorage;
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-};
+use std::{future::Future, path::PathBuf};
 
 pub struct ExecutionForkRequest {
     pub session: SessionSelection,
@@ -25,9 +23,6 @@ pub struct ExecutionForkRequest {
 pub enum ExecutionForkResponse {
     AlreadyAdmitted { session_id: String, stage: PathBuf },
     Finished { exit_code: i32 },
-}
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
 }
 impl SessionService {
     pub async fn fork_execution<F, Fut>(

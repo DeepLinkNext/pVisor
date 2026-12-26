@@ -46,7 +46,7 @@ impl Vm {
         source::verify_store(&config.store)?;
         let mut artifacts = BTreeMap::new();
         let mut libraries = BTreeMap::new();
-        for name in ["pvisor", "pvisor-daemon", "cache_probe"] {
+        for name in ["pvisor", "cache_probe"] {
             let dest = output.join("frozen/bin").join(name);
             let source = if name == "cache_probe" {
                 config.binary_dir.join("examples/cache_probe")
@@ -357,9 +357,9 @@ fn services() -> Result<Value> {
                 .map(|s| Path::new(std::str::from_utf8(s).unwrap_or("")).file_name())
                 .flatten();
             let service = exe.is_some_and(|s| s == "pvisor")
-                && argv.contains(&b"--pvisor-internal-host".as_slice())
-                || exe.is_some_and(|s| s == "pvisor-daemon")
-                    && argv.get(1) == Some(&b"serve".as_slice());
+                && (argv.contains(&b"--pvisor-internal-host".as_slice())
+                    || argv.get(1) == Some(&b"daemon".as_slice())
+                        && argv.get(2) == Some(&b"serve".as_slice()));
             if !service {
                 return Ok(None);
             }
@@ -472,7 +472,7 @@ fn containment(output: &Path) -> Result<Value> {
     fs::create_dir(&bin)?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
     let mut hashes = BTreeMap::new();
-    for name in ["pvisor", "pvisor-daemon", "cache_probe"] {
+    for name in ["pvisor", "cache_probe"] {
         let dest = bin.join(name);
         let hash = source::freeze(&output.join("frozen/bin").join(name), &dest)?;
         fs::set_permissions(dest, fs::Permissions::from_mode(0o700))?;
@@ -797,7 +797,8 @@ pub(super) fn worker(output: &Path) -> Result<()> {
     let address = reservation.local_addr()?;
     drop(reservation);
     let argv = strings(&[
-        "/tmp/lazy-binaries/pvisor-daemon",
+        "/tmp/lazy-binaries/pvisor",
+        "daemon",
         "serve",
         "--cache",
         "--cache-listen",

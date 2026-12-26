@@ -10,7 +10,7 @@ Host、OCI VM 和透明 host-rootfs VM 的完整命令示例见
 在 Unix 上运行 `pvisor`、`pvisor --help`、`pvisor -h` 或 `pvisor help`，
 可查看两组命令，每组按字母排序。**Docker-compatible Commands** 列出 `run`、`inspect`
 等容器和镜像命令。**Agent Commands** 列出 `spawn`、`review` 等 Session 操作，
-以及 `vm-check` 等 pVisor 工具和已安装的 `daemon`、`replay` 伴随程序。
+以及 `vm-check` 等 pVisor 工具和内置的 `daemon` 命令和已安装的 `replay` 伴随程序。
 选项后的示例展示了如何运行容器和审查暂存改动。
 
 用 `pvisor container --help` 查看容器子命令和别名。
@@ -116,7 +116,7 @@ pvisor compose down
 每个服务运行在独立 VM 中，可通过名称在项目默认网络内互访。启动时可等待声明的
 依赖条件，包括健康检查和成功退出。把 `-f FILE` 和 `-p PROJECT` 放在子命令前。
 `down` 默认保留镜像与托管卷。迁移现有 Compose 项目前请核对支持的参数和示例。
-[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-cli/README.md#compose-command-profile-experimental)
+[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### 容器绑定挂载暂存（仅 Linux） {#container-staged-binds}
 
@@ -306,15 +306,15 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 
 ## Daemon 与缓存命令 {#service}
 
-`pvisor spawn` 与后续 Session 命令提供原生执行与审查；`pvisor run` 等容器命令管理独立 VM。直接调用 `pvisor-daemon` 准备模板并运行部分 OpenSandbox/E2B profile，或单独启用缓存/池组件。
+`pvisor spawn` 与后续 Session 命令提供原生执行与审查；`pvisor run` 等容器命令管理独立 VM。直接调用 `pvisor daemon` 准备模板并运行部分 OpenSandbox/E2B profile，或单独启用缓存/池组件。
 
 ```bash
-pvisor-daemon prepare-image --help
-pvisor-daemon serve --help
-pvisor-daemon memory-pool --help
+pvisor daemon prepare-image --help
+pvisor daemon serve --help
+pvisor daemon memory-pool --help
 ```
 
-为 `pvisor-daemon serve --sandbox` 添加 `--memory-pool`，启用默认关闭的独立池组件。`pvisor-daemon serve --cache` 提供缓存服务。文件查询使用 Rust 缓存客户端。Node 运行时协议供原生调用方使用，没有 daemon acquire/release 适配器。NativeRuntime 嵌入 VM 执行；checkpoint/fork 与 stage/apply API 未实现。所有权、安装与部署边界见 [daemon 指南](../guides/daemon/index.md)。
+为 `pvisor daemon serve --sandbox` 添加 `--memory-pool`，启用默认关闭的独立池组件。`pvisor daemon serve --cache` 提供缓存服务。文件查询使用 Rust 缓存客户端。Node 运行时协议供原生调用方使用，没有 daemon acquire/release 适配器。NativeRuntime 嵌入 VM 执行；checkpoint/fork 与 stage/apply API 未实现。所有权、安装与部署边界见 [daemon 指南](../guides/daemon/index.md)。
 
 其他未知名称按默认执行规则处理。不支持的控制命令 `ctrl` 是明确例外：
 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl` 在 Session 准入前
@@ -820,11 +820,14 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 ## 一套配置模型
 
 `pvisor spawn` 只有一份规范 `RunConfig`。CLI 覆盖常用字段，但 `run.inherit_env`
-当前没有对应的直接 CLI 开关。而且 `apply_safe_defaults` 当前会在未指定 `--safe` 的
+当前没有对应的直接 CLI 开关。而且 CLI 当前会在未指定 `--safe` 的
 非 Codex CLI 命令上清除环境继承；直接 `zcode` 的 host 适配又会重新启用它。
 这些 CLI 路径上的 TOML `inherit_env` 目前不能按配置值生效。
-`--config` 读取显式声明的 TOML `RunConfig`；`--spec` 要求准备好的 JSON
-`RunSpec` 用于委托执行，不能与其他 Run 覆盖项组合。pVisor 不会发现隐藏的项目配置文件。
+`--config` 读取显式声明的 TOML `RunConfig`。pVisor 不会自动发现隐藏的项目配置文件。
+
+`--spec` 在宿主机上执行已准备好的 JSON `RunSpec`，必须指定 `--result-file`，
+另可指定 `--stage` 和 `--executor host`。超时、资源限制和策略请写入 JSON。
+其他选项和替换命令会在执行前被拒绝。
 
 ```bash
 pvisor spawn \
@@ -1215,7 +1218,7 @@ staging 数据，但保留紧凑的 Run/Overlay 元数据、apply ledger 和 cap
 
 ### 共享镜像文件缓存
 
-`pvisor-daemon serve --cache` 提供 OCI 镜像文件服务，默认使用用户缓存目录下的
+`pvisor daemon serve --cache` 提供 OCI 镜像文件服务，默认使用用户缓存目录下的
 `pvisor/cache.sock`。服务端可用 `--cache-image-store DIR` 指定已有 OCI store。
 Rust 缓存客户端可通过 `PVISOR_CACHE_SERVER` 连接，并对分段读取进行 SHA-256 校验。
 可移植镜像通过 `pvisor push --to` 发布。
@@ -1231,6 +1234,6 @@ VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像�
 完整协议、限制和 SSH 远程访问方式见 [共享镜像缓存协议](shared-image-cache.md)。
 
 
-通过 `pvisor-daemon serve --sandbox --memory-pool` 启用 daemon 自有实验池；独立 `memory-pool --directory DIR` 组件使用 daemon 准备的私有配置。原生 `pvisor spawn --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
+通过 `pvisor daemon serve --sandbox --memory-pool` 启用 daemon 自有实验池；独立 `memory-pool --directory DIR` 组件使用 daemon 准备的私有配置。原生 `pvisor spawn --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
 
 物理/legacy 池丢失会使依赖 VM 失败；Linux sealed 压缩客户端保留本地恢复，停止新发布，通过 daemon `--memory-pool-mode compressed` 选择。启用与预算见 [daemon 池](../guides/daemon/index.md#memory-pool)；历史 macOS 压缩池结果保留其[版本范围](../design/memory-optimization/proof-of-concept.md#v1-integration)。

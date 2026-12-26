@@ -153,13 +153,12 @@ impl Remote {
     pub fn close(&mut self, e: &mut Evidence) -> Result<()> {
         self.worker.close()?;
         ensure!(
-            e.manifest["daemon_sha256"] == sha(&e.root.join("frozen/bin/pvisor-daemon"))?,
+            e.manifest["daemon_sha256"] == sha(&e.root.join("frozen/bin/pvisor"))?,
             "cache daemon changed"
         );
         Ok(())
     }
     pub fn prepare(e: &mut Evidence, config: &Config, workload: &str) -> Result<Self> {
-        ensure!(config.daemon.is_file(), "remote requires daemon");
         let ubuntu = e
             .images
             .iter()
@@ -193,8 +192,7 @@ impl Remote {
         let frozen = e.root.join("frozen/bin");
         fs::create_dir_all(&frozen)?;
         fs::copy(&e.binary, frozen.join("pvisor"))?;
-        fs::copy(&config.daemon, frozen.join("pvisor-daemon"))?;
-        e.manifest["daemon_sha256"] = json!(sha(&frozen.join("pvisor-daemon"))?);
+        e.manifest["daemon_sha256"] = json!(sha(&frozen.join("pvisor"))?);
         let probe = frozen.join("cache_probe");
         fs::copy(
             config
@@ -717,7 +715,8 @@ pub(super) fn worker(root: &Path) -> Result<()> {
         config["token"].as_str().context("cache token")?.into(),
     )]);
     let argv = args(&[
-        "/tmp/lazy-binaries/pvisor-daemon",
+        "/tmp/lazy-binaries/pvisor",
+        "daemon",
         "serve",
         "--cache",
         "--cache-listen",
@@ -956,15 +955,13 @@ fn pivot(root: &Path) -> Result<()> {
     let bin = private.join("tmp/lazy-binaries");
     fs::create_dir(&bin)?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
-    let mut receipts = json!({});
-    for name in ["pvisor", "pvisor-daemon"] {
-        let frozen = root.join("frozen/bin").join(name);
-        let expected = sha(&frozen)?;
-        fs::copy(&frozen, bin.join(name))?;
-        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700))?;
-        ensure!(sha(&bin.join(name))? == expected, "launch copy mismatch");
-        receipts[name] = json!(expected);
-    }
+    let frozen = root.join("frozen/bin/pvisor");
+    let expected = sha(&frozen)?;
+    let launch = bin.join("pvisor");
+    fs::copy(&frozen, &launch)?;
+    fs::set_permissions(&launch, fs::Permissions::from_mode(0o700))?;
+    ensure!(sha(&launch)? == expected, "launch copy mismatch");
+    let receipts = json!({"pvisor":expected});
     let mut receipt = json!({"host_private_root":private,"binds":binds,"aliases":aliases,"binaries":receipts,"entered":false,"old_root_detached":false});
     save(&root.join("containment-chroot.json"), &receipt)?;
     mount(Some(&s(&private)), &private, None, libc::MS_BIND, None)?;
@@ -994,14 +991,10 @@ fn pivot(root: &Path) -> Result<()> {
         (after.dev(), after.ino()) == identity,
         "evidence identity changed"
     );
-    for name in ["pvisor", "pvisor-daemon"] {
-        let expected = receipts[name].as_str().unwrap();
-        ensure!(
-            sha(&Path::new("/tmp/lazy-binaries").join(name))? == expected
-                && sha(&root.join("frozen/bin").join(name))? == expected,
-            "frozen/launch binary changed"
-        );
-    }
+    ensure!(
+        sha(Path::new("/tmp/lazy-binaries/pvisor"))? == expected && sha(&frozen)? == expected,
+        "frozen/launch binary changed"
+    );
     receipt["entered"] = json!(true);
     receipt["old_root_detached"] = json!(true);
     receipt["mountinfo"] = json!(fs::read_to_string("/proc/self/mountinfo")?);

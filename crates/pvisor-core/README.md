@@ -55,7 +55,7 @@ Core defines native CPU QoS and telemetry through `cpu`, `memory` and execution
 contracts, not distributed scheduling or admission. `node::EnvironmentLayer`
 identifies local image revisions with `handle` / `manifest_digest`; node image/RAM
 ownership and snapshot implementation belong to `pvisor`. The separate
-`pvisor-daemon` owns node-local sandbox admission and lifecycle.
+`pvisor daemon` owns node-local sandbox admission and lifecycle.
 
 Cgroup observation directories use Linux path syntax even when validated on a
 Windows host. Snapshot stores and live RAM backing files instead use the local

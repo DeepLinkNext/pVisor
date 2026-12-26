@@ -6,7 +6,7 @@ production reliability. Seeds reproduce scenario/payload choices; OS scheduling
 and dynamically allocated sandbox IDs remain nondeterministic.
 
 Prepare a digest-pinned native Ubuntu template and build/freeze the daemon and
-its adjacent firmware first; see the [daemon guide](../crates/pvisor-daemon/README.md).
+its adjacent firmware first; see the [daemon guide](../apps/cli/DAEMON.md).
 An existing pooled-image store and SDK Python environment are required. No image
 pull, Docker daemon, global sysctl/cache change or memory-filling workload is used.
 
@@ -18,7 +18,7 @@ systemd-run --user --quiet --collect --unit=pvisorchaosanchor \
 systemctl --user set-property --runtime pvisorchaos.slice \
   MemoryMax=2G MemoryHigh=1536M MemorySwapMax=0 CPUQuota=400% TasksMax=2048
 python3 tests/daemon_chaos.py \
-  --binary /absolute/frozen/pvisor-daemon \
+  --binary /absolute/frozen/pvisor \
   --prepared-manifest /absolute/images/native-ubuntu.json \
   --pool-store /absolute/images/store \
   --sdk-python /absolute/sdk-venv/bin/python \

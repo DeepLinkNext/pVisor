@@ -40,6 +40,7 @@ pub use lazy::prepare_vm_image;
 pub use lazy::{LazyImage, open_image_handle_for_host, open_image_handle_for_vm};
 
 pub use crate::env::cache::SERVER_ENV;
+pub use crate::image::oci::PreparedImage;
 
 fn architecture() -> &'static str {
     match std::env::consts::ARCH {

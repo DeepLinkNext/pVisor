@@ -32,7 +32,7 @@ toolchain; native runners own discovery, selection and results.
 | Layer | Location | What it checks |
 | --- | --- | --- |
 | Rust implementation tests | `#[cfg(test)]` modules beside implementations | Private logic, invariants and private-state regressions |
-| Rust contracts and integration | `crates/*/tests/` | Public APIs, durable records, CLI and cross-component workflows |
+| Rust contracts and integration | `crates/*/tests/`, `apps/*/tests/` | Public APIs, durable records, CLI and cross-component workflows |
 | Python unit | `tests/unit/` | Logic, formats, policy and adapter decisions with external operations mocked |
 | Python process regression | `tests/regression/` | Real children, toolchains, PTYs and process-lifecycle boundaries |
 | Feature specifications and regressions | `tests/spec/<feature>/` | Native Scrut product contracts and their co-located executable regressions; see [specification layout](spec/README.md) |
@@ -186,7 +186,7 @@ the Linux CLI tests. The plugin scenarios, Scrut jobs and Bats/Go shards reuse i
 Each Scrut job prepares real Host/KVM prerequisites and uploads its own report,
 log and case resources.
 The artifact includes `pvisor-replay`, the matching repository-built firmware
-library and its source receipt, as well as the static CLI and daemon.
+library and its source receipt, as well as the static CLI with built-in daemon commands.
 Linux VM/SDK cases explicitly use host rootfs `/` and `/usr/bin/python3`;
 image cases use `mirror.gcr.io/library/ubuntu:24.04`. The `container` feature
 installs both crun and runc and selects crun. J02 explicitly supplies

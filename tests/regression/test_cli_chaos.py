@@ -36,7 +36,6 @@ class CliChaosSafetyTests(unittest.TestCase):
         binary = root / "bin/pvisor"
         binary.parent.mkdir()
         binary.symlink_to(sys.executable)
-        binary.with_name("pvisor-daemon").write_bytes(b"fingerprint-only")
         return chaos.Campaign(
             SimpleNamespace(
                 output=root / "evidence",

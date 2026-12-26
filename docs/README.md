@@ -336,7 +336,7 @@ daemon Sandbox API and containerd shim identities and exposed capabilities.
 It summarizes the owning references and source contracts; it must not promote
 underlying VM or pool tests into daemon SDK conformance or deployment evidence.
 Cache diagnostics use the Rust client; the cache server uses
-`pvisor-daemon serve --cache`. Human review and execution volume are independent:
+`pvisor daemon serve --cache`. Human review and execution volume are independent:
 more parallel tasks alone do not establish automatic acceptance or RL benefits.
 
 The CLI reference owns staging/storage defaults and parameter grammar; the
@@ -661,7 +661,7 @@ or evidence of completed research:
   protocols and the internal whiteout sample-path issue remain outstanding.
 - `guides/ci` and `reference/exit-codes`: copyable failure/timeout commands have
   expected return codes, retained-file behavior, and real output samples.
-  `crates/pvisor-cli/tests/documentation_json.rs` executes both paths and checks that candidates
+  `apps/cli/tests/documentation_json.rs` executes both paths and checks that candidates
   remain staged. This is local Linux coverage, not a hosted-runner measurement.
 
 Validate content and build before updating bilingual revision hashes:

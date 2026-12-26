@@ -51,7 +51,7 @@ Select `startup/image_compare.json`, `startup/image_lazy_compare.json` or
 
 - `PVISOR_BENCH_LAB`: owned `.data` lab directory.
 - `PVISOR_BENCH_PREPARED_STORE`: verified immutable cache store.
-- `PVISOR_BENCH_BINARY_DIR`: matching prepared `pvisor` and `pvisor-daemon`.
+- `PVISOR_BENCH_BINARY_DIR`: matching prepared `pvisor`.
 - `PVISOR_BENCH_CPUS` and `PVISOR_BENCH_SERVICE_CPUS`: disjoint available sets,
   defaulting to `12,13` and `14,15`.
 - `PVISOR_BENCH_FIRMWARE`: dynamic firmware; default `libkrunfw.so.5` beside binaries.
@@ -120,7 +120,7 @@ executable-adjacent Linux firmware; do not pass a template firmware override.
 Prepare the inputs and compile the harness before starting the delegated scope:
 
 ```sh
-/prepared/pvisor-daemon prepare-image --name ubuntu --image ubuntu:24.04 \
+/prepared/pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 \
   --images-dir /prepared/images
 cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml \
   --bin pvisor-benchmarks
@@ -128,7 +128,7 @@ systemd-run --user --scope --unit="pvisor-warm-$$" --quiet \
   -p Delegate=yes -p CPUQuota=400% -p MemoryMax=2G -p MemorySwapMax=0 \
   env PVISOR_BENCH_DAEMON_IMAGES=/prepared/images PVISOR_BENCH_DAEMON_IMAGE=ubuntu \
   taskset -c 4,5,6,7 benchmark/criterion/target/release/pvisor-benchmarks \
-  startup/daemon_warm_pool.json --binary /prepared/pvisor-daemon \
+  startup/daemon_warm_pool.json --binary /prepared/pvisor \
   --output benchmark/startup/.data/NEW-warm-pool \
   --criterion-output benchmark/startup/.data/NEW-criterion
 ```

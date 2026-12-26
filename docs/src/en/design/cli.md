@@ -56,13 +56,21 @@ Embedded callers can use the cooperative AgentCtl protocol to quiesce participat
 
 ## Configuration precedence
 
-`--config` accepts TOML `RunConfig`; `--spec` accepts prepared JSON `RunSpec`. Explicit scalar options override file values; repeated list options replace the complete list; the command after `--` replaces `run.command`. `--container-image` and `--rootfs` can infer a matching executor, though automation should specify `--executor` explicitly.
+`--config` loads a TOML `RunConfig` instead of personal Agent defaults. The command
+after `--` replaces `run.command`. The CLI resolves the program, executor and
+Gateway routes before applying the safe preset directly to `RunConfig`. Explicit
+CLI settings override preset and file defaults. File rules append unless cleared.
+`--container-image` and `--rootfs` can infer an executor; automation should set
+`--executor` explicitly.
+
+`--spec` takes a prepared JSON `RunSpec` and bypasses configuration merging.
+It requires `--result-file` and permits only `--stage` and `--executor host` in addition.
 
 The public workflow is simple: start a Session, inspect evidence, then decide what to do with staged effects. See [Executors](../guides/executors/index.md) for provider behavior and [CLI reference](../reference/cli.md) for all options.
 
 ## Core commands and service boundaries
 
-Top-level commands follow their objects: container commands manage independent VMs, while Session/workspace operations remain flat. Sandbox lifecycle and optional pool ownership use the separate `pvisor-daemon` executable; Image publication uses `pvisor push`. Cache serving uses `pvisor-daemon serve --cache`. `replay` creates Sessions from trajectories. Root help has three groups: Commands for Docker-compatible container operations, Agent Commands for Session execution, review and checkpoints, and Tools for daemon services, replay and feature queries. See the [CLI reference](../reference/cli.md) for the command list and `pvisor help COMMAND` for options.
+Root help separates Docker-compatible commands from Agent Commands. The latter include Session operations, the built-in `pvisor daemon` command and the installed `replay` companion. The manager, memory pool, cache worker and VM supervisors run as separate processes using the same `pvisor` executable. Ordinary Sessions do not require a running daemon. See the [CLI reference](../reference/cli.md) for the command list and `pvisor help COMMAND` for options.
 
 | Responsibility | Entry |
 |---|---|
@@ -70,22 +78,22 @@ Top-level commands follow their objects: container commands manage independent V
 | Inspect, review and accept file changes | `inspect`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
-| Local sandbox lifecycle | `pvisor-daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
-| Immutable image cache | Rust CacheClient; `pvisor-daemon serve --cache` |
-| Optional daemon-owned shared pages | `pvisor-daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
+| Local sandbox lifecycle | `pvisor daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
+| Immutable image cache | Rust CacheClient; `pvisor daemon serve --cache` |
+| Optional daemon-owned shared pages | `pvisor daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
 Resource tools use their own executables. Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. Direct `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` explicitly reject with migration guidance instead of default-running a workload; `pvisor spawn -- ctrl` remains explicit workload intent, not a control API alias.
 
 ```bash
-pvisor-daemon serve --help
-pvisor-daemon protocol
+pvisor daemon serve --help
+pvisor daemon protocol
 pvisor push --help
-pvisor-daemon memory-pool --help
+pvisor daemon memory-pool --help
 ```
 
-Use `pvisor-daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.
+Use `pvisor daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.
 
 Tools come from a static table and only a trusted installation directory; discovery neither searches PATH nor executes companions. The directory/executables belong to the current user or root, must not be group/world writable, and reject symlinks. Unix `exec` preserves argv, stdio, signals and exit codes. Tool `--help`/`--version` arguments pass through unchanged, and tools cannot shadow Session commands. See the [daemon architecture](daemon/index.md) and [operations](daemon/operations.md) for sandbox deployment and native resource budgets.
 
@@ -108,10 +116,11 @@ process-entry or argument-parsing overhead.
 
 ## Implementation ownership {#implementation-ownership}
 
-`cli/host.rs` owns typed owner bootstrap and live VM option validation;
-`cli/host_service.rs` owns frontend/owner lifecycle, record-based routing and
-protocol compatibility. `cli/host_process.rs` owns process trees and terminal
-handoff; `cli/host_image.rs` retains macOS loaded/disk Mach-O UUID checks.
+In `apps/cli/src/`, `host/protocol.rs` defines typed bootstrap messages and
+`session/live_vm.rs` validates live VM options. `host/frontend.rs` routes requests
+and launches the owner in `host/owner.rs`. `host/process.rs` manages process
+trees and terminal handoff; `host/executable.rs` verifies executable identity
+with `host/macho.rs` checking loaded and on-disk Mach-O UUIDs on macOS.
 `runtime/host_transport.rs` shares private paths, bounded newline JSON and peer
 checks. Instance control uses `pvisor-instance-control-3`, independently of caller
 binary digest. Internal `SessionCommand` DTOs currently cover all commands, but only
@@ -121,6 +130,6 @@ Core owns shared Host envelopes and supervisor definitions; daemon admission is
 unchanged. See [owner lifecycle](architecture.md#host-session-service) and
 [existing internal channels and cleanup order](architecture.md#owner-internal-control).
 
-`cli/run.rs` owns new Session configuration and startup. `cli/run/lifecycle.rs` owns workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
+`session/args.rs` and `session/config.rs` parse and merge launch options. `session/spawn.rs` starts configured Sessions; `session/spec.rs` runs prepared JSON without reapplying defaults. `session/layout.rs` resolves workspace and storage paths. `session/execution.rs` wires drivers, reports executor outcomes and waits for completion. `session/fork.rs` handles workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
 
 Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. Gateway persists canonical events and excludes drafts before actor dispatch; it has no live Markdown compatibility option or retired draft projection command.

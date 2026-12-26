@@ -36,7 +36,7 @@ position 的 offset 是从 0 开始的记录序号，不是字节 offset，也�
 └── events.trace.jsonl         一行 header + 零到多行 Record；写入模式为 0600
 ```
 
-CLI 的 `JournalRecording::open()` 在 destination 没有扩展名时选用上述文件名；有扩展名时直接作为文件路径。锁附着在这个文件 FD 上，没有独立 `.lock` 或 WAL 文件。新的父目录通过 durable mkdir helper 创建并同步目录项，但不自动保证整个路径树为私有 0700；应由调用方选定可信目录。
+CLI 普通启动与恢复执行采用相同的 Journal 策略。显式指定的本地路径有扩展名时直接作为文件路径，否则在目录下使用 `events.trace.jsonl`。未指定路径时，Gateway 捕获或 OverlayNet 代理模式写入 Session 存储的 `.capture` 目录，其他情况使用内存 Journal。锁附着在文件描述符上，没有独立 `.lock` 或 WAL 文件。新的父目录通过 durable mkdir helper 创建并同步目录项，但不自动保证整个路径树为私有 0700；应由调用方选定可信目录。
 
 文件是 UTF-8 JSON 文本，没有固定二进制页、长度前缀或磁盘 hash footer。索引只在内存中，重新打开时扫描重建；没有 sidecar index、分段或自动 GC。SHA-256 用于当前句柄的事件去重，不是磁盘防篡改链。
 

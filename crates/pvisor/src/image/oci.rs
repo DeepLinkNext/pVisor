@@ -166,13 +166,19 @@ struct ImageReference {
     reference: String,
 }
 
+/// Resolved OCI launch defaults. This metadata does not retain the image backing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedImage {
+    /// Local root for this attachment; not portable across processes or hosts.
     #[serde(skip)]
     pub rootfs: PathBuf,
+    /// Digest of the selected image.
     pub digest: String,
+    /// Image environment before explicit launch overrides.
     pub env: BTreeMap<String, String>,
+    /// Default executable and arguments preceding `cmd`.
     pub entrypoint: Vec<String>,
+    /// Arguments appended to the entrypoint when no command was supplied.
     pub cmd: Vec<String>,
 }
 

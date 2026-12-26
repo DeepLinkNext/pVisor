@@ -214,9 +214,7 @@ impl Stage {
         for name in ["tools", "harness", "trials", "pairs", "clients"] {
             fs::create_dir(batch.join(name))?;
         }
-        for name in ["pvisor", "pvisor-daemon"] {
-            fs::copy(binary_dir.join(name), batch.join("tools").join(name))?;
-        }
+        fs::copy(binary_dir.join("pvisor"), batch.join("tools/pvisor"))?;
         fs::copy(
             binary_dir.join("examples/cache_probe"),
             batch.join("tools/cache_probe"),
@@ -312,8 +310,9 @@ impl Stage {
         let service_log = File::create(batch.join("cache-service.log"))?;
         let mut cmd = Command::new("taskset");
         cmd.args(["-c", &service_cpu_text])
-            .arg(batch.join("tools/pvisor-daemon"))
+            .arg(batch.join("tools/pvisor"))
             .args([
+                "daemon",
                 "serve",
                 "--cache",
                 "--cache-listen",

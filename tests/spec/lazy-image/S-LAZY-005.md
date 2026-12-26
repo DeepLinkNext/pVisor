@@ -7,7 +7,7 @@ and imports it into another daemon-compatible catalog. Profile flags, commands,
 environment, E2B resource/version settings and the pinned image survive; only
 host-local paths are rebound. Import does not fetch data objects.
 
-**Prerequisites**: Executable `SUBJECT_BIN`, matching sibling `pvisor-daemon`,
+**Prerequisites**: Executable `SUBJECT_BIN`,
 Python 3, Bash, OpenSSL, loopback sockets and an amd64 host. Existing prepare-image
 fixes linux/amd64 even without RUN and rejects arm64 hosts; guest and execd/envd
 execution is not tested.
@@ -15,12 +15,11 @@ execution is not tested.
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" use S-LAZY-005 --timeout 180 <<'CASE'
 > source "$PVISOR_PROJECT_ROOT/tests/spec/lazy-image/regression/fixtures.bash"
-> lazy_require_daemon
 > case "$(uname -m)" in x86_64) ;; *) echo 'prepare-image requires an amd64 host' >&2; exit 77 ;; esac
 > lazy_start_registry amd64
 > publisher="$CASE_ROOT/publisher"
-> "$LAZY_DAEMON_BIN" prepare-image --name native --image "$LAZY_OCI" --images-dir "$publisher"
-> "$LAZY_DAEMON_BIN" prepare-image --name e2b --image "$LAZY_OCI" --images-dir "$publisher" --e2b --cpu-millis 1500 --memory-mib 768
+> "$SUBJECT_BIN" daemon prepare-image --name native --image "$LAZY_OCI" --images-dir "$publisher"
+> "$SUBJECT_BIN" daemon prepare-image --name e2b --image "$LAZY_OCI" --images-dir "$publisher" --e2b --cpu-millis 1500 --memory-mib 768
 > lazy_stop_registry
 > python3 - "$publisher" <<'PY'
 > import json, sys

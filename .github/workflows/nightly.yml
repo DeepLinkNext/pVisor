@@ -257,4 +257,4 @@ jobs:
 
             The Linux sandbox daemon requires KVM access and delegated cgroup v2. See the installation guide for VM and daemon setup.
 
-            Both wheels install native `pvisor` and local companion scripts directly; both platforms include the independently built `pvisor-daemon` executable. The Python package is a version marker, not a launcher. Built with local version `+${{ needs.meta.outputs.local_version }}` (base version from `pyproject.toml`).
+            Both wheels install native `pvisor` (including `pvisor daemon`) and `pvisor-replay`. The Python package is a version marker, not a launcher. Built with local version `+${{ needs.meta.outputs.local_version }}` (base version from `pyproject.toml`).

@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_call:
+    inputs:
+      external_macos:
+        description: The caller schedules and gates macOS independently
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       case_gate:
@@ -21,6 +26,10 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  macos:
+    if: ${{ !inputs.external_macos }}
+    uses: ./.github/workflows/macos.yml
+
   linux-compat:
     uses: ./.github/workflows/linux-compat.yml
 
@@ -172,17 +181,14 @@ jobs:
           retention-days: 7
 
   feature-native:
-    name: Feature ${{ matrix.feature }} / Cargo / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Feature ${{ matrix.feature }} / Cargo / ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        os: [ubuntu-latest, macos-latest]
         feature: [docker-cli, docker-compose]
-    env:
-      FEATURE: ${{ matrix.feature }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-env
@@ -193,45 +199,23 @@ jobs:
         with:
           shared-key: ci-feature-native
       - run: mise run smoke
-      - name: Run only this feature's conventional Cargo regressions
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/feature-native"
-          mise run test-feature-native -- "$FEATURE" 2>&1 | tee "$RUNNER_TEMP/feature-native/task.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: ./.github/actions/test-feature-native
         with:
-          name: feature-${{ matrix.feature }}-cargo-${{ matrix.os }}
-          path: ${{ runner.temp }}/feature-native
-          if-no-files-found: error
-          retention-days: 7
+          feature: ${{ matrix.feature }}
 
   agent-plugins:
-    name: Agent plugin contracts / ${{ matrix.os }} / Node ${{ matrix.node }}
-    runs-on: ${{ matrix.os }}
+    name: Agent plugin contracts / ubuntu-latest / Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         node: ["22.19.0", "24"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/test-agent-plugins
         with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-          cache-dependency-path: plugins/test/hosts/package-lock.json
-      - name: Test documented adapter and package contracts
-        run: npm test --prefix plugins
-      - name: Install pinned host loader fixtures without lifecycle scripts
-        run: npm ci --prefix plugins/test/hosts --ignore-scripts --legacy-peer-deps --no-audit --no-fund
-      - name: Test actual Pi and DSH loaders
-        run: |
-          npm run test:hosts --prefix plugins -- \
-            "$PWD/plugins/test/hosts/node_modules/@earendil-works/pi-coding-agent" \
-            "$PWD/plugins/test/hosts/node_modules/@deepseek-ai/dsh-tools"
+          node: ${{ matrix.node }}
 
   windows:
     name: Windows
@@ -256,12 +240,9 @@ jobs:
       - run: mise run lint-api-docs
 
   spec-fixtures:
-    name: Scrut fixtures / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Scrut fixtures / ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-env
@@ -326,9 +307,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - component: daemon
-            package: pvisor-daemon
-            test_args: ""
           - component: shim
             package: pvisor-shim
             test_args: ""
@@ -381,23 +359,6 @@ jobs:
             shard: pvisor
             packages: pvisor pvisor-vm
             prepare_pvisor: true
-          - platform: macOS
-            os: macos-latest
-            shard: core
-            packages: >-
-              pvisor-journal pvisor-guest pvisor-containers pvisor-shim pvisor-core pvisor-gateway
-              pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
-            prepare_pvisor: false
-          - platform: macOS
-            os: macos-latest
-            shard: pvisor
-            packages: pvisor pvisor-vm
-            prepare_pvisor: true
-          - platform: macOS
-            os: macos-latest
-            shard: cli
-            packages: pvisor-cli
-            prepare_pvisor: true
     steps:
       - uses: actions/checkout@v4
 
@@ -428,14 +389,11 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm
 
-      # macOS needs the Hypervisor entitlement on the product binary. Running
-      # the same recipe on Linux also keeps the smoke-test setup identical.
       - name: Build and smoke-test pVisor product binary
         if: matrix.prepare_pvisor
         run: mise run smoke
 
       - name: Common VM API workload / KVM
-        # Hosted Apple Silicon runners cannot create nested HVF VMs.
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         shell: bash
         run: |
@@ -688,20 +646,8 @@ jobs:
         if: matrix.shard == 'core'
         run: mise run test-doc
 
-      - name: Test portable daemon cache service on macOS
-        if: runner.os == 'macOS' && matrix.shard == 'core'
-        run: mise run test -- pvisor-daemon -- --test cache
-
-      - name: Report macOS Hypervisor availability
-        if: runner.os == 'macOS'
-        run: sysctl kern.hv_support
-
       - name: Run ${{ matrix.shard }} tests
-        if: matrix.shard != 'cli'
         run: mise run test-rust -- ${{ matrix.packages }}
-      - name: Run CLI tests outside the dedicated Docker and Compose jobs
-        if: matrix.shard == 'cli'
-        run: mise run test-rust -- pvisor-cli -- -E 'not (binary(=docker_cli) | binary(=docker_p0_cli) | binary(=docker_staged_cli) | binary(=docker_staged_native) | binary(=compose_cli))'
 
   linux-product:
     name: Build Linux x86_64 CLI test artifact
@@ -861,13 +807,9 @@ jobs:
           if-no-files-found: error
 
   gateway-features:
-    name: Gateway-enabled runtime and CLI / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Gateway-enabled runtime and CLI / ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-env
@@ -994,17 +936,14 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [agent-plugins, checks, python, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
+    needs: [macos, agent-plugins, checks, python, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every CI shard to pass
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ toJSON(needs) }}
+          EXTERNAL_MACOS: ${{ inputs.external_macos || false }}
         run: |
-          for result in ${RESULTS}; do
-            if [[ "${result}" != "success" ]]; then
-              echo "A required CI job finished with: ${result}" >&2
-              exit 1
-            fi
-          done
+          jq -e 'to_entries | all(.value.result ==
+            (if .key == "macos" and env.EXTERNAL_MACOS == "true" then "skipped" else "success" end))' <<< "$RESULTS"

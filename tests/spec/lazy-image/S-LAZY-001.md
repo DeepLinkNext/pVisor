@@ -7,22 +7,21 @@ its OCI export spelling; daemon service help retains cache serving.
 Help and invocations of the retired local base preparation commands
 do not initialize image, container, daemon or Session state or mutate inputs.
 
-**Prerequisites**: Matching executable `SUBJECT_BIN` and sibling `pvisor-daemon`,
+**Prerequisites**: Executable `SUBJECT_BIN`,
 Python 3 and Bash. No VM, FUSE, registry or network service is used.
 
 ```scrut {output_stream: combined, timeout: 40s}
 $ python3 "$TESTDIR/../fixture.py" use S-LAZY-001 --timeout 30 <<'CASE'
 > source "$PVISOR_PROJECT_ROOT/tests/spec/lazy-image/regression/fixtures.bash"
-> lazy_require_daemon
 > pvisor image --help > image-help
 > pvisor image pull --help > pull-help
 > grep -F -- '--platform' pull-help
 > pvisor build --help > build-help
 > grep -F -- 'type=oci,dest=PATH' build-help
 > ! grep -Eq '^[[:space:]]+(prepare-image|registry|publish)[[:space:]]' image-help
-> "$LAZY_DAEMON_BIN" serve --help > service-help
+> "$SUBJECT_BIN" daemon serve --help > service-help
 > grep -F -- '--cache' service-help
-> pvisor daemon serve --help > forwarded-help
+> pvisor help daemon serve > forwarded-help
 > cmp service-help forwarded-help
 > pvisor --help > root-help
 > ! grep -Eq '^[[:space:]]+cache[[:space:]]' root-help

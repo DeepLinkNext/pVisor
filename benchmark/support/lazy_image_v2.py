@@ -211,23 +211,23 @@ def copy_launch_binaries(frozen_dir, private_root):
     directory = private_root / "tmp/lazy-binaries"
     directory.mkdir(mode=0o700)
     receipt = {}
-    for name in ("pvisor", "pvisor-daemon"):
-        source = frozen_dir / name
-        if not stat.S_ISREG(source.lstat().st_mode):
-            raise RuntimeError(f"frozen binary is not a regular file: {source}")
-        expected = lazy_startup.sha(source)
-        destination = directory / name
-        shutil.copyfile(source, destination)
-        destination.chmod(0o700)
-        copied = lazy_startup.sha(destination)
-        if copied != expected or lazy_startup.sha(source) != expected:
-            raise RuntimeError(f"launch binary copy hash mismatch: {name}")
-        receipt[name] = dict(
-            frozen_path=str(source),
-            launch_path="/tmp/lazy-binaries/" + name,
-            frozen_sha256=expected,
-            launch_sha256=copied,
-        )
+    name = "pvisor"
+    source = frozen_dir / name
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise RuntimeError(f"frozen binary is not a regular file: {source}")
+    expected = lazy_startup.sha(source)
+    destination = directory / name
+    shutil.copyfile(source, destination)
+    destination.chmod(0o700)
+    copied = lazy_startup.sha(destination)
+    if copied != expected or lazy_startup.sha(source) != expected:
+        raise RuntimeError(f"launch binary copy hash mismatch: {name}")
+    receipt[name] = dict(
+        frozen_path=str(source),
+        launch_path="/tmp/lazy-binaries/" + name,
+        frozen_sha256=expected,
+        launch_sha256=copied,
+    )
     return receipt
 
 
@@ -241,15 +241,15 @@ def validate_launch_tree(root):
             or stat.S_IMODE(metadata.st_mode) != mode
         ):
             raise RuntimeError(f"unsafe private launch ancestor: {path}")
-    for name in ("pvisor", "pvisor-daemon"):
-        path = root / "tmp/lazy-binaries" / name
-        metadata = path.lstat()
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o700
-        ):
-            raise RuntimeError(f"unsafe private launch executable: {path}")
+    name = "pvisor"
+    path = root / "tmp/lazy-binaries" / name
+    metadata = path.lstat()
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise RuntimeError(f"unsafe private launch executable: {path}")
 
 
 def verify_launch_binaries(binaries, root=Path("/")):

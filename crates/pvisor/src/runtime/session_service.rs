@@ -14,7 +14,11 @@ pub use apply_command::{
     ProjectApplyScope,
 };
 mod capture;
+mod configured;
+pub use configured::{ConfiguredLaunch, StageLaunch};
 mod effects;
+mod filesystem;
+pub use filesystem::{LaunchFilesystem, validate_prepared_workspace_request};
 mod fork;
 mod handoff;
 pub use fork::{ExecutionForkRequest, ExecutionForkResponse};

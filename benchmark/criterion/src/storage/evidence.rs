@@ -24,8 +24,6 @@ pub(super) struct Config {
     #[serde(default)]
     pub binary: PathBuf,
     #[serde(default)]
-    pub daemon: PathBuf,
-    #[serde(default)]
     pub inputs: PathBuf,
     #[serde(default)]
     pub baseline: PathBuf,

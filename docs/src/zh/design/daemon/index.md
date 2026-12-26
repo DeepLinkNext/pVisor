@@ -1,6 +1,6 @@
 # 单节点 Daemon 架构
 
-`pvisor-daemon` 为单机 VM 提供 OpenSandbox/E2B 生命周期与数据接口。API 进程持久化准入和意图，独立 supervisor 拥有运行中的 VM、guest 控制和协议适配，可跨 API 重启保留沙箱。外部编排负责主机选择与业务工作流。
+`pvisor daemon` 为单机 VM 提供 OpenSandbox/E2B 生命周期与数据接口。API 进程持久化准入和意图，独立 supervisor 拥有运行中的 VM、guest 控制和协议适配，可跨 API 重启保留沙箱。外部编排负责主机选择与业务工作流。
 
 ## 职责划分 {#architecture}
 
@@ -16,7 +16,7 @@
 | 原生 pVisor | Supervisor 嵌入 VM 执行；公开 Session 工作流仍独立 | 自动暴露 stage/checkpoint API |
 | 原生 node 运行时 | 独立不可变 backing 协议 | 自动 daemon 获取／共享 |
 | Daemon 池组件 | `serve --sandbox --memory-pool` 启用的可选独立池 | 池进程／宿主重启恢复；node acquire/release |
-| Rust CacheClient / `pvisor-daemon serve --cache` | OCI 准备／发布／读取与缓存服务 | Sandbox 生命周期 |
+| Rust CacheClient / `pvisor daemon serve --cache` | OCI 准备／发布／读取与缓存服务 | Sandbox 生命周期 |
 
 Runtime trait 只有一个实现：VM-only NativeRuntime。独立 supervisor 嵌入 `pvisor::PVisor`，只配置 VmExecutor，跨 daemon 重启保留 RunHandle。执行经 `SessionService` 启动；live status/pause/resume/termination 复用进程内 `Execution`，supervisor 另行校验归属、就绪与确认删除。没有 host/OCI/pull 降级。可执行程序的 `serve` 命令使用必需的 `--images-dir`/`--cgroup-root` 构造 NativeRuntime；同步内部 VM 派发先于 Tokio，隐藏 supervisor 命令负责 supervisor 派发。见[运维](operations.md#deployment)。
 
@@ -113,4 +113,4 @@ OpenSandbox 发布 44772/18080 两个逻辑端点，E2B 发布 49983。它们均
 
 实现归属：`daemon/models.rs` 定义 schema 与资源校验，`daemon/store.rs` 持久化逐沙箱记录，`daemon/mod.rs` 编排准入和生命周期，`daemon/http.rs` 与 `daemon/e2b.rs` 提供两套 HTTP profile。`runtime.rs` 拥有原生 supervisor、IPC/cgroup 与 VM 归属；`native.rs`/`native/` 适配 guest 进程和文件协议；`prepared_image.rs` 发布模板；`cache_component.rs` 与 `memory_pool.rs` 监督独立组件。
 
-Rust 调用方统一使用 `pvisor_daemon::api`。该入口声明绑定归属的运行时、输入记录与服务 trait，daemon/native 所有者的状态保持私有。沙箱修改统一经过认证 HTTP 路由，`DaemonService` 负责打开、路由和维护任务。[crate 契约](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-daemon/README.md#package-and-evidence-scope)说明关闭、失败与平台行为。
+Daemon 是 `pvisor-cli` 的私有模块。本机管理使用 `pvisor daemon`，沙箱生命周期操作使用经过认证的 HTTP 路由。详见[服务契约](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md)。

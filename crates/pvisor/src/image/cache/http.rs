@@ -551,6 +551,8 @@ mod tests {
     #[tokio::test]
     async fn chaos_http_retries_once_and_bounds_stalls() {
         use std::io::{BufRead, Write};
+        // Match the worker's direct connections and time only the request, not client setup.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for first in [
             b"".as_slice(),
             b"HTTP/1.1 503 Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -572,7 +574,6 @@ mod tests {
                     let _ = stream.write_all(&body);
                 }
             });
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let bytes = Http::fetch_with_deadline(&client, url, None, 16, Duration::from_secs(2))
                 .await.unwrap().unwrap().bytes;
             assert_eq!(bytes, b"ok");
@@ -590,15 +591,9 @@ mod tests {
         });
         let start = std::time::Instant::now();
         assert!(
-            Http::fetch_with_deadline(
-                &reqwest::Client::new(),
-                url,
-                None,
-                16,
-                Duration::from_millis(50)
-            )
-            .await
-            .is_err()
+            Http::fetch_with_deadline(&client, url, None, 16, Duration::from_millis(50))
+                .await
+                .is_err()
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         task.join().unwrap();
