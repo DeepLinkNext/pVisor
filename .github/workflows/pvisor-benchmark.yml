@@ -24,19 +24,12 @@ jobs:
       contents: read
       actions: read
     outputs:
-      benchmark: ${{ steps.scope.outputs.benchmark }}
-      core: ${{ steps.scope.outputs.core }}
-      runtime: ${{ steps.scope.outputs.runtime }}
+      plan: ${{ steps.scope.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select checks / base ${{ github.event.pull_request.base.sha || github.sha }}
-        id: scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -I scripts/ci/ci_scope.py
       - name: Check committed whitespace
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -48,15 +41,43 @@ jobs:
           else
             git show --format= --check HEAD
           fi
+      - name: Select checks / base ${{ github.event.pull_request.base.sha || github.sha }}
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTUP_TOOLCHAIN: stable
+        run: python3 -I scripts/ci/ci_scope.py --github
+
+  preflight:
+    needs: repository-checks
+    uses: ./.github/workflows/ci-preflight.yml
+    with:
+      plan: ${{ needs.repository-checks.outputs.plan }}
+
+  docs:
+    needs: repository-checks
+    if: github.event_name == 'pull_request' && fromJSON(needs.repository-checks.outputs.plan).docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          tools: python uv
+          setup: python
+      - run: mise run ci-docs
 
   build:
     name: Build benchmark / ${{ matrix.cohort }}
-    needs: repository-checks
-    if: needs.repository-checks.outputs.benchmark == 'true'
+    needs: preflight
+    if: fromJSON(needs.preflight.outputs.plan).benchmark
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     timeout-minutes: 90
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         cohort: [main, candidate]
     env:
@@ -64,14 +85,39 @@ jobs:
       SCCACHE_CACHE_SIZE: 512M
       SCCACHE_CACHE_ZSTD_LEVEL: '22'
     steps:
-      - uses: actions/checkout@v4
+      - name: Restore exact main build
+        id: restore
+        if: matrix.cohort == 'main' && fromJSON(needs.preflight.outputs.plan).baseline
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
-          fetch-depth: 0
+          github-token: ${{ github.token }}
+          run-id: ${{ fromJSON(needs.preflight.outputs.plan).baseline }}
+          name: benchmark-build-candidate
+          path: ${{ runner.temp }}/baseline
+      - name: Check baseline identity and payloads
+        id: baseline
+        if: steps.restore.outcome == 'success'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          cd "$RUNNER_TEMP/baseline"
+          if [[ "$(cat source.sha)" == "$BASE_SHA" && "$(cat supported)" == true ]] &&
+             sha256sum -c runtime.sha256 && (cd vm && sha256sum -c SHA256SUMS); then
+            mv "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/benchmark-build"
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.baseline.outputs.verified != 'true'
+        with:
+          fetch-depth: ${{ matrix.cohort == 'main' && '0' || '1' }}
       - uses: ./.github/actions/setup-build-env
+        if: steps.baseline.outputs.verified != 'true'
         with:
           native-firmware: "true"
           static-musl: "true"
       - uses: Swatinem/rust-cache@v2
+        if: steps.baseline.outputs.verified != 'true'
         with:
           workspaces: . -> target/pvisor-benchmark-build
           shared-key: pvisor-benchmark-${{ matrix.cohort }}${{ env.SCCACHE_PILOT == 'true' && '-registry-only' || '' }}
@@ -100,6 +146,7 @@ jobs:
           # One seed per PR cache scope, not a new archive per revision.
           key: pvisor-benchmark-sccache-v1-zstd22-${{ runner.os }}-${{ runner.arch }}
       - name: Resolve and build the selected revision
+        if: steps.baseline.outputs.verified != 'true'
         env:
           COHORT: ${{ matrix.cohort }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -192,13 +239,13 @@ jobs:
         with:
           name: benchmark-build-${{ matrix.cohort }}
           path: ${{ runner.temp }}/benchmark-build/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
   compare:
     name: Process and Run Bundle report
-    needs: [build, vm-guest]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -315,8 +362,6 @@ jobs:
   vm-guest:
     name: VM ${{ matrix.kind }} regression gate
     needs: build
-    # A failed prerequisite must not turn a required job into a skipped success.
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -327,8 +372,6 @@ jobs:
       KIND: ${{ matrix.kind }}
       SUITE: ${{ matrix.kind == 'startup' && 'startup' || 'guest' }}
     steps:
-      - name: Require both revision builds
-        run: test '${{ needs.build.result }}' = success
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-env
         with:
@@ -497,24 +540,24 @@ jobs:
 
   macos:
     name: macOS
-    needs: repository-checks
-    if: needs.repository-checks.outputs.core == 'true' || needs.repository-checks.outputs.runtime == 'true'
+    needs: preflight
+    if: fromJSON(needs.preflight.outputs.plan).core || fromJSON(needs.preflight.outputs.plan).runtime
     uses: ./.github/workflows/macos.yml
     with:
-      run_core: ${{ needs.repository-checks.outputs.core == 'true' }}
-      run_runtime: ${{ needs.repository-checks.outputs.runtime == 'true' }}
+      run_core: ${{ fromJSON(needs.preflight.outputs.plan).core }}
+      run_runtime: ${{ fromJSON(needs.preflight.outputs.plan).runtime }}
 
   product-tests:
-    name: Product tests after benchmarks
-    needs: [vm-guest, compare]
-    if: ${{ !cancelled() }}
-    uses: ./.github/workflows/ci.yml
+    name: Product tests
+    needs: preflight
+    if: fromJSON(needs.preflight.outputs.plan).product[0] != null
+    uses: ./.github/workflows/ci-product.yml
     with:
-      external_macos: true
+      plan: ${{ needs.preflight.outputs.plan }}
 
   ci:
     name: CI
-    needs: [repository-checks, build, vm-guest, compare, product-tests, macos]
+    needs: [repository-checks, preflight, docs, build, vm-guest, compare, product-tests, macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -524,10 +567,15 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            .["repository-checks"].outputs as $plan |
-            (if $plan.benchmark == "true" then "success" else "skipped" end) as $bench |
-            (if $plan.core == "true" or $plan.runtime == "true" then "success" else "skipped" end) as $mac |
-            ([$plan.benchmark, $plan.core, $plan.runtime] | all(. == "true" or . == "false")) and
-            .["repository-checks"].result == "success" and .["product-tests"].result == "success" and
-            .build.result == $bench and .["vm-guest"].result == $bench and .compare.result == $bench and
-            .macos.result == $mac' <<< "$RESULTS"
+            def expected($run): if $run then "success" else "skipped" end;
+            (.["repository-checks"].outputs.plan | fromjson) as $plan |
+            ([$plan.benchmark, $plan.core, $plan.runtime, $plan.docs] | all(type == "boolean")) and
+            ($plan.product | type == "array") and
+            .["repository-checks"].result == "success" and .preflight.result == "success" and
+            (.preflight.outputs.plan | fromjson) == $plan and
+            .docs.result == expected($plan.docs and env.GITHUB_EVENT_NAME == "pull_request") and
+            .["product-tests"].result == expected($plan.product | length > 0) and
+            .build.result == expected($plan.benchmark) and
+            .["vm-guest"].result == expected($plan.benchmark) and
+            .compare.result == expected($plan.benchmark) and
+            .macos.result == expected($plan.core or $plan.runtime)' <<< "$RESULTS"

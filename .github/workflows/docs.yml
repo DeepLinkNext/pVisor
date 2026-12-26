@@ -18,23 +18,6 @@ on:
       - 'uv.lock'
       - '.github/actions/setup-build-env/**'
       - '.github/workflows/docs.yml'
-  pull_request:
-    branches: [main, develop, next]
-    paths:
-      - 'docs/**'
-      - 'benchmark/**'
-      - 'scripts/docs/**'
-      - 'tests/unit/test_docs.py'
-      - 'tests/fixtures.py'
-      - 'mise.toml'
-      - 'mise.lock'
-      - 'tests/tasks.toml'
-      - 'scripts/tasks/**'
-      - 'tests/tasks/**'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - '.github/actions/setup-build-env/**'
-      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 permissions:
@@ -55,10 +38,7 @@ jobs:
         with:
           tools: python uv
           setup: python
-      - name: Test documentation checks
-        run: mise run test-py -- tests.unit.test_docs
-      - name: Build and check documentation
-        run: mise run docs-build -- --require-recorded
+      - run: mise run ci-docs
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs/site

@@ -154,7 +154,10 @@ Passing implementation tests does not approve a semantic claim.
 
 ## CI and evidence
 
-[CI](../.github/workflows/ci.yml) owns the required aggregate.
+[PR CI](../.github/workflows/pvisor-benchmark.yml) owns the required aggregate.
+[Manual correctness](../.github/workflows/ci.yml) uses the same
+[preflight](../.github/workflows/ci-preflight.yml) and
+[product checks](../.github/workflows/ci-product.yml) with a full plan.
 [Windows](../.github/workflows/windows-vm.yml) owns native WHP checks;
 [documentation](../.github/workflows/docs.yml) owns the bilingual site build.
 These workflows and `mise.toml` define the executed selections.
@@ -173,7 +176,7 @@ These workflows and `mise.toml` define the executed selections.
 | `docker-cli` | `Feature docker-cli / bats`, `/ go-0`, `/ go-1`, `test-feature-contracts` | Independent Linux/KVM black-box runtime shards using the frozen CLI artifact |
 | Windows VM/container boundary | `Windows` reusable workflow: `WHP / smoke`, `/ vm-api`, `/ containers` | Native Windows 2025/WHP with its repository-built firmware, guest and root-disk artifacts; VM API probe and product container coverage are qualified separately; not Unix Scrut/Bats acceptance |
 
-The inventory job discovers feature directories containing `S-*.md`, and Scrut
+The planner discovers feature directories containing `S-*.md`, and Scrut
 task selection discovers the cases. New IDs require no workflow allowlist.
 `ci-feature-matrix` declares capabilities at the feature boundary. A new
 feature is discovered automatically without hardware assumptions; if its cases
@@ -182,7 +185,12 @@ Feature Scrut concurrency is capped at three runners, with the longer `vm`
 shard placed first in the matrix. Native Cargo concurrency is capped at two;
 Bats and the two Go shards retain their independent 30-minute budgets.
 The `linux-product` job publishes the frozen static artifact independently of
-the Linux CLI tests. The plugin scenarios, Scrut jobs and Bats/Go shards reuse it.
+the Linux CLI tests. The plugin scenarios, Scrut jobs, VM,
+Gateway, native features and Bats/Go shards reuse it. Fixture preflight
+publishes its tested Scrut executable for the selected Linux feature jobs.
+Kernel and firmware producers publish only the selected payloads and receipts.
+Compatibility consumes both directly; root stage and WAL scan use the kernel
+without waiting for the CLI. Product builds revalidate the staged cache inputs.
 Each Scrut job prepares real Host/KVM prerequisites and uploads its own report,
 log and case resources.
 The artifact includes `pvisor-replay`, the matching repository-built firmware
@@ -246,7 +254,7 @@ For a combined Linux/KVM and macOS/HVF qualification, pass `--require-vm` to
 both exact wheels must then have `vm-recovery` receipts. Hosted macOS smoke alone
 cannot satisfy that stronger gate.
 
-Wheel builds can proceed alongside required CI; final distribution verification
+Wheel builds proceed alongside product checks after preflight; final distribution verification
 still requires both CI and installed-wheel acceptance to succeed.
 Manual `Publish Release` builds may validate a candidate branch without publishing.
 Stable tag pushes still require main ancestry; channel recovery still requires main

@@ -1,6 +1,7 @@
 """Regression checks for selective PR verification."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.ci import ci_scope
@@ -12,14 +13,14 @@ class ScopeTests(unittest.TestCase):
             "docs/src/en/index.md": set(),
             "tests/unit/test_ci_scope.py": set(),
             "plugins/test/hosts/package-lock.json": {"core"},
-            "apps/cli/tests/export_cli.rs": {"runtime"},
-            "crates/pvisor/tests/store.rs": {"runtime"},
-            "crates/pvisor-core/tests/contract.rs": {"core"},
-            "tests/spec/docker-cli/regression/docker_cli.rs": {"core", "runtime"},
+            "apps/cli/tests/export_cli.rs": {"runtime", "windows"},
+            "crates/pvisor/tests/store.rs": {"runtime", "windows"},
+            "crates/pvisor-core/tests/contract.rs": {"core", "windows"},
+            "tests/spec/docker-cli/regression/docker_cli.rs": {"core", "runtime", "windows"},
             "benchmark/criterion/src/main.rs": {"benchmark"},
             "scripts/ci/vm_guest_gate.py": {"benchmark"},
             ".github/workflows/macos.yml": {"core", "runtime"},
-            ".github/workflows/pvisor-benchmark.yml": {"benchmark"},
+            ".github/workflows/pvisor-benchmark.yml": set(ci_scope.JOBS),
             "apps/cli/src/main.rs": set(ci_scope.JOBS),
             "crates/pvisor/src/image/cache/http.rs": set(ci_scope.JOBS),
             "Cargo.lock": set(ci_scope.JOBS),
@@ -108,12 +109,14 @@ class ScopeTests(unittest.TestCase):
                 job["conclusion"] = "cancelled"
         reused, needed = ci_scope.plan(self.event, 9)
         self.assertEqual(needed - reused.keys(), {"runtime"})
-        self.assertEqual(reused, {"benchmark": "previous", "core": "previous"})
+        self.assertEqual(
+            reused, {"benchmark": "previous", "core": "previous", "windows": "previous"}
+        )
 
     def test_runtime_test_edit_reuses_only_unaffected_groups(self):
         self.changes.side_effect = [set(ci_scope.JOBS), {"runtime"}]
         reused, _ = ci_scope.plan(self.event, 9)
-        self.assertEqual(set(reused), {"core", "benchmark"})
+        self.assertEqual(set(reused), {"core", "benchmark", "windows"})
 
     def test_partial_or_failed_benchmark_never_reuses_older_pass(self):
         self.jobs[0]["conclusion"] = "failure"
@@ -154,3 +157,99 @@ class ScopeTests(unittest.TestCase):
         self.changes.side_effect = [set(ci_scope.JOBS), set(ci_scope.JOBS)]
         self.assertEqual(ci_scope.plan(self.event, 9), ({}, set(ci_scope.JOBS)))
         self.assertEqual(self.api.call_count, 1)
+
+
+class ExecutionPlanTests(unittest.TestCase):
+    @patch.object(ci_scope, "api")
+    def test_baseline_requires_the_exact_trusted_push_and_unchanged_toolchain(self, api):
+        event = {
+            "repository": {"id": 42, "full_name": "a/b"},
+            "pull_request": {"base": {"ref": "main", "sha": "base"}},
+        }
+        run = {
+            "id": 7,
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": "base",
+            "head_repository": {"id": 42},
+            "conclusion": "success",
+        }
+        api.return_value = {"workflow_runs": [run]}
+        self.assertIsNone(ci_scope.baseline_run(event, {"mise.lock"}))
+        api.assert_not_called()
+        self.assertEqual(ci_scope.baseline_run(event, {"crates/pvisor/src/lib.rs"}), 7)
+        for change in [
+            {"head_sha": "other"},
+            {"head_repository": {"id": 1}},
+            {"head_branch": "topic"},
+            {"conclusion": "failure"},
+            {"event": "pull_request"},
+        ]:
+            api.return_value = {"workflow_runs": [run | change]}
+            self.assertIsNone(ci_scope.baseline_run(event, set()))
+
+    def test_lightweight_changes_allocate_no_product_jobs(self):
+        for path in ["docs/src/index.md", "README.md", "tests/unit/test_ci_scope.py"]:
+            with self.subTest(path=path):
+                plan = ci_scope.execution_plan({path})
+                self.assertEqual(plan["product"], [])
+                self.assertFalse(plan["benchmark"] or plan["core"] or plan["runtime"])
+                self.assertNotIn("checks", plan["preflight"])
+        self.assertTrue(ci_scope.execution_plan({"docs/src/index.md"})["docs"])
+        self.assertIn(
+            "python", ci_scope.execution_plan({"tests/unit/test_ci_scope.py"})["preflight"]
+        )
+
+    def test_case_only_and_removed_owner(self):
+        plan = ci_scope.execution_plan({"tests/spec/checkpoint/S-001.md"})
+        self.assertEqual(
+            plan["product"], ["feature-cases", "linux-firmware", "linux-kernel", "linux-product"]
+        )
+        self.assertEqual([r["feature"] for r in plan["features"]["include"]], ["checkpoint"])
+        self.assertIn("spec-fixtures", plan["preflight"])
+        for paths in [
+            {"tests/spec/deleted/S-001.md"},
+            {"tests/spec/checkpoint/S-001.md", "Cargo.lock"},
+        ]:
+            self.assertEqual(
+                ci_scope.execution_plan(paths)["features"], ci_scope.execution_plan()["features"]
+            )
+
+    def test_unknown_inputs_and_shared_fixtures_are_conservative(self):
+        full = ci_scope.execution_plan()
+        for path in ["Cargo.lock", "new-tree/run", "mise.toml", "scripts/ci/ci_scope.py"]:
+            self.assertEqual(ci_scope.execution_plan({path}), full)
+        self.assertEqual(ci_scope.execution_plan({"tests/fixtures.py"})["product"], full["product"])
+
+    def test_workspace_reverse_dependencies_include_optional_and_renamed_consumers(self):
+        def package(name, *deps):
+            return {
+                "name": name,
+                "manifest_path": str(Path.cwd() / "crates" / name / "Cargo.toml"),
+                "dependencies": [{"name": d, "rename": "alias", "optional": True} for d in deps],
+            }
+
+        packages = [
+            package("base"),
+            package("client", "base"),
+            package("app", "client"),
+            package("other"),
+        ]
+        self.assertEqual(
+            ci_scope.consumers({"crates/base/src/lib.rs"}, packages), {"base", "client", "app"}
+        )
+
+    @patch.object(ci_scope.subprocess, "check_output", side_effect=OSError)
+    def test_metadata_unavailable_keeps_full_plan(self, _):
+        self.assertEqual(
+            ci_scope.execution_plan({"apps/cli/src/main.rs"}), ci_scope.execution_plan()
+        )
+
+    def test_reuse_is_independent_of_prerequisite_expansion(self):
+        plan = ci_scope.execution_plan(
+            {"apps/cli/tests/new.rs"}, {"windows": "prior", "runtime": "prior"}
+        )
+        self.assertNotIn("windows", plan["product"])
+        self.assertFalse(plan["runtime"])
+        self.assertIn("linux-product", plan["product"])
+        self.assertIn("cli-test", plan["product"])

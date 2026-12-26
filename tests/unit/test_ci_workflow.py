@@ -4,6 +4,7 @@ import unittest
 
 import yaml
 
+from scripts.ci import ci_scope
 from tests.fixtures import ROOT
 
 
@@ -61,47 +62,83 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["restore"]["if"], "needs.validate.outputs.recovery == 'true'")
 
     def test_every_ci_job_is_required_by_the_aggregate(self):
-        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-        gate = jobs["ci"]
-        self.assertEqual(gate["if"], "always()")
-        self.assertEqual(set(gate["needs"]), set(jobs) - {"ci"})
-        self.assertEqual(len(gate["needs"]), len(set(gate["needs"])))
+        for filename, name in [
+            ("ci.yml", "ci"),
+            ("ci-product.yml", "ci"),
+            ("ci-preflight.yml", "gate"),
+        ]:
+            jobs = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]
+            gate = jobs[name]
+            self.assertEqual(gate["if"], "always()")
+            self.assertEqual(set(gate["needs"]), set(jobs) - {name})
+            self.assertEqual(len(gate["needs"]), len(set(gate["needs"])))
 
-    def test_only_macos_product_checks_start_alongside_benchmarks(self):
+    def test_expensive_branches_wait_for_preflight_not_each_other(self):
         workflows = ROOT / ".github/workflows"
         pipeline = yaml.safe_load((workflows / "pvisor-benchmark.yml").read_text())
         jobs = pipeline["jobs"]
         self.assertEqual(set(jobs["build"]["strategy"]["matrix"]["cohort"]), {"main", "candidate"})
         self.assertEqual(dependencies(jobs["repository-checks"]), set())
-        self.assertEqual(dependencies(jobs["build"]), {"repository-checks"})
-        self.assertIn("outputs.benchmark == 'true'", jobs["build"]["if"])
+        self.assertEqual(dependencies(jobs["preflight"]), {"repository-checks"})
+        for job in ("build", "macos", "product-tests"):
+            self.assertEqual(dependencies(jobs[job]), {"preflight"})
+            self.assertIn("fromJSON(needs.preflight.outputs.plan)", jobs[job]["if"])
+            self.assertNotIn("!cancelled()", jobs[job]["if"])
         self.assertEqual(dependencies(jobs["vm-guest"]), {"build"})
         self.assertEqual(
             set(jobs["vm-guest"]["strategy"]["matrix"]["kind"]), {"guest", "io", "startup"}
         )
         self.assertFalse(jobs["vm-guest"]["strategy"]["fail-fast"])
         self.assertLessEqual(jobs["vm-guest"]["timeout-minutes"], 30)
-        self.assertEqual(dependencies(jobs["compare"]), {"build", "vm-guest"})
-        self.assertEqual(dependencies(jobs["macos"]), {"repository-checks"})
+        self.assertEqual(dependencies(jobs["compare"]), {"build"})
         self.assertEqual(jobs["macos"]["uses"], "./.github/workflows/macos.yml")
-        self.assertIs(jobs["product-tests"]["with"]["external_macos"], True)
-        self.assertEqual(dependencies(jobs["product-tests"]), {"vm-guest", "compare"})
-        self.assertEqual(jobs["product-tests"]["if"], "${{ !cancelled() }}")
-        self.assertEqual(jobs["product-tests"]["uses"], "./.github/workflows/ci.yml")
+        self.assertEqual(jobs["product-tests"]["uses"], "./.github/workflows/ci-product.yml")
         self.assertEqual(
             dependencies(jobs["ci"]),
-            {"repository-checks", "build", "vm-guest", "compare", "product-tests", "macos"},
+            set(jobs) - {"ci", "pr-report"},
         )
         for event in ("push", "pull_request"):
             self.assertEqual(set(pipeline[True][event]), {"branches"})
         standalone = yaml.safe_load((workflows / "ci.yml").read_text())
         self.assertEqual(set(standalone[True]), {"workflow_call", "workflow_dispatch"})
-        self.assertIs(
-            standalone[True]["workflow_call"]["inputs"]["external_macos"]["default"], False
-        )
+        self.assertNotIn("with", standalone["jobs"]["preflight"])
+        self.assertEqual(dependencies(standalone["jobs"]["product"]), {"preflight"})
+        self.assertEqual(dependencies(standalone["jobs"]["macos"]), {"preflight"})
         self.assertEqual(standalone["jobs"]["macos"]["uses"], jobs["macos"]["uses"])
-        self.assertEqual(standalone["jobs"]["macos"]["if"], "${{ !inputs.external_macos }}")
         self.assertNotIn("macos-latest", str(standalone["jobs"]))
+
+    def test_planner_owns_all_job_conditions_and_runtime_dependencies(self):
+        workflows = ROOT / ".github/workflows"
+        fast = yaml.safe_load((workflows / "ci-preflight.yml").read_text())["jobs"]
+        product = yaml.safe_load((workflows / "ci-product.yml").read_text())["jobs"]
+        self.assertEqual(set(fast) - {"fast", "gate"}, ci_scope.PREFLIGHT)
+        self.assertEqual(set(product) - {"ci"}, ci_scope.PRODUCT)
+        for job in ci_scope.PREFLIGHT:
+            self.assertEqual(dependencies(fast[job]), {"fast"})
+            self.assertIn(f".preflight, '{job}'", fast[job]["if"])
+        for job in ci_scope.PRODUCT:
+            self.assertEqual(
+                product[job]["if"], f"contains(fromJSON(inputs.plan).product, '{job}')"
+            )
+            expected = set()
+            if job in ci_scope.RUNTIME_USERS:
+                expected.add("linux-product")
+            if job in ci_scope.GUEST_USERS:
+                expected.update(["linux-kernel", "linux-firmware"])
+            if job in ci_scope.KERNEL_USERS:
+                expected.add("linux-kernel")
+            self.assertEqual(dependencies(product[job]), expected)
+        self.assertEqual(
+            product["feature-cases"]["strategy"]["matrix"], "${{ fromJSON(inputs.plan).features }}"
+        )
+        self.assertNotIn("mise run smoke", str(product))
+        self.assertEqual(str(product).count("mise run ci-runtime"), 1)
+        for job in ("root-stage", "wal-cold-scan"):
+            events = yaml.safe_load((workflows / f"{job}.yml").read_text())[True]
+            self.assertEqual(set(events), {"workflow_call", "workflow_dispatch"})
+        windows = yaml.safe_load((workflows / "windows-vm.yml").read_text())["jobs"]
+        self.assertEqual(dependencies(windows["whp"]), {"native", "firmware"})
+        self.assertNotIn("if", windows["whp"])
 
     def test_macos_shares_one_product_build_across_runtime_suites(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/macos.yml").read_text())["jobs"]
@@ -146,13 +183,21 @@ class CiWorkflowTests(unittest.TestCase):
     def test_publication_consumes_shared_verified_artifacts_after_acceptance(self):
         workflows = ROOT / ".github/workflows"
         shared = yaml.safe_load((workflows / "distribution.yml").read_text())["jobs"]
-        self.assertEqual(shared["quality"]["uses"], "./.github/workflows/ci.yml")
+        standalone = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]
+        self.assertEqual(shared["preflight"], standalone["preflight"])
+        self.assertEqual(shared["macos"], standalone["macos"])
+        self.assertEqual(shared["quality"]["uses"], standalone["product"]["uses"])
+        self.assertEqual(shared["quality"]["with"], standalone["product"]["with"])
+        self.assertEqual(dependencies(shared["quality"]), {"preflight"})
         self.assertEqual(shared["wheels"]["uses"], "./.github/workflows/wheel.yml")
-        self.assertEqual(dependencies(shared["wheels"]), set())
+        self.assertEqual(dependencies(shared["wheels"]), {"preflight"})
         self.assertEqual(dependencies(shared["acceptance"]), {"wheels"})
         self.assertEqual(dependencies(shared["prepare-native"]), {"wheels"})
         self.assertEqual(dependencies(shared["installer"]), {"prepare-native"})
-        self.assertEqual(dependencies(shared["verify"]), {"quality", "acceptance", "installer"})
+        self.assertEqual(
+            dependencies(shared["verify"]),
+            {"preflight", "quality", "macos", "acceptance", "installer"},
+        )
         self.assertEqual(shared["verify"]["name"], "Verify release artifact set")
         self.assertEqual(
             {row["platform"] for row in shared["installer"]["strategy"]["matrix"]["include"]},

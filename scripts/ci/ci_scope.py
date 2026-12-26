@@ -1,8 +1,11 @@
 """Plan independent PR checks. Missing evidence always costs a run, never a pass."""
 
+import argparse
 import json
 import os
+import runpy
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -17,68 +20,272 @@ JOBS = {
     },
     "core": {"macOS / macOS Core"},
     "runtime": {"macOS / macOS Runtime"},
+    "windows": {
+        f"Product tests / Windows / {job}"
+        for job in (
+            "MSVC build and contracts",
+            "Build repository firmware for WHP",
+            "WHP / smoke",
+            "WHP / vm-api",
+            "WHP / containers",
+            "Qualify exact Windows candidate",
+        )
+    },
 }
 
 
-def affected(path):
-    # Exempt known non-inputs rather than silently ignoring new source trees.
-    if path.startswith(("docs/", "scripts/docs/", "tests/unit/")) or path in {
+PREFLIGHT = {"checks", "rust-core", "rust-gateway", "python", "agent-plugins", "spec-fixtures"}
+PRODUCT = {
+    "linux-kernel",
+    "linux-firmware",
+    "linux-product",
+    "rust-test",
+    "cli-test",
+    "feature-native",
+    "feature-cases",
+    "podman-contracts",
+    "gateway-features",
+    "native-components",
+    "linux-compat",
+    "firmware",
+    "pvisor-isolation-regression",
+    "windows",
+    "root-stage",
+    "wal-cold-scan",
+}
+FULL = PREFLIGHT | PRODUCT | JOBS.keys() | {"scripts", "benchmark-tools", "docs"}
+RUNTIME_USERS = {
+    "cli-test",
+    "feature-native",
+    "feature-cases",
+    "podman-contracts",
+    "gateway-features",
+    "rust-test",
+}
+GUEST_USERS = {"linux-product", "pvisor-isolation-regression", "native-components", "linux-compat"}
+KERNEL_USERS = {"root-stage", "wal-cold-scan"}
+
+
+def select(path):
+    if path.startswith(("docs/", "scripts/docs/")) or path == ".github/workflows/docs.yml":
+        return {"docs"}
+    if path in {
         "README.md",
         "README.zh-CN.md",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
         "AGENTS.md",
-        ".github/workflows/docs.yml",
-        ".github/workflows/retry-macos.yml",
-        "scripts/ci/retry_macos.py",
-        "scripts/ci/ci_scope.py",
     }:
         return set()
+    if path in {".github/workflows/retry-macos.yml", "scripts/ci/retry_macos.py"}:
+        return {"python"}
+    if path == "tests/unit/test_docs.py":
+        return {"docs", "python"}
+    if path.startswith("tests/unit/"):
+        if path.endswith(("/test_vm_api_contract.py", "/test_windows_container_contract.py")):
+            return {"python", "windows"}
+        return {"python"}
     if path.startswith(("benchmark/", "scripts/ci/vm_guest_")) or path in {
         ".github/workflows/vm-guest-comment.yml",
-        ".github/workflows/pvisor-benchmark.yml",
     }:
-        return {"benchmark"}
+        jobs = {"benchmark", "benchmark-tools", "python"}
+        if path.startswith("benchmark/"):
+            jobs.add("docs")
+        if path.startswith("benchmark/filesystem/") or path in {
+            "benchmark/REGISTRY.md",
+            "benchmark/criterion/Cargo.toml",
+        }:
+            jobs.add("wal-cold-scan")
+        return jobs
     if path.startswith(("plugins/", ".github/actions/test-agent-plugins/")):
-        return {"core"}
+        return {"core", "agent-plugins", "cli-test", "python"}
     if path.startswith(".github/actions/test-feature-native/"):
-        return {"runtime"}
-    if path.startswith("tests/") or path in {
-        ".github/workflows/macos.yml",
-        ".github/workflows/ci.yml",
-    }:
-        return {"core", "runtime"}
+        return {"runtime", "feature-native"}
+    if path == ".github/workflows/macos.yml":
+        return {"core", "runtime", "python"}
+    if path.startswith("tests/podman/"):
+        return {"podman-contracts", "python"}
+    if path.startswith("tests/spec/") and Path(path).match("tests/spec/*/S-*.md"):
+        return {"spec-fixtures", "feature-cases", "core"}
+    if path.startswith("examples/"):
+        return {"python", "pvisor-isolation-regression"}
     parts = path.split("/")
     if len(parts) >= 4 and parts[0] in {"apps", "crates"} and parts[2] == "tests":
-        if parts[1] in {"cli", "pvisor", "pvisor-vm"}:
-            return {"runtime"}
-        return {"core"}
-    return set(JOBS)
+        owner = parts[1]
+        common = {"checks", "python", "windows"}
+        if owner == "cli":
+            return common | {
+                "runtime",
+                "cli-test",
+                "feature-native",
+                "gateway-features",
+                "pvisor-isolation-regression",
+                "root-stage",
+            }
+        if owner in {"pvisor", "pvisor-vm"}:
+            return common | {
+                "runtime",
+                "rust-test",
+                "gateway-features",
+                "root-stage",
+                "wal-cold-scan",
+            }
+        if owner == "shim":
+            return common | {"core", "native-components"}
+        if owner == "pvisor-linux-compat":
+            return common | {"linux-compat"}
+        if owner == "pvisor-gateway":
+            return common | {"core", "rust-gateway"}
+        if owner in {
+            "pvisor-journal",
+            "pvisor-guest",
+            "pvisor-containers",
+            "pvisor-core",
+            "pvisor-overlay-core",
+            "pvisor-overlayfs",
+            "pvisor-overlaynet",
+            "pvisor-replay",
+        }:
+            jobs = common | {"core", "rust-core"}
+            if owner == "pvisor-guest":
+                jobs.add("root-stage")
+            if owner in {"pvisor-overlayfs", "pvisor-overlay-core"}:
+                jobs.add("wal-cold-scan")
+            return jobs
+    if path.startswith("tests/"):
+        return FULL - {"benchmark"}
+    # New trees, shared inputs and product changes retain broad runtime coverage.
+    return FULL
 
 
-def changes(before, after):
+def affected(path):
+    return select(path) & JOBS.keys()
+
+
+def consumers(paths, packages):
+    owners = {
+        Path(p["manifest_path"]).parent.relative_to(Path.cwd()).as_posix(): p["name"]
+        for p in packages
+    }
+    selected = {owners["/".join(path.split("/")[:2])] for path in paths}
+    while True:
+        more = {
+            p["name"] for p in packages if any(d["name"] in selected for d in p["dependencies"])
+        }
+        if more <= selected:
+            return selected
+        selected.update(more)
+
+
+def execution_plan(paths=None, reuse=None):
+    jobs = FULL.copy() if paths is None else set().union(*(select(p) for p in paths))
+    packages = []
+    if paths and all(p.startswith(("apps/", "crates/")) and "/src/" in p for p in paths):
+        try:
+            metadata = subprocess.check_output(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+                timeout=20,
+            )
+            packages = sorted(consumers(paths, json.loads(metadata)["packages"]))
+        except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError):
+            print("::warning::No dependency graph; retaining workspace checks", file=sys.stderr)
+        if packages:
+            jobs -= {"docs", "agent-plugins", "benchmark-tools", "scripts", "firmware"}
+            if packages == ["pvisor-linux-compat"]:
+                jobs = {"checks", "linux-compat", "python"}
+            if "pvisor-shim" not in packages:
+                jobs.discard("native-components")
+            if "pvisor-vm" not in packages:
+                jobs.discard("rust-test")
+            if "pvisor-gateway" not in packages:
+                jobs.discard("rust-gateway")
+            if not set(packages) & {
+                "pvisor-vm",
+                "pvisor-guest",
+                "pvisor-core",
+                "pvisor-overlayfs",
+                "pvisor-overlay-core",
+                "pvisor",
+                "pvisor-cli",
+            }:
+                jobs -= {"root-stage", "wal-cold-scan"}
+    if jobs & RUNTIME_USERS:
+        jobs.add("linux-product")
+    if jobs & GUEST_USERS:
+        jobs.update({"linux-kernel", "linux-firmware"})
+    if jobs & KERNEL_USERS:
+        jobs.add("linux-kernel")
+    jobs -= (reuse or {}).keys()
+    features = []
+    if "feature-cases" in jobs:
+        discover = runpy.run_path("scripts/tasks/feature-matrix.py")["discover"]
+        features = discover(Path("tests/spec"))
+        if paths and all(Path(p).match("tests/spec/*/S-*.md") for p in paths):
+            requested = {p.split("/")[2] for p in paths}
+            if requested <= {row["feature"] for row in features}:
+                features = [row for row in features if row["feature"] in requested]
+    return {
+        "preflight": sorted(jobs & PREFLIGHT),
+        "product": sorted(jobs & PRODUCT),
+        "features": {"include": features},
+        "packages": packages,
+        **{key: key in jobs for key in sorted(FULL - PREFLIGHT - PRODUCT)},
+    }
+
+
+def changed_paths(before, after):
     paths = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-only", "-z", before, after, "--"]
     )
-    result = set()
-    for path in os.fsdecode(paths).split("\0"):
-        if path:
-            result.update(affected(path))
-    return result
+    return set(os.fsdecode(paths).split("\0")) - {""}
+
+
+def changes(before, after):
+    return set().union(*(affected(path) for path in changed_paths(before, after)))
 
 
 def api(path):
     return json.loads(subprocess.check_output(["gh", "api", path], timeout=15))
 
 
-def plan(event, current_id, attempt=1):
+def baseline_run(event, paths):
+    """Only a successful main push can supply the PR's exact release baseline."""
+    base = event["pull_request"]["base"]
+    if base["ref"] != "main" or any(
+        path.startswith((".github/", ".cargo/", "scripts/packaging/"))
+        or path in {"rust-toolchain.toml", "mise.toml", "mise.lock", "uv.lock", "pyproject.toml"}
+        for path in paths
+    ):
+        return None
+    repo = event["repository"]
+    query = urlencode(
+        {"event": "push", "branch": "main", "head_sha": base["sha"], "status": "success"}
+    )
+    runs = api(f"repos/{repo['full_name']}/actions/workflows/pvisor-benchmark.yml/runs?{query}")
+    for run in runs["workflow_runs"]:
+        if (
+            run["event"] == "push"
+            and run["head_branch"] == "main"
+            and run["head_sha"] == base["sha"]
+            and run["head_repository"]["id"] == repo["id"]
+            and run["conclusion"] == "success"
+        ):
+            return run["id"]
+    return None
+
+
+def plan(event, current_id, attempt=1, *, paths=None):
     pr = event["pull_request"]
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     # The benchmark baseline and the base actually merged into the checkout
     # can differ. Both must match before reusing a previous measurement.
     merged_base = subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip()
-    needed = changes(merged_base, "HEAD")
+    needed = (
+        changes(merged_base, "HEAD")
+        if paths is None
+        else set().union(*(affected(p) for p in paths))
+    )
     if not needed:
         return {}, needed
     repo = f"repos/{event['repository']['full_name']}/actions"
@@ -108,8 +315,10 @@ def plan(event, current_id, attempt=1):
                 continue
             # Never look past a failed or incomplete attempt for an older pass.
             pending.remove(group)
-            if {job["name"] for job in checks} == JOBS[group] and all(
-                job["conclusion"] == "success" for job in checks
+            if (
+                len(checks) == len(JOBS[group])
+                and {job["name"] for job in checks} == JOBS[group]
+                and all(job["conclusion"] == "success" for job in checks)
             ):
                 reuse[group] = url
 
@@ -156,28 +365,60 @@ def plan(event, current_id, attempt=1):
 
 
 def main():
-    reuse, needed = {}, set(JOBS)
-    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--base", help="Preview the committed changes from this revision to HEAD")
+    mode.add_argument("--github", action="store_true", help="Use the Actions event and history")
+    args = parser.parse_args()
+    paths = None
+    reuse = {}
+    if args.base:
+        paths = changed_paths(args.base, "HEAD")
+    elif args.github:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         try:
-            reuse, needed = plan(
-                event, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
-            )
+            if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+                paths = changed_paths("HEAD^1", "HEAD")
+                reuse, _ = plan(
+                    event,
+                    int(os.environ["GITHUB_RUN_ID"]),
+                    int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    paths=paths,
+                )
+            elif os.environ["GITHUB_EVENT_NAME"] == "push" and event["before"].strip("0"):
+                paths = changed_paths(event["before"], "HEAD")
         except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as error:
+            paths = None
             print(
                 f"::warning::Unable to verify CI scope ({type(error).__name__}); running all checks"
             )
+    result = execution_plan(paths, reuse)
+    if not args.github:
+        print(json.dumps(result))
+        return
+    if (
+        result["benchmark"]
+        and paths is not None
+        and os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+    ):
+        try:
+            result["baseline"] = baseline_run(event, paths)
+        except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError):
+            print("::warning::Baseline lookup unavailable; building both revisions")
     with (
         open(os.environ["GITHUB_OUTPUT"], "a") as output,
         open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary,
     ):
-        for group in JOBS:
-            run = group in needed and group not in reuse
-            print(f"{group}={str(run).lower()}", file=output)
-            reason = "run" if run else "no relevant changes"
-            if group in reuse:
-                reason = f"[previous passing checks]({reuse[group]})"
-            print(f"- {group}: {reason}", file=summary)
+        print(f"plan={json.dumps(result)}", file=output)
+        print("### CI plan", file=summary)
+        for key, value in result.items():
+            if key == "features":
+                value = [row["feature"] for row in value["include"]]
+            if isinstance(value, list):
+                value = ", ".join(value) or "—"
+            print(f"- {key}: {value}", file=summary)
+        for group, url in reuse.items():
+            print(f"- {group}: [previous passing checks]({url})", file=summary)
 
 
 if __name__ == "__main__":

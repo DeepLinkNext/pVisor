@@ -104,6 +104,7 @@ description = "Run the pinned Scrut release; install only into the project targe
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${PVISOR_CI_SCRUT:-}" ]]; then exec "$PVISOR_CI_SCRUT" "$@"; fi
 # Cargo checks its installation metadata and skips an already installed release.
 # Scrut 0.4.3's --version prints a build timestamp, not its Cargo version.
 cargo install scrut --version '=0.4.3' --locked --root "$CARGO_TARGET_DIR/scrut"
@@ -160,6 +161,91 @@ python3 scripts/ci/check_release_version.py "$@"
 [tasks.ci]
 description = "顺序执行 mise 任务；无参数时执行默认本地检查序列（带参数的命令用引号包住）"
 file = "scripts/tasks/ci.sh"
+
+[tasks.ci-plan]
+description = "Preview the full CI plan or a committed diff with --base REV"
+run = 'python3 -I scripts/ci/ci_scope.py "$@"'
+
+[tasks.ci-docs]
+description = "Check documentation contracts and build both sites"
+run = ["mise run test-py -- tests.unit.test_docs", "mise run docs-build -- --require-recorded"]
+
+[tasks.ci-fast]
+description = "Validate workflows, tasks and sources before compiling products"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mise tasks validate
+mise run lint-workflows
+mise run fmt-py -- --check
+mise run lint-py
+if [[ "${CI_CHECK_RUST:-true}" == true ]]; then mise run fmt-rust -- --check; fi
+'''
+
+[tasks.ci-clippy]
+description = "Lint the planned packages or the whole workspace"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+while read -r package; do args+=(-p "$package"); done < <(jq -r '.[]' <<< "${CI_PACKAGES:-[]}")
+mise run lint-rust -- "${args[@]}"
+mise run lint-api-docs
+'''
+
+[tasks.ci-guest]
+description = "Stage only the content-addressed guest payload and receipt for downstream builds"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  kernel)
+    bundle="$(mise run kernel -- build --prepare-toolchain)"
+    files=("$bundle/kernel.bin" "$bundle/kernel.json" "$bundle/pvisor-kernel.SOURCE")
+    ;;
+  firmware)
+    library="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+    files=("$library" "${library%/*}/libkrunfw.SOURCE")
+    ;;
+  *) exit 2 ;;
+esac
+mkdir -p "$RUNNER_TEMP/guest"
+cd "$CARGO_TARGET_DIR"
+for file in "${files[@]}"; do
+  [[ "$file" == "$CARGO_TARGET_DIR/"* ]]
+  cp --parents "${file#"$CARGO_TARGET_DIR"/}" "$RUNNER_TEMP/guest/"
+done
+'''
+
+[tasks.ci-runtime]
+description = "Build and freeze Linux test binaries and matching VM inputs"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mise run smoke
+firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+files=(libkrunfw.so.5 libkrunfw.SOURCE source.sha)
+while read -r _ name; do files+=("$name"); done < scripts/packaging/product-binaries.txt
+cd "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug"
+cp "$firmware" libkrunfw.so.5
+echo "$GITHUB_SHA" > source.sha
+sha256sum "${files[@]}" > SHA256SUMS
+tar -czf "$RUNNER_TEMP/podman-runtime.tgz" "${files[@]}" SHA256SUMS
+'''
+
+[tasks.ci-restore-runtime]
+description = "Verify and restore the same-run frozen Linux product"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+dest="${1:-$CARGO_TARGET_DIR/debug}"
+mkdir -p "$dest"
+tar -xzf "$RUNNER_TEMP/podman-runtime.tgz" -C "$dest"
+cd "$dest"
+sha256sum -c SHA256SUMS
+test "$(cat source.sha)" = "$GITHUB_SHA"
+test -x pvisor && test -x pvisor-replay && test -s libkrunfw.so.5
+'''
 
 [tasks.clean]
 description = "清理构建产物，保留开发环境和运行记录"
