@@ -245,6 +245,19 @@ class ExecutionPlanTests(unittest.TestCase):
             ci_scope.execution_plan({"apps/cli/src/main.rs"}), ci_scope.execution_plan()
         )
 
+    @patch.object(ci_scope.subprocess, "check_output", return_value=b'{"packages":[]}')
+    @patch.object(ci_scope, "consumers", return_value={"pvisor-cli"})
+    def test_mixed_diff_never_subtracts_another_paths_checks(self, _consumers, _metadata):
+        paths = {"apps/cli/src/main.rs", "docs/index.md"}
+        plan = ci_scope.execution_plan(paths)
+        self.assertTrue(plan["docs"])
+        self.assertEqual(plan["packages"], ["pvisor-cli"])
+        self.assertNotIn("rust-gateway", plan["preflight"])
+        mixed = ci_scope.execution_plan(paths | {"crates/pvisor-gateway/tests/headers.rs"})
+        self.assertIn("rust-gateway", mixed["preflight"])
+        self.assertEqual(mixed["packages"], [])
+        self.assertEqual(ci_scope.execution_plan(paths | {"Cargo.lock"}), ci_scope.execution_plan())
+
     def test_reuse_is_independent_of_prerequisite_expansion(self):
         plan = ci_scope.execution_plan(
             {"apps/cli/tests/new.rs"}, {"windows": "prior", "runtime": "prior"}

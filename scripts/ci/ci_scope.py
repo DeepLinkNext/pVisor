@@ -54,6 +54,7 @@ PRODUCT = {
     "wal-cold-scan",
 }
 FULL = PREFLIGHT | PRODUCT | JOBS.keys() | {"scripts", "benchmark-tools", "docs"}
+RUNTIME = FULL - {"docs", "agent-plugins", "benchmark-tools", "scripts", "firmware"}
 RUNTIME_USERS = {
     "cli-test",
     "feature-native",
@@ -110,6 +111,8 @@ def select(path):
         return {"spec-fixtures", "feature-cases", "core"}
     if path.startswith("examples/"):
         return {"python", "pvisor-isolation-regression"}
+    if path.startswith("pvisor-kernel/"):
+        return RUNTIME
     parts = path.split("/")
     if len(parts) >= 4 and parts[0] in {"apps", "crates"} and parts[2] == "tests":
         owner = parts[1]
@@ -179,37 +182,47 @@ def consumers(paths, packages):
 
 
 def execution_plan(paths=None, reuse=None):
-    jobs = FULL.copy() if paths is None else set().union(*(select(p) for p in paths))
+    sources = {
+        path
+        for path in paths or ()
+        if path.startswith(("apps/", "crates/"))
+        and (path.split("/", 2)[-1].startswith("src/") or path.split("/", 2)[-1] == "README.md")
+    }
+    jobs = FULL.copy() if paths is None else set().union(*(select(p) for p in paths - sources))
     packages = []
-    if paths and all(p.startswith(("apps/", "crates/")) and "/src/" in p for p in paths):
+    if sources and jobs != FULL:
         try:
             metadata = subprocess.check_output(
                 ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
                 timeout=20,
             )
-            packages = sorted(consumers(paths, json.loads(metadata)["packages"]))
+            affected_packages = consumers(sources, json.loads(metadata)["packages"])
         except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError):
             print("::warning::No dependency graph; retaining workspace checks", file=sys.stderr)
-        if packages:
-            jobs -= {"docs", "agent-plugins", "benchmark-tools", "scripts", "firmware"}
-            if packages == ["pvisor-linux-compat"]:
-                jobs = {"checks", "linux-compat", "python"}
-            if "pvisor-shim" not in packages:
-                jobs.discard("native-components")
-            if "pvisor-vm" not in packages:
-                jobs.discard("rust-test")
-            if "pvisor-gateway" not in packages:
-                jobs.discard("rust-gateway")
-            if not set(packages) & {
+            jobs = FULL.copy()
+        else:
+            # A second path may independently require workspace lint or a runtime job.
+            if "checks" not in jobs:
+                packages = sorted(affected_packages)
+            rust = RUNTIME.copy()
+            if affected_packages == {"pvisor-linux-compat"}:
+                rust = {"checks", "linux-compat", "python"}
+            if "pvisor-shim" not in affected_packages:
+                rust.discard("native-components")
+            if "pvisor-vm" not in affected_packages:
+                rust.discard("rust-test")
+            if not affected_packages & {
+                "pvisor-cli",
                 "pvisor-vm",
+                "pvisor",
                 "pvisor-guest",
-                "pvisor-core",
                 "pvisor-overlayfs",
                 "pvisor-overlay-core",
-                "pvisor",
-                "pvisor-cli",
             }:
-                jobs -= {"root-stage", "wal-cold-scan"}
+                rust -= {"root-stage", "wal-cold-scan"}
+            if "pvisor-gateway" not in affected_packages:
+                rust.discard("rust-gateway")
+            jobs.update(rust)
     if jobs & RUNTIME_USERS:
         jobs.add("linux-product")
     if jobs & GUEST_USERS:
