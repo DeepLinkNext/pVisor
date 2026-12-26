@@ -308,7 +308,7 @@ pub(crate) struct ControlReply {
 
 struct Connection {
     stream: UnixStream,
-    backing: RamBacking,
+    backing: Option<RamBacking>,
     checkpoint: Option<super::checkpoint::LaunchBinding>,
     filesystem_lowers: Arc<Vec<super::checkpoint::RetainedLower>>,
     private_files: Option<Arc<crate::environment_snapshot::PrivateFilesystemOwner>>,
@@ -361,13 +361,14 @@ impl VmControl {
 
     #[cfg(test)]
     pub(super) async fn attach(&self, stream: UnixStream, backing: RamBacking) {
-        self.attach_with_checkpoint(stream, backing, None).await;
+        self.attach_with_checkpoint(stream, Some(backing), None)
+            .await;
     }
 
     pub(super) async fn attach_with_checkpoint(
         &self,
         stream: UnixStream,
-        backing: RamBacking,
+        backing: Option<RamBacking>,
         checkpoint: Option<super::checkpoint::LaunchBinding>,
     ) {
         #[allow(unused_mut)]
@@ -376,7 +377,10 @@ impl VmControl {
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
-        if let (Some(binding), Some(restore)) = (&checkpoint, &backing.restored) {
+        if let (Some(binding), Some(restore)) = (
+            &checkpoint,
+            backing.as_ref().and_then(|ram| ram.restored.as_ref()),
+        ) {
             for owner in &restore._filesystem_owners {
                 if binding.filesystem_pool.as_deref() == Some(owner.pool())
                     && let Some(lower) = binding
@@ -523,15 +527,22 @@ impl VmControl {
         let connection = guard.as_mut().ok_or_else(|| {
             anyhow::anyhow!("VM control unavailable: not a VM, not started, or stopped")
         })?;
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        anyhow::ensure!(
-            !(matches!(operation, OperationKind::RunOffload { .. })
-                && connection.backing.restored.is_some()),
-            "CAPABILITY_UNSUPPORTED: restored private COW RAM cannot use writable-backing offload"
-        );
+        if let OperationKind::RunOffload { file } = &operation {
+            let backing = connection.backing.as_mut().context(
+                "CAPABILITY_UNSUPPORTED: whole-VM offload requires writable shared RAM backing",
+            )?;
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            anyhow::ensure!(
+                backing.restored.is_none(),
+                "CAPABILITY_UNSUPPORTED: restored private COW RAM cannot use writable-backing offload"
+            );
+            if let Some(path) = file {
+                backing.select_path(path)?;
+            }
+        }
         if let OperationKind::RunCheckpoint {
             request_id,
             ram_storage,
@@ -566,9 +577,6 @@ impl VmControl {
                 });
             }
         }
-        if let OperationKind::RunOffload { file: Some(path) } = &operation {
-            connection.backing.select_path(path)?;
-        }
         let capture_directory = if matches!(
             operation,
             OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. }
@@ -598,8 +606,8 @@ impl VmControl {
         ) {
             connection
                 .backing
-                .restored
                 .as_ref()
+                .and_then(|ram| ram.restored.as_ref())
                 .and_then(|restore| restore._ram_owner._base.clone())
         } else {
             None
@@ -626,7 +634,12 @@ impl VmControl {
                 ram_delta: incremental_base
                     .as_ref()
                     .map(|base| -> std::io::Result<_> {
-                        let metadata = connection.backing.file.metadata()?;
+                        let metadata = connection
+                            .backing
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::other("missing RAM delta backing"))?
+                            .file
+                            .metadata()?;
                         Ok(pvisor_vm::api::RamDeltaSpec {
                             device: metadata.dev(),
                             inode: metadata.ino(),
@@ -846,13 +859,20 @@ impl VmControl {
                 return Ok(Ok(reply));
             }
             anyhow::ensure!(reply.state == Some(expected), "unexpected VM control state");
-            if expected == VmState::Offloaded {
+            let offload = if expected == VmState::Offloaded {
+                let backing = connection
+                    .backing
+                    .as_ref()
+                    .context("missing offload backing")?;
                 let memory = reply
                     .memory
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("missing RAM reclaim report"))?;
-                memory.backing_file = connection.backing.path.clone();
-            }
+                memory.backing_file = backing.path.clone();
+                Some(backing)
+            } else {
+                None
+            };
             let value = if let OperationKind::RunCheckpoint { ram_storage, .. }
             | OperationKind::RunSuspend { ram_storage, .. } = &operation
             {
@@ -885,11 +905,11 @@ impl VmControl {
                 }
             };
             pvisor_core::operation::Outcome::success(value).validate()?;
-            if expected == VmState::Offloaded {
+            if let Some(backing) = offload {
                 // A valid runner report acknowledges RAM writeback/reclaim only.
                 // Publish completion after the host compressed head is committed;
                 // any failure or timeout here must take the fail-stop path below.
-                connection.backing.finish_offload().await?;
+                backing.finish_offload().await?;
             }
             if let OperationKind::RunSuspend { request_id, .. } = &operation {
                 connection.suspension = Some(pvisor_core::operation::ExecutionSuspension {
@@ -927,6 +947,36 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn anonymous_offload_rejects_before_publication_or_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("published.ram");
+        let cancellation = CancellationToken::new();
+        let control = VmControl::new(cancellation.clone());
+        let (host, runner) = UnixStream::pair().unwrap();
+        control.attach_with_checkpoint(host, None, None).await;
+        for file in [None, Some(path.clone())] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                control.command(OperationKind::RunOffload { file }),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(ControlFailure::BeforeDispatch(_))
+            ));
+            assert!(error.to_string().contains("writable shared RAM"));
+        }
+        assert!(!path.exists());
+        assert!(!cancellation.is_cancelled());
+        assert_eq!(
+            runner.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[tokio::test]
     async fn confirmed_control_survives_completion_sink_failure_and_dropped_waiter() {
@@ -1198,7 +1248,7 @@ mod tests {
         control
             .attach_with_checkpoint(
                 host,
-                RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                 Some(binding.clone()),
             )
             .await;
@@ -1252,7 +1302,7 @@ mod tests {
         control
             .attach_with_checkpoint(
                 host,
-                RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                 Some(binding),
             )
             .await;
@@ -1342,7 +1392,7 @@ mod tests {
             control
                 .attach_with_checkpoint(
                     host,
-                    RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                    Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                     Some(binding),
                 )
                 .await;

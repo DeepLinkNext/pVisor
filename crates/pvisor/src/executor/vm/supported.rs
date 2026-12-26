@@ -6,7 +6,7 @@ use crate::env::{
     ram::POOL_ENV,
     runner::{
         CONTROL_FD_ENV, IDLE_FD_ENV, LOADER_ENV, NETWORK_FD_ENV, RAM_FD_ENV, RAW_READY_FD_ENV,
-        READONLY_FLUSH_ENV, RESTORE_RAM_SERVER_ENV, RESTORE_RAM_WATCHDOG_ENV, RUNNER_SPEC_ENV,
+        READONLY_FLUSH_ENV, RUNNER_SPEC_ENV,
     },
 };
 use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End};
@@ -520,9 +520,8 @@ impl VmExecutor {
         Ok((owner, selected.store.canonicalize()?))
     }
 
-    /// Fully read the authenticated RAM view into an Execution-owned file.
-    /// Default restore keeps its lazy shared baseline. CPU mappings remain
-    /// private; original owners stay pinned for later incremental captures.
+    /// Fully read lazy or node-provided RAM before launch. An authenticated
+    /// local file already satisfies this; mappings are private in either case.
     pub(crate) fn materialize_restore_ram(&mut self, storage: &Path) -> anyhow::Result<()> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
@@ -535,6 +534,9 @@ impl VmExecutor {
                 .as_mut()
                 .and_then(Arc::get_mut)
                 .context("eager RAM requires an unlaunched restore")?;
+            if restore._eager_ram.is_some() || restore._ram_owner.is_materialized() {
+                return Ok(());
+            }
             let directory = storage.join("execution-restore");
             fs::create_dir_all(&directory)?;
             let mut owned = tempfile::Builder::new()
@@ -970,15 +972,29 @@ impl VmExecutor {
         self
     }
 
-    fn ram_backing(&self) -> anyhow::Result<super::control::RamBacking> {
+    fn ram_backing(&self) -> anyhow::Result<Option<super::control::RamBacking>> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
         if let Some(restore) = &self.restore {
-            return Ok(super::control::RamBacking::restored(restore.clone()));
+            return Ok(Some(super::control::RamBacking::restored(restore.clone())));
         }
-        super::control::RamBacking::create(self.settings.ram_backing.as_deref())
+        if self.private_ram
+            || self.settings.cold_pager_requested()
+            || (cfg!(target_os = "linux")
+                && self.settings.ram_dedup
+                && self.settings.ram_backing.is_none())
+        {
+            return Ok(None);
+        }
+        let mut backing = super::control::RamBacking::create(self.settings.ram_backing.as_deref())?;
+        if self.settings.ram_compression {
+            backing
+                .enable_compression()
+                .context("create compressed RAM backing (Linux FUSE required)")?;
+        }
+        Ok(Some(backing))
     }
 }
 
@@ -1123,10 +1139,6 @@ impl RunExecutor for VmExecutor {
             supports_checkpoint: self.settings.prepared_rootfs.is_none(),
             supports_migration: false,
         }
-    }
-
-    fn supports(&self, invocation: &RunInvocation) -> bool {
-        matches!(invocation, RunInvocation::Process(_))
     }
 
     fn supports_vm_network_attachment(&self) -> bool {
@@ -1516,20 +1528,14 @@ impl RunExecutor for VmExecutor {
             }
         };
         crate::util::startup_mark_run("vm.ram_backing_begin", spec.run_id.as_str());
-        let mut ram_backing = match self.ram_backing() {
+        let ram_backing = match self.ram_backing() {
             Ok(backing) => backing,
-            Err(error) => return failed_to_start(format!("create VM RAM backing: {error}")),
+            Err(error) => return failed_to_start(format!("create VM RAM backing: {error:#}")),
         };
-        if self.settings.ram_compression
-            && let Err(error) = ram_backing.enable_compression()
-        {
-            return failed_to_start(format!(
-                "create compressed RAM backing (FUSE/macFUSE required): {error}"
-            ));
-        }
-        let mut hidden = vec![ram_backing.path.clone()];
-        if let Some(layers) = ram_backing.layer_directory() {
-            hidden.push(layers.to_path_buf());
+        let mut hidden = Vec::new();
+        if let Some(backing) = &ram_backing {
+            hidden.push(backing.path.clone());
+            hidden.extend(backing.layer_directory().map(Path::to_owned));
         }
         if let Some(cache) = dirs::cache_dir()
             .map(|path| path.join("pvisor/ram"))
@@ -1673,10 +1679,7 @@ impl RunExecutor for VmExecutor {
             cpus: self.settings.cpus as u8,
             memory_mib,
             ram_dedup: self.settings.ram_dedup,
-            private_ram: self.private_ram
-                || cfg!(target_os = "linux")
-                    && self.settings.ram_dedup
-                    && self.settings.ram_backing.is_none(),
+            private_ram: ram_backing.is_none(),
             ram_pager: RamPager::from_settings(&self.settings),
             firmware_path: self.firmware_path.clone(),
             checkpoint,
@@ -1771,7 +1774,11 @@ impl RunExecutor for VmExecutor {
         ipc_phase.success(None);
         drop(ipc_phase);
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.ram_fd");
-        let ram_runner = match runner_fd(ram_backing.file.as_raw_fd()) {
+        let ram_runner = match ram_backing
+            .as_ref()
+            .map(|ram| runner_fd(ram.file.as_raw_fd()))
+            .transpose()
+        {
             Ok(fd) => fd,
             Err(error) => {
                 return failed_to_start(format!("duplicate RAM backing descriptor: {error}"));
@@ -1850,7 +1857,6 @@ impl RunExecutor for VmExecutor {
         command
             .env(RUNNER_SPEC_ENV, runner_path)
             .env(CONTROL_FD_ENV, CONTROL_CHILD_FD.to_string())
-            .env(RAM_FD_ENV, RAM_CHILD_FD.to_string())
             .stdin(stdio(invocation.stdin))
             .stdout(stdio(invocation.stdout))
             .stderr(stdio(invocation.stderr))
@@ -1882,7 +1888,12 @@ impl RunExecutor for VmExecutor {
             command.env(RAW_READY_FD_ENV, RAW_READY_CHILD_FD.to_string());
         }
         let control_source_fd = control_runner.as_raw_fd();
-        let ram_source_fd = ram_runner.as_raw_fd();
+        let ram_source_fd = ram_runner.as_ref().map(AsRawFd::as_raw_fd);
+        if ram_source_fd.is_some() {
+            command.env(RAM_FD_ENV, RAM_CHILD_FD.to_string());
+        } else {
+            command.env_remove(RAM_FD_ENV);
+        }
         let root_gate_source_fd = root_gate.as_ref().map(AsRawFd::as_raw_fd);
         unsafe {
             command.pre_exec(move || {
@@ -1908,7 +1919,9 @@ impl RunExecutor for VmExecutor {
                 if libc::dup2(control_source_fd, CONTROL_CHILD_FD) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::dup2(ram_source_fd, RAM_CHILD_FD) < 0 {
+                if let Some(fd) = ram_source_fd
+                    && libc::dup2(fd, RAM_CHILD_FD) < 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 if let Some(fd) = root_gate_source_fd
@@ -2026,18 +2039,14 @@ impl RunExecutor for VmExecutor {
         });
         #[cfg(target_os = "linux")]
         if let Some(pid) = child.id() {
-            context.vm_control.track_native_process(
-                pid,
-                (!self.settings.cold_pager_requested()
-                    && !self.private_ram
-                    && !(self.settings.ram_dedup && self.settings.ram_backing.is_none()))
-                .then_some(&ram_backing.file),
-            );
+            context
+                .vm_control
+                .track_native_process(pid, ram_backing.as_ref().map(|ram| ram.file.as_ref()));
         }
         #[cfg(feature = "gateway")]
-        context.vm_control.set_automatic_offload_supported(
-            !runner.private_ram && !runner.ram_pager.requested() && runner.restore.is_none(),
-        );
+        context
+            .vm_control
+            .set_automatic_offload_supported(ram_backing.is_some() && runner.restore.is_none());
         context
             .vm_control
             .attach_with_checkpoint(control_host, ram_backing, runner.checkpoint.clone())
@@ -2582,11 +2591,13 @@ pub fn run_internal_if_requested() -> anyhow::Result<bool> {
     if super::cpu_qos::run_anchor_if_requested()? {
         return Ok(true);
     }
-    if let Some(path) = env::os(RESTORE_RAM_WATCHDOG_ENV) {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = env::os(env::runner::RESTORE_RAM_WATCHDOG_ENV) {
         crate::environment_snapshot::watch_mount(Path::new(&path))?;
         return Ok(true);
     }
-    if let Some(path) = env::os(RESTORE_RAM_SERVER_ENV) {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = env::os(env::runner::RESTORE_RAM_SERVER_ENV) {
         crate::environment_snapshot::serve_ram(Path::new(&path))?;
         return Ok(true);
     }
@@ -2598,6 +2609,16 @@ pub fn run_internal_if_requested() -> anyhow::Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+fn inherited_ram_file() -> anyhow::Result<std::fs::File> {
+    let ram = env::required_unicode(RAM_FD_ENV)?.parse::<RawFd>()?;
+    anyhow::ensure!(ram == RAM_CHILD_FD, "invalid RAM backing descriptor");
+    if unsafe { libc::fcntl(ram, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // The launcher duplicates this descriptor only for file-backed RAM.
+    Ok(unsafe { std::fs::File::from_raw_fd(ram) })
 }
 
 fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
@@ -2656,14 +2677,10 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     let restore = if spec.restore.is_some() {
-        let ram = env::required_unicode(RAM_FD_ENV)?.parse::<RawFd>()?;
-        anyhow::ensure!(ram == RAM_CHILD_FD, "invalid restore RAM descriptor");
-        if unsafe { libc::fcntl(ram, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Some(super::checkpoint::native::machine_restore(&spec, unsafe {
-            std::fs::File::from_raw_fd(ram)
-        })?)
+        Some(super::checkpoint::native::machine_restore(
+            &spec,
+            inherited_ram_file()?,
+        )?)
     } else {
         None
     };
@@ -2852,21 +2869,9 @@ fn run_linked_krun(
         )?;
     }
     crate::util::startup_mark_run("runner.context_ready", &spec.run_id);
-    let ram = env::required_unicode(RAM_FD_ENV)?.parse::<RawFd>()?;
-    anyhow::ensure!(ram == RAM_CHILD_FD, "invalid RAM backing descriptor");
-    if unsafe { libc::fcntl(ram, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
     let cold_pager = spec.ram_pager.requested();
-    spec.validate_ram()?;
     if spec.restore.is_none() && !cold_pager && !spec.private_ram {
-        vm.ram_backing(unsafe { std::fs::File::from_raw_fd(ram) })?;
-    } else if spec.restore.is_none() {
-        // Bookkeeping FD is not guest RAM. Close it; dedup/paging uses private
-        // anonymous memory and must never masquerade as shared file backing.
-        // Restored RAM has already transferred this descriptor to MachineRestore;
-        // constructing another File here would close its still-owned mapping FD.
-        drop(unsafe { std::fs::File::from_raw_fd(ram) });
+        vm.ram_backing(inherited_ram_file()?)?;
     }
     if spec.checkpoint.is_some() {
         vm.snapshot_profile()?;
@@ -4279,12 +4284,38 @@ mod tests {
             .with_private_ram()
             .unwrap();
         assert!(!plain.settings().ram_dedup);
+        assert!(plain.ram_backing().unwrap().is_none());
         let file = VmExecutor::new(VmSettings {
             ram_backing: Some(root.path().join("ram")),
             ..settings
         })
         .unwrap();
         assert!(file.with_private_ram().is_err());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::cold(true, false, false)]
+    #[case::anonymous_dedup(false, true, false)]
+    #[case::file_dedup(false, true, true)]
+    #[case::live_file(false, false, true)]
+    fn only_file_backed_ram_opens_a_backing(
+        #[case] cold: bool,
+        #[case] dedup: bool,
+        #[case] file: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ram");
+        let executor = VmExecutor::new(VmSettings {
+            cold_ram_compression: cold,
+            ram_dedup: dedup,
+            ram_backing: file.then(|| path.clone()),
+            ..local_firmware_settings(root.path())
+        })
+        .unwrap();
+        let backing = executor.ram_backing().unwrap();
+        assert_eq!(backing.is_some(), file);
+        assert_eq!(path.exists(), file);
     }
 
     #[test]

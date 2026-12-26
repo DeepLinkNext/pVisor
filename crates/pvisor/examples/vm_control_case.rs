@@ -115,7 +115,7 @@ async fn run() -> anyhow::Result<()> {
     };
     let sink = Arc::new(MemoryEventSink::default());
     let runtime = PVisor::builder()
-        .executors(vec![Arc::new(VmExecutor::new(settings)?)])
+        .executor(Arc::new(VmExecutor::new(settings)?))
         .storage(root.join("sdk-run"))
         .event_sink(sink.clone())
         .overlay(OverlayHint {

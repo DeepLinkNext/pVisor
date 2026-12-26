@@ -18,7 +18,7 @@ CI 和 wheel 构建使用 mise 2026.10.18、已提交的工具版本和锁文件
 
 `mise run` 自动使用项目工具和环境，不需要先激活 shell。直接运行 Cargo 或 Python 时，使用 `mise exec -- cargo …` / `mise exec -- python3 …`，或按 mise 的 shell 配置说明激活当前 shell。带任务参数时，先用一个 `--` 分隔 mise 与任务；Rust 测试中的第二个 `--` 分隔包名与 nextest 参数，例如 `mise run test -- core -- --offline`。
 
-系统依赖仍由平台包管理器提供：Linux 的编译库、FUSE、KVM 和 cgroup 权限，以及 macOS 的 Xcode Command Line Tools、LLVM/GNU 工具和 macFUSE。参见下方构建环境与执行器指南。机器私有覆盖写在被忽略的 `mise.local.toml`；不在共享配置中提交个人路径或凭据。更新工具版本修改 `mise.toml`，使用 CI 的 mise 2026.10.18 运行 `mise lock --platform linux-x64,macos-arm64` 并提交 `mise.lock`；更新 Python 依赖后运行 `mise exec -- uv lock` 并提交 `uv.lock`。
+系统依赖仍由平台包管理器提供：Linux 的编译库、FUSE、KVM 和 cgroup 权限，以及 macOS 的 Xcode Command Line Tools 和 LLVM/GNU 工具。参见下方构建环境与执行器指南。机器私有覆盖写在被忽略的 `mise.local.toml`；不在共享配置中提交个人路径或凭据。更新工具版本修改 `mise.toml`，使用 CI 的 mise 2026.10.18 运行 `mise lock --platform linux-x64,macos-arm64` 并提交 `mise.lock`；更新 Python 依赖后运行 `mise exec -- uv lock` 并提交 `uv.lock`。
 
 ## 仓库结构与代码归属
 
@@ -128,7 +128,6 @@ AgentCtl 的实际 I/O 留在 pvisor；嵌入调用方提供 Core 审批通道�
 | `mise run test-py-unit` / `mise run test-py-regression` | 分别选择隔离逻辑/mock 操作或真实进程/工具链回归 |
 | `mise run test-benchmark-tools` | benchmark 工具的 unittest 检查；无参数 `test` 和 CI 均包含 |
 | `PVISOR_TEST_VM_BIN=target/release/pvisor mise run test-py -- tests.regression.test_vm_terminal` | 启用真实 VM 的普通终端交互回归 |
-| `PVISOR_TEST_ZCODE=1 mise run test-py -- tests.regression.test_zcode_integration` | 显式运行需要 Linux rootless、FUSE3 和 zcode 的集成测试 |
 | `mise run test-isolation` | 运行严格的 Linux rootless/FUSE 回归，不跳过缺失的用户命名空间能力 |
 | `mise run smoke` | 构建 debug CLI 并检查主要命令入口 |
 | `mise run examples` | 构建 release CLI 并运行全部示例；追加场景名可选择子集 |

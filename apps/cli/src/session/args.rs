@@ -3,7 +3,7 @@ use clap::{Args, ValueEnum};
 use pvisor::session_service::StageLaunch;
 use pvisor::{
     ContainerMount, ContainerNetwork, ContainerPlatform, FilesystemMode, GatewayMode,
-    GatewayProfile, OverlayNetMode, OverlayNetPolicy, RunExecutorKind, RunStdio,
+    OverlayNetMode, OverlayNetPolicy, RunExecutorKind, RunStdio,
 };
 use pvisor_core::gateway::{CaptureLevel, ModelRoute};
 use pvisor_core::network::{NetworkAccessRule, NetworkBandwidthLimit};
@@ -71,7 +71,7 @@ pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under p
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 
 #[cfg(any(target_os = "macos", test))]
-const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host execution preserves the host filesystem view by default. Use --filesystem sandbox for filesystem access restrictions, --stage for change staging, and --overlaynet for network policy.\n\nOn macOS, staged workspace views use macFUSE when requested, and Seatbelt is used for requested filesystem sandboxing or deny-all network isolation. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
+const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
 
 pub(crate) const RUN_COMMAND_ABOUT: &str = "Run an agent or command as a Session";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -108,7 +108,7 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "FILE")]
     pub(super) config: Option<PathBuf>,
 
-    /// Skip personal Agent defaults from `$XDG_CONFIG_HOME/pvisor/agents/<program>.toml`.
+    /// Skip personal Agent files and command-specific presets.
     #[arg(long)]
     pub(super) no_agent_defaults: bool,
 
@@ -141,6 +141,33 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
+    pub(crate) fn safe_host(
+        command: Vec<String>,
+        name: Option<String>,
+        offline: bool,
+        interactive: bool,
+    ) -> Self {
+        Self {
+            command,
+            run: RunOverrides {
+                executor: Some(RunExecutorKind::Host),
+                safe: true,
+                stdio: interactive.then_some(RunStdio::Inherit),
+                name,
+                ..Default::default()
+            },
+            overlaynet: OverlayNetOverrides {
+                overlaynet_deny_all: offline,
+                ..Default::default()
+            },
+            gateway: GatewayOverrides {
+                gateway_mode: offline.then_some(GatewayMode::Off),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {
         let Some(path) = &self.spec else {
             return Ok(self.stage_launch.as_ref().is_none_or(|stage| {
@@ -297,7 +324,7 @@ pub(super) struct VmOverrides {
     /// Create a private file backing the VM's live RAM (must not already exist).
     #[arg(long = "vm-ram-backing", value_name = "FILE")]
     pub(super) vm_ram_backing: Option<PathBuf>,
-    /// Commit RAM as Seekable base/delta generations (requires FUSE/macFUSE).
+    /// Commit RAM as Seekable base/delta generations (requires Linux FUSE).
     #[arg(long = "vm-ram-compression", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub(super) vm_ram_compression: Option<bool>,
     /// Linux x86_64 live cold RAM compression in an instance-local store (requires kernel-fault userfaultfd access; no FUSE).
@@ -673,9 +700,6 @@ impl FromStr for OverlayNetRuleArg {
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayOverrides {
-    /// Adapt a supported client and enable Gateway capture.
-    #[arg(long, value_parser = super::values::gateway_profile())]
-    pub(super) gateway_profile: Option<GatewayProfile>,
     /// Enable the in-process Gateway for LLM traffic capture, or disable it.
     #[arg(long, value_parser = super::values::gateway_mode())]
     pub(super) gateway_mode: Option<GatewayMode>,
@@ -839,7 +863,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         for text in [
-            "macFUSE",
+            "Host staging is unsupported on macOS",
             "Seatbelt",
             "Full-disk reads remain ambient",
             "fail before Agent execution",
@@ -889,7 +913,7 @@ mod tests {
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for disclosure in [
             "filesystem sandbox",
-            "macFUSE",
+            "Host staging is unsupported on macOS",
             "Seatbelt",
             "Full-disk reads remain ambient",
             "selective network policies remain cooperative",

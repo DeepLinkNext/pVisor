@@ -1,6 +1,8 @@
 # `pvisor` command reference
 
-`pvisor run` creates a container-profile Session in its own Linux VM on Unix.
+`pvisor run IMAGE` creates a container-profile Session in its own Linux VM on Unix.
+Linux also supports explicit foreground targets: `@host` for a staged Host
+process and `@root` for host tools in a VM. Neither is a fallback for the other.
 Windows has a [separate WHP profile](platforms.md). `pvisor spawn` creates a task Session. You can also use `pvisor -- COMMAND`. Session lifecycle and
 change-review commands operate directly on Sessions without a `session` subcommand, and
 `replay` creates a Session from a trajectory. See the
@@ -75,6 +77,30 @@ and command capabilities. Container review/apply/drop select staged binds.
 If container removal reports pending cleanup, run `pvisor rm --retired FULL_ID`
 with the full ID from the error. The command refuses active container records.
 An already-absent full ID succeeds, so the command can be repeated.
+
+### Run a staged Host process with `@host` {#run-host-process}
+
+```bash
+pvisor run --network none @host sh -c 'echo hello > hello.txt'
+pvisor review last --diff
+pvisor apply last --path hello.txt
+```
+
+`pvisor run [OPTIONS] @host COMMAND [ARG...]` and `pvisor container run`
+use the Linux `spawn --safe --executor host` preset, not a VM. A command is
+required. All arguments after the target belong to the workload. This is a
+foreground Session, absent from container `ps`. Linux FUSE, user namespaces
+and the required sandbox controls must be available. Failure never retries
+with direct workspace writes.
+
+`--name` sets the Session label. `-i` and `-t` request inherited stdio; `-t`
+requires an existing terminal. The default uses Agent network presets and
+personal Agent configuration, including Gateway routes. Selective proxy
+rules do not prevent direct sockets. `--network none` denies egress and turns
+off Gateway capture; incompatible profiles and routes are rejected. Guest
+resources, mounts, environment overrides, `-d` and `--rm` are unsupported.
+Use `spawn` for advanced configuration. Ordinary `spawn` retains its direct
+Host write default.
 
 ### Run host-installed tools with `@root` {#run-host-tools}
 
@@ -401,7 +427,7 @@ writable shares and application-compatibility policies can change where writes g
 | Workspace with explicit `--stage PATH` | The named stage | Retained; the option also enables staging |
 | VM workspace | The named stage or default Session storage | Retained |
 | Other writes to the VM root | Private temporary upper | Discarded when the VM exits |
-| `--safe` HOME / `CODEX_HOME` state | Separate private stage | Discarded at exit; not part of the workspace Run Bundle |
+| Linux Host `--safe` HOME / XDG state | Separate private stage | Discarded at exit; not part of the workspace Run Bundle |
 | Explicit `--mount SOURCE:write` | Host SOURCE | Written directly and persistently; bypasses workspace apply/drop |
 
 Session records and the Run Bundle are stored in run storage. `--stage PATH` chooses
@@ -410,10 +436,9 @@ changes. File review does not undo remote side effects that already happened.
 
 ### Filesystem parameters {#文件系统参数}
 
-A macFUSE temporary workspace on macOS uses the directory where pVisor was
-launched as its default lower; `/Volumes/pvisor-*` is the merged-view mount
-point and contains the files already present in that directory. An explicit
-working directory or OverlayFS base takes precedence.
+Host staging, mounted inspection and Host lazy image mounts require Linux FUSE.
+On macOS, Host `--safe` and `--stage` are refused. Seatbelt restricts access
+but does not stage writes. Use [VM staging](../guides/executors/vm.md) instead.
 
 An ordinary host Session writes workspace changes through to the lower by default.
 `--safe` retains workspace changes in Session storage by default, to be
@@ -674,7 +699,7 @@ pvisor checkpoint gc ./stage/task --kind execution --json
 
 `create --kind execution` captures and continues the source. `suspend` succeeds only after publication and confirmed native VM termination; timeout only ends the client's wait and is not termination evidence. Retrying the same `--request-id` does not repeat capture. `resume` restores only the current suspended head, retaining the Session ID and creating a new Execution while preserving previous records and Bundles. The original stage remains a selector for the current Execution. Restoration retains the captured guest environment instead of inheriting the shell issuing resume.
 
-Execution forks reject replacement commands. Selecting a historical checkpoint can leave the parent running; without one, a running parent is captured and continued, while a suspended parent supplies its head. The child owns private RAM and filesystem upper layers. `--ram-storage raw|compressed` applies only to new capture and defaults to compressed. `resume` and execution `fork` accept `--eager-ram` to read all RAM before startup; omission keeps lazy loading.
+Execution forks reject replacement commands. Selecting a historical checkpoint can leave the parent running; without one, a running parent is captured and continued, while a suspended parent supplies its head. The child owns private RAM and filesystem upper layers. `--ram-storage raw|compressed` applies only to new capture and defaults to compressed. `resume` and execution `fork` accept `--eager-ram` to read all RAM before startup. Local Linux restores default to lazy loading. Local macOS restores always materialize RAM and reuse that file for eager startup.
 
 The current native profile supports Linux x86_64 and macOS ARM64 with no network devices and private RAM. Host root `/`, networking devices, shared memory pools, writable RAM backing and cold-page compression are outside this restore contract. `spawn` does not disable networking or DAX or change rootfs to enable capture; `status SESSION --json` reports capability and blockers. Restore requires the same host boot, pVisor binary and firmware.
 
@@ -689,7 +714,6 @@ Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` an
 ```bash
 pvisor spawn --safe -- claude
 pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
-pvisor spawn --safe -- zcode
 pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 ```
 
@@ -734,35 +758,29 @@ other destinations are denied by default.
 | `codex`, `bash`, `sh`, `zsh`, `fish` | `api.openai.com`, `chatgpt.com`, `ab.chatgpt.com` |
 | `claude` | `api.anthropic.com` |
 | `gemini` | `generativelanguage.googleapis.com` |
-| `zcode` | `api.z.ai`, `open.bigmodel.cn` |
 
 Unknown commands deny ordinary egress. Set grants explicitly with
 `--overlaynet-allow HOST:PORT` (which replaces the preset list); existing deny
 rules and rate limits remain in force, and Gateway capture uses explicitly
 configured routes.
 
-Without `--safe`, Codex state and project writes reach the host lower. With
-`--safe`, the workspace uses the reviewable Run stage and HOME (and an explicitly
-set `CODEX_HOME`) uses a separate private stage. HOME state changes are discarded
-when the Run ends and are not part of the workspace Run Bundle.
+Linux Host `--safe` stages the workspace for review. It discards changes in
+the private HOME and XDG state views at exit. `--pass-env CODEX_HOME` passes
+the variable without adding a mount or a private stage for its path.
+`--mount PATH:write` grants persistent writes that bypass review.
 
-Independently of `--safe`, running `zcode` directly on a Linux rootless host
-applies a compatibility policy: it inherits the host environment and allows
-direct persistent writes to existing `~/.zcode`, `$XDG_CONFIG_HOME` (or
-`~/.config`) and `~/.local/share/applications`. When a bundled Chromium setuid
-helper is found, pVisor hides it and adds `--no-sandbox`; it also adds
-`--disable-gpu`. This path disables Chromium's own sandbox while retaining
-pVisor's outer rootless boundary. These application-state writes bypass the
-workspace stage, even with `--safe`. The policy matches the direct executable
-name, so shell wrappers do not trigger it. The `zcode-bigmodel` Gateway profile
-is a separate routing adapter.
+The Linux sandbox does not automatically share an executable's neighboring
+files. For libraries outside the projected roots, use a read-only share such
+as `--mount /opt/tool/lib:read`.
+
+`--no-agent-defaults` skips personal Agent files, command-specific network
+presets and automatic client adjustments. Under `--safe`, use explicit grants
+or Gateway routes.
 
 The typed preset clears configured `run.pass_env` internally;
 `--clear-pass-env` also works on its own, and an explicit `--pass-env NAME`
-afterward still applies. Direct Codex commands keep host environment inheritance
-to preserve account and routing configuration; other commands disable
-inheritance by default and receive credentials through an explicit
-`--pass-env NAME`. Explicit CLI options can re-grant or override this. `--safe`
+afterward still applies. All commands, including Codex, receive a baseline
+environment plus explicitly projected keys. `--safe`
 stages the workspace by default; existing container mounts and filesystem lower
 layers are retained, and the project base, rootfs and executor are unchanged.
 Deliver credentials to the Agent with an explicit `--pass-env`, or let a
@@ -986,10 +1004,8 @@ execution.
 ## One configuration model
 
 `pvisor spawn` has one canonical `RunConfig`. The CLI covers its common fields,
-but `run.inherit_env` currently has no direct CLI switch. Moreover,
-the CLI currently clears environment inheritance for non-Codex
-CLI commands even without `--safe`; the ZCode host adapter re-enables it for
-direct `zcode`. Treat TOML `inherit_env` as ineffective on those CLI paths.
+but fresh CLI launches set `run.inherit_env` to false regardless of the
+program name or TOML value. Use `--pass-env NAME` for specific variables.
 `--config` reads an explicit TOML `RunConfig`. pVisor does not discover a
 hidden project configuration file.
 
@@ -1114,7 +1130,9 @@ an execution-local file in the user cache, deleted on normal exit; the cold page
 below instead uses anonymous RAM without a live backing file. `--vm-ram-compression`
 (`[vm].ram_compression = true`) selects the PVZRAM v2 manifest and immutable
 Zstd Seekable base/delta sidecar files
-at startup, requiring Linux FUSE or the macFUSE kernel backend.
+at startup, requiring Linux FUSE. On macOS, restoring local VM snapshots
+materializes the verified RAM image in private temporary storage before mapping;
+allow disk space for its full logical size. The external FUSE pager is unavailable.
 Use the live VM options below or Rust `RunHandle::pause/resume/offload` to control
 the live VM. A new offload destination must be on the backing's existing filesystem.
 Reclaim reports sampled residency, not guaranteed zero RAM. The file is not a
@@ -1129,7 +1147,7 @@ writes after the last resume may be discarded, leaving only the last committed h
 | --- | --- | --- |
 | `--vm-control-socket PATH` | `control_socket` | Unset: owner uses `/tmp/pvisor-host-<effective-UID>/sessions/<session-id>/<execution-id>/control.sock` (canonical `/tmp`) |
 | `--vm-ram-backing FILE` | `ram_backing` | Unset: execution-local backing in ordinary file-backed mode; new files only |
-| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`; FUSE/macFUSE Seekable backing |
+| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`; Linux FUSE Seekable backing |
 | `--vm-cold-ram-compression[=BOOL]` | `cold_ram_compression` | `false`; Linux x86_64 local live cold pager |
 | `--vm-ram-dedup[=BOOL]` | `ram_dedup` | `false`; best-effort host dedup advice |
 | `--vm-memory-pool SOCKET` | `memory_pool` | Unset: external pool; Linux physical sharing or sealed compression (the latter requires userfaultfd) |

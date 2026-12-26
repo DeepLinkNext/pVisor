@@ -6,7 +6,6 @@ macro_rules! run_log {
     }};
 }
 
-mod agent;
 pub(crate) mod apply;
 pub(crate) mod args;
 pub(crate) mod checkpoint;

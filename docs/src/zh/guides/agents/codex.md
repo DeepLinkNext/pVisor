@@ -1,5 +1,5 @@
 ---
-description: "在 pVisor 下运行 Codex CLI：--safe 的网络白名单、独立的 HOME 与 CODEX_HOME 暂存，以及如何审查暂存的文件改动。"
+description: "在 pVisor 下运行 Codex CLI：--safe 的网络白名单、私有 HOME，以及如何审查暂存的文件改动。"
 ---
 
 # Codex CLI
@@ -69,11 +69,13 @@ description: "在 pVisor 下运行 Codex CLI：--safe 的网络白名单、独�
 
 ## `--safe` 为 Codex 做了什么
 
-网络预设按命令名 `codex` 匹配，只放行 `api.openai.com`、`chatgpt.com`、`ab.chatgpt.com` 的 443 端口。HOME 与 `CODEX_HOME` 使用独立的私有 stage，状态改动在 Run 结束后丢弃，不进入工作区 Run Bundle。工作区暂存与敏感路径规则沿用[Agent 通用设置](index.md)。
+网络预设按命令名 `codex` 匹配，只放行 `api.openai.com`、`chatgpt.com`、`ab.chatgpt.com` 的 443 端口。Linux Host 上，默认的 `$HOME/.codex` 位于私有 HOME 视图中，其中的状态改动在退出时丢弃，不进入工作区 Run Bundle。工作区暂存与敏感路径规则沿用 [Agent 通用设置](index.md)。
+
+CLI 新启动默认不传入 `CODEX_HOME`。如需自定义路径，可在宿主 Shell 中将它设为私有 HOME 下的目录，再用 `--pass-env CODEX_HOME` 传入。传入私有视图之外的路径不会额外授权或创建暂存区。
 
 ## 不加 `--safe` 时
 
-直接运行 Codex（不加 `--safe`）时，pVisor 保留宿主环境继承，以维持账号与路由配置；但 Codex 的状态和项目写入会直接到达宿主，不能用 `drop` 撤销。需要审查改动时请使用 `--safe` 或 `--stage PATH`。
+不加 `--safe` 时，Host `spawn` 新启动仍只投影基础环境和指定变量，需要的凭据请显式传入。Codex 状态和项目写入默认直接到达宿主，不能用 `drop` 撤销。需要审查改动时请使用 `--safe` 或 `--stage PATH`。
 
 ## 凭据
 

@@ -1,10 +1,10 @@
 # Choose an executor
 
-`pvisor run` starts a container from an image, with a separate Linux VM per container. `pvisor spawn` starts a native Session on the Host by default. Choose a Session executor based on where your tools are installed and whether they need a separate kernel. In particular, `--executor container` uses the host Linux kernel, unlike a VM-backed `pvisor run` container.
+`pvisor run IMAGE` starts a container in its own Linux VM. On Linux, `run @host` uses the host kernel and stages workspace changes. `run @root` uses host tools inside a VM on Linux x86_64 with KVM. `spawn` retains advanced Session configuration and defaults to direct Host execution. Its `--executor container` option forwards execution to an external OCI runtime on the Linux host kernel.
 
 | Executor | Environment | Prerequisites | Guide |
 | --- | --- | --- | --- |
-| `host` (default) | Host kernel and installed tools | Platform filesystem-mount support for staged runs; macFUSE on macOS | [host](host.md) |
+| `host` (default for `spawn`) | Host kernel and installed tools | `run @host` and Host staging require Linux FUSE | [host](host.md) |
 | `container` | OCI image userspace on the Linux host kernel | A native OCI runtime (`crun` or `runc`) and a matching Linux pVisor binary | [container](container.md) |
 | `vm` | Linux guest kernel provided by libkrun | Linux KVM or Apple Silicon HVF, plus a Linux rootfs matching the host architecture | [VM](vm.md) |
 
@@ -12,7 +12,7 @@ The command must be installed in the chosen environment; for a container or VM, 
 
 ## Choosing
 
-- To review file changes using local tools, choose host with `--safe`.
+- To review file changes using local Linux tools, use `run @host`.
 - For a mandatory network boundary, choose VM (`--overlaynet auto`), or host with `--overlaynet-deny-all`.
 - For fixed Linux userspace, choose container or VM with an OCI image.
 - For an independent kernel, choose VM.

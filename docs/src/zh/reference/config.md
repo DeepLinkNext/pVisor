@@ -89,7 +89,7 @@ workload-aware-memory-offloading = true
 | `run.timeout_ms` | 可选整数，毫秒 | `--timeout`；CLI 接受时长字符串 |
 | `run.stdio` | `inherit` / `capture` | `--stdio` |
 | `run.policy` | `observe` / `enforce` | `--strict` 请求强制准入 |
-| `run.inherit_env` / `run.pass_env` | 布尔值 / 字符串数组 | CLI 会按命令适配与 safe 规则重新解析环境继承；不要仅凭 TOML 判断凭据是否传入 |
+| `run.inherit_env` / `run.pass_env` | 布尔值 / 字符串数组 | CLI 新启动不继承完整宿主环境。需要额外变量时用 `--pass-env NAME` |
 | `run.resource_limits` | 可选整数额度 | `memory_bytes`、`processes`、`cpu_time_ms`、`open_files`、`file_size_bytes`；以有效额度证据为准 |
 | `overlayfs.stage` / `max_size` | 可选路径 / 字节数 | `--stage` / `--overlayfs-max-size`；存在 `[overlayfs]` 即请求暂存 |
 | `overlayfs.mount` / `access` | 表数组 | `--mount` / `--access`；规则语法见[文件策略](../guides/policies/files.md) |
@@ -280,7 +280,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 
 ### 捕获与记录
 
-`[gateway]` 默认 `mode = "off"`，捕获模式为 `capture`。默认 `admin_listen = "127.0.0.1:9876"`、`level = "dialogue"`、`session_header = "x-pvisor-session-id"`、`debug = false`、`routes = []`。可选 `profile` 当前为 `zcode-bigmodel`；`zcode_builtin_config` 指向该适配配置文件。路由与捕获级别按 [Gateway 指南](../guides/capture.md)配置。
+`[gateway]` 默认 `mode = "off"`，捕获模式为 `capture`。默认 `admin_listen = "127.0.0.1:9876"`、`level = "dialogue"`、`session_header = "x-pvisor-session-id"`、`debug = false`、`routes = []`。请移除已停用的 `profile` 和 `zcode_builtin_config`，自行设置客户端端点并[显式配置 Gateway 路由](../guides/capture.md)。
 
 `[record].destination` 是可选路径。Gateway 的模型通信记录与 Trace Event journal 有不同数据职责，按[记录概念](../concepts/sessions.md)保留所需产物。
 
@@ -312,7 +312,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `run.timeout_ms` | `Option<u64>` | `未设置` | 实际经过时间，毫秒；`--timeout 30s` |
 | `run.stdio` | `RunStdio` | `"inherit"` | inherit 或 capture；`--stdio` |
 | `run.policy` | `RunPolicy` | `"observe"` | observe 或 enforce；`--strict` 选择 enforce |
-| `run.inherit_env` | `bool` | `true` | TOML/SDK 原始默认值；CLI 仅对命令名 codex 设为 true |
+| `run.inherit_env` | `bool` | `true` | TOML/SDK 原始默认值；CLI 新启动对所有命令设为 false |
 | `run.pass_env` | `Vec<String>` | `[]` | 环境变量名；`--pass-env KEY` 替换列表 |
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | 工作区以外的宿主权限；条目字段见下方 |
 | `run.resource_limits` | `ResourceLimits` | `{}` | 请求额度；运行后对照 Bundle 的有效额度 |
@@ -373,8 +373,6 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `overlaynet.limits` | `Vec<NetworkBandwidthLimit>` | `[]` | 带宽条目；字段见 bandwidth_limit；`--overlaynet-limit` 替换 |
 | `overlaynet.peers` | `Option<PeerNetworkSettings>` | `未设置` | 显式加入同宿主 VM 网络；要求 auto 模式与不受限的网络策略 |
 | `gateway.mode` | `GatewayMode` | `"off"` | off 或 capture；`--gateway-mode` |
-| `gateway.profile` | `Option<GatewayProfile>` | `未设置` | zcode-bigmodel；`--gateway-profile` 同时选择 capture |
-| `gateway.zcode_builtin_config` | `Option<PathBuf>` | `未设置` | Zcode 适配配置路径 |
 | `gateway.admin_listen` | `String` | `"127.0.0.1:9876"` | 管理地址；CLI 将此默认值换成空闲端口；`--gateway-admin-listen` |
 | `gateway.level` | `CaptureLevel` | `"dialogue"` | summary、dialogue、full；`--gateway-level` |
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session 关联头；`--gateway-session-header` |

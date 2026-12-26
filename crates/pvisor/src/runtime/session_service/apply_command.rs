@@ -3,6 +3,7 @@ use super::{ServiceContext, SessionSelection, SessionService, check_selected_rec
 use crate::runtime::{ApplySelection, ChangeEntry, OverlayState, RunRecord};
 use anyhow::{Context, ensure};
 use pvisor_overlay_core::apply as core;
+use pvisor_overlay_core::apply::CompiledApplySelection;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -352,23 +353,19 @@ fn command(
             .as_ref()
             .map_or_else(|| overlay.target.clone(), |b| b.target.clone()),
     );
-    let changes = core::overlay_changes(&overlay, &lowers)?;
+    let inventory = core::ApplyInventory::read(&overlay, &lowers)?;
+    let changes = inventory.changes();
     response.candidates = changes
         .iter()
         .filter(|c| in_scope(&c.relative_path(), prefix))
         .map(|c| relative_change(c, prefix))
         .collect();
-    let mut selection = request.selection.clone();
-    if !request.all && selection.paths.is_empty() && selection.includes.is_empty() {
-        // An initial picker request observes candidates, not an implicit all plan.
-        // '/' cannot match any strict relative staged path.
-        selection.includes.push("/".into());
-    }
-    let scope_selection = CompiledApplySelection::compile(&selection)?;
+    let selection = &request.selection;
+    let scope_selection = CompiledApplySelection::compile(selection)?;
     response.plan = Some(plan_token(
         &record,
         &overlay,
-        &changes,
+        changes,
         response.scope.target.as_deref(),
         &boundary,
     )?);
@@ -397,14 +394,23 @@ fn command(
             })
             .collect(),
     });
-    if overlay.state == OverlayState::Applied {
-        if let Some(expected) = &request.expected_plan {
-            ensure!(
-                Some(expected) == response.plan.as_ref(),
-                "apply plan changed; inspect the new preview and confirm again"
-            );
-        }
-        set_remaining(response, &changes, prefix);
+    if let Some(expected) = &request.expected_plan {
+        ensure!(
+            Some(expected) == response.plan.as_ref(),
+            "apply plan changed; inspect the new preview and confirm again"
+        );
+    }
+    // An empty picker requests inventory, not Core's implicit selection of all.
+    let inventory_only =
+        !request.all && selection.paths.is_empty() && selection.includes.is_empty();
+    if overlay.state == OverlayState::Applied
+        || inventory_only
+        || !response
+            .candidates
+            .iter()
+            .any(|change| scope_selection.matches(&change.relative_path()))
+    {
+        set_remaining(response, changes, prefix);
         response.status = if request.dry_run {
             "ready"
         } else {
@@ -413,46 +419,30 @@ fn command(
         .into();
         return Ok(());
     }
-    let has_matches = response.candidates.iter().any(|change| {
-        let path = change.relative_path();
-        scope_selection.requested(&path) && !scope_selection.excluded(&path)
-    });
-    if !has_matches {
-        // Core treats an empty match as an error. Here it is a confirmed empty
-        // command plan (also the picker candidate-only case), never an all plan.
-        if let Some(expected) = &request.expected_plan {
-            ensure!(
-                Some(expected) == response.plan.as_ref(),
-                "apply plan changed; inspect the new preview and confirm again"
-            );
-        }
-        set_remaining(response, &changes, prefix);
-        response.status = if request.dry_run {
-            "ready"
-        } else {
-            "no_changes"
-        }
-        .into();
-        return Ok(());
-    }
-    let mapped = map_selection(&selection, &scope_selection, prefix)?;
-    let preview = if let Some(boundary) = &boundary {
-        core::preview_overlay_apply_scoped(&overlay, &lowers, &mapped, boundary)?
+    let mapped = map_selection(selection, &scope_selection, prefix)?;
+    let compiled = if prefix.is_some() {
+        CompiledApplySelection::compile(&mapped)?
     } else {
-        core::preview_overlay_apply(&overlay, &lowers, &mapped)?
+        scope_selection
     };
+    let total = changes.len();
+    let preview = inventory.preview(&compiled, boundary.as_ref())?;
     let applied_paths: std::collections::HashSet<_> = preview
         .selected
         .iter()
         .chain(&preview.required)
         .map(ChangeEntry::relative_path)
         .collect();
-    let remaining: Vec<_> = changes
-        .iter()
-        .filter(|change| !applied_paths.contains(&change.relative_path()))
-        .cloned()
-        .collect();
-    set_remaining(response, &remaining, prefix);
+    response.remaining = ApplyCommandRemaining {
+        in_scope: Some(
+            preview
+                .candidates
+                .iter()
+                .filter(|change| !applied_paths.contains(&change.relative_path()))
+                .count(),
+        ),
+        outside_scope: Some(total - preview.candidates.len()),
+    };
     response.selected = preview
         .selected
         .iter()
@@ -463,12 +453,6 @@ fn command(
         .iter()
         .map(|c| relative_change(c, prefix))
         .collect();
-    if let Some(expected) = &request.expected_plan {
-        ensure!(
-            Some(expected) == response.plan.as_ref(),
-            "apply plan changed; inspect the new preview and confirm again"
-        );
-    }
     if request.dry_run {
         response.status = "ready".into();
         return Ok(());
@@ -667,50 +651,6 @@ fn validate_selection(request: &ApplyCommandRequest) -> anyhow::Result<()> {
     }
     Ok(())
 }
-// Keep picker matching consistent with OverlayCore's ancestor exclusions.
-struct CompiledApplySelection {
-    paths: Vec<PathBuf>,
-    includes: globset::GlobSet,
-    excludes: globset::GlobSet,
-    positive: bool,
-}
-impl CompiledApplySelection {
-    fn compile(selection: &ApplySelection) -> anyhow::Result<Self> {
-        fn globs(patterns: &[String]) -> anyhow::Result<globset::GlobSet> {
-            let mut builder = globset::GlobSetBuilder::new();
-            for pattern in patterns {
-                builder.add(
-                    globset::GlobBuilder::new(pattern)
-                        .literal_separator(true)
-                        .build()?,
-                );
-            }
-            Ok(builder.build()?)
-        }
-        Ok(Self {
-            paths: selection
-                .paths
-                .iter()
-                .map(|path| {
-                    path.components()
-                        .filter(|component| !matches!(component, Component::CurDir))
-                        .collect()
-                })
-                .collect(),
-            includes: globs(&selection.includes)?,
-            excludes: globs(&selection.excludes)?,
-            positive: !selection.paths.is_empty() || !selection.includes.is_empty(),
-        })
-    }
-    fn requested(&self, path: &Path) -> bool {
-        !self.positive
-            || self.paths.iter().any(|p| path.starts_with(p))
-            || self.includes.is_match(path)
-    }
-    fn excluded(&self, path: &Path) -> bool {
-        path.ancestors().any(|p| self.excludes.is_match(p))
-    }
-}
 fn map_selection(
     selection: &ApplySelection,
     compiled: &CompiledApplySelection,
@@ -720,8 +660,8 @@ fn map_selection(
         return Ok(selection.clone());
     };
     // A path selects its descendants; a glob matching a directory does not.
-    let paths = if compiled.positive {
-        compiled
+    let paths = if !selection.paths.is_empty() || !selection.includes.is_empty() {
+        selection
             .paths
             .iter()
             .map(|path| prefix.join(path))
@@ -739,7 +679,7 @@ fn map_selection(
     let literal = globset::escape(text).replace('\\', "\\\\");
     let scoped = |pattern: &String| format!("{literal}/{pattern}");
     let mut excludes: Vec<_> = selection.excludes.iter().map(scoped).collect();
-    if compiled.excludes.is_match("") {
+    if compiled.excluded(Path::new("")) {
         excludes.push(literal.clone());
     }
     Ok(ApplySelection {

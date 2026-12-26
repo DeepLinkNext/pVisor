@@ -92,7 +92,7 @@ pub(crate) struct SuspendArgs {
 pub(crate) struct ResumeArgs {
     #[command(flatten)]
     selection: Selection,
-    /// Read all captured RAM before starting the successor; default is lazy.
+    /// Read all captured RAM before starting the successor (already done for local macOS restores).
     #[arg(long)]
     eager_ram: bool,
     #[arg(long)]

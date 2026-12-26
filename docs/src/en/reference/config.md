@@ -89,7 +89,7 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 | `run.timeout_ms` | Optional integer, milliseconds | `--timeout` takes duration strings |
 | `run.stdio` | `inherit` / `capture` | `--stdio` |
 | `run.policy` | `observe` / `enforce` | `--strict` requests mandatory admission |
-| `run.inherit_env` / `run.pass_env` | Boolean / string array | CLI command adapters and safe rules resolve inheritance again; TOML alone does not prove credential projection |
+| `run.inherit_env` / `run.pass_env` | Boolean / string array | Fresh CLI launches disable full environment inheritance. Use `--pass-env NAME` for additional variables |
 | `run.resource_limits` | Optional integer budgets | `memory_bytes`, `processes`, `cpu_time_ms`, `open_files`, `file_size_bytes`; check effective evidence |
 | `overlayfs.stage` / `max_size` | Optional path / bytes | `--stage` / `--overlayfs-max-size`; an overlayfs table requests staging |
 | `overlayfs.mount` / `access` | Arrays of tables | `--mount` / `--access`; [file policy](../guides/policies/files.md) defines grammar |
@@ -305,7 +305,7 @@ preparation costs separately from execution time.
 
 ### Capture and recording
 
-`[gateway]` defaults to `mode = "off"`; capture uses `capture`. Other defaults are `admin_listen = "127.0.0.1:9876"`, `level = "dialogue"`, `session_header = "x-pvisor-session-id"`, `debug = false`, `routes = []`. The optional `profile` currently accepts `zcode-bigmodel`; `zcode_builtin_config` points to that integration's configuration. Configure routes and capture levels using the [Gateway guide](../guides/capture.md).
+`[gateway]` defaults to `mode = "off"`; capture uses `capture`. Other defaults are `admin_listen = "127.0.0.1:9876"`, `level = "dialogue"`, `session_header = "x-pvisor-session-id"`, `debug = false`, `routes = []`. Remove the retired `profile` and `zcode_builtin_config` options. Configure the client's endpoint and [explicit Gateway routes](../guides/capture.md).
 
 `[record].destination` is an optional path. Gateway model-traffic records and Trace Event journals have different responsibilities; retain the artifacts you need as described in [Sessions and storage](../concepts/sessions.md).
 
@@ -337,7 +337,7 @@ Field names and types are checked against the Rust serde structures during the d
 | `run.timeout_ms` | `Option<u64>` | `unset` | Wall time in ms; `--timeout 30s` |
 | `run.stdio` | `RunStdio` | `"inherit"` | inherit or capture; `--stdio` |
 | `run.policy` | `RunPolicy` | `"observe"` | observe or enforce; `--strict` selects enforce |
-| `run.inherit_env` | `bool` | `true` | Raw TOML/SDK default; CLI sets true only for command basename codex |
+| `run.inherit_env` | `bool` | `true` | Raw TOML/SDK default; fresh CLI launches set false for all commands |
 | `run.pass_env` | `Vec<String>` | `[]` | Environment names; `--pass-env KEY` replaces the list |
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | Host capabilities outside the workspace; entry fields below |
 | `run.resource_limits` | `ResourceLimits` | `{}` | Requested limits; compare effective values in the Bundle |
@@ -398,8 +398,6 @@ Field names and types are checked against the Rust serde structures during the d
 | `overlaynet.limits` | `Vec<NetworkBandwidthLimit>` | `[]` | Bandwidth entries; bandwidth_limit fields below; `--overlaynet-limit` replaces |
 | `overlaynet.peers` | `Option<PeerNetworkSettings>` | `unset` | Explicit same-host VM network membership; requires auto mode and unrestricted policy |
 | `gateway.mode` | `GatewayMode` | `"off"` | off or capture; `--gateway-mode` |
-| `gateway.profile` | `Option<GatewayProfile>` | `unset` | zcode-bigmodel; `--gateway-profile` selects capture |
-| `gateway.zcode_builtin_config` | `Option<PathBuf>` | `unset` | Zcode integration configuration path |
 | `gateway.admin_listen` | `String` | `"127.0.0.1:9876"` | Admin address; CLI chooses a free port for this default; `--gateway-admin-listen` |
 | `gateway.level` | `CaptureLevel` | `"dialogue"` | summary, dialogue, full; `--gateway-level` |
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session correlation header; `--gateway-session-header` |

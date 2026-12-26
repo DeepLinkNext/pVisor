@@ -1,4 +1,4 @@
-//! Embeddable cross-platform FUSE overlay implementation.
+//! Linux FUSE overlay implementation and portable configuration checks.
 //!
 //! pVisor owns [`OverlaySession`] directly, so the pVisor process is also the
 //! FUSE userspace server. Mount lifecycle is managed through the library API.
@@ -7,19 +7,26 @@ use crate::api::{
     KernelCacheConfig, KernelCachePolicy, OverlayConfiguration, OverlayMountConfig,
     OverlayMounting, OverlaySessionControl, ReadObservationSemantics,
 };
-use crate::cache::{CacheHandle, CacheWorkers};
-use crate::dispatch::{DispatchControl, DispatchFs};
-use crate::fs::OverlayFs;
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use crate::{
+    cache::{CacheHandle, CacheWorkers},
+    dispatch::{DispatchControl, DispatchFs},
+    fs::OverlayFs,
+};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(target_os = "linux")]
 use fuser::{BackgroundSession, MountOption, Session};
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-#[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{File, OpenOptions},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    sync::{Arc, OnceLock},
+};
 
 impl Default for KernelCacheConfig {
     fn default() -> Self {
@@ -56,7 +63,6 @@ impl OverlayConfiguration for OverlayMountConfig {
             default_permissions: true,
             read_only: false,
             fsname: "pvisor-overlayfs".into(),
-            backend: cfg!(target_os = "macos").then(|| "fskit".into()),
             debug: false,
             preimage_dir: None,
             compact_preimages: false,
@@ -114,10 +120,8 @@ impl OverlayConfiguration for OverlayMountConfig {
         if !self.default_permissions || self.allow_other || self.allow_root {
             bail!("kernel cache requires default_permissions and owner-only access");
         }
-        if !cfg!(target_os = "linux") || self.backend.is_some() {
-            bail!(
-                "kernel cache is supported only by the Linux HOST FUSE backend; macOS notifications are not validated"
-            );
+        if !cfg!(target_os = "linux") {
+            bail!("kernel cache is supported only by the Linux HOST FUSE backend");
         }
         if !self.read_only && cache.policy == KernelCachePolicy::MetadataAndData {
             bail!(
@@ -128,8 +132,62 @@ impl OverlayConfiguration for OverlayMountConfig {
     }
 }
 
+fn validate_mount(config: &OverlayMountConfig) -> Result<()> {
+    config.validate_kernel_cache()?;
+    if config.lower_dirs.is_empty() {
+        bail!("lowerdir must list at least one path");
+    }
+    if !config.lower_mutability.is_empty()
+        && config.lower_mutability.len() != config.lower_dirs.len()
+    {
+        bail!("lower mutability length mismatch");
+    }
+    Ok(())
+}
+
+/// No mount owner can be created on platforms without the Linux host adapter.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct OverlaySession(std::convert::Infallible);
+
+#[cfg(not(target_os = "linux"))]
+impl OverlaySessionControl for OverlaySession {
+    fn mountpoint(&self) -> &Path {
+        match self.0 {}
+    }
+
+    fn has_exited(&self) -> bool {
+        match self.0 {}
+    }
+
+    fn unmount(self) -> Result<()> {
+        match self.0 {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl OverlayMounting for crate::api::OverlayFs {
+    fn mount(config: OverlayMountConfig) -> Result<OverlaySession> {
+        validate_mount(&config)?;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Host filesystem mounts require Linux FUSE; use a VM with virtio-fs",
+        )
+        .into())
+    }
+
+    fn run_foreground(config: OverlayMountConfig) -> Result<()> {
+        Self::mount(config).map(drop)
+    }
+
+    fn is_mountpoint(path: &Path) -> bool {
+        is_mountpoint(path)
+    }
+}
+
 /// Opaque owner of a background FUSE request thread and its mount.
 /// Explicit unmount reports errors; dropping performs best-effort cleanup.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct OverlaySession {
     background: Option<BackgroundSession>,
@@ -138,6 +196,7 @@ pub struct OverlaySession {
     dispatch: Arc<DispatchControl>,
 }
 
+#[cfg(target_os = "linux")]
 impl OverlaySessionControl for OverlaySession {
     fn mountpoint(&self) -> &Path {
         &self.mountpoint
@@ -149,12 +208,12 @@ impl OverlaySessionControl for OverlaySession {
             .is_none_or(|session| session.guard.is_finished())
     }
 
-    /// Unmount by dropping the libfuse mount owned by this process.
     fn unmount(mut self) -> Result<()> {
         self.unmount_inner()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl OverlaySession {
     fn unmount_inner(&mut self) -> Result<()> {
         if let Some(background) = self.background.take() {
@@ -188,17 +247,16 @@ impl OverlaySession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for OverlaySession {
     fn drop(&mut self) {
         let _ = self.unmount_inner();
     }
 }
 
+#[cfg(target_os = "linux")]
 impl OverlayMounting for crate::api::OverlayFs {
     fn mount(config: OverlayMountConfig) -> Result<OverlaySession> {
-        config.validate_kernel_cache()?;
-        #[cfg(target_os = "macos")]
-        check_fskit_version(&config)?;
         let (filesystem, mountpoint, options) = prepare(config)?;
         let slot = filesystem.cache_slot();
         let writable_cache = filesystem.needs_notifications();
@@ -221,9 +279,6 @@ impl OverlayMounting for crate::api::OverlayFs {
     }
 
     fn run_foreground(config: OverlayMountConfig) -> Result<()> {
-        config.validate_kernel_cache()?;
-        #[cfg(target_os = "macos")]
-        check_fskit_version(&config)?;
         let (filesystem, mountpoint, options) = prepare(config)?;
         log::info!("pvisor-overlayfs mounted at {}", mountpoint.display());
         let slot = filesystem.cache_slot();
@@ -259,6 +314,7 @@ impl OverlayMounting for crate::api::OverlayFs {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn start_notifications(
     session: &Session<DispatchFs>,
     mountpoint: &Path,
@@ -268,20 +324,12 @@ fn start_notifications(
     if !writable {
         return Ok(None);
     }
-    #[cfg(target_os = "linux")]
-    {
-        let abort = connection_abort_file(mountpoint)?;
-        let (handle, workers) = CacheWorkers::start(session.notifier(), abort, mountpoint)?;
-        if slot.set(handle).is_err() {
-            bail!("cache transport already initialized");
-        }
-        Ok(Some(workers))
+    let abort = connection_abort_file(mountpoint)?;
+    let (handle, workers) = CacheWorkers::start(session.notifier(), abort, mountpoint)?;
+    if slot.set(handle).is_err() {
+        bail!("cache transport already initialized");
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (session, mountpoint, slot);
-        bail!("writable kernel cache requires Linux FUSE notifications");
-    }
+    Ok(Some(workers))
 }
 
 #[cfg(target_os = "linux")]
@@ -298,11 +346,6 @@ fn verify_termination(mountpoint: &Path, options: &[MountOption]) -> Result<()> 
         .context("writable Metadata termination admission probe failed")?;
     drop(session);
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn verify_termination(_mountpoint: &Path, _options: &[MountOption]) -> Result<()> {
-    bail!("Linux termination capability required")
 }
 
 #[cfg(target_os = "linux")]
@@ -360,6 +403,7 @@ pub(crate) fn connection_abort_file(mountpoint: &Path) -> Result<File> {
         })
 }
 
+#[cfg(target_os = "linux")]
 fn lock_owned_view(upper: &Path, work: Option<&Path>) -> Result<Vec<File>> {
     let mut paths = vec![upper];
     if let Some(work) = work {
@@ -389,49 +433,9 @@ fn lock_owned_view(upper: &Path, work: Option<&Path>) -> Result<Vec<File>> {
     Ok(locks)
 }
 
-#[cfg(target_os = "macos")]
-fn check_fskit_version(config: &OverlayMountConfig) -> Result<()> {
-    if config.backend.as_deref() != Some("fskit") {
-        return Ok(());
-    }
-    let output = std::process::Command::new("/usr/bin/defaults")
-        .args([
-            "read",
-            "/Library/Filesystems/macfuse.fs/Contents/Info",
-            "CFBundleVersion",
-        ])
-        .output()
-        .context("read installed macFUSE version")?;
-    if !output.status.success() {
-        bail!("cannot read installed macFUSE version; FSKit requires macFUSE >= 5.4.0");
-    }
-    require_fskit_version(std::str::from_utf8(&output.stdout)?.trim())
-}
-
-#[cfg(target_os = "macos")]
-fn require_fskit_version(version: &str) -> Result<()> {
-    let parts = version
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()?;
-    if parts.as_slice() < [5, 4, 0].as_slice() {
-        bail!(
-            "macFUSE {version} FSKit can corrupt small writes with zero-filled data; macFUSE >= 5.4.0 is required (brew upgrade --cask macfuse)"
-        );
-    }
-    Ok(())
-}
-
+#[cfg(target_os = "linux")]
 fn prepare(mut config: OverlayMountConfig) -> Result<(OverlayFs, PathBuf, Vec<MountOption>)> {
-    config.validate_kernel_cache()?;
-    if config.lower_dirs.is_empty() {
-        bail!("lowerdir must list at least one path");
-    }
-    if !config.lower_mutability.is_empty()
-        && config.lower_mutability.len() != config.lower_dirs.len()
-    {
-        bail!("lower mutability length mismatch");
-    }
+    validate_mount(&config)?;
     if config.read_only {
         // Observers do not participate in the writer's recovery or journal.
         config.work_dir = None;
@@ -444,21 +448,8 @@ fn prepare(mut config: OverlayMountConfig) -> Result<(OverlayFs, PathBuf, Vec<Mo
                 .with_context(|| format!("create workdir {}", work.display()))?;
         }
     }
-    let fskit = config.backend.as_deref() == Some("fskit");
-    if let Some(backend) = &config.backend
-        && !matches!(backend.as_str(), "kernel" | "fskit")
-    {
-        bail!("unsupported macFUSE backend: {backend}");
-    }
-    if fskit && (!config.default_permissions || config.allow_root) {
-        bail!(
-            "FSKit requires default_permissions and does not support allow_root caller filtering"
-        );
-    }
-    if !fskit {
-        std::fs::create_dir_all(&config.mountpoint)
-            .with_context(|| format!("create mountpoint {}", config.mountpoint.display()))?;
-    }
+    std::fs::create_dir_all(&config.mountpoint)
+        .with_context(|| format!("create mountpoint {}", config.mountpoint.display()))?;
 
     config.upper_dir = std::fs::canonicalize(config.upper_dir)?;
     config.work_dir = config
@@ -472,22 +463,7 @@ fn prepare(mut config: OverlayMountConfig) -> Result<(OverlayFs, PathBuf, Vec<Mo
         .map(std::fs::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()
         .context("canonicalize lowerdir")?;
-    let mountpoint = if fskit && !config.mountpoint.exists() {
-        let parent = config
-            .mountpoint
-            .parent()
-            .context("FSKit mountpoint must have a parent")?;
-        let name = config
-            .mountpoint
-            .file_name()
-            .context("FSKit mountpoint must have a final component")?;
-        std::fs::canonicalize(parent)?.join(name)
-    } else {
-        std::fs::canonicalize(&config.mountpoint)?
-    };
-    if fskit && !mountpoint.starts_with("/Volumes") {
-        bail!("macFUSE FSKit mountpoints must be under /Volumes");
-    }
+    let mountpoint = std::fs::canonicalize(&config.mountpoint)?;
 
     let hidden_from_lower = |lower: &Path, candidate: &Path| {
         candidate.strip_prefix(lower).is_ok_and(|relative| {
@@ -550,18 +526,13 @@ fn prepare(mut config: OverlayMountConfig) -> Result<(OverlayFs, PathBuf, Vec<Mo
         config.excluded_paths,
         config.preimage_dir,
     )?)?
-    .with_private_root(fskit && !config.allow_other)
     .with_read_only(config.read_only)
     .with_access_policy(&config.access_policy)?
     .with_observation(config.observation.clone())
     .with_kernel_cache(config.kernel_cache, cache_locks);
-    // noatime excludes access-time changes and prevents macFUSE read-induced copy-up.
     let mut options = vec![MountOption::FSName(config.fsname), MountOption::NoAtime];
     if config.debug {
         options.push(MountOption::CUSTOM("debug".into()));
-    }
-    if let Some(backend) = config.backend {
-        options.push(MountOption::CUSTOM(format!("backend={backend}")));
     }
     if config.default_permissions {
         options.push(MountOption::DefaultPermissions);
@@ -578,32 +549,6 @@ fn prepare(mut config: OverlayMountConfig) -> Result<(OverlayFs, PathBuf, Vec<Mo
     Ok((filesystem, mountpoint, options))
 }
 
-/// Check the mount table without issuing requests to an unresponsive FSKit server.
-#[cfg(target_os = "macos")]
-fn is_mountpoint(path: &Path) -> bool {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count < 0 {
-        return true;
-    } // Fail closed when checking whether it is safe to clean up.
-    let mut mounts = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; count as usize + 8];
-    let count = unsafe {
-        libc::getfsstat(
-            mounts.as_mut_ptr(),
-            std::mem::size_of_val(mounts.as_slice()) as i32,
-            libc::MNT_NOWAIT,
-        )
-    };
-    if count < 0 {
-        return true;
-    }
-    mounts.iter().take(count as usize).any(|mount| unsafe {
-        CStr::from_ptr(mount.f_mntonname.as_ptr()).to_bytes() == path.as_os_str().as_bytes()
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
 fn is_mountpoint(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -618,7 +563,7 @@ fn is_mountpoint(path: &Path) -> bool {
         || (metadata.dev() == parent_metadata.dev() && metadata.ino() == parent_metadata.ino())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod mount_config_tests {
     #[cfg(target_os = "linux")]
     #[test]
@@ -798,7 +743,6 @@ mod mount_config_tests {
             Some(root.join("work")),
             root.join("merged"),
         );
-        config.backend = None;
         config.preimage_dir = Some(root.join("preimages"));
         config
     }
@@ -978,36 +922,5 @@ mod mount_config_tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn fskit_rejects_versions_with_small_write_corruption() {
-        for version in ["5.0.0", "5.3.3", "unknown"] {
-            assert!(super::require_fskit_version(version).is_err());
-        }
-        for version in ["5.4.0", "5.10.0", "6.0.0"] {
-            assert!(super::require_fskit_version(version).is_ok());
-        }
-    }
-
     use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mount_table_probe_does_not_need_to_access_the_volume() {
-        assert!(is_mountpoint(Path::new("/")));
-        assert!(!is_mountpoint(Path::new(
-            "/Volumes/pvisor-nonexistent-mount-test"
-        )));
-    }
-
-    #[test]
-    fn platform_default_backend_applies_to_mounts() {
-        let expected = if cfg!(target_os = "macos") {
-            Some("fskit")
-        } else {
-            None
-        };
-        let directory = OverlayMountConfig::new(vec![], "upper".into(), None, "merged".into());
-        assert_eq!(directory.backend.as_deref(), expected);
-    }
 }

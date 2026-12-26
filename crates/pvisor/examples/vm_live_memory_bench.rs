@@ -182,7 +182,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let upper = stage.join("upper");
     let backing = root.join("live.ram");
     let runtime = PVisor::builder()
-        .executors(vec![Arc::new(VmExecutor::new(VmSettings {
+        .executor(Arc::new(VmExecutor::new(VmSettings {
             rootfs: Some(args.rootfs.canonicalize()?),
             library_dir: Some(args.firmware.canonicalize()?),
             ram_backing: Some(backing.clone()),
@@ -190,7 +190,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             memory_mib: args.memory,
             cpus: u16::from(args.cpus),
             ..Default::default()
-        })?)])
+        })?))
         .storage(root.join("records"))
         .overlay(OverlayHint {
             lower_dirs: vec![ws.clone()],

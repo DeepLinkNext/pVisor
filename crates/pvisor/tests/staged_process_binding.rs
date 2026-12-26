@@ -23,7 +23,7 @@ async fn safe_overlay_without_workspace_binding_never_launches_write_through() {
     let runtime = PVisor::builder()
         .storage(&stage)
         .instance_control(false)
-        .executors(vec![Arc::new(executor)])
+        .executor(Arc::new(executor))
         .overlay(OverlayHint {
             lower_dirs: vec![project.clone()],
             stage_dir: Some(stage.clone()),

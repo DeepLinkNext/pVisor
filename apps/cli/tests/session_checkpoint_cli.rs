@@ -82,6 +82,7 @@ fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
     assert!(!stage.join("completion.json").exists());
 }
 
+#[cfg(target_os = "linux")]
 fn managed_fixture(root: &Path) -> pvisor::RunRecord {
     let stage = root.join("stage");
     let target = root.join("target");
@@ -148,18 +149,10 @@ fn filesystem_snapshot(
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires macFUSE; run mise run test-macos-fuse"
-)]
+#[cfg(target_os = "linux")]
 fn inspect_launch_errors_clean_owned_mount_roots_and_preserve_the_proposal() {
     use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(target_os = "macos")]
-    assert!(
-        Path::new("/Library/Filesystems/macfuse.fs").is_dir(),
-        "required macFUSE installation is unavailable"
-    );
     let root = tempfile::tempdir().unwrap();
     let record = managed_fixture(root.path());
     let stage = record.stage_dir();
@@ -379,11 +372,8 @@ fn legacy_workspace_fork_rejects_missing_policy_without_mutation() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn workspace_ask_fork_rejection_is_inert_and_retryable() {
-    #[cfg(target_os = "macos")]
-    if !Path::new("/Library/Filesystems/macfuse.fs").is_dir() {
-        return;
-    }
     for location in ["inherited", "recorded", "checkpoint"] {
         let temp = tempfile::tempdir().unwrap();
         let mut record = managed_fixture(temp.path());
@@ -469,16 +459,8 @@ fn workspace_ask_fork_rejection_is_inert_and_retryable() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires macFUSE; run mise run test-macos-fuse"
-)]
+#[cfg(target_os = "linux")]
 fn workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint() {
-    #[cfg(target_os = "macos")]
-    assert!(
-        Path::new("/Library/Filesystems/macfuse.fs").is_dir(),
-        "required macFUSE installation is unavailable"
-    );
     let temp = tempfile::tempdir().unwrap();
     let record = managed_fixture(temp.path());
     let stage = record.stage_dir();

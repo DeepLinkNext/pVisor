@@ -47,12 +47,14 @@ impl Fixture {
         command
     }
 
+    #[cfg(target_os = "linux")]
     fn run(&self, args: &[&str]) -> Output {
         let mut command = self.command(&self.workspace);
         command.args(args);
         finish(command)
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_failed_stage(&self, cwd: &Path, stage: &Path) {
         let mut command = self.command(cwd);
         command
@@ -176,7 +178,7 @@ fn check_batch_kill(selectors: &[&str], error: Option<&str>, expected: &[&str]) 
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn last_finds_default_and_custom_storage_after_success_failure_and_timeout() {
     for (custom, script, timeout, exit) in [
         (false, "exit 0", "5s", 0),
@@ -240,7 +242,7 @@ fn last_finds_default_and_custom_storage_after_success_failure_and_timeout() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn last_prefers_the_nearest_workspace_and_its_latest_session() {
     let fixture = Fixture::new();
     let outer = &fixture.workspace;
@@ -302,7 +304,7 @@ fn last_prefers_the_nearest_workspace_and_its_latest_session() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn custom_live_session_is_discoverable_and_cancellable_through_last() {
     let fixture = Fixture::new();
     let stage = fixture.root.path().join("custom stage");
@@ -371,7 +373,7 @@ fn custom_live_session_is_discoverable_and_cancellable_through_last() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn failed_discovery_registration_drains_and_preserves_the_explicit_stage() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(&fixture.runs).unwrap();
@@ -416,7 +418,7 @@ fn failed_discovery_registration_drains_and_preserves_the_explicit_stage() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn implicit_session_selection_does_not_follow_a_rebound_workspace_path() {
     let f = Fixture::new();
     let alias = f.root.path().join("launch-alias");
@@ -473,7 +475,7 @@ fn implicit_session_selection_does_not_follow_a_rebound_workspace_path() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn explicit_apply_refuses_replaced_workspace_and_accepts_restored_directory() {
     for rebound_as_symlink in [false, true] {
         let f = Fixture::new();

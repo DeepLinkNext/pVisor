@@ -17,7 +17,7 @@ use pvisor_core::NetworkCapability;
 use pvisor_core::network::{NetworkConfig, NetworkPolicy};
 use pvisor_core::{ProcessInvocation, RunInvocation, RunSpec, RunState};
 #[cfg(feature = "gateway")]
-use pvisor_gateway::injection::{client_gateway_config_args, proxy_environment_with_local_auth};
+use pvisor_gateway::injection::proxy_environment_with_local_auth;
 #[cfg(feature = "gateway")]
 use pvisor_gateway::lifecycle::{
     CaptureMode, append_lifecycle, root_session_route, session_ended_record, session_started_record,
@@ -151,7 +151,6 @@ impl SessionDrivers {
             "network interception: explicit proxy (cooperative; direct sockets remain ambient)"
                 .into(),
         );
-        crate::agent::prepare_proxy(spec, &mut plan, &proxy.listen, &self.run_record.storage)?;
         let RunInvocation::Process(process) = &mut spec.invocation;
         apply_implant(process, &plan);
         self.run_record.overlaynet_listen = Some(proxy.listen.clone());
@@ -821,6 +820,12 @@ pub(crate) fn prepare_execution(
                     local_gateway_token: client_token.as_deref(),
                 },
             )?;
+            if opts.config.gateway_enabled
+                && let Some(prefix) = opts.config.client_args
+            {
+                let RunInvocation::Process(process) = &mut spec.invocation;
+                process.args.splice(..0, prefix(&process.program, &listen));
+            }
             session.run_record.environment.runtime_injected_keys =
                 implant.env.keys().cloned().collect();
             crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
@@ -1327,6 +1332,10 @@ fn prepare_overlay(
             target_scope: None,
         });
     }
+    anyhow::ensure!(
+        mountless || cfg!(target_os = "linux"),
+        "Host staging requires Linux FUSE; use a VM with virtio-fs"
+    );
     match resolve_overlay_workspace(overlay_cfg, storage, root_session)? {
         Some(mut record) => {
             if let Some(owner) = workspace_base {
@@ -1678,13 +1687,8 @@ fn enrich_with_session(
         plan.notes.push("filesystem: host view (no overlay)".into());
     }
 
-    crate::agent::prepare_capture(spec, &mut plan, listen, run_storage)?;
-
-    let RunInvocation::Process(ref mut process) = spec.invocation;
+    let RunInvocation::Process(process) = &mut spec.invocation;
     apply_implant(process, &plan);
-    if gateway_enabled {
-        inject_gateway_args(process, listen);
-    }
     spec.metadata
         .insert("pvisor.runtime.implant".into(), plan.as_metadata_json());
     Ok(plan)
@@ -1716,17 +1720,6 @@ fn overlay_cwd(
         return Some(record.target.clone());
     }
     overlay.merged_dir.clone().or_else(|| process_cwd(spec))
-}
-
-#[cfg(feature = "gateway")]
-fn inject_gateway_args(process: &mut ProcessInvocation, listen: &str) {
-    let extra = client_gateway_config_args(&process.program, listen);
-    if extra.is_empty() {
-        return;
-    }
-    let mut args = extra;
-    args.append(&mut process.args);
-    process.args = args;
 }
 
 pub(crate) fn apply_implant(process: &mut ProcessInvocation, plan: &ImplantPlan) {

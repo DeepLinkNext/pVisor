@@ -39,8 +39,6 @@ pub enum PVisorError {
     Prepare(#[source] anyhow::Error),
     #[error("AgentCtl setup failed: {0}")]
     AgentCtl(#[source] anyhow::Error),
-    #[error("no executor supports this invocation")]
-    UnsupportedInvocation,
     #[error(
         "executor `{executor}` lacks enforced evidence for requested capability dimensions: {dimensions}"
     )]
@@ -161,7 +159,7 @@ impl RunHandle {
 pub struct PVisorBuilder {
     runtime: RuntimeSupervisorBuilder,
     event_sink: Option<Arc<dyn EventSink>>,
-    executors: Option<Vec<Arc<dyn RunExecutor>>>,
+    executor: Option<Arc<dyn RunExecutor>>,
     control_socket: Option<std::path::PathBuf>,
     instance_control: bool,
     workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
@@ -175,7 +173,7 @@ impl Default for PVisorBuilder {
         Self {
             runtime: RuntimeSupervisorBuilder::default(),
             event_sink: None,
-            executors: None,
+            executor: None,
             control_socket: None,
             instance_control: true,
             workspace_base: None,
@@ -192,7 +190,7 @@ impl std::fmt::Debug for PVisorBuilder {
                 "event_sink",
                 &self.event_sink.as_ref().map(|_| "<EventSink>"),
             )
-            .field("executors", &self.executors.as_ref().map(|e| e.len()))
+            .field("executor", &self.executor.as_ref().map(|_| "<RunExecutor>"))
             .field("instance_control", &self.instance_control)
             .field("owned_workspace", &self.workspace_base.is_some())
             .field("output_observer", &self.output_observer.is_some())
@@ -273,7 +271,7 @@ impl PVisorBuilder {
             base, target, executor,
         )?);
         self.runtime = self.runtime.workspace_target(&owner.target);
-        self.executors = Some(vec![owner.executor()]);
+        self.executor = Some(owner.executor());
         self.workspace_base = Some(owner);
         Ok(self)
     }
@@ -324,8 +322,11 @@ impl PVisorBuilder {
         self
     }
 
-    pub fn executors(mut self, executors: Vec<Arc<dyn RunExecutor>>) -> Self {
-        self.executors = Some(executors);
+    /// Bind the single executor used by this runtime. Defaults to a local process.
+    /// Managed launches must specify the same kind in their continuation config.
+    /// Replacing an owned workspace's bound executor fails admission.
+    pub fn executor(mut self, executor: Arc<dyn RunExecutor>) -> Self {
+        self.executor = Some(executor);
         self
     }
 
@@ -347,9 +348,9 @@ impl PVisorBuilder {
             None => runtime,
         };
         PVisor {
-            executors: Arc::new(self.executors.unwrap_or_else(|| {
-                vec![Arc::new(ProcessExecutor::default()) as Arc<dyn RunExecutor>]
-            })),
+            executor: self
+                .executor
+                .unwrap_or_else(|| Arc::new(ProcessExecutor::default())),
             event_sink,
             runtime: runtime.build(),
             control_socket: self.control_socket,
@@ -366,7 +367,7 @@ impl PVisorBuilder {
 /// Run lifecycle. Hosts call [`Self::run`] directly — no forwarding control plane.
 #[derive(Clone)]
 pub struct PVisor {
-    executors: Arc<Vec<Arc<dyn RunExecutor>>>,
+    executor: Arc<dyn RunExecutor>,
     event_sink: Arc<dyn EventSink>,
     runtime: RuntimeSupervisor,
     control_socket: Option<std::path::PathBuf>,
@@ -492,12 +493,7 @@ impl PVisor {
         spec.metadata.remove("pvisor.executor");
         spec.metadata.remove("pvisor.operation");
         let requested_spec = spec.clone();
-        let executor = self
-            .executors
-            .iter()
-            .find(|executor| executor.supports(&spec.invocation))
-            .cloned()
-            .ok_or(PVisorError::UnsupportedInvocation)?;
+        let executor = Arc::clone(&self.executor);
         let mut descriptor = executor.descriptor();
         if let Some(owner) = &self.workspace_base {
             owner
@@ -565,7 +561,6 @@ impl PVisor {
                 true.into(),
             );
         }
-        crate::agent::apply_process_policy(&mut spec, &descriptor).map_err(PVisorError::Prepare)?;
         let vm_executor = descriptor.kind == pvisor_core::ExecutorKind::VirtualMachine;
         if spec.runtime.cpu_qos.is_some()
             && !(cfg!(target_os = "linux") && vm_executor && executor.supports_cpu_qos())
@@ -838,6 +833,14 @@ pub(super) fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
             spec.schema_version, RUNTIME_SCHEMA_VERSION
         )));
     }
+    // Silently ignoring an old restriction could broaden the sandbox.
+    for key in ["pvisor.sandbox.hidden_paths", "pvisor.sandbox.no_gpu"] {
+        if spec.metadata.contains_key(key) {
+            return Err(PVisorError::InvalidSpec(format!(
+                "unsupported sandbox metadata `{key}`; review the requested isolation before launching"
+            )));
+        }
+    }
     if spec.run_id.is_empty() {
         return Err(PVisorError::InvalidSpec("run_id must not be empty".into()));
     }
@@ -1073,9 +1076,6 @@ mod tests {
             }
             plan
         }
-        fn supports(&self, _: &RunInvocation) -> bool {
-            true
-        }
         fn supports_guest_workspace_overlay(&self) -> bool {
             self.2
         }
@@ -1097,7 +1097,7 @@ mod tests {
                     crate::config::OverlayNetMode::Off,
                     Default::default(),
                 ))
-                .executors(vec![Arc::new(PreparationExecutor(name, kind, opt_in))])
+                .executor(Arc::new(PreparationExecutor(name, kind, opt_in)))
                 .build();
             let resolved = runtime
                 .resolve_run(RunSpec::process("overlay-preparation", "agent", "true"))
@@ -1763,9 +1763,6 @@ mod tests {
         fn descriptor(&self) -> ExecutorPlan {
             ProcessExecutor::default().descriptor()
         }
-        fn supports(&self, invocation: &RunInvocation) -> bool {
-            ProcessExecutor::default().supports(invocation)
-        }
         async fn execute(&self, context: &ExecutionContext) -> crate::ExecutorOutput {
             let mut output = ProcessExecutor::default().execute(context).await;
             // Backends cannot publish a terminal state or declare a nonzero exit successful.
@@ -1781,7 +1778,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let runtime = PVisor::builder()
             .storage(storage.path())
-            .executors(vec![Arc::new(InconsistentExecutor)])
+            .executor(Arc::new(InconsistentExecutor))
             .build();
         let spec = RunSpec::process("session-outcome", "agent", "/bin/true");
         let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
@@ -1802,9 +1799,6 @@ mod tests {
                 .planned(CapabilityDimension::Network, "uninstalled-test-control");
             plan
         }
-        fn supports(&self, invocation: &RunInvocation) -> bool {
-            ProcessExecutor::default().supports(invocation)
-        }
         async fn execute(&self, context: &ExecutionContext) -> crate::ExecutorOutput {
             ProcessExecutor::default().execute(context).await
         }
@@ -1816,7 +1810,7 @@ mod tests {
         let marker = storage.path().join("must-not-start");
         let runtime = PVisor::builder()
             .storage(storage.path())
-            .executors(vec![Arc::new(PlannedNetworkExecutor)])
+            .executor(Arc::new(PlannedNetworkExecutor))
             .build();
         let mut spec = RunSpec::process("cancel-session", "agent", "/bin/sh");
         spec.runtime.policy_mode = PolicyMode::Enforce;
@@ -1847,7 +1841,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let runtime = PVisor::builder()
             .storage(storage.path())
-            .executors(vec![Arc::new(PlannedNetworkExecutor)])
+            .executor(Arc::new(PlannedNetworkExecutor))
             .build();
         let mut spec = RunSpec::process("missing-proof", "agent", "/bin/true");
         spec.runtime.policy_mode = PolicyMode::Enforce;
@@ -2134,7 +2128,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_cpu_qos_rejects_unsupported_executor_before_execution() {
         let runtime = PVisor::builder()
-            .executors(vec![std::sync::Arc::new(crate::ProcessExecutor::default())])
+            .executor(std::sync::Arc::new(crate::ProcessExecutor::default()))
             .build();
         for class in [
             pvisor_core::CpuQosClass::BestEffort,
@@ -2362,9 +2356,9 @@ upstream = "https://example.com"
         ));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "requires an enabled macFUSE kernel extension"]
+    #[ignore = "requires Linux FUSE"]
     async fn overlay_run_does_not_require_gateway() {
         let temporary = tempfile::tempdir().unwrap();
         let target = temporary.path().join("target");
@@ -2398,7 +2392,7 @@ upstream = "https://example.com"
         assert!(record.gateway_listen.is_none());
         let mut overlay = record.overlay.unwrap();
         assert_eq!(format!("{:?}", overlay.state), "Staged");
-        crate::runtime::apply_overlay(&mut overlay).unwrap();
+        super::super::overlay::apply_overlay(&mut overlay).unwrap();
         assert_eq!(std::fs::read(target.join("base.txt")).unwrap(), b"changed");
         assert_eq!(std::fs::read(target.join("new.txt")).unwrap(), b"new");
     }

@@ -1,14 +1,12 @@
 # 凭据与环境变量
 
-默认情况下，Agent 看不到你的凭据：pVisor 只投影少量必要的环境变量，凭据需要你显式授予。
+CLI 新启动默认只投影少量基础环境变量。Agent 仍可能看到可读文件中的凭据。
 
 ## 环境变量投影
 
 | 情况 | 行为 |
 | --- | --- |
-| 大多数命令 | 关闭宿主环境继承，只投影 `HOME`、`PATH`、`LANG`、`SHELL`、`TERM`、`USER`、`LOGNAME` 等必要变量 |
-| 直接运行 Codex（不加 `--safe`） | 保留宿主环境继承，以维持账号与路由配置 |
-| Linux host 直接运行 `zcode` | 应用兼容策略：继承宿主环境 |
+| 新启动的 `spawn` 命令，包括 Codex 和 ZCode | 关闭宿主环境继承，投影 `HOME`、`PATH`、`LANG`、`SHELL`、`TERM`、`USER`、`LOGNAME` 等基础变量 |
 | 显式 `--pass-env NAME` | 把指定变量交给 Agent |
 | `--clear-pass-env` | 清空配置文件中的 `run.pass_env`；之后的 `--pass-env` 仍然生效 |
 
@@ -18,7 +16,7 @@ pVisor 还会注入运行时变量，例如 `PVISOR_RUN_ID`、`PVISOR_AGENTCTL_*
 
 ## HOME 与本地凭据文件
 
-使用 `--safe` 时，HOME（以及显式设置的 `CODEX_HOME`）使用独立的私有 stage。macOS 上 Agent 使用临时 HOME，不能直接读取原主目录；Linux 上启动器通过私有 stage 投影宿主 HOME。HOME 的改动在 Run 结束后丢弃。
+Linux Host `--safe` 为 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` 和 `XDG_CACHE_HOME` 提供私有视图，退出时丢弃其中的状态改动。用 `--pass-env` 传入应用专用路径不会授予文件访问权限或创建额外的私有视图。macOS Host 不支持暂存，需要暂存时请使用 VM。
 
 `--safe` 预设拒绝访问视图内的 `.ssh`、`.gnupg` 与私钥文件，见[文件策略](files.md)。Linux 上，overlay deny 规则不会隐藏工作区视图之外原路径上的秘密文件；需要更强保证时使用 `--filesystem sandbox` 或 VM。
 

@@ -23,7 +23,6 @@ use pvisor_overlayfs::api::{
 };
 use std::fs;
 use std::io;
-#[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -54,7 +53,6 @@ impl ReadOnlyOverlayMount {
         if let Some(session) = self.session.take() {
             session.unmount()?;
         }
-        #[cfg(not(target_os = "macos"))]
         if self.mountpoint.is_dir() {
             let _ = fs::remove_dir(&self.mountpoint);
         }
@@ -86,8 +84,6 @@ impl OverlayMount {
         if let Some(session) = self.session.take() {
             session.unmount()?;
         }
-        // FSKit owns and removes its /Volumes directory. Do not stat a detached volume.
-        #[cfg(not(target_os = "macos"))]
         if !self.record.merged_dir.starts_with(&self.record.stage_dir)
             && self.record.merged_dir.is_dir()
         {
@@ -97,8 +93,7 @@ impl OverlayMount {
                         let _ = fs::remove_dir(parent);
                     }
                 }
-                // A target mounted over an existing directory (for example
-                // ~/.codex) reveals the original lower again after unmount.
+                // An in-place mount reveals the original lower again after unmount.
                 // It is expected to remain non-empty and must not be removed.
                 Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
                 Err(error) => return Err(error.into()),
@@ -455,16 +450,6 @@ pub(super) fn private_host_mount(
     )))
 }
 
-/// FSKit creates its own mount directory under /Volumes. Backing state stays in
-/// the private stage; every mount (including inspect) receives a distinct name.
-pub(crate) fn host_mountpoint(requested: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/Volumes").join(format!("pvisor-{}", uuid::Uuid::new_v4()))
-    } else {
-        requested.to_path_buf()
-    }
-}
-
 pub(crate) fn mount_overlay_record_observed(
     record: &OverlayRecord,
     lower_dirs: &[PathBuf],
@@ -486,7 +471,6 @@ pub(crate) fn mount_overlay_record_observed(
         )));
     }
     let mut record = record.clone();
-    record.merged_dir = host_mountpoint(&record.merged_dir);
     for lower in lower_dirs {
         if let Ok(relative) = record.merged_dir.strip_prefix(lower) {
             record.excluded_paths.push(relative.to_path_buf());
@@ -527,10 +511,8 @@ pub(crate) fn mount_overlay_record_observed(
     config.preimage_dir = Some(record.stage_dir.join("preimages"));
     // Reopened journals and nonempty uppers retain their existing format.
     config.compact_preimages = true;
-    select_embedded_backend(&mut config)?;
-    let session = OverlayFs::mount(config).map_err(embedded_mount_error)?;
-    wait_merged_ready(&record.merged_dir, &session)
-        .map_err(|error| embedded_mount_error(error.into()))?;
+    let session = OverlayFs::mount(config).map_err(|e| OverlayError::Mount(e.to_string()))?;
+    wait_merged_ready(&record.merged_dir, &session)?;
 
     record.state = OverlayState::Active;
     write_overlay_record(&record)?;
@@ -704,7 +686,11 @@ pub fn mount_overlay_record_read_only(
     if lower_dirs.is_empty() {
         return Err(OverlayError::MissingTarget);
     }
-    let mountpoint = host_mountpoint(mountpoint);
+    if !cfg!(target_os = "linux") {
+        return Err(OverlayError::Mount(
+            "mounting a read-only inspection view requires Linux FUSE; use review --diff".into(),
+        ));
+    }
     let mut config = OverlayMountConfig::new(
         lower_dirs.to_vec(),
         record.upper.upper_dir.clone(),
@@ -725,52 +711,16 @@ pub fn mount_overlay_record_read_only(
     config.apply_target = Some(record.target.clone());
     config.baseline_lower = record.baseline_lower.clone();
     config.read_only = true;
-    select_embedded_backend(&mut config)?;
-    let session = OverlayFs::mount(config).map_err(embedded_mount_error)?;
-    wait_merged_ready(&mountpoint, &session).map_err(|error| embedded_mount_error(error.into()))?;
+    let session = OverlayFs::mount(config).map_err(|e| OverlayError::Mount(e.to_string()))?;
+    wait_merged_ready(mountpoint, &session)?;
     Ok(ReadOnlyOverlayMount {
         session: Some(session),
         mountpoint: mountpoint.to_path_buf(),
     })
 }
 
-fn select_embedded_backend(config: &mut OverlayMountConfig) -> Result<(), OverlayError> {
-    #[cfg(target_os = "macos")]
-    if let Some(value) = std::env::var_os("PVISOR_OVERLAY_BACKEND") {
-        let value = value.into_string().map_err(|_| {
-            OverlayError::Prepare(io::Error::other(
-                "PVISOR_OVERLAY_BACKEND must be kernel or fskit",
-            ))
-        })?;
-        if !matches!(value.as_str(), "kernel" | "fskit") {
-            return Err(OverlayError::Prepare(io::Error::other(
-                "PVISOR_OVERLAY_BACKEND must be kernel or fskit",
-            )));
-        }
-        config.backend = Some(value);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = config;
-    Ok(())
-}
-
-fn embedded_mount_error(error: anyhow::Error) -> OverlayError {
-    #[cfg(target_os = "macos")]
-    {
-        OverlayError::Mount(format!(
-            "{error:#}; macOS defaults to macFUSE >= 5.4.0 with its FSKit extension enabled in System Settings > General > Login Items & Extensions > File System Extensions; inspect fskit_agent/fskitd logs if mount readiness fails. PVISOR_OVERLAY_BACKEND=kernel explicitly selects an already-installed and enabled macFUSE kernel backend; no automatic fallback or system extension change is performed"
-        ))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        OverlayError::Mount(error.to_string())
-    }
-}
-
 fn wait_merged_ready(merged: &Path, session: &OverlaySession) -> Result<(), OverlayError> {
-    // FSKit activates volumes asynchronously; concurrent mounts can exceed 2.5s.
-    let executions = if cfg!(target_os = "macos") { 600 } else { 50 };
-    for _ in 0..executions {
+    for _ in 0..50 {
         if session.has_exited() {
             return Err(OverlayError::Mount(
                 "embedded FUSE request loop exited before mount became ready".into(),
@@ -791,20 +741,13 @@ fn merged_root_is_ready(path: &Path) -> bool {
     if !is_mountpoint(path) {
         return false;
     }
-    // macFUSE may publish the mountpoint before its request loop can serve the
-    // root directory. Probe opendir/readdir so the Agent never races the mount.
+    // Confirm the request loop can serve the root directory.
     match fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none_or(|entry| entry.is_ok()),
         Err(_) => false,
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_mountpoint(path: &Path) -> bool {
-    OverlayFs::is_mountpoint(path)
-}
-
-#[cfg(not(target_os = "macos"))]
 fn is_mountpoint(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
@@ -843,8 +786,6 @@ fn is_mountpoint(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "macos")]
-    use std::os::unix::fs::MetadataExt;
     use tempfile::tempdir;
 
     #[test]
@@ -1391,9 +1332,9 @@ mod tests {
         assert_eq!(std::fs::read_link(staged_link).unwrap(), outside);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires an enabled macFUSE kernel extension"]
+    #[ignore = "requires Linux FUSE"]
     fn embedded_mount_roundtrip() {
         let tmp = tempdir().unwrap();
         let lower = tmp.path().join("lower");

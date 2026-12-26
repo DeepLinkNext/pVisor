@@ -22,7 +22,7 @@ mise run examples
 
 这些入口统一增量编译并使用 release targets，之后复用 Cargo 缓存。需要
 macOS/Linux、Cargo、Python 3、`jq`、`awk`、`curl` 和常见 POSIX 工具；
-OverlayFS 示例还需要 macFUSE 或 FUSE3。
+Host 暂存示例仅支持 Linux，需要 FUSE3。
 
 ## Links
 

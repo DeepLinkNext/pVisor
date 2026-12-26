@@ -29,6 +29,7 @@ pub struct RunConfig {
     /// Transactional OverlayFS configuration. Absence means no staged OverlayFS view.
     pub overlayfs: Option<OverlayFsSettings>,
     pub overlaynet: OverlayNetSettings,
+    #[serde(deserialize_with = "deserialize_gateway")]
     pub gateway: GatewaySettings,
     /// Durable Trace Event journal recording.
     pub record: RecordSettings,
@@ -150,7 +151,7 @@ pub struct RunSettings {
     pub timeout_ms: Option<u64>,
     pub stdio: RunStdio,
     pub policy: RunPolicy,
-    /// Inherit the complete supervisor environment. Safe CLI runs override
+    /// Inherit the complete supervisor environment. Fresh CLI launches override
     /// this to false and project only baseline plus explicitly passed keys.
     pub inherit_env: bool,
     /// Host environment variables projected by name when `inherit_env=false`.
@@ -295,12 +296,11 @@ pub struct VmSettings {
     /// Host-only live control endpoint; omitted uses an automatic private socket.
     /// The existing parent must be private (0700); existing paths are never overwritten.
     pub control_socket: Option<PathBuf>,
-    /// New private live RAM backing file. Omitted: create an execution-local file
-    /// in the user's disk cache, except Linux dedup without an explicit backing
-    /// uses private anonymous RAM. Existing files are never overwritten.
+    /// New private live RAM backing file. Ordinary launches default to a cache
+    /// file. Private RAM, cold pagers, and Linux dedup without an explicit path
+    /// use anonymous memory instead. Existing files are never overwritten.
     pub ram_backing: Option<PathBuf>,
-    /// Commit RAM as Seekable base/delta generations through a cached FUSE adapter. Requires
-    /// /dev/fuse on Linux or the macFUSE kernel backend on Apple Silicon.
+    /// Commit RAM as Seekable base/delta generations through Linux FUSE.
     pub ram_compression: bool,
     /// Linux x86_64 live cold pager over private anonymous RAM, with an
     /// instance-local compressed store (no FUSE or external service). Requires
@@ -375,6 +375,10 @@ impl VmSettings {
                     && !self.cold_ram_compression
                     && self.memory_pool.is_none()),
             "vm.ram_dedup cannot be combined with vm.memory_pool, vm.ram_compression or vm.cold_ram_compression"
+        );
+        anyhow::ensure!(
+            !self.ram_compression || cfg!(target_os = "linux"),
+            "vm.ram_compression requires Linux FUSE"
         );
         Ok(())
     }
@@ -677,8 +681,6 @@ pub enum OverlayNetPolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct GatewaySettings {
     pub mode: GatewayMode,
-    pub profile: Option<GatewayProfile>,
-    pub zcode_builtin_config: Option<PathBuf>,
     pub admin_listen: String,
     pub level: CaptureLevel,
     pub session_header: String,
@@ -686,22 +688,26 @@ pub struct GatewaySettings {
     pub routes: Vec<ModelRoute>,
 }
 
-impl GatewaySettings {
-    /// Return the selected profile's routes, or the explicit routes when no profile is set.
-    /// The caller must validate profile and command compatibility before launch.
-    pub fn resolved_routes(&self) -> Vec<ModelRoute> {
-        self.profile
-            .map(GatewayProfile::routes)
-            .unwrap_or_else(|| self.routes.clone())
+// Old Session configs serialized unused client options as null. Never accept
+// active settings that would silently lose their routing contract.
+fn deserialize_gateway<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<GatewaySettings, D::Error> {
+    let mut value = serde_json::Value::deserialize(input)?;
+    if let Some(fields) = value.as_object_mut() {
+        for key in ["profile", "zcode_builtin_config"] {
+            if fields.get(key).is_some_and(serde_json::Value::is_null) {
+                fields.remove(key);
+            }
+        }
     }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             mode: GatewayMode::Off,
-            profile: None,
-            zcode_builtin_config: None,
             admin_listen: "127.0.0.1:9876".into(),
             level: CaptureLevel::Dialogue,
             session_header: "x-pvisor-session-id".into(),
@@ -717,12 +723,6 @@ pub enum GatewayMode {
     #[default]
     Off,
     Capture,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum GatewayProfile {
-    ZcodeBigmodel,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -742,6 +742,9 @@ pub struct GatewayDriverConfig {
     pub proxy: ProxyConfig,
     pub output_dir: PathBuf,
     pub gateway_enabled: bool,
+    /// Optional frontend adapter producing argument prefixes from the program
+    /// and the bound listener address. Disabled for plain proxies and by default.
+    pub client_args: Option<fn(&str, &str) -> Vec<String>>,
     pub model_wait: Option<std::sync::Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
     /// Opt-in Host observation and native coordination of model calls per Execution.
     /// Mutually exclusive with `model_wait`; does not
@@ -926,6 +929,7 @@ impl GatewayDriverConfig {
             proxy,
             output_dir: PathBuf::from(".pvisor/run"),
             gateway_enabled: true,
+            client_args: None,
             model_wait: None,
             cooperative_model_wait: None,
         }
@@ -1011,7 +1015,7 @@ impl PVisorConfig {
                 debug: config.gateway.debug,
                 network: network.clone(),
                 overlay: Default::default(),
-                models: config.gateway.resolved_routes(),
+                models: config.gateway.routes.clone(),
             };
             proxy.validate()?;
             Some(GatewayDriverConfig::new(proxy).output_dir(storage))
@@ -1056,6 +1060,23 @@ impl PVisorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_gateway_options_accept_only_unused_legacy_fields() {
+        let legacy =
+            serde_json::json!({"gateway": {"profile": null, "zcode_builtin_config": null}});
+        let config: RunConfig = serde_json::from_value(legacy).unwrap();
+        let wire = serde_json::to_value(config).unwrap();
+        assert!(wire["gateway"].get("profile").is_none());
+        assert!(wire["gateway"].get("zcode_builtin_config").is_none());
+        for setting in [
+            "profile = 'zcode-bigmodel'",
+            "zcode_builtin_config = '/tmp/catalog'",
+        ] {
+            let source = format!("[gateway]\nmode = 'capture'\n{setting}");
+            assert!(toml::from_str::<RunConfig>(&source).is_err());
+        }
+    }
 
     #[test]
     fn prepared_base_alias_and_workspace_selector_preserve_serialized_contracts() {
@@ -1267,6 +1288,23 @@ cpus = 4
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn live_file_compression_requires_linux_regardless_of_host_mounts() {
+        let settings = VmSettings {
+            ram_compression: true,
+            ..Default::default()
+        };
+        let result = settings.validate_ram_dedup();
+        if cfg!(target_os = "linux") {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "vm.ram_compression requires Linux FUSE"
+            );
+        }
+    }
+
     #[test]
     fn cold_ram_compression_rejects_conflicting_strategies() {
         for conflict in [

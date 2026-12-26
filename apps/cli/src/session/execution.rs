@@ -8,8 +8,16 @@ pub(super) fn builder(
     config: &RunConfig,
     storage: &Path,
     overlay: OverlayHint,
+    agent_defaults: bool,
 ) -> anyhow::Result<pvisor::PVisorBuilder> {
-    let drivers = PVisorConfig::from_run_config(config, storage, overlay)?;
+    #[allow(unused_mut)]
+    let mut drivers = PVisorConfig::from_run_config(config, storage, overlay)?;
+    #[cfg(feature = "gateway")]
+    if agent_defaults && let Some(gateway) = &mut drivers.gateway {
+        gateway.client_args = Some(pvisor_gateway::injection::client_gateway_config_args);
+    }
+    #[cfg(not(feature = "gateway"))]
+    let _ = agent_defaults;
     let mut builder = PVisor::builder()
         .config(drivers)
         .storage(storage)
@@ -142,9 +150,6 @@ mod tests {
                 self.0.lock().unwrap().push(plan.clone());
                 plan
             }
-            fn supports(&self, _: &pvisor_core::RunInvocation) -> bool {
-                true
-            }
             async fn execute(&self, _: &pvisor::ExecutionContext) -> pvisor::ExecutorOutput {
                 unreachable!("planning must not execute the workload")
             }
@@ -160,9 +165,9 @@ mod tests {
                 };
                 config.overlaynet.policy = policy;
                 let executor = Arc::new(RequestPlan::default());
-                let visor = builder(&config, root.path(), OverlayHint::default())
+                let visor = builder(&config, root.path(), OverlayHint::default(), true)
                     .unwrap()
-                    .executors(vec![executor.clone()])
+                    .executor(executor.clone())
                     .build();
                 visor
                     .resolve_operation(RunSpec::process("network-plan", "test", "true"))

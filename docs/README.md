@@ -696,7 +696,7 @@ charter and conduct reporting channel are not yet established.
 - Metrics: number of concurrent Sessions, CPU/memory cost per Session, tail latency.
 - Control: sequential runs; Docker at the same density.
 - Workload: a fixed task set at 8/32/128 concurrent Sessions.
-- Environment: one set each for Linux (KVM/FUSE) and macOS (HVF/macFUSE).
+- Environment: one set each for Linux (KVM/FUSE) and macOS (HVF).
 
 **Acceptance criteria**
 

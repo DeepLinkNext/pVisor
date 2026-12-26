@@ -307,16 +307,8 @@ fn unsupported_memory_limit_preserves_observed_file_size_limit() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires macFUSE; run mise run test-macos-fuse"
-)]
+#[cfg(target_os = "linux")]
 fn safe_preset_reaches_the_run_and_reports_its_limits() {
-    #[cfg(target_os = "macos")]
-    assert!(
-        std::path::Path::new("/Library/Filesystems/macfuse.fs").is_dir(),
-        "required macFUSE installation is unavailable"
-    );
     let temporary = tempfile::Builder::new()
         .prefix("pvsafe")
         .tempdir_in("/tmp")

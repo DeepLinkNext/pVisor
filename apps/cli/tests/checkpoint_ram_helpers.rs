@@ -1,10 +1,7 @@
 //! Executable RAM helper regressions.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
 
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #[test]
 fn ram_watchdog_cleans_an_already_detached_private_directory() {
     let temp = tempfile::tempdir().unwrap();
@@ -26,10 +23,6 @@ fn ram_watchdog_cleans_an_already_detached_private_directory() {
     assert!(!mount.exists());
 }
 
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #[test]
 #[ignore = "real FUSE pager gate, no VMs"]
 fn external_ram_pager_survives_object_deletion() {
@@ -67,7 +60,6 @@ fn external_ram_pager_survives_object_deletion() {
         let (mount, mut file) = published
             .ram_mount(std::path::Path::new(env!("CARGO_BIN_EXE_pvisor")), &mounts)
             .unwrap();
-        #[cfg(target_os = "linux")]
         let mount_path = {
             use std::os::fd::AsRawFd;
             let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
@@ -85,7 +77,6 @@ fn external_ram_pager_survives_object_deletion() {
         assert_eq!(output, bytes);
         drop(file);
         drop(mount);
-        #[cfg(target_os = "linux")]
         assert!(
             fs::symlink_metadata(&mount_path).is_err(),
             "runtime mount directory survived normal release"

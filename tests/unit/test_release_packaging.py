@@ -34,6 +34,35 @@ class ReleasePackagingTests(unittest.TestCase):
         self.native_kernel = patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_macos_host_staging_requires_explicit_refusal_and_no_writes(self):
+        for code, error, wrote in [
+            (125, "@host requires Linux Host staging", False),
+            (0, "", False),
+            (125, "missing image", False),
+            (125, "@host requires Linux Host staging", True),
+        ]:
+            with (
+                self.subTest(code=code, error=error, wrote=wrote),
+                workspace() as (root, resources),
+            ):
+                resources.enter_context(mock.patch.object(wheel_verify.sys, "platform", "darwin"))
+
+                def execute(args, **kwargs):
+                    self.assertEqual(args[1:], ["run", "@host", "/usr/bin/touch", "hello.txt"])
+                    if wrote:
+                        (kwargs["cwd"] / "hello.txt").touch()
+                    return subprocess.CompletedProcess(args, code, "", error)
+
+                resources.enter_context(mock.patch.object(subprocess, "run", side_effect=execute))
+                record = mock.Mock()
+                args = (root / "pvisor", root / "demo", "/usr/bin", record)
+                if code == 125 and "@host requires Linux" in error and not wrote:
+                    wheel_verify.accept_host_staging(*args)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        wheel_verify.accept_host_staging(*args)
+                record.assert_called_once_with("host-staging-unsupported", code, error)
+
     def test_install_receipt_is_published_only_after_success_and_never_claims_vm(self):
         with workspace() as (root, resources):
             wheel = root / "pvisor_sandbox-1.2.3-py3-none-macosx_11_0_arm64.whl"

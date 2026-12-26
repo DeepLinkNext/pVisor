@@ -22,6 +22,13 @@ pub(super) struct SharedRam {
     preparation_cache: Option<Arc<PreparationCache>>,
 }
 
+impl SharedRam {
+    pub(super) fn is_materialized(&self) -> bool {
+        // Node-provided files have no local full-read guarantee.
+        cfg!(target_os = "macos") && self._mount.is_some()
+    }
+}
+
 pub(super) fn acquire(
     store: &Path,
     snapshot_id: &str,
@@ -71,8 +78,7 @@ pub(super) fn acquire(
                     None
                 }
             };
-            let (mut mount, file) = SnapshotRamMount::runtime(reader, &[&store])?;
-            mount.watch_native_owner_exit(&std::env::current_exe()?)?;
+            let (mount, file) = SnapshotRamMount::for_supervisor(reader, &store)?;
             Ok(SharedRam {
                 file: Arc::new(file),
                 path: mount.ram_path(),

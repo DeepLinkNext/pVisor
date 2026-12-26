@@ -31,11 +31,13 @@ Sealed objects retain compatibility bindings, CPU/device state and RAM, plus fil
 
 The `SnapshotStore` SDK retains validation, references and GC. `open_for_restore`/`ram_reader` provide leased demand reads. `open_owned_stage_for_restore` and `materialize_owned_stage` copy stages authenticated by local publication, retaining compatibility, base pins, topology checks and publication leases; externally modified payloads are unsupported. Full audits continue through `open`/`open_for_restore`.
 
-The RAM server and watchdog use private native-runner modes with EOF drain and cleanup.
+The Linux RAM server and watchdog use private native-runner modes with EOF drain and cleanup.
 
-### Host-only snapshot RAM mounts {#ram-runtime}
+### Host-only snapshot RAM backing {#ram-runtime}
 
-Snapshot data and transient RAM mounts have separate lifetimes. Native restore and node sharing place RAM mounts in a validated private host runtime directory, never under the snapshot store or node state. On Linux, selection tries `/run/user/<effective-UID>` with verified ownership and `0700` permissions, then literal `/tmp` with verified root ownership and `1777` permissions; macOS uses `/private/tmp`. Each mount directory is `0700`. Selection rejects symlink ancestors and overlap with known workspace, HOME/XDG and state roots; it does not use `TMPDIR` or `XDG_RUNTIME_DIR` to choose the mount location. If no safe location is available, preparation fails rather than falling back into durable state.
+Snapshot data and transient RAM backing have separate lifetimes. Local Linux restore uses a read-only FUSE mount. Local macOS restore authenticates the complete RAM image and opens a private file read-only; `--eager-ram` reuses it without a second copy. The VM maps the baseline privately. A node-provided file has no local full-read guarantee, so eager restore still reads it in full.
+
+Local backing stays outside snapshot and node state. Linux tries `/run/user/<effective-UID>` with verified ownership and `0700` permissions, then literal `/tmp` with verified root ownership and `1777` permissions; macOS uses `/private/tmp`. Each private directory is `0700`. Selection rejects symlink ancestors and overlap with known workspace, HOME/XDG and state roots; it ignores `TMPDIR` and `XDG_RUNTIME_DIR`. If no safe location is available, preparation fails rather than falling back into durable state.
 
 `SnapshotRamMount::new` and `PublishedEnvironment::ram_mount` treat their `directory` argument as an excluded state root, not as the parent for mountpoints. Callers must not discover mounts by enumerating that directory. Keep the mount owner alive until all RAM files and VM mappings have been released. External pager specifications use separate private runtime directories with `0600` files, removed after readiness or startup failure. Owner EOF triggers cleanup; helper waits are bounded and abnormal helper exits invoke cleanup for that owner's private mount only. Persistent snapshot data is not removed by mount cleanup, and existing legacy mounts are not automatically adopted or unmounted.
 

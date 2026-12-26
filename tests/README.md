@@ -120,7 +120,7 @@ tests explicitly; broad `--run-ignored all` can select subprocess-only helpers.
 | Gate | Prerequisites and boundary |
 | --- | --- |
 | `mise run test-isolation` | Linux user/mount/PID/network namespaces, read-write `/dev/fuse`, fusermount3; real Host isolation and prepared-rootfs admission |
-| `mise run test-macos-fuse` | macOS with working macFUSE; real staging, isolation and checkpoint workflows |
+| `mise run test -- pvisor-cli -- --test macos_safe` | macOS Seatbelt and explicit Host staging refusal; no VM required |
 | `test-hvf-cold-restore`, `test-vm-snapshot-state` | Apple Silicon HVF and signed probes; CPU/RAM and VMM-thread state |
 | `test-vm-lifecycle` | Linux x86_64/KVM or Apple Silicon/HVF; real 1/2-vCPU ready barrier and failed-start owner cleanup/retry, no prerequisite skips |
 | `test-linux-cold-restore`, `test-environment-snapshot` | Apple Silicon HVF, Linux guest and firmware; whole-machine and independent environment restoration |
@@ -129,7 +129,7 @@ tests explicitly; broad `--run-ignored all` can select subprocess-only helpers.
 
 Linux CI runs strict Host isolation and KVM workflows. Windows CI runs native
 contracts and WHP acceptance. Hosted macOS CI runs builds and conventional tests;
-real HVF and macFUSE acceptance needs a capable Mac. See
+real HVF acceptance needs a capable Mac. See
 [platform requirements](../docs/src/en/reference/platforms.md).
 
 The Linux `pvisor` shard runs `test-vm-lifecycle` with both repository-built
@@ -143,8 +143,8 @@ empty test selection fail. Hosted macOS does not run this hardware gate; invoke
 it explicitly on a capable Mac using the Linux guest firmware, with test binaries
 signed by the task.
 
-The VM filesystem, VM terminal and ZCode Python regressions are opt-in through
-`PVISOR_TEST_GUEST_FS_DIRS`, `PVISOR_TEST_VM_BIN` and `PVISOR_TEST_ZCODE`.
+The VM filesystem and VM terminal Python regressions are opt-in through
+`PVISOR_TEST_GUEST_FS_DIRS` and `PVISOR_TEST_VM_BIN`.
 ConPTY is Windows-only. Their default skips do not establish acceptance.
 
 Rust contracts and Host workflows cover selective apply, conflicts, drop,
@@ -214,7 +214,7 @@ approval; `--require-reviewed` still refuses. Failure of capability setup fails
 the job, rather than relabeling missing hardware as successful coverage.
 
 Hosted macOS executes conventional Cargo and Scrut fixture tests, not product
-Scrut or ignored VM/macFUSE acceptance. A capable Apple Silicon Mac can run the
+Scrut or ignored VM acceptance. A capable Apple Silicon Mac can run the
 explicit hardware tasks; Linux-only filesystem contracts remain Linux-only.
 Windows uses its native CLI/core/VM/ConPTY contracts and real WHP drivers,
 not Bash/FUSE product scenarios. Ignored Cargo hardware tests and dedicated

@@ -1,12 +1,12 @@
 # host 执行器
 
-host 是默认执行器：命令直接使用宿主内核和已安装的工具链。它最适合"在本机放手运行 Agent、事后审查改动"的场景。
+Host 进程直接使用宿主内核和已安装的工具链。普通 `spawn` 默认直写。在 Linux 上，用 `@host` 暂存命令的改动：
 
 ```bash
-pvisor spawn --executor host --stage ../stage-host -- /bin/sh
+pvisor run --network none @host /bin/sh
 ```
 
-## 三个相互独立的开关
+## `spawn` 的三个独立开关
 
 | 需要 | 参数 | 效果 |
 | --- | --- | --- |
@@ -21,11 +21,11 @@ pvisor spawn --executor host --stage ../stage-host -- /bin/sh
 | 平台 | 文件系统控制 | 网络边界 | 暂存挂载 |
 | --- | --- | --- | --- |
 | Linux | rootless launcher：user/mount/PID namespace、投影根目录、`chroot` 与内核协商的 Landlock | `--overlaynet-deny-all` 创建私有 network namespace | FUSE |
-| macOS | Seatbelt 读写范围 | `--overlaynet-deny-all` 用 Seatbelt 阻断非 loopback IP 和宿主 ambient Unix socket，保留 loopback 代理、AgentCtl 和 Run 私有 IPC | macFUSE |
+| macOS | Seatbelt 写入限制 | `--overlaynet-deny-all` 用 Seatbelt 阻断非 loopback IP 和宿主 ambient Unix socket，保留 loopback 代理、AgentCtl 和 Run 私有 IPC | 不支持 |
 
-`--safe` 在两个平台上的具体组合：
+暂存任务的执行环境：
 
-- **macOS**：Seatbelt 安装预设请求的文件系统和网络策略。依赖读取范围前，核对 Bundle 观察和实际路径授权。[执行器边界](../../security/executor-boundaries.md)
+- **macOS**：请用 [VM 工作区](vm.md)。Seatbelt 不暂存写入，`@host`、Host `--safe` 和 Host `--stage` 均在执行前拒绝。
 - **Linux**：要求 rootless namespace、synthetic root、chroot、Landlock 和 HOME 写时复制视图。选择性出口通过 supervisor loopback 代理协作式转发，**直接 socket 仍可能绕过**；需要不可绕过的网络边界时，用 VM 或 deny-all。
 
 ## 已知缺口

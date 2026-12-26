@@ -40,7 +40,7 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 | 功能 | Linux x86_64 | macOS Apple Silicon | Windows x86_64 |
 | --- | --- | --- | --- |
 | VM 后端执行 | KVM、可读写 `/dev/kvm`；Linux x86_64 guest | HVF、Hypervisor 签名；Linux aarch64 guest | WHP；启用功能并重启，嵌套 VM 需虚拟化透传；Linux x86_64 guest |
-| Host Session（`spawn`）、OverlayFS、review/apply/drop | 暂存需要 FUSE；sandbox 需要 user namespace 和 Landlock | 暂存需要 macFUSE 5.4.0+ FSKit；文件/网络控制使用 Seatbelt | 未移植 |
+| Host Session（`spawn`）、[`run @host`](cli.md#run-host-process) | 暂存需要 FUSE；sandbox 需要 user namespace 和 Landlock | 直写，可选 Seatbelt 控制；不支持 Host 暂存和 `@host` | 未移植 |
 | 原生 OCI Session（`container` / `--executor container`） | `crun`/`runc` 和匹配的静态 Linux 注入程序 | 不支持 | 不支持 |
 | Docker 风格 VM 容器及网络策略 | 有实现和独立契约 | 有实现，各能力需 HVF 验证 | 实验性 WHP profile：镜像/生命周期、bridge/none 和 stdin/PTY |
 | 实验性 Compose | 原生 KVM VM | 原生 HVF VM | 不支持 |

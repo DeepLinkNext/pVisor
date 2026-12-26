@@ -1197,7 +1197,15 @@ impl RamFileMapping for RamFileMount {
         store: Arc<std::sync::Mutex<dyn RamFileStore>>,
         directory: &Path,
     ) -> io::Result<(Self, File)> {
-        crate::ram_file::Mount::new(store, directory)
-            .map(|(inner, file)| (Self { _inner: inner }, file))
+        #[cfg(target_os = "linux")]
+        {
+            crate::ram_file::Mount::new(store, directory)
+                .map(|(inner, file)| (Self { _inner: inner }, file))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (store, directory);
+            Err(unsupported("Linux FUSE RAM mapping"))
+        }
     }
 }

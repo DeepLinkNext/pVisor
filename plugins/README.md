@@ -12,9 +12,9 @@ Remote marketplace tags and npm packages are published separately.
 See [the changelog](CHANGELOG.md) for version-specific features and acceptance scope.
 
 Node.js 22.19+ and a separately installed pVisor runtime are required. Install
-pVisor through Homebrew or pip before installing the plugin. Host staging still
-needs the system's FUSE/FSKit and namespace support on Linux x64 or macOS arm64;
-the plugin cannot install privileged OS components.
+pVisor through Homebrew or pip before installing the plugin. Host staging
+requires Linux x64 with FUSE and user namespaces. On Apple Silicon macOS use
+a VM with `PVISOR_PLUGIN_VM_ROOTFS` set to a prepared Linux rootfs.
 
 ## Install
 
@@ -206,8 +206,9 @@ Do not remove safety flags to make a failed task work.
 ### Choose the execution environment
 
 This working-tree addition requires a native runtime with `pvisor vm-check --json`.
-An older runtime is refused in `auto`/`vm` mode; explicitly selecting `host`
-retains the old Host workflow without requiring the new preflight command.
+An older runtime is refused in `auto`/`vm` mode. On Linux, explicitly selecting
+`host` retains the old Host workflow without requiring the new preflight command.
+On macOS neither explicit Host staging nor Host fallback is available.
 
 ```sh
 pvisor vm-check --json

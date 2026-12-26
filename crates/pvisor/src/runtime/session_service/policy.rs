@@ -664,7 +664,7 @@ mod tests {
                 capability: None,
             };
             let visor = PVisor::builder()
-                .executors(vec![executor.clone()])
+                .executor(executor.clone())
                 .network(NetworkDriverConfig::new(config.overlaynet.mode, network))
                 .overlay(crate::OverlayHint {
                     lower_dirs: vec![root.path().into()],

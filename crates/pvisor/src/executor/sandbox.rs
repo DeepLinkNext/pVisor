@@ -16,8 +16,6 @@ use std::path::PathBuf;
 pub const REQUIRED_SANDBOX_KEY: &str = "pvisor.sandbox.required";
 pub const LANDLOCK_SANDBOX_KEY: &str = "pvisor.sandbox.landlock";
 pub(crate) const SANDBOX_PROXY_KEY: &str = "pvisor.sandbox.proxy";
-pub(crate) const SANDBOX_HIDDEN_PATHS_KEY: &str = "pvisor.sandbox.hidden_paths";
-pub(crate) const SANDBOX_NO_GPU_KEY: &str = "pvisor.sandbox.no_gpu";
 
 pub(crate) fn sandbox_required(spec: &pvisor_core::RunSpec) -> bool {
     spec.metadata
@@ -384,16 +382,10 @@ fn run_landlock_only(
     // The child process is configuring its environment immediately before exec;
     // no concurrent environment mutation occurs in this scope.
     unsafe {
-        std::env::set_var("HOME", &private_home);
-        for key in [
-            "CODEX_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-        ] {
+        for key in crate::env::STATE_ROOT_KEYS {
             std::env::remove_var(key);
         }
+        std::env::set_var("HOME", &private_home);
         std::env::remove_var(SANDBOX_PLAN_ENV);
         std::env::remove_var(SANDBOX_ARG0_ENV);
         std::env::set_var("PVISOR_SANDBOX_FILESYSTEM", "landlock-host");
@@ -1340,8 +1332,7 @@ fn enter_synthetic_root(plan: &SandboxPlan) -> anyhow::Result<()> {
         return Err(Error::last_os_error().into());
     }
 
-    // Chromium uses POSIX shared memory even when its own sandbox is disabled.
-    // Give it a private, ephemeral /dev/shm rather than exposing the host's.
+    // Keep POSIX shared memory private to this sandbox.
     let dev_shm = plan.root.join("dev/shm");
     std::fs::create_dir_all(&dev_shm)?;
     let dev_shm_mount = path_cstring(&dev_shm)?;
@@ -2016,7 +2007,7 @@ fn supervise_pid_namespace(
 
     // This child is PID 1 in the new namespace and still holds the temporary
     // user-namespace mount capability. A procfs mounted here exposes only
-    // this private PID namespace to Chromium and other child processes.
+    // this private PID namespace to child processes.
     mount_pid_namespace_procfs().context("mount private PID namespace procfs")?;
     let landlock_abi = if plan.filesystem_isolated {
         install_landlock(plan).context("install Landlock filesystem policy")?

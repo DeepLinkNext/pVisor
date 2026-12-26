@@ -32,10 +32,10 @@ pub struct PreparedSession<'a> {
 }
 
 impl SessionService {
-    /// Resolve once and derive continuation inputs from the selected executor.
+    /// Resolve once and derive continuation inputs from the bound executor.
     /// The supplied configuration retains frontend restoration settings; its VM
     /// and feature fields are replaced by the executor's actual owned settings.
-    /// VM/executor mismatch, missing durable storage and unsupported continuation
+    /// Executor mismatch, missing durable storage and unsupported continuation
     /// fail before control sockets, drivers or workload startup.
     pub fn prepare_managed<'a>(
         visor: &'a PVisor,
@@ -53,11 +53,18 @@ impl SessionService {
             )?;
             owner.check_selector(selected, config.vm.prepared_rootfs.as_ref())?;
         }
-        if resolved.descriptor.kind == ExecutorKind::VirtualMachine {
-            anyhow::ensure!(
-                config.run.executor == crate::RunExecutorKind::Vm,
-                "managed VM continuation configuration requires executor=vm"
-            );
+        let (required, name) = match resolved.descriptor.kind {
+            ExecutorKind::Process => (crate::RunExecutorKind::Host, "host"),
+            ExecutorKind::Container => (crate::RunExecutorKind::Container, "container"),
+            ExecutorKind::VirtualMachine => (crate::RunExecutorKind::Vm, "vm"),
+        };
+        anyhow::ensure!(
+            config.run.executor == required,
+            "bound executor `{}` requires executor={name}, got {:?}",
+            resolved.descriptor.name,
+            config.run.executor,
+        );
+        if required == crate::RunExecutorKind::Vm {
             let storage = visor
                 .storage_path()
                 .context("managed VM execution requires a durable prepared Run record")?;
@@ -77,15 +84,6 @@ impl SessionService {
             }
             crate::runtime::session_execution::snapshot_store(storage, &resolved.spec.metadata)?;
         }
-        config.run.executor = match resolved.descriptor.kind {
-            ExecutorKind::Process => crate::RunExecutorKind::Host,
-            ExecutorKind::Container => crate::RunExecutorKind::Container,
-            ExecutorKind::VirtualMachine => crate::RunExecutorKind::Vm,
-            ExecutorKind::Wasm | ExecutorKind::Remote => anyhow::bail!(
-                "managed Session configuration cannot represent executor {:?}; use bare Execution startup",
-                resolved.descriptor.kind
-            ),
-        };
         config.run.workspace = resolved.preparation.workspace.clone();
         config.run.filesystem = resolved.spec.capabilities.filesystem.clone();
         config.run.pass_env = resolved.preparation.environment.projected_keys.clone();
@@ -356,10 +354,6 @@ mod tests {
             plan
         }
 
-        fn supports(&self, invocation: &RunInvocation) -> bool {
-            ProcessExecutor::default().supports(invocation)
-        }
-
         async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
             self.0.entered.send_replace(true);
             let cancellation = session.execution().cancellation();
@@ -402,22 +396,21 @@ mod tests {
                 Default::default(),
             ))
             .instance_control(false)
-            .executors(vec![Arc::new(GatedProcess(gates.clone(), kind))])
+            .executor(Arc::new(GatedProcess(gates.clone(), kind)))
             .build()
     }
 
     #[test]
-    fn managed_admission_rejects_unrepresentable_executor_without_startup() {
-        for kind in [ExecutorKind::Wasm, ExecutorKind::Remote] {
-            let root = tempfile::tempdir().unwrap();
-            let stage = root.path().join("stage");
-            let runtime = visor(&stage, &Gates::new(), kind);
-            let error = SessionService::prepare_managed(&runtime, spec(), config(kind))
+    fn managed_admission_rejects_vm_with_host_config_without_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        let runtime = visor(&stage, &Gates::new(), ExecutorKind::VirtualMachine);
+        let error =
+            SessionService::prepare_managed(&runtime, spec(), config(ExecutorKind::Process))
                 .err()
-                .expect("unsupported continuation kind");
-            assert!(error.to_string().contains("cannot represent executor"));
-            assert!(!stage.exists());
-        }
+                .expect("mismatched continuation kind");
+        assert!(error.to_string().contains("requires executor=vm"));
+        assert!(!stage.exists());
     }
 
     fn spec() -> RunSpec {
@@ -521,11 +514,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let runtime = PVisor::builder().storage(&stage).build();
-        // Even a caller-supplied VM config cannot override the actual handle kind.
-        let run =
-            SessionService::start_managed(&runtime, spec(), config(ExecutorKind::VirtualMachine))
-                .await
-                .unwrap();
+        let run = SessionService::start_managed(&runtime, spec(), config(ExecutorKind::Process))
+            .await
+            .unwrap();
         assert!(run.handle().record.is_some());
         assert!(run.handle().checkpoint_record.is_none());
         let completed = bounded(run.wait()).await.unwrap();
@@ -754,10 +745,7 @@ mod tests {
                 Default::default(),
             ))
             .instance_control(false)
-            .executors(vec![Arc::new(GatedProcess(
-                gates,
-                ExecutorKind::VirtualMachine,
-            ))])
+            .executor(Arc::new(GatedProcess(gates, ExecutorKind::VirtualMachine)))
             .build();
         let error = bounded(SessionService::start_managed(
             &runtime,
@@ -813,10 +801,6 @@ mod tests {
             plan
         }
 
-        fn supports(&self, _: &RunInvocation) -> bool {
-            true
-        }
-
         async fn execute(&self, _: &ExecutionContext) -> crate::ExecutorOutput {
             result(0).into()
         }
@@ -840,7 +824,7 @@ mod tests {
                 ))
                 .instance_control(false)
                 .event_sink(sink.clone())
-                .executors(vec![Arc::new(CompletedVm)])
+                .executor(Arc::new(CompletedVm))
                 .build();
             let mut run = SessionService::start_managed(
                 &runtime,
@@ -966,10 +950,7 @@ mod tests {
                 ))
                 .instance_control(false)
                 .event_sink(sink.clone())
-                .executors(vec![Arc::new(GatedProcess(
-                    gates,
-                    ExecutorKind::VirtualMachine,
-                ))])
+                .executor(Arc::new(GatedProcess(gates, ExecutorKind::VirtualMachine)))
                 .build();
             let mut starting = Box::pin(SessionService::start_managed(
                 &runtime,

@@ -1386,7 +1386,7 @@ pub trait RamFileMapping: Sized {
     /// Create one mmap-compatible RAM inode in a private child of `directory`.
     /// The caller owns cache authorization and generation commit. The runtime
     /// owns mount readiness, request bounds, cached I/O and session lifetime.
-    /// Requires the host's FUSE support; mount/readiness failure returns an error.
+    /// Requires Linux FUSE. Other platforms return `Unsupported` without mounting.
     fn mount(
         store: Arc<std::sync::Mutex<dyn RamFileStore>>,
         directory: &Path,

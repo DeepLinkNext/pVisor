@@ -1,14 +1,14 @@
 //! Real syscalls establish whether the host VFS forwards a same-inode rename.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use pvisor_overlayfs::api::{
     FilesystemMetrics, FsMetrics, OverlayConfiguration, OverlayFs, OverlayMountConfig,
     OverlayMounting, OverlaySessionControl,
 };
-use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{fs, os::unix::fs::MetadataExt};
 
 #[test]
-#[ignore = "requires a working host FUSE mount (macFUSE FSKit or Linux /dev/fuse)"]
+#[ignore = "requires a working Linux /dev/fuse"]
 fn same_inode_rename_then_unlink_preserves_the_surviving_cached_inode() {
     for copied in [false, true] {
         let root = tempfile::Builder::new()
@@ -35,11 +35,7 @@ fn same_inode_rename_then_unlink_preserves_the_surviving_cached_inode() {
             expected_inode
         );
         let expected_bytes = fs::read(native.join("one")).unwrap();
-        let mount = if cfg!(target_os = "macos") {
-            PathBuf::from("/Volumes").join(root.path().file_name().unwrap())
-        } else {
-            root.path().join("merged")
-        };
+        let mount = root.path().join("merged");
         let metrics = FsMetrics::default();
         let mut config =
             OverlayMountConfig::new(vec![lower.clone()], root.path().join("upper"), None, mount);
@@ -78,9 +74,6 @@ fn same_inode_rename_then_unlink_preserves_the_surviving_cached_inode() {
             .map_or(0, |counter| counter.hits);
         eprintln!("copied={copied} rename_callback_hits={rename_hits} result={result:?}");
         session.unmount().expect("explicit unmount after the trace");
-        if cfg!(target_os = "macos") {
-            assert_eq!(rename_hits, 1, "FSKit must exercise the rename callback");
-        }
         assert_eq!(fs::read(lower.join("one")).unwrap(), b"original");
         assert_eq!(fs::read(lower.join("two")).unwrap(), b"original");
         result.unwrap().unwrap();

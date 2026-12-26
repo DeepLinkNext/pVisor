@@ -50,6 +50,14 @@ OverlayFS, OverlayNet, Gateway, and AgentCtl are pVisor runtime drivers.
 For Linux safe Host Sessions, live workspace mounts that would sit under a
 projected HOME or XDG state root use a private temporary mount directory.
 Session records and staged writes remain in their configured storage.
+The state roots are `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`
+and `XDG_CACHE_HOME`. Passing an application-specific environment variable
+neither grants access to a directory nor creates a private stage for it.
+
+Linux sandbox plans include the selected executable and system runtime paths,
+not an implicit scan of the executable's siblings. Declare additional library
+paths with read grants. Admission rejects the retired `pvisor.sandbox.hidden_paths`
+and `pvisor.sandbox.no_gpu` metadata rather than silently dropping restrictions.
 
 ### Session authority capacity
 
@@ -174,12 +182,12 @@ Session frontend, not a runtime dependency. Cross-node placement and distributed
 belong to external orchestrators, not this crate.
 Guest injection uses the core `pvisor` execution runtime.
 
-The private Agent adapter owns client compatibility policy, preset routes,
-catalog schemas and client-specific proxy environment. Gateway configuration
-keeps its serialized fields and public `GatewayProfile` contract. Execution
-preparation passes the bound listener to the adapter without interpreting
-provider profiles or catalogs. Catalog copies are Run-local; credentials,
-installed catalogs and personal model selections remain client-owned.
+Client compatibility belongs to the frontend. The runtime does not infer
+environment inheritance, filesystem grants or arguments from a program name.
+Use explicit `GatewaySettings.routes` instead of `GatewayProfile`. Old Session
+records with unused null profile fields remain readable. Active legacy profiles
+are rejected. `GatewayDriverConfig::client_args` optionally supplies an argument
+prefix using the actual listener address, without access to the mutable RunSpec.
 
 The public lifecycle is a Session. `Session<Profile>` owns one stable identity,
 current Execution, supervisor epoch and durable phase. `TaskProfile` retains
@@ -554,17 +562,14 @@ foreground group at exit. Pipes inherit their descriptors directly. The owner
 installs signal handlers before unblocking SIGINT/SIGTERM/SIGHUP. Frontend
 cancellation and disconnection are handled by the owner. No user-wide Session
 listener or per-command worker is required. Once the Execution has published
-terminal status, owner escalation allows the runtime's bounded RAM/macFUSE
+terminal status, owner escalation allows the runtime's bounded RAM and storage
 resource teardown to finish before forced exit and Session completion publication.
 
-For macOS Host staging with macFUSE 5.4.0's FSKit backend, a dead or
-unresponsive filesystem server can leave pending requests, mount inspection
-and unmount commands blocked in kernel I/O
-([upstream #1201](https://github.com/macfuse/macfuse/issues/1201)).
-A process timeout or delivered signal does not prove mount detachment.
-A pending unmount can temporarily hide its entry from the cached mount table,
-so absence there is not cleanup proof
-([upstream #1228](https://github.com/macfuse/macfuse/issues/1228)).
+Host staging, mounted inspection and Host lazy image mounts require Linux FUSE.
+On macOS use a VM workspace with virtio-fs; Seatbelt alone does not stage writes.
+VM images use direct lazy attachments. Local macOS snapshot restore reads and
+validates RAM into a private temporary file before mapping it, so budget disk
+space for the logical RAM size. External FUSE pager requests are unsupported.
 If teardown leaves completion uncommitted, treat the Session outcome as `Unknown`;
 retained files alone do not authorize apply or drop.
 
@@ -764,8 +769,15 @@ frontend selector or caller-supplied stage metadata. Non-VM Executions retain th
 Session-owned record/Bundle publication without creating an execution checkpoint
 ledger. Managed VM starts require durable Run storage.
 
+Bind one backend with `PVisorBuilder::executor(Arc::new(backend))`; omitting it
+uses `ProcessExecutor::default()`. Replace `.executors(vec![backend])` with
+`.executor(backend)`. Select among multiple implementations in the caller.
+`RunExecutor::supports` and `PVisorError::UnsupportedInvocation` are removed;
+capability checks still apply. Managed admission rejects any mismatch between
+`config.run.executor` and the bound backend, including a VM request on Host.
+
 `SessionService::prepare_managed(&visor, spec, config)` returns an opaque,
-consumable `PreparedSession`. Preparation resolves the executor and policy once,
+consumable `PreparedSession`. Preparation resolves the bound executor's policy once,
 reads and validates continuation inputs, and starts no drivers or workload. Its
 `spec()` and `config()` accessors expose the admitted inputs read-only; `start()`
 consumes that exact plan without selecting the executor or resolving policy again.
@@ -778,9 +790,11 @@ executor through `RunExecutor::continuation_settings`; network/Gateway settings
 come from the built runtime, and invocation/policy inputs come from the admitted
 RunSpec. The caller's unrelated settings cannot replace these captured inputs.
 Executors returning no continuation settings are rejected by managed VM admission
-before startup; bare `PVisor::run` remains available. Managed Sessions support the
-Host, OCI and VM kinds represented by `RunConfig`; Wasm/Remote descriptors use bare
-Execution startup rather than persisting an unrelated executor selector.
+before startup; bare `PVisor::run` remains available. Host processes and VMs
+are the two built-in execution environments. `RunConfig` also retains the
+`container` adapter for forwarding native OCI requests to `runc` or `crun`.
+Running an OCI image in a VM still records a VM, not a forwarded container.
+See [Core](../pvisor-core/README.md) for executor record compatibility.
 Executor wrappers must forward this method. For terminal reporting, use
 `PVisorBuilder::on_executor_output` before teardown without wrapping the executor.
 Frontend restoration selections
@@ -802,7 +816,7 @@ Prepared JSON requests and restored executions already have a spec and skip this
 
 `PVisorConfig::from_run_config` combines the prepared overlay with a single
 network policy for OverlayNet and Gateway. Pass it to `PVisorBuilder::config`
-and set storage and executors separately. Capture requires the `gateway` feature.
+and set storage and the executor separately. Capture requires the `gateway` feature.
 
 ### Typed VM inputs and executor attachments
 
@@ -979,7 +993,7 @@ The exchange takes an `AgentCtlHostRequest<HostVmCommand>` and returns an
 | --- | --- | --- |
 | `--vm-control-socket PATH` | `control_socket` | Unset: owner uses `/tmp/pvisor-host-<effective-UID>/sessions/<session-id>/<execution-id>/control.sock` (canonical `/tmp`) |
 | `--vm-ram-backing FILE` | `ram_backing` | Unset: execution-local file in ordinary file-backed mode |
-| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`; FUSE/macFUSE backing |
+| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`; Linux FUSE backing only |
 | `--vm-cold-ram-compression[=BOOL]` | `cold_ram_compression` | `false`; Linux x86_64 local cold pager |
 | `--vm-ram-dedup[=BOOL]` | `ram_dedup` | `false`; best-effort host advice |
 | `--vm-memory-pool SOCKET` | `memory_pool` | Unset; experimental Linux physical/sealed-compressed or Apple Silicon legacy pool |
@@ -1044,7 +1058,7 @@ let gateway = GatewayDriverConfig::new(proxy).cooperative_model_wait(Cooperative
 });
 let runtime = PVisor::builder()
     .gateway(gateway)
-    .executors(vec![std::sync::Arc::new(vm)])
+    .executor(std::sync::Arc::new(vm))
     .build();
 ```
 
@@ -1186,6 +1200,13 @@ opt-in Rust API fields, default false for these new sources; there are no new
 CLI/daemon controls or per-source timing thresholds in this revision.
 
 ## Resource ownership and local cold compression
+
+Fresh anonymous RAM, including cold pagers and Linux dedup without an explicit
+backing, creates no placeholder file and passes no RAM descriptor. Whole-VM
+offload is refused before publishing a path or sending a control request.
+Restore retains its read-only backing and original leases. Local macOS restore
+already materializes RAM; eager startup reuses that file. Linux lazy and
+external node backings still require a full read for eager startup.
 
 `pvisor daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
 the daemon starts or reuses its detached `pvisor daemon memory-pool --directory DIR`

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { executionPolicy, selectExecution } from "../execution.mjs";
@@ -41,6 +41,7 @@ test("VM selection requires both current-process virtualization and an explicit 
 });
 
 test("only explicit auto fallback authorizes Host, never vm-only mode or a broken probe", async (t) => {
+  t.mock.method(os, "platform", () => "linux");
   const f = await fixture(t);
   const context = { ...f, binary: "/pvisor",
     execute: transport(capability({ can_create_vm: false, reason: "KVM permission denied" })) };
@@ -57,6 +58,20 @@ test("only explicit auto fallback authorizes Host, never vm-only mode or a broke
     { ...context, execute: async () => ({ exit_code: 0, truncated: true }) }), /preflight unavailable/);
   assert.equal((await selectExecution(executionPolicy("host"),
     { ...context, execute: () => assert.fail("Explicit Host must not run VM probes") })).selected, "host");
+});
+
+test("macOS refuses Host staging and fallback but keeps VM execution", async (t) => {
+  t.mock.method(os, "platform", () => "darwin");
+  const f = await fixture(t);
+  const context = { ...f, binary: "/pvisor", execute: transport(capability()) };
+  for (const policy of [executionPolicy("host"), executionPolicy("auto", "true")]) {
+    const result = await selectExecution(policy, context);
+    assert.equal(result.selected, null);
+    assert.equal(result.ready, false);
+    assert.equal(result.fallback, false);
+    assert.match(result.reason, /Host staging requires Linux/);
+  }
+  assert.equal((await selectExecution(executionPolicy("auto", "true", f.rootfs), context)).selected, "vm");
 });
 
 test("invalid rootfs configuration cannot be excused by fallback permission or symlinks", async (t) => {

@@ -166,9 +166,9 @@ pub(super) fn command_name(command: &[String]) -> Option<&str> {
 }
 
 fn apply_command_defaults(config: &mut RunConfig) {
-    // Preserve Codex account/routing discovery independently of the display name.
+    // CLI launches project a baseline plus named keys, independent of the executable.
+    config.run.inherit_env = false;
     let program = command_name(&config.run.command);
-    config.run.inherit_env = program == Some("codex");
     if config.run.agent == "agent"
         && let Some(name) = program
     {
@@ -312,9 +312,9 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
     reject_ask_config(config)?;
     // Resolve preset inputs first; explicit grants and restrictions still win below.
     apply_execution_options(config, &args.run, args.command, args.container, args.vm)?;
-    apply_gateway(config, args.gateway, args.overlaynet.overlaynet)?;
+    apply_gateway(config, args.gateway, args.overlaynet.overlaynet);
     if args.run.safe || config.run.profile == pvisor_core::RunProfile::Safe {
-        safe::apply(config);
+        safe::apply(config, !args.no_agent_defaults);
     }
     if args.run.clear_pass_env {
         config.run.pass_env.clear();
@@ -736,19 +736,13 @@ fn apply_gateway(
     config: &mut RunConfig,
     options: GatewayOverrides,
     explicit_overlaynet_mode: Option<OverlayNetMode>,
-) -> anyhow::Result<()> {
+) {
     if let Some(value) = options.gateway_mode {
         config.gateway.mode = value;
         if value == GatewayMode::Capture && explicit_overlaynet_mode.is_none() {
             config.overlaynet.mode = network_driver(config.run.executor);
         }
     }
-    super::agent::apply_profile(
-        config,
-        options.gateway_profile,
-        options.gateway_mode,
-        explicit_overlaynet_mode,
-    )?;
     if let Some(value) = options.gateway_admin_listen {
         config.gateway.admin_listen = value;
     }
@@ -769,8 +763,6 @@ fn apply_gateway(
             .map(|route| route.0)
             .collect();
     }
-
-    Ok(())
 }
 
 pub(super) fn resolve_default_vm_rootfs(config: &mut RunConfig) -> anyhow::Result<()> {
@@ -840,7 +832,6 @@ pub(super) fn validate(config: &RunConfig) -> anyhow::Result<ValidatedExecutor> 
             "composed filesystem layers cannot be combined with automatic apply"
         );
     }
-    super::agent::validate(config)?;
     if safe {
         anyhow::ensure!(
             config.filesystem == FilesystemMode::Sandbox,
@@ -1535,7 +1526,7 @@ mod tests {
             ),
             ("claude", vec!["api.anthropic.com"]),
             ("gemini", vec!["generativelanguage.googleapis.com"]),
-            ("zcode", vec!["api.z.ai", "open.bigmodel.cn"]),
+            ("zcode", vec![]),
             ("unknown-agent", vec![]),
         ] {
             let mut config = RunConfig::default();
@@ -2197,14 +2188,14 @@ sandbox = "required""#
     }
 
     #[test]
-    fn safe_environment_uses_the_command_identity_not_the_session_name() {
+    fn safe_environment_never_grants_inheritance_by_program_or_session_name() {
         let mut codex = RunConfig::default();
         apply_run_options(
             &mut codex,
             preset_args(&["--safe", "--name", "other", "--", "/usr/bin/codex"]),
         )
         .unwrap();
-        assert!(codex.run.inherit_env);
+        assert!(!codex.run.inherit_env);
 
         let mut shell = RunConfig::default();
         apply_run_options(
@@ -2222,6 +2213,22 @@ sandbox = "required""#
         .unwrap();
         assert!(!shell.run.inherit_env);
         assert_eq!(shell.run.pass_env, ["AUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn no_agent_defaults_keeps_safe_isolation_without_client_grants() {
+        for program in ["codex", "zcode", "claude", "bash"] {
+            let mut config = RunConfig::default();
+            apply_run_options(
+                &mut config,
+                preset_args(&["--safe", "--no-agent-defaults", "--", program]),
+            )
+            .unwrap();
+            assert!(!config.run.inherit_env);
+            assert_eq!(config.filesystem, FilesystemMode::Sandbox);
+            assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+            assert!(config.overlaynet.rules.is_empty());
+        }
     }
 
     #[test]

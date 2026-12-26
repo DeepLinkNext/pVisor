@@ -148,18 +148,6 @@ impl SessionService {
             spec.metadata
                 .insert("pvisor.lineage".into(), serde_json::to_value(lineage)?);
         }
-        if let Some(path) = &config.gateway.zcode_builtin_config {
-            spec.metadata.insert(
-                "pvisor.gateway.zcode_builtin_config".into(),
-                serde_json::to_value(path.canonicalize()?)?,
-            );
-        }
-        if let Some(profile) = config.gateway.profile {
-            spec.metadata.insert(
-                "pvisor.gateway.profile".into(),
-                serde_json::to_value(profile)?,
-            );
-        }
         if run.executor == RunExecutorKind::Vm {
             project_vm(&mut spec, config, &launch)?;
         }
@@ -245,14 +233,8 @@ fn project_vm(
 }
 
 fn project_safe_baseline_environment(env: &mut BTreeMap<String, String>) {
-    for key in [
+    for key in crate::env::STATE_ROOT_KEYS.into_iter().chain([
         "PATH",
-        "HOME",
-        "CODEX_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
         "USER",
         "LOGNAME",
         "SHELL",
@@ -262,7 +244,7 @@ fn project_safe_baseline_environment(env: &mut BTreeMap<String, String>) {
         "TERM",
         "COLORTERM",
         "TZ",
-    ] {
+    ]) {
         if let Ok(value) = std::env::var(key) {
             env.entry(key.into()).or_insert(value);
         }

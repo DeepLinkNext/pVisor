@@ -33,7 +33,7 @@ require_vm_compression() {
   require_vm_sdk
   case "$(uname -s)" in
     Linux) [ -r /dev/fuse ] && [ -w /dev/fuse ] || skip '/dev/fuse unavailable' ;;
-    Darwin) [ -d /Library/Filesystems/macfuse.fs ] || skip 'macFUSE kernel backend unavailable' ;;
+    Darwin) skip 'Live RAM compression requires Linux FUSE' ;;
   esac
 }
 

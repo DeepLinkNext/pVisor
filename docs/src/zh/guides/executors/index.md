@@ -1,10 +1,10 @@
 # 选择执行环境
 
-`pvisor run` 从镜像启动容器，每个容器有独立的 Linux VM。`pvisor spawn` 启动原生 Session，默认在 Host 上运行。为 Session 选择执行器时，先确定工具装在哪里，再决定是否需要独立内核。这里的 `--executor container` 使用宿主 Linux 内核，与 `pvisor run` 的 VM 容器不同。
+`pvisor run IMAGE` 从镜像启动容器，每个容器有独立的 Linux VM。在 Linux 上，`run @host` 使用宿主内核并暂存工作区改动。在 Linux x86_64/KVM 上，`run @root` 在 VM 内使用宿主工具。`spawn` 保留高级 Session 配置，默认在 Host 上直接执行。它的 `--executor container` 选项将执行转发给使用宿主 Linux 内核的外部 OCI runtime。
 
 | Executor | 执行环境 | 前提 | 指南 |
 | --- | --- | --- | --- |
-| `host`（默认） | 宿主内核和已安装工具 | 暂存运行需要平台文件系统挂载支持；macOS 使用 macFUSE | [host](host.md) |
+| `host`（`spawn` 默认） | 宿主内核和已安装工具 | `run @host` 和 Host 暂存需要 Linux FUSE | [host](host.md) |
 | `container` | Linux 宿主内核上的 OCI 镜像用户空间 | 原生 OCI runtime（`crun` 或 `runc`）及匹配的 Linux pVisor 二进制 | [container](container.md) |
 | `vm` | libkrun 提供的 Linux 客户机内核 | Linux KVM 或 Apple Silicon HVF，以及匹配宿主架构的 Linux rootfs | [VM](vm.md) |
 
@@ -12,7 +12,7 @@
 
 ## 怎么选
 
-- 使用本机工具链、只需审查文件改动时，选 host 加 `--safe`。
+- 使用本机 Linux 工具链且需要审查文件改动时，选 `run @host`。
 - 需要强制网络边界时，选 VM（`--overlaynet auto`），或 host 加 `--overlaynet-deny-all`。
 - 需要固定的 Linux 用户空间时，选 container 或 VM 加 OCI 镜像。
 - 需要独立内核时，选 VM。

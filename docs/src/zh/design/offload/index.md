@@ -198,7 +198,7 @@ GC 保留 current head 及所有 `.pvpin` 所指 head 的祖先。旧 manifest �
 
 需要在同一节点保留 VM、等待一段时间再继续执行时，可以考虑 offload。若只需短暂停止 CPU，pause 更直接。当前文件不适合承担关机后恢复、跨节点迁移或最终退出状态归档。
 
-先用普通 backing 验证控制与恢复，再评估压缩模式。压缩要求 Linux FUSE 或 macFUSE kernel backend；backing 和 alias 应放在 guest 不可见的宿主私有目录，同一文件系统，并保留 manifest 所引用的 sidecar。调用者应等待 operation 成功后再使用发布路径。
+先用普通 backing 验证控制与恢复，再评估压缩模式。在线文件型 RAM 压缩要求 Linux FUSE；backing 和 alias 应放在 guest 不可见的宿主私有目录，同一文件系统，并保留 manifest 所引用的 sidecar。调用者应等待 operation 成功后再使用发布路径。
 
 测量时分别记录普通 delta 轮次和合并轮次的暂停时间、CPU、磁盘峰值及恢复延迟。合并会同时占用旧链和新 base，pin 会进一步延长历史保留；大 RAM、不可压缩数据和频繁重写尤其需要测量。现阶段不应把较小的样本文件当作容量规划依据。
 

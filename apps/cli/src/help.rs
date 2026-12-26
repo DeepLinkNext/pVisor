@@ -184,9 +184,6 @@ fn examples(path: &str) -> &'static [&'static str] {
         "pull" | "image pull" => return &["alpine:3.20"],
         "images" | "image ls" => return &["", "-q"],
         "image" => return &["ls", "pull alpine:3.20"],
-        "run" | "container run" => {
-            return &["--rm alpine:3.20 echo hello", "-it --rm alpine:3.20 sh"];
-        }
         _ => {}
     }
     match path {
@@ -253,11 +250,15 @@ fn examples(path: &str) -> &'static [&'static str] {
         "restart" | "container restart" => &["web", "-t 30 web db"],
         "rm" | "container rm" => &["web", "web db"],
         "rmi" | "image rm" => &["myapp:dev"],
+        #[cfg(target_os = "linux")]
         "run" | "container run" => &[
             "--rm alpine:3.20 echo hello",
             "-it --rm alpine:3.20 sh",
+            "--network none @host echo hello",
             "-it -v ../stage-review:/:stage @root /bin/sh",
         ],
+        #[cfg(not(target_os = "linux"))]
+        "run" | "container run" => &["--rm alpine:3.20 echo hello", "-it --rm alpine:3.20 sh"],
         "start" | "container start" => &["web", "web db"],
         "stop" | "container stop" => &["web", "-t 30 web db"],
         "volume" => &["create app-data", "ls"],
@@ -277,6 +278,12 @@ fn examples(path: &str) -> &'static [&'static str] {
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
         "review" => &["last --diff", "../stage-review --json"],
+        #[cfg(target_os = "macos")]
+        "spawn" => &[
+            "-- echo hello",
+            "--vm --rootfs image=alpine:3.20 --stage ../stage-review -- /bin/sh",
+        ],
+        #[cfg(not(target_os = "macos"))]
         "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
         "stage" => &["--network none --stage ../stage-review -- echo hello"],
         "status" => &["last", "last --lifecycle --json"],

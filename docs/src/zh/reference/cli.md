@@ -1,6 +1,8 @@
 # `pvisor` 命令参考
 
-在 Unix 上，`pvisor run` 在独立的 Linux VM 中创建容器型 Session。Windows 有[独立的 WHP profile](platforms.md)。`pvisor spawn` 创建任务型 Session，也可以写成 `pvisor -- COMMAND`。
+在 Unix 上，`pvisor run IMAGE` 在独立的 Linux VM 中创建容器型 Session。
+Linux 还支持两个显式前台目标：`@host` 暂存宿主进程的改动，`@root` 在 VM 中运行宿主工具。二者不会相互回退。
+Windows 有[独立的 WHP profile](platforms.md)。`pvisor spawn` 创建任务型 Session，也可以写成 `pvisor -- COMMAND`。
 Session 生命周期和变更审查命令直接操作 Session，不新增 `session` 子命令，
 `replay` 从轨迹创建 Session。Session、Run 与 Execution 的关系见[执行模型](../design/execution-model.md)；现有 Session ID 和磁盘记录仍保留
 `run-*`、`Run Bundle` 等名称。
@@ -64,6 +66,24 @@ Unix 容器与任务 Session 使用 schema 4 记录，各有独立存储和命�
 
 若容器删除报告清理未完成，使用错误消息中的完整 ID 执行 `pvisor rm --retired FULL_ID`。
 此命令拒绝仍有活动记录的容器。完整 ID 已不存在时返回成功，可重复执行。
+
+### 用 `@host` 暂存宿主进程的改动 {#run-host-process}
+
+```bash
+pvisor run --network none @host sh -c 'echo hello > hello.txt'
+pvisor review last --diff
+pvisor apply last --path hello.txt
+```
+
+`pvisor run [OPTIONS] @host COMMAND [ARG...]` 及 `pvisor container run`
+复用 Linux 的 `spawn --safe --executor host` 预设，不创建 VM。必须提供命令，目标之后的参数全部交给工作负载。
+它是前台 Session，不出现在容器 `ps` 中。需要 Linux FUSE、user namespace 和必需的沙箱控制；
+启动失败不会改用宿主直写重试。
+
+`--name` 设置 Session 标签。`-i` 和 `-t` 请求继承标准输入输出，`-t` 要求已有终端。
+默认使用 Agent 网络预设和个人 Agent 配置，包括 Gateway 路由。选择性代理规则不能阻止直接建立 socket。
+`--network none` 拒绝出站网络并关闭 Gateway 捕获，若与已有 profile 或路由冲突则拒绝启动。
+不支持 guest 资源、挂载、环境覆盖、`-d` 和 `--rm`。高级配置请用 `spawn`；普通 `spawn` 在 Host 上仍默认直写。
 
 ### 用 `@root` 运行宿主已安装的工具 {#run-host-tools}
 
@@ -350,7 +370,7 @@ pvisor apply last --path src
 | 显式 `--stage PATH` 的工作区 | 指定 stage | 默认保留；该选项也启用暂存 |
 | VM 工作区 | 指定 stage 或默认 Session 存储 | 默认保留 |
 | VM 根目录的其他写入 | 私有临时 upper | VM 退出后丢弃 |
-| `--safe` 的 HOME／`CODEX_HOME` 状态 | 独立私有 stage | 退出后丢弃，不进入工作区 Run Bundle |
+| Linux Host `--safe` 的 HOME / XDG 状态 | 独立私有 stage | 退出后丢弃，不进入工作区 Run Bundle |
 | 显式 `--mount SOURCE:write` | 宿主 SOURCE | 直接持久写入，不经工作区 apply/drop |
 
 Session 记录和 Run Bundle 保存在运行存储中。`--stage PATH` 选择位置，
@@ -358,9 +378,9 @@ Session 记录和 Run Bundle 保存在运行存储中。`--stage PATH` 选择位
 
 ### 文件系统参数 {#文件系统参数}
 
-macOS 的 macFUSE 临时工作区默认以启动 pVisor 时的当前目录作为 lower；
-`/Volumes/pvisor-*` 是合并视图的挂载点，包含当前目录已有的文件。
-显式配置工作目录或 OverlayFS base 时，以显式配置为准。
+Host 暂存、挂载式检查和 Host 惰性镜像挂载需要 Linux FUSE。
+macOS 拒绝 Host 的 `--safe` 和 `--stage` 请求。Seatbelt 只限制访问，不暂存写入。
+请改用 [VM 暂存](../guides/executors/vm.md)。
 
 普通 host Session 默认将工作区写入直接透传到 lower。`--safe` 默认将工作区
 改动保留在 Session 存储中，退出后用 `status --review`、`apply` 或 `drop` 手动处理。
@@ -568,7 +588,7 @@ pvisor checkpoint gc ./stage/task --kind execution --json
 
 `create --kind execution` 保存后继续运行。`suspend` 只有在检查点发布且原 VM 确认退出后才成功；超时仅结束等待，不能据此判断 VM 已退出。使用相同 `--request-id` 重试不会重复捕获。`resume` 只恢复当前 suspended head，保留 Session ID、生成新 Execution，并保留旧 Execution 的记录和 Bundle；原 stage 路径继续指向当前 Execution。恢复保持检查点中的 guest 环境，不继承发起恢复的 shell 环境。
 
-execution fork 不接受替换命令。指定历史检查点时可以保持父 Session 运行；不指定时，对运行中父 Session 捕获后继续执行，对已暂停父 Session 使用当前 head。子 Session 拥有独立 RAM 和文件系统上层。`--ram-storage raw|compressed` 只影响新捕获，默认 compressed。`resume` 和 execution `fork` 支持 `--eager-ram`，在启动前完整读取 RAM；省略时按需加载。
+execution fork 不接受替换命令。指定历史检查点时可以保持父 Session 运行；不指定时，对运行中父 Session 捕获后继续执行，对已暂停父 Session 使用当前 head。子 Session 拥有独立 RAM 和文件系统上层。`--ram-storage raw|compressed` 只影响新捕获，默认 compressed。`resume` 和 execution `fork` 支持 `--eager-ram`，在启动前完整读取 RAM。Linux 本地恢复默认按需加载；macOS 本地恢复会先物化 RAM，指定该选项时直接复用这份文件。
 
 当前支持 Linux x86_64 和 macOS ARM64 的原生无网络、私有 RAM profile；宿主根目录 `/`、联网设备、共享内存池、可写 RAM backing 和冷页压缩不在这个恢复合同内。`spawn` 不为保存能力自动关闭网络、DAX 或改变 rootfs；用 `status SESSION --json` 查看能力与拒绝原因。恢复要求相同宿主启动、pVisor binary 和固件。
 
@@ -583,7 +603,6 @@ execution fork 不接受替换命令。指定历史检查点时可以保持父 S
 ```bash
 pvisor spawn --safe -- claude
 pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
-pvisor spawn --safe -- zcode
 pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 ```
 
@@ -616,27 +635,23 @@ pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 | `codex`、`bash`、`sh`、`zsh`、`fish` | `api.openai.com`、`chatgpt.com`、`ab.chatgpt.com` |
 | `claude` | `api.anthropic.com` |
 | `gemini` | `generativelanguage.googleapis.com` |
-| `zcode` | `api.z.ai`、`open.bigmodel.cn` |
 
 未知命令默认拒绝出站。通过 `--overlaynet-allow HOST:PORT` 显式设置授权（覆盖预设列表）；
 已有拒绝规则和限速继续生效，Gateway capture 使用显式配置的路由。
 
-未使用 `--safe` 时，Codex 状态和项目写入会到达宿主 lower。使用 `--safe` 时，
-工作区进入可审查的 Run stage；HOME（及显式设置的 `CODEX_HOME`）使用单独的私有 stage。
-HOME 状态改动在 Run 结束后丢弃，不包含在工作区 Run Bundle 中。
+Linux Host `--safe` 将工作区改动暂存供审查，退出时丢弃 HOME 和 XDG 私有视图中的状态改动。
+`--pass-env CODEX_HOME` 只传入变量，不为它指向的路径额外挂载或创建私有暂存区。
+`--mount PATH:write` 授予持久写权限，写入不经过审查。
 
-独立于 `--safe`，Linux rootless host 直接运行 `zcode` 时会应用兼容策略：继承宿主环境变量，
-允许直接持久写入已存在的 `~/.zcode`、`$XDG_CONFIG_HOME`（或 `~/.config`）和
-`~/.local/share/applications`。找到随包 Chromium setuid helper 时，pVisor 会隐藏它并加上
-`--no-sandbox`，同时加上 `--disable-gpu`。这条路径会关闭 Chromium 自身沙箱，
-但保留 pVisor 外层 rootless 边界。这些应用状态写入绕过工作区 stage，带 `--safe` 时也一样。
-策略按直接可执行文件名匹配，shell 包装器不会触发。`zcode-bigmodel` Gateway profile
-是独立的路由适配。
+Linux 沙箱不会自动共享可执行文件同目录下的其他文件。工具依赖投影范围外的库时，
+可显式配置只读共享，例如 `--mount /opt/tool/lib:read`。
+
+`--no-agent-defaults` 跳过个人 Agent 配置文件、命令专用网络预设和自动客户端适配。
+搭配 `--safe` 时请显式授权或配置 Gateway 路由。
 
 类型化预设在内部清空配置文件中的 `run.pass_env`；
 `--clear-pass-env` 也可单独使用，之后的显式 `--pass-env NAME` 仍然生效。
-直接运行 Codex 时保留宿主环境继承，以维持账号与路由配置；其他命令默认关闭继承，
-凭据通过显式 `--pass-env NAME` 授予。
+所有命令（包括 Codex）都只接收基础环境和显式投影的变量。
 对应的显式 CLI 参数可以重新授予或覆盖。`--safe` 默认暂存工作区；
 已有容器挂载和文件系统底层仍保留；项目 base、rootfs、executor 不变。
 需要向 Agent 交付凭据时显式使用 `--pass-env`；使用已配置的 Gateway 可由可信侧持有上游 Key。
@@ -817,10 +832,8 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 
 ## 一套配置模型
 
-`pvisor spawn` 只有一份规范 `RunConfig`。CLI 覆盖常用字段，但 `run.inherit_env`
-当前没有对应的直接 CLI 开关。而且 CLI 当前会在未指定 `--safe` 的
-非 Codex CLI 命令上清除环境继承；直接 `zcode` 的 host 适配又会重新启用它。
-这些 CLI 路径上的 TOML `inherit_env` 目前不能按配置值生效。
+`pvisor spawn` 只有一份规范 `RunConfig`。CLI 新启动统一将 `run.inherit_env` 设为 false，
+不受程序名或 TOML 配置值影响。额外变量请用 `--pass-env NAME` 逐项指定。
 `--config` 读取显式声明的 TOML `RunConfig`。pVisor 不会自动发现隐藏的项目配置文件。
 
 `--spec` 在宿主机上执行已准备好的 JSON `RunSpec`，必须指定 `--result-file`，
@@ -934,7 +947,8 @@ backing 文件。普通文件 backing 模式省略时，在用户缓存下创建
 删除临时文件；下方冷 pager 则使用匿名 RAM，没有 live backing 文件。
 `--vm-ram-compression`（`[vm].ram_compression = true`）启用 PVZRAM v2 manifest
 与不可变 Zstd Seekable base/delta sidecar 文件，
-需要 Linux FUSE 或 macFUSE kernel backend；压缩在启动时选择。
+需要 Linux FUSE；压缩在启动时选择。macOS 本地 VM 快照恢复会先校验 RAM，
+将其完整写入私有临时文件后再映射，需要预留完整逻辑大小的磁盘空间；不支持外部 FUSE pager。
 使用下方 live VM 选项或 Rust `RunHandle::pause/resume/offload` 控制
 live VM。offload 的新目标路径限于当前 backing 的同一文件系统。
 回收结果是驻留页采样，不保证 RAM 全部消失。文件不是完整 VM 快照。
@@ -949,7 +963,7 @@ live VM。offload 的新目标路径限于当前 backing 的同一文件系统�
 | --- | --- | --- |
 | `--vm-control-socket PATH` | `control_socket` | 未设置：owner 使用 `/tmp/pvisor-host-<有效 UID>/sessions/<session-id>/<execution-id>/control.sock`（规范化 `/tmp`） |
 | `--vm-ram-backing FILE` | `ram_backing` | 未设置：普通文件 backing 模式使用 execution 本地文件；只允许新文件 |
-| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`；FUSE/macFUSE Seekable backing |
+| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`；Linux FUSE Seekable backing |
 | `--vm-cold-ram-compression[=BOOL]` | `cold_ram_compression` | `false`；Linux x86_64 本地 live 冷 pager |
 | `--vm-ram-dedup[=BOOL]` | `ram_dedup` | `false`；尽力而为的宿主去重建议 |
 | `--vm-memory-pool SOCKET` | `memory_pool` | 未设置：外部池；Linux 物理共享或 sealed 压缩，后者要求 userfaultfd |
