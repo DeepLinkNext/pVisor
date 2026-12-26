@@ -124,73 +124,7 @@ busy/unsupported/short-window是破坏性transition之前的正常拒绝。现�
 
 ### 2.7 实施计划与验收 {#implementation-plan}
 
-> 已实现 M0 观测 API、后端接点和实验；自动 idle/offload 尚未实现。已完成项与未验收项分开，详见 [验证记录](#validation)，不承诺固定排期。
-
-#### M0：基线与Observe-only
-
-- [ ] 核对当前后端idle、IRQ、timer、offload、device gate和Host commit链。
-- [x] 定义跨后端观测契约与Unknown语义，遵守VM公共API边界。
-- [x] 注册vCPU身份/topology generation、enter/exit sequence、等待窗口与拒绝原因。
-- [ ] HVF从现有wait/timeout路径采集；KVM先验证低成本候选观测，区分guest等待与宿主抢占。
-- [x] 接入单一 VM-local collector，只记录、不调用pause/offload；Host策略owner尚未实现。
-- [ ] 完成跨平台采集开销、退出清理与容量验收；KVM已完成有界采样与工程A/B，HVF尚未验收。
-
-退出条件：能解释真实任务的等待窗口，不因无KVM exit、低CPU或人工pause误报精确idle；平台未提供可靠信息时Unknown。
-
-#### M1：可控wake闭环
-
-- [ ] 增加独立wake latch，覆盖候选/排空/卸载/停驻全部窗口。
-- [ ] 网络数据/EOF/错误/连接完成在RAM访问与有界发送等待前登记。
-- [ ] 建立deadline clock domain、提前恢复margin与timer取消/重编程规则。
-- [ ] 将wake交现有Host控制owner，保证runner ACK后的backing commit顺序。
-- [ ] 仲裁自动、人工、snapshot、cancel与失败状态。
-- [ ] 验证resume后重查queue/backend，不丢已消费边沿。
-
-退出条件：故障注入和可控交错证明lost wake不出现；deadline未知profile拒绝自动深停驻。mock通过后仍需真实VM验证。
-
-#### M2：单vCPU受限raw offload PoC
-
-- [ ] 默认关闭；拟议enable配置经实现评审后才命名、接CLI。
-- [ ] 普通file-backed RAM支持检查，排除pager/pool/private COW等。
-- [ ] 在途FS/未守护设备提前拒绝，不以真实drain失败作为常规策略。
-- [ ] 初期grace、deadline guard、重入冷却、wake频率抑制。
-- [ ] 真实delayed network、timer、控制wake下恢复同Execution并校验全部内容。
-- [ ] offload/store/恢复失败沿用fail-stop与unknown，终态不伪造。
-
-退出条件：正确性、权限与生命周期负对照通过；仅对验收的平台/profile标记受限PoC。
-
-#### M3：SMP与更多事件
-
-- [ ] 全online vCPU聚合、跨CPUwake/IPI、迁移/topology变化竞态。
-- [ ] 一个CPU运行时不卸载；退出/恢复旧epoch不复用。
-- [ ] 扩展vsock、终端、signal等事件，不在proxy/queue锁内同步切换。
-- [ ] 多连接、streaming、backpressure、恢复风暴与deadline竞争。
-
-退出条件：平台支持矩阵逐格记录，不以SMP mock替真实guest验收。
-
-#### M4：收益实验与是否继续
-
-- [ ] 按`benchmark/REGISTRY.md`先登记自动策略的问题、角色、runner与统计协议。
-- [ ] 同任务/硬件/预算/制品，自动策略on/off随机配对，多轮；手动策略可独立对照。
-- [ ] waiting/compute/短阻塞/streaming/timer-heavy/恢复风暴分开。
-- [ ] memory-time integral、cgroup/PSS/cache、全组peak、CPU/IO、恢复及完整任务延迟、失败和有效吞吐。
-- [ ] 计入观察者/全局扫描器等组外成本的说明，不用低PSS或配置容量估生产密度。
-- [ ] 正确性失败不算收益；保留失败、干扰与完整来源，不挑样本。
-
-晋级条件：在明确用户负载上有净资源收益且满足QoS，测试可复现、操作可解释。若thrash、CPU/IO或恢复代价抵消收益，就调整策略或退役，不为保留功能强行上线。
-
-#### 代码归属建议
-
-| 归属 | 职责 | 验证 |
-|---|---|---|
-| `crates/pvisor-vm/src/api.rs`与私有后端 | 观测契约、wait/deadline、CPU控制与device gate | API boundary、状态/epoch、timer与RAM正确性 |
-| `crates/pvisor/src/executor/vm/` | 观测/控制通道、backing提交、支持profile | 排空/提交/wake并发、错误fail-stop |
-| `crates/pvisor/src/runtime/` | Execution仲裁、自动策略与事件 | manual/auto/snapshot/cancel不越权 |
-| `crates/pvisor-overlaynet/src/vm.rs`及后续设备事件源 | wake-before-RAM与外部socket生命周期 | 数据/EOF/错误/背压/已pending事件 |
-| 原crate测试与产品集成测试 | mock交错与真实VM验证 | 分平台记录通过/失败/跳过 |
-| `benchmark/` | 已登记策略实验 | 独立数据/收据/样本，不放本目录 |
-
-这张表规定职责，不预先规定新文件名或引入依赖；实施时按已有代码结构收敛。
+M0 仅观测 vCPU 状态。自动卸载要求可靠的空闲信号、不丢事件的唤醒路径和经过验证的恢复机制。先验证单 vCPU 文件映射 RAM，再扩展至 SMP 或更多事件源。
 
 #### 必测负对照
 
@@ -206,19 +140,11 @@ busy/unsupported/short-window是破坏性transition之前的正常拒绝。现�
 | 已offloaded时cancel/exit | 清理与终态正确，不保留永远无法唤醒的owner |
 | 不支持的pager/pool/COW | 明确拒绝且不改变运行状态 |
 
-#### 验证记录模板
-
-每次推进填写：日期、平台、stage/profile、源码SHA+dirty manifest、binary/firmware/rootfs身份、命令、结果、失败/跳过、未覆盖项、证据路径、结论。实际记录见 [第一版实现与验证](#validation) 和 [KVM 工程实验报告](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/vcpu_idle_report.md)。
-
-默认使用目标包的`mise run test -- PACKAGE`；真实VM/特殊runner按已有契约运行。语义审批与PASS分开，不由AI操作真实ledger。实验实现成功后再同步用户文档和正式支持矩阵。
-
 ### 2.8 第一版实现与验证 {#validation}
 
 #### 当前结论
 
 M0 已交付 observe-only 观测原型并完成真实 VM 实验；自动 offload 仍未实现。KVM 实测中，sleep/busy/短 timer/SMP 条件几乎都为 Unknown，当前用户态接点不足以识别等待。低 CPU、未返回的 KVM_RUN 和 shutdown HLT 都不能据此标为 idle。
-
-HVF 等待路径已接入，但本 Linux 工作区没有实际 macOS 编译或运行验收。M0 未完成全部退出门槛；M1/M2 未实施，不新增自动 offload CLI 开关。
 
 #### 实际代码与 API
 
@@ -262,23 +188,11 @@ handle.set_vcpu_observation(false)?;
 
 #### 验证与制品边界
 
-- 最终 `mise run test -- pvisor-vm`：345 passed、8 skipped；含真实 KVM busy-loop/OUT/HLT 特殊测试、SMP/session/并发采样/退出/容量/统计一致性回归。
-- Python runner：16 个单测通过，包含 Python 默认 forkserver 下的显式 fork 回归、超时、来源、拓扑和输出拒绝。
-- example debug 构建、修改文件格式检查通过；Linux VM 库 Clippy 通过。tests Clippy 被依赖的现有 pvisor 告警阻断，未改无关代码。
 - macOS/HVF 编译与真实运行未验收；无 lost-wakeup、完整 timer/deadline 或自动恢复测试。
 
-正式测量绑定冻结 binary SHA-256 `af6830774dfd9fef042893c7491c38077377cf7032afeb1add3af433ca83f239`；report SHA-256 `036094ed87fcc5ffd7d7c73d28cd932350bbd16499fae6b8ae28f4655e5bf339`。来源与资产完整摘要在报告，原始证据在 `benchmark/pvisor/.data/vcpu-m0-fork-pairs5-20261007/`。
+正式测量绑定冻结 binary SHA-256 `af6830774dfd9fef042893c7491c38077377cf7032afeb1add3af433ca83f239`；report SHA-256 `036094ed87fcc5ffd7d7c73d28cd932350bbd16499fae6b8ae28f4655e5bf339`。
 
-**实测后修复了快照时间戳锁内一致性，以及 disable 截断逐 CPU 等待记账两项问题。** 最终单测包含修复，但冻结 binary 未替换、真实 A/B 未重跑；上述实验只属于修复前冻结版本。工作区同时有外部开发，旧 receipt 会拒绝当前源码；下一次测量需 NEW build/cohort，不修改历史结果。
-
-#### 下一版实施门槛与实验
-
-1. **KVM 信号问题优先**：验证宿主 KVM halt/wake 观测接口是否能按 VM/vCPU 关联、区分抢占并控制权限/开销。不先修改 irqchip、HLT shutdown 或全局 sysctl；无可靠来源则保持 Unknown。
-2. **HVF 实机验收**：同矩阵核实 wait 接点、短 timer、单 CPU busy SMP 与 pending event。补 host 拥塞负对照及更低开销的 aggregate-only 采样，不把接点窗口当未来 deadline。
-3. **M1 正确性实验**：wake-before-RAM、候选/排空/提交/停驻四阶段注入事件；timer 重编程/取消、人工 pause、cancel、失败，证明不丢事件、不越权恢复。
-4. **M2/M4 回收 A/B**：上述闭环通过后，在普通 file-backed raw、单 vCPU、明确网络/timer profile 对比 off/on。独立登记/补全协议，测等待 0.1/1/5/30/60 秒、计算/streaming/短 timer/恢复风暴，重复/随机工作集；固定组预算、完整 cgroup/PSS/cache/helper、memory-time integral、CPU/IO/peak、完整任务延迟和有效结果。当前均未测，不预设节约倍率。
-
-这次实验的价值是及时暴露 Linux 路线的观测缺口，而非给尚不存在的自动卸载策略提供漂亮收益数字。
+这些数据来自修正快照时间戳一致性及停用时逐 CPU 等待记账之前的制品，不能证明自动卸载收益，也不能作为修正后版本的验收结果。
 
 ## 3. 方案讨论和对比 {#alternatives}
 
@@ -298,11 +212,5 @@ handle.set_vcpu_observation(false)?;
 先固定可解释的grace、deadline guard、最低再停驻间隔和thrash抑制，再探索pressure-aware策略。参数由实验决定，不从单次手动offload数据设置生产默认。
 
 主要目标是内存时间积分下降，同时满足任务QoS；包括完整cgroup/PSS/cache/helper、CPU/IO、峰值、恢复延迟、吞吐、失败和有效结果。短阻塞只CPU休眠，长窗口才回收RAM，更长停驻再研究压缩backing。
-
-### 3.3 实施选择与决策门
-
-先证明host-only观测足够有用；guest PV可选增强留待后续，不因追求“精确全部进程状态”无限扩大首版范围。
-
-先保留 host-driven、observe-only 主线，补齐可靠观测和 wake/deadline 后，再验证单 vCPU、普通 file-backed RAM 的 raw offload。压缩 backing、更多设备和 SMP 扩展按收益与正确性分别推进。
 
 进入自动策略前，至少取得可靠信号或明确拒绝、无丢失 wake、完整 timer 支持以及真实 VM 恢复的证据。随后用相同任务与资源预算比较内存时间、CPU/IO、完整任务延迟和有效吞吐；成本抵消收益时调整路线或退役。阶段分工见[实施计划](#implementation-plan)，已有证据见[验证记录](#validation)。

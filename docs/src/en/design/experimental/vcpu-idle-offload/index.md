@@ -124,73 +124,7 @@ Existing manual-offload data supports baseline cost analysis. Automatic policy h
 
 ### 2.7 Implementation and acceptance {#implementation-plan}
 
-> M0 observation API, backend integration and experiments are implemented. Automatic idle/offload remains pending. Completed and unvalidated work are recorded separately in [Validation](#validation); no fixed schedule is promised.
-
-#### M0: baseline and observe-only
-
-- [ ] Review current backend idle, IRQ, timer, offload, device gate and Host commit paths.
-- [x] Define cross-backend observations and Unknown semantics within the VM public API boundary.
-- [x] Register vCPU identity/topology generation, enter/exit sequence, waiting windows and rejection reasons.
-- [ ] Collect HVF wait/timeout observations; validate low-cost KVM candidates and distinguish guest wait from host preemption.
-- [x] Integrate one VM-local collector that records without pause/offload; the Host policy owner remains pending.
-- [ ] Validate cross-platform overhead, exit cleanup and capacity. KVM bounded sampling and engineering A/B are complete; HVF remains unvalidated.
-
-Exit gate: explain real workload waiting windows without interpreting absent KVM exits, low CPU or manual pause as precise idle. Platforms lacking reliable information return Unknown.
-
-#### M1: controlled wake loop
-
-- [ ] Add an independent wake latch covering candidate, drain, offload and park windows.
-- [ ] Register network data/EOF/errors/connection completion before RAM access or bounded-send waits.
-- [ ] Define deadline clock domain, restoration margin and timer cancel/reprogram rules.
-- [ ] Deliver wake to the existing Host control owner, preserving backing-commit order after runner ACK.
-- [ ] Arbitrate automatic, manual, snapshot, cancel and failure states.
-- [ ] Recheck queue/backend after resume, retaining consumed edges.
-
-Exit gate: fault injection and controlled interleavings prove no lost wake; profiles with unknown deadlines reject automatic deep parking. Mock passes still require real VM validation.
-
-#### M2: restricted single-vCPU raw-offload PoC
-
-- [ ] Keep disabled by default; name and connect proposed enable configuration only after implementation review.
-- [ ] Check ordinary file-backed RAM support; exclude pager/pool/private COW.
-- [ ] Reject in-flight filesystem I/O and unguarded devices early; real drain failure is not routine policy rejection.
-- [ ] Define initial grace, deadline guard, reentry cooldown and wake-frequency suppression.
-- [ ] Restore the same Execution under real delayed-network, timer and control wake, verifying all content.
-- [ ] Preserve fail-stop/unknown behavior for offload/store/restore failures and actual terminal state.
-
-Exit gate: correctness, authority and lifecycle negative controls pass. Mark only validated platforms/profiles as restricted PoC.
-
-#### M3: SMP and additional events
-
-- [ ] Aggregate all online vCPUs; test cross-CPU wake/IPI and migration/topology races.
-- [ ] Keep RAM resident when one CPU runs; do not reuse old epochs after exit/restore.
-- [ ] Expand to vsock, terminals and signals without synchronous transitions under proxy/queue locks.
-- [ ] Cover multiple connections, streaming, backpressure, restore storms and deadline races.
-
-Exit gate: record each support-matrix cell. SMP mocks do not replace real guest validation.
-
-#### M4: benefit experiments and continuation decision
-
-- [ ] Register the automatic-policy question, role, runner and statistics under `benchmark/REGISTRY.md`.
-- [ ] Use identical tasks/hardware/budgets/artifacts, randomized paired on/off runs across rounds; manual policy can be a separate control.
-- [ ] Separate waiting, compute, short blocking, streaming, timer-heavy and restore-storm workloads.
-- [ ] Measure memory-time integral, cgroup/PSS/cache, complete-group peaks, CPU/IO, restore and full-task latency, failures and useful throughput.
-- [ ] Explain observer/global-scanner costs outside the measured group; low PSS or configured capacity does not establish production density.
-- [ ] Retain failures, interference and provenance; correctness failures do not count as benefit and samples are not selected for appearance.
-
-Promotion gate: net resource benefit on explicit workloads while meeting QoS, with reproducible tests and explainable actions. Adjust or retire policies when thrash, CPU/IO or restore cost offsets savings.
-
-#### Suggested code ownership
-
-| Owner | Responsibilities | Validation |
-|---|---|---|
-| `crates/pvisor-vm/src/api.rs` and private backends | Observation contracts, wait/deadline, CPU control and device gate | API boundary, states/epochs, timers and RAM correctness |
-| `crates/pvisor/src/executor/vm/` | Observation/control channels, backing commit and profiles | Drain/commit/wake concurrency and fail-stop |
-| `crates/pvisor/src/runtime/` | Execution arbitration, automatic policy and events | Authority preserved across manual/automatic/snapshot/cancel |
-| `crates/pvisor-overlaynet/src/vm.rs` and later device sources | Wake-before-RAM and external socket lifecycle | Data/EOF/errors/backpressure/already-pending events |
-| Existing crate and product integration tests | Mock interleavings and real VM validation | Separate platform passes, failures and skips |
-| `benchmark/` | Registered policy experiments | Independent data/receipts/samples outside this directory |
-
-These responsibilities do not predefine new files or dependencies. Implementation follows the existing code structure.
+M0 observes vCPU state only. Automatic offload requires a reliable idle signal, a lossless wake path and verified restoration. Validate a single vCPU with file-backed RAM before extending to SMP or additional event sources.
 
 #### Required negative controls
 
@@ -206,19 +140,11 @@ These responsibilities do not predefine new files or dependencies. Implementatio
 | Cancel/exit while offloaded | Correct cleanup and terminal state; no permanently unwakeable owner |
 | Unsupported pager/pool/COW | Explicit rejection without runtime-state changes |
 
-#### Validation record template
-
-Record date, platform, stage/profile, source SHA and dirty manifest, binary/firmware/rootfs identity, commands, results, failures/skips, uncovered cases, evidence paths and conclusion. See [Initial implementation and validation](#validation) and the [KVM engineering report](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/vcpu_idle_report.md).
-
-Use targeted `mise run test -- PACKAGE` by default; real VM/special runners follow existing contracts. PASS and semantic approval stay separate; AI does not edit real ledgers. Update user documentation and formal support matrices after successful experimental implementation.
-
 ### 2.8 Initial implementation and validation {#validation}
 
 #### Current conclusion
 
 M0 delivers an observe-only prototype and real VM experiments; automatic offload remains unimplemented. KVM measurements report almost entirely Unknown for sleep/busy/short-timer/SMP conditions, so current userspace integration points cannot identify waiting. Low CPU, unreturned KVM_RUN and shutdown HLT cannot be classified as idle on this evidence.
-
-HVF wait paths are integrated, but this Linux workspace has no actual macOS compilation or runtime validation. M0 has outstanding exit gates; M1/M2 are unimplemented, with no new automatic-offload CLI switch.
 
 #### Actual code and API
 
@@ -262,23 +188,11 @@ Overhead includes collector, sampler and evidence I/O rather than pure integrati
 
 #### Validation and artifact boundaries
 
-- Final `mise run test -- pvisor-vm`: 345 passed, 8 skipped, including real KVM busy-loop/OUT/HLT special tests and SMP/session/concurrent-sampling/exit/capacity/statistics regressions.
-- Python runner: 16 unit tests passed, covering explicit fork with default forkserver, timeout, provenance, topology and output rejection.
-- Example debug build and formatting checks passed; Linux VM library Clippy passed. Tests Clippy was blocked by existing dependency warnings in pvisor; unrelated code was retained.
 - macOS/HVF compilation and runtime remain unvalidated; lost-wakeup, complete timer/deadline and automatic restoration are untested.
 
-The measurement binds frozen binary SHA-256 `af6830774dfd9fef042893c7491c38077377cf7032afeb1add3af433ca83f239` and report SHA-256 `036094ed87fcc5ffd7d7c73d28cd932350bbd16499fae6b8ae28f4655e5bf339`. Full provenance/assets are in the report; raw evidence remains at `benchmark/pvisor/.data/vcpu-m0-fork-pairs5-20261007/`.
+The measurement binds frozen binary SHA-256 `af6830774dfd9fef042893c7491c38077377cf7032afeb1add3af433ca83f239` and report SHA-256 `036094ed87fcc5ffd7d7c73d28cd932350bbd16499fae6b8ae28f4655e5bf339`.
 
-**Two issues were fixed after measurement: snapshot timestamps consistent under the lock, and per-CPU wait accounting truncated by disable.** Final unit tests cover these fixes, but the frozen binary was not replaced and real A/B was not rerun. Results above belong to the earlier frozen version. Concurrent external development means old receipts reject current sources; future measurement needs a new build/cohort rather than edited historical results.
-
-#### Gates and experiments for the next version
-
-1. **KVM signal first:** investigate host KVM halt/wake interfaces, VM/vCPU correlation, preemption separation and bounded privilege/overhead. Preserve irqchip, HLT shutdown and global sysctl initially; remain Unknown without a reliable source.
-2. **HVF on real hardware:** validate wait integration, short timers, single-busy-CPU SMP and pending events under the same matrix. Add host-congestion controls and lower-cost aggregate-only sampling; a wait window does not establish a future deadline.
-3. **M1 correctness:** inject wake-before-RAM events during candidate/drain/commit/park; cover timer reprogram/cancel, manual pause, cancel and failure. Prove events retained and authority preserved.
-4. **M2/M4 reclamation A/B:** after the loop passes, compare off/on for ordinary file-backed raw RAM, one vCPU and explicit network/timer profile. Register/complete an independent protocol; measure waits of 0.1/1/5/30/60 seconds, compute/streaming/short timers/restore storms and repeated/random working sets. Fix group budgets; include cgroup/PSS/cache/helper, memory-time integral, CPU/IO/peaks, full-task latency and valid results. These experiments remain unmeasured, with no assumed saving multiplier.
-
-The experiment exposed the Linux observation gap before automatic-policy implementation. It supplies no benefit claim for an automatic-offload policy that remains pending.
+These results predate fixes to snapshot timestamp consistency and per-CPU wait accounting at disable. They do not establish automatic offload savings or validate the corrected build.
 
 ## 3. Alternatives and comparison {#alternatives}
 
@@ -298,11 +212,5 @@ Every route uses existing quiescence and backing-commit boundaries. Observation 
 Start with explainable grace, deadline guard, minimum re-park interval and thrash suppression, then investigate pressure-aware policy. Experiments determine parameters; one manual-offload result does not set production defaults.
 
 The target is reduced memory-time integral while preserving task QoS. Include complete cgroup/PSS/cache/helper costs, CPU/IO, peaks, restore latency, throughput, failures and valid results. Short blocking uses CPU sleep; longer windows reclaim RAM; longer parks may later justify compressed backing.
-
-### 3.3 Implementation choices and gates
-
-First establish whether host-only observation is useful. Guest PV remains optional; precision ambitions should not indefinitely expand the first version.
-
-Retain the host-driven observe-only route first. After reliable observation and wake/deadline pass, validate single-vCPU raw offload with ordinary file-backed RAM. Compressed backing, additional devices and SMP expand under separate benefit/correctness gates.
 
 Automatic policy requires reliable signals or explicit rejection, no lost wake, complete timer support and real VM restoration. Then compare memory-time, CPU/IO, full-task latency and useful throughput under identical tasks/budgets; adjust or retire routes when costs offset benefit. See [Implementation](#implementation-plan) and existing [Validation](#validation).

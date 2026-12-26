@@ -21,7 +21,7 @@
 
 收益取决于三个条件：内容是否重复、是否可压缩，以及冷窗口是否足够长。每次观察会改变 guest 访问权限，每次恢复都要付出传输、校验和重映射成本。写密集或频繁扫描整个工作集的负载可能很快抵消冷态收益。内存与执行延迟必须一起衡量。
 
-2026-10-03 记录的 macOS / Apple Silicon 实验实现默认关闭。首版使用前台池及显式 CLI/SDK 接入。当时未完成池重启恢复或完整物理内存收益验收。[实验记录](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/notes/macos-memory-sharing.md)只描述各批次实际运行的版本，不能作为当前代码的操作指南。原始证据目录 `review_project/06-evidence/macos-memory/` 不随仓库分发。
+2026-10-03 记录的 macOS / Apple Silicon 实验实现默认关闭。首版使用前台池及显式 CLI/SDK 接入。当时未完成池重启恢复或完整物理内存收益验收。[实验记录](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/notes/macos-memory-sharing.md)只描述各批次实际运行的版本，不能作为当前代码的操作指南。
 
 ## 2. 核心设计 {#core-design}
 
@@ -183,7 +183,7 @@ RAM inventory 的主要字段为 `pid`、`timestamp_ns`、`page_bytes`、`query_
 
 ### 从机制验证到完整 VM {#correctness-evidence}
 
-| 证据文件（位于 `review_project/06-evidence/macos-memory/`） | 结果 | 可以支持的判断 |
+| 证据文件 | 结果 | 可以支持的判断 |
 |---|---|---|
 | `hvf-cow-probe.json` | 四条原生路径各三次，12 组通过 | 底层共享基底、COW、冷恢复可行；没有完整设备路径 |
 | `pool-check.json` | 两客户端各两份 64 KiB 引用，只存一份 271 B 编码对象；断线与最终回收通过 | 跨进程去重与独立引用生命周期正确；不是总内存测量 |
@@ -257,10 +257,7 @@ RAM＋pool 代理为两 runner 的 `resident_bytes + pending_file_bytes` 之和�
 不要将实验模式的 backing 文件用于 checkpoint，也不要与 FUSE RAM compression 或 whole-VM offload 混用。正式接入前，先决定池故障时能否丢失运行状态；若不能接受，必须建立可恢复的内容所有权，再讨论 daemon、自动启动与更大并发。下一轮验收应同时报告持续内存、恢复尾延迟、维护暂停、吞吐和清理结果，并保留失败样本。
 
 
-## 6. 收敛版本与产品接入 {#v1-integration}
-
-记录中的首版收敛为显式启用的 macOS / Apple Silicon 实验 v1：不可变共享压缩池、宿主冷块观察、两阶段发布、私有页恢复。CLI 的 `--vm-memory-pool SOCKET` 会选择 VM executor；TOML 对应 `[vm].memory_pool`，Rust SDK 对应 `VmSettings.memory_pool`。省略它时默认关闭；旧实验环境变量仅作兼容入口。此内存路径不依赖 guest zram 或 macFUSE RAM adapter。
-
+## 6. 内存池接入 {#v1-integration}
 当前服务所有权归 `pvisor daemon`：通过 `serve --sandbox --memory-pool` 启用池；它使用已持久化的私有配置启动或复用独立 `memory-pool --directory DIR` 组件。当前 Linux 物理共享池使用独立协议；记录中的 macOS 压缩池测量不验证该协议。见 [daemon 池启用](../../guides/daemon/index.md#memory-pool)。
 
 ```bash
@@ -268,12 +265,5 @@ pvisor daemon serve --help
 pvisor daemon memory-pool --help
 ```
 
-记录中的 macOS v1 池默认预算为 16 MiB 编码 payload、8192 对象、16 连接、每连接 32768 引用；最后一项覆盖 2 GiB RAM 的 64 KiB 分块。该版本的四项预算可通过服务参数分别设置，编码预算不包含全部堆元数据。
-
-服务仅接受当前 UID，socket 权限为 0600，拒绝覆盖已有端点。SIGINT/SIGTERM 关闭连接、等待引用回收并删除自己创建的 socket；停止池会使依赖的活 VM 失败。该版本是操作方管理的前台组件，不自动重启或恢复池内容；这些是历史限制，不是当前 daemon 默认值。
-
-v1 接入验证使用产品池程序和显式 SDK 参数，父进程未设置旧池环境变量。两个真实 VM 的共享对象、内容恢复、独立写入和正常退出通过；池退出及 socket 清理通过，约 36.6 s，无宿主守卫错误。原始记录为 `v1-product-integration.json`。定向 Rust 回归、Clippy 与安装/打包检查见 review 的收敛报告。
-
-首版完成接入后停止扩展实验矩阵。已有性能、计量和池故障限制随版本保留；更长压力、完整物理收益与恢复尾延迟优化作为后续按具体使用反馈安排的工作，不将它们宣称为首版已解决。
-
+macOS 原型的 socket 仅限当前 UID 访问（0600）。双 VM 验证了对象共享、私有恢复和独立写入。池退出会导致依赖它的 VM 失败；重启恢复、持续压力和整机物理内存收益未经验证。
 当前 CLI 的参数组合、节约量和访问代价见[VM 内存实验报告](../../benchmarks/vm-memory/index.md)，旧数据只支持其记录版本的结论。

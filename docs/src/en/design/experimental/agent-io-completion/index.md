@@ -4,12 +4,12 @@ Let pVisor own the inputs, execution and results of downloads, model calls and b
 
 | Item | Current status |
 |---|---|
-| Stage | **Restricted PoC, 2026-10-18; M0 native wait loop and host write-buffer foundation implemented, complete Agent IOCP pending implementation and validation** |
+| Stage | **Restricted PoC: host write buffering and cooperative model waits; full Agent IOCP is not implemented** |
 | Initial profile | Linux x86_64/KVM, shared file RAM, one Execution exclusively owning its stage; disabled by default |
 | Filesystem path | Initial Linux host write buffer: WB=0, DAX=0; guest batch transfer and larger caches follow later |
 | Agent path | Proposed scoped submit / wait / cancel / ack; the first version assumes a thin adapter is allowed, with compatibility choice pending |
 | Resource objective | Reduce host interactions and guest resident time; improve useful throughput under fixed CPU/memory budgets |
-| Interface status | Task and completion protocols below remain proposed contracts; the host buffer uses a private experimental environment variable and M0 provides default-off embedded Gateway configuration; no public Agent task API or CLI feature switch |
+| Interface status | Proposed task and completion protocols; no public Agent task API or CLI switch |
 
 ## 1. Problem statement {#problem}
 
@@ -26,9 +26,9 @@ The pipeline needs an explicit ownership handoff: the host must own the input by
 | Existing mechanism | Reusable foundation | Missing integration |
 |---|---|---|
 | Guest writeback, host buffer and filesystem operation barriers | Small-write coalescing, host byte ownership, object ordering, freeze | Guest transfer fence, object concurrency, blocked replies independent of RAM |
-| Gateway `ModelWaitLifecycle` | enter before upstream, delivery barrier before replies, cancellation cleanup | M0 now invokes native offload/resume; full result spool and resource readmission remain |
+| Gateway `ModelWaitLifecycle` | Entry before upstream, reply barrier and cancellation cleanup | Result spooling and resource readmission remain out of scope |
 | OverlayNet host TCP | Egress authorization, host sockets, backpressure | Independent HTTP/TLS downloads, result spool, completion wakeup |
-| VM pause/offload/resume | CPU stop, device RAM gate, reclamation and restoration | M0 now owns pauses and fences stale waits; resource reservations are not released or reacquired |
+| VM pause/offload/resume | CPU stop, device RAM gate and restoration | Resource reservations are not released or reacquired |
 | AgentCtl cooperative quiescence | Fixed participants, generation, matching ACKs | Scoped VM guest transport and I/O task protocol |
 
 These observations refer to current `feature/emb_meta`: `fw/patches/0042-fuse-batched-writeback.patch`, `crates/pvisor-vm/src/devices/virtio/fs/worker/scheduler.rs`, `crates/pvisor-gateway/src/model_wait.rs`, `crates/pvisor-overlaynet/src/vm.rs` and `crates/pvisor/src/runtime/agentctl.rs`. Embedded Gateway configuration can now explicitly install an Execution-bound native model-wait prototype, disabled by default. AgentCtl currently uses a host Unix socket; the VM executor removes its environment variables, so Host credentials cannot simply be forwarded to the guest.
@@ -90,7 +90,7 @@ Guest buffers serve short coalescing windows. Longer backlogs use bounded host m
 
 Pin the file object before asynchronous acceptance. Background workers must not reopen an old pathname. Object retention must cover pending data, delayed inode metadata, LOOKUP/FORGET, open handles and queue references, handling unlink, same-name replacement, hardlinks and copy-up correctly.
 
-The historical close → unlink → first syncfs ENOENT is fixed by host object retirement: guest WB sessions retain the original nodeid after unlink or overwrite-rename, pin an upper native O_PATH reference or keep logical lower attributes, and release it at final FORGET. Delayed MTIME/CTIME after last-handle close still targets the original object, without ignoring unknown ENOENT or modifying a replacement name or immutable lower. The VM crate already contains this fix and independent SDK evidence; M1 still needs joint validation of blocked writes, RAM offload and Execution teardown.
+Guest WB sessions retain the original nodeid after unlink or overwrite-rename, pin an upper native O_PATH reference or keep logical lower attributes, and release it at final FORGET. Delayed MTIME/CTIME after last-handle close still targets the original object, without ignoring unknown ENOENT or modifying a replacement name or immutable lower. Joint validation is still required for blocked writes, RAM offload and Execution teardown.
 
 The legacy VM virtio-fs host server path returns ENOSYS for FUSE_SYNCFS; the guest may treat that as success and disable subsequent calls. New host-buffer sessions add a real synchronization/error barrier. Disabled sessions retain legacy behavior, so guest syncfs success in those sessions alone does not prove host storage durability. Per-file fsync/fdatasync retain their existing path.
 
@@ -126,30 +126,13 @@ Bound guest dirty bytes, host pending bytes, spool bytes, FD/object counts, task
 
 Trading memory for performance requires comparing actually reclaimed guest memory against host pools, spool pagecache, guest/host duplicate peaks and offload backing. Bounded queues absorb bursts; sustained input above backend throughput requires backpressure. Estimate backlog bytes from input rate times permitted backlog duration, then constrain it by the total budget.
 
-### 2.8 Implementation plan and quick validation {#implementation-plan}
+### 2.8 Integration requirements {#implementation-plan}
 
-| Stage | Reviewable increment | Validation focus |
-|---|---|---|
-| M0 | Execution wait ownership and real Gateway/native adapter | One controlled workload declares whole-guest waiting with x-pvisor-inference-idle; delayed LLM running/pause/offload, delivery and control races |
-| M1 | Fix object retention after unlink, define host sync barriers, add a host-owned WRITE queue | Guest offloads while backing writes block and host continues writing; read/write dependencies, cross-FD/hardlink ordering, errors and complete exit |
-| M2 | Guest transfer fence, larger coalescing budgets, batch submission/completion | Candidate 16/64/256 MiB budgets and multiple concurrency windows; requests, throughput, peaks and tail latency; values are experimental points |
-| M3 | Scoped guest task channel, complete download/LLM spool, bulk writes from blobs | Download/save avoids guest data round trips; reclaim throughout LLM waits; correct results, authorization and stage state |
-| M4 | Guest metadata updates and asynchronous mutation log for an exclusive stage | Pipeline create/rename/unlink with explicit authorization, object/version, quota and failure semantics |
+Before acknowledging a safe wait, the host must own the inputs and all guest participants must be quiescent. Host I/O need not finish. Guest transfer fences, scoped task submission and namespace updates require separate validation of ordering, authorization and recovery.
 
-M0 validates the control loop while M1 advances ownership for large-scale asynchronous writes. M2 then tunes memory and concurrency so capacity changes do not hide serialized waits. M4 requires a trustworthy guest execution view, host replication log and read consistency, reusing EXP-002 object/version design. Delaying namespace RPCs alone cannot establish transparent asynchronous completion.
+#### Cooperative model waits {#native-model-wait}
 
-M0 cannot assume an existing all-participant VM AgentCtl transport. Future safe-wait acknowledgment requires adopted inputs and quiescent participants, without requiring every host task to be completed, which would remove the overlap window.
-
-#### M0: retired native wait prototype {#native-model-wait}
-
-The explicit-declaration M0 adapter, its configuration and dedicated driver/tests
-have been removed. Current built-in waits use
-`GatewayDriverConfig::cooperative_model_wait`, guest-kernel idle evidence and the
-single `Execution` control owner. The `x-pvisor-inference-idle` header is ignored
-and stripped; it grants no control authority. See the
-[current contract](../../offload/index.md).
-The dated validation record below describes the historical prototype and is not
-acceptance evidence for the replacement.
+Built-in waits use `GatewayDriverConfig::cooperative_model_wait`, guest-kernel idle evidence and a single `Execution` control owner. The Gateway strips `x-pvisor-inference-idle`; it grants no control authority. See the [offload contract](../../offload/index.md).
 
 ### 2.9 Implemented host write-buffer foundation {#host-write-buffer}
 
@@ -157,7 +140,7 @@ The private experimental variable PVISOR_VM_FS_HOST_WRITEBACK=1 enables the Linu
 
 The cache accepts eligible upper regular-file writes; synchronous, direct, append, exported or DAX paths retain existing behavior. Metadata, reads, namespace operations, close and synchronization wait for accepted writes. Errors remain sticky through the session; RELEASE cleans up before returning errors, and capture cannot hide failures. DESTROY/drop drains and joins. New host-buffer FUSE_SYNCFS drains, synchronizes preimages and then synchronizes the host filesystem containing upper. PID 1's final barrier can observe asynchronous errors. The queue retains no guest Reader or RAM lease, although full-queue backpressure and subsequent dependent requests may retain the current virtqueue RAM reference.
 
-With WB=0, close still drains through FLUSH. The initial benefit targets continuously written open files; many small write-close files do not automatically merge across files. This foundation does not implement complete offload, Agent task protocols, guest transfer fences or per-object parallelism. The guest WB=1 unlink error is fixed by independent object retirement; the new host mode still excludes guest WB=1.
+With WB=0, close still drains through FLUSH. The initial benefit targets continuously written open files; many small write-close files do not automatically merge across files. This foundation does not implement complete offload, Agent task protocols, guest transfer fences or per-object parallelism. Host buffering excludes guest WB=1.
 
 Quick experiments retain five fresh environments, three internal rounds per task, and a separate Ready metric excluding exit, without host-interference gates. Also measure accepted, completed, durable and Session completion times, total CPU, memory across controlled processes/cgroups and kernel caches, resident-memory time integral, offload/load latency, wake count and backing requests. Work deferred to exit must remain visible. Follow benchmark/README.md to register or reuse a protocol before measurement; raw evidence stays in benchmark .data/, separate from user rankings.
 
@@ -165,11 +148,7 @@ Quick experiments retain five fresh environments, three internal rounds per task
 
 Full IOCP acceptance still requires checking that blocked writes allow offload without guest RAM access, `unlink`/`syncfs` after last-handle close, completion holes, short writes and `ENOSPC`, synchronization and exit with full queues, and completion racing with manual pause or cancellation.
 
-Linux foundation validation: mise run test -- pvisor-vm -- --test-threads=8 passed 486 tests and skipped 8, including 25 new cache/protocol checks; the filesystem/API/snapshot subset passed 192. Hardware checks failed where the sandbox hid /dev/kvm; the complete suite passed with access to actual KVM. CLI and VM shim consumer compilation checks passed. The existing guest_writeback_case on real KVM passed normal and fault modes with host buffering enabled and guest WB=0: 256 files and a continuous 32 MiB write, close/read/rename/delete/unmount checks passed; after a file-size limit caused an actual 64 KiB short write, final guest status was 125. These are correctness results, not throughput or latency improvement measurements.
-
-2026-10-18: the M0 native adapter passed Linux validation. `mise run test -- pvisor pvisor-gateway -- --features gateway --test-threads=8` passed 980 tests and skipped 8; the subsequently extended native-wait suite passed 12 targeted tests covering ACK barriers, dropped entry/delivery, parallel and stale identity rejection, manual ownership, cancellation, cleanup failure and configuration conflicts. CLI and shim consumers compiled; the runtime also compiled without `gateway`.
-
-On real KVM, `native_model_wait_case` passed `running`, `pause`, `offload`, `manual` and `cancel`: the guest calls a delayed local supplier through Gateway; ordinary forwarding stays running; automatic entry receives pause/offload ACK before upstream dispatch; completion does not override manual pause; cancellation causes no automatic resume. Successful delivery checks an 8 MiB guest-content digest. Complete `result.json` files and control observations remain locally under `/tmp/pvisor-iocp-m0-*-20261018*/`; firmware uses repository build cache `581b3346…`, with its source receipt at `/tmp/pvisor-iocp-firmware/libkrunfw.SOURCE`. These cases establish control and content integrity, not reduced residency, density or performance gains. macOS/HVF is unvalidated. Outstanding M1–M4 gates remain. Eight targeted existing object-retirement and host-input/RAM-independence tests also passed; they do not constitute real-VM integration under blocked backing. The selected crate passed `cargo clippy --locked -p pvisor --features gateway --lib --no-deps -- -D warnings`. Strict Clippy including dependencies encountered five `unnecessary_cast` findings in unchanged `pvisor-vm/src/devices/virtio/fs/guest_index.rs` and cannot be recorded as passing.
+Linux/KVM `guest_writeback_case` with host buffering and guest WB=0 covered normal writes and a 64 KiB short write with final status 125. This tests write correctness, not cooperative waits, offload under blocked backing, macOS/HVF, throughput or density.
 
 ## 3. Alternatives and comparison {#alternatives}
 
@@ -179,6 +158,6 @@ On real KVM, `native_model_wait_case` passed `running`, `pause`, `offload`, `man
 | Host-owned asynchronous WRITE queue | Transparent benefit for ordinary tools; storage waits overlap guest offload | Requires object lifetime, visibility, error, synchronization and budget contracts |
 | Complete Agent I/O tasks | Downloads/models/bulk saves run independently for longer and reduce data crossing the VM | Thin adapter and scoped task transport; arbitrary existing TLS programs cannot automatically become complete tasks |
 | io_uring or worker-thread backend | Reduce thread/syscall costs and increase backend concurrency | Compare after host input adoption; ordering, buffer lifetime and completion handling still apply |
-| Guest exclusively owning a writable execution view | More metadata operations complete locally and replicate in batches | Highest authorization, Journal, copy-up, recovery and failure-semantic cost; deferred to M4 |
+| Guest exclusively owning a writable execution view | More metadata operations complete locally and replicate in batches | Highest authorization, Journal, copy-up, recovery and failure-semantic cost |
 
 Establish host input adoption and the Execution completion loop first, then measure buffer capacities and backend executors. Complete tasks can connect download-to-blob and subsequent stage writes within the host, creating room to remove guest protocol processing and data round trips. The general filesystem path retains transparency and expands asynchronous coverage according to dependencies.

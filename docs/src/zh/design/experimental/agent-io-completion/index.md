@@ -4,12 +4,12 @@
 
 | 项目 | 当前状态 |
 |---|---|
-| 阶段 | **受限 PoC，2026-10-18；M0 原生等待闭环与 host 写缓存基础已实现，完整 Agent IOCP 待实现与验收** |
+| 阶段 | **受限 PoC：支持 host 写缓存和协作式模型等待，完整 Agent IOCP 尚未实现** |
 | 第一阶段 | Linux x86_64/KVM、共享文件 RAM、单一 Execution 独占 stage；默认关闭 |
 | 文件系统路径 | 首版 Linux host 写缓存：WB=0、DAX=0；guest 批量 transfer 和更大缓存后续接入 |
 | Agent 路径 | 拟议的受限 submit / wait / cancel / ack；首版假设允许薄适配，兼容性选择尚待确认 |
 | 资源目标 | 降低 host 交互次数和 guest 驻留时间，提高固定 CPU/内存预算下的有效吞吐 |
-| 接口状态 | 以下任务和完成协议仍为拟议合同；host 缓存使用私有实验环境变量，M0 提供默认关闭的嵌入式 Gateway 配置；无公开 Agent 任务 API 或 CLI 特性开关 |
+| 接口状态 | 任务与完成协议仍为提案，无公开 Agent 任务 API 或 CLI 开关 |
 
 ## 1. 问题提出 {#problem}
 
@@ -26,9 +26,9 @@ guest 页缓存可以合并小写入、提前返回普通 write。Linux FUSE 的
 | 现有机制 | 可以复用 | 尚缺的连接 |
 |---|---|---|
 | guest writeback、host 缓存与文件操作屏障 | 小写入合并、host 字节接管、对象操作排序、freeze | guest transfer fence、按对象并行、脱离 RAM 的阻塞回复 |
-| Gateway `ModelWaitLifecycle` | upstream 前 enter、回复前 delivery barrier、取消清理 | M0 已绑定 native offload/resume；完整结果 spool 与资源再准入仍待接入 |
+| Gateway `ModelWaitLifecycle` | 上游请求前进入等待、回复屏障和取消清理 | 尚未接入完整结果暂存与资源再准入 |
 | OverlayNet host TCP | egress 授权、host socket、反压 | 独立 HTTP/TLS 下载、结果 spool、完成唤醒 |
-| VM pause/offload/resume | CPU 停止、设备 RAM gate、回收与恢复 | M0 已实现暂停归属与陈旧等待隔离；尚未释放或重新申请资源配额 |
+| VM pause/offload/resume | CPU 停止、设备 RAM 访问控制与恢复 | 尚未释放或重新申请资源配额 |
 | AgentCtl 协作静默 | 固定参与者、generation、匹配 ACK | VM 内受限 transport 与 I/O 任务协议 |
 
 这些状态来自当前 `feature/emb_meta`：`fw/patches/0042-fuse-batched-writeback.patch`、`crates/pvisor-vm/src/devices/virtio/fs/worker/scheduler.rs`、`crates/pvisor-gateway/src/model_wait.rs`、`crates/pvisor-overlaynet/src/vm.rs` 与 `crates/pvisor/src/runtime/agentctl.rs`。Gateway 的嵌入式配置已可显式安装 Execution 绑定的 native model-wait 原型，默认关闭；AgentCtl 当前是 host Unix socket，VM executor 主动删除对应环境变量，不能直接把 Host 凭据转给 guest。
@@ -90,7 +90,7 @@ guest 缓冲承担短期合并；较长积压进入 host 有界内存池或私�
 
 异步接收前必须固定文件对象，后台不能按旧路径重新打开。对象保留需要覆盖待写数据、延迟 inode metadata、LOOKUP/FORGET、打开句柄及队列引用，正确处理 unlink、同名替换、hardlink 和 copy-up。
 
-历史 close → unlink → 首次 syncfs 的 ENOENT 已由宿主对象退休机制修复：guest WB 会话在 unlink/覆盖 rename 后保留原 nodeid，upper 保留 native O_PATH 引用，lower 仅保留逻辑属性；最终 FORGET 才释放。最后一个 handle 关闭后，延迟 MTIME/CTIME 仍绑定原对象，不忽略未知 ENOENT，不写入同名新文件或 immutable lower。该修复及其独立 SDK 证据已在 VM crate 中；M1 仍需验证阻塞写入、RAM 卸载与 Execution 收尾的联合行为。
+guest WB 会话在 unlink/覆盖 rename 后保留原 nodeid，upper 保留 native O_PATH 引用，lower 仅保留逻辑属性；最终 FORGET 才释放。最后一个 handle 关闭后，延迟 MTIME/CTIME 仍绑定原对象，不忽略未知 ENOENT，不写入同名新文件或 immutable lower。仍需验证阻塞写入、RAM 卸载与 Execution 收尾的联合行为。
 
 旧 VM virtio-fs host server 路径对 FUSE_SYNCFS 返回 ENOSYS，guest 可把它当作成功并关闭后续调用。新 host 缓存会话增加真实同步与错误屏障；未启用时保留旧行为，因此旧会话的 guest syncfs 成功不能单独证明 host 存储耐久。单文件 fsync/fdatasync 继续使用现有路径。
 
@@ -126,27 +126,13 @@ Execution 退出按停止提交、取消可取消任务、排空已接管 stage 
 
 “内存换性能”应比较实际回收的 guest 内存与新增 host pool、spool pagecache、guest/host 双份数据峰值和 offload backing 的总开销。有限队列只能吸收突发；长期输入速率超过后端吞吐时必须反压。待写字节规模可用输入速率乘允许积压时间估算，再受总预算约束。
 
-### 2.8 实施计划与快速验证 {#implementation-plan}
+### 2.8 接入条件 {#implementation-plan}
 
-| 阶段 | 可评审的增量 | 验证重点 |
-|---|---|---|
-| M0 | Execution 内等待归属与真实 Gateway/native adapter | 单一受控负载用 x-pvisor-inference-idle 声明全 guest 等待；延迟 LLM 的运行/pause/offload、交付与控制竞争 |
-| M1 | 修复 unlink 后对象存活，定义 host 同步屏障；增加 host 拥有的 WRITE 队列 | 阻塞 backing 时 guest 可 offload，host 可继续写；读后写、跨 FD/hardlink 顺序、错误和退出完整性 |
-| M2 | guest transfer fence、较大合并预算、批量提交与完成 | 16/64/256 MiB 候选预算及多个并发窗口，观察请求数、吞吐、峰值和尾延迟；数值是实验点 |
-| M3 | 受限 guest 任务通道、完整下载/LLM spool、blob 批量写 | 下载与保存避开 guest 数据往返；LLM 全等待窗口回收；结果、授权和 stage 一致 |
-| M4 | 独占 stage 的 guest 元数据更新与异步 mutation log | 在明确授权、对象/版本、配额和失败语义下扩展 create/rename/unlink 流水线 |
+确认安全等待前，宿主必须接管输入，guest 内所有参与者均须静默，但无需等待宿主 I/O 完成。guest 数据转移屏障、受限任务提交与命名空间更新须分别验证顺序、授权和恢复语义。
 
-M0 验证整个控制闭环，M1 同时推进大规模异步写入的数据所有权；M2 再调整内存和并发，避免容量变化掩盖串行等待。M4 需要维护可信的 guest 执行视图、host 复制日志及读取一致性，复用 EXP-002 的对象/版本设计；不能只延迟 namespace RPC 就宣称透明异步完成。
+#### 协作式模型等待 {#native-model-wait}
 
-M0 不能假设已有 VM AgentCtl 全参与者通道。未来安全等待确认输入已接管和参与者静默，不要求所有 host 任务 completed，否则会消除 I/O 与内存卸载的重叠窗口。
-
-#### M0：已移除的原生等待原型 {#native-model-wait}
-
-显式声明式 M0 适配器、配置及专用驱动与测试已删除。当前内置等待使用
-`GatewayDriverConfig::cooperative_model_wait`、guest 内核 idle 证据与唯一的
-`Execution` 控制 owner。`x-pvisor-inference-idle` 请求头被忽略并剥离，不授予
-任何控制权。见[当前契约](../../offload/index.md)。
-下方带日期的验证记录描述历史原型，不作为替代实现的验收证据。
+内置等待使用 `GatewayDriverConfig::cooperative_model_wait`、guest 内核空闲证据与唯一的 `Execution` 控制方。Gateway 剥离 `x-pvisor-inference-idle` 请求头；该请求头不授予任何控制权。见[卸载契约](../../offload/index.md)。
 
 ### 2.9 已实现的 host 写缓存基础 {#host-write-buffer}
 
@@ -154,7 +140,7 @@ M0 不能假设已有 VM AgentCtl 全参与者通道。未来安全等待确认�
 
 缓存只接收符合条件的 upper 普通文件写；同步、direct、append、导出或 DAX 路径保留原行为。metadata、读、namespace、关闭和同步等待已接收写；错误保留到会话结束，RELEASE 完成清理后报告错误，capture 拒绝隐藏失败。DESTROY/drop 排空并 join。新缓存会话的 FUSE_SYNCFS 排空、同步 preimage，再同步 upper 所在宿主文件系统；PID 1 的最终同步可以观察异步错误。队列不保存 guest Reader 或 RAM lease，但满队列背压和后续依赖请求仍可能持有当前 virtqueue 的 RAM 引用。
 
-WB=0 的 close 仍通过 FLUSH 排空，因此收益重点是保持打开文件的连续写，不能据此宣称大量 write-close 小文件已跨文件合并。该基础没有实现完整 offload、Agent 任务协议、guest transfer fence 或对象级并行；guest WB=1 的 unlink 错误已由独立的对象退休机制修复，新 host 模式仍与 guest WB=1 互斥。
+WB=0 的 close 仍通过 FLUSH 排空，因此收益重点是保持打开文件的连续写，不能据此宣称大量 write-close 小文件已跨文件合并。该基础没有实现完整 offload、Agent 任务协议、guest transfer fence 或对象级并行；host 缓存与 guest WB=1 互斥。
 
 快速实验沿用五个新环境、每任务内部三轮，保留 Ready 排除退出的独立指标，不加入主机干扰门禁。另记录 accepted、completed、durable、Session 完成各自耗时，统计总 CPU、整个受控进程/cgroup 及内核缓存内存、驻留内存时间积分、offload/load 耗时、唤醒次数和 backing 请求；避免把延后到退出的工作算成收益。测量前按 `benchmark/REGISTRY.md` 登记或复用协议，原始数据留在 benchmark `.data/`，不混入用户排名。
 
@@ -162,11 +148,7 @@ WB=0 的 close 仍通过 FLUSH 排空，因此收益重点是保持打开文件�
 
 完整 IOCP 仍需验证：阻塞写期间 offload 不访问 guest RAM，最后句柄关闭后的 `unlink`/`syncfs`，完成空洞，短写和 `ENOSPC`，满队列同步退出，以及完成与人工暂停或取消的竞争。
 
-host 缓存基础的 Linux 验证：`mise run test -- pvisor-vm -- --test-threads=8` 通过 486 项、跳过 8 项（含 25 项新增缓存/协议检查）；文件系统/API/快照子集 192 项通过。沙箱内未暴露 `/dev/kvm` 的硬件检查失败，访问实际 KVM 后完整套件通过。CLI 与 VM shim 消费者编译检查通过。真实 KVM 的既有 `guest_writeback_case` 在 host 缓存开启、guest WB=0 时通过正常全流程及故障流程：256 个文件与 32 MiB 连续写、关闭/读取/重命名/删除/卸载验证通过，文件大小限制造成实际 64 KiB 短写后，最终 guest 状态为 125。以上是正确性记录，不是吞吐或延迟提升的测量。
-
-2026-10-18：M0 原生适配器通过 Linux 验证。`mise run test -- pvisor pvisor-gateway -- --features gateway --test-threads=8` 通过 980 项、跳过 8 项；随后补充的定向原生等待套件 12 项通过，覆盖 ACK 屏障、进入/恢复中丢弃请求、并发和陈旧身份拒绝、人工接管、取消、清理失败及配置冲突。CLI 和 shim 消费者编译通过；关闭 `gateway` 的 runtime 编译通过。
-
-`native_model_wait_case` 在真实 KVM 上通过 `running`、`pause`、`offload`、`manual`、`cancel` 五个用例：guest 经 Gateway 访问本机延迟供应方，普通路径保持运行；自动路径在 upstream dispatch 前收到暂停/卸载 ACK；人工暂停不被完成事件解除；取消后没有自动恢复。成功交付后校验 guest 的 8 MiB 内容摘要。完整 `result.json` 与控制观察保留在本地 `/tmp/pvisor-iocp-m0-*-20261018*/`；固件使用仓库构建缓存 `581b3346…`，对应来源记录保存在 `/tmp/pvisor-iocp-firmware/libkrunfw.SOURCE`。这些用例证明控制和内容完整性，不证明驻留内存减少、密度或性能收益；macOS/HVF 未验收。M1–M4 的剩余门槛仍保留。当前既有对象退休与 host 输入脱离 RAM 的 8 项定向测试也通过；这不是阻塞 backing 下的真实 VM 联合验证。选定 crate 的 `cargo clippy --locked -p pvisor --features gateway --lib --no-deps -- -D warnings` 通过。包含依赖的严格 Clippy 检查在未改动的 `pvisor-vm/src/devices/virtio/fs/guest_index.rs` 遇到 5 项 `unnecessary_cast`，不能记为通过。
+Linux/KVM 的 `guest_writeback_case` 在启用 host 缓存且 guest WB=0 时覆盖正常写入和 64 KiB 短写（最终状态 125）。这只验证写入正确性，不验证协作等待、后端写阻塞时的卸载、macOS/HVF、吞吐或密度。
 
 ## 3. 方案讨论和对比 {#alternatives}
 
@@ -176,6 +158,6 @@ host 缓存基础的 Linux 验证：`mise run test -- pvisor-vm -- --test-thread
 | host 拥有字节的异步 WRITE 队列 | 普通工具透明受益，存储等待可与 guest 卸载重叠 | 需要对象存活、可见性、错误、同步及预算合同 |
 | 完整 Agent I/O 任务 | 下载/模型/批量保存可长期脱离 guest，减少数据穿越 VM | 薄适配与受限任务通道；任意现有 TLS 程序不能自动转为完整任务 |
 | io_uring 或工作线程后端 | 减少线程/系统调用成本、提高后端并发 | 在 host 接管输入之后比较；仍需顺序、数据生命周期与完成处理 |
-| guest 独占可写执行视图 | 更多元数据操作可在 guest 本地执行并批量复制 | 对权限、Journal、copy-up、恢复和失败语义要求最高，放在 M4 |
+| guest 独占可写执行视图 | 更多元数据操作可在 guest 本地执行并批量复制 | 对权限、Journal、copy-up、恢复和失败语义要求最高 |
 
 优先建立 host 输入接管和 Execution 完成闭环，再用测量选择缓冲容量及后端执行器。完整任务把下载到 blob、后续写 stage 串在 host 内，具备省去 guest 协议处理和数据往返的空间；通用文件路径则保留透明性，按依赖逐步扩大异步范围。

@@ -17,7 +17,7 @@ First reuse FUSE caching and read-only zero-message open, then add paged metadat
 | Performance | No real VM measurements for this proposal; request reduction and end-to-end benefit accepted separately |
 | Later profile | Frozen execution baseline, exclusive stage, protocol-managed cache updates |
 | Interface status | Types, fields and messages below express proposed semantics, not a wire ABI or public Rust API |
-| Implementation entry | [Milestones, responsibilities and acceptance matrix](#implementation-plan) |
+| Validation | [Scope and acceptance matrix](#implementation-plan) |
 
 First validate existing FUSE caching and zero-message open, then investigate paged metadata import and mixed stage views. Initial results apply only to the named read-only profile. Writable stage, live baseline and other platforms require separate acceptance.
 
@@ -331,7 +331,7 @@ Native FD numbers are not persistent restore identifiers. Separate evictable cac
 
 ### 2.9 Implementation and acceptance {#implementation-plan}
 
-Researchers working on guest kernels, VMMs, filesystems and performance first validate read-only caching/local open in real VMs, then import metadata, then integrate stage updates and recovery. All milestones remain incomplete. Commands below are future implementation-validation entry points, not tests executed for this proposal.
+This RFC is unimplemented. The commands below describe prospective validation, not completed tests.
 
 Preserve the [Design invariants](#invariants). Record stage scope, protocol mode and accepted profiles independently; read-only results do not accept writable workspaces.
 
@@ -348,83 +348,7 @@ Preserve the [Design invariants](#invariants). Record stage scope, protocol mode
 
 M1 can run without guest-kernel changes. It validates primed mechanisms, not packaged metadata or cold-start improvement. M2 first accepts package import. M3/M4 research can be divided after shared semantics settle; jointly review object retention and update draining rather than assuming the other work package owns them.
 
-##### M0: fix the contract and baseline
-
-1. Pin Linux x86_64/KVM, guest kernel/configuration, VMM, rootfs, lower, upper/work and tools. Record sources and artifacts.
-2. Review open, copy-up, live/frozen baseline, negative lookup, directory cookies, permissions and error timing. Separate current guarantees, prototype scope and proposed changes.
-3. Define read-only admission evidence: physically immutable source, stable revision, static grants, retention, complete permission fields and exclusively owned session lifecycle. Read-only mounts/content digests alone are insufficient.
-4. In independent diagnostics record INIT, LOOKUP, GETATTR, READDIR, OPEN, READ, FLUSH, RELEASE, FORGET and failures, split into initialization, priming, operation window and teardown.
-5. Review existing FUSE hits and O_PATH behavior; discuss reductions only for requests that actually occurred.
-
-Deliver contract/admission/capability matrices, diagnostic harness, full counts and review questions. Unproved source stability excludes M1; failures do not become performance baselines.
-
-##### M1: minimal prototype on an independent read-only connection
-
-1. Use a restricted read-only share, retaining current writable workspace paths. Negotiate/verify no-open per connection; do not return ENOSYS globally on a mixed writable mount.
-2. Serve fh=0 READ and supported data requests using trusted inode/object identity. Retain the immutable revision from local open through first read.
-3. Reuse bounded read-only backing per object. Define owners for concurrent first access, failure, eviction, FORGET and teardown; repeated opens do not grow host FDs without bound.
-4. Verify the full open/fstat/close window. Record first OPEN/FLUSH probes separately; omit FLUSH/control operations only when the profile permits.
-5. Validate read, concurrent pread, mmap faults and exec. Valid guest hits create no new data binding. Retain full byte verification.
-6. Record resource exhaustion/error timing; review contract changes separately. Reject or exclude unsupported locks, special files and I/O forms.
-
-Exit gate: real KVM read-only semantics pass, declared steady metadata/open request targets are met, no hidden FLUSH/error access/FD leak, with probing/priming/resources recorded. Expand to import/stage after mechanism benefit; explain absent performance improvement before enlarging scope.
-
-##### M2: metadata packages in the guest kernel
-
-1. Choose eager or bounded paged import. Reuse lazy-index construction experience but define guest format, version, checksums, completeness and capabilities independently.
-2. Import root/necessary inode and directory records, raw Unix names, symlinks, hardlink groups and content descriptors. Separate unloaded, complete absence and errors.
-3. Kernel import checks lengths, offsets, counts, depth, references and cycles. Existing xattr omissions do not establish ACL/security support; initial inputs satisfy an explicit permission profile.
-4. Maintain small C patches on the pinned kernel, reusing VFS/FUSE. Prefer Rust for protocol/host parsing; a complete filesystem rewrite is outside initial scope.
-5. Give import/fetch explicit locking and budgets. Coalesce page misses outside global-view locks; eviction retains objects needed by FDs/I/O.
-6. Measure construction, delivery, parsing, inode/dentry creation, first lookup and steady queries separately. A warm traversal is not accepted package import.
-
-Exit gate: new-guest cold queries are correct, complete indexes prove negative results, misses/old versions are handled, corrupt packages cannot cause kernel out-of-bounds access, and import/memory meet preregistered budgets. Paged packages explicitly identify first queries still requiring VMM.
-
-##### M3: stage-aware mixed views
-
-1. Begin with frozen baseline, exclusive upper/work and VMM-mediated mutations. Exclude external writers, live mutable lower and shared mutable stage.
-2. Grant effective retention with stage metadata. Validate local open followed by unlink/rename/recreation/eviction; first read binds the old object rather than reopening a path.
-3. Review per-object local-open capability/kernel extension. Connection-wide no-open cannot selectively skip qualifying reads; preserve O_WRONLY/O_RDWR, creation, truncation and current VMM/copy-up behavior.
-4. Collect actual pre/post effects on entries, attributes, data, backing, aliases, whiteout/opaque and subtrees. Partial failures still publish actual state.
-5. Implement sequences, fences, reliable transport, ACK, gap recovery and bounded backpressure. Start with a whole-view fence, then use diagnostics to refine scope.
-6. Reuse host owned-view semantics/test lessons through explicit input/result contracts. Keep private cache state private; host FUSE notifications do not establish guest transport.
-7. Accept data caches separately. Retain lower old-open and copied-up new-open semantics, proving shared FUSE page caches do not confuse backing; restrict data capability until proven.
-8. Add executable interleavings: late pages, mutation/local-open races, cross-queue publication, ACK waits, lost updates, repeated release, unknown commit and partial failure.
-
-Exit gate: sequential semantics, concurrent linearization, lifetimes and invalidation coverage pass. Cache faults cannot leave usable stale views. If complexity/fencing cost is excessive, record limits and retain M2 read-only capability.
-
-##### M4: restoration and runtime lifecycle
-
-1. Reuse Execution/supervisor, CPU/device quiescence and filesystem-freeze ownership. Required guest flush/ACK completes while CPUs/device paths remain available.
-2. Save protocol mode, base/stage, policy, references and bindings; separate caches from required references. Native FD numbers are not persistent identities.
-3. Cover Unbound, Bound, Binding, in-flight I/O and undrained updates. Frozen state is explicit, without threads awaiting the frozen guest.
-4. Deleted open stage objects retain restorable backing; unsupported capture explicitly rejects the profile instead of reopening the current name.
-5. Fork gets independent upper/reference owners, sharing only valid immutable revision. Parent/child writes, eviction, release and exit remain isolated.
-6. Accept whole-VM capture/restore separately from seal/export. Virtqueue drain does not flush guest dirty pages; update ACK does not mean durable commit.
-7. Reject unknown required features/incompatible snapshot modes. Upgrades/live switching need separate designs; per-inode fallback cannot bypass connection-wide no-open.
-
-Exit gate: enabled profiles retain existing seal/snapshot/fork contracts, with reviewable cleanup/restoration. Record KVM, HVF, architectures and mount profiles separately.
-
-##### M5: performance acceptance and product integration
-
-Register protocols/budgets before freezing artifacts. After formal performance passes, decide actual experimental-switch integration: disabled by default, capability checks, consistent CLI/Host request/runner spec/restore mode.
-
-Expand only with scoped net benefit, permitted non-target regression and acceptable resources. Retire routes whose benefit is absent or maintenance exceeds gains, preserving conclusions. Update user performance articles only when user-facing conclusions change.
-
-#### 2.9.2 Work packages and integration points
-
-| Work package | Main integration | Deliverable |
-|---|---|---|
-| Guest-kernel cache | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/fw/README.md), FUSE/VFS patches/configuration | Import, local open, page ownership, version checks, kernel budgets |
-| VMM filesystem | [virtio-fs](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs), [VM API](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) | Trusted references, handleless service, binding, queues/updates and capture |
-| Stage/observation | [OverlayCore](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md), [FilesystemService](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | Composition/copy-up, baseline, actual effects, partial failures and seal |
-| Host-cache lessons | [OverlayFs](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md) | Owned-view contracts, invalidation/failure cases within adapter boundaries |
-| Image/import format | [Shared-image design](../../lazy-image-v2.md) | Revision, index, content checks, complete permissions, format/build evidence |
-| Guest userspace | [pvisor-guest](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-guest/README.md) | Necessary initialization/ACK, keeping ordinary stat/open in kernel |
-| Lifecycle/integration | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime), [environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | Admission/freeze/restore/fork/configuration/Host authority |
-| Validation/performance | [specifications](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md), [benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | Candidate cases, fault/interleaving tests, real VM harness, raw evidence/statistics |
-
-#### 2.9.3 Correctness acceptance matrix
+#### 2.9.2 Correctness acceptance matrix
 
 These are candidate cases, not human-approved specifications. Record profile, initial state, interleavings, result, errors and release behavior; distinguish unit and real VM tests.
 
@@ -453,7 +377,7 @@ These are candidate cases, not human-approved specifications. Record profile, in
 
 Controlled interleavings first validate protocol/lifetimes, then real KVM validates syscall/VFS behavior. Host mocks do not accept kernel semantics.
 
-#### 2.9.4 Validation entry points after implementation
+#### 2.9.3 Validation entry points after implementation
 
 Choose commands for actual edits, covering target crates, affected consumer compilation and necessary platform checks:
 
@@ -476,9 +400,9 @@ Firmware tests check build/bundle contracts, not real guest filesystems. Record 
 
 Public API edits require external tests through `api`, existing boundary guards and warnings-denied rustdoc. Keep internals private. Product specifications and related regressions live in `tests/spec/<feature>/`; run `mise run test-spec-fixtures` and affected native Scrut scenarios after changes. Human review follows the [specification rules](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md). AI does not approve/revoke, edit real `REVIEWED.toml`/`.approved/`, or weaken claims/checks/xfail.
 
-#### 2.9.5 Performance protocol
+#### 2.9.4 Performance protocol
 
-##### 2.9.5.1 Registry and reproduction
+##### 2.9.4.1 Registry and reproduction
 
 Formal engineering comparisons belong to [B-FS-ENG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-eng); request diagnostics belong to [B-FS-DIAG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-diag). Recheck the [Registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) and [Filesystem entry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/filesystem/README.md) before implementation/measurement. `filesystem/ab.json` and `diagnostic.json` require concrete single-condition commands; prepare the repeatable harness before measuring.
 
@@ -486,7 +410,7 @@ Existing paired DAX experiments test a separate mechanism. Independent condition
 
 Store inputs, harness, frozen sources, artifacts, logs, samples and validation in the experiment's `.data/`; derived CSV/conclusions belong to engineering reports. Research A/B does not update user tables.
 
-##### 2.9.5.2 Controls and budgets
+##### 2.9.4.2 Controls and budgets
 
 Prefer identical binaries, firmware, inputs and configuration with only the real cache mechanism toggled. Required kernel/artifact differences use one frozen baseline plus the tested change, recording identities and differences.
 
@@ -494,7 +418,7 @@ Fix complete VM-group CPU affinity/quota, guest vCPU/RAM, host memory/swap limit
 
 Preregister target workloads, minimum useful improvement, allowed regressions, import/update cost and memory/FD limits. Count guest metadata/inodes/dentries/pages, host references/FDs, requests/update queues and helper/node costs. Explain actual shared-memory charging without omission or double counting.
 
-##### 2.9.5.3 Workloads and cache conditions
+##### 2.9.4.3 Workloads and cache conditions
 
 | Workload | Question | Required separation |
 |---|---|---|
@@ -509,7 +433,7 @@ Preregister target workloads, minimum useful improvement, allowed regressions, i
 
 Define host and guest cache temperatures separately. New guest does not mean cold host disk; primed data/interpreters affect first access. Cold experiments use isolated reproducible inputs/environments rather than casual drop_caches on a shared machine.
 
-##### 2.9.5.4 Sampling and validity
+##### 2.9.4.4 Sampling and validity
 
 At least 30 formal samples per condition, preregistered seed with randomized balanced pairs, and three recorded warmups per group. Diagnostics, tuning and failed reruns remain separate from the frozen formal batch.
 
@@ -517,7 +441,7 @@ Every run validates output, all data, unchanged host originals, merged upper and
 
 Preflight confirms instruments/workloads before freezing. New issues stop the batch, with repair/refreeze and retained failure evidence; do not append until significance appears.
 
-##### 2.9.5.5 Timing and statistics
+##### 2.9.4.5 Timing and statistics
 
 Report internal tool time and complete Execution time separately. The latter includes per-run metadata preparation/delivery, startup/import, tools, seal, requested checkpoint/export and teardown. Offline image construction is separate; first-use/reuse costs include new import rather than moving it outside timing.
 
@@ -525,7 +449,7 @@ Publish samples, condition medians, same-round paired changes and 95% bootstrap 
 
 Report CPU, IO, peak/steady memory, references/FDs, hits and reclamation. Concurrent throughput/density require separate workloads/budgets, beyond single-VM extrapolation.
 
-##### 2.9.5.6 Independent diagnostics and mechanism evidence
+##### 2.9.4.6 Independent diagnostics and mechanism evidence
 
 Disable performance-affecting profiling/tracing in formal timing; run separate diagnostics. Record final counts, sequences and resources for all PID/component/instances. Explain missing/extra records and failures rather than ignoring thread instances. Inclusive spans cannot sum into exact attribution.
 
@@ -577,21 +501,7 @@ Current x86 firmware enables OverlayFS/tmpfs/virtio-blk but not EROFS/ext4; VMM 
 
 Start with bounded root/necessary pages and retain eager import as a control. Choose using cold start, first lookup, traversal, peak memory and multi-VM density rather than primed query latency alone.
 
-### 3.3 C, Rust and API ownership
-
-| Location | Preferred route | Reason and cost |
-|---|---|---|
-| Guest FUSE/VFS extension | Small C patches | Reuse kernel interfaces/caches; explicitly maintain lifetimes and input bounds |
-| Host protocol/objects and guest-userspace control | Rust | Existing crates/ownership/API model; explicit protocol/object budgets remain necessary |
-| Custom Rust kernel filesystem | Separate research package | Safe filesystem abstractions, no_std tools and pinned-kernel adaptation add initial maintenance cost |
-
-Use Rust for new host object management, data service, stage updates and restoration; guest-userspace control remains in `pvisor-guest`. Prefer small C patches for necessary guest FUSE/VFS extensions, reusing kernel caches.
-
-Firmware pins [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
-
-Cross-crate contracts belong to owner APIs. Use uniform declarations and explicit Unsupported errors without duplicating DTOs or exposing private VMM/Core state. Kernel patches follow Linux licensing and corresponding-source delivery.
-
-### 3.4 Budgets and net benefit
+### 3.3 Budgets and net benefit
 
 Budget metadata pages, guest inodes/dentries/open state, retained objects, host FDs, content pages, in-flight I/O and update queues. Existing node/cache/helper costs count toward the machine budget. Shared metadata/content does not make per-VM VFS/page-cache state free.
 
@@ -606,17 +516,3 @@ Candidate net benefit = backend work removed - added import/maintenance/reclaim/
 ```
 
 Report offline shared-image construction separately from per-Execution import, including first-use and reuse costs. Formal A/B compares total latency, CPU, memory, IO and throughput; diagnostics explain request reductions. Register benefit/tolerance gates before measurement and evaluate confidence intervals with complete correctness.
-
-### 3.5 Research questions and decision gates
-
-| Question | Required evidence |
-|---|---|
-| Eager metadata or demand paging? | Cold start, first lookup, traversal, peak memory and multi-VM density |
-| Which open/close requests disappear on read-only connections? | Complete INIT/LOOKUP/GETATTR/OPEN/FLUSH/RELEASE/FORGET counts and semantics |
-| How to retain unbound stage objects? | Unlink/rename/recreation/eviction interleavings and FD/reference bounds |
-| How to update mixed views precisely? | Alias/subtree coverage, reordered replies, partial failures, linearization/backpressure |
-| Which kernel extensions are needed? | Minimal pinned-kernel patch, build/restore compatibility and maintenance cost |
-| FUSE cache or EROFS? | Controlled engineering A/B with identical inputs, permissions, budgets and cold/warm states |
-| Does product lifecycle retain net benefit? | End-to-end startup/seal/save/restore and resource results |
-
-Each question produces reviewable code, tests and raw evidence through the [Implementation work packages](#implementation-plan). Decide stage extensions and product scope after read-only mechanisms succeed.
