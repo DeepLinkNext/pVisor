@@ -2,6 +2,13 @@ name: macOS checks
 
 on:
   workflow_call:
+    inputs:
+      run_core:
+        type: boolean
+        default: true
+      run_runtime:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -13,6 +20,7 @@ env:
 jobs:
   core:
     name: macOS Core
+    if: inputs.run_core
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -51,6 +59,7 @@ jobs:
 
   runtime:
     name: macOS Runtime
+    if: inputs.run_runtime
     runs-on: macos-latest
     timeout-minutes: 120
     steps:

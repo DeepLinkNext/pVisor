@@ -1,4 +1,6 @@
 name: pVisor Benchmark
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('PR #{0} / base {1}', github.event.pull_request.number, github.event.pull_request.base.sha) || github.ref_name }}
 
 on:
   push:
@@ -20,10 +22,23 @@ jobs:
     name: Repository cleanliness
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      benchmark: ${{ steps.scope.outputs.benchmark }}
+      core: ${{ steps.scope.outputs.core }}
+      runtime: ${{ steps.scope.outputs.runtime }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Select benchmark and macOS checks
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/ci_scope.py
       - name: Check committed whitespace
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -38,6 +53,8 @@ jobs:
 
   build:
     name: Build benchmark / ${{ matrix.cohort }}
+    needs: repository-checks
+    if: needs.repository-checks.outputs.benchmark == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -301,7 +318,7 @@ jobs:
     name: VM ${{ matrix.kind }} regression gate
     needs: build
     # A failed prerequisite must not turn a required job into a skipped success.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -471,7 +488,7 @@ jobs:
     name: Publish benchmark reports
     needs: vm-guest
     if: >-
-      !cancelled() && github.event_name == 'pull_request' &&
+      !cancelled() && needs.vm-guest.result != 'skipped' && github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.actor != 'dependabot[bot]'
     permissions:
@@ -482,7 +499,12 @@ jobs:
 
   macos:
     name: macOS
+    needs: repository-checks
+    if: needs.repository-checks.outputs.core == 'true' || needs.repository-checks.outputs.runtime == 'true'
     uses: ./.github/workflows/macos.yml
+    with:
+      run_core: ${{ needs.repository-checks.outputs.core == 'true' }}
+      run_runtime: ${{ needs.repository-checks.outputs.runtime == 'true' }}
 
   product-tests:
     name: Product tests after benchmarks
@@ -495,17 +517,19 @@ jobs:
   ci:
     name: CI
     needs: [repository-checks, build, vm-guest, compare, product-tests, macos]
-    if: ${{ !cancelled() }}
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require repository checks, benchmarks and product tests
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          for result in ${RESULTS}; do
-            if [[ "$result" != success ]]; then
-              echo "A required CI phase finished with: $result" >&2
-              exit 1
-            fi
-          done
+          jq -e '
+            .["repository-checks"].outputs as $plan |
+            (if $plan.benchmark == "true" then "success" else "skipped" end) as $bench |
+            (if $plan.core == "true" or $plan.runtime == "true" then "success" else "skipped" end) as $mac |
+            ([$plan.benchmark, $plan.core, $plan.runtime] | all(. == "true" or . == "false")) and
+            .["repository-checks"].result == "success" and .["product-tests"].result == "success" and
+            .build.result == $bench and .["vm-guest"].result == $bench and .compare.result == $bench and
+            .macos.result == $mac' <<< "$RESULTS"

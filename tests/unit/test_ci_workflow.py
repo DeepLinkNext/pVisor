@@ -73,7 +73,8 @@ class CiWorkflowTests(unittest.TestCase):
         jobs = pipeline["jobs"]
         self.assertEqual(set(jobs["build"]["strategy"]["matrix"]["cohort"]), {"main", "candidate"})
         self.assertEqual(dependencies(jobs["repository-checks"]), set())
-        self.assertEqual(dependencies(jobs["build"]), set())
+        self.assertEqual(dependencies(jobs["build"]), {"repository-checks"})
+        self.assertIn("outputs.benchmark == 'true'", jobs["build"]["if"])
         self.assertEqual(dependencies(jobs["vm-guest"]), {"build"})
         self.assertEqual(
             set(jobs["vm-guest"]["strategy"]["matrix"]["kind"]), {"guest", "io", "startup"}
@@ -81,7 +82,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertFalse(jobs["vm-guest"]["strategy"]["fail-fast"])
         self.assertLessEqual(jobs["vm-guest"]["timeout-minutes"], 30)
         self.assertEqual(dependencies(jobs["compare"]), {"build", "vm-guest"})
-        self.assertEqual(dependencies(jobs["macos"]), set())
+        self.assertEqual(dependencies(jobs["macos"]), {"repository-checks"})
         self.assertEqual(jobs["macos"]["uses"], "./.github/workflows/macos.yml")
         self.assertIs(jobs["product-tests"]["with"]["external_macos"], True)
         self.assertEqual(dependencies(jobs["product-tests"]), {"vm-guest", "compare"})
@@ -105,7 +106,8 @@ class CiWorkflowTests(unittest.TestCase):
     def test_macos_shares_one_product_build_across_runtime_suites(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/macos.yml").read_text())["jobs"]
         self.assertEqual(set(jobs), {"core", "runtime"})
-        for job in jobs.values():
+        for group, job in jobs.items():
+            self.assertEqual(job["if"], f"inputs.run_{group}")
             self.assertEqual(job["runs-on"], "macos-latest")
             self.assertNotIn("strategy", job)
             self.assertEqual(dependencies(job), set())

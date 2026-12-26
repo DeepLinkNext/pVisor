@@ -208,14 +208,17 @@ def comparison(repo, run, kind):
         "artifacts"
     ]
     if not artifacts:
-        if run["run_attempt"] > 1:
+        if run["run_attempt"] > 1 or run.get("display_title", "").startswith("PR #"):
             jobs = json.loads(
                 gh(
                     f"{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
                 )
             )["jobs"]
-            if not any(j["name"] == f"VM {kind} regression gate" for j in jobs):
-                return None  # Retrying an unrelated job does not supersede the VM result.
+            if not any(
+                j["name"] == f"VM {kind} regression gate" and j.get("conclusion") != "skipped"
+                for j in jobs
+            ):
+                return None  # An unrelated change or retry must not replace the last table.
         return "**No complete comparison for this attempt.** See the benchmark run for details."
     (artifact,) = artifacts
     if artifact["name"] != name or artifact["size_in_bytes"] > MAX_REPORT or artifact["expired"]:

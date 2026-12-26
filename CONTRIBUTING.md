@@ -109,15 +109,27 @@ unchanged. Details: [testing](https://deeplinknext.github.io/pVisor/community/te
   `docs/README.md` conventions (one canonical page per subject).
 
 For pull requests and pushes to `main`, `develop`, and `next`, the
-[benchmark workflow](.github/workflows/pvisor-benchmark.yml) builds the baseline
-and candidate in parallel. Two [macOS jobs](.github/workflows/macos.yml) queue
-immediately: Core runs Rust contracts, Scrut and both Node plugin suites;
+[benchmark workflow](.github/workflows/pvisor-benchmark.yml) selects checks
+before requesting runners. The baseline and candidate builds run in parallel
+with the selected [macOS jobs](.github/workflows/macos.yml). Core runs Rust
+contracts, Scrut and both Node plugin suites;
 Runtime shares one signed product build across VM, CLI, Docker, Compose and
 Gateway tests. The VM benchmark gates run before the process report and the
 remaining product tests, even when a benchmark reports a regression. The final `CI`
 check requires both the performance and correctness phases. The standalone
 [`CI` workflow](.github/workflows/ci.yml) remains callable for releases and
 available for manual correctness-only runs.
+
+On PRs, [CI scope](scripts/ci/ci_scope.py) evaluates the whole change against
+the base, then looks for passing Benchmark, macOS Core and macOS Runtime
+results independently on earlier commits of the same PR and base SHA.
+For example, documentation-only changes need none of these groups, while a
+CLI integration test change needs Runtime, not a fresh performance comparison.
+Product sources (including inline tests), build inputs and unfamiliar paths
+default to full coverage. A failed or incomplete group must run again. The
+job summary links to reused results. A full PR re-run checks previous attempts
+first; prefer **Re-run failed jobs** to leave unrelated Linux and Windows jobs
+untouched too. Pushes and manual `workflow_dispatch` runs use full coverage.
 
 For PRs, [allocation retries](.github/workflows/retry-macos.yml) require a
 cancelled macOS job with no runner or steps and a GitHub hosted-runner
