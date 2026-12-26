@@ -2,13 +2,6 @@
 
 这里部署公开发布的应用镜像，不用 sleep 服务或模拟后端替代应用。
 这是独立、显式运行的本地验收，不加入默认 `mise run examples`。
-历史失败、对照实验及修复后默认路径的验收见 [RESULTS.md](RESULTS.md)。
-WordPress、Gitea、Grafana、Celery/Flower、SeaweedFS 已通过业务与重建持久化验收。
-Nextcloud 已在修复管理卷 symlink ownership 后通过业务及重建验收；
-首次安装使用显式 600 秒预算，原 150 秒超时记录保留。
-MinIO 已通过固定官方源码的本地构建路径；原 Quay 镜像 401 仍单独保留。
-CouchDB/Nginx、RabbitMQ/Nginx 和 Prometheus/Grafana 也已通过业务与重建验收；
-CouchDB 本轮复用先前已拉取的镜像，远端 TLS 拉取失败单独保留，不算作恢复。
 
 ## 场景与来源
 
@@ -93,7 +86,7 @@ CLI 必须能找到匹配的固件（例如 `target/debug/libkrunfw.so.5`）。
 默认共用 `target/compose-acceptance/images` 镜像缓存；已有
 `PVISOR_IMAGE_STORE` 环境变量优先。
 
-例如只运行新增场景：
+例如只运行数据库、消息队列和监控场景：
 
 ```bash
 python3 examples/pvisor/08-compose-apps/deploy.py --binary target/debug/pvisor \
@@ -122,7 +115,7 @@ Nextcloud 安装和 Flower worker 发现默认各有 150 秒就绪预算，Celer
 45 秒，S3 单操作 30 秒；这些是本地验收上限，不是性能承诺。
 可显式传 `--nextcloud-install-timeout 600` 测试较慢的首次初始化：
 报告记录所选预算及实际安装就绪耗时，初始化期间每分钟采集进程状态和文件数量。
-这个选项不改变 rsync/ownership 或业务断言；原 150 秒失败记录仍然保留。
+这个选项不改变 rsync/ownership 或业务断言。
 
 Runner 的二进制 HTTP、方法、JSON/form、cookie 隔离、错误脱敏，
 以及本地 MinIO 构建的摘要拒绝和拉取范围可独立回归：
@@ -160,8 +153,7 @@ Compose 已支持 `tmpfs`。默认失败和对照结果保存在不同运行目�
 
 HTTP 普通请求超时为 10 秒；Gitea 首次创建带初始提交的仓库涉及 Git
 子进程和磁盘写入，单独使用 60 秒上限并在报告记录实际耗时和上限。
-这个上限不是性能 SLA；初次 10 秒超时的探索记录仍保留，不能据此断言
-仓库创建通过或运行时有功能缺陷。
+这个上限不是性能 SLA；请求超时也不能单独证明运行时有功能缺陷。
 
 每次运行在本目录被忽略的 `.work/<唯一运行目录>/` 中建立独立私有容器存储，
 保存脱敏日志和增量 `report.json`。每个场景完成后执行 `down -v`；
@@ -179,3 +171,17 @@ HTTP 普通请求超时为 10 秒；Gitea 首次创建带初始提交的仓库�
 以本次生成的报告为准，不预先假定应用能够启动。通过表示本地 HTTP/API
 工作流及命名卷重建验收通过，不代表上游完整 Compose 配置兼容、
 生产部署、TLS、邮件、SSH、故障自动重启、备份或跨平台已经验证。
+
+在 [2026-11-14 的 Linux x86_64/KVM 验收](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/examples/pvisor/08-compose-apps/RESULTS.md)
+中，十组改编配置分别通过了业务和重建持久化检查，并非一次全量运行的结果。
+WordPress、Gitea 复验使用默认数据库 socket 路径。以下结果有额外条件：
+
+| 场景 | 通过条件 | 不能据此认定 |
+| --- | --- | --- |
+| Nextcloud | 修复管理卷符号链接所有权后，首次安装预算设为 600 秒 | 默认 150 秒预算足够 |
+| MinIO | 从固定版本的官方源码构建 | Quay 镜像可拉取（当时返回 401） |
+| CouchDB | 复用本地缓存镜像 | 远端 TLS 拉取已恢复 |
+
+旧清理判据曾漏掉 Redis 的匿名卷，不能只看 `down -v` 的退出码。
+另一次并行 KVM 回归中，依赖检查与失败收集读到的迁移服务退出码不一致
+（137 与 0）；串行复验通过不能解释该差异。

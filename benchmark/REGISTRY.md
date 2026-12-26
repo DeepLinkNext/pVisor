@@ -169,6 +169,12 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **TurboOCI 对照协议：** [具体协议](../benchmark/startup/TURBO_OCI.md)回答“相同 OCI 来源与应用下，TurboOCI 和 pVisor 的按需路径分别缩短多少客户端等待，准备和传输成本是多少”。四组为相同 containerd/runc 的 eager OCI 与 TurboOCI，以及相同 pVisor VM 的 eager OCI 与文件索引 lazy；内部比较加载路径，跨运行时仅比较完整产品路径。原四项公开表缺少镜像身份和负载脚本，不称精确复现；先固定 shell 与 NumPy 同类负载。独立服务、namespace 和缓存，禁止调用上游全局清理脚本；Range 206 与 200 的实际字节、元数据与内容分别计数。先预检，再按轮随机交替冷客户端及紧随其后的热客户端，3 次预热、30 个正式样本，正确性与证据门禁同上。独立 OverlayBD/TCMU 后端已部署并通过 TurboOCI shell 功能验证，操作见[部署记录](../benchmark/startup/OVERLAYBD_LAB.md)；正式四组采样/审计尚未接通，不产生或发布新性能结果。
 - **历史入口：** `lazy_startup.py`。
 
+- **历史同执行器对照：** `stage-lazy-20261017-a` 在同一 Host staged 执行器上读取四个文件，
+  不测 VM 应用启动。该批次的[来源及两份 CSV 摘要](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/lazy-stage.provenance.json)
+  与[原表](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/data/lazy)
+  仅供历史核验。当前页面采用独立的 V2 对原生 Docker 批次；同执行器实验仍可按
+  [stage 对照协议](startup/README.md#stage-lazy)运行。
+
 - **当前压缩存储全路径复测：** `benchmark/storage/lazy_benefits.py` 复用原生 Docker 库存／运行时适配器，分别以独立 `storage`、`runtime`、`remote` 批次回答本地磁盘、预准备实例成本和按需供给收益。四种固定 amd64 镜像单独及组合库存各三次；运行时三次预热、三十轮随机配对和五组内存协议不变。远程批次以同 digest Ubuntu shell、Python 标准库校验和完整文件遍历／mmap 校验三种工作集独立统计，三次预热、三十轮随机配对，每臂冷客户端后紧接热客户端。Docker 从新的私有 rootless daemon 空库存经只读本机 OCI registry 拉取；pVisor 从预先发布的同镜像 cache 服务经计数代理取数，每对使用空客户端目录，热复用内容但创建新 VM；不清全局页缓存。应用 CPU 0,1、服务 2,3，2 CPU／512 MiB 容器限额与 2 vCPU／512 MiB guest RAM，明确不同边界与辅助进程预算，不声称等整机内存。时钟包括 pull+run 或实际 lazy spawn 到正确 Ready／正常退出，排除服务准备和私有 daemon 启动；服务发布从已验证的压缩 OCI blobs 出发，registry manifest 解析仍需访问上游，单列准备耗时和完整服务库存，不与 loopback Docker 导入作速度比。逐次核对 digest、内容／版本、私有文件、VM Bundle、冷非零／热零内容响应、完整响应计数与资源清理；代理保留原始帧并校验 body digest，统计应用响应而非 WAN wire bytes。任何错误使批次无效，不删慢样本，N30 不报告 P99；分布分离报告簇比例和中位数。整文件扫描不能外推随机写入或 DAX，mmap 指 guest page cache。此用户决策批次不与旧格式、旧 OverlayBD 或 OpenSandbox 工程批次拼接；本地结果可改变用户页的容量／启动判断。
 - **当前批次分布规则：** 排序时钟的相邻间隔超过 `max(5 ms, 0.1 × 该条件中位数)`，且切分后每组至少 3 个样本时，按该间隔分组，报告各组比例与中位数并展示全部点，不用一个 P50 概括分离分布。区间为 5,000 次固定 seed 的配对 bootstrap；所有正确慢样本保留。HTTPS registry 仅绑定该 Docker 私有网络 namespace 的 loopback，专属 daemon 仅放行该 endpoint 的自签名证书，宿主服务及全局 TLS 信任不变；pVisor cache 为 token 鉴权的 loopback TCP，两路径传输不同，TLS／框架开销包含在各自完整计时，不解释为纯格式性能。
 - **本地文件访问补充：** `storage/local_reads.py` 独立批次比较已完整准备的 Python 3.12 镜像，双方新实例、私有写入，原生 Docker 与默认 V2 Docker-style 本地压缩池，不经远程服务。使用同一完整产品四核／4 GiB／零 swap 资源组、2 CPU／512 MiB 实例配置，客户端／辅助进程亲和性 0–3，单线程应用 Docker host CPU 0,1 与 guest CPU 0,1；仍不称等价隔离或纯格式 A/B。三次预热、三十轮随机配对，分别测标准库加载 Ready，以及完整 Python 库树只读 mmap 两遍：每遍校验文件数、字节与 OCI 派生 SHA-256 聚合值，应用进程内单调时钟只测遍历／mmap／hash阶段，分别报告首次页访问与同 VM 重复页访问。前者仍保留宿主编码页缓存，不是冷磁盘；第二遍是页缓存复用，不能当成解码吞吐。Ready 与阶段时间分开、不相加，所有输出／组限制／实例清理必须通过，使用上述分布和配对区间规则。本地与远程批次独立，不相减来估算网络贡献。
@@ -267,7 +273,11 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/rust-kernel-filesystem.md)。共享 rootfs VM API 结果不填充九运行时用户表。
 - **Rust native 写路径：** [配对实验](evidence/rust-kernel-write-path.md)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。
 - **固定输入的供给成本：** 在 Rust native KVM 中，[对照逐文件只读共享与打包后一次导入 guest tmpfs](filesystem/read-input.md)。分别测少量单次读取与重复整树扫描；报告宿主打包、guest 导入和完整使用成本，逐字节验证。限定固定普通文件，不比较 live 工作区或整棵 rootfs。[工程对照结果](evidence/native-fs-boundaries.md)。
-- **Rust native 引入报告：** [架构决定与初步性能数据](evidence/rust-native-kernel-intro.zh.md)，含端到端任务和路径查询对照。
+- **Rust native 与默认 Linux 内核：** 相同 VMM 下的[三轮任务对照](evidence/rust-kernel-write-path.md#rebase-verification-on-main-908aa71c)
+  中，Rust native 的仓库巡检和解包发布用时较短，Linux 的增量编译用时较短。
+  另一次 7 组路径查询配对中，已有和不存在文件的逐项查询耗时中位降幅分别为
+  15.5% 和 24.8%，整目录枚举接近。该小样本只作诊断，不能外推为整项任务收益。
+  批次：`benchmark/filesystem/.data/native-intro-metadata/`。
 - **JSON 入口状态：** 可执行 [filesystem/dax_ab.json](filesystem/dax_ab.json)；未准备 [filesystem/ab.json](filesystem/ab.json)（拒绝测量）。
 
 - **文档：** `docs/src/*/lab-notes/filesystem-performance-analysis.md`、
@@ -1214,7 +1224,11 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **[Rust native 短阻塞诊断](evidence/native-short-io.md)：** 固定 Linux x86_64/KVM 单 vCPU，均启用 wall-clock deadline，交替比较 idle 重编程优化前后与按需 worker／抢占 deadline。检查 `timerfd`、管道往返和间隔 1 ms 的热读；分别记录 guest 延迟与整个 runner CPU 时间，不以中断数代替 APIC 写次数，不改默认门禁。
 - **[Rust native CPU-time deadline 诊断](evidence/native-cpu-runtime.md)：** 同一单 vCPU 制品交替开关 CPU 执行区间记账，检验忙时中断数、CPU-time timer 在宿主争用下的到期行为，以及 `getpid` 和管道往返成本。优化采样时在同一随机区组中交替两版制品和两种记账模式，保留关闭记账的对照。另跑原有默认路径门禁，不以实验路径的正确性或中断数代替性能结论。
 - **单 vCPU tickless 临时工程豁免。** 默认路径门禁的 16 对复核中，`getpid` 慢 26.52%，本核管道往返慢 16.29%。允许在这两项仍为 FAIL 时继续修复计账、空闲交接并定位固定开销。两项与同制品 periodic 配对的中位回退均降至 15% 以内，且原门禁复核通过后撤销豁免。数据及对照见[工程记录](evidence/native-cpu-runtime.md)。
-- **[#219 红项复测](evidence/native-guest-regression-retest.md)：** 原 CI 制品和本地当前制品分别做热读配对，固定 virtio-fs 队列交接为 `auto` 或 `off`；此前本地红项另做配对和同制品顺序 A/A。区分版本差异、传输路径敏感性和测量漂移，不改门禁判据。
+- **热读回退排查：** [#219 原 CI](https://github.com/DeepLinkNext/pVisor/actions/runs/46090489008)
+  的 Rust native 顺序热读回退在原机配对中复现，换机复测的幅度不同。热读包含共享根的
+  元数据往返，不是磁盘吞吐。先在同一宿主固定 CPU 和制品，用相同制品做 A/A 排查漂移，
+  再分别固定 virtio-fs 队列交接为 `auto`、`off` 做版本配对，核对实际协商与完成路径。
+  异机复测不能覆盖原判定或改变 15% 门槛。原始批次：`benchmark/vm/.data/regression-retest.1XOvf0/`。
 - **tmpfs 对照：** [匿名页、文件空洞和并发读](evidence/native-guest-tmpfs.md) 用上一轮制品与 PR #209 为独立基线，区分共享文件同步成本和 guest 内存文件的访问成本。
 - **Linux 固件：** [virtio-fs 往返与目录发布](evidence/linux-fw-file-io.md) 记录同固件 tmpfs 配对、传输层消融、完整门禁和新目录的分阶段发布边界。
 - **受限提交：** [定长批量提交](vm/packed-tree.md) 对照逐文件导出与 guest 退出后宿主一次导入；相同的新目录内容，区分生产结束、可见与同步确认，不改变普通共享写语义。

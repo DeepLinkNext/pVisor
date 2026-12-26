@@ -34,6 +34,13 @@ Docker Hub 短名和完整名共用一个 canonical catalog 身份，pull/build 
 
 ## 选择后端
 
+多台机器使用同一发布镜像、每个任务只读取少量内容时，可用 `pvisor image pull --from`
+按需导入。镜像很小或任务反复全量扫描时，可考虑用 `pvisor pull` 直接拉到本地池。
+按需读取把内容传输、校验和解压推迟到首次访问，完整校验仍需读取所有对象。
+发布时要为下载的压缩层、解包目录与镜像池同时存在预留临时磁盘空间。
+固定 revision 可以校验内容完整性，但不能证明发布者身份。
+实测负载与缓存条件见[惰性镜像基准测试](../benchmarks/lazy-image-startup.md)。
+
 文件系统、S3、Google Cloud Storage 和缓存服务写入 [Image Pack V1](../design/experimental/image-pack/index.md)。新池默认 blob 目标为 32 MiB；需要 64 MiB 时，在写入端设置 `PVISOR_IMAGE_BLOB_TARGET_MIB=64` 初始化独立池。已初始化的池保留原策略。
 
 设置 `PVISOR_CACHE_LOCATION` 时，URL 的 scheme 决定后端，不需要设置 `PVISOR_CACHE_BACKEND`。直接存储后端不需要启动 `pvisor daemon serve --cache`。未设置仓库 URL 时，使用原有的缓存服务发现规则。

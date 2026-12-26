@@ -84,8 +84,16 @@ mise run test -- pvisor-benchmarks -- \
 ```
 
 Fixtures do not establish real KVM, FUSE, Docker, stock-kernel or lab capability.
-Diagnostic protocols remain in [TURBO_OCI.md](TURBO_OCI.md) and
-[STARTUP_EXPERIMENTS.md](STARTUP_EXPERIMENTS.md); they do not fill unprepared entries.
+The [TurboOCI protocol](TURBO_OCI.md) does not qualify unprepared entries.
+
+The [historical KVM experiments](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark/startup/STARTUP_EXPERIMENTS.md)
+based on `705ba52d` found no end-to-end startup gain from removing an
+intermediate kernel copy. Neither changing SHA-256 optimization nor passing
+a sealed file descriptor established a net benefit. Keep full content checks;
+phase timings are not Ready times. The single-use warm-init prototype moved
+roughly one boot before the request, not application imports or input checks.
+It did not eliminate CPU or standby memory costs, measure pool misses or
+justify reusing a VM after it ran user code. Measure the daemon pool separately.
 
 ## Linux and Rust firmware stage diagnostic (KVM)
 

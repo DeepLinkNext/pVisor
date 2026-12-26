@@ -11,7 +11,7 @@
 表示已有实现，不表示当前机器具备 KVM、macOS、固件、镜像、委派 cgroup 等实验前提。
 JSON 仅为非执行的定位信息，Markdown 仅说明设计；不再通过 Markdown/JSON 运行 Python
 行命令。历史退役脚本不因仍存在于 checkout 而成为活动入口。
-逐入口实现、smoke 与未验证环境清单见 [MIGRATION.md](MIGRATION.md)。
+用 `mise run benchmark -- --list` 核对入口，再按各实验族手册准备环境。
 
 | 实验族 | 原活动键数 | Rust 实现与复现手册 |
 | --- | ---: | --- |
@@ -78,7 +78,8 @@ mise run benchmark-compare -- benchmark/process/.data/criterion \
   --candidate new --output benchmark/process/.data/comparison
 ```
 
-CI 并行构建两份产品，在同一测量机使用候选 harness 顺序执行基线和候选。
+CI 并行准备基线和候选产品。PR 可复用同一基线提交在 `main` 上通过验证的构建；
+不可用时重新构建。两版仍在同一测量机上用候选 harness 顺序执行。
 Criterion 保存原始统计与基线比较；Rust 的 `benchmark-compare` 只读取 Criterion
 `median.point_estimate` 执行现有 15% 门禁，不另写采样器或统计器。这是工程回归门禁，
 不是随机交替 A/B 的用户加速结论。构建 SHA/归档摘要、原始操作和独立诊断继续保留。
@@ -123,3 +124,9 @@ mise exec -- cargo check --locked --manifest-path benchmark/criterion/Cargo.toml
 不是产品性能结果。默认测试不运行昂贵 VM/镜像/内存 campaign。编译、fixture smoke、
 真实后端单次验证与正式实验必须分别报告，尤其不能将 Linux 单元测试算作 macOS 或
 KVM/stock-kernel/Docker 环境验证。
+
+迁移到 Criterion 时，实机验证覆盖进程四种条件、原生 Ready/Exit、文件元数据与读取、
+七种回放适配器的 `--prepare-only`。同一制品的两次进程测量通过了重复性门禁，
+不代表新旧计时器结果可合并，也不证明产品提速。镜像、内存、网络、DAX 和多后端
+对照仍需各自的环境与验收记录。迁移当时的逐项状态和本地复测数据见
+[迁移快照](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark)。

@@ -108,3 +108,23 @@ Offline tests are not KVM, DAX, cgroup, Docker or mount acceptance.
 Experiment designs and recorded results remain in [WORKLOADS.md](WORKLOADS.md),
 [CURVES.md](CURVES.md) and the relevant engineering reports. They are not
 alternative measurement entry points.
+
+### Interpreting historical cache experiments
+
+The [B-FS-ENG](../REGISTRY.md#b-fs-eng) experiments measured separate mechanisms.
+Do not add their effects or substitute them for the nine-runtime comparison.
+
+- In the 30-pair KVM tests based on `1a4a8dfb`, name snapshots reduced time to
+  enumerate 8,192 entries. Prepared copy-up improved completion of concurrent
+  metadata work, not `OPEN` alone. The timed-out copy-up batch was invalid:
+  validate both trees from the host after VM exit and clean up owned fixtures
+  between runs. The fixed V2 directory index reduced lookups; object-level
+  read barriers had correctness tests but no performance result in that series.
+- In the separate `vm-cache-verify-20261012` study, rootfs data caching helped
+  offline Cargo and npm but did not establish a seven-tool speedup (30 pairs,
+  −4.84%, 95% interval −9.28% to +0.65%). Read-only `no-open` results do not
+  justify caching mutable lowers or extending metadata lifetimes across copy-up.
+  Check invalidation, open handles and snapshot/restore separately.
+
+See the [original batches and evidence references](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark/filesystem)
+and the [independent follow-up experiments](FOLLOWUP_OPTIMIZATION_REPORT.md).
