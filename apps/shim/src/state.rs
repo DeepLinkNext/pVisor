@@ -158,33 +158,30 @@ impl TaskEntry {
         true
     }
 
-    /// Record an exec exit by id (VM execs report guest pids that must not
-    /// be matched against host pids).
+    /// VM execs report exits through their guest control connection.
     #[cfg(feature = "vm")]
-    pub(crate) fn record_exec_exit(
-        &mut self,
-        exec_id: &str,
-        status: u32,
-        exited_at: SystemTime,
-    ) -> bool {
+    pub(crate) fn record_guest_exit(&mut self, exec_id: &str, exit: ExitInfo) -> bool {
         self.execs
             .get_mut(exec_id)
-            .is_some_and(|exec| exec.mark_exited(status, exited_at))
+            .is_some_and(|exec| exec.mark_exited(exit.status, exit.exited_at))
     }
 
-    /// Record an exit for whichever process (init or exec) owns `pid`.
-    /// Returns what got transitioned, if anything.
-    pub(crate) fn record_exit_by_pid(
+    /// Attribute a host waitpid result to its init, runner or exec.
+    pub(crate) fn record_host_exit(
         &mut self,
         pid: u32,
-        status: u32,
-        exited_at: SystemTime,
+        exit: ExitInfo,
+        vm: bool,
     ) -> Option<ExitTarget> {
-        if self.pid == Some(pid) && self.mark_exited(status, exited_at) {
+        if self.pid == Some(pid) && self.mark_exited(exit.status, exit.exited_at) {
             return Some(ExitTarget::Init);
         }
+        // VM init is the host runner; its execs belong to the guest PID namespace.
+        if vm {
+            return None;
+        }
         for (exec_id, exec) in self.execs.iter_mut() {
-            if exec.pid == Some(pid) && exec.mark_exited(status, exited_at) {
+            if exec.pid == Some(pid) && exec.mark_exited(exit.status, exit.exited_at) {
                 return Some(ExitTarget::Exec(exec_id.clone()));
             }
         }
@@ -282,16 +279,65 @@ mod tests {
         let mut task = task_with_execs();
         task.execs.get_mut("e1").expect("exec").mark_started(11);
         let at = SystemTime::now();
+        let exit = ExitInfo {
+            status: 5,
+            exited_at: at,
+        };
 
         assert_eq!(
-            task.record_exit_by_pid(11, 5, at),
+            task.record_host_exit(11, exit, false),
             Some(ExitTarget::Exec("e1".to_string()))
         );
         // Repeated notification for the same pid is a no-op.
-        assert_eq!(task.record_exit_by_pid(11, 5, at), None);
-        assert_eq!(task.record_exit_by_pid(10, 0, at), Some(ExitTarget::Init));
+        assert_eq!(task.record_host_exit(11, exit, false), None);
+        assert_eq!(
+            task.record_host_exit(
+                10,
+                ExitInfo {
+                    status: 0,
+                    exited_at: at
+                },
+                false
+            ),
+            Some(ExitTarget::Init)
+        );
         // Unknown pids are ignored.
-        assert_eq!(task.record_exit_by_pid(404, 0, at), None);
+        assert_eq!(task.record_host_exit(404, exit, false), None);
+    }
+
+    #[cfg(feature = "vm")]
+    #[test]
+    fn host_exit_never_completes_a_same_numbered_guest_exec() {
+        for vm_first in [true, false] {
+            let mut guest = task_with_execs();
+            guest.execs.get_mut("e1").unwrap().mark_started(11);
+            let mut host = entry();
+            host.mark_started(11);
+            let exit = ExitInfo {
+                status: 3,
+                exited_at: SystemTime::now(),
+            };
+            let mut tasks = [(&mut guest, true), (&mut host, false)];
+            if !vm_first {
+                tasks.reverse();
+            }
+            assert_eq!(
+                tasks
+                    .into_iter()
+                    .find_map(|(task, vm)| task.record_host_exit(11, exit, vm)),
+                Some(ExitTarget::Init)
+            );
+            assert_eq!(host.exit, Some(exit));
+            assert_eq!(guest.execs["e1"].status, TaskStatus::Running);
+            assert_eq!(guest.record_host_exit(11, exit, true), None);
+            assert!(guest.record_guest_exit("e1", ExitInfo { status: 7, ..exit }));
+            assert!(!guest.record_guest_exit("e1", ExitInfo { status: 8, ..exit }));
+            assert_eq!(guest.execs["e1"].exit.unwrap().status, 7);
+            assert_eq!(
+                guest.record_host_exit(10, exit, true),
+                Some(ExitTarget::Init)
+            );
+        }
     }
 
     #[test]
@@ -303,7 +349,14 @@ mod tests {
         task.execs.get_mut("e1").expect("exec").pid = Some(init_pid);
         let at = SystemTime::now();
         assert_eq!(
-            task.record_exit_by_pid(init_pid, 2, at),
+            task.record_host_exit(
+                init_pid,
+                ExitInfo {
+                    status: 2,
+                    exited_at: at
+                },
+                false
+            ),
             Some(ExitTarget::Init)
         );
     }
