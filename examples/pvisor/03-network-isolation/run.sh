@@ -7,7 +7,8 @@ pvisor_example_init "$example_dir" network-isolation
 command -v curl >/dev/null
 
 server_port="$(pvisor_free_ports 1)"
-server_url="http://127.0.0.1:$server_port"
+target="127.0.0.1:$server_port"
+server_url="http://$target"
 
 pvisor_example_reset
 mkdir -p "$work_dir/server"
@@ -21,7 +22,7 @@ pvisor_wait_http "$server_url"
 
 echo '1. Allowlist permits the declared destination'
 set +e
-"$pvisor_bin" spawn --overlaynet-allow "127.0.0.1:$server_port" -- \
+"$pvisor_bin" spawn --overlaynet-allow "$target" -- \
   bash -ceu '
     exec curl --fail --silent --show-error \
       --proxy "$HTTP_PROXY" --noproxy "" "$1"
@@ -35,9 +36,9 @@ cat "$work_dir/allowed.stdout"
 cat "$work_dir/allowed.stderr"
 
 echo
-echo '2. Deny-all rejects traffic that uses the injected proxy'
+echo '2. A target deny rule rejects traffic that uses the injected proxy'
 set +e
-"$pvisor_bin" spawn --overlaynet-deny-all -- \
+"$pvisor_bin" spawn --overlaynet-deny "$target" -- \
   bash -ceu '
     exec curl --fail-with-body --silent --show-error \
       --proxy "$HTTP_PROXY" --noproxy "" "$1"
@@ -53,7 +54,7 @@ cat "$work_dir/denied.stderr"
 echo
 echo '3. A direct socket can bypass the cooperative proxy'
 set +e
-"$pvisor_bin" spawn --overlaynet-deny-all -- \
+"$pvisor_bin" spawn --overlaynet-deny "$target" -- \
   bash -ceu '
     exec curl --fail --silent --show-error --noproxy "*" "$1"
   ' bash "$server_url" \
@@ -66,4 +67,4 @@ cat "$work_dir/direct.stdout"
 cat "$work_dir/direct.stderr"
 
 echo
-echo 'Conclusion: OverlayNet controls cooperative proxy traffic; it is not a network sandbox.'
+echo 'Conclusion: Selective host proxy rules do not isolate direct sockets.'

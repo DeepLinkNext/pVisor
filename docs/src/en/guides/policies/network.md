@@ -199,4 +199,4 @@ These counters describe traffic handled by the current OverlayNet driver. They c
 | A container cannot reach the proxy | Use `--container-network host` |
 | VM `proxy` mode is rejected | Use `auto` to select smoltcp, or `off` to take the guest offline |
 
-Run [`examples/pvisor/03-network-isolation`](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/03-network-isolation) to reproduce allowlist, deny-all, and direct-socket bypass offline.
+Run [`examples/pvisor/03-network-isolation`](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/03-network-isolation) to compare selective allow and deny rules with a direct connection to the same local server. This tests the cooperative proxy, not `--overlaynet-deny-all`.

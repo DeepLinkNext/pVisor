@@ -429,8 +429,8 @@ bash "$example_dir/run.sh"
 
 test "$(cat "$work_dir/allowed.status")" = 0
 test "$(tr -d '\r\n' <"$work_dir/allowed.stdout")" = allowed
-test "$(cat "$work_dir/denied.status")" != 0
-grep -q '(no-network)' "$work_dir/denied.stdout" "$work_dir/denied.stderr"
+test "$(cat "$work_dir/denied.status")" = 22
+grep -Fq 'denied (explicit-deny)' "$work_dir/denied.stdout"
 test "$(cat "$work_dir/direct.status")" = 0
 test "$(tr -d '\r\n' <"$work_dir/direct.stdout")" = allowed
 

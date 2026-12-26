@@ -1,6 +1,6 @@
 # 1.3 pVisor 网络边界
 
-**问题：pVisor 当前控制的是哪些网络流量？可复现结论：OverlayNet 控制 cooperative proxy 流量，不是 network sandbox；direct socket 可绕过代理。**
+**问题：Host 上的选择性网络规则控制哪些流量？可复现结论：代理会拒绝指定目标，直连同一目标仍然成功。**
 
 ```bash
 ./run.sh
@@ -10,8 +10,8 @@ mise run examples -- 03-network-isolation  # 从仓库根执行并验证
 脚本启动一个本地 HTTP server，然后平铺执行三个场景：
 
 1. `--overlaynet-allow` 允许经过代理访问声明的目标；
-2. `--overlaynet-deny-all` 拒绝经过代理的请求；
-3. `curl --noproxy "*"` 直接连接同一目标，证明 direct socket 可以绕过代理。
+2. `--overlaynet-deny` 拒绝经过代理访问同一目标的请求；
+3. 保持同一拒绝规则，用 `curl --noproxy "*"` 直接连接该目标，证明直连不经过代理。
 
 核心命令就是普通的 pVisor CLI：
 
@@ -19,7 +19,7 @@ mise run examples -- 03-network-isolation  # 从仓库根执行并验证
 pvisor spawn --overlaynet-allow 127.0.0.1:<ephemeral-port> -- \
   agent-command
 
-pvisor spawn --overlaynet-deny-all -- \
+pvisor spawn --overlaynet-deny 127.0.0.1:<ephemeral-port> -- \
   agent-command
 ```
 
@@ -33,20 +33,20 @@ Bundle 则独立保存在 `PVISOR_RUN_HOME` 下。
 预期结论：
 
 ```text
-Conclusion: OverlayNet controls cooperative proxy traffic; it is not a network sandbox.
+Conclusion: Selective host proxy rules do not isolate direct sockets.
 ```
 
 ## 安全边界
 
-当前 OverlayNet 是显式 HTTP/HTTPS proxy，不是透明 network namespace：
+本例使用显式 HTTP/HTTPS proxy 的选择性规则，不创建独立网络命名空间：
 
 - 遵守 `HTTP_PROXY` / `HTTPS_PROXY` 的客户端会经过策略；
 - 删除代理设置、配置 `NO_PROXY` 或直接创建 socket 可以绕过；
 - DNS/UDP 不在当前驱动覆盖范围内；
 - Run Bundle 的 `network_non_bypassable` 因此为 `false`。
 
-需要不可绕过的网络隔离时，应使用 container/KVM 网络边界，而不是把 cooperative proxy
-的 allowlist 或 deny-all 当作安全沙箱。
+`--overlaynet-deny-all` 是另一种策略。在 Linux Host 上，它会创建独立网络命名空间，
+直连也无法访问宿主机的回环服务，因此不能用它演示选择性代理规则。
 
 ## Links
 
