@@ -54,6 +54,7 @@ pub(crate) struct ProcessOutput {
 struct StreamCapture {
     tail: Vec<u8>,
     total: u64,
+    reached_eof: bool,
     log_error: Option<io::Error>,
 }
 
@@ -267,14 +268,11 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
         ));
     }
 
+    let limited = output_limited.load(std::sync::atomic::Ordering::Acquire);
     Ok(ProcessOutput {
         status,
-        stdout_truncated: output_limited.load(std::sync::atomic::Ordering::Acquire)
-            || stdout_still_pending
-            || stdout.total > stdout.tail.len() as u64,
-        stderr_truncated: output_limited.load(std::sync::atomic::Ordering::Acquire)
-            || stderr_still_pending
-            || stderr.total > stderr.tail.len() as u64,
+        stdout_truncated: limited || !stdout.reached_eof || stdout.total > stdout.tail.len() as u64,
+        stderr_truncated: limited || !stderr.reached_eof || stderr.total > stderr.tail.len() as u64,
         stdout_tail: stdout.tail,
         stderr_tail: stderr.tail,
         timed_out,
@@ -303,6 +301,7 @@ fn redirected_stdout_tail(
     Ok(StreamCapture {
         tail,
         total,
+        reached_eof: true,
         log_error: None,
     })
 }
@@ -413,17 +412,31 @@ where
         let mut log_error = None;
         let mut chunk = [0_u8; 16 * 1024];
         let mut progress_line = Vec::new();
-        loop {
-            if stop.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
+        let reached_eof = loop {
+            // A probe reader may first run after cleanup starts. Drain ready bytes
+            // up to the quota plus one byte to detect overflow, without waiting.
+            let stopping = stop.load(std::sync::atomic::Ordering::Acquire);
+            let read_len = if stopping {
+                let Some((limit, _)) = &budget else {
+                    break false;
+                };
+                let Some(remaining) = limit.checked_sub(total) else {
+                    break false;
+                };
+                remaining.saturating_add(1).min(chunk.len() as u64) as usize
+            } else {
+                chunk.len()
+            };
             let mut pollfd = libc::pollfd {
                 fd: reader.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pollfd, 1, 25) };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, if stopping { 0 } else { 25 }) };
             if ready == 0 {
+                if stopping {
+                    break false;
+                }
                 continue;
             }
             if ready < 0 {
@@ -433,9 +446,9 @@ where
                 }
                 return Err(error);
             }
-            let count = reader.read(&mut chunk)?;
+            let count = reader.read(&mut chunk[..read_len])?;
             if count == 0 {
-                break;
+                break true;
             }
             total = total.saturating_add(count as u64);
             if let Some(counter) = &step_counter {
@@ -472,10 +485,11 @@ where
                 }
             }
             retain_tail(&mut tail, &chunk[..count], retained_bytes);
-        }
+        };
         Ok(StreamCapture {
             tail,
             total,
+            reached_eof,
             log_error,
         })
     })
@@ -667,6 +681,7 @@ mod tests {
         StreamCapture {
             tail: bytes.to_vec(),
             total: bytes.len() as u64,
+            reached_eof: true,
             log_error: None,
         }
     }
@@ -912,6 +927,53 @@ mod tests {
         let output = run_process(spec).unwrap();
         assert_eq!(output.stdout_tail, b"fgh");
         assert!(output.stdout_truncated);
+    }
+
+    #[rstest::rstest]
+    #[case::empty_stderr(b"", false, true, false)]
+    #[case::exact_limit(b"0.149.0\n", false, true, false)]
+    #[case::open_writer(b"0.149.0\n", true, false, false)]
+    #[case::overflow(b"0.149.0\nextra", false, false, true)]
+    fn late_probe_reader_drains_only_ready_bytes(
+        #[case] bytes: &[u8],
+        #[case] hold_open: bool,
+        #[case] eof: bool,
+        #[case] overflow: bool,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (read, mut writer) = io::pipe().unwrap();
+        writer.write_all(bytes).unwrap();
+        if !hold_open {
+            drop(writer);
+        }
+        let limited = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(tempfile::tempfile().unwrap()));
+        let reader = spawn_reader(
+            read,
+            Arc::new(AtomicBool::new(true)),
+            Some((8, Arc::clone(&limited))),
+            Arc::clone(&log),
+            8,
+            None,
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reader.is_finished());
+        let capture = reader.join().unwrap().unwrap();
+        assert_eq!(capture.reached_eof, eof);
+        assert_eq!(capture.total, bytes.len().min(9) as u64);
+        assert_eq!(limited.load(Ordering::Acquire), overflow);
+        assert_eq!(
+            log.lock().unwrap().metadata().unwrap().len(),
+            bytes.len().min(8) as u64
+        );
+        if !overflow {
+            assert_eq!(capture.tail, bytes);
+        }
     }
 
     #[test]

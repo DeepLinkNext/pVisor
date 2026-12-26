@@ -281,6 +281,37 @@ submitted, publication returns `ENOENT` before consuming the spare replica.
 Retry after restoring the upper can still apply just the missing suffix.
 The atomic exchange remains authoritative if the upper disappears during replay.
 
+### Guest checkpoint handoff (experimental)
+
+Set `PVISOR_WAL_HANDOFF=1` on the host before a fresh independent Linux
+x86_64 RNGK boot. Rebuild both the native kernel bundle and the host. Fork
+roots keep their existing history. Guests without the handoff extension ignore the opt-in flag.
+Use a private scratch directory on a disk filesystem with hard links and
+hole punching. Disable the variable on the next launch to revert.
+
+After the publication barrier the guest offers complete live 64 KiB blocks
+outside the mapped prefix. The host validates the cursor, waits for the spare
+and advances its private recovery replica. Each live slice must match the
+checkpoint byte for byte. A session-private hard link pins each referenced
+inode. Copy-on-write detaches later edits before changing content or metadata.
+The guest only supplies namespace object IDs and byte ranges. An invalid,
+stale or mismatched batch leaves the WAL in place. A missing object,
+truncated checkpoint range or byte mismatch returns ESTALE before punching.
+The matching guest can retry each block once, with the same barrier and
+full validation. Unconfirmed reads retain the original offset. Transport
+timeouts do not trigger this retry. The index admits at most
+1,048,576 live slices per VM and opens checkpoint files on demand.
+
+The host installs the whole batch under the read lock's exclusive side before
+punching the WAL. Queued legacy reads and lost acknowledgements resolve through
+the same index. An interrupted punch keeps the replacement bindings. Frame
+headers and unused gaps in a transferred block are no longer replayable.
+Ordinary dead-block hints retire the bindings and the last reference releases
+the private link. This is session-local and can increase metadata, file cache,
+copy-up traffic and sync latency. With `PVISOR_EXPERIMENTAL_MEMORY_METRICS=1`
+the host reports transferred bytes and the first tagged read. These counters
+do not measure net memory savings.
+
 ## 设备支持范围
 
 产品构建选择默认 `init-blob` 和可选 `net`，使用 KVM/HVF/WHP、

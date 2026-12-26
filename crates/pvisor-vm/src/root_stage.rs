@@ -21,6 +21,7 @@ use std::{
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
 
 pub(crate) use model::WAL_RELEASE;
+pub(crate) use model::handoff::{INSTALL as WAL_HANDOFF, READ as WAL_CHECKPOINT_READ};
 pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -114,6 +115,7 @@ struct ReplicaTemplate {
 }
 
 pub(crate) struct RootStage {
+    handoff: Option<batch::handoff::Index>,
     tree_sync: bool,
     image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
@@ -136,7 +138,11 @@ impl RootStage {
         mask: Option<String>,
         fork_root: Option<PathBuf>,
     ) -> Self {
+        let handoff = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && fork_root.is_none()
+            && std::env::var_os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1");
         Self {
+            handoff: handoff.then(batch::handoff::Index::default),
             tree_sync: cfg!(target_os = "linux")
                 && fork_root.is_some()
                 && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
@@ -252,6 +258,38 @@ impl RootStage {
             return Err(invalid("unsynced WAL publication"));
         }
         let ranges = release_ranges(hints, through)?;
+        self.advance_recovery(&mut last, window, through)?;
+        let mut released = 0;
+        let shared = self
+            .template
+            .history
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |h| h.end);
+        for range in ranges {
+            // The shared prefix stays pinned until the last branch drops it.
+            let start = range.start.max(shared);
+            if start >= range.end {
+                continue;
+            }
+            let len = range.end - start;
+            if let Some(index) = &self.handoff {
+                index.release(window, start, len)?;
+            } else {
+                punch(window, wal_spool_offset(start), len)?;
+            }
+            released += len;
+        }
+        Ok(released)
+    }
+
+    fn advance_recovery(
+        &self,
+        last: &mut Publication,
+        window: &File,
+        through: usize,
+    ) -> io::Result<()> {
         if last.recovery.as_ref().is_none_or(|base| base.end < through) {
             // The refresh worker may still be reading the prefix. Its completed
             // spare also protects the previous checkpoint while advancing it.
@@ -296,25 +334,7 @@ impl RootStage {
                 }
             }
         }
-        let mut released = 0;
-        let shared = self
-            .template
-            .history
-            .read()
-            .unwrap()
-            .as_ref()
-            .map_or(0, |h| h.end);
-        for range in ranges {
-            // The shared prefix stays pinned until the last branch drops it.
-            let start = range.start.max(shared);
-            if start >= range.end {
-                continue;
-            }
-            let len = range.end - start;
-            punch(window, wal_spool_offset(start), len)?;
-            released += len;
-        }
-        Ok(released)
+        Ok(())
     }
 
     fn publish(
@@ -537,6 +557,13 @@ mod tests {
     pub(super) fn root_fixture(
         fork: bool,
     ) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
+        root_fixture_with_limit(fork, 128)
+    }
+
+    pub(super) fn root_fixture_with_limit(
+        fork: bool,
+        limit: usize,
+    ) -> io::Result<(tempfile::TempDir, RootStage, model::wire::Writer)> {
         let temp = tempfile::tempdir()?;
         // Match the VM builder when TMPDIR contains a symlink.
         let root = temp.path().canonicalize()?;
@@ -554,7 +581,7 @@ mod tests {
             2,
             vec![1, 2, 3],
             vec![(1, b"upper".to_vec(), 1), (1, b"work".to_vec(), 2)],
-            128,
+            limit,
         )
         .unwrap();
         let writer = model::wire::Writer::new(view, 64 * 1024);

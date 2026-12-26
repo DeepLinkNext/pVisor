@@ -201,6 +201,23 @@ fn can_copy_instead(err: &io::Error) -> bool {
 }
 
 impl SharedFile {
+    pub(super) fn local(path: &Path) -> io::Result<Arc<Self>> {
+        let m = path.symlink_metadata()?;
+        if !m.is_file()
+            || m.len() == 0
+            || m.mode() & 0o400 == 0
+            || guest_stat::read_named(path, c"user.pvisor.virtual_node")?.is_some()
+        {
+            return Err(invalid("not a shareable data file"));
+        }
+        Ok(Arc::new(Self {
+            local: true,
+            key: (m.dev(), m.ino()),
+            attr: Attr::read(path, &m)?,
+            size: m.len(),
+        }))
+    }
+
     fn check(&self, path: &Path) -> io::Result<()> {
         let m = path.symlink_metadata()?;
         if !m.is_file()
@@ -354,20 +371,7 @@ impl Links {
     }
 
     fn pin(&mut self, scratch: &Path, id: u64, path: &Path) -> io::Result<Arc<SharedFile>> {
-        let m = path.symlink_metadata()?;
-        if !m.is_file()
-            || m.len() == 0
-            || m.mode() & 0o400 == 0
-            || guest_stat::read_named(path, c"user.pvisor.virtual_node")?.is_some()
-        {
-            return Err(invalid("not a shareable data file"));
-        }
-        let pin = Arc::new(SharedFile {
-            local: true,
-            key: (m.dev(), m.ino()),
-            attr: Attr::read(path, &m)?,
-            size: m.len(),
-        });
+        let pin = SharedFile::local(path)?;
         if self.dir.is_none() {
             self.dir = Some(tempfile::tempdir_in(scratch)?);
         }

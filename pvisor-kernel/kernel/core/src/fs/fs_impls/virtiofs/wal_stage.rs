@@ -1140,7 +1140,10 @@ impl WalStage {
             let mut stage = stage.lock();
             let named = stage.metadata(ino)?.nr_hard_links != 0;
             let payload = stage.commit_write(named.then_some(object), offset, reservation)?;
-            edits.replace(offset..end, payload);
+            stage
+                .idle_pages
+                .journal
+                .replace_extent(&mut edits, offset..end, payload);
             stage.update_size(ino, old_len.max(end), edits.allocated_pages());
         }
         apply(&reservation.payload);
@@ -1174,7 +1177,10 @@ impl WalStage {
             ),
             None => (Operation::PrivateData { data }, PRIVATE_DATA_PAYLOAD_OFFSET),
         };
-        let payload = self.idle_pages.journal.pin(payload_offset, copied);
+        let payload = self
+            .idle_pages
+            .journal
+            .pin(payload_offset, copied, object, offset as u64);
         self.commit_with_reservation(op, Some(reservation))?;
         reservation.payload = self.writer.recycle_stream_payload();
         Ok(payload)
@@ -1204,7 +1210,9 @@ impl WalStage {
         let _lease = pages.baseline.write_guard();
         if size < old_len {
             pages.baseline.end.fetch_min(size, Ordering::AcqRel);
-            pages.baseline.edits.lock().truncate(size);
+            self.idle_pages
+                .journal
+                .truncate_extents(&mut pages.baseline.edits.lock(), size);
             pages.cache.clear_resident_tail(size);
         }
         pages.cache.resize_from_backing(size, old_len).unwrap();

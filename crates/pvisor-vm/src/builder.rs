@@ -728,6 +728,9 @@ impl<B: Backend> Builder<B> {
                 epoch.as_nanos()
             )
             .unwrap();
+            if wal.stage.handoff_enabled() {
+                prolog.push_str(" pvisor_wal_handoff=1");
+            }
             if self.resources.snapshot_profile {
                 prolog.push_str(" pvisor_wal_fork=1");
             }

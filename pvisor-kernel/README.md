@@ -1223,6 +1223,29 @@ refresh and retains a private recovery tree before punching holes in the spool.
 Live data may exceed the outstanding-write budget. The spool's logical
 length continues to grow. Use allocated blocks for its physical footprint.
 
+**Optional checkpoint reads after sync**
+
+A matching host advertises `pvisor_wal_handoff=1` to independent native
+guests. No change is made to the existing WAL frames. The publisher
+tracks each surviving portion of a write separately. A partial overwrite or
+truncate splits pending slices at the file edit boundaries. The old and new
+pieces have independent lifetimes, including writes that cross a 64 KiB
+boundary. A private payload or an overfull block stays in the WAL.
+The first 1 MiB and incomplete trailing blocks keep their existing sources.
+
+After a successful barrier the publisher sends `WAL_APPEND` at `u64::MAX - 1`.
+The little-endian u64 header holds the acknowledged end and half-open block
+range. Each entry holds logical start, byte length, object ID and file offset.
+A batch covers at most 16 adjacent blocks and 16 KiB of request data. On
+ESTALE for a multi-block batch, retry each block once at the same cursor.
+Stop on interruption or timeout. Only acknowledged blocks switch to
+checkpoint reads. Bit 63 of the WAL read
+offset selects the checkpoint and the remaining bits identify a versioned
+range. Readers split requests at block boundaries. A lost reply keeps the
+untagged read path usable. Once the last extent disappears, the normal block
+release protocol retires its checkpoint token. See the [host implementation
+notes](../crates/pvisor-vm/README.md#guest-checkpoint-handoff-experimental).
+
 `PVISOR_FS_PROFILE=1` reports the outstanding limit, newly appended spool
 bytes, successful release hints in bytes and release errors. Retransmissions
 do not count as appends. A failed release can be retried at a later scan.
