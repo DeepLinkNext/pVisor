@@ -21,7 +21,7 @@ The recorded macOS approach handles cold blocks on the host: observe RAM ranges 
 
 The benefit depends on content duplication, compressibility and the length of cold windows. Observation changes guest access permissions, and restoration costs transport, validation and remapping. Write-heavy workloads or repeated full-working-set scans may consume the initial savings quickly. Memory and execution latency must be evaluated together.
 
-The experimental macOS / Apple Silicon working-tree implementation recorded on 2026-10-03 was disabled by default. Its first version used a foreground pool and explicit CLI/SDK integration. Pool-restart recovery and whole-system physical-memory acceptance were incomplete. Historical iterations remain in repository file `docs/notes/macos-memory-sharing.md`. The original evidence directory `review_project/06-evidence/macos-memory/` is not distributed with the repository. These mechanism records and measurements apply only to the execution versions recorded with each dataset.
+The experimental macOS / Apple Silicon implementation recorded on 2026-10-03 was disabled by default. Its first version used a foreground pool and explicit CLI/SDK integration. Pool-restart recovery and whole-system physical-memory acceptance were incomplete. The [experiment log](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/notes/macos-memory-sharing.md) describes the tested revisions, not a runnable procedure for the current checkout. The original evidence directory `review_project/06-evidence/macos-memory/` is not distributed with the repository.
 
 ## 2. Core design {#core-design}
 

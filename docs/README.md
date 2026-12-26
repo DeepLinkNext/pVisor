@@ -244,8 +244,6 @@ notes. These are not published as site pages:
 
 - [Containerd shim VM testing](notes/containerd-shim-vm-report.md)
 - [OpenSandbox on Kubernetes](notes/opensandbox-k8s-deployment.md)
-- [Lazy images](notes/lazy-image.md)
-- [macOS memory-sharing experiments](notes/macos-memory-sharing.md)
 
 ## Information architecture
 

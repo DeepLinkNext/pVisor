@@ -35,6 +35,16 @@ Image records bind the selected platform and the content-pool revision.
 
 ## Choose a backend
 
+Use `pvisor image pull --from` when several machines need the same published
+image but each task reads only a small working set. For small images or
+repeated full scans, consider `pvisor pull` into the local pool instead.
+On-demand access defers transfer, verification and decompression until the
+first read; it does not avoid reading every object during a full verification.
+Allow temporary disk space for downloaded layers, the extracted tree and the
+pool while publishing. A pinned revision checks content integrity, not the
+publisher's identity. See [lazy image measurements](../benchmarks/lazy-image-startup.md)
+for the tested workloads and cache conditions.
+
 Filesystem, S3, Google Cloud Storage and cache servers write [Image Pack V1](../design/experimental/image-pack/index.md). New pools default to a 32 MiB blob target; to initialize a separate pool at 64 MiB, set `PVISOR_IMAGE_BLOB_TARGET_MIB=64` on the writer. Existing pools keep their initialized policy.
 
 For `PVISOR_CACHE_LOCATION`, the URL scheme selects the backend; `PVISOR_CACHE_BACKEND` is unnecessary. Direct storage backends do not require `pvisor daemon serve --cache`. Without a repository URL, existing cache server discovery applies.

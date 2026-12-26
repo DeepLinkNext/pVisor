@@ -61,14 +61,34 @@ class PublicAssetTests(unittest.TestCase):
                 csv_path(Path("/repository"), name)
 
     def test_intermediate_and_historical_csv_are_not_public_downloads(self):
-        self.assertEqual(len(PUBLIC_CSV), 7)
+        self.assertEqual(
+            PUBLIC_CSV,
+            {
+                "startup-timing.csv",
+                "replay-command.csv",
+                "filesystem-layered-references-levels.csv",
+                "filesystem-layered-references-ready.csv",
+                "filesystem-layered-references-failures.csv",
+            },
+        )
         for name in (
+            "lazy-stage-summary.csv",
+            "lazy-stage-comparisons.csv",
             "filesystem-io-shape.csv",
             "filesystem-layered-references-rows.csv",
             "filesystem-layered-references-environments.csv",
             "measurement-coverage.csv",
         ):
             self.assertFalse(is_public_csv(name))
+
+    def test_retired_stage_receipt_is_not_a_public_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            receipt = repo / "docs/overrides/assets/benchmarks/lazy-stage.provenance.json"
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "unneeded public JSON"):
+                check_public_assets(repo)
 
     def test_public_inventory_rejects_intermediate_json_and_duplicate_csv(self):
         with tempfile.TemporaryDirectory() as tmp:

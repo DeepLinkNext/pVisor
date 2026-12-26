@@ -14,15 +14,12 @@ PUBLIC_CSV = frozenset(
         "filesystem-layered-references-levels.csv",
         "filesystem-layered-references-ready.csv",
         "filesystem-layered-references-failures.csv",
-        "lazy-stage-summary.csv",
-        "lazy-stage-comparisons.csv",
     }
 )
 PUBLIC_PROVENANCE = frozenset(
     {
         "startup-timing.provenance.json",
         "replay-command.provenance.json",
-        "lazy-stage.provenance.json",
         "lazy-image-v2.provenance.json",
         "filesystem-layered-references/provenance.json",
     }
