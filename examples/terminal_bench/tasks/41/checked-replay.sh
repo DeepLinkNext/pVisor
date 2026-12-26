@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-bash /inputs/guest-replay.sh "$@"
+bash /inputs/guest-replay.sh "$@" --hold-paste-client call_21_8
 python3 -B - <<'PY'
 import json
 from pathlib import Path

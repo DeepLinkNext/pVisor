@@ -70,6 +70,26 @@ class PromptTests(unittest.TestCase):
         ):
             self.assertEqual(replay.await_state("command", before, 1, target)[0], after)
 
+    def test_held_paste_aborts_if_tmux_does_not_acknowledge(self):
+        for ready, reply, error in (
+            ([], b"", TimeoutError),
+            ([1], b"", RuntimeError),
+            ([1], b"unexpected\n", RuntimeError),
+        ):
+            with (
+                self.subTest(reply=reply, ready=ready),
+                patch.object(replay, "tmux") as tmux,
+                patch.object(replay.subprocess, "Popen") as popen,
+                patch.object(replay.select, "select", return_value=(ready, [], [])),
+            ):
+                client = popen.return_value.__enter__.return_value
+                client.poll.return_value = None
+                client.stdout.readline.return_value = reply
+                with self.assertRaises(error), replay.held_paste("echo hello\n"):
+                    self.fail("unconfirmed paste was treated as sent")
+                client.kill.assert_called_once_with()
+                tmux.assert_called_once_with("load-buffer", "-", input="echo hello\n", text=True)
+
     def test_heredoc_waits_for_fresh_continuations_without_changing_keys(self):
         keys = "cat > file << 'END'\n  indented\n\nC-c\nEND\n"
         prompts = iter([(1, 1), (2, 1), (2, 2), (3, 3), (4, 4)])
@@ -143,7 +163,7 @@ class PromptTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("REPLAY_GUEST_TEST") == "1", "requires a disposable guest")
 class GuestTests(unittest.TestCase):
-    def replay_turns(self, turns, mode="--sync-prompts"):
+    def replay_turns(self, turns, mode="--sync-prompts", *options):
         with tempfile.TemporaryDirectory() as tmp:
             steps = [
                 {
@@ -168,6 +188,7 @@ class GuestTests(unittest.TestCase):
                     str(Path(replay.__file__).with_name("guest-replay.sh")),
                     "--calls-only",
                     mode,
+                    *options,
                 ],
                 cwd=tmp,
                 capture_output=True,
@@ -175,6 +196,26 @@ class GuestTests(unittest.TestCase):
                 timeout=20,
             )
             return run, json.loads(Path(tmp, "replay.json").read_text())
+
+    def test_held_paste_outlives_command_and_preserves_failure(self):
+        run, result = self.replay_turns(
+            [
+                (
+                    "sleep 0.2; grep -al '[p]visor-paste-complete' /proc/[0-9]*/cmdline "
+                    "2>/dev/null; (exit 7)\n",
+                    "working",
+                ),
+                ("echo previous=$?\n", "root@modal:/app#"),
+            ],
+            "--sync-commands",
+            "--hold-paste-client",
+            "1",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        held, following = result["calls"]
+        self.assertRegex(held["terminal"], r"(?m)^/proc/\d+/cmdline$")
+        self.assertEqual(held["shell_status"], 7)
+        self.assertIn("\nprevious=7\n", following["terminal"])
 
     def test_single_probe_waits_for_exit_without_recorded_prompt(self):
         for status in (0, 7):
