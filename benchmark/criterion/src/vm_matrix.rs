@@ -82,28 +82,31 @@ impl Tier {
 
 type Cell = (&'static str, String, String, u32);
 
+pub fn workloads(tier: Tier) -> impl Iterator<Item = (String, u32)> {
+    let metrics = ORIGINAL
+        .into_iter()
+        .chain(MECHANISMS)
+        .filter(move |metric| {
+            let io = metric.starts_with("disk-")
+                || metric.starts_with("tmpfs-")
+                || metric.starts_with("fs-");
+            match tier {
+                Tier::All => true,
+                Tier::Core => !io,
+                Tier::Io => io,
+            }
+        });
+    let original = metrics.clone().map(|metric| {
+        let vcpus = if metric == CROSS_VCPU_WAKE { 2 } else { 1 };
+        (metric.to_owned(), vcpus)
+    });
+    let smp = metrics.map(|metric| (format!("{metric}-{SMP_VCPUS}vcpu"), SMP_VCPUS));
+    original.chain(smp)
+}
+
 pub fn cells(tier: Tier) -> impl Iterator<Item = Cell> {
     BACKENDS.into_iter().flat_map(move |backend| {
-        let metrics = ORIGINAL
-            .into_iter()
-            .chain(MECHANISMS)
-            .filter(move |metric| {
-                let io = metric.starts_with("disk-")
-                    || metric.starts_with("tmpfs-")
-                    || metric.starts_with("fs-");
-                match tier {
-                    Tier::All => true,
-                    Tier::Core => !io,
-                    Tier::Io => io,
-                }
-            });
-        let original = metrics.clone().map(|metric| {
-            let vcpus = if metric == CROSS_VCPU_WAKE { 2 } else { 1 };
-            (metric.to_owned(), vcpus)
-        });
-        let smp = metrics.map(|metric| (format!("{metric}-{SMP_VCPUS}vcpu"), SMP_VCPUS));
-        original
-            .chain(smp)
+        workloads(tier)
             .map(move |(metric, vcpus)| (backend, format!("{backend}-{metric}"), metric, vcpus))
     })
 }

@@ -1,9 +1,33 @@
 # Criterion experiments
 
 This Rust tool is the measurement entry for the registered pVisor experiments.
-Criterion **0.7.0** owns calibration, sampling, estimates and baseline comparisons.
+Criterion **0.7.0** owns adaptive calibration, sampling, estimates and baseline comparisons.
 The modules own fixture preparation, operation boundaries, correctness and cleanup.
 No Python measurement process is used.
+
+`src/registry.rs` resolves both historical entries and the `layer/workload`
+names in [registry.csv](../registry.csv). `micro`, `runtime`, `e2e` and
+`capacity` alone are discovery filters: use `--list`, never a batch run.
+`--list --gates` filters by comparison policy, not by publication role.
+`benchmark-compare ROOT --entry NAME --output NEW` uses the same registration.
+It rejects non-gates, including engineering studies sharing an ID with a gate.
+The `--suite` interface and the existing default process smoke policy remain
+available; `process-nightly` reads only `process_nightly` estimates.
+
+For [container paths](../suite/paths.md) and [VM mechanisms](../suite/vm-micro.md),
+`suite --list` and `vm-micro --list` show the plan without running a subject.
+`src/suite/` owns local selection, probe compilation and evidence setup.
+`src/blocks.rs` owns balanced order, pairing and sign intervals for these suites
+and the VM kernel comparison; shared-path experiments reuse the ordering with
+their independent 18-block protocol. These fixed-block runs
+do not use Criterion baselines or its adaptive sample counts.
+
+For [prepared startup](../startup/README.md), `startup/timing --list` shows the
+two Criterion streams for each selected backend. `src/startup_plan.rs` defines
+the backend inventory, filters and protocol. `src/startup/subjects.rs` owns
+the actual commands, `prepared.rs` owns checks and resource lifetime, and
+`report.rs` snapshots the selected Criterion estimates. A new backend for the
+same workload and protocol needs no extra registry row or JSON locator.
 
 The default `storage-tls` feature supplies host-only private HTTPS registry
 support. Build static guest fixtures with `--no-default-features` so their

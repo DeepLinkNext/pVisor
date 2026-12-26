@@ -1,5 +1,5 @@
+use crate::startup_plan::Backend;
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -7,57 +7,6 @@ use std::{
 
 pub(super) const PAYLOAD: &str = "printf 'REFERENCE_READY\\nREFERENCE_RESULT {\"mode\":\"ready\",\"correctness\":\"passed\"}\\n'";
 pub(super) const BOOT: &str = "console=ttyS0 reboot=k panic=1 root=/dev/vda rw init=/bench/init quiet pvbench.mode=ready pvbench.scratch=executor";
-
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Backend {
-    Native,
-    PvisorHost,
-    PvisorStaged,
-    PvisorVm,
-    Docker,
-    FcSystem,
-    Qemu,
-    QemuMicrovm,
-}
-
-pub(super) const BACKENDS: [Backend; 8] = [
-    Backend::Native,
-    Backend::PvisorHost,
-    Backend::PvisorStaged,
-    Backend::PvisorVm,
-    Backend::Docker,
-    Backend::FcSystem,
-    Backend::Qemu,
-    Backend::QemuMicrovm,
-];
-
-impl Backend {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::PvisorHost => "pvisor-host",
-            Self::PvisorStaged => "pvisor-staged",
-            Self::PvisorVm => "pvisor-vm",
-            Self::Docker => "docker",
-            Self::FcSystem => "fc-system",
-            Self::Qemu => "qemu",
-            Self::QemuMicrovm => "qemu-microvm",
-        }
-    }
-    pub(super) fn entry(self) -> String {
-        format!("{}_timing.json", self.name().replace('-', "_"))
-    }
-    pub(super) fn pvisor(self) -> bool {
-        matches!(self, Self::PvisorHost | Self::PvisorStaged | Self::PvisorVm)
-    }
-    pub(super) fn staged(self) -> bool {
-        matches!(self, Self::PvisorStaged | Self::PvisorVm)
-    }
-    pub(super) fn guest(self) -> bool {
-        matches!(self, Self::FcSystem | Self::Qemu | Self::QemuMicrovm)
-    }
-}
 
 pub(super) struct Inputs {
     pub binary: PathBuf,
@@ -247,6 +196,7 @@ pub(super) fn container_name(input: &Inputs, trial: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup_plan::Plan;
     fn inputs() -> Inputs {
         Inputs {
             binary: "/bin/pvisor".into(),
@@ -267,7 +217,7 @@ mod tests {
     }
     #[test]
     fn fixed_subjects_preserve_boundaries() {
-        for backend in BACKENDS {
+        for backend in Plan::select(&[]).unwrap().backends {
             let args = argv(backend, &inputs(), Path::new("/batch/trial")).unwrap();
             assert!(!args.iter().any(|arg| arg.contains("@")));
             assert!(!args.iter().any(|arg| arg == "python3"));

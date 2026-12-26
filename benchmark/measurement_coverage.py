@@ -176,10 +176,7 @@ def coverage():
                 continue
             data = json.loads(path.read_text())
             if binding.get("kind") == "startup":
-                import sys
-
-                sys.path.insert(0, str(ROOT / "startup"))
-                from publish import LABELS
+                from history.startup.subjects import LABELS
 
                 name = Path(entry).stem.removesuffix("_timing").replace("_", "-")
                 measured = data.get(LABELS[name], {}).get("N") is not None

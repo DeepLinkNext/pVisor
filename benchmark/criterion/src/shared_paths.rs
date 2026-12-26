@@ -6,42 +6,17 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command, time::Duration};
 
-const ORDERS: [[usize; 3]; 6] = [
-    [0, 1, 2],
-    [0, 2, 1],
-    [1, 0, 2],
-    [1, 2, 0],
-    [2, 0, 1],
-    [2, 1, 0],
-];
 const SEED: u64 = 290112;
+const BLOCKS: usize = 18;
 
 fn blocks(
     root: &Path,
     arms: [&str; 3],
     mut trial: impl FnMut(&Path, &str) -> Result<Value>,
 ) -> Result<()> {
-    let mut rng = Rng(SEED);
-    let mut one = |block: &str, order: [usize; 3]| -> Result<()> {
-        let dir = root.join(block);
-        fs::create_dir_all(&dir)?;
-        save(dir.join("order.json"), &json!(order.map(|i| arms[i])))?;
-        for i in order {
-            let logs = dir.join(arms[i]);
-            fs::create_dir(&logs)?;
-            let result = trial(&logs, arms[i]).with_context(|| logs.display().to_string())?;
-            save(logs.join("result.json"), &result)?;
-        }
-        Ok(())
-    };
-    one("warmup", ORDERS[0])?;
-    for group in 0..3 {
-        let mut orders = ORDERS;
-        rng.shuffle(&mut orders);
-        for (i, order) in orders.into_iter().enumerate() {
-            one(&format!("{:02}", group * 6 + i), order)?;
-        }
-    }
+    crate::blocks::measure(root, arms, BLOCKS, &mut Rng(SEED), |logs, arm| {
+        save(logs.join("result.json"), &trial(logs, arm)?)
+    })?;
     Ok(())
 }
 
@@ -143,7 +118,7 @@ pub(crate) fn measure() -> Result<()> {
         &json!({
             "benchmarks": ["B-FS-ENG", "B-FS-DIAG", "B-VM-GUEST-ENG"],
             "host": checked(Command::new("uname").arg("-a"))?, "cpus": "2-5",
-            "seed": SEED, "blocks": 18, "guest_memory_mib": 256,
+            "seed": SEED, "blocks": BLOCKS, "guest_memory_mib": 256,
             "vm": sha(&vm)?, "workspace_vm": sha(&metadata)?, "harness": sha(&std::env::current_exe()?)?,
             "search": sha(&search)?, "phases": sha(&phases)?, "packed_driver": sha(&packed)?,
             "tree_probe": sha(&staged)?, "rg": sha(&root.join("usr/bin/rg"))?,

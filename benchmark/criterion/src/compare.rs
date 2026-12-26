@@ -1,25 +1,24 @@
 //! CI gate over Criterion-produced estimates. No sampling or recomputation of
 //! statistics; this is not a randomized A/B claim or a documentation publisher.
+mod estimates;
+mod registry;
 mod vm_matrix;
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
-use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
-
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum Suite {
-    Process,
-    VmGuest,
-    VmStartup,
-}
+use clap::Parser;
+use estimates::median;
+use registry::Gate as Suite;
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
+use std::{fs, path::PathBuf};
 
 #[derive(Parser)]
 struct Args {
     /// Shared Criterion result root.
     root: PathBuf,
+    /// Use the comparison policy registered for this workload or legacy entry.
+    #[arg(long, conflicts_with = "suite")]
+    entry: Option<String>,
     #[arg(long, value_enum, default_value = "process")]
     suite: Suite,
     #[arg(long, default_value = "candidate")]
@@ -32,18 +31,14 @@ struct Args {
     output: PathBuf,
 }
 
-fn median(path: &Path) -> Result<f64> {
-    let value: Value = serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("read {}", path.display()))?,
-    )?;
-    let point = value["median"]["point_estimate"]
-        .as_f64()
-        .context("Criterion median estimate missing")?;
-    ensure!(point.is_finite() && point > 0.0, "invalid Criterion median");
-    Ok(point)
-}
-
 fn run(args: Args) -> Result<()> {
+    let registration = args.entry.as_deref().map(registry::resolve).transpose()?;
+    let suite = match &registration {
+        Some(entry) => entry
+            .gate
+            .with_context(|| format!("no regression gate registered for {}", entry.path))?,
+        None => args.suite,
+    };
     ensure!(
         args.threshold.is_finite() && args.threshold >= 0.0,
         "invalid threshold"
@@ -58,10 +53,14 @@ fn run(args: Args) -> Result<()> {
     );
     fs::create_dir(&args.output).context("comparison output must be fresh")?;
     let tier = vm_matrix::Tier::selected()?;
-    let (title, group, conditions): (_, _, Vec<_>) = match args.suite {
-        Suite::Process => (
+    let (title, group, conditions): (_, _, Vec<_>) = match suite {
+        Suite::Process | Suite::ProcessNightly => (
             "Process",
-            "process_smoke",
+            if suite == Suite::ProcessNightly {
+                "process_nightly"
+            } else {
+                "process_smoke"
+            },
             ["native", "host-run", "status", "review"]
                 .into_iter()
                 .map(|name| (name.to_owned(), false, None))
@@ -131,7 +130,13 @@ Criterion 0.7.0 median estimates; sequential cohorts, not a causal A/B result.\n
         "source":"Criterion 0.7.0 estimates.json median.point_estimate",
         "threshold_pct":args.threshold, "passed":passed, "rows":rows
     });
-    if args.suite == Suite::VmGuest {
+    if let Some(entry) = registration {
+        comparison["experiment"] = json!({
+            "entry":entry.path, "benchmark_id":entry.id, "role":entry.role,
+            "question":entry.question, "gate":suite.to_string()
+        });
+    }
+    if suite == Suite::VmGuest {
         comparison["guest_vcpu_counts"] = json!(vm_matrix::GUEST_VCPU_COUNTS);
         comparison["guest_tier"] = json!(tier.name());
     }
@@ -157,6 +162,84 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_selection_rejects_non_gates_before_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("comparison");
+        for entry in [
+            "e2e/paths",
+            "runtime/startup",
+            "vm/tree-granularity",
+            "capacity/density",
+        ] {
+            let args = Args::try_parse_from([
+                "compare",
+                dir.path().to_str().unwrap(),
+                "--entry",
+                entry,
+                "--output",
+                output.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert!(run(args).is_err(), "{entry}");
+            assert!(!output.exists());
+        }
+        assert!(
+            Args::try_parse_from([
+                "compare",
+                "root",
+                "--entry",
+                "micro/guest",
+                "--suite",
+                "process",
+                "--output",
+                "out"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn nightly_policy_reads_only_nightly_estimates() {
+        let dir = tempfile::tempdir().unwrap();
+        for group in ["process_smoke", "process_nightly"] {
+            for condition in ["native", "host-run", "status", "review"] {
+                for arm in ["main", "candidate"] {
+                    let cell = dir.path().join(group).join(condition).join(arm);
+                    fs::create_dir_all(&cell).unwrap();
+                    let ns = if group == "process_nightly" && arm == "candidate" {
+                        116
+                    } else {
+                        100
+                    };
+                    fs::write(
+                        cell.join("estimates.json"),
+                        json!({"median":{"point_estimate":ns}}).to_string(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for (entry, passed) in [("runtime/process", true), ("nightly", false)] {
+            let output = dir.path().join(if passed { "pass" } else { "regression" });
+            let args = Args::try_parse_from([
+                "compare",
+                dir.path().to_str().unwrap(),
+                "--entry",
+                entry,
+                "--output",
+                output.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert_eq!(run(args).is_ok(), passed);
+            let report: Value =
+                serde_json::from_slice(&fs::read(output.join("comparison.json")).unwrap()).unwrap();
+            assert_eq!(report["passed"], passed);
+            assert_eq!(report["experiment"]["benchmark_id"], "B-PROCESS");
+        }
+    }
+
     #[test]
     fn gate_accepts_fifteen_percent_and_rejects_sixteen_percent() {
         let d = tempfile::tempdir().unwrap();
@@ -184,6 +267,7 @@ mod tests {
             }
             let output = d.path().join(format!("comparison-{index}"));
             let result = run(Args {
+                entry: None,
                 suite: Suite::Process,
                 root: d.path().into(),
                 candidate: "new".into(),
@@ -221,6 +305,7 @@ mod tests {
         }
         let gate = |output: &str| {
             run(Args {
+                entry: None,
                 suite: Suite::VmGuest,
                 root: d.path().into(),
                 candidate: "new".into(),
@@ -304,6 +389,7 @@ mod tests {
             }
         }
         let error = run(Args {
+            entry: None,
             suite: Suite::VmGuest,
             root: d.path().into(),
             candidate: "new".into(),
@@ -342,6 +428,7 @@ mod tests {
         }
         let gate = |out: &str| {
             run(Args {
+                entry: None,
                 suite: Suite::VmStartup,
                 root: d.path().into(),
                 baseline: "main".into(),

@@ -361,6 +361,8 @@ fn prepare(binary: &Path, batch: &Path) -> Result<Suite> {
         ("process.rs", include_bytes!("process.rs").as_slice()),
         ("command.rs", include_bytes!("command.rs").as_slice()),
         ("main.rs", include_bytes!("main.rs").as_slice()),
+        ("registry.rs", include_bytes!("registry.rs").as_slice()),
+        ("registry.csv", crate::registry::CSV.as_bytes()),
         ("Cargo.toml", include_bytes!("../Cargo.toml").as_slice()),
         ("Cargo.lock", include_bytes!("../Cargo.lock").as_slice()),
     ] {
