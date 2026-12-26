@@ -141,8 +141,8 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
         ),
         (
             "spawn",
-            // Includes --no-agent-defaults and explicit Gateway routes.
-            "b81ca3dc2ca9190a77733e95ad580a993f6daf351ded61b3b31d45fb806c5bcd",
+            // Includes explicit executor selection, listener defaults and the stage completion limit.
+            "34c2482ec8f0c292f0526b1056f5a02bc84d433bfab3ee82946ffd1ef81af4c0",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);
