@@ -177,17 +177,7 @@ Remaining defects concern pathname visibility, state reporting and cleanup timin
 
 ## 4. Experimental evidence {#experiments}
 
-The following evidence comes from targeted tests and inspection on 2026-10-03, covering the `e5359307` product path and `1b97a9ef` documentation helper. It does not validate subsequently added, uncommitted cold-pool experiments.
-
-| Coverage | Result | What was exercised |
-|---|---:|---|
-| Backing, protocol, RAM store and Core contracts | 31 passed | Random partial writes, repeated commit/compaction, corruption, timeout and acknowledgements |
-| Device gate | 4 passed | Access ownership, drain/reopen and independent VMs |
-| Host RAM mapping/reclamation | 2 passed | Shared data retained, device windows excluded, invalid backing rejected |
-| Publication side effect after rejection | 1 passed | Reproduced an alias surviving transition failure |
-
-These 38 checks establish some storage/control invariants, not end-to-end guest correctness. Six VM document cases hit EPERM during socket setup; direct SDK execution was blocked at AgentCtl initialization before guest entry. Logs are in `review_project/06-evidence/offload-20261003/`. Those executions cannot be counted as successful VM tests.
-
+Targeted checks at `e5359307` covered partial writes, commit and compaction, corruption, device access and host mapping reclamation. A rejected transition could leave a published alias. Socket permission and initialization failures prevented guest entry, so these checks do not establish end-to-end VM correctness or validate cold pooling.
 An existing 256 MiB compressed RAM sample has a 999-byte manifest, a ~21.45 MiB base and a ~1.85 MiB delta. Both generations allocate 23.30 MiB, excluding manifest/directory overhead. Ten historical heads remain while GC retained only one base and delta. [Detailed measurements](disk-layout-and-schema.md#experiments) gives exact sizes and artifact location.
 
 This demonstrates consistent format accounting and one workload's storage result. It does not measure physical memory savings, first-fault latency, compaction pause or multi-VM density. There is insufficient evidence to select level 1 or a fixed eight-layer threshold as optimal.

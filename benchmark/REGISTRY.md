@@ -99,7 +99,7 @@
 - 原始报告、逐次样本、运行日志、profile、输入与二进制清单、冻结源码和 harness 保存到生成目录的 `.data/`。全仓库 `.data/` 被 Git 忽略；忽略规则不会自动移除已跟踪文件，迁移时保留原字节并核对摘要。
 - Markdown 保存读者需要的加工表格与结论。正文已有的静态表、逐轮逐环境记录、历史表和工程中间表不默认导出到公开目录。必要的用户统计 CSV 由 [`benchmark/public_assets.py`](../benchmark/public_assets.py) 白名单控制，经 `csv_path(repo, filename, locale)` 定位到 `docs/overrides/assets/benchmarks/data/`，中英文共用一份；保留批次、配置、样本数和统计口径。动态 `.render.json` 只保留构建所需的展示表，本地化投影留在文章旁。完整 CSV/JSON 保存在原批次的本地 publication 目录或 `.data/` 归档。
 - 不再把 typed TSV 完整报告、原始 samples CSV、压缩证据包或源码快照发布到 `docs/src/assets/benchmarks/`。保留本地数据与加工结果之间的摘要关联。
-- 发布脚本的输入和原始归档放 `.data/`。公开数据限于白名单必要 CSV、SVG 图表和必要用户实验的精简来源摘要，不发布 PDF；工程实验只公开 SVG，完整统计和来源留在本地。公开摘要保留批次、口径、配置和制品/证据哈希；完整 manifest、逐文件 harness 清单与软件包收据留在本地。双语来源摘要共用 `docs/overrides/assets/benchmarks/`。历史与工程 CSV/JSON、旧 provenance 等归档于 `benchmark/.data/docs-assets-prune-20261018/`，迁移清单保留原路径、字节摘要与新位置；不得改写测量数据或把历史结果冒充新实验。站点构建和搜索也排除 `.data/`。
+- 发布脚本的输入和原始归档放 `.data/`。公开数据限于白名单必要 CSV、SVG 图表和必要用户实验的精简来源摘要，不发布 PDF；工程实验只公开 SVG，完整统计和来源留在本地。公开摘要保留批次、口径、配置和制品/证据哈希；完整 manifest、逐文件 harness 清单与软件包收据留在本地。双语来源摘要共用 `docs/overrides/assets/benchmarks/`。历史与工程 CSV/JSON、旧 provenance 等离线归档，随归档保留原路径、字节摘要与新位置；不得改写测量数据或把历史结果冒充新实验。站点构建和搜索也排除 `.data/`。
 - 退役脚本与模块没有新测量入口；活动 benchmark 的注册 ID、入口和复现手册必须同步。
 
 ## 注册表 {#registry}
@@ -1194,6 +1194,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VM-STARTUP-ENG：直接启动与 daemon 预热启动的独立 PR 专报 {#b-vm-startup-eng}
 
+- **原生内核资源诊断（非 CI 门禁）：** [固定制品与配对结果](https://github.com/DeepLinkNext/pVisor/blob/392348c1b760e9e2467ca3145347d1bd43bd3a42/benchmark/evidence/native-guest-boot-resources.md)中，Linux x86_64/KVM、256 MiB、每规格 15 个随机区组，组合优化相对 `4ee9e3d2` 的首命令配对中位差为 2 vCPU −44.2 ms、4 vCPU −44.1 ms。单核不启动 AP，不能用其差值归因 AP。按需分配不保证降低峰值或提高密度；B-FS-ENG 大读写对照未检出明确耗时变化，不能排除写入变慢。
 - **角色与问题：** engineering A/B。从创建到 guest 内核启动完毕、首个用户命令开始执行，调用方要等多久？
 - **实验设计：** 同机 4 vCPU / 256 MiB。直接启动从宿主发起 VMM spawn 至收到首个 guest 命令入口写出的完整标记；daemon 从客户端发出 HTTP Create 至观察到该请求指定的入口命令在已停泊 VM 的独占文件系统中写出本次标记。均用宿主单调时钟；不以 VMM 启动日志、API Running 或命令完成代替入口标记。
 - **判据：** 两个 pVisor 直接启动项和 Linux daemon 预热命中项分别对比本后端基线，阈值 15%；Firecracker 直接启动作参照。Rust native 和 Firecracker 不支持该 daemon 预热路径，明确标 N/A；缺少命令开始证据、基线或预热命中不能通过。
@@ -1265,7 +1266,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 - **Fixed-cohort replay:** `replay/density_gate.py` opens the shared measurement window after every VM is prepared. It defaults to one cgroup-scoped reclaim and records the selected cache policy for verification. See `replay/README.md` for the natural-cache control and deployment interface.
 
-- **Concurrent-controller diagnostics:** `replay/resource_sampler.py` and `replay/wait_timing.py` provide bounded blocking sampling, cancellation draining and wait attribution; opt-in engineering helpers only. See `replay/README.md` and `replay/sampling-evidence.json`. No new public benchmark claim or measurement entry.
+- **Concurrent-controller diagnostics:** `replay/resource_sampler.py` and `replay/wait_timing.py` provide bounded blocking sampling, cancellation draining and wait attribution; opt-in engineering helpers only. See [scope and evidence](replay/README.md#concurrent-controller-sampling-and-wait-diagnostics). No new public benchmark claim or measurement entry.
 
 - **Model-free single-task adapter:** `replay/workload.py` reuses normalized command/wait semantics with current pVisor CLI and optional AgentENV transports. See `replay/README.md` for initialization, evaluator classification and create-through-cleanup timing. This is engineering-only tooling, not a replacement for B-REPLAY native context recovery, a prepared density campaign, or evidence for historical offload gains. It does not change the unprepared `agent/swe_resident.json` measurement/publication entry.
 

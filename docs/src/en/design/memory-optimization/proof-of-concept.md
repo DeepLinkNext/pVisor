@@ -21,7 +21,7 @@ The recorded macOS approach handles cold blocks on the host: observe RAM ranges 
 
 The benefit depends on content duplication, compressibility and the length of cold windows. Observation changes guest access permissions, and restoration costs transport, validation and remapping. Write-heavy workloads or repeated full-working-set scans may consume the initial savings quickly. Memory and execution latency must be evaluated together.
 
-The experimental macOS / Apple Silicon implementation recorded on 2026-10-03 was disabled by default. Its first version used a foreground pool and explicit CLI/SDK integration. Pool-restart recovery and whole-system physical-memory acceptance were incomplete. The [experiment log](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/notes/macos-memory-sharing.md) describes the tested revisions, not a runnable procedure for the current checkout. The original evidence directory `review_project/06-evidence/macos-memory/` is not distributed with the repository.
+The experimental macOS / Apple Silicon implementation recorded on 2026-10-03 was disabled by default. Its first version used a foreground pool and explicit CLI/SDK integration. Pool-restart recovery and whole-system physical-memory acceptance were incomplete. The [experiment log](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/notes/macos-memory-sharing.md) describes the tested revisions, not a runnable procedure for the current checkout.
 
 ## 2. Core design {#core-design}
 
@@ -183,7 +183,7 @@ These are retained repository experiments and the latest operation-quota validat
 
 ### From mechanisms to full VMs {#correctness-evidence}
 
-| Evidence file in `review_project/06-evidence/macos-memory/` | Result | Supported conclusion |
+| Evidence file | Result | Supported conclusion |
 |---|---|---|
 | `hvf-cow-probe.json` | Four native paths repeated three times; 12 groups passed | Shared bases, COW and cold restoration are feasible; no complete device path |
 | `pool-check.json` | Two clients with two 64 KiB references each retain one 271 B encoded object; disconnect/final collection passed | Cross-process deduplication and independent reference lifetimes, not total memory consumption |
@@ -257,10 +257,7 @@ Plan capacity around sustained working sets and peaks, including the pool proces
 Do not use this mode's backing file as a checkpoint or combine it with FUSE RAM compression or whole-VM offload. Before production integration, decide whether loss of running state on pool failure is acceptable. If it is not, establish recoverable content ownership before adding a daemon, automatic startup or higher concurrency. The next acceptance run should report sustained memory, restoration tails, maintenance pauses, throughput and cleanup together, retaining failed samples.
 
 
-## 6. Converged version and product integration {#v1-integration}
-
-The recorded first version converged on an explicitly enabled experimental macOS / Apple Silicon v1: immutable shared compression, host cold-block observation, two-phase publication and private restoration. `--vm-memory-pool SOCKET` selects the VM executor; TOML uses `[vm].memory_pool`, and Rust SDK uses `VmSettings.memory_pool`. It is disabled when omitted; the old experimental environment variable remains a compatibility entry. This memory path requires neither guest zram nor the macFUSE RAM adapter.
-
+## 6. Pool integration {#v1-integration}
 Current service ownership belongs to `pvisor daemon`: enable its pool with `serve --sandbox --memory-pool`; it starts or reuses a detached `memory-pool --directory DIR` component using persisted private configuration. The current Linux physical-sharing pool uses a separate protocol; the recorded macOS compressed-pool measurements do not validate it. See [daemon pool activation](../../guides/daemon/index.md#memory-pool).
 
 ```bash
@@ -268,12 +265,5 @@ pvisor daemon serve --help
 pvisor daemon memory-pool --help
 ```
 
-The recorded macOS v1 default pool budgets were 16 MiB encoded payload, 8192 objects, 16 connections and 32768 references per connection; the reference budget covers 2 GiB RAM in 64 KiB blocks. That version's service flags set these four budgets independently; encoded payload excludes some heap metadata. 
-
-The service accepts only the current UID, uses socket permissions 0600 and refuses to overwrite an endpoint. SIGINT/SIGTERM closes connections, waits for reference cleanup and removes its own socket. Stopping the pool fails dependent live VMs. That version was an operator-managed foreground component, without automatic restart or content recovery; these are historical limits, not current daemon defaults.
-
-The v1 integration check used the shipped pool and explicit SDK option without the old pool environment variable in the parent. Two real VMs passed shared-object, restoration, independent-write and exit checks; service exit and socket cleanup passed in about 36.6 s, without host-guard errors. Raw evidence is `v1-product-integration.json`. Targeted Rust regression, Clippy and installation/packaging results are recorded in the convergence report.
-
-After first-version integration, the experiment matrix stops expanding. Existing performance, measurement and pool-failure limits remain documented. Longer pressure coverage, full physical attribution and restoration-tail optimization are follow-up work driven by concrete usage feedback, not claimed as solved by v1.
-
+The macOS prototype restricted the socket to the current UID (0600). Two VMs verified shared objects, private restoration and independent writes. Pool loss was fatal to dependent VMs; restart recovery, sustained pressure and whole-system physical savings were not established.
 For current CLI parameter combinations, savings, and access costs, see the [VM memory experiment report](../../benchmarks/vm-memory/index.md). Historical datasets support only their recorded versions.

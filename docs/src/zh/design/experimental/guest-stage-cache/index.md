@@ -17,7 +17,7 @@
 | 性能状态 | 尚无该方案的真实 VM 性能数据；请求减少与端到端收益分别验收 |
 | 后续 profile | frozen 执行基线、独占 stage、受协议管理的缓存更新 |
 | 接口状态 | 下列类型、字段和消息名表达拟议语义，尚未形成 wire ABI 或公开 Rust API |
-| 实施入口 | [里程碑、分工和验收矩阵](#implementation-plan) |
+| 验证 | [范围和验收矩阵](#implementation-plan) |
 
 先验证现有 FUSE 缓存与 zero-message open 的适用范围，再研究分页元数据导入和混合 stage 视图。第一阶段的结果只适用于列明的只读 profile；扩展到可写 stage、live baseline 或其他平台需分别验收。
 
@@ -331,7 +331,7 @@ native FD 数字不能序列化为恢复依据。可淘汰缓存与不可丢弃�
 
 ### 2.9 实施计划与验收 {#implementation-plan}
 
-本计划面向 guest 内核、VMM、文件系统和性能方向的研究实现团队。先在真实 VM 中验证只读缓存与本地 open，再导入元数据，最后接入 stage 更新和恢复。所有里程碑目前均未完成；命令是后续实现的验证入口，不是本次已执行的测试记录。
+本 RFC 尚未实现。下列命令用于验证未来实现，不代表已通过测试。
 
 实现须保持 [设计中的不变量](#invariants)。阶段范围、协议模式和已通过的 profile 分别记录，不能用只读结果代替可写 workspace 的验收。
 
@@ -348,83 +348,7 @@ native FD 数字不能序列化为恢复依据。可淘汰缓存与不可丢弃�
 
 M1 可不修改 guest 内核；它验证预热后的机制，不能证明已实现元数据打包或优化冷启动。M2 之后才验收打包导入。M3、M4 在共同语义模型稳定后可分工研究，但两者的合同需共同评审，不能分别假定对方负责对象存活或更新排空。
 
-##### M0：先固定合同和基线
-
-1. 固定 Linux x86_64/KVM、guest 内核/配置、VMM、rootfs、lower、upper/work 和工具输入；记录源码和制品身份。
-2. 对照现有 open、copy-up、live/frozen baseline、负查找、目录 cookie、权限和错误时机。分别记录当前保证、原型范围和拟议合同变化。
-3. 定义只读准入证据：物理不可变来源、稳定 revision、静态授权、对象保留、权限字段完整、独占会话生命周期。不能仅用只读挂载或内容摘要代替。
-4. 在独立诊断批次记录 INIT、LOOKUP、GETATTR、READDIR、OPEN、READ、FLUSH、RELEASE、FORGET 和失败请求；区分初始化、priming、指定操作窗口及 teardown。
-5. 核对原本已命中的 FUSE 缓存和 O_PATH 行为。只对原先实际发生的请求讨论减少量。
-
-产出：合同清单、准入/能力矩阵、诊断 harness、完整计数记录和待评审事项。无法证明来源稳定的输入不进入 M1；失败记录不能转述为性能基线。
-
-##### M1：独立只读连接上的最小原型
-
-1. 使用受限只读 share，保持当前可写 workspace 路径。按连接协商和验证 no-open 行为，不直接对混合可写挂载返回 ENOSYS。
-2. 实现按可信 inode/对象服务 fh=0 的 READ 等已支持数据请求；保留整个不可变 revision，以保证本地 open 到首次 read 之间对象仍存活。
-3. 宿主按对象复用有界的只读 backing；规定并发首次打开、失败、淘汰、FORGET 和 teardown 的 owner。宿主数据 FD 数量不得随重复 open 无界增长。
-4. 检验 open/fstat/close 的完整窗口。单独记录首次 OPEN/FLUSH 探测；必要的 FLUSH/控制操作只有在 profile 合同允许时才能省略。
-5. 验证普通 read、并发 pread、mmap 缺页和 exec；有效 guest 数据缓存命中不建立后端数据绑定。每个数据实验保留完整字节校验。
-6. 保留资源不足和错误时机记录；需要改变合同的行为单独评审。未支持的锁、特殊文件和 I/O 形态明确拒绝或不准入。
-
-退出条件：真实 KVM 中只读语义通过；稳态 metadata/open 请求计数达到所声明目标；没有隐藏 FLUSH、错误回源或 FD 泄漏；首次探测、预热和资源成本已记录。出现机制收益后再投入导入和 stage 协议；性能未改善时先解释成本，不扩大功能范围。
-
-##### M2：把元数据包接入 guest 内核
-
-1. 明确采用全量导入还是有界分页；复用 lazy 索引构建经验，但单独定义 guest 格式、版本、校验、完整性与能力字段。
-2. 从 root/必要页开始导入 inode、目录项、原始 Unix 名称、symlink、硬链接组和内容描述；区分未加载、完整不存在和错误。
-3. 内核导入器做长度、offset、数量、深度、引用和循环检查。现有格式没有 xattr 时，不能声称已支持 ACL/安全属性；首版输入必须满足明确的权限 profile。
-4. 在当前固定内核上维护小范围 C 补丁，复用 VFS/FUSE 对象。协议和宿主解析优先 Rust；不为首版重写完整文件系统。
-5. 内核导入与页回源使用明确的锁和预算。并发页 miss 合并，不在全视图锁内等待 VMM；淘汰不回收仍被 FD 或 I/O 使用的对象。
-6. 分别测包构建、交付、内核解析、inode/dentry 实例化、首个 lookup 和稳态查询。预热扫描不能记成元数据包导入完成。
-
-退出条件：新 guest 的冷查询正确；完整索引可证明负查找；缺页和旧版本处理正确；恶意或损坏包不导致内核越界；峰值内存和导入成本在预登记预算内。包可分页时，应明确哪些第一次查询仍需要 VMM。
-
-##### M3：stage 感知的混合视图
-
-1. 从 frozen baseline、独占 upper/work、所有修改经 VMM 的 profile 开始。外部 stage writer、live mutable lower 和多 VM 共写明确排除。
-2. stage 元数据交付时授予已生效的对象保留引用；验证本地 open 后 unlink、rename、同名重建和缓存淘汰。首次 read 按旧对象绑定，不能按路径重开。
-3. 评审 per-object 本地 open 能力或内核扩展。连接级 no-open 无法仅对合格只读文件启用；O_WRONLY/O_RDWR、创建和截断先保留当前 VMM/copy-up 路径。
-4. 收集修改前后真实效果：目录项、属性、内容、backing、硬链接别名、whiteout/opaque 与子树。失败已产生部分效果时也发布实际状态。
-5. 实现更新序列、屏障、可靠传输、确认、缺口恢复和有界背压。首个原型可用全视图屏障，再根据诊断缩小范围。
-6. 复用 host owned-view 缓存的语义和测试经验；通过明确输入/结果共享合同，不搬出私有 cache 状态，不假定 host FUSE 通知已能到 guest。
-7. 内容缓存单独验收。保持 lower 旧打开绑定与 copy-up 新绑定的现有语义，证明同一 FUSE inode 的共享页缓存不会混淆 backing；未证明前限制该内容缓存能力。
-8. 增加可执行交错测试：旧页晚到、修改与本地 open 竞争、跨队列发布、ACK 等待、丢更新、重复释放、未知提交和部分失败。
-
-退出条件：单线程语义、并发线性化、对象生命周期和失效覆盖均通过；缓存故障不会留下可继续使用的旧视图。若局部协议复杂度或屏障成本过高，记录限制并保留 M2 的只读能力。
-
-##### M4：恢复与运行生命周期
-
-1. 接入既有 Execution/supervisor、CPU/device 静默和文件系统 freeze owner。需要 guest 刷新/确认时，在 CPU 和相应设备通路仍可工作时完成。
-2. 保存协议模式、base/stage、策略、对象引用和打开绑定；把缓存与不可丢弃引用分别处理。native FD 数字不进入持久恢复合同。
-3. 覆盖 Unbound、Bound、正在绑定、在途 I/O 和缓存更新未排空的边界。冻结后状态须明确，不留下等待被冻结 guest 的工作线程。
-4. 被删除但仍被打开的 stage 对象要有可恢复 backing；无法保存时明确拒绝该 profile 的 checkpoint，不能重开当前同名文件。
-5. fork 后 upper 和对象 owner 独立，immutable base 按有效 revision 共享。验证父子写入、淘汰、释放与退出互不污染。
-6. 分别验收完整 VM 保存/恢复与 stage seal/export；virtqueue 排空不能代替 guest 脏页处理，缓存更新 ACK 不能代替持久化。
-7. 拒绝未知必要协议特性和不兼容快照模式。协议升级与运行中切换需要单独设计，不通过逐 inode 回退绕开连接级 no-open。
-
-退出条件：缓存启用的 profile 不削弱已有 seal/snapshot/fork 合同；故障释放和恢复可复核。KVM、HVF、其他架构和不同挂载形态分别记状态。
-
-##### M5：性能验收与产品接入
-
-先登记实验协议和预算，再构建冻结候选制品。正式性能批次通过后，决定是否接入真实实验开关；开关默认关闭，有实际能力检查，CLI、Host 请求、runner spec 和恢复模式一致。
-
-只有在适用范围内有净收益、非目标负载未超过允许退化、资源成本可接受时才扩展。没有收益或维护成本高于收益时，可退役具体路线并保留实验结论。用户性能页面仅在用户结论确实变化后更新。
-
-#### 2.9.2 工作包与代码接点
-
-| 工作包 | 主要接点 | 负责的交付 |
-|---|---|---|
-| guest 内核缓存 | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/fw/README.md)、FUSE/VFS 补丁与内核配置 | 元数据导入、本地 open、页缓存归属、版本检查、内核预算 |
-| VMM 文件服务 | [virtio-fs](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs)、[VM API](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) | 可信对象引用、无 handle 数据服务、绑定、队列与更新协议、设备保存 |
-| stage 与观察语义 | [OverlayCore](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md)、[FilesystemService](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | 合成/copy-up、baseline、实际修改效果、部分失败和 seal |
-| host 缓存经验 | [OverlayFs](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md) | 对照已有 owned-view 合同、失效覆盖和失败测试，保留适配器边界 |
-| image 与导入格式 | [共享镜像设计](../../lazy-image-v2.md) | revision、索引、内容校验、权限数据完整性、格式与构建证据 |
-| guest 用户态控制 | [pvisor-guest](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-guest/README.md) | 必要的初始化/确认；不把常规 stat/open 转到 guest 用户态服务 |
-| 生命周期与接入 | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime)、[environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | 准入、freeze、恢复、fork、实验配置与 Host 权限边界 |
-| 验证与性能 | [规格](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)、[benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | 候选规格、故障与交错测试、真实 VM harness、原始证据和统计 |
-
-#### 2.9.3 正确性验收矩阵
+#### 2.9.2 正确性验收矩阵
 
 以下是候选用例，不是已人工批准的规格。每例记录 profile、前置状态、并发顺序、结果、错误和资源释放；单元测试与真实 VM 测试分别标识。
 
@@ -453,7 +377,7 @@ M1 可不修改 guest 内核；它验证预热后的机制，不能证明已实�
 
 先用可控交错 runner 测试协议和对象生命周期，再用真实 KVM guest 验证 syscall/VFS 行为。宿主 mock 的 PASS 不等同于真实内核行为通过。
 
-#### 2.9.4 实现后的验证入口
+#### 2.9.3 实现后的验证入口
 
 按实际修改选择命令，完成目标 crate 测试、受影响消费者编译和必要的真实平台验证：
 
@@ -476,9 +400,9 @@ mise run fw -- test
 
 修改公开 API 时，从 crate 外部经 `api` 测试合同，执行已有边界 guards，并以 warnings denied 检查 rustdoc；不为测试暴露内部状态。产品规格与相关回归位于 `tests/spec/<feature>/`，修改时运行 `mise run test-spec-fixtures` 和受影响的 Scrut 场景；人工审核遵守[规格规则](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)。AI 不执行 approve/revoke，不改真实 `REVIEWED.toml` 或 `.approved/`，不弱化已有 claims/checks/xfail。
 
-#### 2.9.5 性能实验协议
+#### 2.9.4 性能实验协议
 
-##### 2.9.5.1 注册与可复现入口
+##### 2.9.4.1 注册与可复现入口
 
 正式工程对照归属 [B-FS-ENG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-eng)，请求成本诊断归属 [B-FS-DIAG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-diag)。实现与测量前复核 [注册表](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv)及 [filesystem 入口](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/filesystem/README.md)。当前 `filesystem/ab.json` 和 `diagnostic.json` 仍要求具体单条件命令；先准备可重复执行的 harness，再开始测量。
 
@@ -486,7 +410,7 @@ mise run fw -- test
 
 原始输入清单、harness、冻结源码、制品、日志、逐次样本与校验保存在实验所属 `.data/`；加工 CSV 和结论在工程报告中引用。不将研究 A/B 写入用户性能表。
 
-##### 2.9.5.2 对照与资源预算
+##### 2.9.4.2 对照与资源预算
 
 优先使用相同二进制、固件、输入和配置，仅切换真实缓存机制；必须更换内核/制品时，冻结同一源码基线，只应用所测改动，分别记录身份和差异。
 
@@ -494,7 +418,7 @@ mise run fw -- test
 
 测量前登记目标负载、最小有用改善、允许退化、导入/更新成本和内存/FD 上限。共同预算至少覆盖 guest 元数据/inode/dentry/页缓存、宿主对象引用/FD、在途请求/更新队列以及 helper/node 的真实成本；共享文件的实际内存归属单独解释，不重复相加或省略。
 
-##### 2.9.5.3 负载与冷/热条件
+##### 2.9.4.3 负载与冷/热条件
 
 | 负载 | 主要问题 | 必要分列 |
 |---|---|---|
@@ -509,7 +433,7 @@ mise run fw -- test
 
 宿主缓存温度和 guest 缓存温度分别定义。新 guest 不代表宿主冷磁盘；预热数据或解释器会影响首次访问。冷缓存实验采用隔离可复现输入/环境，不在共享开发机上随意 drop_caches。
 
-##### 2.9.5.4 采样与有效性
+##### 2.9.4.4 采样与有效性
 
 每条件至少 30 个正式样本，按预登记 seed 随机平衡配对；每组先做 3 次预热并保留记录。诊断、试验性调参和失败重跑分别成批，不与冻结后的正式样本混合。
 
@@ -517,7 +441,7 @@ mise run fw -- test
 
 预检确认仪器和负载可用，再冻结正式批次。发现新问题需停批、修复、重新冻结，并保留原失败批次；不持续追加样本直至区间看起来显著。
 
-##### 2.9.5.5 计时边界与统计
+##### 2.9.4.5 计时边界与统计
 
 分别报告工具内部时间和完整 Execution 时间。后者至少覆盖每次元数据准备/交付、VM 启动/导入、工具、seal、请求的 checkpoint/export 和 teardown。离线镜像构建另列；给出首次使用和复用的成本，不能把新增导入移到计时区间外。
 
@@ -525,7 +449,7 @@ mise run fw -- test
 
 同时报告 CPU、IO、峰值/稳态内存、对象引用/FD 数、缓存命中和回收成本。并发吞吐与密度使用独立负载和预算验收，不由单 VM 时间外推。
 
-##### 2.9.5.6 独立诊断与机制证明
+##### 2.9.4.6 独立诊断与机制证明
 
 正式计时关闭会影响性能的 profile/tracing，另跑诊断批次。记录全部 PID/component/instance 的最终计数、协议序列和资源状态；缺记录、额外实例或失败均要解释，不能固定忽略线程实例。inclusive spans 不相加为精确时间归因。
 
@@ -577,21 +501,7 @@ EROFS 提供 guest 原生的只读 inode、目录和内容布局，可作为不�
 
 首版从有界 root/必要页开始，并保留全量导入作为对照。最终选择依据冷启动、首个 lookup、目录遍历、峰值内存和多 VM 密度，不能只比较预热后的查询时间。
 
-### 3.3 C、Rust 与 API 归属
-
-| 实现位置 | 优先选择 | 原因与代价 |
-|---|---|---|
-| guest FUSE/VFS 扩展 | 小范围 C 补丁 | 复用现有内核接口与缓存；生命周期和输入边界由实现明确维护 |
-| 宿主协议、对象管理与 guest 用户态控制 | Rust | 沿用现有 crate、所有权与 API 模型；协议和对象预算仍需显式设计 |
-| 自研 Rust 内核文件系统 | 单独的研究工作包 | 需要文件系统安全抽象、no_std 工具链及固定内核适配；首版维护成本较高 |
-
-新增宿主对象管理、内容供给、stage 更新和恢复代码优先 Rust；guest 用户态控制继续使用 `pvisor-guest`。必要的 guest FUSE/VFS 扩展优先维护小范围 C 补丁，复用内核已有缓存。
-
-当前固件固定 [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile)，该系列 Rust kernel crate 未提供完整文件系统接口；内核 Rust 需要安全抽象和 no_std 工具链。[该系列源码](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs)、[Rust 内核接口说明](https://www.kernel.org/doc/html/v6.12/rust/general-information.html) 若选自研 Rust 内核模块，接口建设、回移和跨架构验证单独列项。
-
-跨 crate 契约集中于拥有者的 API，使用统一声明和明确的 Unsupported 错误，不复制等价 DTO，不暴露私有 VMM 或 Core 状态。固件补丁遵循 Linux 许可证及对应源码交付流程。
-
-### 3.4 资源预算与收益判断
+### 3.3 资源预算与收益判断
 
 缓存预算覆盖元数据页、guest inode/dentry、本地打开状态、对象保留、宿主 FD、内容页、在途 I/O 和更新队列。既有 node/cache/helper 也计入整机预算。共享元数据或内容不代表各 VM 的 inode/dentry 和页缓存免费。
 
@@ -606,17 +516,3 @@ EROFS 提供 guest 原生的只读 inode、目录和内容布局，可作为不�
 ```
 
 共享镜像的离线构建和每次 Execution 的导入分别记录；给出首次使用及复用成本。正式 A/B 比较总耗时、CPU、内存、IO 和吞吐，诊断批次解释请求减少。性能门槛和容忍预算在测量前登记，按置信区间和完整正确性判断。
-
-### 3.5 研究问题与决策门
-
-| 问题 | 决策所需证据 |
-|---|---|
-| 元数据全量导入还是分页按需？ | 冷启动、首个 lookup、目录扫描、峰值内存和多 VM 密度 |
-| 独立只读连接能减少哪些 open/close 请求？ | INIT/LOOKUP/GETATTR/OPEN/FLUSH/RELEASE/FORGET 完整计数与语义验证 |
-| 如何保留未绑定的 stage 对象？ | unlink/rename/同名重建/淘汰的交错测试，FD 和引用预算 |
-| 混合视图如何做到精确更新？ | alias/subtree 覆盖、乱序响应、部分失败、线性化和背压测试 |
-| 需要哪些 guest 内核扩展？ | 固定内核上的最小补丁、构建/恢复兼容性和维护成本 |
-| FUSE 缓存或 EROFS 哪条更合适？ | 相同输入、权限、预算与冷/热条件下的受控工程 A/B |
-| 净收益能否保留到产品流程？ | 含启动、seal、保存/恢复及资源成本的端到端结果 |
-
-每个问题由 [实施计划](#implementation-plan)中的独立工作包产出可复核的代码、测试和原始证据。只读机制成功后，再决定 stage 扩展和产品接入范围。
