@@ -66,4 +66,4 @@ pVisor 拥有单次执行的边界与观察；单节点 daemon 拥有本机 sand
 
 ## 公开材料与写作参考 {#references}
 
-当前没有登记以 pVisor 为研究对象的正式论文、外部报告或演讲；可引用的项目技术材料是仓库中的设计文档与基准证据（如[回放保真度](../../benchmarks/replay-fidelity.md)），引用时带上报告日期、机器、执行器、任务和统计口径。设计文档的写作方式与开源项目表达参考维护在仓库的 [docs/README.md](https://github.com/DeepLink-org/pvisor/blob/main/docs/README.md)，不在这里重复。
+当前没有登记以 pVisor 为研究对象的正式论文、外部报告或演讲；可引用的项目技术材料是仓库中的设计文档与基准证据（如[回放保真度](../../benchmarks/replay-fidelity.md)），引用时带上报告日期、机器、执行器、任务和统计口径。设计文档的写作方式与开源项目表达参考维护在仓库的 [docs/README.md](https://github.com/DeepLinkNext/pVisor/blob/main/docs/README.md)，不在这里重复。

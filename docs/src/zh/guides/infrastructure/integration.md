@@ -37,20 +37,20 @@ daemon 实现部分 OpenSandbox 1.1.0 和 E2B Python SDK 2.59.0 profile。`prepa
 
 先通过[离线任务](../../start/first-run.md)验证本机环境，再决定是否需要嵌入 Runtime。脚本或现有训练器可以调用 CLI，并用[机器可读输出](../../reference/json-output.md)保留任务与执行结果的关联。
 
-Rust 应用直接管理 executor、drivers、等待和清理。取消请求、进程退出、资源回收与终态发布有不同时间点；接入时需要按照[执行模型](../../design/execution-model.md)保留相应所有者。API 入口见 [Runtime README](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/README.md)，验证步骤见[集成检查](../../reference/stability.md)。
+Rust 应用直接管理 executor、drivers、等待和清理。取消请求、进程退出、资源回收与终态发布有不同时间点；接入时需要按照[执行模型](../../design/execution-model.md)保留相应所有者。API 入口见 [Runtime README](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/README.md)，验证步骤见[集成检查](../../reference/stability.md)。
 
 ## containerd 集成 {#containerd}
 
 shim 将 containerd task/exec 操作接到 host 或显式选择的 VM 路径。它与原生 CLI 的 OCI executor 是不同入口：后者通过 `pvisor spawn --executor container` 调用 `runc`/`crun` 并保持 Session 流程。
 
-VM shim 的 CPU/RAM 注解配置 VM 形状；部分宿主 OCI 约束被接受为 no-op，不能据此推断对应限制已在 guest 中强制生效。注册、guest exec、挂载和支持范围见 [shim README](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md)。从注册成功到实际部署，还需验证工作负载要求的控制和数据路径。
+VM shim 的 CPU/RAM 注解配置 VM 形状；部分宿主 OCI 约束被接受为 no-op，不能据此推断对应限制已在 guest 中强制生效。注册、guest exec、挂载和支持范围见 [shim README](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md)。从注册成功到实际部署，还需验证工作负载要求的控制和数据路径。
 
 在 Linux 节点上，可通过 `/etc/pvisor-shim/config.json`（或
 `PVISOR_SHIM_CONFIG` 指定的文件）的 `vm.default_network` 为没有
 `io.pvisor.vm.network` 注解的 VM 任务设置默认出口策略。启用 `vm.auto_expose`
 后，符合条件的 guest TCP 监听端口会转发到 Pod 网络命名空间。转发需要 guest
 控制通道，由 Pod NetworkPolicy 和服务本身的认证控制访问。
-[Shim 节点配置](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md#node-config)
+[Shim 节点配置](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md#node-config)
 
 ## 镜像缓存是共享服务 {#cache}
 

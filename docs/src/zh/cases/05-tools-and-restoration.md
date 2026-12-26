@@ -10,7 +10,7 @@
 
 **违反示例**：prepare-only 执行历史命令。
 
-运行与断言：[Scrut S-USE-015](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/replay/S-USE-015.md)。
+运行与断言：[Scrut S-USE-015](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/replay/S-USE-015.md)。
 
 ### S-USE-016：完整执行 checkpoint 必须检查能力
 
@@ -20,6 +20,6 @@
 
 **违反示例**：忽略 execution 选项或拒绝后修改 Session。
 
-运行与断言：[Scrut S-USE-016](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-USE-016.md)。
+运行与断言：[Scrut S-USE-016](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-USE-016.md)。
 
 [返回学习路线](index.md)

@@ -1,6 +1,6 @@
 # S-LAZY-002: Lazy publication extends image commands without a duplicate cache tree
 
-**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Root and image help expose equivalent push entry points and their
 explicit destination, pull exposes

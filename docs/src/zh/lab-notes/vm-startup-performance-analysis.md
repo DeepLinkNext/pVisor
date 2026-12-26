@@ -1,6 +1,6 @@
 # VM 启动：技术分析与实验记录
 
-> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv)。
+> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv)。
 
 > 注：文中「本地原始记录」及 `docs/src/assets/benchmarks/.data/` 等路径指向测量时的本地归档，未随仓库或站点发布，仅用于批次溯源。
 
@@ -54,7 +54,7 @@ Shell 使用 128 MiB guest RAM，工具使用 16 GiB，网络使用 1 GiB；它�
 
 两种配置都启用 SMP、KVM guest、CPU mitigations、seccomp/filter、namespaces、virtio-mmio、virtio-fs、virtio-net、IPv4。裁剪配置关闭 PCI、ACPI、guest security/SELinux 和 audit；两者仍启用 `CONFIG_BLOCK`，不能将设备裁剪概括成所有块设备基础设施都消失。配置变化不构成相同加固程度的对照。这里只验证上述 HTTP 和私有内存恢复负载，没有建立完整设备、TLS/DNS/UDP/IPv6、安全逃逸或 SDK 状态恢复的兼容性保证，也没有证明启动、物理内存或密度收益。
 
-能力检查和实际配置选项 CSV 保存在本地批次或归档中，保留批次时间、样本数和摘要关联；两批独立原始报告、逐次输出、快照、输入清单、构建与审核回执保留在本地 `.data/`。复现见[内核配置实验手册](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#paired-kernel-configuration-experiment)。启动与完整任务收益需使用当前 CLI 另跑正式配对计时，不能由能力通过或文件尺寸推出。
+能力检查和实际配置选项 CSV 保存在本地批次或归档中，保留批次时间、样本数和摘要关联；两批独立原始报告、逐次输出、快照、输入清单、构建与审核回执保留在本地 `.data/`。复现见[内核配置实验手册](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#paired-kernel-configuration-experiment)。启动与完整任务收益需使用当前 CLI 另跑正式配对计时，不能由能力通过或文件尺寸推出。
 
 ## 1. 结论
 
@@ -433,7 +433,7 @@ QEMU q35 的 218 ms 不能代表 QEMU 的最低启动成本；关闭可选传统
 冻结的 Linux 协议使用宿主根 `/`、固定 firmware 与 release CLI，100 次采样、
 五次预热。Python 协调器测首条输出、检查每次运行，并复制 CLI 与 firmware
 固定制品身份。实际命令随批次 harness 保留；当前启动测量入口见
-[启动实验手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md)。
+[启动实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md)。
 
 本地原始记录 `docs/src/assets/benchmarks/.data/startup-linux-20261003.tsv`。本机逐次 stdout/stderr、预热日志和固定二进制保存在 `target/local-vm-validation-20261003/startup-linux-100/`。更换制品或 rootfs 后应重新测量，保留为新批次。
 

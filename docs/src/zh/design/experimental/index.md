@@ -21,7 +21,7 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 
 运行时 registry 在 `crates/pvisor/src/features.rs`，集中定义稳定名称、阶段、默认值与描述。`--feature NAME` 可重复或逗号分隔，默认不启用，未知名称明确拒绝；`--` 后保留给工作负载。查询中的 `enabled` 只表示注册默认值叠加本次 CLI 启用，不加载 Run 配置或验证实际运行。
 
-第一项注册为 `workload-aware-memory-offloading`，阶段 `experimental`、默认 `false`，开启 EXP-001 M0 观测，不开启自动卸载。最终 executor 必须为 VM；平台范围为 Linux x86_64/KVM 与 Apple Silicon macOS/HVF，HVF 尚未运行验收。配置支持 `[features]` 的 `workload-aware-memory-offloading = true`；CLI 启用覆盖配置的 false，省略保留配置。没有 CLI disable 或持久 feature enable 操作。既有 cold RAM 等参数不在本次迁移范围。
+`workload-aware-memory-offloading` 处于实验阶段，默认 `false`。它开启 EXP-001 M0 观测，不开启自动卸载。执行器必须为 VM。接入平台为 Linux x86_64/KVM 与 Apple Silicon macOS/HVF，HVF 尚未运行验收。在 `[features]` 下设置 `workload-aware-memory-offloading = true`，或在 CLI 启用。CLI 启用覆盖配置的 `false`，省略则保留配置。CLI 不能禁用该功能或持久保存选择。冷 RAM 参数独立配置。
 
 功能选择通过 Host 请求、RunConfig、runner spec 显式传递；native runner 实际调用 `VcpuObservationControl`。新增实验能力需先完成真实接入和支持范围检查，再加入 registry，不能登记空开关。用户接口详见[CLI 参考](../../reference/cli.md#features)。
 
@@ -43,7 +43,7 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 4. 优先复用现有 Runtime、控制 owner、CPU/device quiescence、存储和证据模型，不另造终态所有者。
 5. 公共 VM 接口遵守 `crates/pvisor-vm/README.md`；不同后端支持范围明确，不把 KVM/HVF 或映射形态混为一谈。
 6. 实现前逐级阅读目标目录 README。测量前遵守 `benchmark/REGISTRY.md`，登记或明确复用适当实验协议；原始数据放 `.data/`，不能把手动操作数据当自动策略收益。
-7. 语义规格遵守[规格规则](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md)，PASS 与人工批准分开；AI 不操作真实审批账本/快照，不弱化 claims/checks/xfail。
+7. 语义规格遵守[规格规则](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)，PASS 与人工批准分开；AI 不操作真实审批账本/快照，不弱化 claims/checks/xfail。
 8. 本目录不保存真实凭据、用户轨迹、VM镜像或构建产物。
 
 ## 第一项能力

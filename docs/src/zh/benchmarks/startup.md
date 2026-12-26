@@ -39,7 +39,7 @@ Ready 截止到校验后的首条 shell 标记。Firecracker 在校验标记和�
 
 串行配对下，命中节省的时间中位数为 65.63 ms（`Running`，95% bootstrap 区间 63.48–66.76 ms）和 56.72 ms（首条命令完成，54.98–58.59 ms）。没有请求在 1 ms 内返回 `Running`。双请求实验共 82 个请求，41 个命中、41 个回退；这是每轮只有一个预留槽位的结果，不是生产命中率，也不能把并发回退时间和串行冷启动之差归因于预热池。
 
-该批次于 2026-11-22 测量，无失败、未剔除有效操作；P95 仅供参考。它衡量本地 daemon，不含 SDK 或远程网络，也**不与下方命令行数据做跨运行时排名**。见[预热池实验复现步骤](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md#daemon-vm-warm-pool)。
+该批次于 2026-11-22 测量，无失败、未剔除有效操作；P95 仅供参考。它衡量本地 daemon，不含 SDK 或远程网络，也**不与下方命令行数据做跨运行时排名**。见[预热池实验复现步骤](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md#daemon-vm-warm-pool)。
 
 ### 各配置的 Ready 时间 {#ready}
 
@@ -64,6 +64,6 @@ pVisor VM 的 Ready 中位数为 130.71 ms，位于 Docker rootless 的 105.03 m
 
 ### 来源与复现 {#run}
 
-统计、源码与制品来源和原始记录保存在对应本地批次或文档数据归档。复现见[启动实验手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md)，被测制品见[来源 JSON](../assets/benchmarks/startup-timing.provenance.json)。
+统计、源码与制品来源和原始记录保存在对应本地批次或文档数据归档。复现见[启动实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md)，被测制品见[来源 JSON](../assets/benchmarks/startup-timing.provenance.json)。
 
 [比较方法](index.md#interpretation)

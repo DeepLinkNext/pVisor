@@ -1,6 +1,6 @@
 # S-LAZY-008: Push admission never guesses a destination or pulls a missing image
 
-**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Explicit publication rejects relative/credential-bearing or
 read-only destinations. Missing ordinary images and prepared templates do not

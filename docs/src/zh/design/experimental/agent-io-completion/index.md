@@ -17,7 +17,7 @@
 
 guest 页缓存可以合并小写入、提前返回普通 write。Linux FUSE 的 writeback-cache 已提供这种能力；部分页写入还可能触发回读，即使文件以 O_WRONLY 打开。[FUSE I/O 模式](https://docs.kernel.org/filesystems/fuse/fuse-io.html)
 
-早期 `0042-fuse-batched-writeback.patch` 使用 1 MiB/10 ms 提交条件、16 MiB 高水位和 256 句柄上限。当前 0048/0049 改为按实际脏页与临时 WRITE 页计账，软目标为 guest 可用 RAM 的 1/8、限制在 16–256 MiB，仍保留 256 个句柄 lease；具体提交条件见 [VM 缓存合同](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-vm/README.md)。数据仍在 guest pagecache。host 文件请求执行期间持有 guest RAM lease，直到 used-ring 发布才释放。扩大 guest 缓冲会增加可合并的数据，也会增加未转移的脏数据和可能需要 offload 的 RAM。
+早期 `0042-fuse-batched-writeback.patch` 使用 1 MiB/10 ms 提交条件、16 MiB 高水位和 256 句柄上限。当前 0048/0049 改为按实际脏页与临时 WRITE 页计账，软目标为 guest 可用 RAM 的 1/8、限制在 16–256 MiB，仍保留 256 个句柄 lease；具体提交条件见 [VM 缓存合同](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md)。数据仍在 guest pagecache。host 文件请求执行期间持有 guest RAM lease，直到 used-ring 发布才释放。扩大 guest 缓冲会增加可合并的数据，也会增加未转移的脏数据和可能需要 offload 的 RAM。
 
 目标流水线需要一个明确的所有权交接点：host 已经拥有输入字节、目标对象和预算之后，后台 I/O 才能脱离 guest RAM 继续执行。仅把同步 pwrite 放在线程里，或把 guest 地址传给 io_uring，仍然依赖 guest 内存。io_uring 的读写数据缓冲必须保持有效直到完成。[liburing 缓冲生命周期](https://github.com/axboe/liburing/blob/master/man/io_uring.7)
 
@@ -160,7 +160,7 @@ WB=0 的 close 仍通过 FLUSH 排空，因此收益重点是保持打开文件�
 
 ### 2.10 当前验证记录 {#validation}
 
-2026-10-17：完成现有 writeback、Gateway、OverlayNet、VM RAM gate 和 Execution 控制的静态核对，并实现 host 写缓存基础。当时 guest 通道、自动恢复与新性能实验尚未实现；M0 的后续进展见下文。完整 IOCP 的待执行语义检查至少包括阻塞写期间 offload 无 RAM 访问、最后句柄关闭后 unlink/syncfs、完成空洞、短写/ENOSPC、满队列同步退出，以及完成与人工暂停/取消竞争。
+完整 IOCP 仍需验证：阻塞写期间 offload 不访问 guest RAM，最后句柄关闭后的 `unlink`/`syncfs`，完成空洞，短写和 `ENOSPC`，满队列同步退出，以及完成与人工暂停或取消的竞争。
 
 host 缓存基础的 Linux 验证：`mise run test -- pvisor-vm -- --test-threads=8` 通过 486 项、跳过 8 项（含 25 项新增缓存/协议检查）；文件系统/API/快照子集 192 项通过。沙箱内未暴露 `/dev/kvm` 的硬件检查失败，访问实际 KVM 后完整套件通过。CLI 与 VM shim 消费者编译检查通过。真实 KVM 的既有 `guest_writeback_case` 在 host 缓存开启、guest WB=0 时通过正常全流程及故障流程：256 个文件与 32 MiB 连续写、关闭/读取/重命名/删除/卸载验证通过，文件大小限制造成实际 64 KiB 短写后，最终 guest 状态为 125。以上是正确性记录，不是吞吐或延迟提升的测量。
 

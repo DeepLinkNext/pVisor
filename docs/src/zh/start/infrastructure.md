@@ -11,7 +11,7 @@
 完成[执行基础设施环境准备](installation.md#vm-and-oci)，在该节点的仓库根目录运行示例；尚未获取仓库时：
 
 ```bash
-git clone https://github.com/DeepLink-org/pvisor.git
+git clone https://github.com/DeepLinkNext/pVisor.git
 cd pvisor
 ```
 
@@ -66,7 +66,7 @@ JSON 应包含任务和执行身份，以及两条工具调用的 `steps`。逐�
 
 全部工具成功时，适配器收集并保存反馈后释放 stage，记录目录仍保留。不需要再对 `last` 执行 apply/drop；此示例自行管理它的任务与 stage，也不会把候选补丁自动合入宿主项目。
 
-工具返回非零或超时时，反馈和 stage 会保留，调用脚本返回失败。VM、准备或收集错误会显示 `Execution error`；保留报错及已有记录，按[示例错误契约](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/07-vm-task)定位后再清理，避免用 `last` 操作其他任务。
+工具返回非零或超时时，反馈和 stage 会保留，调用脚本返回失败。VM、准备或收集错误会显示 `Execution error`；保留报错及已有记录，按[示例错误契约](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/07-vm-task)定位后再清理，避免用 `last` 操作其他任务。
 
 | 现象 | 下一步 |
 | --- | --- |
@@ -93,7 +93,7 @@ feedback = execute(task, EXAMPLE / "candidate.patch")
 
 示例中的 `execute` 是一个同步执行固定命令批次的适配函数，不包含远程调度或根据反馈生成下一次调用的 Agent 循环。
 
-任务格式、错误处理和清理规则见[示例 README](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/07-vm-task)。
+任务格式、错误处理和清理规则见[示例 README](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/07-vm-task)。
 
 <a id="pause-resume"></a>
 <a id="offload-resume"></a>

@@ -1,6 +1,6 @@
 # Snapshot subsystem: consistency and state storage
 
-Native VM and storage SDKs provide complete-state sealing, RAM encodings, base references and restoration. The CLI exposes native full execution capture and restore through ordinary Sessions, not a standalone `pvisor snapshot` workflow; existing stores are not automatically converted into Session checkpoints.
+Native VM and storage SDKs provide complete-state sealing, RAM encodings, base references and restoration. The CLI captures and restores execution state through Sessions. Existing stores are not automatically converted into Session checkpoints.
 
 ## The consistent cut: work remaining after CPUs park {#consistent-cut}
 
@@ -23,11 +23,15 @@ Network peers do not rewind with a local snapshot, so the current native Session
 
 ## Storage and internal lifecycle {#storage-contract}
 
+[ADR 0006](https://github.com/DeepLinkNext/pVisor/blob/6cdc64957d0fb085a18443e74d96da085d3ee37f/docs/src/en/design/decisions/0006-stage-snapshot.md)
+was accepted on 2026-10-04: capture the writable stage and pin each immutable
+base by identity. A path or image tag alone cannot identify an immutable base.
+
 Sealed objects retain compatibility bindings, CPU/device state and RAM, plus filesystems actually captured by their profile. Immutable bases and compressed content support reuse while restored writes remain private. Ordinary boot does not automatically share guest anonymous RAM.
 
 The `SnapshotStore` SDK retains validation, references and GC. `open_for_restore`/`ram_reader` provide leased demand reads. `open_owned_stage_for_restore` and `materialize_owned_stage` copy stages authenticated by local publication, retaining compatibility, base pins, topology checks and publication leases; externally modified payloads are unsupported. Full audits continue through `open`/`open_for_restore`.
 
-The RAM server/watchdog use private native-runner modes with EOF drain and cleanup. They do not require a public `snapshot` command or change `run` arguments and default execution.
+The RAM server and watchdog use private native-runner modes with EOF drain and cleanup.
 
 ### Host-only snapshot RAM mounts {#ram-runtime}
 
@@ -47,15 +51,9 @@ pvisor checkpoint list last --json
 pvisor fork last --state workspace --stage ./stage/branch -- codex
 ```
 
-The former save maps to suspend; resume continues the current head, while fork --state execution --checkpoint ID restores history or creates branches. Former run uses ordinary run --executor vm; list/delete/gc and base import/verification belong to Session checkpoint commands. Native VMs with no network devices, private RAM and owned complete rootfs support capture-and-continue and full restoration; ordinary run configuration is not changed automatically. See the [CLI reference](../reference/cli.md#full-vm-execution-checkpoints) for entries and limits, and [Session checkpoint design](session-checkpoint-cli.md#10-当前实现与验收边界) for handoff.
+Use `suspend` to save the execution and `resume` to continue the suspended head. Use `fork --state execution --checkpoint ID` to branch from a saved execution. Native VM capture and restoration require private RAM, an owned complete rootfs and no network devices. See the [CLI reference](../reference/cli.md#full-vm-execution-checkpoints) for limits and [Session checkpoint design](session-checkpoint-cli.md#10-当前实现与验收边界) for handoff.
 
-The [single-node daemon](daemon/index.md) uses native VM execution, but does not implement capture/restore APIs. Its pause/resume is acknowledged live vCPU control on the same Execution, not cgroup freeze or a snapshot. Snapshot, checkpoint/fork, stage/apply and offload APIs remain absent. Do not use retired Cluster controls as snapshot entries.
-
-Native node backing ownership remains separate from daemon lifecycle; see the [daemon architecture](daemon/index.md).
-
-## Historical evidence {#historical-evidence}
-
-Standalone snapshot correctness/latency records from 2026-10-03/04 belong to their recorded source/artifacts. Historical harnesses require an explicit archived binary that still supports the retired command; the current binary cannot reproduce them. They are not evidence of delivered ordinary Session execution profiles. Raw data remains in [VM memory experiments](../benchmarks/vm-memory/index.md).
+The [single-node daemon](daemon/index.md) controls live vCPUs on the same Execution. Its pause/resume is neither a cgroup freeze nor a snapshot. It does not expose capture/restore, checkpoint/fork, stage/apply or offload APIs.
 
 ## System connections and source map {#integration}
 

@@ -73,6 +73,6 @@ PVISOR_GUEST_KERNEL=rust-native pvisor run --rm --cpus 2 --memory 16m alpine:3.2
 
 再用同一镜像、资源预算和挂载方式，对照默认 Linux 跑一条真实任务。除了退出码和输出，还要校验任务生成的文件；把首次拉取镜像与已准备好的 VM 启动分开，把首次任务和重复执行分开。靠快照或恢复交付的任务继续用 Linux。是否适合更广泛的 Agent 部署，还要看真实任务成功率、宿主驻留内存、等待期间的成本以及并发完成能力；本页微基准不能替代这些验证。
 
-[构建与选择条件](https://github.com/DeepLink-org/pvisor/blob/main/pvisor-kernel/README.md#experimental-selection) · [复现步骤与制品来源](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/vm/guest-kernels.md) · [共享工作区与批量发布工程复测](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/vm/shared-paths.md)
+[构建与选择条件](https://github.com/DeepLinkNext/pVisor/blob/main/pvisor-kernel/README.md#experimental-selection) · [复现步骤与制品来源](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/guest-kernels.md) · [共享工作区与批量发布工程复测](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/shared-paths.md)
 
 选型范围如果包括 Docker 或 QEMU，可查阅[启动延迟](startup.md)和[文件系统](filesystem.md)专题。这些实验的计时边界不同，不能并入本表形成统一排名。

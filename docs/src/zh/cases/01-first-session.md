@@ -10,7 +10,7 @@
 
 **违反示例**：命令成功但文件写到别处，或出现隐式 stage。
 
-运行与断言：[Scrut S-USE-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-001.md)。
+运行与断言：[Scrut S-USE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-001.md)。
 
 ### S-USE-002：失败也是可查询的 Session
 
@@ -20,7 +20,7 @@
 
 **违反示例**：退出码被吞掉或 failed 被记录为 completed。
 
-运行与断言：[Scrut S-USE-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-002.md)。
+运行与断言：[Scrut S-USE-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-002.md)。
 
 ### S-USE-003：给长任务设置期限
 
@@ -30,7 +30,7 @@
 
 **违反示例**：任务睡到结束或被记成普通成功。
 
-运行与断言：[Scrut S-USE-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-003.md)。
+运行与断言：[Scrut S-USE-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-003.md)。
 
 ### S-USE-004：把固定参数放进配置
 
@@ -40,6 +40,6 @@
 
 **违反示例**：偷偷读取隐式配置或忽略 CLI 覆盖。
 
-运行与断言：[Scrut S-USE-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/session/S-USE-004.md)。
+运行与断言：[Scrut S-USE-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-004.md)。
 
 [返回学习路线](index.md) · [2. 先审查，再接受文件改动](02-review-and-decide.md)

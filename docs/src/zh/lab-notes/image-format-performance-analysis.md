@@ -117,4 +117,4 @@ V2 的容量收益来自保留压缩内容和索引、按目录打包小文件�
 | memory summary | 70100c63051c078eaf5cb16f461ba7503b3ac3a3c875f6e74c9ec955a5f05376 |
 
 
-实验分别登记为 B-IMAGE-STORAGE-ENG、B-NATIVE-DOCKER-ENG。复现入口与前提见[存储实验手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/storage/README.md)。新 runner 的库存链接／权限边界测试和 benchmark 注册／文档测试通过；未修改存储实现、语义审批 ledger 或快照。
+实验分别登记为 B-IMAGE-STORAGE-ENG、B-NATIVE-DOCKER-ENG。复现入口与前提见[存储实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/README.md)。新 runner 的库存链接／权限边界测试和 benchmark 注册／文档测试通过；未修改存储实现、语义审批 ledger 或快照。

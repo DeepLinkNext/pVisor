@@ -290,7 +290,7 @@ The canonical Chinese documentation uses these sections:
 - `benchmarks/`: reproducible measurements and dated comparisons.
 - `security/`: what is protected, what is not, and how to report issues.
 - `reference/`: CLI, configuration, schemas and platform support matrices.
-- `design/`: implementation ownership, mechanisms, ADRs and research directions.
+- `design/`: implementation ownership, mechanisms and research directions. Keep review discussions in the relevant issue or PR.
 - `lab-notes/`: dated engineering experiment logs and historical evidence; conclusions are governed by `benchmarks/` and `design/`, not by these notes.
 - `community/`: contributing, development, testing, release, roadmap and policies.
 
@@ -373,9 +373,8 @@ extra server. JSON fixtures, recording tools and published figures use
 `docs/overrides/assets/` directly. Historical evidence paths include
 `docs/src/assets/benchmarks/.data/`, outside the locale article roots. These local
 archives are not distributed with a checkout; preserve their recorded identities
-without presenting absent files as public downloads. Do not replace the former tracked `docs/src/assets/` or
-`docs/src/stylesheets/` directories with symlinks: Git cannot stage individual
-old-file deletions through a symlink during the migration.
+without presenting absent files as public downloads. Do not create symlinks at
+`docs/src/assets/` or `docs/src/stylesheets/`.
 
 ### Publication readiness
 
@@ -447,10 +446,6 @@ Reference sections remain ordinary headings outside the step list.
 
 ### Page count, placement and conclusions
 
-Five hard rules distilled from the October 2026 restructure (161 → 124 pages).
-They exist because the failure modes below already happened once; do not
-reintroduce them.
-
 1. **Page count follows information content (页数随信息量).** A page shorter
    than ~30 substantive lines does not stand alone; fold it into its parent.
    Navigation depth must not exceed content depth. Never split one topic into
@@ -458,8 +453,7 @@ reintroduce them.
 2. **One fact, one home (一个事实一个家).** Each assertion lives on exactly
    one page; every other page states it in one sentence and links. Before
    adding a paragraph, grep for its key phrase — if it already exists, link,
-   do not restate. The 2026 review found the same three-command workflow on
-   ten pages and the same owner.json paragraph three times verbatim.
+   do not restate.
 3. **No pages for empty sets (空集合不建页).** No adopters page without
    adopters, no governance page for a single-maintainer project, no
    publications page without publications. If the set is empty, say so in one
@@ -563,11 +557,9 @@ state the current public record and keep engineering follow-ups below.
 
 ### Build reports success but produces no articles
 
-Zensical requires available inotify watches even for a one-time build. On this
-Linux host, Cursor occupied about 270,412 watches against a 271,298 limit;
-`inotify_add_watch` returned `ENOSPC`, while Zensical exited successfully without
-reading the article tree. This is a host resource failure, not a Markdown error.
-The page checker must still run after the generator.
+Zensical requires available inotify watches even for a one-time build.
+On Linux, `inotify_add_watch` can return `ENOSPC` while Zensical exits
+successfully without reading the article tree. Always run the page checker.
 
 `mise run docs-build` and `mise run docs-serve` check available native watches before
 invoking Zensical. The strict build stops on a failed preflight before deleting the existing site.
@@ -617,24 +609,6 @@ make maintainer decisions.
 - Roll out with a separate V1 prefix and retain old pools while pinned readers
   need them. Treat rollout as incomplete until all results and rollback evidence
   are recorded; passing local tests alone are not release approval.
-
-### Unadopted documentation proposals
-
-The following ideas are retained for engineering evaluation only. They are not
-publication requirements, adopted study protocols, existing issue automation,
-or evidence of completed research:
-
-- Supervision-cost research: consider a fixed-task user study with at least ten
-  participants and a preregistered protocol; a smaller internal pilot could
-  first assess feasibility. Study design and adoption remain open decisions.
-- Comparison corrections: consider a dedicated correction issue template and
-  an entry point from comparison articles; no template or workflow is claimed
-  to exist by retaining this proposal.
-- TODO tracking: consider one GitHub issue per outstanding documentation page,
-  a `docs-todo` label, page links to its owner/issue, a build-generated TODO list,
-  and coordinated page completion/issue closure. This does not adopt the old
-  proposal's navigation or search policy, and removing a TODO marker alone
-  does not establish completion.
 
 ### Verified reference and example coverage
 

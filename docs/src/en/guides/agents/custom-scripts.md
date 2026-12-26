@@ -71,4 +71,4 @@ When used as command names, `bash`, `sh`, `zsh`, and `fish` reuse the Codex pres
 
 ## Complete example
 
-[Your first run](../../start/first-run.md) demonstrates offline file staging and selective acceptance. The runnable examples under [`examples/pvisor/`](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor) cover file isolation, changeset management, and network isolation.
+[Your first run](../../start/first-run.md) demonstrates offline file staging and selective acceptance. The runnable examples under [`examples/pvisor/`](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor) cover file isolation, changeset management, and network isolation.

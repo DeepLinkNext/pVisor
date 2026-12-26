@@ -1,6 +1,6 @@
 # VM startup: technical analysis and experiment records
 
-> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
+> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
 
 > Note: "local original records" and paths such as `docs/src/assets/benchmarks/.data/` refer to local measurement archives that are not published with the repository or the site; they are kept for batch provenance only.
 
@@ -54,7 +54,7 @@ Shell uses 128 MiB guest RAM, tools 16 GiB and networking 1 GiB, under an existi
 
 Both configurations enable SMP, KVM guest, CPU mitigations, seccomp/filter, namespaces, virtio-mmio, virtio-fs, virtio-net and IPv4. Trimming disables PCI, ACPI, guest security/SELinux and audit. Both still enable `CONFIG_BLOCK`, so device trimming cannot be described as removing all block infrastructure. Configuration differences do not establish identical hardening. Validation covers the listed HTTP and private-memory restore workloads, without a complete device, TLS/DNS/UDP/IPv6, escape-resistance or SDK-state restoration guarantee. It establishes no startup, physical-memory or density gain.
 
-Capability and actual-configuration CSVs remain in the local batch or archive, retaining cohort timestamps, sample counts and digest associations. The two independent raw reports, individual outputs, snapshots, input manifests and build/audit receipts stay in local `.data/`. See the [kernel configuration experiment manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#paired-kernel-configuration-experiment). Startup and complete-task gains need separate formal paired timing with the current CLI; capability passes or file sizes cannot establish them.
+Capability and actual-configuration CSVs remain in the local batch or archive, retaining cohort timestamps, sample counts and digest associations. The two independent raw reports, individual outputs, snapshots, input manifests and build/audit receipts stay in local `.data/`. See the [kernel configuration experiment manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#paired-kernel-configuration-experiment). Startup and complete-task gains need separate formal paired timing with the current CLI; capability passes or file sizes cannot establish them.
 
 ## 1. Conclusions
 
@@ -435,7 +435,7 @@ The frozen Linux protocol used host root `/`, fixed firmware and release CLI,
 100 samples and five warmups. Its Python coordinator measured first output,
 validated each run and copied the CLI and firmware to pin artifact identity.
 Exact commands remain in the batch harness. Current startup entry points are
-documented in the [startup guide](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md).
+documented in the [startup guide](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md).
 
 Local raw record `docs/src/assets/benchmarks/.data/startup-linux-20261003.tsv`. Per-trial stdout/stderr, warmup logs and fixed binaries remain in local `target/local-vm-validation-20261003/startup-linux-100/`. Changing artifacts or rootfs requires a new measurement batch with earlier records retained.
 

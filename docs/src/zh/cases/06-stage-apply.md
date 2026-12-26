@@ -8,7 +8,7 @@
 
 **违反示例**：删除穿透 lower，或异常清理把 upper 自动合并到工作区。
 
-运行与断言：[Scrut S-STAGE-001](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-001.md)。
+运行与断言：[Scrut S-STAGE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-001.md)。
 
 ### S-STAGE-002：Session 读取自己的变更
 
@@ -16,7 +16,7 @@
 
 **违反示例**：写完读取旧内容，删除后仍可见，或重命名后找不到新路径。
 
-运行与断言：[Scrut S-STAGE-002](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-002.md)。
+运行与断言：[Scrut S-STAGE-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-002.md)。
 
 ### S-STAGE-003：Review 精确表示净效果
 
@@ -24,7 +24,7 @@
 
 **违反示例**：临时文件泄漏进 review，遗漏删除，或只记录被触碰而无净效果的路径。
 
-运行与断言：[Scrut S-STAGE-003](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-003.md)。
+运行与断言：[Scrut S-STAGE-003](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-003.md)。
 
 ### S-STAGE-004：Apply all 等价于直接运行
 
@@ -32,7 +32,7 @@
 
 **违反示例**：内容相同但权限或链接丢失，或者 rename、目录删除结果不同。
 
-运行与断言：[Scrut S-STAGE-004](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-004.md)。
+运行与断言：[Scrut S-STAGE-004](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-004.md)。
 
 ### S-STAGE-005：Drop 保留工作区并拒绝后续 apply
 
@@ -40,7 +40,7 @@
 
 **违反示例**：drop 把变更落地，或丢弃后还能 apply。
 
-运行与断言：[Scrut S-STAGE-005](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-005.md)。
+运行与断言：[Scrut S-STAGE-005](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-005.md)。
 
 ### S-STAGE-006：选择性 Apply 限于所选子树
 
@@ -48,7 +48,7 @@
 
 **违反示例**：选择目录时修改兄弟文件，或第一次 apply 消耗未选变更。
 
-运行与断言：[Scrut S-STAGE-006](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-006.md)。
+运行与断言：[Scrut S-STAGE-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-006.md)。
 
 ### S-STAGE-007：重复 Apply 无额外效果
 
@@ -56,7 +56,7 @@
 
 **违反示例**：重复删除或重复复制引入新修改。
 
-运行与断言：[Scrut S-STAGE-007](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-007.md)。
+运行与断言：[Scrut S-STAGE-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-007.md)。
 
 ### S-STAGE-008：外部变更触发冲突
 
@@ -64,7 +64,7 @@
 
 **违反示例**：覆盖外部修改，覆盖外部新建文件，或恢复外部删除文件。
 
-运行与断言：[Scrut S-STAGE-008](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-008.md)。
+运行与断言：[Scrut S-STAGE-008](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-008.md)。
 
 ### S-STAGE-009：冲突导致所选集合全部无效果
 
@@ -72,7 +72,7 @@
 
 **违反示例**：先应用无冲突路径，后发现冲突退出，留下部分落地。
 
-运行与断言：[Scrut S-STAGE-009](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-009.md)。
+运行与断言：[Scrut S-STAGE-009](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-009.md)。
 
 ### S-STAGE-010：未触碰路径的外部变更不阻止 Apply
 
@@ -80,7 +80,7 @@
 
 **违反示例**：整树冲突检查误拒绝，或 apply 恢复无关外部删除。
 
-运行与断言：[Scrut S-STAGE-010](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-010.md)。
+运行与断言：[Scrut S-STAGE-010](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-010.md)。
 
 ### S-STAGE-011：删除目录不吞掉外部新增
 
@@ -88,7 +88,7 @@
 
 **违反示例**：仅核对目录旧文件，递归删除新文件。
 
-运行与断言：[Scrut S-STAGE-011](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-011.md)。
+运行与断言：[Scrut S-STAGE-011](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-011.md)。
 
 ### S-STAGE-012：Apply 不越出工作区
 
@@ -96,7 +96,7 @@
 
 **违反示例**：沿替换的链接把 staged 内容写入工作区之外。
 
-运行与断言：[Scrut S-STAGE-012](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-012.md)。
+运行与断言：[Scrut S-STAGE-012](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-012.md)。
 
 ### S-STAGE-013：调用返回值与链接效果一致
 
@@ -105,7 +105,7 @@
 
 **违反示例**：ln 返回 EPERM，却已创建可 apply 的链接。
 
-运行与断言：[Scrut S-STAGE-013](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-013.md)。
+运行与断言：[Scrut S-STAGE-013](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-013.md)。
 
 ### S-STAGE-014：Apply 保留可执行位和链接目标
 
@@ -113,7 +113,7 @@
 
 **违反示例**：可执行文件失去 x 位，或链接落地为 /etc/hosts 内容副本。
 
-运行与断言：[Scrut S-STAGE-014](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/stage/S-STAGE-014.md)。
+运行与断言：[Scrut S-STAGE-014](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-014.md)。
 
 ## 准备与执行
 
@@ -124,4 +124,4 @@ mise run cases -- --suite stage
 mise run cases -- --suite stage --case S-STAGE-008 --keep
 ```
 
-准备与断言源码：[fixtures/stage.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/stage.bash)。
+准备与断言源码：[fixtures/stage.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/stage.bash)。

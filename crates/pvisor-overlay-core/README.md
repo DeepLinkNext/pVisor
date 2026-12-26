@@ -28,8 +28,7 @@ mise run lint-rust -- -p pvisor-overlay-core
 Internal tests use `rstest` fixtures and parameterized cases for input boundaries,
 publication failures, journal formats and stage/open combinations. Fault injection
 and private-state assertions stay beside their implementations. Public interface
-examples are executable doctests on the existing exports; this crate has not
-migrated to an `api.rs` boundary.
+examples are executable doctests on the public exports.
 
 The [contract test map](tests/README.md) identifies owners, oracles and targeted
 commands. Crate-level `proptest` tests cover namespace transitions, selective
@@ -45,9 +44,9 @@ PROPTEST_CASES=1024 PROPTEST_RNG_SEED=42 mise run test -- pvisor-overlay-core --
 ### Namespace and first-touch observations
 
 `resolve_checked` is the optional namespace-selection query; it preserves policy,
-traversal and I/O errors and does not record an absence. The lossy `resolve`
-shortcut has been removed. Namespace mutations must propagate failed probes
-before publishing upper entries, rather than treating failures as missing names.
+traversal and I/O errors and does not record an absence. Namespace mutations
+must propagate failed probes before publishing upper entries, rather than
+treating failures as missing names.
 Remove/replacement checks reuse metadata from their checked resolution.
 Remove and rename check physical lowers even for a copied-up source. A required
 whiteout is installed before removing the upper name. A failed removal rolls
@@ -191,7 +190,7 @@ upper fails. Explicit existing-open opt-in requires a persisted marker; legacy
 unmarked native VM snapshots are not automatically migrated. Private backing is
 Linux-only; other platforms return Unsupported.
 
-Shared helper contracts (exported at this unmigrated crate's existing root):
+Shared helper contracts exported at the crate root:
 
 - `PRIVATE_BACKING_XATTR` and `OVERRIDE_STAT_XATTR` name the two controls.
 - `logical_identity(path, &metadata) -> io::Result<backend::UnixIdentity>` uses
@@ -336,7 +335,7 @@ requires final cumulative records for the entire registered set and all expected
 component families. A missing instance is unknown work, never a zero request count.
 Legacy logs without registration remain partial evidence. Disabled profiles and
 explicit in-memory test profiles emit no registration.
-The [owned-lower host FUSE experiment](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md)
+The [owned-lower host FUSE experiment](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md)
 records same-contract cache-off/on engineering measurements; it does not establish
 OCI/VM performance or review-journal costs.
 
@@ -848,7 +847,7 @@ Missing parents reuse checked resolution metadata instead of resolving and
 statting the same source again. Directory enumeration reuses layer metadata and
 collects whiteouts during its upper scan; it retains no directory snapshot across
 requests. Attribute-bearing child queries still resolve fresh backing. Tree
-operations use names only; the unused bulk attribute API has been removed.
+operations use names only.
 
 ## Experimental parallel stage sealing
 

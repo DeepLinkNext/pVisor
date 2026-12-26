@@ -93,32 +93,9 @@ processes, polling and privilege changes. Keep direct syscall requests at
 the ABI boundary when libc might validate, retry or emulate them.
 `src/linux/tests.rs` tests the registry and comparison protocol without KVM.
 
-## Migration inventory
+## Coverage boundaries
 
-Former `pvisor-kernel/tests/*.c` sources and their Rust replacements:
-
-| Former probes | Modules under `src/linux/` |
-| --- | --- |
-| `clone3_contract`, `set_tid_address`, `syscall_compat`, `process_edges` | `syscall/process.rs`, `syscall/namespace.rs` |
-| `credentials_edges`, `exec_vectors`, `exec_argv_scan` | `syscall/exec.rs` |
-| `affinity`, `fork_cow`, `kill_fork`, `sync_priority` | `scheduler.rs`, `scheduler/sync.rs` |
-| `fd_publication`, `openat2` | `syscall/fd.rs`, `syscall/openat2.rs` |
-| `syscall_edges`, `udp_wildcard` | `syscall.rs`, `syscall/socket.rs` |
-| `io_edges`, `syscall_abi_edges`, `vectored_io_edges` | `syscall/files.rs`, `syscall/process.rs`, `syscall/vectored.rs` |
-| `futex_edges`, `signal_return` | `syscall/futex.rs`, `signal.rs` |
-| `maps_fault`, `proc_accounting`, `special_files` | `procfs.rs`, `devfs.rs`, `sysfs.rs`, `syscall.rs` |
-| `device_permissions`, `terminal_edges` | `tmpfs.rs`, `tty.rs`, `tty/signals.rs` |
-| `tmpfs_copy_cursor`, `resource_limits` | `tmpfs.rs`, `tmpfs/directory.rs`, `resources.rs` |
-| `fifo`, `mincore`, `virtiofs_device_ids`, `wal_attributes` | `vfs.rs` |
-
-The former `terminal_compat.py` kernel cases are now in `syscall/socket/`,
-`syscall/exec.rs`, `signal.rs`, `procfs.rs`, `vfs.rs` and `tty/signals.rs`.
-Bash readline and shell handoff remain application tests in `interactive_apps.py`.
-
-Not yet fully migrated: `runtime_edges` (ARM64 clock and key assumptions),
-`cpu_runtime`, `deadline_scheduler` (timer checks), `wall_deadline`,
-`clock_refresh`, `vdso_redirect`, `arm_cache_maintenance`, `rcu_idle`,
-`idle_handoff`, `free_report_guest`, `immutable_lower`, `stat_visibility`,
-`readv`, `inet_peer`, `vsock_peer`, `fs_trace`, `syscall_profile`,
-`syscall_cost`, `syscall_chaos` and `syscall_sequences`. These retain
-their existing platform, stress, peer, profiling or generated-input runners.
+Use `mise run linux-compat -- list` for the exact case inventory.
+The kit checks kernel behavior, not Bash readline or shell handoff. Those
+application checks and the platform, stress, peer, profiling and generated-input
+probes have [separate runners](../../pvisor-kernel/README.md#tests-and-hardware-acceptance).

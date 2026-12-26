@@ -89,7 +89,7 @@ core, guest ──> 不依赖其他 workspace crate
 
 CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件系统和网络实现分别留在所属 crate。共享策略与 wire DTO 由 Core 定义，普通 Session 与 daemon 复用进程内控制，但保留各自鉴权、准入、存储与确认清理。
 
-公开接口与迁移状态以[核心架构](../design/architecture.md#api-boundaries)为准。
+公开接口和资源归属见[核心架构](../design/architecture.md#api-boundaries)。
 
 ### 核心实现边界
 
@@ -163,16 +163,19 @@ nextest 不运行 doctest；需要时使用 `cargo test --doc -p <package>`。
 
 | 工作流 | 触发条件与职责 |
 |---|---|
-| CI | 面向 `main` 和 `develop` 的 push/PR：格式、Clippy、actionlint、Python 测试、基准工具测试、Rust 测试、文档用例与示例 |
-| Documentation | 文档变更：双语构建与链接检查；仅上游仓库的 `main` 部署 Pages |
-| pVisor Benchmark | 运行时、构建或基准变更：与 PR 基线或前一提交比较并上传报告 |
-| Nightly Build | 每日或在 `main` 手动触发：构建、校验双平台 wheel，更新 nightly release |
-| Publish PyPI | 稳定版本 tag：检查版本、lockfile 和 main 祖先关系后构建发布；手动运行只构建校验 |
+| [pVisor Benchmark](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml) | 面向 `main`、`develop` 和 `next` 的 PR 与推送：按变更选择检查，包括 PR 文档构建。手动运行包含性能对比。 |
+| CI | 手动触发或由其他工作流调用，执行完整正确性检查，不做性能对比 |
+| Documentation | 相关推送与手动运行构建双语站点；仅上游仓库的 `main` 部署 Pages |
+| Nightly Build | 每日或在 `main` 手动运行，验证发行包并执行 KVM 回归 |
+| Publish Release | 稳定版 `v*` 标签触发验证和发布。手动运行可构建候选版本，或从已验证的标签运行恢复指定渠道的发布。 |
 
-保留必需状态 `CI`：任一依赖失败、取消或跳过都会使其失败。Linux Rust 测试按
-core、Gateway、pVisor 分片，macOS 对同一组包只跑一遍。独立 Linux 隔离任务
-必须具备 user namespace 和 FUSE，不允许跳过隔离检查。文件系统示例与文档用例共用该任务的
-release 构建和隔离环境。网络/Gateway 示例在单独任务运行。
+用 `mise run ci-plan -- --base "$(git merge-base origin/main HEAD)"` 预览已提交变更的检查计划。
+推送前先运行 `mise run ci-fast`。预检通过后，产品测试、macOS 和性能检查各自并行。
+Linux 隔离任务要求用户命名空间与 FUSE，文件系统、网络和 Gateway 示例共用一次 release 构建。
+
+将最终的 `CI` 设为必需检查。只有计划明确排除或复用已验证结果的任务才能跳过，
+选中执行的任务必须成功。选择与重试规则见
+[CI 执行计划](https://github.com/DeepLinkNext/pVisor/blob/main/CONTRIBUTING.md#ci-execution-plan)。
 
 共享 action 用 mise 安装与本地相同的工具和 Python 开发依赖。`native-firmware` 输入启用 macOS 原生固件工具准备，`static-musl` 启用 Linux 系统编译库；工具版本统一来自 `mise.toml`。双平台 wheel 矩阵集中在一个可复用工作流中，manylinux 容器也安装 mise 并读取同一配置。PR 文档构建不会取消 Pages 部署。
 
@@ -192,7 +195,7 @@ CLI 和 shim 注入 `/.pvisor-guest.json`，传递 argv、环境变量、cwd、�
 再 sync/reboot。非零退出码使 Execution 失败；VM 正常关机但未上报退出码时按 125 失败。
 
 启动性能实测及测量范围见
-[Guest init comparison](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#guest-init-comparison-apple-silicon)。
+[Guest init comparison](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#guest-init-comparison-apple-silicon)。
 
 ## 打包与命名
 
@@ -219,7 +222,7 @@ Linux CLI 全静态链接 musl 并内嵌 VM 内核。构建所需的 Zig、cargo
 
 发布流程见[发布 PolicyVisor](releasing.md)，运行时要求见[可复现示例](examples.md)。
 
-私有运行时模块在 libkrun 1.19.3 基线上选择性回移植上游改进。来源提交、本地适配与验收限制见[上游同步记录](https://github.com/deeplink-org/pvisor/blob/main/crates/pvisor-vm/provenance/libkrun/UPSTREAM.md)；版本号不代表已完整升级到 1.19.6 或 2.0。
+私有运行时模块在 libkrun 1.19.3 基线上选择性回移植上游改进。来源提交、本地适配与验收限制见[上游同步记录](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/provenance/libkrun/UPSTREAM.md)；版本号不代表已完整升级到 1.19.6 或 2.0。
 
 ## VM API 边界
 

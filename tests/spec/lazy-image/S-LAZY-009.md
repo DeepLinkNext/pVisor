@@ -1,6 +1,6 @@
 # S-LAZY-009: Prepared image commands publish and import pinned templates
 
-**Origin**: New unreviewed prepared-template contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed prepared-template contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Root/grouped push publish the same prepared revision. Explicit and
 configured-registry imports preserve native/E2B template fields without reading

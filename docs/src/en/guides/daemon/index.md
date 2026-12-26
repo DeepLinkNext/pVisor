@@ -63,7 +63,7 @@ Expect a JSON sandbox list, empty on a fresh state. This query validates API acc
 
 ## OpenSandbox interface scope {#profile}
 
-Compatibility is pinned to OpenSandbox **1.1.0** (`release-1.1.0`). The unmodified official Python SDK has validated core flows below. Full API conformance, notebook/session kernels and all SDK features are outside the supported scope; see the [protocol and tests](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#protocol-baseline).
+Compatibility is pinned to OpenSandbox **1.1.0** (`release-1.1.0`). The unmodified official Python SDK has validated core flows below. Full API conformance, notebook/session kernels and all SDK features are outside the supported scope; see the [protocol and tests](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#protocol-baseline).
 
 | Capability | Current behavior |
 | --- | --- |
@@ -125,7 +125,7 @@ finally:
     sandbox.kill()
 ```
 
-E2B supports sync/async lifecycle, commands, stdin, background processes, files and PTYs. The native adapter accepts JSON/Connect, without binary protobuf, cloud template builds, notebook kernels, arbitrary app ports or automatic pause/resume. Pause retains the live VM and its reservation while TTL continues; it creates no durable snapshot. See the [partial protocol contract](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#local-e2b-sdk-interface).
+E2B supports sync/async lifecycle, commands, stdin, background processes, files and PTYs. The native adapter accepts JSON/Connect, without binary protobuf, cloud template builds, notebook kernels, arbitrary app ports or automatic pause/resume. Pause retains the live VM and its reservation while TTL continues; it creates no durable snapshot. See the [partial protocol contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#local-e2b-sdk-interface).
 
 ## Query, delete and expiration {#operations}
 
@@ -152,7 +152,7 @@ Resolve execd through `GET /v1/sandboxes/{id}/endpoints/44772` and egress throug
 - The default mode provides a random, sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in the endpoint `headers`. Clients must preserve these headers; the token authorizes neither lifecycle operations nor other sandboxes.
 - Control credentials are removed before forwarding to the guest. A caller-provided guest execd access token is not replaced by the lifecycle key.
 
-OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. Explicit upstream backends retain their service quotas. See the [native engine contract](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
+OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. Explicit upstream backends retain their service quotas. See the [native engine contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
 
 Non-loopback listeners are rejected by default. Prefer TLS termination at a trusted reverse proxy with the daemon backend on loopback, and set `--public-endpoint HOST:PORT` to the external authority. Explicit `--allow-insecure-listen` permits remote plaintext binding without installing TLS. Wildcard listeners require a public endpoint; loopback `127.0.0.1:0` publishes its actual allocated port.
 

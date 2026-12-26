@@ -71,4 +71,4 @@
 
 ## 完整示例
 
-[第一次运行](../../start/first-run.md)提供离线文件暂存与选择性接收的演示；[`examples/pvisor/`](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor) 下有文件隔离、改动集管理和网络隔离的可运行示例。
+[第一次运行](../../start/first-run.md)提供离线文件暂存与选择性接收的演示；[`examples/pvisor/`](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor) 下有文件隔离、改动集管理和网络隔离的可运行示例。

@@ -6,8 +6,8 @@ pVisor is an Apache-2.0 open source project.
 
 | Purpose | Channel |
 | --- | --- |
-| Bugs and feature requests | [GitHub Issues](https://github.com/DeepLink-org/pvisor/issues) |
-| Security vulnerabilities | [Private reporting](https://github.com/DeepLink-org/pvisor/security/advisories/new); see [Disclosure policy](../security/disclosure.md) |
+| Bugs and feature requests | [GitHub Issues](https://github.com/DeepLinkNext/pVisor/issues) |
+| Security vulnerabilities | [Private reporting](https://github.com/DeepLinkNext/pVisor/security/advisories/new); see [Disclosure policy](../security/disclosure.md) |
 | Code contributions | GitHub Pull Requests; see [Contributing](contributing.md) |
 
 ## Start with a reproducible problem

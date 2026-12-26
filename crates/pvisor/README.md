@@ -608,9 +608,8 @@ and sampling, plus changed-identity and malformed-overlay rejection.
 
 The instance socket is the only host control listener. Same-process status,
 workspace observations/inspect and native capture call that Execution's owner
-objects directly, including when external instance control is disabled. The old
-Overlay listener, stage `control.sock` discovery link and `execution.sock` listener
-are removed. Both local and external inspect share one bounded mount table,
+objects directly, including when external instance control is disabled.
+Local and external inspect share one bounded mount table,
 closed before writable workspace teardown. Capture retains request receipts,
 Session locks and detached operation ownership after frontend timeout. Guest
 AgentCtl retains its separate guest-facing trust boundary. Its listener and
@@ -665,10 +664,8 @@ and admission contracts.
 `ExecutionContext::execution()` and `RunHandle::execution()` select that same owner;
 RunHandle retains completion, checkpoint and event-subscription ownership.
 Executors report `starting`/`ready` directly to Execution, and frontends use its
-status, subscription and control methods. There are no RunControlHandle,
-RunCancellation or ExecutionService compatibility types or RunHandle control aliases.
-The old M0 native-wait adapter and header-declaration switch are removed; built-in
-model waits use the single Host-observed coordinator.
+status, subscription and control methods. Built-in model waits use the
+single Host-observed coordinator.
 
 Session lifecycle and live VM controls share that Execution-local execution owner.
 One transition function applies typed lifecycle, queued/dispatched control,
@@ -2090,7 +2087,7 @@ not cancel already queued/executing upstream work, whose outcome may be unknown.
 Only immutable read operations qualify; no mutation is replayed. Detached bridge
 threads live in the dedicated child process, never the pre-namespace VM runner.
 
-The single-exchange bridge and `PVISOR_LAZY_BRIDGE_V2` switch are removed. Optional `PVISOR_LAZY_BRIDGE_METRICS_DIR` must name an existing same-user
+Optional `PVISOR_LAZY_BRIDGE_METRICS_DIR` must name an existing same-user
 private directory. Bridge-created shared counter files contain only aggregate
 counts/timings, not credentials or image paths; read after process teardown.
 Live snapshots are approximate, killed-process gauges may remain nonzero,
@@ -2104,7 +2101,7 @@ RPC/prefetch path and pooling. These are private
 rollout/benchmark overrides, not a persisted image-format version or CLI feature.
 Both A/B modes retain the shared pagination and correctness fixes. The inherited
 host environment carries the setting through private runner reconstruction.
-See the [archived same-artifact NumPy A/B](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/lazy_image_v2.py); historical
+See the [archived same-artifact NumPy A/B](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/lazy_image_v2.py); historical
 Docker measurements are a different cohort. Contract tests cover real portable
 pagination, negative-cache remounts, bounded prefetch, Unix/TCP framing, rejected V1
 envelopes and concurrent service progress. Linux KVM performance measurements do

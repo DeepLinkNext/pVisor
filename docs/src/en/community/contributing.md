@@ -1,6 +1,6 @@
 # Contributing
 
-This is the full guide. The repository-root [`CONTRIBUTING.md`](https://github.com/DeepLink-org/pvisor/blob/main/CONTRIBUTING.md) is its English summary; keep changes synchronized.
+This is the full guide. The repository-root [`CONTRIBUTING.md`](https://github.com/DeepLinkNext/pVisor/blob/main/CONTRIBUTING.md) is its English summary; keep changes synchronized.
 
 ## Where to start
 
@@ -37,4 +37,4 @@ Passing tests is separate from human approval:
 - Run `mise run ci -- "fmt-rust --check" "fmt-py --check"`, `mise run lint` and relevant `mise run test` checks;
 - Update the authoritative page for the behavior, following `docs/README.md`: one authoritative article per subject, with concise links elsewhere.
 
-Contributions are licensed under [Apache License 2.0](https://github.com/DeepLink-org/pvisor/blob/main/LICENSE).
+Contributions are licensed under [Apache License 2.0](https://github.com/DeepLinkNext/pVisor/blob/main/LICENSE).

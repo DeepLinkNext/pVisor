@@ -1,6 +1,6 @@
 # S-LAZY-007: Existing shared-pool readers outlive the publisher and reject corruption
 
-**Origin**: New unreviewed preservation contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed preservation contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Existing filesystem publication remains readable by independent
 read-only filesystem and HTTP clients after OCI shutdown and staging removal.

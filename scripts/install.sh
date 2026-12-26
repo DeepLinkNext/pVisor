@@ -118,7 +118,7 @@ EOF
     binaries='pvisor pvisor-replay'
     files='LICENSE NOTICE bin/libkrunfw.SOURCE'
     if grep -qxF product-binaries.txt "$work/members"; then
-        # A candidate build may share its version with a pre-migration release.
+        # The version alone does not identify the archive's binary inventory.
         tar -xOzf "$work/$asset" product-binaries.txt > "$work/inventory" ||
             fail "cannot read binary inventory"
         printf 'cli %s\n' $binaries > "$work/expected-inventory"

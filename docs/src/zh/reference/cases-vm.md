@@ -26,7 +26,7 @@ SDK 场景需要 guest `/usr/bin/python3`，可用 `PVISOR_CASE_VM_PYTHON` 改�
 
 **违反示例**：文件未被创建、权限向其他用户开放，或正常退出删除了调用者指定的文件。
 
-运行与断言：[Scrut S-DOC-057](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-057.md)。
+运行与断言：[Scrut S-DOC-057](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-057.md)。
 
 ### S-DOC-058：N02 已有 RAM 文件不能被启动覆盖
 
@@ -35,7 +35,7 @@ SDK 场景需要 guest `/usr/bin/python3`，可用 `PVISOR_CASE_VM_PYTHON` 改�
 
 **违反示例**：截断已有文件以建立 RAM backing，或者报错后仍执行 guest。
 
-运行与断言：[Scrut S-DOC-058](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-058.md)。
+运行与断言：[Scrut S-DOC-058](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-058.md)。
 
 ### S-DOC-059：N03 pause/resume 幂等，使用启动 backing 回收
 
@@ -44,7 +44,7 @@ SDK 场景需要 guest `/usr/bin/python3`，可用 `PVISOR_CASE_VM_PYTHON` 改�
 
 **违反示例**：暂停返回成功但 heartbeat 继续变化、恢复不推进，或第二次回收后 guest 内存校验失败。
 
-运行与断言：[Scrut S-DOC-059](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-059.md)。
+运行与断言：[Scrut S-DOC-059](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-059.md)。
 
 ### S-DOC-060：N04 offload 发布新文件并保持 live inode
 
@@ -53,7 +53,7 @@ SDK 场景需要 guest `/usr/bin/python3`，可用 `PVISOR_CASE_VM_PYTHON` 改�
 
 **违反示例**：复制到了另一个 inode、回报错误的路径、回收后 guest 内存损坏，或下次 offload 悄悄换回原文件。
 
-运行与断言：[Scrut S-DOC-060](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-060.md)。
+运行与断言：[Scrut S-DOC-060](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-060.md)。
 
 ### S-DOC-061：N05 offload 拒绝覆盖，VM 继续运行
 
@@ -62,7 +62,7 @@ SDK 场景需要 guest `/usr/bin/python3`，可用 `PVISOR_CASE_VM_PYTHON` 改�
 
 **违反示例**：拒绝路径后截断目标、暂停或取消了 VM，或使后续命令的确认串线。
 
-运行与断言：[Scrut S-DOC-061](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-061.md)。
+运行与断言：[Scrut S-DOC-061](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-061.md)。
 
 ### S-DOC-062：N06 Seekable 增量 backing 回收与恢复
 
@@ -73,10 +73,10 @@ Linux 需要 FUSE；macOS 需要 macFUSE 内核后端。
 
 **违反示例**：写入的只是普通 RAM 文件、缺失父层被当作零、manifest 未生成新的 head、Seekable 索引损坏、guest 缺页读回压缩字节而不是原文、回收后可变页面丢失，或 compaction 后旧层持续累积。
 
-运行与断言：[Scrut S-DOC-062](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-DOC-062.md)。
+运行与断言：[Scrut S-DOC-062](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-062.md)。
 
 ## VM 检查准备
 
 下列准备块声明硬件前提并保留 SDK 失败诊断。
 
-准备与断言源码：[fixtures/vm.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/vm.bash)。
+准备与断言源码：[fixtures/vm.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/vm.bash)。

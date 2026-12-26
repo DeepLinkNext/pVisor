@@ -57,16 +57,13 @@ into every feature.
 
 ## Execution and evidence
 
-The 88 migrated product cases live in feature-local `S-ID.md` files: 16 USE,
-14 STAGE and 58 DOC (including six VM-control cases). Scrut 0.4.3 owns Markdown
+Product cases live in feature-local `S-ID.md` files. Scrut 0.4.3 owns Markdown
 parsing and execution; resource fixtures provide independent workspaces and
 bounded process cleanup. The report gate checks the exact selected inventory.
 
-New contracts use separate ID domains (`S-DOCKER-*`, `S-COMPOSE-*`,
-`S-CONFIG-*`) and state their origin in each file. They do not replace or
-renumber migrated cases. `--feature` discovers every `S-*.md` in that feature;
-historical `--suite` domains do not silently grow to include these prefixes.
-Native Scrut also discovers the files directly, without a maintained case list.
+`--feature` discovers every `S-*.md` in the feature. `--suite` selects only
+its own ID domain; it does not include unrelated prefixes such as `S-DOCKER-*`
+or `S-COMPOSE-*`. Use `--case` to select individual IDs.
 
 ```sh
 mise run cases -- --suite use --list
@@ -77,14 +74,9 @@ mise run cases -- --feature docker-compose
 mise run test-spec-fixtures
 ```
 
-Docker and Compose conventional regressions have also moved into their feature
-directories. Their READMEs describe native Cargo, Bats and Go entry points.
-Private-state crate tests and vendored upstream references retain their owners.
-
-Historical IDs remain selectable with `--case`; suite selectors retain their
-previous domains. `--require-reviewed` refuses execution until maintainers
-authorize an equivalent review policy. Existing ledgers are not approvals for
-the migrated Scrut engine and are not rewritten by tests.
+`--require-reviewed` refuses execution until maintainers authorize a review
+policy for Scrut. Existing ledgers are not approvals for Scrut and are not
+rewritten by tests.
 
 Preserve existing assertions, exception reasons and approval records. Passing
 tests are execution evidence, not human approval. Missing prerequisites in an

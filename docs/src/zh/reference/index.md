@@ -27,4 +27,4 @@ pvisor apply ../stage-reference-001 --path report.txt
 
 场景附录和 VM 检查共用外部产品 fixture；每条检查使用独立 CASE_ROOT、WS 和显式 SUBJECT_BIN。准备与断言仍需人工审核，摘要审核策略尚待维护者决定。
 
-准备与断言源码：[fixtures/doc.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/doc.bash)。
+准备与断言源码：[fixtures/doc.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/doc.bash)。

@@ -30,4 +30,4 @@ Firecracker 保留通用 TCP/IP 和设备卸载；ring 依靠同宿主共享页�
 
 原始 RTT、逐轮 CPU/吞吐、Firecracker VM 配置与控制台日志、TAP 和卸载状态、随机种子及制品哈希保存在本地 `target/firecracker-ring-ab/samples/`。制品和执行脚本位于其父目录。工程登记为 `B-FOUR-PEER-ENG` 的独立双 VM 子实验，不与四节点或历史 Docker 批次合并。
 
-复测应冻结同一 worker 与两端制品。Firecracker 用原版 Fedora ELF 内核和对应模块生成 initramfs，在 `unshare -Urn` 中为每台 VM 创建一条 TAP，并将两条 TAP 接入无地址的 bridge；guest 在临时根中配置 `10.231.70.11/24` 和 `10.231.70.12/24`。pVisor 按[共享 ring 配置](https://github.com/DeepLink-org/pvisor/blob/0a42c4e5bc10434efe3e67118e1a868c1d395203/crates/pvisor-vm/README.md#shared-ring-data-path)开两台 VM，每轮使用新 memfd。两个 runner 都等应用建连后再开始 CPU 计量，结束前校验 payload；ring 另校验游标，并确认传输期间没有 virtio-net 输出。
+复测应冻结同一 worker 与两端制品。Firecracker 用原版 Fedora ELF 内核和对应模块生成 initramfs，在 `unshare -Urn` 中为每台 VM 创建一条 TAP，并将两条 TAP 接入无地址的 bridge；guest 在临时根中配置 `10.231.70.11/24` 和 `10.231.70.12/24`。pVisor 按[共享 ring 配置](https://github.com/DeepLinkNext/pVisor/blob/0a42c4e5bc10434efe3e67118e1a868c1d395203/crates/pvisor-vm/README.md#shared-ring-data-path)开两台 VM，每轮使用新 memfd。两个 runner 都等应用建连后再开始 CPU 计量，结束前校验 payload；ring 另校验游标，并确认传输期间没有 virtio-net 输出。

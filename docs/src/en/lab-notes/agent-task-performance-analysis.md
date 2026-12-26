@@ -1,6 +1,6 @@
 # Agent tool tasks: technical evidence
 
-> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
+> Historical cohorts retain their pinned sources, artifacts and timing scope. See the [benchmark registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) for active experiments and preparation status.
 
 > Note: "local original records" and paths such as `docs/src/assets/benchmarks/.data/` refer to local measurement archives that are not published with the repository or the site; they are kept for batch provenance only.
 
@@ -143,6 +143,6 @@ Real-model SWE-bench Lite, actual tokens, complex multi-tool tasks and output va
 
 The recorded Python-coordinated protocol used the GNU/Linux CLI's dynamic firmware entry, distinct from the static musl entry. Its host had Linux, KVM/FUSE/user namespaces, Python 3.14, Rust/GCC, Git/rg, Node 24/npm and Podman/crun, with Claude/Codex CLIs for the agent suite. The agent selection requested three samples without warmups after a separate one-sample preflight. These are historical measurements, not Criterion samples.
 
-Workloads, correctness assertions and exact commands are retained in each batch's frozen harness. Reports pin binaries, firmware and harness source with hashes. Failed operations never enter performance distributions. Effective sample counts are stated per page; P95/P99 from small samples describe this batch rather than production tail probabilities. Current measurement entry points are in the [benchmark guide](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/README.md).
+Workloads, correctness assertions and exact commands are retained in each batch's frozen harness. Reports pin binaries, firmware and harness source with hashes. Failed operations never enter performance distributions. Effective sample counts are stated per page; P95/P99 from small samples describe this batch rather than production tail probabilities. Current measurement entry points are in the [benchmark guide](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/README.md).
 
 [Environment, artifacts and method](../benchmarks/index.md#product-v1) · Local raw record `docs/src/assets/benchmarks/.data/product-v1-20261004/manifest.tsv` · Local raw record `docs/src/assets/benchmarks/.data/product-v1-20261004/samples.csv` · Local raw record `docs/src/assets/benchmarks/.data/product-v1-20261004/evidence.tar.gz`. Reports retain dirty source status; executable SHA256 identifies the measured artifact. The archive excludes large rootfs/binaries and reproducible workspace payloads, while retaining input hashes and each batch's harness.

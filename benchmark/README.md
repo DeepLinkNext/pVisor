@@ -5,28 +5,26 @@
 
 ## 活动范围与入口
 
-[registry.csv](registry.csv) 的 `implementation` 指向当前 Rust 实现。迁移保留原有键的身份；
-新实验独立登记。33 个原未准备条目仍为
-`requires-single-condition-command`，在执行任何实验之前拒绝测量。`criterion-rust`
+[registry.csv](registry.csv) 的 `implementation` 指向 Rust 实现。标为
+`requires-single-condition-command` 的条目在启动实验前拒绝测量。`criterion-rust`
 表示已有实现，不表示当前机器具备 KVM、macOS、固件、镜像、委派 cgroup 等实验前提。
-JSON 仅为非执行的定位信息，Markdown 仅说明设计；不再通过 Markdown/JSON 运行 Python
-行命令。历史退役脚本不因仍存在于 checkout 而成为活动入口。
+JSON 仅提供定位信息，Markdown 仅说明设计，不执行其中的命令。
 用 `mise run benchmark -- --list` 核对入口，再按各实验族手册准备环境。
 
-| 实验族 | 原活动键数 | Rust 实现与复现手册 |
-| --- | ---: | --- |
-| Process smoke/nightly | 2 | [`process.rs`](criterion/src/process.rs)、[smoke](process/smoke.md) |
-| VM guest 回归门禁 | 新增 | [`vm_guest.rs`](criterion/src/vm_guest.rs)、[三后端矩阵与阈值](vm/guest.md) |
-| 本地三后端微基准 | 诊断 | `mise run microbench -- list`；[全量、分组、单项及报告](vm/guest.md#microbench) |
-| VM 启动专报 | 新增 | [直接启动与 daemon 预热的独立 PR 表格](vm/startup.md) |
-| VM 内核选型 | 新增 | [三后端随机区组对照](vm/guest-kernels.md)，独立于工程门禁 |
-| Rust guest 共享文件 | 新增 | [工作区搜索、文件树分段与完整发布](vm/shared-paths.md)，工程复测 |
-| Ready/Exit、镜像对照与 daemon 预热池 | 12 | [`startup/`](criterion/src/startup/mod.rs)、[startup README](startup/README.md) |
-| 原生文件、九运行时与 DAX | 3 | [`filesystem/`](criterion/src/filesystem/mod.rs)、[filesystem README](filesystem/README.md) |
-| 网络 profile A/B | 1 | [`network/`](criterion/src/network/mod.rs)、[network README](network/README.md) |
-| 七种轨迹格式准备 | 1 | [`replay/`](criterion/src/replay/mod.rs)、[replay README](replay/README.md) |
-| allocator、scanner、pool、library | 4 | [`memory/`](criterion/src/memory/mod.rs)、[memory README](memory/README.md) |
-| 镜像库存、格式、运行、本地/远程按需读取 | 7 | [`storage/`](criterion/src/storage/mod.rs)、[storage README](storage/README.md) |
+| 实验族 | Rust 实现与复现手册 |
+| --- | --- |
+| Process smoke/nightly | [`process.rs`](criterion/src/process.rs)、[smoke](process/smoke.md) |
+| VM guest 回归门禁 | [`vm_guest.rs`](criterion/src/vm_guest.rs)、[三后端矩阵与阈值](vm/guest.md) |
+| 本地三后端微基准 | `mise run microbench -- list`；[全量、分组、单项及报告](vm/guest.md#microbench) |
+| VM 启动专报 | [直接启动与 daemon 预热的独立 PR 表格](vm/startup.md) |
+| VM 内核选型 | [三后端随机区组对照](vm/guest-kernels.md)，独立于工程门禁 |
+| Rust guest 共享文件 | [工作区搜索、文件树分段与完整发布](vm/shared-paths.md)，工程复测 |
+| Ready/Exit、镜像对照与 daemon 预热池 | [`startup/`](criterion/src/startup/mod.rs)、[startup README](startup/README.md) |
+| 原生文件、九运行时与 DAX | [`filesystem/`](criterion/src/filesystem/mod.rs)、[filesystem README](filesystem/README.md) |
+| 网络 profile A/B | [`network/`](criterion/src/network/mod.rs)、[network README](network/README.md) |
+| 七种轨迹格式准备 | [`replay/`](criterion/src/replay/mod.rs)、[replay README](replay/README.md) |
+| allocator、scanner、pool、library | [`memory/`](criterion/src/memory/mod.rs)、[memory README](memory/README.md) |
+| 镜像库存、格式、运行、本地/远程按需读取 | [`storage/`](criterion/src/storage/mod.rs)、[storage README](storage/README.md) |
 
 ```sh
 mise run benchmark -- --list
@@ -96,9 +94,7 @@ Criterion 保存原始统计与基线比较；Rust 的 `benchmark-compare` 只�
 
 历史原始数据、`.data/`、公开 CSV/JSON 与来源摘要保持原样。保留的 Python
 `archive.py`、`docs.py`、`update.py`、绘图器和历史审计器只处理展示/归档证据，
-不属于活动测量链路。Python dispatcher、计时 CLI 和重复准备器不保留兼容壳；
-历史复现使用原批次冻结 harness，
-不能用当前代码冒充旧时钟。
+不属于活动测量链路。复现历史数据须使用原批次冻结的 harness 和计时边界。
 
 ```sh
 python3 benchmark/docs.py check
@@ -108,7 +104,7 @@ python3 benchmark/docs.py check
 六处原动态表格已内联，`docs.py check` 仍核对 JSON、CSV 与文章中的精确表格。
 更新经过审核的数据时必须同步更新双语 Markdown；修改 JSON 不会自动改写文章。
 原公开 binding 不接受新的 Criterion cohort；新测量发布仍须独立登记匹配的口径、
-完整证据和 REGISTRY 准入。迁移本身不更新任何用户数字、不合并历史样本。
+完整证据和 REGISTRY 准入。
 
 ## 验证
 
@@ -125,8 +121,4 @@ mise exec -- cargo check --locked --manifest-path benchmark/criterion/Cargo.toml
 真实后端单次验证与正式实验必须分别报告，尤其不能将 Linux 单元测试算作 macOS 或
 KVM/stock-kernel/Docker 环境验证。
 
-迁移到 Criterion 时，实机验证覆盖进程四种条件、原生 Ready/Exit、文件元数据与读取、
-七种回放适配器的 `--prepare-only`。同一制品的两次进程测量通过了重复性门禁，
-不代表新旧计时器结果可合并，也不证明产品提速。镜像、内存、网络、DAX 和多后端
-对照仍需各自的环境与验收记录。迁移当时的逐项状态和本地复测数据见
-[迁移快照](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark)。
+同一制品的重复性检查不证明产品提速。不同计时器的样本不得合并。

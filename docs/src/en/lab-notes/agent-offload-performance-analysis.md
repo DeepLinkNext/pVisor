@@ -1,6 +1,6 @@
 # Memory offload and resume during Agent waits
 
-This engineering experiment asks how much VM memory pause and offload can reclaim during model waits, and what execution cost they add. The implementation is from [PR #33](https://github.com/DeepLink-org/pvisor/pull/33). Results use frozen SWE trajectory-replay builds, not a performance guarantee for the current release or production clusters.
+This engineering experiment asks how much VM memory pause and offload can reclaim during model waits, and what execution cost they add. The implementation is from [PR #33](https://github.com/DeepLinkNext/pVisor/pull/33). Results use frozen SWE trajectory-replay builds, not a performance guarantee for the current release or production clusters.
 
 ## The problem: idle CPU, resident memory {#motivation}
 
@@ -51,7 +51,7 @@ Policy resides on the Host; the guest kernel supplies actual idle evidence. No s
 | 0052/0053 PSI | Avoid unnecessary restarts after pressure-free idle; safely defer aggregation | Preserve accounting/triggers and catch up at original timestamps; restricted single-core conditions |
 | 0055 network watchdog | Defer eligible empty checks with no outstanding transmission; restore expiry after handoff | No NIC shutdown, packet loss or deferral of TCP/application timers |
 
-[PR #33](https://github.com/DeepLink-org/pvisor/pull/33) documents code and kernel boundaries. These mechanisms do not imply equivalent performance validation across all three wait scenarios.
+[PR #33](https://github.com/DeepLinkNext/pVisor/pull/33) documents code and kernel boundaries. These mechanisms do not imply equivalent performance validation across all three wait scenarios.
 
 ## SWE trajectory replay: configuration and results {#results}
 
@@ -106,7 +106,7 @@ The offload batch records lower mean memory and memory integrals, alongside a lo
 
 ### Sources and further validation {#sources}
 
-This is the registered SWE resident engineering comparison. See its [registry entry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/REGISTRY.md#b-swe-resident-eng) and the [PR-version runner documentation](https://github.com/DeepLink-org/pvisor/blob/7b9110b7a66ec8e2b7b1b97414ea42fce3bb61ca/benchmark/pvisor/sweeval/README.md). Original files remain unchanged in local outputs archives and are not published with the website:
+This is the registered SWE resident engineering comparison. See its [registry entry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/REGISTRY.md#b-swe-resident-eng) and the [PR-version runner documentation](https://github.com/DeepLinkNext/pVisor/blob/7b9110b7a66ec8e2b7b1b97414ea42fce3bb61ca/benchmark/pvisor/sweeval/README.md). Original files remain unchanged in local outputs archives and are not published with the website:
 
 - `pvisor-swe-reload-diag-20261021/cohort/summary.json`: single-VM baseline/pause above; the initial `pvisor-swe-replay-20261021` cohort is separate and not pooled.
 - `pvisor-swe-ssd-offload-20261021/cohort/receipt.json` and `summary.json`: three SSD runs.

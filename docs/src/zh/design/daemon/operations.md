@@ -34,7 +34,7 @@ pvisor daemon serve --sandbox \
 
 新模板默认 `native_guest: true`：`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
 
-显式 `--execd` 或 `--envd` 保留上游兼容后端。准备器验证静态 Linux ELF 并注入受管理 bootstrap，由私有握手初始化真实服务并验证绑定、鉴权与就绪。每份 manifest 都必须包含 `pooled_image`，使用 Docker API 的固定 V2 binding；`rootfs` 表示其私有 Docker 存储。独立 rootfs manifest 会被拒绝，请用 `prepare-image` 重新准备，不提供迁移或兼容读取器。当前格式见[crate 合同](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images)。
+显式 `--execd` 或 `--envd` 保留上游兼容后端。准备器验证静态 Linux ELF 并注入受管理 bootstrap，由私有握手初始化真实服务并验证绑定、鉴权与就绪。每份 manifest 都必须包含 `pooled_image`，使用 Docker API 的固定 V2 binding；`rootfs` 表示其私有 Docker 存储。独立 rootfs manifest 会被拒绝，请用 `prepare-image` 重新准备，不提供迁移或兼容读取器。当前格式见[crate 合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images)。
 
 模板与宿主侧代码都属于可信输入；ELF/摘要检查不证明第三方程序来源安全。准备发布失败时保留旧 manifest；若 rename 或目录同步结果不确定，先检查已发布状态再重试。
 
@@ -79,6 +79,6 @@ OpenSandbox 基线：**1.1.0**、`release-1.1.0`、commit `b1a29cf93a823a95913f7
 
 常规 Rust 测试覆盖准入、生命周期、重启、TTL、鉴权、schema、状态迁移、原生 IPC/cgroup 身份与清理。真实 VM 的官方 SDK 检查覆盖 OpenSandbox 1.1.0 和 E2B Python 2.59.0 的创建、并发沙箱、命令、文件、pause/resume、鉴权和删除；独立重启检查验证相同 VM、文件与活动进程跨 API 重启保留。
 
-验收入口为 `apps/cli/tests/opensandbox_sdk.py`、`e2b_sdk.py` 与 `native_sdk_restart.py`，运行前需要隔离的 daemon、已准备模板和真实 KVM/cgroup 环境；命令见[crate 测试说明](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/DAEMON.md#validation)。普通 `mise run test -- pvisor-cli` 不会自动执行这些 SDK 驱动。
+验收入口为 `apps/cli/tests/opensandbox_sdk.py`、`e2b_sdk.py` 与 `native_sdk_restart.py`，运行前需要隔离的 daemon、已准备模板和真实 KVM/cgroup 环境；命令见[crate 测试说明](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#validation)。普通 `mise run test -- pvisor-cli` 不会自动执行这些 SDK 驱动。
 
 这些结果限定于列出的核心 profile。完整 SDK 一致性、生产密度、网络策略与敌对多用户安全仍需各自验证；旧 Cluster 测量不能替代当前 daemon 的证据。

@@ -1,6 +1,6 @@
 # S-LAZY-005: Image push and pull preserve prepared native and E2B templates
 
-**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Explicit prepared-catalog selection publishes the named template
 and imports it into another daemon-compatible catalog. Profile flags, commands,

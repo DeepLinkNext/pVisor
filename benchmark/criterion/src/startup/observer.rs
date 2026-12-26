@@ -232,9 +232,7 @@ fn observe(
                         if index == 0 {
                             for byte in &buffer[..count] {
                                 if *byte == b'\n' {
-                                    // Guest serial consoles use CRLF. Match
-                                    // the historical observer's line framing,
-                                    // not a marker with extra content.
+                                    // Accept serial-console CRLF but require an exact marker line.
                                     while line.last() == Some(&b'\r') {
                                         line.pop();
                                     }

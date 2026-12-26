@@ -46,11 +46,6 @@ mod allocator {
 ///
 /// It is the caller's responsibility to ensure TLB coherence before using the
 /// mapped virtual address on a certain CPU.
-//
-// FIXME: This caller-ensured design is very error-prone. A good option is to
-// use a guard the pins the CPU and ensures TLB coherence while accessing the
-// `KVirtArea`. However, `IoMem` need some non trivial refactoring to support
-// being implemented on a `!Send` and `!Sync` guard.
 #[derive(Debug)]
 pub(crate) struct KVirtArea {
     range: Range<Vaddr>,

@@ -10,11 +10,11 @@ Evidence paths below are relative to those worktree roots.
 
 - Scope: two Linux campaigns covering stage/apply/drop, replay, journals,
   OverlayFS/OverlayNet, VM teardown, control protocols and Host workflows.
-- Results: [PR #111](https://github.com/DeepLink-org/pvisor/pull/111) repaired
+- Results: [PR #111](https://github.com/DeepLinkNext/pVisor/pull/111) repaired
   DNS name-length accounting, KVM exit notification after ready-callback abort,
   nested-stage backing grants and incomplete safe-process staging bindings.
   Its closing revision still had pending CI.
-  [PR #118](https://github.com/DeepLink-org/pvisor/pull/118) repaired replay
+  [PR #118](https://github.com/DeepLinkNext/pVisor/pull/118) repaired replay
   cancellation, SYN admission, vCPU teardown, apply backup cleanup, diff clipping
   and UTF-8 boundaries, and local/server inspect-root cleanup.
 - Limits: the second campaign's final selected sweep passed, but its full
@@ -33,7 +33,7 @@ Evidence paths below are relative to those worktree roots.
 
 - Scope: Linux runtime/overlay contracts and nine low-load native catalog
   segments; catalog scenarios did not attach containers or deliver packets.
-- Results: [PR #121](https://github.com/DeepLink-org/pvisor/pull/121) retained
+- Results: [PR #121](https://github.com/DeepLinkNext/pVisor/pull/121) retained
   owner identity during status sampling, bounded cross-process lease handshakes
   and an apply-conflict matrix. Final selected package runs passed; the recorded
   CI checkpoint for `f2d5aa20` had 33 successful checks.
@@ -50,7 +50,7 @@ Evidence paths below are relative to those worktree roots.
 
 - Scope: replay receipts, scoped approvals, snapshot/copy failures, journal
   recovery, Gateway cancellation and generated filesystem traces.
-- Results: [PR #129](https://github.com/DeepLink-org/pvisor/pull/129) included
+- Results: [PR #129](https://github.com/DeepLinkNext/pVisor/pull/129) included
   replay receipt admission (`340b4d85`) and scoped approval narrowing
   (`90d4921f`). Completed checks remain separate from interrupted traces.
 - Stop: the supervisor terminated and reaped the owned namespace workload when
@@ -103,7 +103,7 @@ Evidence paths below are relative to those worktree roots.
   filenames, frontend/owner/runner death, one-service Compose and persistent
   staged containers; generated filesystem, Core, Journal, OverlayNet, Gateway
   and Replay contracts ran under serial, resource-capped supervision.
-- Results: [PR #177](https://github.com/DeepLink-org/pvisor/pull/177) repaired
+- Results: [PR #177](https://github.com/DeepLinkNext/pVisor/pull/177) repaired
   impossible opaque-directory selection advice for rootfs/project-scoped apply
   in `51c8857d`. Publication restrictions and no-write refusals were preserved.
   Final completed domain and CLI selections passed; remote CI was successful

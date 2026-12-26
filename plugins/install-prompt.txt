@@ -23,7 +23,7 @@ Harness (DSH), or Codex. Use the registry release, not a source checkout.
    CLI path with PVISOR_PLUGIN_BINARY in the host environment. Invalid overrides
    or missing CLI capabilities are errors; never silently select another runtime.
 5. For Codex, install the remote workflow and register tools from the project:
-     codex plugin marketplace add DeepLink-org/pvisor --ref plugins-v0.1.12
+     codex plugin marketplace add DeepLinkNext/pVisor --ref plugins-v0.1.12
      codex plugin add pvisor@pvisor
      codex mcp add pvisor -- npx --yes --package pvisor-agent-plugins@0.1.12 pvisor-agent-mcp --project "$PWD"
    A client without plugins may use MCP alone. Do not register duplicate servers

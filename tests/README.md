@@ -149,7 +149,7 @@ ConPTY is Windows-only. Their default skips do not establish acceptance.
 
 Rust contracts and Host workflows cover selective apply, conflicts, drop,
 completion publication and cancellation. Product scenarios run in independent
-feature jobs rather than a historical DOC ID allowlist or a combined USE job.
+feature jobs.
 Passing implementation tests does not approve a semantic claim.
 
 ## CI and evidence
@@ -159,7 +159,8 @@ Passing implementation tests does not approve a semantic claim.
 [preflight](../.github/workflows/ci-preflight.yml) and
 [product checks](../.github/workflows/ci-product.yml) with a full plan.
 [Windows](../.github/workflows/windows-vm.yml) owns native WHP checks;
-[documentation](../.github/workflows/docs.yml) owns the bilingual site build.
+PR CI checks the bilingual site, and [Documentation](../.github/workflows/docs.yml)
+builds and deploys it on qualifying pushes to `main`.
 These workflows and `mise.toml` define the executed selections.
 
 ### Product feature jobs

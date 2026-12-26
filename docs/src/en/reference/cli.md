@@ -134,7 +134,7 @@ project's default network. Startup can wait for declared dependency conditions,
 including health and successful completion. Place `-f FILE` and `-p PROJECT`
 before the subcommand. `down` retains images and managed volumes by default.
 Check the supported options and examples before moving an existing Compose
-project. [Compose command profile](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
+project. [Compose command profile](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### Staged container binds (Linux only) {#container-staged-binds}
 
@@ -518,12 +518,9 @@ unchanged. Apply requires a stopped Session, valid completion evidence and an
 apply-capable stage. The default scope is the recorded project; paths and globs
 are relative to that scope. Outside-project changes remain staged.
 
-**Breaking change:** `apply --target` is removed; writeback cannot be redirected
-to an arbitrary directory. Apply also rejects `-o` and `--output-dir`; use only
-`--store` for Session lookup. No hidden aliases or compatibility adapter are provided.
-The runtime uses `SessionService::apply_command` with `ApplyCommandRequest`
-and a schema-1 result; the old `ApplyRequest` and `SessionService::apply`
-entry point are removed.
+Writeback cannot be redirected to an arbitrary directory. `apply` rejects
+`--target`, `-o` and `--output-dir`. Use `--store` for Session lookup.
+`SessionService::apply_command` takes an `ApplyCommandRequest` and returns a schema-1 result.
 
 ### Selection and output {#apply-options}
 

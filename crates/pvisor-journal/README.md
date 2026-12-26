@@ -116,7 +116,6 @@ RUSTDOCFLAGS='-D warnings' cargo doc -p pvisor-journal --no-deps
 cargo test -p pvisor-journal --doc
 ```
 
-Consumer migrations belong to their respective crates. No compatibility root
-exports or public inherent methods are provided. Filesystem coverage requires a
-Unix host with advisory file locking and directory fsync support; passing local
+Filesystem coverage requires a Unix host with advisory file locking and
+directory fsync support; passing local
 tests does not establish crash/power-loss behavior or other-platform coverage.

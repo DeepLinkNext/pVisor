@@ -58,9 +58,7 @@ Ordinary pause confirms CPU parking while devices may still access RAM. Full fre
 
 Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overlay-core/src/service.rs`, `pvisor/src/image/cache/backend.rs`, `pvisor-vm/src/api.rs`, `handle.rs` and `devices/virtio/`.
 
-## API boundaries and migration status {#api-boundaries}
-
-`pvisor-vm`, `pvisor-overlayfs`, `pvisor-journal`, `pvisor-containers`, `pvisor-replay`, `pvisor-overlaynet` `pvisor-guest`, `pvisor-shim` and `pvisor-cli` use a sole `api` entry point. Other crates retain their existing interfaces.
+## API boundaries {#api-boundaries}
 
 | Crate | Current public boundary | Implementation and resource ownership |
 | --- | --- | --- |
@@ -68,18 +66,17 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`; configuration, mount, session and metrics contracts | Private `fs`, `mount` and `observation`; owns neither apply nor Run lifecycle |
 | `pvisor-journal` | `pvisor_journal::api`; `JournalStore`, `TraceProducer`, `DurableFiles` | Private `journal`, `trace`, `persistence`; Core owns Event/Receipt |
 | `pvisor-guest` | `pvisor_guest::api`; pure validation, frame I/O, signal parsing and exit encoding | Private command construction and Linux supervisor; message decoding grants no authority |
-| `pvisor-core` | Domain modules and root re-exports; not migrated | Shared identities, protocols, pure validation and policy definitions; no execution resources |
-| `pvisor-overlay-core` | Existing public modules and root interfaces; not migrated | File semantics and dual-entry file service |
+| `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
+| `pvisor-overlay-core` | Public modules and root interfaces | File semantics and dual-entry file service |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`; proxy, egress, VM transport and observation traits | Private connectors, peer membership, counters and worker lifecycle; Core owns policy records |
 | `pvisor-replay` | `pvisor_replay::api`; owned requests, one loading/execution trait and result/error records | Private adapters, validation, process supervision and journal ownership |
 | `pvisor-containers` | `pvisor_containers::api`; catalog and lifecycle traits | Private store, image and native transport implementations |
 | `pvisor-shim` | `pvisor_shim::api`; `Shim` and `ShimRuntime` | Private containerd registration, task and VM adapters |
 | `pvisor-cli` | `pvisor_cli::api`; `Application` and `CommandLine` | Private parsers, dispatch, terminal and companion handling |
-| `pvisor`, Gateway and others | Retain existing entries; no uniform sole-`api` model yet | Continue evolving within actual lifecycle and domain boundaries |
+| `pvisor` | Crate root and domain modules | Execution, Session lifecycle and driver coordination |
+| `pvisor-gateway` | `serve` at the crate root and domain modules | Protocol conversion, forwarding and trajectory capture |
 
-Migrated `api` modules declare public data, fields and trait methods. Opaque owners may be re-exported from private implementations while retaining private state. Method bodies, validation, platform dispatch and resource management live in implementations; public traits have no default bodies. Callers import contracts from the owning crate's `api`. Declarations keep the same shape across supported platforms/features; capability queries and explicit unsupported errors describe actual support.
-
-Migration proceeds one crate at a time, updating its consumers, README, public documentation and boundary checks together while preserving external contract coverage. Unmigrated crates should not gain blanket re-export layers or duplicate DTOs merely to appear uniform, nor expose internals to bypass compilation boundaries. Hardware/private-state checks remain inside the crate; callers rely on ownership, lifecycle, post-failure state and synchronization contracts.
+Import contracts from the owning crate. An `api` module declares public data and trait methods and can re-export opaque owners. State, method bodies, validation, platform dispatch and resource management stay private. Declarations are uniform across supported platforms and features; capability queries and explicit unsupported errors describe actual support.
 
 Stored formats and control envelopes have explicit ownership bindings. See the [record matrix](records-and-versions.md).
 
@@ -126,7 +123,7 @@ metadata can be cleared only after its process dies and no valid control endpoin
 remains. Read-only inspect uses stage-declared lower mutability, defaulting to
 Mutable for missing or rebound declarations; freshness is not guaranteed.
 
-### Owner control and remaining adapters {#owner-internal-control}
+### Owner control {#owner-internal-control}
 
 Each Execution has one host instance listener. Local calls select its owner by exact
 Session/Execution and stage identity without connecting to that listener. The Execution
@@ -135,17 +132,9 @@ owner references. Guest AgentCtl retains its separate trust boundary.
 
 | Path | Implementation and ownership |
 | --- | --- |
-| Workspace control | `instance_control.rs` owns observations and one bounded inspect mount table; `registry.rs` routes local calls directly and external calls through the recorded instance socket. The old Overlay listener and stage discovery link are removed. |
-| Native execution capture | `session_execution.rs` owns durable receipts and Session locks; local requests call the execution owner directly. Accepted tasks outlive frontend timeout. External requests use the same instance socket. There is no `execution.sock` listener. |
+| Workspace control | `instance_control.rs` owns observations and one bounded inspect mount table; `registry.rs` routes local calls directly and external calls through the recorded instance socket. |
+| Native execution capture | `session_execution.rs` owns durable receipts and Session locks; local requests call the execution owner directly. Accepted tasks outlive frontend timeout. External requests use the same instance socket. |
 | Explicit VM debugging | `--vm-socket` and embedded `host_vm_exchange` remain asynchronous adapters to the same host instance listener, using the shared Host envelope and bounded codec. |
-
-Further cleanup can narrow owner bootstrap messages to
-run, fork and resume. `SessionCommand` currently serializes all commands although
-only those three cross the socketpair; other commands' serialization, owner
-terminal branches and round-trip tests can then be removed. Production callers
-always pass zero for `OwnedTree.excluded`; `Completion.signal` has no reader,
-and restoration's `vm_control_socket(None)` always returns None. These cleanups
-are pending for the bootstrap path.
 
 ### Wire contract {#host-wire}
 
@@ -166,14 +155,12 @@ The frontend reaps its owner child; the owner handles cancellation, disconnectio
 and descendants. Linux uses subreaper adoption, `/proc` discovery and pidfds.
 macOS retains birth-identity checks and polling: missed reparented orphans are not
 guaranteed contained, and numeric signals are not atomic pidfd operations. Loaded
-Mach-O UUID verification is not byte-for-byte memory attestation. Moving the
-listener does not establish additional macOS isolation guarantees.
+Mach-O UUID verification is not byte-for-byte memory attestation.
 
 Lost responses, timeouts and cancellation can follow accepted effects. The
 record-discovery path reports uncertainty and never retries automatically.
-The current `--vm-socket` debug path still awaits the old asynchronous exchange:
-Ctrl-C does not interrupt its response wait, and underlying disconnect errors
-may omit the uncertainty warning. This implementation gap awaits consolidation.
+On the `--vm-socket` debug path, Ctrl-C does not interrupt the response wait,
+and underlying disconnect errors may omit the uncertainty warning.
 Reconcile state after a disconnect on either path. Scoped checkpoint receipts
 do not provide universal exactly-once delivery.
 Transport/process tests do not establish guest correctness or real-VM terminal coverage.

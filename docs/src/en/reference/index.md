@@ -27,4 +27,4 @@ The [scenario appendix](cases.md) retains semantic claims and violation examples
 
 The scenario appendix and VM checks share external product fixtures. Each check has independent CASE_ROOT and WS and an explicit SUBJECT_BIN. Preparation and assertions still require human review; maintainers have not yet decided the replacement digest-review policy.
 
-Preparation and assertion source: [fixtures/doc.bash](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/fixtures/doc.bash).
+Preparation and assertion source: [fixtures/doc.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/doc.bash).

@@ -1,6 +1,6 @@
 # S-LAZY-006: Retired daemon image commands refuse without side effects
 
-**Origin**: New unreviewed final-retirement contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed final-retirement contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Retired daemon image commands fail with a
 `pvisor image` migration diagnostic before creating state.

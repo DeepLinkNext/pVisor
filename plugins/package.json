@@ -4,7 +4,7 @@
   "description": "Task-level pVisor staging adapters for Pi, DSH and Codex",
   "license": "Apache-2.0",
   "homepage": "https://deeplinknext.github.io/pVisor/guides/agents/plugins/",
-  "repository": { "type": "git", "url": "git+https://github.com/DeepLink-org/pvisor.git", "directory": "plugins" },
+  "repository": { "type": "git", "url": "git+https://github.com/DeepLinkNext/pVisor.git", "directory": "plugins" },
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
   "keywords": ["pi-package", "dsh-plugin", "codex", "sandbox", "pvisor"],
   "type": "module",

@@ -84,7 +84,7 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
-Resource tools use their own executables. Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. Direct `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` explicitly reject with migration guidance instead of default-running a workload; `pvisor spawn -- ctrl` remains explicit workload intent, not a control API alias.
+Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` are rejected. To run a workload named `ctrl`, use `pvisor spawn -- ctrl`.
 
 ```bash
 pvisor daemon serve --help
@@ -107,7 +107,9 @@ Live VM flags remain command-local; pause/offload conflict and `--vm-ram-file`
 requires offload. Live resume continues the same Execution, while stopped resume
 restores a sealed checkpoint. See the [CLI reference](../reference/cli.md#vm-instance-control).
 
-Embedded callers use `RunHandle` for status, cancellation, checkpoints and Event subscriptions. Session owns Execution lifecycle; Guest AgentCtl retains workload cooperation duties, isolated from Host authority. See [Host and Guest AgentCtl](architecture.md#host-agentctl) for protocol compatibility, cancellation and upgrade limits. See [Core architecture](architecture.md) for execution/terminal handling and [Operation and Event](operations-events.md) for records/failures.
+Embedded callers use `RunHandle::execution()` for status and cancellation, and `RunHandle` for checkpoints and Event subscriptions. Session owns Execution lifecycle; Guest AgentCtl retains workload cooperation duties, isolated from Host authority. See [Host and Guest AgentCtl](architecture.md#host-agentctl) for protocol compatibility, cancellation and upgrade limits. See [Core architecture](architecture.md) for execution/terminal handling and [Operation and Event](operations-events.md) for records/failures.
+
+See [Session checkpoint support](session-checkpoint-cli.md#10-当前实现与验收边界) for workspace and native VM capture and restoration. [Environment snapshots](environment-snapshot.md) explains the storage SDK.
 
 Help, version and feature queries return without startup logs. Execution
 commands emit `process.entry` and `cli.parsed` only after parsing, before Session
@@ -123,13 +125,13 @@ trees and terminal handoff; `host/executable.rs` verifies executable identity
 with `host/macho.rs` checking loaded and on-disk Mach-O UUIDs on macOS.
 `runtime/host_transport.rs` shares private paths, bounded newline JSON and peer
 checks. Instance control uses `pvisor-instance-control-3`, independently of caller
-binary digest. Internal `SessionCommand` DTOs currently cover all commands, but only
-spawn, fork and resume bootstrap the same-binary owner; other commands execute directly or send
+binary digest. Only `spawn`, `fork` and `resume` bootstrap the same-binary owner;
+other commands execute directly or send
 instance-protocol commands to it.
-Core owns shared Host envelopes and supervisor definitions; daemon admission is
-unchanged. See [owner lifecycle](architecture.md#host-session-service) and
-[existing internal channels and cleanup order](architecture.md#owner-internal-control).
+Core owns shared Host envelopes and supervisor definitions.
+See [owner lifecycle](architecture.md#host-session-service) and
+[owner control](architecture.md#owner-internal-control).
 
 `session/args.rs` and `session/config.rs` parse and merge launch options. `session/spawn.rs` starts configured Sessions; `session/spec.rs` runs prepared JSON without reapplying defaults. `session/layout.rs` resolves workspace and storage paths. `session/execution.rs` wires drivers, reports executor outcomes and waits for completion. `session/fork.rs` handles workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
 
-Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. Gateway persists canonical events and excludes drafts before actor dispatch; it has no live Markdown compatibility option or retired draft projection command.
+Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. Gateway persists canonical events and excludes drafts before actor dispatch.

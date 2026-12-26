@@ -116,7 +116,7 @@ pvisor compose down
 每个服务运行在独立 VM 中，可通过名称在项目默认网络内互访。启动时可等待声明的
 依赖条件，包括健康检查和成功退出。把 `-f FILE` 和 `-p PROJECT` 放在子命令前。
 `down` 默认保留镜像与托管卷。迁移现有 Compose 项目前请核对支持的参数和示例。
-[Compose 命令范围](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
+[Compose 命令范围](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/README.md#compose-command-profile-experimental)
 
 ### 容器绑定挂载暂存（仅 Linux） {#container-staged-binds}
 
@@ -434,11 +434,9 @@ Upper 目录及 stage 内部路径（包括 upper 内的路径）不能作为 ap
 Apply 要求 Session 已停止、完成证据有效，且 stage 支持 apply。默认范围是记录中的项目；
 路径和 glob 均相对于该范围。项目外的改动继续保留在 stage 中。
 
-**Breaking change：** `apply --target` 已删除，不能任意改向其他目录写回。
-Apply 也拒绝 `-o` 和 `--output-dir`，Session 查找存储只使用 `--store`；
-不提供隐藏别名或兼容适配器。
-运行时使用 `SessionService::apply_command`、`ApplyCommandRequest` 和 schema-1 结果；
-旧 `ApplyRequest` 与 `SessionService::apply` 入口已删除。
+不能把写回目标改为任意目录。`apply` 拒绝 `--target`、`-o` 和 `--output-dir`。
+用 `--store` 指定查找 Session 的存储位置。
+`SessionService::apply_command` 接受 `ApplyCommandRequest`，返回 schema-1 结果。
 
 ### 选择与输出 {#apply-options}
 

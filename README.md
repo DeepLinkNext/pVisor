@@ -10,7 +10,7 @@
 
 [Try staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style) · [Install](https://deeplinknext.github.io/pVisor/start/installation/) · [Documentation](https://deeplinknext.github.io/pVisor/) · [Examples](examples/pvisor/README.md) · [中文文档](https://deeplinknext.github.io/pVisor/zh/)
 
-[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml)
+[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml/badge.svg?branch=main)](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml)
 [![Documentation](https://img.shields.io/badge/docs-latest-blue)](https://deeplinknext.github.io/pVisor/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 

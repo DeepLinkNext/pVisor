@@ -21,7 +21,7 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 
 The runtime registry in `crates/pvisor/src/features.rs` defines stable names, stages, defaults and descriptions. `--feature NAME` accepts repeated or comma-separated values. Features are disabled by default; unknown names are rejected. Arguments after `--` belong to the workload. Query output `enabled` reflects registry defaults plus CLI selections; it does not load Run configuration or validate execution.
 
-The first registered feature is `workload-aware-memory-offloading`, stage `experimental`, default `false`. It enables EXP-001 M0 observation. Automatic offload is not enabled. The effective executor must be VM; supported integration platforms are Linux x86_64/KVM and Apple Silicon macOS/HVF, with HVF runtime validation outstanding. Configuration accepts `workload-aware-memory-offloading = true` under `[features]`; CLI enable overrides configuration false, while omission preserves configuration. There is no CLI disable or persistent feature-enable operation. Existing cold RAM parameters remain outside this migration.
+`workload-aware-memory-offloading` is experimental and defaults to `false`. It enables EXP-001 M0 observation, not automatic offload. The executor must be VM. Integration targets are Linux x86_64/KVM and Apple Silicon macOS/HVF; HVF runtime validation is outstanding. Set `workload-aware-memory-offloading = true` under `[features]` or enable it on the CLI. The CLI overrides a configured `false`; omitting the flag preserves configuration. The CLI cannot disable the feature or persist the selection. Cold RAM settings are independent.
 
 Feature selection travels explicitly through Host requests, RunConfig and runner spec. The native runner calls `VcpuObservationControl`. New experimental features enter the registry after real integration and support checks; empty switches are not registered. See the [CLI reference](../../reference/cli.md#features).
 
@@ -43,7 +43,7 @@ Record each platform separately. Promotion includes source/artifact identity, co
 4. Reuse Runtime, control owners, CPU/device quiescence, storage and evidence models; preserve existing terminal-state ownership.
 5. Follow `crates/pvisor-vm/README.md` for public VM APIs. State backend scope and distinguish KVM/HVF and mapping profiles.
 6. Read directory READMEs before implementation. Follow `benchmark/REGISTRY.md` and register or explicitly reuse the measurement protocol; store raw data in `.data/`. Manual-operation results do not establish automatic-policy benefit.
-7. Follow the [specification rules](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md); keep PASS separate from human approval. AI does not edit real approval ledgers/snapshots or weaken claims/checks/xfail.
+7. Follow the [specification rules](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md); keep PASS separate from human approval. AI does not edit real approval ledgers/snapshots or weaken claims/checks/xfail.
 8. Keep credentials, user trajectories, VM images and build artifacts outside this directory.
 
 ## First capability

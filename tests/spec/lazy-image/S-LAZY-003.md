@@ -1,6 +1,6 @@
 # S-LAZY-003: Both push entry points publish the same local revision
 
-**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLink-org/pvisor/issues/161).
+**Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: A locally built image needs no OCI source to publish. Explicit
 destination selection overrides ambient cache configuration. Publication returns

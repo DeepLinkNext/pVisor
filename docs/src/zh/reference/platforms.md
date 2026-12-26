@@ -32,8 +32,8 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 须为 Linux 程序。
 
 参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py)。
-同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/companions.rs)，
-内存池调用见[自动池发现](https://github.com/DeepLink-org/pvisor/blob/main/apps/cli/src/host/daemon.rs)。
+同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs)，
+内存池调用见[自动池发现](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs)。
 
 ## 当前机制与准备条件
 
@@ -146,13 +146,13 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 | Linux | 构建与原生测试 | KVM API 驱动；独立的产品容器/Session 套件 |
 | macOS | 构建与常规测试 | 在具备能力的宿主上手动运行 HVF |
 
-能力门禁和覆盖边界见[测试架构](https://github.com/DeepLink-org/pvisor/blob/main/tests/README.md#capability-gates-and-coverage)。
+能力门禁和覆盖边界见[测试架构](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md#capability-gates-and-coverage)。
 
 ### 用例和结果检查
 
-[API 驱动](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_api_contract.py)通过
+[API 驱动](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_api_contract.py)通过
 测试专用 `vm_api_case` example 和公开 VM API 执行同一份
-[guest 负载](https://github.com/DeepLink-org/pvisor/blob/main/tests/vm_guest.rs)，
+[guest 负载](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_guest.rs)，
 不能替代产品容器或 Session 验收。
 默认 3 轮，每轮检查 `(1 CPU, exit 0)`、`(2, 0)`、`(2, 7)`、`(1, 255)`，共 12 次启动。
 每次运行 8 个线程，每个线程做 32 次 4 至 8 KiB 写入、fsync、rename、读取和删除，
@@ -166,12 +166,12 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 ### CI 配置和手动运行
 
 GitHub 的 arm64 macOS 托管 runner [不支持嵌套虚拟化](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#limitations-for-arm64-macos-runners)。
-HVF 实机用例已从托管 CI 移除；macOS 构建和常规测试继续运行，结果不代表 HVF 实机验收。
+托管 macOS 构建和常规测试的结果不代表 HVF 实机验收。
 
 | CI 路径 | 准备与执行 | 制品 |
 | --- | --- | --- |
-| `ci.yml` / Rust Test / Linux / pvisor | 构建产品、API 探针和 x86_64 musl guest，检查 `/dev/kvm`，执行共同 API 驱动 | `vm-api-Linux` |
-| `ci.yml` / Rust Test / macOS / pvisor | 构建并签名产品，运行常规测试；不运行 HVF 实机负载 | 不生成 VM 运行制品 |
+| `ci-product.yml` / Rust Test / Linux / pvisor | 恢复共享运行时和内核，构建 API 探针和 x86_64 musl guest，检查 `/dev/kvm`，执行共同 API 驱动 | `vm-api-Linux` |
+| `macos.yml` / macOS Runtime | 构建并签名产品，运行常规测试；不运行 HVF 实机负载 | 不生成 VM 运行制品 |
 | `windows-vm.yml` / native + firmware + whp | 独立原生分组检查；源码构建 DLL/guest/ext4 模板；WHP smoke、共同 VM API 负载及两轮产品容器验收并行执行 | `windows-native-contracts`、`windows-vm-whp-smoke`、`windows-vm-whp-vm-api`、`windows-vm-whp-containers` |
 
 Windows 原有 `whp_smoke` 继续检查 pause/resume、ready 回调失败清理和旧退出 ioctl
@@ -208,4 +208,4 @@ Sandbox API 要求 Linux x86_64/KVM 和委派 cgroup v2；macOS HVF 与 Linux ar
 - container 目前不提供 safe 所需的完整控制，`--safe` 会拒绝；所有当前执行器在 `--strict` 下因 Subprocess 缺口拒绝。
 - 资源查看 `resources.effective` 与 `limitations`；macOS 不强制 RLIMIT_AS，普通 host rlimit 不是整棵进程树的总额度。
 
-验证入口：`.github/workflows/ci.yml`、`docs/src/zh/cases/06-stage-apply.md`、`crates/pvisor/tests/` 与 `tests/vm_api_contract.py`。尚未验证的矩阵格不作成熟度结论；安全范围见[执行器边界](../security/executor-boundaries.md)。
+验证入口：[产品 CI](https://github.com/DeepLinkNext/pVisor/blob/main/.github/workflows/ci-product.yml)、[暂存与写回用例](../cases/06-stage-apply.md)、`crates/pvisor/tests/` 与 `tests/vm_api_contract.py`。尚未验证的矩阵格不作成熟度结论；安全范围见[执行器边界](../security/executor-boundaries.md)。

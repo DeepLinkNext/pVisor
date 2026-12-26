@@ -1137,10 +1137,8 @@ fn namespace_shard_index(parent: Option<&Path>) -> usize {
     (std::hash::Hasher::finish(&hasher) as usize) % NAMESPACE_SHARDS
 }
 
-/// Either admission mode for the create family. The global variant keeps the
-/// historical exclusive semantics (also used whenever an experiment owns a
-/// single-lock contract); the sharded variant holds only the shared guard
-/// plus one parent-directory mutex.
+/// Creation holds either the exclusive guard or a shared guard plus one
+/// parent-directory mutex. Single-lock experiments require the exclusive guard.
 enum NamespaceOperation<'a> {
     Global(WriteOperation<'a>),
     Sharded(ShardedWriteOperation<'a>),
@@ -2164,9 +2162,7 @@ impl OverlayFs {
         inode
     }
 
-    /// Single-critical-section publication of a fresh creation: inode
-    /// allocation, the regular-file upper binding and the guest lookup
-    /// reference previously took the nodes lock three times in a row.
+    /// Publish the inode, upper binding and guest lookup reference under one nodes lock.
     fn publish_created_inode(&self, path: &Path, attr: &bindings::stat64) -> u64 {
         let mut nodes = self.nodes.lock().unwrap();
         let inode = match nodes.by_path.get(path) {
@@ -10771,8 +10767,7 @@ mod tests {
                 profile.measurements["lower_data_cache_object_reuses"].units,
                 1
             );
-            // The old receipt API has no saved evidence: a later call must
-            // perform fresh native qualification even when sharing is enabled.
+            // A receipt alone cannot establish native eligibility for a later call.
             assert_eq!(
                 fs.lower_data_object(inode, first.handle.unwrap()),
                 Some(receipt)

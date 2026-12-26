@@ -37,13 +37,13 @@ The daemon implements partial OpenSandbox 1.1.0 and E2B Python SDK 2.59.0 profil
 
 Validate the local environment with an [offline task](../../start/first-run.md), then decide whether to embed the Runtime. Scripts or an existing trainer can call the CLI and use [machine-readable output](../../reference/json-output.md) to retain associations between tasks and execution results.
 
-Rust applications directly manage executors, drivers, waiting, and cleanup. Cancellation requests, process exit, resource reclamation, and terminal publication occur at different points; retain the corresponding owners according to the [execution model](../../design/execution-model.md). See the [Runtime README](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor/README.md) for API entry points and [integration checks](../../reference/stability.md) for a representative workflow.
+Rust applications directly manage executors, drivers, waiting, and cleanup. Cancellation requests, process exit, resource reclamation, and terminal publication occur at different points; retain the corresponding owners according to the [execution model](../../design/execution-model.md). See the [Runtime README](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor/README.md) for API entry points and [integration checks](../../reference/stability.md) for a representative workflow.
 
 ## containerd integration {#containerd}
 
 The shim connects containerd task/exec operations to host execution or an explicitly selected VM path. It is a separate entry point from the native CLI's OCI executor, which invokes `runc`/`crun` through `pvisor spawn --executor container` and retains the Session workflow.
 
-VM shim CPU/RAM annotations configure VM shape. Some host OCI constraints are accepted as no-ops, so their presence does not establish enforcement inside the guest. See the [shim README](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md) for registration, guest exec, mounts, and support scope. After registration, validate the controls and data paths required by the workload before deployment.
+VM shim CPU/RAM annotations configure VM shape. Some host OCI constraints are accepted as no-ops, so their presence does not establish enforcement inside the guest. See the [shim README](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md) for registration, guest exec, mounts, and support scope. After registration, validate the controls and data paths required by the workload before deployment.
 
 On Linux nodes, set `vm.default_network` in `/etc/pvisor-shim/config.json`
 (or the file selected by `PVISOR_SHIM_CONFIG`) to supply an egress posture
@@ -51,7 +51,7 @@ when a VM task has no `io.pvisor.vm.network` annotation. Set `vm.auto_expose`
 to opt in to TCP relays for eligible guest listeners inside the pod network
 namespace. This requires the guest control channel and adds no authentication.
 Use pod NetworkPolicy and service-level authentication for reachability.
-[Shim node configuration](https://github.com/DeepLink-org/pvisor/blob/main/apps/shim/README.md#node-config)
+[Shim node configuration](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md#node-config)
 
 ## Image caching is a shared service {#cache}
 

@@ -219,23 +219,23 @@ and open descriptors. Each new capture streams the full history again.
 The digest detects mismatched copies within a trusted local store.
 This path does not provide durable recovery or application quiescence.
 
-Root WAL ABI 10 adds regular-file user xattrs (opcode 22) and symlink
+Root WAL ABI 10 supports regular-file user xattrs (opcode 22) and symlink
 timestamps. Replay resolves both by object ID and uses no-follow host
 operations. File attributes follow hard links, private replicas, shared
 checkpoints and the first private copy. A value can occupy up to 16,129
 bytes in one frame. Reserved identity and overlay control names are
 excluded from regular-file xattr records. Rebuild the host and embedded
-kernel together. An ABI 9 bundle cannot enable this WAL.
+kernel together.
 
-Root WAL ABI 9 added FIFO creation (opcode 21) alongside pathname sockets
-(opcode 20). Both carry guest ownership and mode. Private and shared
+FIFO creation (opcode 21) and pathname sockets (opcode 20) both carry
+guest ownership and mode. Private and shared
 checkpoints restore the inode, not buffered pipe bytes or a host listener.
 These objects admit metadata changes but not regular file data or hard links.
 Logical offsets remain boot-local and monotonically increasing.
 Bytes 16 through 47 of the window hold a private restore seed. Capture
 zeros this slot in the shared history. After validating the checkpoint,
 each restore fills the private slot from the host OS before running vCPUs.
-The root mask length moves to offset 48, leaving 4040 bytes for masks.
+The root mask length starts at offset 48, leaving 4040 bytes for masks.
 Host and embedded kernel must use the same ABI.
 The 256 MiB budget covers all frames after the last successful sync. A failed
 barrier preserves the old budget and is retried without another exchange.
@@ -460,7 +460,7 @@ Windows 上的 C 交叉编译器。固件从本仓库 `fw/` 在 Linux 构建，�
 叠加。原生分组检查在其他分组失败后仍执行，失败不会被标为成功；nextest
 `windows-ci` profile 提供 180 秒单测死锁保护，不修改测试自身的更短期限。
 分组输出保留于 `windows-native-contracts` 制品。
-Windows 原生检查失败会使主 CI 门禁失败，不再依赖单独 workflow 的路径过滤。
+选中 Windows 验证时，原生检查和固件构建都通过后才运行 WHP；任一检查失败都会阻止 CI 通过。
 真实 WHP 验收同样随 PR/push 自动运行，也可手动启动整个 workflow，
 不需要仓库变量或自托管 runner。
 
@@ -1952,7 +1952,7 @@ dispatch、overlay 与 Core 累计计数，并输出单行 `pvisor-fs-profile-ph
 根设备 scope 为 `rootfs`，其他设备保留 virtio-fs tag。请求使用独占 session
 guard，等已进入宿主的操作结束；它不触发 flush、capture 或额外物理查询。
 关闭 profiling 时保留普通未知 ioctl 的 ENOTTY 行为，没有新公开 API。
-已退役的 [`phase_profiles.py`](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/phase_profiles.py) 严格核对各设备的每个 token/实例及全部
+已退役的 [`phase_profiles.py`](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/phase_profiles.py) 严格核对各设备的每个 token/实例及全部
 注册实例的最终记录，原始差分保留，并另行扣除标记自身的一个 IOCTL、
 80 个请求字节和一个 direct dispatch。区间包含整个 `checked()` 的子进程
 启动及原有校验，不能解释为精确的 `worker_ms` 边界；内核异步 FORGET 等
@@ -2555,7 +2555,7 @@ in notification. Queue kicks are armed when a deferred frame needs buffers, with
 the standard availability recheck closing the race after rearming. Private tests
 cover bytewise stream fragmentation, coalescing/compaction, maximum frames, EOF,
 notification suppression and deferred completion. Linux/KVM real-guest peer
-experiments are described in the [archived peer manual](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/peer/README.md); HVF performance requires
+experiments are described in the [archived peer manual](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/peer/README.md); HVF performance requires
 separate measurement.
 
 Stream TX gathers at most 32 already-available frames into one `sendmsg`.

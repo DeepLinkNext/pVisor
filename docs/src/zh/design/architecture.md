@@ -58,9 +58,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 
 源码入口：`pvisor/src/execution_context/lifecycle.rs`、`pvisor-overlay-core/src/service.rs`、`pvisor/src/image/cache/backend.rs`、`pvisor-vm/src/api.rs`、`handle.rs` 和 `devices/virtio/`。
 
-## API 边界与迁移状态 {#api-boundaries}
-
-`pvisor-vm`、`pvisor-overlayfs`、`pvisor-journal`、`pvisor-containers`、`pvisor-replay`、`pvisor-overlaynet`、`pvisor-guest`、`pvisor-shim` 和 `pvisor-cli` 已采用唯一 `api` 入口；其他 crate 保留既有接口。
+## API 边界 {#api-boundaries}
 
 | crate | 当前公开边界 | 实现与资源归属 |
 | --- | --- | --- |
@@ -68,18 +66,17 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`；配置、mount、session 与 metrics 契约 | `fs`、`mount`、`observation` 私有；不拥有 apply 或 Run 生命周期 |
 | `pvisor-journal` | `pvisor_journal::api`；`JournalStore`、`TraceProducer`、`DurableFiles` | `journal`、`trace`、`persistence` 私有；Event/Receipt 由 Core 定义 |
 | `pvisor-guest` | `pvisor_guest::api`；纯校验、帧读写、信号解析和退出编码 | 命令构造与 Linux supervisor 私有；消息解码不授予权限 |
-| `pvisor-core` | 领域模块与根级 re-export，尚未迁移 | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
-| `pvisor-overlay-core` | 现有公开模块与根级接口，尚未迁移 | 文件语义与双入口文件服务 |
+| `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
+| `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`；代理、出口、VM 传输和观测 trait | connector、peer 成员、计数器和 worker 生命周期私有；策略记录归 Core 所有 |
 | `pvisor-replay` | `pvisor_replay::api`；拥有请求、统一加载/执行 trait 与结果/错误记录 | 适配器、校验、进程监管和 journal 所有权私有 |
 | `pvisor-containers` | `pvisor_containers::api`；目录和生命周期 trait | store、镜像和原生传输实现私有 |
 | `pvisor-shim` | `pvisor_shim::api`；`Shim` 与 `ShimRuntime` | containerd 注册、任务与 VM 适配器私有 |
 | `pvisor-cli` | `pvisor_cli::api`；`Application` 与 `CommandLine` | 解析、分派、终端处理与伴随程序定位私有 |
-| `pvisor`、Gateway 等 | 保留各自既有入口，未统一成单一 `api` 模型 | 继续按实际生命周期与领域边界演进 |
+| `pvisor` | crate 根与领域模块 | 执行、Session 生命周期与驱动协调 |
+| `pvisor-gateway` | crate 根的 `serve` 与领域模块 | 协议转换、转发与轨迹捕获 |
 
-已迁移 crate 的 `api` 声明公开数据、字段和 trait 方法；不透明 owner 可以从私有实现重新导出，但状态保持私有。方法体、校验、平台分派和资源管理放在实现中，公开 trait 没有默认方法体；调用方通过所属 crate 的 `api` 导入合同。API 在支持的平台和 feature 间保持同一声明形状，实际能力用能力查询和明确的不支持错误表达。
-
-迁移按 crate 进行：同时调整该 crate 的调用方、README、公开文档和边界检查，保留外部 API 合同覆盖。尚未迁移的 crate 不应临时套一层全量 re-export 或重复 DTO 来制造一致外观，也不能公开内部模块绕过编译边界。硬件/私有状态检查留在 crate 内；外部调用方只依据所有权、生命周期、失败后状态和同步合同。
+从所属 crate 导入契约。`api` 模块声明公开数据和 trait 方法，也可以重新导出不透明 owner。状态、方法体、校验、平台分派和资源管理留在私有实现中。不同平台和 feature 使用统一声明，实际能力通过能力查询和明确的不支持错误表达。
 
 磁盘记录和控制 envelope 检查各自的所有权绑定。见[记录矩阵](records-and-versions.md)。
 
@@ -121,7 +118,7 @@ owner 二进制执行。已停止 Session 的 status、review、apply、drop 和
 stage 声明的 lower 可变性；声明缺失或 lower 已重绑定时使用 Mutable，读取
 不保证时效性。
 
-### owner 控制与保留的适配入口 {#owner-internal-control}
+### owner 控制 {#owner-internal-control}
 
 每个 Execution 只有一个宿主实例监听。本地调用按精确 Session／Execution 与 stage
 身份选择 owner，无需连接该监听。Execution 任务持有注册；即使调用方仍保留
@@ -129,16 +126,9 @@ owner 引用，退出清理也会移除发现记录。Guest AgentCtl 保留独�
 
 | 路径 | 实现与所有权 |
 | --- | --- |
-| 工作区控制 | `instance_control.rs` 持有观察数据与唯一的有界 inspect 挂载表；`registry.rs` 对本地直接调用，对外经记录中的实例 socket 调用。旧 Overlay 监听与 stage 发现链接已删除。 |
-| 原生执行捕获 | `session_execution.rs` 持有持久回执与 Session 锁；本地请求直接调用执行 owner，已接受任务在前端超时后继续运行。外部请求使用同一个实例 socket，不再创建 `execution.sock` 监听。 |
+| 工作区控制 | `instance_control.rs` 持有观察数据与唯一的有界 inspect 挂载表；`registry.rs` 对本地直接调用，对外经记录中的实例 socket 调用。 |
+| 原生执行捕获 | `session_execution.rs` 持有持久回执与 Session 锁；本地请求直接调用执行 owner，已接受任务在前端超时后继续运行。外部请求使用同一个实例 socket。 |
 | 显式 VM 调试 | `--vm-socket` 与嵌入式 `host_vm_exchange` 继续提供面向同一宿主实例监听的异步适配，复用 Host envelope 与有界 codec。 |
-
-后续可把 owner 启动消息收窄到 run、fork、resume。
-当前 `SessionCommand` 仍序列化全部命令，只有这三个命令实际经 socketpair 启动；
-其他命令的序列化、owner 终端分支和对应往返测试可以随之移除。
-`OwnedTree.excluded` 的生产调用均为零，`Completion.signal` 没有读取方，
-恢复路径的 `vm_control_socket(None)` 恒为空，也属于可删除的遗留。
-这些启动消息清理尚未实现。
 
 ### 线上契约 {#host-wire}
 
@@ -157,11 +147,11 @@ owner 安装信号处理后才解除 SIGINT/SIGTERM/SIGHUP 屏蔽。前端回收
 owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subreaper 收养、
 `/proc` 发现和 pidfd。macOS 保留出生身份校验与轮询限制：不能保证回收遗漏的
 已重挂父进程孤儿，数字 PID 信号也不是原子的 pidfd 操作。已加载 Mach-O UUID
-校验不等于逐字节内存认证。收回监听并未建立新的 macOS 隔离保证。
+校验不等于逐字节内存认证。
 
 响应丢失、超时或取消之后，副作用仍可能已经发生。记录发现路径报告不确定，
-不自动重试。当前 `--vm-socket` 调试路径仍等待旧异步交换，Ctrl-C 不会中断
-响应等待，底层断线错误也可能缺少不确定性提示；这属于待统一的实现缺口。
+不自动重试。在 `--vm-socket` 调试路径上，Ctrl-C 不会中断
+响应等待，底层断线错误也可能缺少不确定性提示。
 任一路径断线后都应先核对状态。检查点的局部回执不提供通用 exactly-once 交付。
 传输和进程测试不能证明 Guest 正确性或真实 VM 终端已得到验证。
 

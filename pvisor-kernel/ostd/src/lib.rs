@@ -76,10 +76,6 @@ pub use self::{error::Error, prelude::Result};
 /// # Safety
 ///
 /// This function should be called only once and only on the BSP.
-//
-// TODO: We need to refactor this function to make it more modular and
-// make inter-initialization-dependencies more clear and reduce usages of
-// boot stage only global variables.
 unsafe fn init() {
     arch::enable_cpu_features();
 

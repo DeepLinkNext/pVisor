@@ -120,7 +120,7 @@ Outside the broadcast buffer, disk-mode seen/causes grow with events/edges. Open
 
 ## 4. Experimental evidence {#experiments}
 
-This revision reads source/existing documentation without compiling or running product tests. Source supplies two Journal unit tests and four pvisor integration tests. The numbers below describe test construction/assertions rather than fresh measurements.
+These cases describe correctness assertions, not performance measurements.
 
 | Source/test | Scenario and assertions |
 |---|---|

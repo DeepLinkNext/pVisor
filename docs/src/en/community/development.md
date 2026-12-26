@@ -87,7 +87,7 @@ core, guest ──> no other workspace crates
 
 The CLI owns arguments/display; the runtime owns execution and durable Sessions. VM, filesystem and network implementations stay in their owning crates. Core defines shared policies and wire DTOs. Sessions and daemon reuse in-process control while retaining their own authentication, admission, storage and confirmed cleanup.
 
-See [Core architecture](../design/architecture.md#api-boundaries) for public interfaces and migration status.
+See [Core architecture](../design/architecture.md#api-boundaries) for public interfaces and resource ownership.
 
 ### Core implementation boundaries
 
@@ -143,13 +143,21 @@ For a specific Rust integration test/filter, pass nextest arguments after `--`, 
 
 | Workflow | Trigger and responsibility |
 | --- | --- |
-| CI | Push/PR to `main`/`develop`: format, Clippy, actionlint, Python/benchmark-tool/Rust tests, documentation cases and examples |
-| Documentation | Documentation changes: bilingual build/link checks; only upstream `main` deploys Pages |
-| pVisor Benchmark | Runtime/build/benchmark changes: compare with PR base/previous commit and upload reports |
-| Nightly Build | Daily or manually on `main`: build/validate two-platform wheels and update nightly release |
-| Publish PyPI | Stable tag: check version, lockfile and main ancestry before publishing; manual runs build/validate only |
+| [pVisor Benchmark](https://github.com/DeepLinkNext/pVisor/actions/workflows/pvisor-benchmark.yml) | PRs and pushes to `main`, `develop` and `next`: plan affected checks, including PR documentation builds. Manual runs include performance comparisons. |
+| CI | Manual or reusable full correctness checks without performance comparisons |
+| Documentation | Relevant pushes and manual runs build both languages; only upstream `main` deploys Pages |
+| Nightly Build | Daily or manual runs on `main` verify distributions and run KVM regressions |
+| Publish Release | Stable `v*` tags validate and publish releases. Manual runs build candidates or resume a channel from a verified tag run. |
 
-Keep required status `CI`: any failed, canceled or skipped dependency fails it. Linux Rust tests shard into core/Gateway/pVisor; macOS runs the same package set once. The separate Linux isolation session requires user namespaces/FUSE and cannot skip isolation checks. Filesystem examples/documentation cases share its release build/isolation environment. Network/Gateway examples run separately.
+Preview committed changes with `mise run ci-plan -- --base "$(git merge-base origin/main HEAD)"`.
+Run `mise run ci-fast` before pushing. After preflight, product, macOS and performance jobs
+run independently. The Linux isolation job requires user namespaces and FUSE and uses one
+release build for the filesystem, network and Gateway examples.
+
+Require the final `CI` check. It accepts skips only when the plan excludes a check or
+reuses verified results. A selected check must succeed. See the
+[execution plan](https://github.com/DeepLinkNext/pVisor/blob/main/CONTRIBUTING.md#ci-execution-plan)
+for selection and retry rules.
 
 The shared setup action installs the same mise tools and Python development dependencies as local development. Its `native-firmware` input prepares macOS native firmware tools, and `static-musl` installs Linux system build libraries; tool versions come from `mise.toml`. A reusable workflow owns the two-platform wheel matrix, including mise with the same configuration inside manylinux. PR documentation builds do not cancel Pages deployments.
 
@@ -159,7 +167,7 @@ The shared setup action installs the same mise tools and Python development depe
 
 CLI/shim inject `/.pvisor-guest.json` containing argv, environment, cwd, workspace mounts, limits, optional networking and shim agent arguments. The supervisor initializes guest filesystems/console I/O, mounts the workspace, configures networking, launches the workload directly and reaps children. On exit, it reports the workload exit code using libkrun's private rootfs ioctl `0x7602`, then syncs/reboots. Nonzero exit fails the Execution; normal VM shutdown without a reported code fails with 125.
 
-See [Guest init comparison](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#guest-init-comparison-apple-silicon) for measurements and scope.
+See [Guest init comparison](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/README.md#guest-init-comparison-apple-silicon) for measurements and scope.
 
 ## Packaging and names
 
@@ -182,7 +190,7 @@ Documentation tasks use an isolated uv environment with the same pinned Zensical
 
 See [Release process](releasing.md) and [Reproducible examples](examples.md) for releases/runtime requirements.
 
-The private runtime modules use a libkrun 1.19.3 base with selected upstream backports. See the [upstream synchronization ledger](https://github.com/deeplink-org/pvisor/blob/main/crates/pvisor-vm/provenance/libkrun/UPSTREAM.md) for source commits, local adaptations and validation limits; the version number does not imply a complete 1.19.6 or 2.0 upgrade.
+The private runtime modules use a libkrun 1.19.3 base with selected upstream backports. See the [upstream synchronization ledger](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/provenance/libkrun/UPSTREAM.md) for source commits, local adaptations and validation limits; the version number does not imply a complete 1.19.6 or 2.0 upgrade.
 
 ## VM API boundary
 

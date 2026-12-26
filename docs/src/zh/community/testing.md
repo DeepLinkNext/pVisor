@@ -22,7 +22,7 @@
 
 ## 测试执行与归属
 
-[测试架构](https://github.com/DeepLink-org/pvisor/blob/main/tests/README.md)
+[测试架构](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md)
 定义核心原则、目录职责、runner 和能力门禁。mise 驱动任务，
 nextest、unittest、Node、Bats、Go 和 Scrut 发现用例并报告结果。
 
@@ -61,4 +61,4 @@ mise run test-py-regression -- -k stage
 
 这些规格仍待人工审核。Scrut 没有原生摘要审核机制；替代策略尚待维护者明确决定，
 所以 `--require-reviewed` 当前明确拒绝执行，不会绕过审核。当前审核规则、功能布局与入口见
-[规格说明](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md)。
+[规格说明](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)。

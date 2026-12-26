@@ -14,8 +14,7 @@ inference run.
 binary. Dependencies are `criterion = "=0.7.0"`, `anyhow`, `serde_json`,
 `sha2 = "0.10"` and `libc`; contract tests additionally use `tempfile`.
 The seven task-0 fixtures, reset hooks and native-prefix/result/workspace checks
-are implemented in Rust. No Python is invoked. `workload.py` is not part of this
-benchmark and is not changed by the migration.
+are implemented in Rust. The benchmark does not invoke Python or `workload.py`.
 
 The shared entry sets `PVISOR_BENCH_FAMILY=replay`,
 `PVISOR_BENCH_ENTRY=replay/replay.md`, `PVISOR_BENCH_BINARY` to a prebuilt native
@@ -34,8 +33,7 @@ PVISOR_BENCH_OUTPUT="$PWD/benchmark/replay/.data/criterion-new" \
 Use release product binaries for actual cost measurements; the debug build
 above is sufficient for fidelity smoke checks. Criterion calibration, warmup
 and measurement can invoke the CLI many times, so this is not a cheap smoke.
-The module uses 60 Flat statistical samples, not the former zero-warmup,
-60-command protocol. It retains every operation, including the independent
+The module uses 60 Flat statistical samples. It retains every operation, including the independent
 preflight, calibration, failures and slow values, with raw outputs and audits.
 Only direct command invocation is timed; Rust setup, checks and archival are
 excluded. A new Criterion cohort must not be merged with old Python or
@@ -144,10 +142,7 @@ and memory accounting within the parent budget, and its eventual shutdown after
 all clients exit. Task cleanup removes only the task container, never the pool.
 The runner does not configure offload, backing compression, or guest-idle handoff.
 
-This is a current-main transport, **not the retired `sweeval_resident` offload
-harness**. It does not enable or reproduce historical 50 ms management/backing
-compression. Historical validation numbers must not be attributed to this CLI
-transport. No product Rust replay, offload or compression code is changed here.
+Results from other transports do not establish this CLI transport's performance.
 
 AgentENV is optional; only its transport imports the SDK. Install `e2b==2.5.0`
 in a separate environment. The adapter retains the validated single-endpoint
@@ -195,9 +190,8 @@ separate, aligned accounting boundary.
 mise run test-py -- discover -s benchmark/tests -p test_workload.py
 ```
 
-Tests use fake transports and clocks, with no VM, AgentENV service, model call or
-benchmark run. Historical single-task localhost validation motivated these
-contracts; it is not end-to-end validation of this refactoring or of current main.
+Tests use fake transports and clocks. They do not exercise a VM, AgentENV
+service, model call or end-to-end benchmark.
 
 ### Concurrent controller sampling and wait diagnostics
 
@@ -241,12 +235,8 @@ blocking the controller. Failed pause does not claim sleep/resume success; the
 owner retains responsibility for cleanup on any exception/cancellation.
 `monitor_loop` records timer lateness and persists through the sampler.
 
-The historical UKSM controller additionally skipped an offload-only process
-scan, keeping STOP/ack/CONT and final audits. That backend is not present in the
-current single-task runner; this PR does not enable offload or remove checks
-from a current backend. Historical implementation changes are preserved in
-`sampling-controller-diagnostic.diff` for review, not as an applicable patch.
-The helpers require explicit adoption by a concurrent deployment.
+Concurrent deployments must explicitly enable these helpers. They do not
+enable offload in the single-task runner.
 
 Engineering evidence: `sampling-evidence.json`. These single-run results cover
 the combined deployment changes, not an isolated speedup of these extracted

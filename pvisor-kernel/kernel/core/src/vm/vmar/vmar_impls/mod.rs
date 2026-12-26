@@ -36,9 +36,6 @@ use crate::{
 #[cfg(target_arch = "x86_64")]
 const MAP_32BIT_HIGH_LIMIT: Vaddr = 0x8000_0000;
 
-/// The VMAR (used to be Virtual Memory Address Region, but now an orphan
-/// initialism).
-///
 /// A VMAR is the address space of a process.
 pub(crate) struct Vmar {
     /// Zero after revocation. Readers of already published records need no mapping lock.

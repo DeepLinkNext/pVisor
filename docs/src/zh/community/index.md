@@ -6,8 +6,8 @@ pVisor 是 Apache-2.0 开源项目。
 
 | 用途 | 渠道 |
 | --- | --- |
-| 报告 bug、提需求 | [GitHub Issues](https://github.com/DeepLink-org/pvisor/issues) |
-| 安全漏洞 | [私密漏洞报告](https://github.com/DeepLink-org/pvisor/security/advisories/new)，见[漏洞披露政策](../security/disclosure.md) |
+| 报告 bug、提需求 | [GitHub Issues](https://github.com/DeepLinkNext/pVisor/issues) |
+| 安全漏洞 | [私密漏洞报告](https://github.com/DeepLinkNext/pVisor/security/advisories/new)，见[漏洞披露政策](../security/disclosure.md) |
 | 代码贡献 | GitHub Pull Request，见[贡献指南](contributing.md) |
 
 ## 从一个可复现问题开始

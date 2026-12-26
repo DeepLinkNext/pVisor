@@ -1,6 +1,6 @@
 # Benchmark 测量协议与证据
 
-> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv)。
+> 历史批次按各自固定的源码、制品与计时口径解释；当前活动实验和准备状态见 [benchmark 注册表](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv)。
 
 > 注：文中「本地原始记录」及 `docs/src/assets/benchmarks/.data/` 等路径指向测量时的本地归档，未随仓库或站点发布，仅用于批次溯源。
 
@@ -18,7 +18,7 @@ macOS/HVF 与 Linux/KVM 的数据融入对应主题的 benchmark 文档并同时
 
 不同平台分别计算分布，不合并样本。只有负载、计时起止、缓存状态和参数一致时才做跨平台对比；未测项目标为未测，不支持的功能写明平台限制。Linux 的 offload 数据与 macOS 的共享冷页回收数据分别解释。
 
-当前数据：[启动延迟](../benchmarks/startup.md)、[内存去重](../benchmarks/vm-memory/index.md)、[Linux 去重与共享库曲线](vm-memory-performance-analysis.md#linux-pool-curves)。旧 macOS 冷页和 Linux 快照记录保留在 [memory 实验归档](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/memory/README.md#published-curves-and-archived-history)。
+当前数据：[启动延迟](../benchmarks/startup.md)、[内存去重](../benchmarks/vm-memory/index.md)、[Linux 去重与共享库曲线](vm-memory-performance-analysis.md#linux-pool-curves)。旧 macOS 冷页和 Linux 快照记录保留在 [memory 实验归档](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/memory/README.md#published-curves-and-archived-history)。
 
 ## 环境清单
 
@@ -42,14 +42,14 @@ macOS/HVF 与 Linux/KVM 的数据融入对应主题的 benchmark 文档并同时
 
 ## 从现有测量入口开始
 
-Rust/Criterion 的测量与比较命令见[当前 benchmark 手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/README.md)。
+Rust/Criterion 的测量与比较命令见[当前 benchmark 手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/README.md)。
 下述历史进程与启动协议保留各自冻结的 harness、输入记录及比较收据；
 其 `in.bench.json` 文件不是 Criterion 比较根目录，不能传给当前
 `benchmark-compare` 命令。
 
 此处记录的进程批次使用 Python `perf_counter_ns` 命令计时器，准备及正确性 hooks 位于计时区间之外：smoke 为 2 次预热/10 个样本，nightly 为 10 次预热/50 个样本；分别测量原生启动、最小 host Run、status 和 review。比较要求配置与 harness 一致且通过校验的 `in.bench.json`，基线须单独测量。
 
-启动事件时钟表每条件固定 3 次预热/60 个样本，同次启动记录 Ready 与正常 Exit。它不替代已退役的启动/资源矩阵，也不复现其历史采样设置。预构建二进制、rootfs、镜像和内核的准备要求见[当前 benchmark 手册](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/README.md)。每个显式输出目录必须全新；失败保留证据并阻止发布。构建与输入准备不计入这些时钟。
+启动事件时钟表每条件固定 3 次预热/60 个样本，同次启动记录 Ready 与正常 Exit。它不替代已退役的启动/资源矩阵，也不复现其历史采样设置。预构建二进制、rootfs、镜像和内核的准备要求见[当前 benchmark 手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/README.md)。每个显式输出目录必须全新；失败保留证据并阻止发布。构建与输入准备不计入这些时钟。
 
 ## 解释与归档
 
@@ -218,6 +218,6 @@ native/staged 为约 0.17/0.22 GiB，Docker 含 daemon 约 0.27 GiB，VM 为约 
 内核编译、镜像准备不计入任务时间，离线准备和每次克隆成本另有记录。实际准备、
 测量与绘图命令保存在冻结归档中。
 
-归档 schema 为 `pvisor-reference-environment/v1`，不冒充旧 smoke schema。含逐样本、命令、固定脚本、guest/tool 版本、失败、最小化实际工具回传及 Run Bundle 隔离/资源证明；不复制数 GB rootfs 或继承宿主环境的凭据。固定 rootfs、工具、内核与 pVisor 摘要在报告中。自动部署脚本与复现入口见[benchmark 目录](https://github.com/DeepLink-org/pvisor/tree/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor)。
+归档 schema 为 `pvisor-reference-environment/v1`，不冒充旧 smoke schema。含逐样本、命令、固定脚本、guest/tool 版本、失败、最小化实际工具回传及 Run Bundle 隔离/资源证明；不复制数 GB rootfs 或继承宿主环境的凭据。固定 rootfs、工具、内核与 pVisor 摘要在报告中。自动部署脚本与复现入口见[benchmark 目录](https://github.com/DeepLinkNext/pVisor/tree/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor)。
 
 本地原始记录 `docs/src/assets/benchmarks/.data/reference-env-20261004/samples.csv` · 本地原始记录 `docs/src/assets/benchmarks/.data/reference-env-20261004/summary.tsv` · 本地原始记录 `docs/src/assets/benchmarks/.data/reference-env-20261004/evidence.tar.gz` · 本地原始记录 `docs/src/assets/benchmarks/.data/reference-env-20261004/compatibility.tsv`

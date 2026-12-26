@@ -290,12 +290,8 @@ impl MmioTransport {
         self.queue_select = 0;
         self.interrupt.0.status.store(0, Ordering::SeqCst);
         self.device_status = device_status::INIT;
-        // Do not reset config_generation and keep it monotonically increasing.
-        // Recreate queues from queue_config for the next negotiation cycle.
-        // Keep queue_evts as is - they are reused across reset cycles.
-        // TODO: consider resting the events when we refactor event handling
+        // Queue events survive reset and config_generation must remain monotonic.
         self.queues = Some(Self::create_queues(&self.queue_config));
-        // . Do not reset config_generation and keep it monotonically increasing
     }
 
     fn activate(&mut self) {

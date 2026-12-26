@@ -95,4 +95,4 @@ pVisor 原生 guest 后端适合频繁创建并执行短命令的本地 SDK 流�
 | SDK 首次/稳态 | 40 对、80 正式实例；零失败、零剔除 | `8fc9fd74d6c4450dd9be07af58fbdc80156dbc6cacf4691c97daa416951b5e12` |
 | 完整内存组 | 15 组、60 实例；零失败、零剔除 | `13d437b59e56bc4534d48b24999ab44c1dd5ef562ea005a4f0a66664a9ebe067` |
 
-原始记录、冻结源码、构建和输入收据留在本地 `benchmark/.data/opensandbox-native-docker-20261024T020535Z/` 与 `benchmark/.data/opensandbox-memory-formal-20261024/`。[证据与复测入口](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/startup/README.md#opensandbox-comparison) · [突发与内存池诊断](opensandbox-performance-analysis.md)。这些结果不证明完整协议兼容、安全等级等价、持续吞吐或生产密度。
+原始记录、冻结源码、构建和输入收据留在本地 `benchmark/.data/opensandbox-native-docker-20261024T020535Z/` 与 `benchmark/.data/opensandbox-memory-formal-20261024/`。[证据与复测入口](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md#opensandbox-comparison) · [突发与内存池诊断](opensandbox-performance-analysis.md)。这些结果不证明完整协议兼容、安全等级等价、持续吞吐或生产密度。

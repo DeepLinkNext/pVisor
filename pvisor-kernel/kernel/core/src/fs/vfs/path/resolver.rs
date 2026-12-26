@@ -73,10 +73,7 @@ pub(crate) const AT_EMPTY_PATH: u32 = 0x1000;
 ///
 /// 2. **ABI.** Does the syscall carry a `flags` argument
 ///    that can hold the [`AT_EMPTY_PATH`] opt-in bit?
-///    `AT_EMPTY_PATH` post-dates most `*at` syscalls,
-///    and callers historically passed `""` by accident (and received `ENOENT`),
-///    so the accept-empty behaviour is opt-in —
-///    and the opt-in must live in a `flags` word.
+///    Without that opt-in, these calls must reject `""` with `ENOENT`.
 ///
 /// Quick chooser:
 ///
@@ -247,10 +244,8 @@ impl PathResolver {
         // which Rust native kernel mirrors). Here there is no such detection: an
         // anonymous dentry's "/" name is walked as an ordinary component, so
         // e.g. an `O_TMPFILE` file under `/tmp` is rendered as `/tmp//` and
-        // misreported as `Reachable` instead of `Unreachable`. Detecting
-        // unreachable/deleted dentries belongs at this `Path` layer (mirroring
-        // the pseudo-path special-case above); the anonymous side is wired up
-        // together with the `O_TMPFILE` open path in PR #3185.
+        // misreported as `Reachable` instead of `Unreachable` until `Path`
+        // distinguishes deleted and anonymous dentries from ordinary names.
 
         let mut components = VecDeque::new();
         components.push_front(self.resolve_name(path));

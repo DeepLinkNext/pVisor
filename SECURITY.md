@@ -8,7 +8,7 @@ boundaries. We treat reports about those boundaries as a priority.
 **Do not open a public issue for a vulnerability.**
 
 Report privately through GitHub:
-[Report a vulnerability](https://github.com/DeepLink-org/pvisor/security/advisories/new)
+[Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new)
 (Security → Advisories → Report a vulnerability).
 
 Please include:
@@ -51,7 +51,7 @@ Security fixes target the latest release and `main`.
 ## 中文摘要
 
 请勿在公开 issue 中披露漏洞。通过 GitHub
-[私密漏洞报告](https://github.com/DeepLink-org/pvisor/security/advisories/new)提交，
+[私密漏洞报告](https://github.com/DeepLinkNext/pVisor/security/advisories/new)提交，
 附上版本、平台、执行器、复现步骤，以及你预期的边界和实际越过的地方。我们的目标是
 3 个工作日内确认收到，10 个工作日内给出初步评估。范围与流程见
 [漏洞披露政策](https://deeplinknext.github.io/pVisor/zh/security/disclosure/)。

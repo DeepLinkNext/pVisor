@@ -86,9 +86,9 @@ macOS 的 vtimer offset 与 HVF WFE deadline 修正没有拆开回移植。
 
 ## 验证与未验证范围
 
-回移植阶段仅做静态检查；2026-10-02 用户随后明确授权编译与测试，已完成新一轮运行验收。
+2026-10-02 的验收范围：
 
-- 当时的 `just build debug`（现行入口为 `mise run build -- debug`）：macOS arm64 构建、签名验证通过。
+- macOS arm64 debug 构建、签名验证通过。
 - 产品 Rust：935 通过、5 个宿主挂载相关失败、4 跳过；Python：56 通过、19 跳过。
 - libkrun / krun-devices 专项：57 通过，包含 ioctl、macOS xattr 与 shutdown fd 回归。
 - Linux x86_64 krun-devices、Linux AArch64 krun-vmm / krun-devices：musl 交叉编译检查通过，未运行 KVM。

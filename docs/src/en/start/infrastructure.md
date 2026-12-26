@@ -11,7 +11,7 @@ The example uses a candidate patch and two tool commands from the `qutebrowser-6
 Complete the [execution infrastructure setup](installation.md#vm-and-oci), then run the example from the repository root on that node. If you do not have the repository yet:
 
 ```bash
-git clone https://github.com/DeepLink-org/pvisor.git
+git clone https://github.com/DeepLinkNext/pVisor.git
 cd pvisor
 ```
 
@@ -66,7 +66,7 @@ The records directory also contains `bundle.json`, the pVisor execution record. 
 
 When every tool succeeds, the adapter collects and saves feedback before releasing the stage. The records directory remains. Do not apply/drop `last` afterward: this example manages its own task and stage, and does not automatically apply the candidate patch to a host project.
 
-Nonzero tool exits or timeouts retain feedback and stage, and the caller exits unsuccessfully. VM, preparation, or collection errors show `Execution error`. Keep the error and available records, then follow the [example error contract](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/07-vm-task) before cleanup. Avoid addressing an unrelated task through `last`.
+Nonzero tool exits or timeouts retain feedback and stage, and the caller exits unsuccessfully. VM, preparation, or collection errors show `Execution error`. Keep the error and available records, then follow the [example error contract](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/07-vm-task) before cleanup. Avoid addressing an unrelated task through `last`.
 
 | Symptom | Next action |
 | --- | --- |
@@ -93,7 +93,7 @@ Reuse this structure with your task image, candidate patch and tool commands, th
 
 The example's `execute` adapter synchronously executes a fixed batch of commands. It does not include remote scheduling or an Agent loop that generates the next call from feedback.
 
-See the [example README](https://github.com/DeepLink-org/pvisor/tree/main/examples/pvisor/07-vm-task) for task formats, error handling and cleanup rules.
+See the [example README](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/07-vm-task) for task formats, error handling and cleanup rules.
 
 <a id="pause-resume"></a>
 <a id="offload-resume"></a>

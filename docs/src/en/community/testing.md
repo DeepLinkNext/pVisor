@@ -23,7 +23,7 @@ specifications state product promises and require human review.
 
 ## Test execution and ownership
 
-[Test architecture](https://github.com/DeepLink-org/pvisor/blob/main/tests/README.md)
+[Test architecture](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md)
 defines the principles, directory responsibilities, runners and capability gates.
 Mise drives tasks; nextest, unittest, Node, Bats, Go and Scrut discover tests
 and report results.
@@ -70,4 +70,4 @@ The specifications still await human review. Scrut has no native digest
 review mechanism; maintainers have not yet explicitly decided its replacement.
 `--require-reviewed` therefore refuses execution rather than bypassing the gate.
 Current rules, layout and commands are in the
-[specification README](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md).
+[specification README](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md).

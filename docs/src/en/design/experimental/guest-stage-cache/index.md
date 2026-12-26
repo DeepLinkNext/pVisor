@@ -33,7 +33,7 @@ The existing [Writeback comparison](../../../lab-notes/filesystem-performance-an
 
 ### 1.2 Foundations and design gaps
 
-Guest virtio-fs/virtqueue calls `FilesystemService` directly in the host runner, sharing OverlayCore with host FUSE. VM lazy images have no intermediate host FUSE mount; the host image backend still supplies metadata and block reads. See [Current architecture](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-vm/README.md) and [Shared service](../../overlayfs.md).
+Guest virtio-fs/virtqueue calls `FilesystemService` directly in the host runner, sharing OverlayCore with host FUSE. VM lazy images have no intermediate host FUSE mount; the host image backend still supplies metadata and block reads. See [Current architecture](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) and [Shared service](../../overlayfs.md).
 
 | Foundation | Reusable behavior | Additions or verification |
 |---|---|---|
@@ -44,11 +44,11 @@ Guest virtio-fs/virtqueue calls `FilesystemService` directly in the host runner,
 | Lazy-image paged index | Versioned attributes, directory index, content descriptors/checksums | Guest consumer, stable object mapping and permission completeness |
 | Existing snapshot | CPU/device/RAM quiescence and filesystem rebinding | Cache modes, object references and unbound FD save/restore |
 
-Read-only open observes the baseline in live mode; writable open performs copy-up. See [Open classification/preparation](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlay-core/src/service.rs) and [Preimage observation](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlay-core/src/core.rs). Local-open admission must include observation requirements as well as data access.
+Read-only open observes the baseline in live mode; writable open performs copy-up. See [Open classification/preparation](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) and [Preimage observation](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/core.rs). Local-open admission must include observation requirements as well as data access.
 
-Ordinary OverlayFs open currently requires a backend handle. Existing FUSE flags do not establish that this proposal can simply be enabled. See the [VM open implementation](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-vm/src/devices/virtio/fs/overlay.rs).
+Ordinary OverlayFs open currently requires a backend handle. Existing FUSE flags do not establish that this proposal can simply be enabled. See the [VM open implementation](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/src/devices/virtio/fs/overlay.rs).
 
-Host OverlayFs already provides owned-view caching, mutation-effect collection and notification-failure handling. Reuse its semantic lessons and test cases from the [Host cache contract](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlayfs/README.md). Its mount adapter is not guest update transport; keep private state within its API boundary.
+Host OverlayFs already provides owned-view caching, mutation-effect collection and notification-failure handling. Reuse its semantic lessons and test cases from the [Host cache contract](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md). Its mount adapter is not guest update transport; keep private state within its API boundary.
 
 ### 1.3 Goals and measurement boundaries
 
@@ -165,7 +165,7 @@ Removed stage objects await reclamation until the last recognized reference is r
 
 #### 2.4.1 Physical and view stability
 
-Physical immutability covers data, metadata, namespace, ancestors, mount identity and hardlink aliases for the agreed lifetime. Read-only mounts, digest paths and frozen baseline express other properties and do not independently prove physical stability. See the [Lower contract](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlay-core/README.md).
+Physical immutability covers data, metadata, namespace, ancestors, mount identity and hardlink aliases for the agreed lifetime. Read-only mounts, digest paths and frozen baseline express other properties and do not independently prove physical stability. See the [Lower contract](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md).
 
 A read-only export can be cached as a whole. A mixed view additionally requires one owner of upper/work, all mutations through VMM, provable/handled higher-priority lower changes and fixed policy or reliable policy updates. Reject admission before enablement if these conditions fail; a longer TTL cannot resolve uncontrolled external changes.
 
@@ -415,16 +415,14 @@ Expand only with scoped net benefit, permitted non-target regression and accepta
 
 | Work package | Main integration | Deliverable |
 |---|---|---|
-| Guest-kernel cache | [fw](https://github.com/DeepLink-org/pvisor/blob/main/fw/README.md), FUSE/VFS patches/configuration | Import, local open, page ownership, version checks, kernel budgets |
-| VMM filesystem | [virtio-fs](https://github.com/DeepLink-org/pvisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs), [VM API](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-vm/README.md) | Trusted references, handleless service, binding, queues/updates and capture |
-| Stage/observation | [OverlayCore](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlay-core/README.md), [FilesystemService](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | Composition/copy-up, baseline, actual effects, partial failures and seal |
-| Host-cache lessons | [OverlayFs](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-overlayfs/README.md) | Owned-view contracts, invalidation/failure cases within adapter boundaries |
+| Guest-kernel cache | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/fw/README.md), FUSE/VFS patches/configuration | Import, local open, page ownership, version checks, kernel budgets |
+| VMM filesystem | [virtio-fs](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs), [VM API](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) | Trusted references, handleless service, binding, queues/updates and capture |
+| Stage/observation | [OverlayCore](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md), [FilesystemService](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | Composition/copy-up, baseline, actual effects, partial failures and seal |
+| Host-cache lessons | [OverlayFs](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md) | Owned-view contracts, invalidation/failure cases within adapter boundaries |
 | Image/import format | [Shared-image design](../../lazy-image-v2.md) | Revision, index, content checks, complete permissions, format/build evidence |
-| Guest userspace | [pvisor-guest](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-guest/README.md) | Necessary initialization/ACK, keeping ordinary stat/open in kernel |
-| Lifecycle/integration | [runtime](https://github.com/DeepLink-org/pvisor/tree/main/crates/pvisor/src/runtime), [environment snapshot](https://github.com/DeepLink-org/pvisor/tree/main/crates/pvisor/src/environment_snapshot) | Admission/freeze/restore/fork/configuration/Host authority |
-| Validation/performance | [specifications](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md), [benchmark](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | Candidate cases, fault/interleaving tests, real VM harness, raw evidence/statistics |
-
-Review shared identity/profile/failure contracts before splitting work. Owners define shared APIs without duplicate DTOs. `pvisor-vm`, `pvisor-overlayfs` and `pvisor-journal` retain current boundaries; unconverted crates receive necessary local changes rather than workspace-wide rewrites. Read each directory README before edits.
+| Guest userspace | [pvisor-guest](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-guest/README.md) | Necessary initialization/ACK, keeping ordinary stat/open in kernel |
+| Lifecycle/integration | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime), [environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | Admission/freeze/restore/fork/configuration/Host authority |
+| Validation/performance | [specifications](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md), [benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | Candidate cases, fault/interleaving tests, real VM harness, raw evidence/statistics |
 
 #### 2.9.3 Correctness acceptance matrix
 
@@ -476,13 +474,13 @@ mise run fw -- test
 
 Firmware tests check build/bundle contracts, not real guest filesystems. Record kernel, patches, configuration, VMM/firmware hashes and `libkrunfw.SOURCE`. Missing `/dev/kvm`, `/dev/fuse`, permissions or platform produce explicit failures/skips and uncovered scope.
 
-Public API edits require external tests through `api`, existing boundary guards and warnings-denied rustdoc. Keep internals private. Product specifications and related regressions live in `tests/spec/<feature>/`; run `mise run test-spec-fixtures` and affected native Scrut scenarios after changes. Human review follows the [specification rules](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md). AI does not approve/revoke, edit real `REVIEWED.toml`/`.approved/`, or weaken claims/checks/xfail.
+Public API edits require external tests through `api`, existing boundary guards and warnings-denied rustdoc. Keep internals private. Product specifications and related regressions live in `tests/spec/<feature>/`; run `mise run test-spec-fixtures` and affected native Scrut scenarios after changes. Human review follows the [specification rules](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md). AI does not approve/revoke, edit real `REVIEWED.toml`/`.approved/`, or weaken claims/checks/xfail.
 
 #### 2.9.5 Performance protocol
 
 ##### 2.9.5.1 Registry and reproduction
 
-Formal engineering comparisons belong to [B-FS-ENG](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-eng); request diagnostics belong to [B-FS-DIAG](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-diag). Recheck the [Registry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/registry.csv) and [Filesystem entry](https://github.com/DeepLink-org/pvisor/blob/main/benchmark/filesystem/README.md) before implementation/measurement. `filesystem/ab.json` and `diagnostic.json` require concrete single-condition commands; prepare the repeatable harness before measuring.
+Formal engineering comparisons belong to [B-FS-ENG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-eng); request diagnostics belong to [B-FS-DIAG](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md#b-fs-diag). Recheck the [Registry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/registry.csv) and [Filesystem entry](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/filesystem/README.md) before implementation/measurement. `filesystem/ab.json` and `diagnostic.json` require concrete single-condition commands; prepare the repeatable harness before measuring.
 
 Existing paired DAX experiments test a separate mechanism. Independent condition samplers do not automatically form randomized pairs; generate explicit ordering, execution records and same-round statistics.
 
@@ -535,27 +533,14 @@ Metadata/open zero-request acceptance applies to the declared steady window, cou
 
 Report stages as semantic correctness, fewer requests, improved target workloads, then complete-task/resource net benefit. Earlier gates cannot replace later ones; metadata/open improvement alone does not solve writeback regression.
 
-#### 2.9.6 Review and handoff
-
-Each stage submits small independently reviewable changes with:
-
-1. Supported profiles, admission evidence, operation/error contracts and exclusions.
-2. Identity/versions, linearization, message limits, ownership and recovery.
-3. Owning crates/APIs, kernel patches/configuration, formats and compatibility.
-4. Correctness passes/failures/skips, real platforms and uncovered scope.
-5. Frozen sources/artifacts/inputs, reproducible commands, raw evidence and statistics.
-6. Cold/warm lifecycle performance, budgets, maintenance cost and continuation/retirement advice.
-
-The first handoff is M0 contracts plus the restricted M1 read-only loop. Select later routes using retention/import/update evidence. EROFS remains an independent lower comparison rather than automatically expanding into a full writable-filesystem rewrite.
-
 ### 2.10 Implementation and maintenance rules {#maintenance}
 
 1. Distinguish existing implementation, proposed protocol, restricted prototype and accepted capability. Message fields/names remain semantic drafts before review.
 2. State object retention, permissions, baseline observation and version conditions for every local operation; references cannot rely only on paths.
 3. Separate directory, attribute and data versions from backing identity. Lost updates and unknown commits enter explicit recovery/failure paths.
-4. Follow [Benchmark rules](https://github.com/DeepLink-org/pvisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md), locate the registered experiment before measurement, and store raw data in its `.data/` directory.
+4. Follow [Benchmark rules](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md), locate the registered experiment before measurement, and store raw data in its `.data/` directory.
 5. Keep implementation in existing crates and `fw/`; follow directory READMEs and API boundaries. Registration does not create an empty CLI switch.
-6. Follow the [specification rules](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/README.md). Candidate acceptance, test PASS and human approval remain separate; AI does not edit real approval ledgers/snapshots.
+6. Follow the [specification rules](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md). Candidate acceptance, test PASS and human approval remain separate; AI does not edit real approval ledgers/snapshots.
 
 ## 3. Alternatives and comparison {#alternatives}
 
@@ -580,7 +565,7 @@ First use known inputs and priming to validate local operations and handleless d
 
 EROFS supplies guest-native read-only inode/directory/content layout and is an alternative immutable lower. See [EROFS documentation](https://docs.kernel.org/filesystems/erofs.html). Existing host mechanisms still own stage. Format, data-block service and mixed-view integration need adaptation; EROFS alone does not supply remote lazy access or stage coherence.
 
-Current x86 firmware enables OverlayFS/tmpfs/virtio-blk but not EROFS/ext4; VMM blk is also outside default features. See [Firmware configuration](https://github.com/DeepLink-org/pvisor/blob/main/fw/config-libkrunfw_x86_64) and [VMM features](https://github.com/DeepLink-org/pvisor/blob/main/crates/pvisor-vm/Cargo.toml). Device and snapshot lifecycle require separate review.
+Current x86 firmware enables OverlayFS/tmpfs/virtio-blk but not EROFS/ext4; VMM blk is also outside default features. See [Firmware configuration](https://github.com/DeepLinkNext/pVisor/blob/main/fw/config-libkrunfw_x86_64) and [VMM features](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/Cargo.toml). Device and snapshot lifecycle require separate review.
 
 ### 3.2 Eager versus paged import
 
@@ -602,9 +587,9 @@ Start with bounded root/necessary pages and retain eager import as a control. Ch
 
 Use Rust for new host object management, data service, stage updates and restoration; guest-userspace control remains in `pvisor-guest`. Prefer small C patches for necessary guest FUSE/VFS extensions, reusing kernel caches.
 
-Firmware pins [Linux 6.12.109](https://github.com/DeepLink-org/pvisor/blob/main/fw/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
+Firmware pins [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
 
-Cross-crate contracts belong to owner APIs; avoid equivalent DTOs or exposure of private VMM/Core state. Migrate one boundary at a time, with uniform declarations and explicit Unsupported errors. Kernel patches follow Linux licensing and corresponding-source delivery.
+Cross-crate contracts belong to owner APIs. Use uniform declarations and explicit Unsupported errors without duplicating DTOs or exposing private VMM/Core state. Kernel patches follow Linux licensing and corresponding-source delivery.
 
 ### 3.4 Budgets and net benefit
 

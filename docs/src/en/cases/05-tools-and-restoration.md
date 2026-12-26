@@ -10,7 +10,7 @@ Before resuming an Agent conversation, use prepare-only to check that prefix par
 
 **Violation**: prepare-only executes historical commands.
 
-Execution and assertions: [Scrut S-USE-015](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/replay/S-USE-015.md).
+Execution and assertions: [Scrut S-USE-015](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/replay/S-USE-015.md).
 
 ### S-USE-016: Check full execution checkpoint capabilities
 
@@ -20,6 +20,6 @@ The host Session in this example does not support CPU/RAM save and restore; comp
 
 **Violation**: An execution option is ignored or a refusal changes the Session.
 
-Execution and assertions: [Scrut S-USE-016](https://github.com/DeepLink-org/pvisor/blob/main/tests/spec/vm/S-USE-016.md).
+Execution and assertions: [Scrut S-USE-016](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-USE-016.md).
 
 [Learning path](index.md)

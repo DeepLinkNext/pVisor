@@ -49,11 +49,11 @@ Set `PVISOR_TEST_FAILURES` to retain failed Go stores at their existing paths.
 The output contains pointers, inputs and errors; inspect cleanup failures before
 manual removal. Passing stores receive normal cleanup.
 
-Required Linux/KVM CI shards run Bats and two Go selections against the same
-frozen static product artifact. Go discovers active tests and assigns each name
+For each guest kernel (Linux and RNGK), Linux/KVM CI runs Bats and two Go
+shards against the same frozen CLI. Go discovers active tests and assigns each name
 to one shard. Empty selections fail; shards run independently with bounded
 timeouts. CI retains TAP/Go JSON, selections and host diagnostics. See
-[the workflow](../../.github/workflows/ci.yml).
+[`podman-contracts`](../../.github/workflows/ci-product.yml).
 
 ## Coverage and limits
 
