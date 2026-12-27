@@ -1,0 +1,248 @@
+{
+  "benchmark_id": "B-LAZY-STARTUP",
+  "scope": "image-pack-v1-https-loopback",
+  "role": "user-facing",
+  "instance": {
+    "cpus": 2,
+    "memory_mib": 512,
+    "network": "none"
+  },
+  "timing": "cold: image pull + run to checked output; warm: new run only",
+  "transfer": "HTTPS response bodies through normal exit including metadata",
+  "interval": "median paired differences, bootstrap 95%, 5000 resamples, seed 821",
+  "rounds_per_case": 30,
+  "artifacts": {
+    "pvisor": "0731d7c70966c7f063e71dabc33ad576abfbeae3a53a7698cc88f2079f39f95f",
+    "docker": "935ba47ffca49b99b54c5e862d4ccac9629ba707821d2ba8948524d26c96b999",
+    "engine": "29.10.2",
+    "observer": "b435b17aac53566cf79ca1ed855fdd842737dbbd61c2286e6e2d49b48fa06940",
+    "host_kernel": "7.3.11-300.fc45.x86_64"
+  },
+  "batches": [
+    {
+      "batch": "preindexed-alpine",
+      "case": "shell",
+      "oci": "sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e",
+      "revision": "94a6101b0940db2f71f8f2ff2371bb49cc214bfdc060724612c08d4268c715ab",
+      "manifest_sha256": "36cb685b65f6c88460d692917cdd42aa9d0d94c9ae2d6ef3f7ab21b5002f16dc",
+      "rounds_sha256": "861aad191c5ddb4572b17ced4d2f927f272a0d697401139a60be15469671b88d",
+      "medians": {
+        "docker": {
+          "cold_get_responses": 3.0,
+          "cold_ms": 238.16,
+          "cold_MiB": 3.46,
+          "warm_ms": 94.92,
+          "warm_MiB": 0.0
+        },
+        "linux-oci": {
+          "cold_get_responses": 3.0,
+          "cold_ms": 319.64,
+          "cold_MiB": 3.46,
+          "warm_ms": 127.46,
+          "warm_MiB": 0.0
+        },
+        "linux-pack": {
+          "cold_get_responses": 21.0,
+          "cold_ms": 189.63,
+          "cold_MiB": 0.91,
+          "warm_ms": 126.54,
+          "warm_MiB": 0.0
+        },
+        "rngk-oci": {
+          "cold_get_responses": 3.0,
+          "cold_ms": 277.23,
+          "cold_MiB": 3.46,
+          "warm_ms": 86.48,
+          "warm_MiB": 0.0
+        },
+        "rngk-pack": {
+          "cold_get_responses": 17.0,
+          "cold_ms": 133.23,
+          "cold_MiB": 0.92,
+          "warm_ms": 85.98,
+          "warm_MiB": 0.0
+        }
+      },
+      "pack_minus_oci_ms": {
+        "linux": [
+          -130.86,
+          -139.85,
+          -117.26
+        ],
+        "rngk": [
+          -145.97,
+          -152.15,
+          -130.87
+        ]
+      },
+      "pack_minus_docker_ms": {
+        "linux": [
+          -41.05,
+          -63.35,
+          -23.16
+        ],
+        "rngk": [
+          -100.5,
+          -121.89,
+          -83.12
+        ]
+      },
+      "guest_index_v1": {
+        "bytes": 7585,
+        "decoded_bytes": 65536,
+        "decoded_sha256": "sha256:e4975aa036a8f1eae70d6ee3ad106de87b10cf35d4b3963273a0f096672bdbea",
+        "sha256": "sha256:821c702ed72bf75bb2f48072f6c24001f06f144e83637cf1ebeccf3c070bb4de"
+      }
+    },
+    {
+      "batch": "preindexed-shell",
+      "case": "shell",
+      "oci": "sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd",
+      "revision": "9be3add1154eafe9c6c89efe9a33d1a15689e29fbb25fe4db451bb367b01fcac",
+      "manifest_sha256": "21507869eb5b559e09538a134e7bcdd1f29df2525ac9cc1dfbde0006dd763782",
+      "rounds_sha256": "ad4f94a46b33aafe1acd9db3a29a03d333230966f740b2f20227f008b494f09a",
+      "medians": {
+        "docker": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 1437.21,
+          "cold_MiB": 41.31,
+          "warm_ms": 92.66,
+          "warm_MiB": 0.0
+        },
+        "linux-oci": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 2549.14,
+          "cold_MiB": 41.31,
+          "warm_ms": 169.2,
+          "warm_MiB": 0.0
+        },
+        "linux-pack": {
+          "cold_get_responses": 39.0,
+          "cold_ms": 252.68,
+          "cold_MiB": 1.26,
+          "warm_ms": 168.14,
+          "warm_MiB": 0.0
+        },
+        "rngk-oci": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 2467.66,
+          "cold_MiB": 41.31,
+          "warm_ms": 87.98,
+          "warm_MiB": 0.0
+        },
+        "rngk-pack": {
+          "cold_get_responses": 35.0,
+          "cold_ms": 170.91,
+          "cold_MiB": 1.33,
+          "warm_ms": 88.7,
+          "warm_MiB": 0.0
+        }
+      },
+      "pack_minus_oci_ms": {
+        "linux": [
+          -2302.35,
+          -2326.09,
+          -2271.64
+        ],
+        "rngk": [
+          -2281.19,
+          -2321.03,
+          -2268.8
+        ]
+      },
+      "pack_minus_docker_ms": {
+        "linux": [
+          -1184.11,
+          -1204.27,
+          -1170.72
+        ],
+        "rngk": [
+          -1268.92,
+          -1293.32,
+          -1263.67
+        ]
+      },
+      "guest_index_v1": {
+        "bytes": 87490,
+        "decoded_bytes": 507904,
+        "decoded_sha256": "sha256:d75386d9b9fdc74a64571d08af52572ad26f0ba7aa07f206a30f0fb25dfa59f6",
+        "sha256": "sha256:87ca0999c2b5adb52507ed85d10181698f4163b4460dd6bec600d478ca2ebcf2"
+      }
+    },
+    {
+      "batch": "preindexed-python",
+      "case": "python",
+      "oci": "sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd",
+      "revision": "9be3add1154eafe9c6c89efe9a33d1a15689e29fbb25fe4db451bb367b01fcac",
+      "manifest_sha256": "573bd3c6d7eb48c290e88976f0962cb0c20f80dd2deebd889522a8474cf36396",
+      "rounds_sha256": "420652d0dad06c0d18b973eb74a7cbe9f2395c3d49fc8d1cc0eed0e51d124529",
+      "medians": {
+        "docker": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 1473.52,
+          "cold_MiB": 41.31,
+          "warm_ms": 132.47,
+          "warm_MiB": 0.0
+        },
+        "linux-oci": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 2724.25,
+          "cold_MiB": 41.31,
+          "warm_ms": 352.79,
+          "warm_MiB": 0.0
+        },
+        "linux-pack": {
+          "cold_get_responses": 95.0,
+          "cold_ms": 519.23,
+          "cold_MiB": 4.77,
+          "warm_ms": 332.72,
+          "warm_MiB": 0.0
+        },
+        "rngk-oci": {
+          "cold_get_responses": 6.0,
+          "cold_ms": 2576.98,
+          "cold_MiB": 41.31,
+          "warm_ms": 209.62,
+          "warm_MiB": 0.0
+        },
+        "rngk-pack": {
+          "cold_get_responses": 92.0,
+          "cold_ms": 376.56,
+          "cold_MiB": 4.84,
+          "warm_ms": 190.21,
+          "warm_MiB": 0.0
+        }
+      },
+      "pack_minus_oci_ms": {
+        "linux": [
+          -2164.35,
+          -2233.73,
+          -2131.6
+        ],
+        "rngk": [
+          -2186.15,
+          -2232.96,
+          -2172.79
+        ]
+      },
+      "pack_minus_docker_ms": {
+        "linux": [
+          -947.62,
+          -979.13,
+          -931.48
+        ],
+        "rngk": [
+          -1081.54,
+          -1113.26,
+          -1062.66
+        ]
+      },
+      "guest_index_v1": {
+        "bytes": 87490,
+        "decoded_bytes": 507904,
+        "decoded_sha256": "sha256:d75386d9b9fdc74a64571d08af52572ad26f0ba7aa07f206a30f0fb25dfa59f6",
+        "sha256": "sha256:87ca0999c2b5adb52507ed85d10181698f4163b4460dd6bec600d478ca2ebcf2"
+      }
+    }
+  ]
+}

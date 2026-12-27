@@ -20,7 +20,7 @@ Linux host selective egress still uses a cooperative proxy, so the `--safe` labe
 
 ## Small-file delivery for lazy images {#lazy-image-small-files}
 
-Implemented: V2 places all metadata in compressed directory radix indexes, packs small files by directory, and independently decompresses data frames. Server, filesystem, S3 and Docker local pools share this format. See [Lazy Image V2](../design/lazy-image-v2.md) for contracts/limits. The [lazy-image benchmark](../benchmarks/lazy-image-startup.md) separately covers real inventories, native Docker cold/warm clients, first/repeated local mmap and whole-group memory. Disk and small-working-set benefits do not establish universal performance superiority.
+Implemented: [Image Pack V1](../design/experimental/image-pack/index.md) supports image publication and on-demand reads of compressed data. See the [container startup measurements](../benchmarks/lazy-image-startup.md). Historical [Lazy Image V2](../design/lazy-image-v2.md) storage, read and memory results remain in the [experiment records](../lab-notes/lazy-image-v2-results.md).
 
 Next acceptance work:
 

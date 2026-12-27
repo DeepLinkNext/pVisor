@@ -75,4 +75,4 @@ PVISOR_GUEST_KERNEL=rust-native pvisor run --rm --cpus 2 --memory 16m alpine:3.2
 
 [构建与选择条件](https://github.com/DeepLinkNext/pVisor/blob/main/pvisor-kernel/README.md#experimental-selection) · [复现步骤与制品来源](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/guest-kernels.md) · [共享工作区与批量发布工程复测](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/shared-paths.md)
 
-选型范围如果包括 Docker 或 QEMU，可查阅[启动延迟](startup.md)和[文件系统](filesystem.md)专题。这些实验的计时边界不同，不能并入本表形成统一排名。
+选型范围如果包括 Docker 或 QEMU，可查阅[启动延迟](../benchmarks/startup.md)和[文件系统](../benchmarks/filesystem.md)专题。这些实验的计时边界不同，不能并入本表形成统一排名。

@@ -18,9 +18,39 @@ spec.loader.exec_module(DOCS)
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_image_pack_tables_match_published_measurements(self):
+        from measurement_coverage import image_pack_publication
+
+        batches = image_pack_publication()["batches"]
+        arms = ("docker", "linux-pack", "rngk-pack")
+        for locale in ("zh", "en"):
+            article = DOCS.REPO / "docs/src" / locale / "benchmarks/lazy-image-startup.md"
+            text = article.read_text()
+
+            def cells(anchor):
+                section = text.split("{#" + anchor + "}", 1)[1].split("\n### ", 1)[0]
+                rows = [line for line in section.splitlines() if line.startswith("| ")][2:]
+                return [[cell.strip() for cell in row.split("|")[2:-1]] for row in rows]
+
+            with self.subTest(locale=locale):
+                self.assertEqual(
+                    cells("application-comparison"),
+                    [
+                        [f"{batch['medians'][arm]['cold_ms']:.0f}" for batch in batches]
+                        for arm in arms
+                    ],
+                )
+                self.assertEqual(
+                    cells("transfer"),
+                    [
+                        [f"{batch['medians'][arm]['cold_MiB']:.2f}" for arm in arms]
+                        for batch in batches
+                    ],
+                )
+
     def test_all_benchmark_articles_and_bound_data_are_consistent(self):
         pages, tables = DOCS.check_inventory()
-        self.assertEqual(pages, 44)
+        self.assertEqual(pages, 46)
         self.assertEqual(tables, 6)
         manifest = json.loads((ROOT / "docs.json").read_text())
         pairs = {}

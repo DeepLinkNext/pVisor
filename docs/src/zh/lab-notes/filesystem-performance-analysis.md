@@ -168,7 +168,7 @@ Linux 固件通过全部 57 次运行。RNGK 通过 51 次，两个 640 MiB 单�
 计算加速比。原始固定Python 3.12 OCI manifest与已准备V2池复制到私有库存，
 不重新下载，不写历史库存，也不复制历史实例和投影。
 
-标准库校验和两遍mmap/hash脚本与[用户负载](../benchmarks/lazy-image-startup.md#local-access)
+标准库校验和两遍mmap/hash脚本与[V2 用户负载](lazy-image-v2-results.md#local-access)
 一致。完整校验1262个文件、25,557,453字节和OCI派生聚合SHA-256；
 各遍包含遍历、mmap和hash。宿主页缓存保留，重复遍复用同VM页缓存，不是冷盘
 或解码吞吐。新VM、2vCPU/512MiB，产品组4 CPU/4GiB/swap0，

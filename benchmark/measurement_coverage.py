@@ -143,12 +143,47 @@ def lazy_v2_publication():
     return evidence
 
 
+def image_pack_publication():
+    """Recognize the three matched V1 workloads independently of V2 receipts."""
+    path = REPO / "docs/overrides/assets/benchmarks/image-pack.provenance.json"
+    if not path.exists():
+        return None
+    evidence = json.loads(path.read_text())
+    batches = evidence["batches"]
+    if (
+        evidence["benchmark_id"] != "B-LAZY-STARTUP"
+        or evidence["role"] != "user-facing"
+        or evidence["scope"] != "image-pack-v1-https-loopback"
+        or evidence["rounds_per_case"] != 30
+        or [batch["case"] for batch in batches] != ["shell", "shell", "python"]
+        or len({batch["rounds_sha256"] for batch in batches}) != 3
+        or batches[0]["oci"] == batches[1]["oci"]
+        or batches[1]["oci"] != batches[2]["oci"]
+        or batches[1]["revision"] != batches[2]["revision"]
+    ):
+        raise ValueError("invalid Image Pack workload coverage")
+    for batch in batches:
+        if set(batch["medians"]) != {"docker", "linux-oci", "linux-pack", "rngk-oci", "rngk-pack"}:
+            raise ValueError("missing Image Pack comparison")
+        for metrics in batch["medians"].values():
+            if not (
+                metrics["cold_ms"] > 0
+                and metrics["warm_ms"] > 0
+                and metrics["cold_MiB"] > 0
+                and metrics["warm_MiB"] >= 0
+            ):
+                raise ValueError("invalid Image Pack measurement")
+        for key in ("manifest_sha256", "rounds_sha256", "revision"):
+            if len(batch[key]) != 64 or any(c not in "0123456789abcdef" for c in batch[key]):
+                raise ValueError("invalid Image Pack digest")
+    return evidence
+
+
 def coverage():
     inventory = json.loads((ROOT / "docs.json").read_text())
     entries = list(csv.DictReader((ROOT / "registry.csv").open()))
     filesystem_evidence = filesystem_publication()
-    lazy_v2_evidence = lazy_v2_publication()
-    lazy_stage_evidence = None if lazy_v2_evidence is not None else lazy_stage_publication()
+    pack = image_pack_publication()
     rows = []
     for page in inventory["pages"]:
         if page["locale"] != "zh" or not page["page"].startswith("benchmarks/"):
@@ -190,10 +225,8 @@ def coverage():
         full_filesystem = filesystem_page and filesystem_evidence.get("state") == "passed"
         if filesystem_page:
             current = ["B-FS-TOOLS accepted reference cohort " + filesystem_evidence["batch"]]
-        if page["page"] == "benchmarks/lazy-image-startup.md" and lazy_stage_evidence is not None:
-            current.append("startup/stage_lazy_compare.json " + lazy_stage_evidence["batch"])
-        if page["page"] == "benchmarks/lazy-image-startup.md" and lazy_v2_evidence is not None:
-            current.append("B-LAZY-STARTUP accepted current V2 cohorts")
+        if page["page"] == "benchmarks/lazy-image-startup.md" and pack:
+            current.extend("storage/image-pack.md " + batch["batch"] for batch in pack["batches"])
         rows.append(
             dict(
                 page=page["page"],
@@ -209,9 +242,9 @@ def coverage():
             page = row["page"].removeprefix("benchmarks/")
             if page == "startup.md":
                 description = (
-                    "启动到首条校验输出；不报告退出时间"
+                    "新实例首条输出；同镜像 Docker 与 pVisor VM 对照为探索性试测"
                     if locale == "zh"
-                    else "Launch to first checked output; exit time is not reported"
+                    else "First output from fresh instances; same-image Docker and pVisor VM comparison is exploratory"
                 )
             elif page == "replay-fidelity.md":
                 description = (
@@ -248,17 +281,11 @@ def coverage():
                             else "Native metadata/read whole commands; seven-tool cross-backend task not rerun"
                         )
                     )
-            elif page == "lazy-image-startup.md" and lazy_v2_evidence is not None:
+            elif page == "lazy-image-startup.md" and pack:
                 description = (
-                    "当前 V2 对原生 Docker：四镜像库存 N3；预准备启动 N30／内存 N5；shell、Python、标准库 mmap 冷热各 N30；WAN／并发未测"
+                    "Image Pack V1 与完整 OCI 拉取：两种镜像、三项任务，冷、热各 30 轮"
                     if locale == "zh"
-                    else "Current V2 vs native Docker: four-image storage N3; prepared startup N30/memory N5; shell, Python and library mmap cold/warm N30 each; WAN/concurrency unmeasured"
-                )
-            elif page == "lazy-image-startup.md" and lazy_stage_evidence is not None:
-                description = (
-                    "同一 host staged 执行器的四文件惰性加载；冷/热各 N30，含取数和挂载；VM 应用启动保留独立历史数据"
-                    if locale == "zh"
-                    else "Same host staged executor, four-file lazy loading; N30 cold/warm including fetch and mount; VM application startup retains separate historical data"
+                    else "Image Pack V1 vs full OCI pulls: two images, three tasks, 30 cold and warm rounds each"
                 )
             else:
                 description = (

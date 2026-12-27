@@ -21,6 +21,7 @@ PUBLIC_PROVENANCE = frozenset(
         "startup-timing.provenance.json",
         "replay-command.provenance.json",
         "lazy-image-v2.provenance.json",
+        "image-pack.provenance.json",
         "filesystem-layered-references/provenance.json",
     }
 )

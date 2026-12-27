@@ -23,7 +23,7 @@ Linux host 的选择性出口目前仍使用协作式代理，不能因 `--safe`
 
 ## 惰性镜像的小文件供给优化 {#lazy-image-small-files}
 
-已实现：V2 将全部元数据放入压缩目录 radix 索引，小文件按目录打包，数据 frame 独立解压；服务器、文件系统、S3 和 Docker 本地池统一使用这套格式。细节与限制见 [Lazy Image V2](../design/lazy-image-v2.md)。[惰性镜像基准](../benchmarks/lazy-image-startup.md)分别覆盖真实库存、原生 Docker 冷／热对照、本地首次／重复 mmap 和整组内存；磁盘与小工作集收益不能推导全面性能领先。
+已实现：[Image Pack V1](../design/experimental/image-pack/index.md) 支持发布镜像并按需读取压缩数据。见[容器启动实测](../benchmarks/lazy-image-startup.md)。旧版 [Lazy Image V2](../design/lazy-image-v2.md) 的库存、读取与内存数据保留在[实验记录](../lab-notes/lazy-image-v2-results.md)中。
 
 下一步验收：
 

@@ -98,7 +98,7 @@ Capacity savings mainly avoid resident extracted copies. Indexes, placement tabl
 
 ## Benefit validation and scope {#validation}
 
-The [lazy-image benchmark](../benchmarks/lazy-image-startup.md) owns user decisions: complete local inventories, prepared instances, remote cold/warm clients and large-working-set read costs are measured separately against same-digest native Docker. Capacity includes metadata and normal content sharing on both sides; service preparation and client waiting have separate clocks. Cold clients have empty private caches, not cold host page caches. Loopback results do not establish WAN performance.
+The [V2 measurements](../lab-notes/lazy-image-v2-results.md) cover complete local inventories, prepared instances, remote cold/warm clients and large-working-set read costs separately against same-digest native Docker. Capacity includes metadata and normal content sharing on both sides; service preparation and client waiting have separate clocks. Cold clients have empty private caches, not cold host page caches. Loopback results do not establish WAN performance.
 
 The [native Docker engineering record](../lab-notes/image-format-performance-analysis.md) retains full launch/exit and whole-group memory accounting. Separate guest kernels, container memory limits and guest RAM have different scopes. Lower image disk usage does not establish a universal startup, per-instance memory or throughput advantage. Storage V1 is no longer the main benefit comparator, and historical transport-optimization switches must not be confused with storage-format versions.
 

@@ -12,7 +12,7 @@ description: pVisor 与 Docker、Firecracker、QEMU、Podman 的启动、审查�
 
 <!-- measurement-status:start -->
 
-文件系统覆盖九配置、19 项分层负载，每个单元三个独立环境、每环境三轮；计数见[文件系统](filesystem.md)。[惰性镜像](lazy-image-startup.md)使用当前 V2 与原生 Docker 的独立库存、冷／热启动、mmap 和内存复测。历史批次不补齐新实验缺项。
+文件系统覆盖九配置、19 项分层负载，每个单元三个独立环境、每环境三轮；计数见[文件系统](filesystem.md)。[惰性加载](lazy-image-startup.md)对比 Docker 完整拉取与两种 pVisor 内核按需读取 Image Pack 的启动时间和传输量。
 
 <!-- measurement-status:end -->
 
@@ -20,28 +20,29 @@ description: pVisor 与 Docker、Firecracker、QEMU、Podman 的启动、审查�
 
 测量产出一个通过校验结果所需的启动、工具执行、合入和资源占用，作为该结果的成本。这个成本决定哪种执行模式适合一个负载；同样结果下成本越低，该负载运行得越便宜。
 
-这些数字来自独立注册的实验。启动与修复每后端 60 个样本、3 次预热；文件系统为九配置、19 项负载，每个单元三个独立环境、每环境三轮；审查流程 30 个样本、3 次预热；网络为 30 个独立批次，小请求取 256 次请求的中位数；容量在共同两核、2 GiB、零 swap 预算下每并发度跑五轮。镜像库存各三次，客户端与本地读取各 30 对，整组内存五对。CPU、预算和缓存状态按主题记录，不能把不同主题拼成同配置排名。
+比较 pVisor VM 的两种内核时，固定负载和资源配置，分别列出默认 Linux 固件与实验性 Rust native guest kernel（RNGK）的结果。[启动延迟](startup.md)用同一份本地镜像对照 Docker、Linux 固件和 RNGK，预热一轮后测 30 轮。原生进程和参考 VM 分开测量，各预热三次、采集 60 个样本。
+
+修复任务每后端 60 个样本、3 次预热；文件系统为九配置、19 项负载，每个单元三个独立环境、每环境三轮；审查流程 30 个样本、3 次预热；网络为 30 个独立批次，小请求取 256 次请求的中位数；容量在共同两核、2 GiB、零 swap 预算下每并发度跑五轮。镜像加载每项负载测 30 轮，每轮先从空缓存启动，再复用缓存启动新实例。CPU、预算和缓存状态按主题记录，不能把不同主题拼成同配置排名。
 
 有效计时都通过正确性校验；失败和未执行的样本单独列出，不按速度剔除。批次不合并。P95 仅作观察参考，少于 30 个样本不展示；不展示公开 P99；分离簇按比例和各簇中位数报告。
 
 ### 隔离与资源口径 {#reference-resources}
 
-Docker 的存储驱动按主题记录：历史工具环境与当前镜像实验不同，后者使用 rootless containerd overlayfs。Firecracker 与 QEMU 使用私有 ext4，pVisor VM 使用 virtio-fs 且内核不同：这些是完整配置的成本，不是纯 VMM 或安全排名。工程 A/B 留在实验记录，完整数据留在本地批次。
+Image Pack 实验的对照使用独立的 rootless Docker 和 overlay2。Firecracker 与 QEMU 使用私有 ext4，pVisor VM 使用 virtio-fs 且内核不同：这些是完整配置的成本，不是纯 VMM 或安全排名。工程 A/B 留在实验记录，完整数据留在本地批次。
 
 ## 实验数据和分析 {#results}
 
-惰性镜像和分层文件系统使用 2026-10-25 的独立复测数据，基于 main `92a4ce4e`；其他主题保留各页注明的批次与范围。各实验分别统计，不拼接样本；文件系统 N=3 为探索性对照，不提供可靠尾延迟。
+分层文件系统使用 2026-10-25 的复测数据，基于 main `92a4ce4e`；其他主题保留各页注明的批次与范围。各实验分别统计，不拼接样本；文件系统 N=3 为探索性对照，不提供可靠尾延迟。
 
 | 问题 | 实测水位（采样口径见各专题） |
 |---|---|
-| [Startup](startup.md) | 2026-10-11 复测：VM 130.71 ms；Firecracker MMIO 287.13 ms；QEMU microvm 260.10 ms；QEMU 663.25 ms |
-| [Rust native guest kernel](guest-kernels.md) | 为什么做第二套内核、现在什么任务可以试用，以及与 Linux 固件和 Firecracker 的同机性能对照 |
+| [启动延迟](startup.md) | 本地 Alpine 镜像试测，首条输出中位数：pVisor RNGK 88 ms，Docker 94 ms，pVisor Linux 固件 124 ms |
 | [Repair completion](agent-tasks.md) | staged 0.64 s; Docker 0.81 s; VM 3.25 s; QEMU microvm 1.40 s |
 | [分层文件系统任务](filesystem.md#complete-task) | 2026-10-25，N=3，三轮发布：pVisor VM 11.675 s; pVisor VM + writeback 6.171 s; Docker 1.637 s; Firecracker (stock kernel) 5.074 s; QEMU q35 3.170 s; QEMU microvm 3.433 s |
 | [Review workflow](supervision-cost.md) | 10,000 files: stage 141 ms; Git 248 ms; reflink 343 ms |
 | [网络](network.md) | 八线程小请求：原生 0.69 ms；host proxy 10.09 ms；VM 2.10 ms |
 | [活跃容量](density.md) | 2 GiB：stage/Podman 32 路、VM 16 路通过全部五轮 |
-| [镜像供给](lazy-image-startup.md) | 四镜像共享库存节省 74%；冷 shell 响应 2.86 MiB 对原生 Docker 28.39 MiB；热客户端与完整库扫描更慢 |
+| [惰性加载](lazy-image-startup.md) | Python 镜像跑 Shell，首次启动中位数：Docker 完整拉取 1437 ms，pVisor Linux 按需加载 253 ms，RNGK 按需加载 171 ms |
 
 网络为 510 个有效批次；容量扫描保留全部 320 个批次，包括 57 个失败。两个实验分别统计，不能合并成一种容量或速度排名。daemon 吞吐、密度与历史成本均未测。
 
@@ -83,10 +84,10 @@ Markdown 保留面向用户的表格，仅为必要的用户统计提供共享 C
 | [filesystem](filesystem.md) | 部分复测 | 九种配置（含Docker、Firecracker、QEMU q35/microvm）；12项机制、4项资源边界、3项完整任务；Ready与退出分开，N3新环境、内部三轮 |
 | 总览 | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
 | [isolation-tests](isolation-tests.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
-| [lazy-image-startup](lazy-image-startup.md) | 部分复测 | 当前 V2 对原生 Docker：四镜像库存 N3；预准备启动 N30／内存 N5；shell、Python、标准库 mmap 冷热各 N30；WAN／并发未测 |
+| [lazy-image-startup](lazy-image-startup.md) | 部分复测 | Image Pack V1 与完整 OCI 拉取：两种镜像、三项任务，冷、热各 30 轮 |
 | [network](network.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
 | [replay-fidelity](replay-fidelity.md) | 部分复测 | 固定 task 0 的完整 CLI 时间；20 任务历史分布另列 |
-| [startup](startup.md) | 部分复测 | 启动到首条校验输出；不报告退出时间 |
+| [startup](startup.md) | 部分复测 | 新实例首条输出；同镜像 Docker 与 pVisor VM 对照为探索性试测 |
 | [supervision-cost](supervision-cost.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
 | [vm-memory](vm-memory/index.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
 

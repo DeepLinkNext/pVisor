@@ -72,7 +72,7 @@ def check_live_tables(inventory):
                 continue
             target = (base / descriptor["json"]).resolve()
             columns = dict(zip(descriptor["columns"], descriptor["columns"]))
-            if page["page"] == "benchmarks/startup.md":
+            if descriptor["json"] == "benchmarks/startup-timing.ready.render.json":
                 scope = READY_EXIT_SCOPE
                 names = {startup.LABELS[name]: name for name in startup.NAMES}
                 if page["locale"] == "zh":

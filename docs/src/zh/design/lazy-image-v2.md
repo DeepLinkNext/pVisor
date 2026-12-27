@@ -98,7 +98,7 @@ V1 handle／format／pool marker 会返回明确错误，不原地改写，也�
 
 ## 收益验证与适用范围 {#validation}
 
-[惰性镜像基准](../benchmarks/lazy-image-startup.md)负责用户选型：分别统计本地完整库存、预准备实例、远程冷／热客户端以及大工作集的读取代价，主对照是同 digest 的原生 Docker。容量包含双方元数据和正常内容共享；服务端准备与客户端等待分开计量。客户端冷表示私有缓存为空，不表示宿主页缓存冷；本机 loopback 结果不能外推 WAN。
+[V2 实验记录](../lab-notes/lazy-image-v2-results.md)分别统计本地完整库存、预准备实例、远程冷／热客户端以及大工作集的读取代价，主对照是同 digest 的原生 Docker。容量包含双方元数据和正常内容共享；服务端准备与客户端等待分开计量。客户端冷表示私有缓存为空，不表示宿主页缓存冷；本机 loopback 结果不能外推 WAN。
 
 [原生 Docker 工程记录](../lab-notes/image-format-performance-analysis.md)保留完整启动／退出和整组内存口径。独立 guest kernel、容器内存 limit 和 VM guest RAM 不等价；较少的镜像磁盘占用不构成启动、每实例内存或吞吐全面领先的证据。V1 存储格式不再作为当前收益的主对照，历史传输优化开关也不能与存储格式版本混称。
 

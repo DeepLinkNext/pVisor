@@ -4,6 +4,68 @@
 
 > Note: "local original records" and paths such as `docs/src/assets/benchmarks/.data/` refer to local measurement archives that are not published with the repository or the site; they are kept for batch provenance only.
 
+## Same-image `run --rm`: first output and normal exit {#run-limited}
+
+2026-12-27, Ryzen 7 9700X, Fedora Linux 7.3.11/KVM. Docker 29.10.2 and pVisor 0.4.0 release (`59e40cc4`) used the same local Alpine 3.20 amd64 image. Docker returned an index ID and pVisor a config ID, so the config digest was checked separately against a Docker export. The two pVisor VMs differed only in kernel selection. Preflight `uname -r` returned `6.12.109` and `5.13.0` respectively.
+
+CPUs 4 and 5, no network or mounts. Docker had a verified two-CPU quota, 128 MiB memory and no extra swap. Each VM had 2 vCPUs and 128 MiB of guest RAM. These are not equivalent host memory caps. An independent Python observer started timing before CLI launch, read the first shell line for Ready and waited for normal exit of the same invocation for Completion. Every run checked both lines, exit code and instance removal. After one warmup round, each six rounds covered all six orders randomly. All 90 runs in 30 rounds passed, including slow observations.
+
+| 30 runs each, ms | Ready | Completion |
+| --- | --- | --- |
+| `docker run` | Median 94.15, max 524.09 | Median 126.34, max 642.80 |
+| `pvisor run` + Linux | 105.51 × 10; 124.58 × 17; 145.30 × 3 | 125.10 × 21; 146.01 × 7; 167.58 × 2 |
+| `pvisor run` + RNGK | 84.69 × 16; 104.93 × 10; 125.52 × 2; 259.57; 1277.56 | 105.60 × 20; 125.60 × 7; 146.10; 320.68; 4348.71 |
+
+pVisor timings show roughly 20 ms steps. Each 20 ms bin starting at 75 ms shows its median × count, or the individual value for a single observation. RNGK returned the first line earlier in 27 rounds and exited earlier in 24. Median paired differences versus Linux were −20.50 and −19.75 ms, with 95.72% sign intervals of [−38.88, −19.57] and [−20.56, −18.06] ms respectively. RNGK and Docker both recorded their slowest observations in round 3. The cause is unknown. Thirty rounds do not establish a tail latency guarantee.
+
+Relative to Docker, median paired Ready differences were +29.71 ms for Linux firmware (95.72% sign interval +10.88 to +34.96 ms) and −3.20 ms for RNGK (−9.44 to +16.39 ms). The latter interval crosses zero, so no difference was detected between RNGK and Docker. These are medians of within-round differences, not differences between the table medians.
+
+This exploratory run is not a formal result from the registered runner. Local records: `benchmark/suite/.data/run-limited/`. See [startup latency](../benchmarks/startup.md).
+
+## Independent reference VM launches {#reference-vms}
+
+A separate experiment on the same host used minimal userspace, 2 vCPUs, 128 MiB, CPUs 6 and 7, a stock Fedora 7.2.11 kernel, the same initrd and an ext4 root disk. Three warmups preceded 60 independent Criterion statistical samples per clock. Configurations ran in separate batches, some overlapping other work. These estimates do not establish speedups or pair with OCI commands. Local records: `benchmark/startup/.data/pilot2-{fc-system,qemu-microvm,qemu}/`.
+
+| Configuration | Median Ready estimate (ms) | Median normal exit estimate (ms) |
+| --- | ---: | ---: |
+| Firecracker 1.13.1 | 275.95 | 738.60 |
+| QEMU 11.1.4 microvm | 295.30 | 303.77 |
+| QEMU 11.1.4 Q35 | 640.72 | 669.37 |
+
+## VM warm pool through the local API, 2026-11-22 {#daemon-warm-pool}
+
+### Experiment design {#daemon-warm-pool-design}
+
+The local HTTP client timed two events from the same create request: when the service returned `Running` and when the first command finished with the correct result. Both daemons used the same build and a prepared Ubuntu 24.04 image. Only one reserved a matching VM. Each instance had 4 vCPUs and a 256 MiB memory limit for its entire process tree. The services, VMs and observer shared a four-CPU quota and 2 GiB of memory with swap disabled.
+
+Each serial round paired a cold start with a confirmed warm hit in random order. A separate test sent two requests at once with just one VM available in the pool. All operations after preflight and three warmup rounds counted, including sampler calibration. The runner checked which request used the reserved VM, along with resource limits, output, private writes and cleanup. Request latency excludes service startup, image import and the wait for the pool to refill.
+
+| Request condition | N | Create to `Running` P50 / P95 (ms) | Create to first verified command completion P50 / P95 (ms) |
+| --- | ---: | ---: | ---: |
+| Serial, cold start | 41 | 77.89 / 85.90 | 94.54 / 102.53 |
+| Serial, warm hit | 41 | 12.48 / 16.59 | 38.18 / 40.46 |
+| Two simultaneous requests, warm hit | 41 | 14.04 / 17.67 | 48.20 / 55.74 |
+| Two simultaneous requests, empty-pool fallback | 41 | 99.67 / 110.73 | 117.99 / 127.79 |
+
+On a warm hit in the serial test, the first command finished 56.72 ms sooner and the service returned `Running` 65.63 ms sooner. These are median savings within pairs, with 95% bootstrap intervals of 54.98 to 58.59 ms and 63.48 to 66.76 ms respectively.
+
+When two requests arrived together, only one could use the reserved VM. The other needed a cold start. The resulting 41 hits and 41 fallbacks do not predict the hit rate in production. All requests succeeded and counted toward the results. Treat P95 as a rough estimate. See the [warm pool protocol](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/startup/README.md#daemon-vm-warm-pool).
+
+## Historical executor first output, 2026-10-11 {#legacy-ready}
+
+These [historical statistics](../assets/benchmarks/data/startup/startup-timing.csv) do not measure `pvisor run`. Warm caches, CPUs 0 and 1, 2 vCPUs and 128 MiB per VM, no memory cap for processes or containers. Firecracker was stopped under control after verified output. All timings end at first correct output, not exit.
+
+|  | N | Ready median ms | Ready mean ms | Ready SD ms | Ready min ms | Ready max ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Native | 60 | 0.48 | 0.48 | 0.02 | 0.45 | 0.55 |
+| pVisor host | 60 | 33.52 | 50.48 | 29.70 | 30.58 | 128.65 |
+| pVisor staged | 60 | 50.59 | 52.77 | 17.87 | 46.18 | 188.29 |
+| pVisor VM | 60 | 130.71 | 130.10 | 6.16 | 119.00 | 149.99 |
+| Docker | 60 | 105.03 | 105.57 | 7.22 | 90.52 | 126.04 |
+| Firecracker | 60 | 287.13 | 287.07 | 5.89 | 269.08 | 301.73 |
+| QEMU | 60 | 663.25 | 667.53 | 28.73 | 631.38 | 742.13 |
+| QEMU microvm | 60 | 260.10 | 259.53 | 9.57 | 243.28 | 288.39 |
+
 ## Linux: startup and exit fixes retest, 2026-10-11 {#concurrency-retest}
 
 **Exit cleanup has a measured benefit, but startup regressions are not fully resolved.** Against the `cf8bfa5` GNU artifact, host Ready improves by about 9.11 ms and Exit by 75.00 ms. VM Exit improves by about 48.26 ms, with no detected Ready improvement. New staged Ready has two separated clusters and cannot be declared restored.

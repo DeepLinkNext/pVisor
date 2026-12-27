@@ -145,6 +145,45 @@ class LazyStageCoverageTests(unittest.TestCase):
             COVERAGE.lazy_stage_publication()
 
 
+class ImagePackCoverageTests(unittest.TestCase):
+    def test_same_python_image_and_distinct_rounds_required(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(COVERAGE, "REPO", Path(directory)),
+        ):
+            path = Path(directory) / "docs/overrides/assets/benchmarks/image-pack.provenance.json"
+            path.parent.mkdir(parents=True)
+            self.assertIsNone(COVERAGE.image_pack_publication())
+            batches = [
+                dict(
+                    case=case,
+                    oci=oci,
+                    revision=oci * 64,
+                    manifest_sha256="a" * 64,
+                    rounds_sha256=str(i) * 64,
+                    medians={
+                        arm: dict(cold_ms=10, warm_ms=2, cold_MiB=3, warm_MiB=0)
+                        for arm in ["docker", "linux-oci", "linux-pack", "rngk-oci", "rngk-pack"]
+                    },
+                )
+                for i, (case, oci) in enumerate([("shell", "a"), ("shell", "b"), ("python", "b")])
+            ]
+            receipt = dict(
+                benchmark_id="B-LAZY-STARTUP",
+                role="user-facing",
+                scope="image-pack-v1-https-loopback",
+                rounds_per_case=30,
+                batches=batches,
+            )
+            path.write_text(json.dumps(receipt))
+            self.assertEqual(COVERAGE.image_pack_publication(), receipt)
+            for key, value in [("revision", "c" * 64), ("rounds_sha256", "1" * 64)]:
+                with self.subTest(key=key), mock.patch.dict(batches[2], {key: value}):
+                    path.write_text(json.dumps(receipt))
+                    with self.assertRaisesRegex(ValueError, "workload coverage"):
+                        COVERAGE.image_pack_publication()
+
+
 class LazyV2CoverageTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="lazy-v2-coverage-synthetic-")

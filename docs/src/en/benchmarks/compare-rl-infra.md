@@ -8,7 +8,7 @@ On a shared two-core, 2 GiB budget, stage completes 160/160 tasks at concurrency
 
 <!-- measurement-status:start -->
 
-Tool and training-related observations retain their historical cohorts; image delivery uses an independent current-V2 rerun. See [measurement coverage](index.md#measurement-coverage).
+Tool, training and image delivery results come from separate historical cohorts. See [measurement coverage](index.md#measurement-coverage).
 
 <!-- measurement-status:end -->
 
@@ -42,7 +42,7 @@ The following observations support environment decisions, not effective training
 | Fixed repair through exit, 2026-10-06 | Completion P50: staged 0.64 s, Docker 0.81 s, VM 3.25 s, QEMU microvm 1.40 s; each 60/60 valid | Prepared tool plan; differing kernels, filesystems and caches prevent a pure VMM ranking |
 | Prepared shell startup | Ready P50: staged 25.13 ms, VM 100.91 ms; N=60 each | First output excludes later tool work; separate from repair and lazy cohorts |
 | Prefix preparation, 2026-10-06 | Seven formats each 60/60; six have lower-cluster medians 6.07–6.59 ms and higher-cluster medians 11.15–16.24 ms; Mini-SWE-Agent unsplit P50 6.75 ms | No tool reexecution, Agent launch or workspace writes |
-| Lazy cold-client shell, 2026-10-25 | Total responses 2.86 MiB versus native Docker 28.39 MiB; N=30 each | Current V2, same-digest Ubuntu, prepared local services; includes metadata, excludes TLS/network headers; no training workload |
+| [V2 cold-client shell](../lab-notes/lazy-image-v2-results.md#application-comparison), 2026-10-25 | Total responses 2.86 MiB versus native Docker 28.39 MiB; N=30 each | Same-digest Ubuntu, prepared local services; includes metadata, excludes TLS/network headers; no training workload |
 | Workspace boundary, 2026-10-06 | Staged/safe/VM retain writes and block tested outside accesses, 3/3 each; tested OCI/Podman writable mounts write through | Path/socket fixtures, not a comprehensive escape audit or remote-effect rollback |
 
 The [repair comparison](agent-tasks.md#reference-env) reports staged minus Docker completion median −175.84 ms (95% CI −178.85 to −174.55 ms), and VM minus microvm +1849.00 ms (1834.43 to 1855.78 ms). Stage's advantage comes with a host-process boundary; VM supplies a guest kernel but costs more for this tool plan and fits fewer wholly successful active batches. Neither observation establishes model quality or general rollout speed.
