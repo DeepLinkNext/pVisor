@@ -18,7 +18,10 @@ use crate::{
     prelude::*,
     process::{
         JobControl, Terminal, broadcast_signal_async,
-        signal::{PollHandle, Pollable, Pollee, Poller, constants::SIGWINCH},
+        signal::{
+            PollHandle, Pollable, Pollee, Poller, constants::SIGWINCH,
+            signals::kernel::KernelSignal,
+        },
     },
     util::{MultiWrite, ioctl::RawIoctl},
 };
@@ -357,7 +360,7 @@ impl<D: TtyDriver> Tty<D> {
 
                 let changed = self.ldisc.lock().set_window_size(winsize);
                 if changed && let Some(foreground) = self.job_control.foreground() {
-                    broadcast_signal_async(Arc::downgrade(&foreground), SIGWINCH);
+                    foreground.broadcast_signal(KernelSignal::new(SIGWINCH));
                 }
             }
             cmd @ GetNumBytesToRead => {
