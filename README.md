@@ -26,14 +26,83 @@ On Linux, mount a project with `:stage` to keep file changes out of your working
 
 ## Getting started
 
-Choose what to try:
+### Review local changes on Linux
 
-- [Review staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style): use a local shell to create two candidate files and keep one. No model account or VM image is needed.
-- [Run a container](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style): start a separate Linux VM from an image and run a command.
+Let a shell write two files, then keep just the greeting. Use an interactive
+terminal on Linux x86_64 with [FUSE and user namespaces](docs/src/en/start/installation.md#linux-setup).
+No VM image or model account is needed. On Apple Silicon, [try a container](#run-a-container).
 
-### 1. Install the CLI
+Use a [source build](docs/src/en/start/installation.md#nightly-source) or check
+your existing CLI. The `v0.4.0` release source lacks `@host`; a pip install
+alone does not establish support.
 
-With Python 3.10+:
+```bash
+pvisor run --help
+pvisor apply --help
+pvisor drop --help
+```
+
+For the full demo, check for `@host` under `run`, `--interactive` under `apply`
+and `--reviewed` under `drop`.
+Use an unused container name (`edit-demo`) and a fresh directory. Run each block
+separately in the same terminal. Stop on any error or unexpected result.
+
+```bash
+mkdir pvisor-demo && cd pvisor-demo && pwd
+```
+
+Note the project path. `@host` uses local tools and stages workspace writes:
+
+```bash
+pvisor run --name edit-demo --network none @host sh -c '
+  echo "Hello from pVisor" > hello.txt
+  echo "Temporary notes" > scratch.txt
+'
+```
+
+Stop other writers. Verify that neither file reached the project and review both additions:
+
+```bash
+test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
+pvisor review edit-demo --diff
+```
+
+Expect `Workspace unchanged` and exactly the two files and lines above.
+Open the picker with only `hello.txt` checked:
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+Press `d` for the diff. **Only in the preview**, press `a` if the target
+matches `pwd` and the only change adds `hello.txt` with `Hello from pVisor`.
+Otherwise press `q` and stop. In the picker, `a` selects all.
+
+After success, verify the project and review what remains:
+
+```bash
+cat hello.txt
+test ! -e scratch.txt && echo 'scratch.txt: absent'
+pvisor review edit-demo --diff
+```
+
+Expect `Hello from pVisor` and `scratch.txt: absent`. Check the whole review,
+including changes outside the project diff. Only if the unwanted `scratch.txt`
+is the sole remaining change, run the **complete `pvisor drop`
+suggestion with `--reviewed` from this new review**. The earlier ID is stale.
+If the suggestion is missing or fails, stop and preserve the stage.
+Only after a successful drop, release the name:
+
+```bash
+pvisor rm edit-demo
+```
+
+The greeting stays in your project. See the [walkthrough](docs/src/en/start/first-run.md#agent-style)
+for recovery and [optional automation with `--reviewed`](docs/src/en/start/first-run.md#automation).
+
+### Run a container
+
+For the image example, install the released CLI with Python 3.10+ if needed:
 
 ```bash
 python3 -m venv ~/.venvs/pvisor
@@ -44,10 +113,6 @@ pvisor --version
 
 [Installation](https://deeplinknext.github.io/pVisor/start/installation/) covers
 Homebrew, native packages, and the platform checks for each example.
-
-### 2. Try the CLI
-
-#### Run a container
 
 Prepare KVM on Linux x86_64 or
 Hypervisor.framework on Apple Silicon macOS, then run:
@@ -64,6 +129,8 @@ The experimental command subset includes image-based
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental);
 it does not implement the Docker Engine API or the full Compose specification.
 
+### Command shortcuts in this source tree
+
 For the supported Unix command profile, `alias docker=pvisor` lets you use
 familiar commands: `inspect` queries container or image metadata, `kill` signals
 containers, and `export` writes a stopped container rootfs tar. Unknown commands
@@ -73,59 +140,15 @@ invocations remain supported. Use `inspect --files` for a task filesystem view
 and `kill --session` to stop a task. Docker lookups never fall back to tasks.
 A shell alias does not redirect SDK Docker sockets or subprocess executable lookup.
 
-On Linux x86_64/KVM, **`pvisor -- COMMAND` now means `pvisor run @root COMMAND`**.
+Check `pvisor --help` before using shortcuts: older builds can run bare
+commands directly on the host. In this `devel` checkout on Linux x86_64/KVM,
+**`pvisor -- COMMAND` means `pvisor run @root COMMAND`**.
 It runs in a VM with guest networking off and writes staged for review. The VM
 can read accessible host files, including credentials. If it cannot start,
 pVisor does not retry on the host. Use `run -it @root` for an interactive shell.
 For the previous direct-write behavior, use `pvisor spawn -- COMMAND` explicitly.
 
-#### Review local changes on Linux
-
-On Linux x86_64, `pvisor run @host` uses installed tools and stages workspace
-writes without a VM. It requires FUSE and user namespaces. On Apple Silicon
-macOS, use a [VM workspace](docs/src/en/guides/executors/vm.md) for staging.
-With a build from `main`, choose a new directory and an unused container name (`edit-demo` here).
-Run each block separately in the same terminal. Stop if a command fails.
-
-```bash
-mkdir pvisor-demo
-cd pvisor-demo
-pvisor run --name edit-demo --network none @host sh -c '
-  echo "Hello from pVisor" > hello.txt
-  echo "Temporary notes" > scratch.txt
-'
-pvisor review edit-demo --diff
-```
-
-Check both additions. Stop other writers, then open the picker with only `hello.txt`
-checked. Press `d` to preview the diff. **In the preview**, press `a` to accept
-only the greeting, or `q` to cancel.
-
-```bash
-pvisor apply edit-demo --interactive --path hello.txt
-```
-
-After a successful apply, verify the greeting and review what remains:
-
-```bash
-cat hello.txt
-pvisor review edit-demo --diff
-```
-
-Expect `Hello from pVisor`. Only if `scratch.txt` is the sole remaining change
-and you do not need it, discard it and release the name:
-
-```bash
-pvisor drop edit-demo && pvisor rm edit-demo
-```
-
-Use `pvisor ps -a` to find stopped containers. `drop` discards pending changes;
-`rm` releases the container name. The
-[staged task walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style)
-checks the original directory, staged view, and final file state at each step.
-No model account or VM image is needed for this Host example.
-
-### 3. Complete a task with your agent
+### Complete a task with your agent
 
 After the staged-edit demo, [connect the agent or script you already use](https://deeplinknext.github.io/pVisor/guides/agents/).
 Start with a small task in your own project, review the diff, then apply the
@@ -155,7 +178,8 @@ pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
 pvisor review edit --diff
 ```
 
-If the run and review succeeded and only `hello.txt` was added, open the picker:
+If the run and review succeeded and the only addition is `hello.txt`
+containing `Hello from a VM`, open the picker:
 
 ```bash
 pvisor apply edit --interactive --path hello.txt

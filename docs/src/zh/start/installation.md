@@ -6,7 +6,7 @@ description: 安装 pVisor，并为容器示例准备 VM 支持，或为本机 A
 
 先选要试用的任务，再准备环境：
 
-- **审查暂存改动**：[安装 CLI](#install-cli)并准备 [Host 文件暂存](#local-prerequisites)。离线演示使用本机 Shell，无需 VM 镜像或模型账号。
+- **审查暂存改动**：[检查 CLI](#verify-installation) 或[从源码构建](#nightly-source)，再准备 [Host 文件暂存](#local-prerequisites)。离线演示使用本机 Shell，无需 VM 镜像或模型账号。
 - **运行容器**：[安装 CLI](#install-cli)并准备 [VM 支持](#docker-prerequisites)。首次运行会下载镜像。
 
 发布包支持 Linux x86_64 和 Apple Silicon macOS。Python 安装需要 3.10+，无需 Rust 工具链或 Docker Daemon。
@@ -16,6 +16,9 @@ Windows x86_64 可从源码构建实验性的 WHP 容器 CLI。固件与宿主�
 <a id="1"></a>
 
 ## 1. 安装 CLI {#install-cli}
+
+镜像示例可以用 pip 安装发行版 CLI。`v0.4.0` 标签对应的源码支持 `spawn --safe`
+和交互式写回，但没有 `run @host`。安装 `pvisor-sandbox` 不会构建你正在阅读的源码。
 
 在普通用户终端执行。先确认 Python 版本：
 
@@ -54,7 +57,7 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。VM 工作区直接使用 virtio-fs。
 
-检查当前进程能否创建 VM：
+若 `pvisor --help` 列出 `vm-check`，检查当前进程能否创建 VM；否则直接进行下方的镜像测试。
 
 ```bash
 pvisor vm-check --json
@@ -66,7 +69,7 @@ pvisor vm-check --json
 
 ### Agent 任务：Host 文件暂存 {#local-prerequisites}
 
-Host 暂存（`run @host` 或 `spawn --safe --executor host`）仅支持 Linux。请先[安装 CLI](#install-cli)，再检查下列前提并[继续离线暂存演示](first-run.md#before-you-start)。
+Host 暂存仅支持 Linux。先[检查 CLI](#verify-installation)，再用交互式终端进行[离线暂存演示](first-run.md#before-you-start)。
 
 #### Linux x86_64 {#linux-setup}
 
@@ -74,11 +77,11 @@ Host 暂存（`run @host` 或 `spawn --safe --executor host`）仅支持 Linux�
 
 ```bash
 uname -m
-ls -l /dev/fuse
+test -r /dev/fuse && test -w /dev/fuse && echo 'FUSE accessible'
 command -v fusermount3 || command -v fusermount
 ```
 
-架构应为 `x86_64`，设备应存在，最后一条命令应输出工具路径。Debian/Ubuntu 上缺少工具时，可安装 `fuse3`；其他发行版使用对应软件包。设备缺失或无访问权限时，由管理员配置 FUSE；在容器或受管服务器中还需允许设备访问与挂载。
+应输出 `x86_64`、`FUSE accessible` 和工具路径。Debian/Ubuntu 上缺少工具时，可安装 `fuse3`；其他发行版使用对应软件包。设备缺失或无访问权限时，由管理员配置 FUSE；在容器或受管服务器中还需允许设备访问与挂载。
 
 再检查 user namespace 的基本可用性：
 
@@ -118,10 +121,18 @@ unshare --user --map-root-user true
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
+pvisor apply --help
+pvisor drop --help
 ```
 
-应看到 CLI 路径、版本号和两种入口的帮助。下一步通过所选教程的实际运行验证 VM 或暂存是否可用。
+先核对 CLI 路径。发行版和开发版可能显示相同的版本号。镜像示例要求 `run` 能接收镜像参数。
+Linux 暂存演示要求 `run` 帮助中有 `@host`、`apply` 中有 `--interactive`，
+并且 `drop` 中有 `--reviewed` 以便按审查结果清理。可选的自动化还需要 `apply` 支持 `--reviewed`。
+
+例如，`main` 的 `672f6884` 支持 `@host` 和选择器，但没有 `apply --reviewed`。
+`devel` 的 `509cbe62` 有该选项，但没有 `drop --reviewed`。若有所需选项缺失，
+请[构建包含该选项的版本](#nightly-source)并重新检查，或改用镜像示例。
+不要用 `pvisor -- COMMAND` 替代：旧构建可能直接写入宿主，新构建可能启动 VM。
 
 | 遇到的问题 | 处理方法 |
 | --- | --- |
@@ -233,7 +244,17 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 脚本用同一次发布的 `SHA256SUMS` 校验下载的 wheel，通过后才将本地文件交给 pip 安装。
 校验失败时脚本会停止，不会修改 Python 环境。
 
-需要修改或构建原生程序时，按[开发环境说明](../community/development.md)获取源码、准备工具链并构建 CLI。
+暂存演示请使用具备所需选项的 `devel` 版本。按[开发环境说明](../community/development.md)
+准备工具链。使用默认构建目录时，在仓库根目录执行：
+
+```bash
+mise run build &&
+export PATH="$PWD/target/debug:$PATH" &&
+command -v pvisor
+```
+
+构建成功后，输出路径应以 `target/debug/pvisor` 结尾。在同一个终端重新[检查 CLI 能力](#verify-installation)，
+然后再进入新的演示项目目录。
 
 ### 单节点 Daemon {#daemon}
 
