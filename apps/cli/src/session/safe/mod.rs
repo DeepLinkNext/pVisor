@@ -5,7 +5,7 @@ use super::config::{command_name, network_driver};
 use pvisor::{FilesystemMode, GatewayMode, OverlayFsSettings, OverlayNetPolicy, RunConfig};
 use pvisor_core::network::NetworkAccessRule;
 
-pub(super) fn apply(config: &mut RunConfig) {
+pub(super) fn apply(config: &mut RunConfig, agent_defaults: bool) {
     config.run.profile = pvisor_core::RunProfile::Safe;
     config.run.pass_env.clear();
     config.filesystem = FilesystemMode::Sandbox;
@@ -17,7 +17,7 @@ pub(super) fn apply(config: &mut RunConfig) {
     let program = command_name(&config.run.command);
     let gateway_routes =
         config.gateway.mode == GatewayMode::Capture && !config.gateway.routes.is_empty();
-    let hosts: &[&str] = if gateway_routes {
+    let hosts: &[&str] = if gateway_routes || !agent_defaults {
         &[]
     } else {
         match program {
@@ -28,10 +28,6 @@ pub(super) fn apply(config: &mut RunConfig) {
             }
             Some("claude") => &["api.anthropic.com"],
             Some("gemini") => &["generativelanguage.googleapis.com"],
-            // API-key OpenAI endpoints: https://zcode.z.ai/cn/docs/configuration
-            // ZCode 872ad960de7e rewrites Anthropic endpoints to the shared
-            // zcode.z.ai gateway; do not grant that gateway or object storage.
-            Some("zcode") => &["api.z.ai", "open.bigmodel.cn"],
             _ => &[],
         }
     };

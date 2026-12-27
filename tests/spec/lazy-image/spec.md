@@ -1,4 +1,4 @@
-# Lazy image publication through image push
+# Explicit lazy image publication
 
 Status: **draft, unreviewed feature request**
 ([#161](https://github.com/DeepLinkNext/pVisor/issues/161)). Push, pull and daemon
@@ -12,6 +12,8 @@ through a standard image operation with an explicit pVisor destination option:
 
 ```sh
 pvisor build -t example:latest .
+pvisor image publish example:latest --to s3://bucket/pvisor
+# Equivalent explicit push extensions:
 pvisor push example:latest --to s3://bucket/pvisor
 # Equivalent grouped spelling:
 pvisor image push example:latest --to s3://bucket/pvisor

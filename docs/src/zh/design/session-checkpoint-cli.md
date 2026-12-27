@@ -17,7 +17,8 @@
 原生执行捕获要求 Linux x86_64 或 Apple Silicon macOS、完整自有的 rootfs、私有 RAM 且无网络设备。
 不支持宿主根目录 `/`、可写 RAM backing、内存池或冷页压缩。运行时拒绝不兼容的配置，不会自行修改。
 恢复要求相同的宿主启动周期、二进制和固件，保留捕获时的 guest 环境。
-`--eager-ram` 在启动前读完全部 RAM，默认按需加载。详见 [CLI 限制](../reference/cli.md#full-vm-execution-checkpoints)。
+`--eager-ram` 在启动前读完全部 RAM。Linux 本地恢复默认按需加载；macOS 本地恢复始终只物化一次 RAM。
+详见 [CLI 限制](../reference/cli.md#full-vm-execution-checkpoints)。
 
 ## 归属与重试
 
@@ -32,7 +33,7 @@
 隐藏的管理目录才可排除在捕获范围外。
 
 存储层校验内容、兼容性和归属。导入基底的封印要求版本 2 的摘要绑定内容索引。
-删除前检查恢复点、分支引用和读者租约。`drop` 和 `kill` 不释放分支引用。
+删除前检查恢复点、分支引用和读者租约。`drop` 和 `kill --session` 不释放分支引用。
 `gc` 只处理 Session 所属存储中的未引用 RAM 对象、待提交对象、墓碑和工作区事务，
 不跨 Session 删除已发布的检查点。
 

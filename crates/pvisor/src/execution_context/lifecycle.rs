@@ -197,6 +197,7 @@ impl ExecutionContext {
             drivers: None,
             server: Some(agentctl_server),
             output_observer: preparation.output_observer.clone(),
+            foreground_logs: preparation.foreground_logs,
             network_policy,
         };
         crate::util::startup_mark_run("session.storage_begin", context.spec.run_id.as_str());

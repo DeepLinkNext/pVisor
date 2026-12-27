@@ -605,7 +605,7 @@ api_key="local-fixture"
             lowers.push(lazy.rootfs().to_owned());
         }
         let runtime = PVisor::builder()
-            .executors(vec![Arc::new(vm)])
+            .executor(Arc::new(vm))
             .storage(root.join("run"))
             .event_sink(sink.clone())
             .overlay(OverlayHint {

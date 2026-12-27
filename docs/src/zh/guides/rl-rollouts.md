@@ -8,7 +8,7 @@
 pvisor spawn --safe --overlaynet-deny-all --stdio capture \
   --stage ../rollout-001 -- /bin/sh -c 'printf "candidate\n" > answer.txt'
 pvisor status --review --json ../rollout-001 > rollout-001.bundle.json
-pvisor inspect ../rollout-001 -- cat answer.txt
+pvisor inspect --files ../rollout-001 -- cat answer.txt
 ```
 
 结果应当是任务完成、退出码为零，并留下 `answer.txt`。让 evaluator 读取 Stage 中的候选文件，评分完成后执行 `pvisor drop ../rollout-001`；不需要把每个训练候选写回基线。
@@ -38,7 +38,7 @@ pvisor inspect ../rollout-001 -- cat answer.txt
 set -e
 jq -e '.schema_version == 6 and .run.state == "completed" and .run.exit_code == 0' \
   rollout-001.bundle.json
-pvisor inspect ../rollout-001 -- cat answer.txt > rollout-001.answer.txt
+pvisor inspect --files ../rollout-001 -- cat answer.txt > rollout-001.answer.txt
 reward=0
 if [ "$(cat rollout-001.answer.txt)" = candidate ]; then
   reward=1

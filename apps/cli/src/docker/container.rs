@@ -1,8 +1,34 @@
 use super::*;
+use crate::host::{SessionCommand, frontend::Frontend};
+use crate::session::exec as session_exec;
+use std::path::Path;
 
-pub(super) fn exec(store: Store, args: Exec) -> anyhow::Result<i32> {
+fn exec_staged(
+    args: &Exec,
+    select: impl FnOnce() -> anyhow::Result<pvisor::RunRecord>,
+) -> anyhow::Result<i32> {
+    ensure!(
+        args.env.is_empty()
+            && args.env_files.is_empty()
+            && args.cwd.is_none()
+            && args.user.is_none(),
+        "Session exec inherits cwd, environment and identity; overrides are unsupported"
+    );
     let _terminal = Terminal::new(args.tty, args.interactive)?;
-    let instance = store.resolve(&args.invocation[0])?;
+    session_exec::run(select, &args.invocation[1..], args.interactive, args.tty)
+}
+
+pub(super) fn exec(args: Exec) -> anyhow::Result<i32> {
+    let selector = &args.invocation[0];
+    if args.session {
+        return exec_staged(&args, || session_exec::select(Path::new(selector)));
+    }
+    let store = Store::discover()?;
+    let instance = match store.resolve_container(selector)? {
+        docker::Container::Image(instance) => instance,
+        docker::Container::Staged(staged) => return exec_staged(&args, || staged.record()),
+    };
+    let _terminal = Terminal::new(args.tty, args.interactive)?;
     let mut stream = store.connect(&instance)?;
     let (mut env, unset_env) = environment(&args.env, &args.env_files)?;
     if args.tty && !instance.env.contains_key("TERM") && !unset_env.iter().any(|key| key == "TERM")
@@ -87,7 +113,12 @@ pub(super) fn branch(
     Ok(0)
 }
 
-pub(super) fn start(store: Store, args: Start) -> anyhow::Result<i32> {
+pub(super) fn start(args: Start) -> anyhow::Result<i32> {
+    ensure!(
+        !args.attach || args.select.containers.len() == 1,
+        "start --attach requires exactly one container"
+    );
+    let store = Store::discover()?;
     if args.attach {
         let (started, output) = store.start_attached(&args.select.containers[0])?;
         let _signals = if started.state == "exited" {
@@ -104,14 +135,45 @@ pub(super) fn start(store: Store, args: Start) -> anyhow::Result<i32> {
     })
 }
 
+pub(super) fn kill(args: Kill) -> anyhow::Result<i32> {
+    let signal = pvisor_guest::api::GuestSignal::parse_signal(args.signal.as_str())?;
+    if !args.session {
+        let store = Store::discover()?;
+        return batch(&args.selectors, |selector| {
+            let id = store.signal_container(selector, &args.signal)?;
+            if args.json {
+                println!("{}", serde_json::json!({"Id":id,"Signal":signal}));
+            } else {
+                println!("{selector}");
+            }
+            Ok(())
+        });
+    }
+    ensure!(
+        [9, 15].contains(&signal),
+        "native task profile does not support arbitrary process signals"
+    );
+    let frontend = Frontend::new()?;
+    let status = batch(&args.selectors, |selector| {
+        if frontend.interruption().is_some() {
+            return Ok(());
+        }
+        let code = frontend.call(SessionCommand::Kill(crate::session::status::KillArgs {
+            selector: selector.into(),
+            output_dir: args.output_dir.clone(),
+            json: args.json,
+        }))?;
+        ensure!(code == 0, "Session cancellation failed with code {code}");
+        Ok(())
+    })?;
+    Ok(frontend.interruption().unwrap_or(status))
+}
+
 pub(super) fn stop(store: Store, args: Stop) -> anyhow::Result<i32> {
     batch(&args.containers, |selector| {
-        let instance = store.resolve(selector)?;
-        store.stop(
-            &instance.id,
-            args.timeout
-                .map(stop_duration)
-                .unwrap_or(Duration::from_millis(instance.config.stop_timeout_ms)),
+        store.stop_container(
+            selector,
+            args.timeout.map(stop_duration),
             args.signal.as_deref(),
         )?;
         println!("{selector}");
@@ -134,15 +196,30 @@ pub(super) fn wait(store: Store, args: Select) -> anyhow::Result<i32> {
     }))
 }
 
-pub(super) fn cp(store: Store, args: Copy) -> anyhow::Result<i32> {
-    let source = query::copy_endpoint(&args.source)?;
-    let destination = query::copy_endpoint(&args.destination)?;
-    match (source, destination) {
+fn copy_endpoint(value: &str) -> anyhow::Result<Option<(&str, PathBuf)>> {
+    if let Some((container, path)) = value.split_once(':')
+        && !container.contains('/')
+    {
+        ensure!(
+            !container.is_empty() && !path.is_empty(),
+            "invalid CONTAINER:PATH"
+        );
+        return Ok(Some((container, Path::new("/").join(path))));
+    }
+    ensure!(value != "-", "cp archive stdin/stdout is unsupported");
+    Ok(None)
+}
+
+pub(super) fn cp(args: Copy) -> anyhow::Result<i32> {
+    match (
+        copy_endpoint(&args.source)?,
+        copy_endpoint(&args.destination)?,
+    ) {
         (Some((container, path)), None) => {
-            store.copy_from(&container, &path, PathBuf::from(args.destination).as_path())?
+            Store::discover()?.copy_from(container, &path, Path::new(&args.destination))?
         }
         (None, Some((container, path))) => {
-            store.copy_to(PathBuf::from(args.source).as_path(), &container, &path)?
+            Store::discover()?.copy_to(Path::new(&args.source), container, &path)?
         }
         _ => bail!("cp requires exactly one CONTAINER:PATH endpoint"),
     }

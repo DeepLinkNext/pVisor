@@ -9,7 +9,7 @@ use crate::executor::sandbox::{SANDBOX_ARG0_ENV, SANDBOX_PLAN_ENV, SANDBOX_SETUP
 #[cfg(target_os = "linux")]
 use crate::executor::sandbox::{SandboxPlan, landlock_runtime_available};
 use crate::executor::{
-    Captured, ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End, stdio,
+    ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End, drain_output, stdio,
 };
 use async_trait::async_trait;
 use pvisor_core::{
@@ -24,7 +24,6 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Command as StdCommand, Stdio};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -383,37 +382,6 @@ impl Drop for SandboxResources {
     }
 }
 
-async fn read_limited<R: AsyncRead + Unpin>(
-    mut reader: R,
-    limit: usize,
-    stop: tokio_util::sync::CancellationToken,
-) -> std::io::Result<Captured> {
-    let mut retained = Vec::with_capacity(limit.min(8192));
-    let mut buf = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        let read = tokio::select! {
-            biased;
-            _ = stop.cancelled() => {
-                truncated = true;
-                break;
-            }
-            read = reader.read(&mut buf) => read?,
-        };
-        if read == 0 {
-            break;
-        }
-        let remaining = limit.saturating_sub(retained.len());
-        let keep = remaining.min(read);
-        retained.extend_from_slice(&buf[..keep]);
-        truncated |= keep < read;
-    }
-    Ok(Captured {
-        text: String::from_utf8_lossy(&retained).into_owned(),
-        truncated,
-    })
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn network_isolation(spec: &RunSpec) -> std::io::Result<NetworkIsolation> {
     if crate::executor::sandbox::sandbox_required(spec) {
@@ -435,7 +403,7 @@ pub(crate) fn network_isolation(spec: &RunSpec) -> std::io::Result<NetworkIsolat
         }
         #[cfg(target_os = "linux")]
         if !matches!(spec.capabilities.network, NetworkCapability::Deny) {
-            // Host selective egress is cooperative: clients such as ZCode use
+            // Host selective egress is cooperative: HTTP clients use
             // the supervisor-owned loopback proxy, while direct sockets remain
             // outside the proxy boundary. Strict policy rejects this evidence;
             // VM or deny-all is required for non-bypassable egress.
@@ -1145,15 +1113,6 @@ fn rootless_plan(
     // Interactive programs resolve their inherited terminal through
     // /dev/pts/<n>; the synthetic /dev tree does not otherwise contain it.
     push_existing(&mut read_only, Path::new("/dev/pts"));
-    let hidden_paths = spec
-        .metadata
-        .get(crate::executor::sandbox::SANDBOX_HIDDEN_PATHS_KEY)
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
 
     // A normal Run writes through the projected home and XDG roots. A safe
     // Run mounts private copy-on-write views of them at the same paths, so
@@ -1263,17 +1222,9 @@ fn rootless_plan(
     // On systemd-resolved hosts this follows /etc/resolv.conf into /run,
     // whose containing hierarchy is intentionally not otherwise projected.
     push_existing(&mut read_only, Path::new("/etc/resolv.conf"));
+    // Selecting an executable does not authorize its siblings. Nonstandard
+    // runtime dependencies outside the projected roots need explicit grants.
     read_only.push(program.to_path_buf());
-    // Application bundles commonly keep private ELF dependencies beside the
-    // launcher (for example ZCode's libffmpeg.so). Projecting the executable
-    // alone lets the ELF loader find the program but not its bundle-local
-    // shared libraries. Project the directory entries individually so known
-    // Chromium SUID helpers are absent from the synthetic root. Their presence
-    // inside a rootless user namespace is unusable and makes Chromium abort
-    // instead of selecting its user-namespace sandbox fallback.
-    if let Some(parent) = program.parent() {
-        push_runtime_directory(&mut read_only, parent, &hidden_paths);
-    }
     for path in [
         "/dev/null",
         "/dev/zero",
@@ -1284,13 +1235,7 @@ fn rootless_plan(
     ] {
         push_existing(&mut read_write, Path::new(path));
     }
-    let project_render_nodes = graphical_display
-        && !spec
-            .metadata
-            .get(crate::executor::sandbox::SANDBOX_NO_GPU_KEY)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-    if project_render_nodes && let Ok(devices) = std::fs::read_dir("/dev/dri") {
+    if graphical_display && let Ok(devices) = std::fs::read_dir("/dev/dri") {
         for device in devices.flatten().map(|entry| entry.path()) {
             if device
                 .file_name()
@@ -1429,54 +1374,25 @@ fn project_graphical_session(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn projected_state_roots(invocation: &ProcessInvocation) -> Vec<PathBuf> {
-    [
-        "HOME",
-        "CODEX_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        invocation.env.get(key).map(PathBuf::from).or_else(|| {
-            invocation
-                .inherit_env
-                .then(|| std::env::var_os(key).map(PathBuf::from))
-                .flatten()
+    crate::env::STATE_ROOT_KEYS
+        .into_iter()
+        .filter_map(|key| {
+            invocation.env.get(key).map(PathBuf::from).or_else(|| {
+                invocation
+                    .inherit_env
+                    .then(|| std::env::var_os(key).map(PathBuf::from))
+                    .flatten()
+            })
         })
-    })
-    .filter_map(|path| path.canonicalize().ok())
-    .filter(|path| path.is_dir())
-    .collect()
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn push_existing(paths: &mut Vec<PathBuf>, path: &Path) {
     if let Ok(path) = path.canonicalize() {
         paths.push(path);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn push_runtime_directory(paths: &mut Vec<PathBuf>, directory: &Path, hidden: &[PathBuf]) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        push_existing(paths, directory);
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // Application-specific adapters can hide helpers that are incompatible
-        // with the rootless namespace without suppressing unrelated programs.
-        if hidden.iter().any(|candidate| {
-            candidate == &path
-                || path
-                    .canonicalize()
-                    .is_ok_and(|canonical| candidate == &canonical)
-        }) {
-            continue;
-        }
-        push_existing(paths, &path);
     }
 }
 
@@ -1578,10 +1494,6 @@ impl RunExecutor for ProcessExecutor {
         plan
     }
 
-    fn supports(&self, invocation: &RunInvocation) -> bool {
-        matches!(invocation, RunInvocation::Process(_))
-    }
-
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
         let mut startup = crate::startup_profile::Span::start("process.prepare");
         let spec = context.spec().clone();
@@ -1646,8 +1558,10 @@ impl RunExecutor for ProcessExecutor {
         startup.success(None);
         drop(startup);
         crate::util::startup_mark_run("process.spawn_begin", context.spec().run_id.as_str());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, [out_log, err_log]) = match super::logs::prepare(context)
+            .and_then(|logs| command.spawn().map(|child| (child, logs)))
+        {
+            Ok(started) => started,
             Err(error) => {
                 return ExecutorOutput {
                     executor_observations: Default::default(),
@@ -1710,12 +1624,12 @@ impl RunExecutor for ProcessExecutor {
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
             let stop = drain_stop.clone();
-            tokio::spawn(async move { read_limited(stdout, limit, stop).await })
+            tokio::spawn(drain_output(stdout, limit, Some(stop), out_log))
         });
         let stderr_task = child.stderr.take().map(|stderr| {
             let limit = spec.runtime.max_output_bytes;
             let stop = drain_stop.clone();
-            tokio::spawn(async move { read_limited(stderr, limit, stop).await })
+            tokio::spawn(drain_output(stderr, limit, Some(stop), err_log))
         });
 
         crate::util::startup_mark_run("process.spawn_ready", context.spec().run_id.as_str());
@@ -2203,7 +2117,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(64);
         let stop = tokio_util::sync::CancellationToken::new();
-        let capture = tokio::spawn(read_limited(reader, 64, stop.clone()));
+        let capture = tokio::spawn(drain_output(reader, 64, Some(stop.clone()), None));
         writer.write_all(b"partial").await.unwrap();
         tokio::task::yield_now().await;
         stop.cancel();
@@ -2327,12 +2241,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         let home = temp.path().join("home");
-        let codex = temp.path().join("external-codex");
-        for path in [&workspace, &home, &codex] {
+        let state = temp.path().join("external-state");
+        let application = temp.path().join("application");
+        for path in [&workspace, &home, &state, &application] {
             std::fs::create_dir(path).unwrap();
         }
         let home = home.canonicalize().unwrap();
-        let codex = codex.canonicalize().unwrap();
+        let state = state.canonicalize().unwrap();
+        let application = application.canonicalize().unwrap();
         let mut spec = RunSpec::process("run", "agent", "/usr/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
         let RunInvocation::Process(invocation) = &mut spec.invocation;
@@ -2343,7 +2259,10 @@ mod tests {
             .insert("HOME".into(), home.display().to_string());
         invocation
             .env
-            .insert("CODEX_HOME".into(), codex.display().to_string());
+            .insert("XDG_STATE_HOME".into(), state.display().to_string());
+        invocation
+            .env
+            .insert("TOOL_HOME".into(), application.display().to_string());
         let executor =
             ProcessExecutor::seatbelt_with_launcher(std::env::current_exe().unwrap()).unwrap();
         for (safe, staged) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -2367,7 +2286,8 @@ mod tests {
                 .filter(|arg| arg.starts_with("-DPVISOR_WRITABLE_"))
                 .filter_map(|arg| arg.split_once('=').map(|(_, path)| PathBuf::from(path)))
                 .collect::<Vec<_>>();
-            for path in [&home, &codex] {
+            assert!(!writable.contains(&application));
+            for path in [&home, &state] {
                 assert_eq!(
                     writable.contains(path),
                     !safe && !staged,
@@ -2400,14 +2320,72 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::implicit(false)]
+    #[case::explicit_library(true)]
+    fn executable_does_not_grant_siblings_or_symlink_targets(#[case] share_library: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bundle = root.join("bundle");
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let program = bundle.join("tool");
+        let library = bundle.join("libtool.so");
+        let unrelated = root.join("unrelated");
+        for path in [&program, &library, &unrelated] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        std::os::unix::fs::symlink(&unrelated, bundle.join("link")).unwrap();
+        let mut spec = RunSpec::process("bundle", "test", program.to_str().unwrap());
+        let RunInvocation::Process(process) = &mut spec.invocation;
+        process.inherit_env = false;
+        process.cwd = Some(workspace.display().to_string());
+        spec.metadata.insert(
+            crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
+            true.into(),
+        );
+        if share_library {
+            spec.capabilities
+                .filesystem
+                .push(pvisor_core::FilesystemCapability {
+                    path: library.display().to_string(),
+                    access: FilesystemAccess::Read,
+                });
+        }
+        let RunInvocation::Process(process) = &spec.invocation;
+        let plan = rootless_plan(
+            &spec,
+            process,
+            &program,
+            root.join("root"),
+            root.join("attestation"),
+            NetworkIsolation::Ambient,
+            FilesystemPlan {
+                isolated: true,
+                landlock_only: false,
+            },
+        )
+        .unwrap();
+        assert!(plan.read_only.contains(&program));
+        assert!(plan.read_only.contains(&PathBuf::from("/usr")));
+        assert_eq!(plan.read_only.contains(&library), share_library);
+        assert!(!plan.read_write.contains(&library));
+        assert!(!plan.read_only.contains(&bundle));
+        assert!(!plan.read_only.contains(&unrelated));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn rootless_plan_writes_through_normally_and_stages_state_for_safe_shells() {
         let temporary = tempfile::tempdir().unwrap();
         let home = temporary.path().join("home");
-        let codex_home = home.join(".codex");
+        let config = home.join(".config");
+        let external = temporary.path().join("state");
+        let application = temporary.path().join("application");
         let workspace = home.join("project");
         let merged = temporary.path().join("merged");
-        for path in [&codex_home, &workspace, &merged] {
+        for path in [&config, &external, &application, &workspace, &merged] {
             std::fs::create_dir_all(path).unwrap();
         }
         let mut spec = RunSpec::process("run", "bash", "/bin/bash");
@@ -2419,7 +2397,13 @@ mod tests {
             .insert("HOME".into(), home.display().to_string());
         invocation
             .env
-            .insert("CODEX_HOME".into(), codex_home.display().to_string());
+            .insert("XDG_CONFIG_HOME".into(), config.display().to_string());
+        invocation
+            .env
+            .insert("XDG_STATE_HOME".into(), external.display().to_string());
+        invocation
+            .env
+            .insert("TOOL_HOME".into(), application.display().to_string());
         let RunInvocation::Process(invocation) = &spec.invocation;
 
         let normal = rootless_plan(
@@ -2437,6 +2421,8 @@ mod tests {
         .unwrap();
         assert!(normal.read_write.contains(&PathBuf::from("/")));
         assert!(normal.read_write.contains(&home));
+        assert!(normal.read_write.contains(&external));
+        assert!(!normal.read_write.contains(&application));
         assert!(normal.staged_roots.is_empty());
 
         spec.metadata.insert(
@@ -2466,7 +2452,8 @@ mod tests {
         )
         .unwrap();
         assert!(!safe.read_write.contains(&PathBuf::from("/")));
-        assert_eq!(safe.staged_roots, vec![home]);
+        assert_eq!(safe.staged_roots, vec![home, external]);
+        assert!(!safe.read_write.contains(&application));
         assert_eq!(safe.staged_workspace, Some(workspace));
         assert_eq!(safe.staged_workspace_source, Some(merged));
         assert!(safe.filesystem_isolated);

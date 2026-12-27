@@ -7,6 +7,28 @@ use pvisor_core::operation::{OperationKind, Value};
 use tokio_util::sync::CancellationToken;
 
 impl Execution {
+    pub(crate) fn guest_signal_supported(&self) -> bool {
+        self.status().state == pvisor_core::RunState::Running && self.vm_control.signal_supported()
+    }
+
+    pub(crate) async fn signal_guest(&self, number: i32) -> anyhow::Result<()> {
+        let execution = self.clone();
+        tokio::spawn(async move {
+            let _transition = execution
+                .vm_control
+                .transition
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("VM transition in progress"))?;
+            execution.ensure_live()?;
+            anyhow::ensure!(
+                execution.status().state == pvisor_core::RunState::Running,
+                "guest signals require a running VM"
+            );
+            execution.vm_control.signal_workload(number).await
+        })
+        .await?
+    }
+
     /// Dispatch against this handle's Execution only. Terminate requests cancellation;
     /// its reply is not evidence of reaping or resource release. Native transitions
     /// retain Execution's ordering and survive cancellation of the waiter.

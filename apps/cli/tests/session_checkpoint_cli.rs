@@ -33,6 +33,127 @@ fn fixture(root: &Path) -> pvisor::RunRecord {
     record
 }
 #[test]
+fn docker_commands_never_reinterpret_an_existing_session_as_their_target() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = fixture(root.path()).stage_dir();
+    let before = std::fs::read(stage.join("run.json")).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PVISOR_DOCKER_HOME", root.path().join("containers"))
+            .env("PVISOR_IMAGE_STORE", root.path().join("images"))
+            .env("PVISOR_RUN_HOME", root.path().join("runs"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["kill", "stage"][..],
+        &["container", "kill", "stage"],
+        &["kill", "--json", "stage"],
+        &["kill", "--", "stage"],
+        &["container", "inspect", "--", "stage"],
+        &["inspect", "--type", "container", "--", "stage"],
+    ] {
+        let result = cli(args);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("No such container: stage"),
+            "{args:?}: {result:?}"
+        );
+    }
+    for args in [
+        &["inspect", "stage"][..],
+        &["inspect", "stage", "--", "touch", "marker"],
+        &["image", "inspect", "--", "stage"],
+        &["inspect", "--", "--files", "stage"],
+    ] {
+        let result = cli(args);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert_eq!(result.stdout, b"[]\n", "{args:?}: {result:?}");
+        assert!(!root.path().join("marker").exists());
+    }
+    assert_eq!(std::fs::read(stage.join("run.json")).unwrap(), before);
+    let result = parsed(cli(&["kill", "--session", "stage", "--json"]));
+    assert_eq!(result["session_id"], "session-test");
+    assert_eq!(result["already_stopped"], true);
+}
+
+#[test]
+fn registered_container_uses_only_confirmed_execution_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let id = format!("run-{}", uuid::Uuid::new_v4());
+    let mut record = fixture(&root);
+    record.run_id = id.clone();
+    record.session_id = id.clone();
+    record.schema_version = 3;
+    record.completion_protocol = Some(2);
+    record.execution_id = Some("execution-test".into());
+    record.executor = Some(pvisor_core::ExecutorIdentity {
+        name: "test".into(),
+        kind: pvisor_core::ExecutorKind::Process,
+        isolation: pvisor_core::IsolationKind::RootlessProcess,
+    });
+    record.write().unwrap();
+    let home = root.join("runs");
+    record.register_discovery(&home).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("PVISOR_DOCKER_HOME", root.join("docker"))
+            .env("PVISOR_IMAGE_STORE", root.join("images"))
+            .env("PVISOR_RUN_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(cli(&["ps", "-aq"]).stdout.is_empty());
+    assert!(!cli(&["container", "inspect", &id]).status.success());
+    let dir = home.join(".pvisor/containers");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    pvisor::write_private_json(
+        &dir.join(format!("{id}.json")),
+        &serde_json::json!({"name":"coding","id":id,"root":record.stage_dir()}),
+    )
+    .unwrap();
+    let row = &parsed(cli(&["inspect", "coding"]))[0];
+    assert_eq!(row["Id"], id);
+    assert_eq!(row["State"]["Status"], "unknown");
+    assert!(row["State"]["ExitCode"].is_null());
+    assert_eq!(parsed(cli(&["container", "inspect", &id[..12]]))[0], *row);
+    let status = parsed(cli(&["status", "coding", "--lifecycle", "--json"]));
+    assert_eq!(status["run"]["run_id"], id);
+    assert_eq!(status["state"], "unknown");
+    assert!(cli(&["ps", "-q"]).stdout.is_empty());
+    let listed = cli(&[
+        "container",
+        "ls",
+        "-a",
+        "--filter",
+        "ancestor=@host",
+        "--format",
+        "{{.Names}} {{.Image}}",
+    ]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(listed.stdout, b"coding @host\n");
+    for args in [
+        &["kill", "coding"][..],
+        &["stop", "coding"],
+        &["logs", "coding"],
+        &["wait", "coding"],
+        &["rm", "-f", "coding"],
+        &["exec", "coding", "true"],
+    ] {
+        assert!(!cli(args).status.success(), "{args:?}");
+    }
+    assert!(record.stage_dir().join("upper/file").is_file());
+}
+
+#[test]
 fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
     let root = tempfile::tempdir().unwrap();
     let mut record = fixture(root.path());
@@ -82,6 +203,7 @@ fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
     assert!(!stage.join("completion.json").exists());
 }
 
+#[cfg(target_os = "linux")]
 fn managed_fixture(root: &Path) -> pvisor::RunRecord {
     let stage = root.join("stage");
     let target = root.join("target");
@@ -148,18 +270,10 @@ fn filesystem_snapshot(
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires macFUSE; run mise run test-macos-fuse"
-)]
+#[cfg(target_os = "linux")]
 fn inspect_launch_errors_clean_owned_mount_roots_and_preserve_the_proposal() {
     use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(target_os = "macos")]
-    assert!(
-        Path::new("/Library/Filesystems/macfuse.fs").is_dir(),
-        "required macFUSE installation is unavailable"
-    );
     let root = tempfile::tempdir().unwrap();
     let record = managed_fixture(root.path());
     let stage = record.stage_dir();
@@ -177,7 +291,10 @@ fn inspect_launch_errors_clean_owned_mount_roots_and_preserve_the_proposal() {
     let before_receipt = std::fs::read(stage.join("completion.json")).unwrap();
 
     for (program, errno) in [(root.path().join("missing"), 2), (nonexecutable, 13)] {
-        let output = invoke(&["inspect", "--", program.to_str().unwrap()], Some(&stage));
+        let output = invoke(
+            &["inspect", "--files", "--", program.to_str().unwrap()],
+            Some(&stage),
+        );
         assert_eq!(output.status.code(), Some(1));
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains("execute inspect command"), "{error}");
@@ -204,6 +321,7 @@ fn inspect_launch_errors_clean_owned_mount_roots_and_preserve_the_proposal() {
     let output = invoke(
         &[
             "inspect",
+            "--files",
             "--",
             "/bin/sh",
             "-c",
@@ -324,7 +442,7 @@ fn unsupported_execution_operations_cannot_change_the_session_or_capture_files()
     assert_eq!(status["checkpoint_capability"]["execution"], false);
     assert_eq!(status["workspace_generation"], 7);
     assert!(
-        parsed(invoke(&["kill", "--json"], Some(&stage)))["already_stopped"]
+        parsed(invoke(&["kill", "--session", "--json"], Some(&stage)))["already_stopped"]
             .as_bool()
             .unwrap()
     );
@@ -379,11 +497,8 @@ fn legacy_workspace_fork_rejects_missing_policy_without_mutation() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn workspace_ask_fork_rejection_is_inert_and_retryable() {
-    #[cfg(target_os = "macos")]
-    if !Path::new("/Library/Filesystems/macfuse.fs").is_dir() {
-        return;
-    }
     for location in ["inherited", "recorded", "checkpoint"] {
         let temp = tempfile::tempdir().unwrap();
         let mut record = managed_fixture(temp.path());
@@ -469,16 +584,8 @@ fn workspace_ask_fork_rejection_is_inert_and_retryable() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "requires macFUSE; run mise run test-macos-fuse"
-)]
+#[cfg(target_os = "linux")]
 fn workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint() {
-    #[cfg(target_os = "macos")]
-    assert!(
-        Path::new("/Library/Filesystems/macfuse.fs").is_dir(),
-        "required macFUSE installation is unavailable"
-    );
     let temp = tempfile::tempdir().unwrap();
     let record = managed_fixture(temp.path());
     let stage = record.stage_dir();

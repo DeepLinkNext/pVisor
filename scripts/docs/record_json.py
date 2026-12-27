@@ -77,7 +77,7 @@ def main():
             for output, command_args in {
                 "status": ["status", "--json", str(stage)],
                 "checkpoint-list": ["checkpoint", "list", str(stage), "--json"],
-                "kill-stopped": ["kill", str(stage), "--json"],
+                "kill-stopped": ["kill", "--session", str(stage), "--json"],
             }.items():
                 outputs[output] = query(command_args)
 

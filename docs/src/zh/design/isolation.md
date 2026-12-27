@@ -7,7 +7,7 @@
 | Executor | 机制 | 必须明确的限制 |
 | --- | --- | --- |
 | Linux host | `--filesystem sandbox` 启用 rootless launcher、user/mount/PID namespace、投影根目录和协商后的 Landlock；`--overlaynet-deny-all` 独立启用私有网络 namespace | 依赖内核及宿主配置；选择性代理网络仍是协作式；默认 host 文件系统视图不受限制 |
-| macOS host | `--filesystem sandbox` 启用 Seatbelt 文件系统控制；`--overlaynet-deny-all` 独立启用 deny-all socket 策略；`--stage` 独立选择暂存工作区 | 未请求对应策略时，读取和选择性网络访问仍为 ambient/协作式；暂存挂载需要 macFUSE |
+| macOS host | `--filesystem sandbox` 启用 Seatbelt 文件系统控制；`--overlaynet-deny-all` 独立启用 deny-all socket 策略 | 读取和选择性网络访问仍为 ambient/协作式；不支持 Host 暂存，暂存请使用 VM |
 | 原生 OCI 容器 | Linux OCI runtime、镜像用户空间和配置的挂载及网络 | 不声明所有 capability 维度均已完整强制执行 |
 | libkrun VM | 独立 Linux 客户机内核、virtio-fs 工作区和 smoltcp 网络路径 | 需要 KVM 或 HVF；宿主连接器和共享文件仍是边界的一部分 |
 
@@ -26,7 +26,7 @@ pvisor spawn --stage ../stage-001 -- codex
 pvisor spawn --filesystem sandbox --overlaynet-deny-all -- codex
 ```
 
-默认写入和清理规则见 [暂存与存储](../reference/cli.md#暂存与存储)。暂存的覆盖范围见[能力与证据](../concepts/capabilities-and-evidence.md)。ZCode 的 Linux host 适配会向应用状态目录授予持久写权限；详见 [CLI 参考](../reference/cli.md)。
+Linux 沙箱投影可执行文件和标准系统运行库路径。选择可执行文件不会额外授权同目录的其他文件。工具需要投影范围外的库时，请显式配置[只读共享](../guides/policies/files.md)。默认写入和清理规则见[暂存与存储](../reference/cli.md#暂存与存储)，暂存范围见[能力与证据](../concepts/capabilities-and-evidence.md)。
 
 宿主进程 executor 创建进程组，在完成或取消后向整组发送终止信号，并在宽限期后升级终止。后代持有输出管道时，读取等待也有时限。主动脱离进程组的进程需要更强的平台约束；进程组清理本身不是完整的后代隔离边界。
 

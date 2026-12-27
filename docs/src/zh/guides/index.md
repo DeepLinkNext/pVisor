@@ -55,10 +55,10 @@
 
     ```bash title="Shell"
     pvisor review last --diff
-    pvisor inspect last -- git diff --check
+    pvisor inspect --files last -- git diff --check
     ```
 
-    上面的 Git 检查适用于 Git 项目，只检查格式问题，不能代替功能测试。`inspect` 视图只读；需要写缓存或产物的测试应在任务执行期间运行，并在接收后到目标环境再次验证。
+    上面的 Git 检查适用于 Git 项目，只检查格式问题，不能代替功能测试。`inspect --files` 视图只读；需要写缓存或产物的测试应在任务执行期间运行，并在接收后到目标环境再次验证。
 
     检查哪些改动应进入项目、哪些只是实验残留，以及源码、测试和配置之间是否存在依赖。review 展示文件变化，分类由你判断，也不会认证文件是否安全。按项目中实际存在的路径接收，例如源码与测试都需要时：
 

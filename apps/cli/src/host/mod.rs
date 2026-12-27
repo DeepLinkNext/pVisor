@@ -18,7 +18,7 @@ mod signals;
 const INTERNAL: &str = "--pvisor-internal-owner";
 const INTERNAL_FD: i32 = 3;
 const GRACE: Duration = Duration::from_secs(2);
-// Runtime RAM cleanup allows 10s, and macFUSE graceful unmount allows 30s.
+// Allow the owner to drain storage and RAM cleanup after workload exit.
 const FINALIZATION_GRACE: Duration = Duration::from_secs(45);
 
 fn uid() -> u32 {

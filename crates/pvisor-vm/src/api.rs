@@ -150,6 +150,13 @@ pub struct NetworkStream {
     pub(crate) inner: crate::transport::Stream,
 }
 
+/// Owned, dedicated stream for the guest supervisor's signal-only console port.
+/// On Unix transfer one end of a connected UnixStream pair, never a stdio FD.
+/// On Windows the attachment is unsupported and the supplied File is dropped.
+pub struct WorkloadSignalStream {
+    pub(crate) inner: crate::transport::Stream,
+}
+
 /// Configure owned resources before boot. Each successful call transfers the
 /// supplied resource into this configuration. Failed calls leave the previous
 /// configuration usable; init selection precedes root filesystem attachment.
@@ -451,6 +458,13 @@ pub trait VmConfiguration: Sized {
     /// On the experimental Rust native kernel, captured streams use named
     /// virtio-serial ports rather than the primary TTY.
     fn task_stdio(&mut self, stdin: i32, stdout: i32, stderr: i32) -> io::Result<()>;
+    /// Attach one duplex `WORKLOAD_SIGNAL_PORT` to the primary console, without
+    /// changing stdio or publishing a network listener. Linux only. The caller
+    /// retains the peer and must enable `GuestConfig.workload_signals`, drain
+    /// each reply before capture and supply a fresh pair on restore. The host
+    /// stream itself is never snapshotted. A duplicate fails without replacing
+    /// the first attachment; failure drops only the supplied stream.
+    fn workload_signal_port(&mut self, stream: impl Into<WorkloadSignalStream>) -> io::Result<()>;
     /// Register a callback that runs once on normal guest-initiated shutdown,
     /// immediately before the runner exits with the guest workload status.
     /// The callback runs on the VMM event-loop thread after device exit
@@ -1386,7 +1400,7 @@ pub trait RamFileMapping: Sized {
     /// Create one mmap-compatible RAM inode in a private child of `directory`.
     /// The caller owns cache authorization and generation commit. The runtime
     /// owns mount readiness, request bounds, cached I/O and session lifetime.
-    /// Requires the host's FUSE support; mount/readiness failure returns an error.
+    /// Requires Linux FUSE. Other platforms return `Unsupported` without mounting.
     fn mount(
         store: Arc<std::sync::Mutex<dyn RamFileStore>>,
         directory: &Path,

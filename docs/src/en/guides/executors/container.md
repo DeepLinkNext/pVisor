@@ -8,7 +8,7 @@ pvisor spawn --executor container \
   --stage ../stage-container -- /bin/sh
 ```
 
-`--container-image IMAGE` selects the container executor automatically; `--executor container` makes the choice explicit. `--container-rootfs PATH` uses an existing rootfs directly; otherwise pVisor prepares the image with its bundled OCI image store.
+Select `--executor container` or set `run.executor = "container"` in TOML. Use `--container-rootfs PATH` for an existing rootfs or `--container-image IMAGE` to prepare the image with the bundled OCI image store.
 
 `--container-platform linux/amd64` or `linux/arm64` is an optional native architecture assertion, not a cross-architecture execution or download selector. A matching assertion is accepted; a mismatched assertion is rejected before launch, including with `--container-rootfs`. Host and VM configurations reject this option rather than ignoring it. In TOML, use `container.platform = "linux-amd64"` or `"linux-arm64"`.
 
@@ -19,7 +19,7 @@ Install `runc` (the default) or select `crun` explicitly. The example below assu
 pVisor prepares the workspace and proxy on the host and writes the workload argv into the OCI bundle. The OCI runtime starts the workload. One host Session owns the deadline, output, result, and any workspace changes retained for review.
 
 ```bash
-pvisor spawn \
+pvisor spawn --executor container \
   --container-image example/codex-agent:latest \
   --container-platform linux/amd64 \
   --container-network none \

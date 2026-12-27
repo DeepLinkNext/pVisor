@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-007 --timeout 180 <<'CASE'
 > printf human > report.txt
 > expect_refused pvisor apply "$CASE_ROOT/draft" --all
 > assert_content report.txt human
-> pvisor inspect "$CASE_ROOT/draft" -- /bin/cat report.txt > "$CASE_ROOT/view.txt"
+> pvisor inspect --files "$CASE_ROOT/draft" -- /bin/cat report.txt > "$CASE_ROOT/view.txt"
 > assert_content "$CASE_ROOT/view.txt" agent
 > CASE
 PASS S-USE-007

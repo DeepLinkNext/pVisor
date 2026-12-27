@@ -913,6 +913,7 @@ impl Store {
                 "source generation changed"
             );
             let existing = self.all()?;
+            let _names = self.check_staged_names(names, deadline)?;
             ensure!(
                 names
                     .iter()

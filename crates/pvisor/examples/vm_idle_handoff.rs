@@ -231,7 +231,7 @@ api_key="local-fixture"
         };
         let vm = VmExecutor::new(settings)?.with_guest_idle_handoff()?;
         let runtime = PVisor::builder()
-            .executors(vec![Arc::new(vm)])
+            .executor(Arc::new(vm))
             .storage(root.join("run"))
             .event_sink(sink.clone())
             .overlay(OverlayHint {

@@ -3,6 +3,7 @@
 pub(crate) mod container;
 #[cfg(target_os = "linux")]
 pub(crate) mod host_exec;
+pub(crate) mod logs;
 pub(crate) mod process;
 pub use crate::execution_context::lifecycle::ExecutorOutput;
 pub(crate) use crate::execution_context::lifecycle::{SessionEnd, exit_outcome};
@@ -10,8 +11,8 @@ pub mod sandbox;
 pub(crate) mod vm;
 
 use async_trait::async_trait;
+use pvisor_core::ExecutorPlan;
 use pvisor_core::StdioMode;
-use pvisor_core::{ExecutorPlan, RunInvocation};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -53,7 +54,6 @@ pub trait RunExecutor: Send + Sync {
     ) -> Option<(crate::VmSettings, crate::features::FeatureSettings)> {
         None
     }
-    fn supports(&self, invocation: &RunInvocation) -> bool;
     /// Whether this executor consumes pVisor's VM network attachment.
     ///
     /// A virtual-machine descriptor alone is not sufficient to claim that the
@@ -101,18 +101,41 @@ pub(crate) fn stdio(mode: StdioMode) -> Stdio {
 }
 
 pub(crate) async fn read_limited<R: AsyncRead + Unpin>(
+    reader: R,
+    limit: usize,
+) -> std::io::Result<Captured> {
+    drain_output(reader, limit, None, None).await
+}
+
+async fn drain_output<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
+    stop: Option<tokio_util::sync::CancellationToken>,
+    mut log: Option<logs::Stream>,
 ) -> std::io::Result<Captured> {
     let mut retained = Vec::with_capacity(limit.min(8192));
     let mut buffer = [0_u8; 8192];
     let mut truncated = false;
     loop {
-        let read = reader.read(&mut buffer).await?;
+        let read = if let Some(stop) = &stop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    truncated = true;
+                    break;
+                }
+                read = reader.read(&mut buffer) => read?,
+            }
+        } else {
+            reader.read(&mut buffer).await?
+        };
         if read == 0 {
             break;
         }
         let keep = limit.saturating_sub(retained.len()).min(read);
+        if let Some(log) = &mut log {
+            log.forward(&buffer[..read], keep).await;
+        }
         retained.extend_from_slice(&buffer[..keep]);
         truncated |= keep < read;
     }

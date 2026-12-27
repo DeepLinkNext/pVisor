@@ -11,7 +11,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ROOT: u64 = 1;
 const RAM: u64 = 2;
@@ -38,27 +38,12 @@ impl Mount {
             MountOption::NoExec,
             MountOption::NoSuid,
             MountOption::NoDev,
-            #[cfg(target_os = "macos")]
-            MountOption::CUSTOM("backend=kernel".into()),
         ];
-        // Each VM owns its mount and session thread. There is no decompressed
-        // userspace cache.
-        #[cfg(not(target_os = "linux"))]
-        let session = fuser::spawn_mount2(
-            RamFs {
-                store: store.clone(),
-            },
-            temporary.path(),
-            &options,
-        )?;
         // Unrelated mount namespaces can retain inherited copies after all RAM
         // consumers have closed. Explicit last-owner shutdown wakes the FUSE
         // reader so those copies cannot keep this session's join blocked.
-        #[cfg(target_os = "linux")]
         let session = BackgroundSession::new_interruptible(fuser::Session::new(
-            RamFs {
-                store: store.clone(),
-            },
+            RamFs { store },
             temporary.path(),
             &options,
         )?)?;
@@ -66,33 +51,10 @@ impl Mount {
             session: Some(session),
             _directory: temporary,
         };
-        // macFUSE can return a channel before its asynchronous mount appears.
-        // Do not mistake the still-empty host directory for a missing RAM inode.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let file = loop {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(mount._directory.path().join("ram"))
-            {
-                Ok(file) => break file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if mount.session.as_ref().unwrap().guard.is_finished() {
-                        return Err(io::Error::other(
-                            "compressed RAM FUSE session exited before mount became ready; macOS requires the kernel backend",
-                        ));
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "compressed RAM FUSE mount did not become ready",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mount._directory.path().join("ram"))?;
         Ok((mount, file))
     }
 }

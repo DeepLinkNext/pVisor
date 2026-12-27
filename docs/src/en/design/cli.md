@@ -1,6 +1,6 @@
 # pVisor command model
 
-On Unix, `pvisor run` creates a container-profile Session with its own VM and `pvisor spawn` creates a task-profile Session. Omitting the subcommand selects `spawn`. `status`, `kill`, `inspect`, `fork`, `apply` and `drop` operate on Sessions directly; `replay` creates a Session from a trajectory. See [Execution model](execution-model.md) for Session, Run and Execution. Internal records still use Run and configuration still uses `RunConfig`. Configuration files must be passed explicitly; they are not implicit project policies.
+On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM and `pvisor spawn` creates a task-profile Session. `status`, `kill --session`, `inspect --files`, `fork`, `apply` and `drop` operate on Sessions directly; `replay` creates a Session from a trajectory. Docker resource lookup never falls back to a task. See [Execution model](execution-model.md) for Session, Run and Execution. Internal records still use Run and configuration still uses `RunConfig`. Configuration files must be passed explicitly; they are not implicit project policies.
 
 ## Start with spawn
 
@@ -33,14 +33,14 @@ A completed Session remains a record. Staged effects require explicit acceptance
 ```bash
 pvisor review last
 # Compatibility entry: pvisor status --review last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 pvisor apply last --path src
 pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
 pvisor apply last --all
 # 或：pvisor drop last
 ```
 
-`review` and `status --review` explain the historical Run Bundle's execution evidence and reread staged changes in the selected workspace; `inspect` runs a read-only command in the Session view; `apply` commits selected paths and retains the rest; `drop` discards remaining file changes while preserving the Session and checkpoints. Both require an explicit Session and a confirmed stopped terminal state. Reset creates a new stage generation so old metadata cannot overwrite a new decision.
+`review` and `status --review` explain the historical Run Bundle's execution evidence and reread staged changes in the selected workspace; `inspect --files` runs a command in the read-only Session view; `apply` commits selected paths and retains the rest; `drop` discards remaining file changes while preserving the Session and checkpoints. Both require an explicit Session and a confirmed stopped terminal state. Reset creates a new stage generation so old metadata cannot overwrite a new decision.
 
 ## Checkpoint and fork
 
@@ -60,8 +60,8 @@ Embedded callers can use the cooperative AgentCtl protocol to quiesce participat
 after `--` replaces `run.command`. The CLI resolves the program, executor and
 Gateway routes before applying the safe preset directly to `RunConfig`. Explicit
 CLI settings override preset and file defaults. File rules append unless cleared.
-`--container-image` and `--rootfs` can infer an executor; automation should set
-`--executor` explicitly.
+Only `--executor` or its VM shorthand `--vm` overrides `run.executor` (default
+`host`). Image, rootfs and resource options configure the selected executor.
 
 `--spec` takes a prepared JSON `RunSpec` and bypasses configuration merging.
 It requires `--result-file` and permits only `--stage` and `--executor host` in addition.
@@ -74,8 +74,8 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 
 | Responsibility | Entry |
 |---|---|
-| Session lifecycle and branches | `spawn`, `status`, `kill`, `suspend`, `resume`, `fork` |
-| Inspect, review and accept file changes | `inspect`, `review`, `apply`, `drop` |
+| Session lifecycle and branches | `spawn`, `status`, `kill --session`, `suspend`, `resume`, `fork` |
+| Inspect, review and accept file changes | `inspect --files`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
 | Local sandbox lifecycle | `pvisor daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
@@ -89,7 +89,7 @@ Native execution capture, restoration and storage management use Session command
 ```bash
 pvisor daemon serve --help
 pvisor daemon protocol
-pvisor push --help
+pvisor image publish --help
 pvisor daemon memory-pool --help
 ```
 

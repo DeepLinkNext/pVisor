@@ -374,7 +374,7 @@ async fn start(a: &Args, root: &Path, workspace: &Path, id: usize) -> anyhow::Re
     let upper = protocol_upper(&overlay)?;
     let runtime = PVisor::builder()
         .network(network_profile())
-        .executors(vec![Arc::new(executor)])
+        .executor(Arc::new(executor))
         .storage(storage)
         .overlay(overlay)
         .build();

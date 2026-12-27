@@ -425,9 +425,6 @@ mod tests {
             fn descriptor(&self) -> pvisor_core::ExecutorPlan {
                 pvisor::ProcessExecutor::default().descriptor()
             }
-            fn supports(&self, invocation: &pvisor_core::RunInvocation) -> bool {
-                pvisor::ProcessExecutor::default().supports(invocation)
-            }
             async fn execute(&self, session: &pvisor::ExecutionContext) -> pvisor::ExecutorOutput {
                 pvisor::ProcessExecutor::default().execute(session).await
             }
@@ -437,7 +434,7 @@ mod tests {
         rt.block_on(async {
             let visor = pvisor::PVisor::builder()
                 .instance_control(false)
-                .executors(vec![Arc::new(SlowRelease)])
+                .executor(Arc::new(SlowRelease))
                 .build();
             let mut spec = pvisor_core::RunSpec::process("slow-release", "sh", "/bin/sh");
             let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;

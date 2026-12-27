@@ -4,7 +4,7 @@ use pvisor::{
     ExecutionContext, ExecutorOutput, PVisor, ProcessExecutor, RunExecutor, VmExecutionInputs,
     VmStageStdio,
 };
-use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, RunInvocation, RunSpec, RunState};
+use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, RunSpec, RunState};
 use std::{path::Path, sync::Arc};
 
 struct ExternalExecutor {
@@ -19,9 +19,6 @@ impl RunExecutor for ExternalExecutor {
         plan.isolation = IsolationKind::VirtualMachine;
         plan.supports_checkpoint = false;
         plan
-    }
-    fn supports(&self, _: &RunInvocation) -> bool {
-        true
     }
     fn supports_vm_network_attachment(&self) -> bool {
         self.attachments
@@ -145,7 +142,7 @@ async fn external_executor_installs_workspace_service_and_owns_network_teardown(
                 ..Default::default()
             },
         ))
-        .executors(vec![Arc::new(ExternalExecutor { attachments: true })])
+        .executor(Arc::new(ExternalExecutor { attachments: true }))
         .build();
     let mut spec = RunSpec::process("external-handoff", "test", "external-workload");
     VmExecutionInputs {
@@ -178,7 +175,7 @@ async fn attachments_are_absent_without_executor_opt_in() {
             pvisor::OverlayNetMode::Off,
             Default::default(),
         ))
-        .executors(vec![Arc::new(ExternalExecutor { attachments: false })])
+        .executor(Arc::new(ExternalExecutor { attachments: false }))
         .build();
     let result = runtime
         .run(RunSpec::process("no-handoff", "test", "external-workload"))

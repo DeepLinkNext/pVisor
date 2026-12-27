@@ -48,6 +48,7 @@ mod store;
 pub use blocks::RamBlocks;
 pub(crate) use blocks::{PinnedRamBlocks, RamDelta};
 pub use lazy::{RawRamIndex, SnapshotRamMount, SnapshotRamReader};
+#[cfg(target_os = "linux")]
 pub(crate) use lazy::{serve_ram, watch_mount};
 #[cfg(target_os = "linux")]
 pub(crate) use restore_cache::RestoreCacheWindow;

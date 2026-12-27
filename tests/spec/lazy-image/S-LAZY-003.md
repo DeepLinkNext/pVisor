@@ -20,7 +20,12 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-003 --timeout 60 <<'CASE'
 > pvisor image build -t lazy:local context
 > pvisor image inspect lazy:local > before.json
 > export PVISOR_CACHE_BACKEND=filesystem PVISOR_CACHE_LOCATION="$CASE_ROOT/ambient-target"
+> expect_refused pvisor push lazy:local
+> expect_refused pvisor image push lazy:local
+> assert_absent "$CASE_ROOT/ambient-target"
+> pvisor image publish lazy:local --to "file://$CASE_ROOT/releases" > native.json
 > pvisor push lazy:local --to "file://$CASE_ROOT/releases" > published.json
+> cmp native.json published.json
 > assert_absent "$CASE_ROOT/ambient-target"
 > pvisor image push lazy:local --to "file://$CASE_ROOT/releases" > repeated.json
 > pvisor image inspect lazy:local > after.json

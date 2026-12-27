@@ -69,6 +69,10 @@ impl VmConfiguration for VmBuilder {
     fn console_pipe(&mut self, name: String, path: PathBuf) -> io::Result<()> {
         self.inner.console_pipe(name, path)
     }
+    fn workload_signal_port(&mut self, stream: impl Into<WorkloadSignalStream>) -> io::Result<()> {
+        drop(stream.into().inner);
+        Err(unsupported("workload_signal_port"))
+    }
     fn filesystem(&mut self, tag: &str, path: &Path, shm_size: usize) -> io::Result<()> {
         self.inner.filesystem(tag, path, shm_size, false)
     }

@@ -5,7 +5,7 @@
 
 **语义**：审查结果列出一个文件；只读视图能读到 `staged`，写入被拒绝，原 workspace 不变。
 
-**理由**：运行后通过 `status --review` 查看变更，再用 `inspect` 读取暂存视图，并确认 inspect 无法写入。
+**理由**：运行后通过 `status --review` 查看变更，再用 `inspect --files` 读取暂存视图，并确认 inspect 无法写入。
 
 **违反示例**：inspect 可以写暂存视图，或原工作区出现 note.txt。
 
@@ -17,8 +17,8 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-049 --timeout 180 <<'CASE'
 > case_run success <<'CASE_COMMAND'
 > pvisor --stage "$CASE_ROOT/review-stage" -- /bin/sh -c 'printf staged > note.txt'
 > pvisor status --review --json "$CASE_ROOT/review-stage" > status.json
-> pvisor inspect "$CASE_ROOT/review-stage" -- /bin/cat note.txt
-> if pvisor inspect "$CASE_ROOT/review-stage" -- /bin/sh -c 'printf changed > note.txt'; then
+> pvisor inspect --files "$CASE_ROOT/review-stage" -- /bin/cat note.txt
+> if pvisor inspect --files "$CASE_ROOT/review-stage" -- /bin/sh -c 'printf changed > note.txt'; then
 >   exit 1
 > fi
 > CASE_COMMAND

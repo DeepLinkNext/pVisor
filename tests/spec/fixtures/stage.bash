@@ -25,7 +25,7 @@ require_linux() { [ "$(uname -s)" = Linux ] || skip 'Linux required'; }
 require_stage() {
   require_python3
   case "$(uname -s)" in
-    Darwin) [ -e /Library/Filesystems/macfuse.fs ] || skip 'macFUSE unavailable' ;;
+    Darwin) skip 'Host staging requires Linux FUSE' ;;
     Linux) [ -e /dev/fuse ] && unshare -Ur -m true || skip 'FUSE/user namespaces unavailable' ;;
     *) skip 'stage unsupported on this OS' ;;
   esac

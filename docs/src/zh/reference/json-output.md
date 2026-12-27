@@ -11,7 +11,7 @@
 | `status --json` | 状态与可选文件系统/网络摘要 | 查看存活与暂存概况；不是完整控制证据 |
 | `status --review --json` | 完整、带 schema 版本的 Run Bundle | 结束后的审查与机器消费 |
 | `review --json` | schema-6 Bundle 加 `review_context` | 同一审查入口；`--checkpoint ID` 选择保存的工作区 |
-| `kill --json` | schema 1，operation 为 `kill` | 区分终止请求与已经停止的 Session |
+| `kill --session --json` | schema 1，operation 为 `kill` | 区分终止请求与已经停止的 Session |
 | `checkpoint create/list/show/delete/gc --json` | schema 1，operation 为 `checkpoint.*` | Session 内的 workspace 与 execution checkpoint 管理 |
 
 `--review --json` 与 `--diff` 互斥。机器处理时不要解析人读审查文本。
@@ -91,6 +91,6 @@ checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`sessio
 | `checkpoint.delete` | `checkpoint_id`、`deleted = true` |
 | `checkpoint.gc` | `scope`、`root`、`removed_transactions`、`execution_removed_transactions`, `published_checkpoints_deleted = 0` |
 
-`kill --json` 对已经停止的 Session 返回 `already_stopped = true` 与已记录的 state；其他情况下返回 `state = "stopping"`、`termination_requested = true`，只确认终止请求，不表示已经退出。轮询 status 获取后续状态。
+`kill --session --json` 对已经停止的 Session 返回 `already_stopped = true` 与已记录的 state；其他情况下返回 `state = "stopping"`、`termination_requested = true`，只确认终止请求，不表示已经退出。轮询 status 获取后续状态。
 
 replay 等伴随命令拥有各自的输出格式。使用 [`apply --json`](cli.md#apply-results) 读取 apply 结果和恢复证据。普通 `run`、`resume`、`fork`、`drop` 不输出 JSON 成功响应。请读取 status 或 Bundle 并保留退出码。`suspend --json` 仅在检查点发布并确认原生退出后成功，返回 `schema_version = 1`、`operation = "suspend"`、`session_id`、`state = "suspended"`、`request_id`、`checkpoint_id`、`kind = "execution"` 和 `checkpoint`。不支持的 profile 向 stderr 报错，不会生成 checkpoint 成功对象。`pvisor --help` 列出当前安装中可用的命令。

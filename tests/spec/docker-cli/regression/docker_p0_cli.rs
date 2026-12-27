@@ -61,6 +61,16 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
     }
     for args in [
         vec!["ps", "--filter", "unknown=x"],
+        vec!["container", "kill", "--session", "last"],
+        vec!["container", "exec", "--session", "last", "true"],
+        vec!["container", "inspect", "--files", "last"],
+        vec!["image", "inspect", "--files", "last"],
+        vec!["inspect", "--checkpoint", "checkpoint", "last"],
+        vec!["inspect", "--files", "--type", "container", "last"],
+        vec!["kill", "--session", "-s", "HUP", "last"],
+        vec!["push", "unused:tag"],
+        vec!["image", "push", "unused:tag"],
+        vec!["image", "publish", "unused:tag"],
         vec!["images", "--filter", "unknown=x"],
         vec!["ps", "--format", "{{printf .}}"],
         vec!["image", "inspect", "--format", "{{", "missing"],
@@ -84,6 +94,21 @@ fn inspect_labels_filters_formats_and_grouped_commands_use_effective_records() {
     let home = directory.path().join("store");
     let instance = store.create(request).unwrap();
     let output = success(&home, &["container", "inspect", "fixture"]);
+    for args in [
+        &["container", "inspect", "--", "fixture"][..],
+        &["inspect", "--type", "container", "--", "fixture"],
+        &["inspect", "--", "fixture"],
+    ] {
+        assert_eq!(success(&home, args).stdout, output.stdout, "{args:?}");
+    }
+    assert_eq!(
+        success(
+            &home,
+            &["container", "inspect", "-f", "{{.Id}}", "--", "fixture"]
+        )
+        .stdout,
+        format!("{}\n", instance.id).as_bytes()
+    );
     let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(metadata[0]["Id"], instance.id);
     assert_eq!(metadata[0]["Config"]["Labels"]["inherited"], "base");

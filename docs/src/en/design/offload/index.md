@@ -198,7 +198,7 @@ Residency fields sample file-backed mappings through mincore; backed_bytes measu
 
 Consider offload for same-node VM retention across waiting periods. Pause is simpler when only a brief CPU stop is needed. Current files do not support shutdown restore, migration or final-exit state archiving.
 
-Validate ordinary backing control/restore before evaluating compression. Compression requires Linux FUSE or macFUSE kernel backend. Keep backing/aliases in host-private storage outside guest views and on one filesystem; retain the referenced sidecar. Wait for operation success before using a published path.
+Validate ordinary backing control/restore before evaluating compression. Live file-backed RAM compression requires Linux FUSE. Keep backing/aliases in host-private storage outside guest views and on one filesystem; retain the referenced sidecar. Wait for operation success before using a published path.
 
 Measure delta and compaction rounds separately: pause time, CPU, disk peak and restore latency. Compaction retains old chain while building a new base; pins retain further history. Large RAM, incompressible content and frequent rewrites especially need measurement. A small sample is insufficient for capacity planning.
 

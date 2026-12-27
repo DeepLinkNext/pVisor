@@ -117,7 +117,7 @@ Execution and assertions: [Scrut S-STAGE-014](https://github.com/DeepLinkNext/pV
 
 ## Preparation and execution
 
-Use chapter 2 to learn stage, review, apply and drop, then run these independent checks for net effects, conflicts and links. macOS requires macFUSE; Linux requires /dev/fuse and user/mount namespaces. A missing prerequisite makes the original check exit 77; the product fixture reports SKIP and fails the gate. S-STAGE-013 retains its known macOS XFAIL, with an actual success failing as XPASS. Checks and preparation still require human review.
+Use chapter 2 to learn stage, review, apply and drop, then run these independent checks for net effects, conflicts and links. Host staging requires Linux, /dev/fuse and user/mount namespaces. A missing prerequisite makes the original check exit 77; the product fixture reports SKIP and fails the gate. The historical macOS XFAIL in S-STAGE-013 does not indicate current platform support. Checks and preparation still require human review.
 
 ```bash
 mise run cases -- --suite stage

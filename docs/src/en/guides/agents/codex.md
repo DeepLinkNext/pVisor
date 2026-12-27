@@ -1,5 +1,5 @@
 ---
-description: "Run Codex CLI under pVisor: the --safe network allowlist, separate HOME and CODEX_HOME stages, and reviewing staged file changes."
+description: "Run Codex CLI under pVisor: the --safe network allowlist, private HOME, and reviewing staged file changes."
 ---
 
 # Codex CLI
@@ -69,11 +69,13 @@ Run Codex in your project, inspect its staged changes, and accept selected files
 
 ## What `--safe` does for Codex
 
-The network preset matches the `codex` executable and allows only port 443 on `api.openai.com`, `chatgpt.com` and `ab.chatgpt.com`. HOME and `CODEX_HOME` use separate private stages; state changes are discarded when the Run ends and never enter the workspace Run Bundle. Workspace staging and sensitive-path rules follow the [common Agent settings](index.md).
+The network preset matches the `codex` executable and allows only port 443 on `api.openai.com`, `chatgpt.com` and `ab.chatgpt.com`. On Linux Host, the default `$HOME/.codex` stays in the private HOME view. Changes there are discarded at exit and do not enter the workspace Run Bundle. Workspace staging and sensitive-path rules follow the [common Agent settings](index.md).
+
+Fresh CLI launches do not copy `CODEX_HOME` by default. To use a custom path under the private HOME, set it in the host shell and pass `--pass-env CODEX_HOME`. Passing a path outside the private roots does not grant access or create another stage.
 
 ## Without `--safe`
 
-When you run Codex directly (without `--safe`), pVisor keeps host environment inheritance to preserve account and routing configuration. Codex state and project writes reach the host directly and cannot be undone with `drop`. Use `--safe` or `--stage PATH` when you need reviewable changes.
+Without `--safe`, a fresh Host `spawn` still projects only the baseline and named variables. Pass any required credentials explicitly. Codex state and project writes reach the host directly by default and cannot be undone with `drop`. Use `--safe` or `--stage PATH` when you need reviewable changes.
 
 ## Credentials
 

@@ -91,14 +91,14 @@ try:
                 assert time.monotonic()<deadline, (r.returncode,r.stdout,r.stderr)
                 time.sleep(.02)
             assert cli('exec','--session',peer_stage,'true').returncode==0
-            assert cli('kill',stage,'--json').returncode==0
+            assert cli('kill','--session',stage,'--json').returncode==0
             run.communicate(timeout=60)
             dropped=cli('drop',stage)
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
             peer_status=json.loads(cli('status',peer_stage,'--lifecycle','--json').stdout)
             assert peer_status['state']=='running', peer_status
         finally:
-            cli('kill',peer_stage,'--json')
+            cli('kill','--session',peer_stage,'--json')
             peer.communicate(timeout=60)
             dropped=cli('drop',peer_stage)
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
@@ -142,7 +142,7 @@ try:
         assert state()['state']=='running'
 finally:
     # Owner allows 2s cancellation plus 45s receipt finalization; wait for it.
-    killed=cli('kill',stage,'--json')
+    killed=cli('kill','--session',stage,'--json')
     out,err=run.communicate(timeout=60)
 assert cli('exec','--session',stage,'true').returncode!=0, 'stopped Session was implicitly restarted'
 review=cli('review',stage,'--json')
@@ -185,4 +185,66 @@ fn session_exec_pty_handles_input_resize_exit_and_terminal_restore() {
 #[test]
 fn another_live_sandbox_cannot_pin_this_sessions_fuse_teardown() {
     run("overlap");
+}
+
+#[test]
+fn named_host_container_shares_one_execution_across_cli_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new("python3")
+        .args(["-c", r#"
+import json, os, pathlib, subprocess, sys, time
+binary, root = sys.argv[1], pathlib.Path(sys.argv[2])
+work = root/'work'
+work.mkdir()
+env = dict(PATH=os.environ['PATH'], HOME=str(root), PVISOR_RUN_HOME=str(root/'runs'),
+           PVISOR_DOCKER_HOME=str(root/'docker'))
+def cli(*args, ok=True):
+    p = subprocess.run([binary,*args],cwd=work,env=env,capture_output=True,text=True,timeout=10)
+    assert (p.returncode == 0) == ok, (args,p.stdout,p.stderr)
+    return p.stdout.strip() if ok else p.stderr
+owner = subprocess.Popen([binary,'run','--name','coding','--network','none','@host',
+    'sh','-c','trap "echo signalled > result" USR1; trap "exit 7" TERM; echo started; while :; do sleep .1; done'],
+    cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    deadline = time.monotonic()+15
+    while not (short := cli('ps','-q','--filter','name=coding')):
+        assert owner.poll() is None, owner.communicate()
+        assert time.monotonic()<deadline, 'missing running container'
+        time.sleep(.05)
+    row = json.loads(cli('container','inspect',short))[0]
+    assert row['Id'].startswith(short) and row['Name']=='/coding'
+    assert row['Config']['Image']=='@host' and row['Pvisor']['Executor']=='host'
+    assert row['Id']==json.loads(cli('status','last','--lifecycle','--json'))['run']['run_id']
+    assert 'already in use' in cli('run','--name','coding','--network','none','@host','true',ok=False)
+    while cli('logs','coding')!='started':
+        assert time.monotonic()<deadline, 'missing live stdout'
+        time.sleep(.05)
+    assert cli('kill','-s','USR1','coding')=='coding'
+    assert cli('container','exec','coding','sh','-c','while ! test -s result; do sleep .05; done; cat result')=='signalled'
+    assert not (work/'result').exists()
+    assert cli('container','stop','-t','3',short)==short
+    assert cli('wait','coding')=='7'
+    assert owner.wait(timeout=10)==7
+    assert not cli('ps','-q')
+    assert cli('ps','-a','--filter','exited=7','--format','{{.Names}} {{.Image}}')=='coding @host'
+    assert cli('inspect','--format','{{.State.ExitCode}}','coding')=='7'
+    assert cli('logs','coding')=='started'
+    assert '+signalled' in cli('review','coding','--diff')
+    assert 'unaccepted' in cli('rm','-f','coding',ok=False)
+    cli('drop','coding')
+    cli('rm','coding')
+    assert not cli('ps','-aq')
+finally:
+    if owner.poll() is None:
+        owner.terminate()
+        try: owner.wait(timeout=5)
+        except subprocess.TimeoutExpired: owner.kill(); owner.wait()
+"#, env!("CARGO_BIN_EXE_pvisor")])
+        .arg(root.path())
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

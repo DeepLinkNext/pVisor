@@ -265,6 +265,14 @@ Only the existing exit report carries the result.
 
 ## Optional control adapter
 
+`GuestConfig.workload_signals` selects only the `pvisor-workload-signal`
+virtio-console port. It requires an attached main process in its own session
+and excludes `control` and `serial_control`. PID 1 opens and masks the port
+before launching helpers. Unlike a command adapter it does not claim stdin.
+Each bounded `Request::Stop` targets the main process group through the PID-1
+registry with its original generation. `Reply::Ready` confirms signal delivery,
+not process exit or writeback. Other requests receive `Reply::Failure`.
+
 The Windows container profile uses two host-only virtio-console ports rather
 than vsock. `SerialRequest`/`SerialReply` wrap the ordinary supervisor protocol in
 monotonically increasing, nonzero request IDs. Responses may interleave; each

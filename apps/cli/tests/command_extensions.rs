@@ -301,9 +301,10 @@ fn automatic_pool_selection_reaches_daemon_for_sessions_and_containers_and_propa
     for args in [
         vec!["run", "--memory-pool", "auto", "unused-image"],
         vec!["run", "-M", "unused-image"],
-        vec!["spawn", "-M", "--rootfs", "/", "--", "/bin/true"],
+        vec!["spawn", "--vm", "-M", "--rootfs", "/", "--", "/bin/true"],
         vec![
             "spawn",
+            "--vm",
             "--vm-memory-pool",
             "auto",
             "--rootfs",
@@ -375,7 +376,7 @@ fn session_pool_startup_remains_cancellable_while_the_resolver_waits() {
     let listener = pool_endpoint(&state);
     let mut child = Command::new(binary)
         .env("PVISOR_DAEMON_HOME", &state)
-        .args(["spawn", "-M", "--rootfs", "/", "--", "/bin/true"])
+        .args(["spawn", "--vm", "-M", "--rootfs", "/", "--", "/bin/true"])
         .env("PVISOR_RUN_HOME", temporary.path().join("sessions"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -472,7 +473,8 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
         .unwrap()
         .1
         .lines()
-        .take_while(|line| !line.is_empty())
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+        .filter(|line| line.trim_start().starts_with('-'))
         .filter_map(|line| line.split_whitespace().find(|s| s.starts_with("--")))
         .collect();
     assert!(options.contains(&"--workdir") && options.contains(&"--help"));
@@ -498,7 +500,7 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
     assert!(group.lines().all(|line| line.len() < 80), "{group}");
     assert!(!group.contains("\n\n\n"), "{group}");
     assert!(group.contains("pinned lazy image") && !group.contains("--feature"));
-    assert!(group.contains("pvisor image push alpine:3.20 --to file:///tmp/pv"));
+    assert!(group.contains("pvisor image publish alpine:3.20 --to file:///tmp/p"));
     assert!(group.contains("pvisor image pull alpine:lazy --from \"$SOURCE\""));
     for prefix in [vec![], vec!["image"]] {
         let pull = help(&[prefix.as_slice(), &["pull", "--help"]].concat());
@@ -513,6 +515,11 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
     assert!(inspect.contains("{{.Pvisor.Source}}"));
     assert!(inspect.contains("--images-dir") && !inspect.contains("--files"));
     assert!(help(&["inspect", "--help"]).contains("--files"));
+    assert!(!help(&["container", "inspect", "--help"]).contains("--files"));
+    assert!(!help(&["container", "kill", "--help"]).contains("--session"));
+    assert!(!help(&["container", "exec", "--help"]).contains("--session"));
+    assert!(help(&["kill", "--help"]).contains("--session"));
+    assert!(help(&["image", "publish", "--help"]).contains("<IMAGE> --to <URI>"));
 }
 
 #[test]
@@ -554,7 +561,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging pull push rm stats verify",
+            "build df help inspect ls prune prune-staging publish pull push rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
         ("volume", "create help inspect ls rm"),

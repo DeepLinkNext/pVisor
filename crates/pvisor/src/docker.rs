@@ -30,6 +30,8 @@ pub use crate::image::oci::RegistryCredentials;
 pub mod build;
 /// Validated, image-based Compose projects and project-scoped lifecycle.
 pub mod compose;
+mod containers;
+pub use containers::{Container, ContainerAdmission, StagedContainer, StagedStatus};
 mod copy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod early_image;
@@ -41,6 +43,7 @@ mod images_gc;
 mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
+mod logs;
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -585,6 +588,7 @@ impl Output {
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    run_home: Option<PathBuf>,
     images: crate::image::store::LocalStore,
     registry_credentials: Option<crate::image::oci::RegistryCredentials>,
 }
@@ -638,20 +642,27 @@ enum StopIntent<'a> {
 }
 
 impl Store {
+    fn default_root() -> anyhow::Result<PathBuf> {
+        if let Some(path) = crate::env::os(crate::env::cache::DOCKER_HOME_ENV) {
+            return Ok(path.into());
+        }
+        Ok(dirs::data_local_dir()
+            .context("no user data directory")?
+            .join("pvisor/docker"))
+    }
+
     /// Open user-private container state and the common local image store.
+    /// Container selection includes explicit foreground admissions in the Run home.
     /// `PVISOR_DOCKER_HOME` selects container state; images use `PVISOR_IMAGE_STORE`,
     /// then that explicit Docker home's `images`, then the user data directory.
     /// Both roots must be owned private directories.
     pub fn discover() -> anyhow::Result<Self> {
-        let root = crate::env::os(crate::env::cache::DOCKER_HOME_ENV)
-            .map(PathBuf::from)
-            .unwrap_or(
-                dirs::data_local_dir()
-                    .context("no user data directory")?
-                    .join("pvisor/docker"),
-            );
+        let root = Self::default_root()?;
         private_directory(&root)?;
-        Self::open_with_images(root, crate::image::store::LocalStore::discover(None)?)
+        let mut store =
+            Self::open_with_images(root, crate::image::store::LocalStore::discover(None)?)?;
+        store.run_home = Some(crate::default_run_home());
+        Ok(store)
     }
     /// Open isolated storage for this UID, including images beneath `root/images`.
     /// Environment image defaults do not affect this explicit root. Symlink roots
@@ -673,6 +684,7 @@ impl Store {
         }
         let store = Self {
             root,
+            run_home: None,
             images,
             registry_credentials: None,
         };
@@ -1050,7 +1062,8 @@ impl Store {
         self.save_catalog(&images)?;
         Ok(removed)
     }
-    /// List containers, reconciling vanished owners without signaling saved PIDs.
+    /// List image-backed containers only, reconciling vanished owners without
+    /// signaling saved PIDs. Use [`Self::containers`] for both profiles.
     pub fn instances(&self, all: bool) -> anyhow::Result<Vec<Instance>> {
         let _guard = self.lock()?;
         Ok(self
@@ -1059,46 +1072,33 @@ impl Store {
             .filter(|i| all || matches!(i.state.as_str(), "running" | "restarting"))
             .collect())
     }
-    /// Resolve an exact name, full ID, or unambiguous ID prefix.
+    /// Resolve an image-backed container by exact name, full ID or unique prefix.
+    /// Use [`Self::resolve_container`] for commands shared by both profiles.
     pub fn resolve(&self, selector: &str) -> anyhow::Result<Instance> {
-        self.find(selector)?
-            .with_context(|| format!("No such container: {selector}"))
+        self.resolve_container(selector)?.into_image()
     }
 
     /// Resolve a start or removal selector. A present full ID is read directly; names and
     /// prefixes still use the catalog's exact-name/prefix semantics.
     fn resolve_for_mutation(&self, selector: &str) -> anyhow::Result<Instance> {
+        self.mutation_target(selector)?.into_image()
+    }
+
+    fn mutation_target(&self, selector: &str) -> anyhow::Result<Container> {
         if valid_container_id(selector)
             && let Some(instance) = self.observe_instance_by_id(selector)?
         {
-            return Ok(instance);
+            return Ok(Container::Image(Box::new(instance)));
         }
-        self.resolve(selector)
+        self.resolve_container(selector)
     }
-    /// Find a Session/container without treating a missing selector as an error.
+    /// Find an image-backed container. Staged host targets are capability errors.
     /// Exact names/IDs precede prefixes. Ambiguity, corrupt records and unsupported
     /// schemas remain errors; callers must not fall back to another backend then.
     pub fn find(&self, selector: &str) -> anyhow::Result<Option<Instance>> {
-        Ok(Self::find_in(&self.all()?, selector)?.cloned())
-    }
-
-    fn find_in<'a>(
-        instances: &'a [Instance],
-        selector: &str,
-    ) -> anyhow::Result<Option<&'a Instance>> {
-        if let Some(exact) = instances
-            .iter()
-            .find(|i| i.id == selector)
-            .or_else(|| instances.iter().find(|i| i.name == selector))
-        {
-            return Ok(Some(exact));
-        }
-        let mut found = instances
-            .iter()
-            .filter(|i| !selector.is_empty() && i.id.starts_with(selector));
-        let first = found.next();
-        ensure!(found.next().is_none(), "ambiguous container: {selector}");
-        Ok(first)
+        self.find_container(selector)?
+            .map(Container::into_image)
+            .transpose()
     }
     /// Create a stopped instance. A missing image is pulled before publication.
     pub fn create(&self, config: Create) -> anyhow::Result<Instance> {
@@ -1336,6 +1336,7 @@ impl Store {
             .name
             .clone()
             .unwrap_or_else(|| format!("pvisor_{}", &id[..12]));
+        let _names = self.check_staged_names(&[&name], StartupDeadline::default())?;
         ensure!(
             !self.all()?.iter().any(|i| i.name == name),
             "container name already in use: {name}"
@@ -1497,7 +1498,7 @@ impl Store {
                     !self.directory(&instance.id).join("fork.json").is_file(),
                     "a stopped live-fork child requires a new fork from its source"
                 );
-                let _stages = staging::lock_previous(self, &instance, false)?;
+                let _stages = staging::lock_previous(self, &instance)?;
                 // Claim admission while the catalog excludes another start or
                 // removal. Observation briefly locks this same file; wait for
                 // those probes rather than making the detached owner race them.
@@ -1684,12 +1685,49 @@ impl Store {
         timeout: Duration,
         requested_signal: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.stop_container(selector, Some(timeout), requested_signal)
+    }
+
+    /// Stop one selected container, using its configured grace period when
+    /// omitted (ten seconds for staged workloads). Unsupported signal channels
+    /// fail without falling back to Session cancellation.
+    pub fn stop_container(
+        &self,
+        selector: &str,
+        timeout: Option<Duration>,
+        requested_signal: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let instance = match self.resolve_container(selector)? {
+            Container::Image(instance) => instance,
+            Container::Staged(staged) => {
+                return staged
+                    .stop(
+                        timeout.unwrap_or_else(|| {
+                            Duration::from_millis(lifecycle::default_stop_timeout())
+                        }),
+                        requested_signal,
+                    )
+                    .map(|_| ());
+            }
+        };
         self.stop_selected(
-            || self.resolve(selector).map(Some),
-            timeout,
+            || self.selected_generation(&instance),
+            timeout.unwrap_or(Duration::from_millis(instance.config.stop_timeout_ms)),
             StopIntent::Stop(requested_signal),
         )
         .map(|_| ())
+    }
+
+    fn selected_generation(&self, selected: &Instance) -> anyhow::Result<Option<Instance>> {
+        let current = self.observe_instance_by_id(&selected.id)?;
+        ensure!(
+            current
+                .as_ref()
+                .is_none_or(|i| i.generation == selected.generation
+                    && i.owner_epoch == selected.owner_epoch),
+            "container execution changed before stop"
+        );
+        Ok(current)
     }
 
     fn stop_selected(
@@ -1705,15 +1743,7 @@ impl Store {
         let parsed_signal = requested_signal
             .map(GuestSignal::parse_signal)
             .transpose()?;
-        let deadline = if timeout == Duration::MAX {
-            None
-        } else {
-            Some(
-                Instant::now()
-                    .checked_add(timeout)
-                    .context("stop timeout exceeds monotonic clock range")?,
-            )
-        };
+        let deadline = lifecycle::stop_deadline(timeout)?;
         let (instance, discard) = {
             let _guard = self.lock()?;
             let Some(instance) = select()? else {
@@ -1839,11 +1869,28 @@ impl Store {
     /// suppresses automatic restart; other signals may leave it running.
     /// Signals are routed through the owned guest generation, never a host PID.
     pub fn signal(&self, selector: &str, requested: &str) -> anyhow::Result<()> {
+        self.signal_container(selector, requested).map(|_| ())
+    }
+
+    /// Deliver a signal and return the ID actually selected for acknowledgement.
+    /// A lost reply is not retried. Acknowledgement is not proof of process exit.
+    pub fn signal_container(&self, selector: &str, requested: &str) -> anyhow::Result<String> {
         let number = GuestSignal::parse_signal(requested)?;
-        let instance = self.resolve(selector)?;
+        let instance = match self.resolve_container(selector)? {
+            Container::Image(instance) => instance,
+            Container::Staged(staged) => {
+                staged.signal(number)?;
+                return Ok(staged.id);
+            }
+        };
         ensure!(self.active(&instance)?, "Session is not running");
         if number == 9 {
-            return self.stop(&instance.id, Duration::ZERO, Some(requested));
+            self.stop_selected(
+                || self.selected_generation(&instance),
+                Duration::ZERO,
+                StopIntent::Stop(Some(requested)),
+            )?;
+            return Ok(instance.id);
         }
         ensure!(instance.state == "running", "Session is not running");
         ensure!(
@@ -1853,15 +1900,18 @@ impl Store {
             ),
             "guest did not acknowledge signal"
         );
-        Ok(())
+        Ok(instance.id)
     }
 
     /// Delete a stopped container. Named volumes always survive; `volumes` also
-    /// removes its anonymous volumes. Force termination must be requested first.
+    /// removes its anonymous volumes. Foreground targets release their name
+    /// only after review; the Session evidence and stage directory are retained.
     pub fn remove(&self, selector: &str, volumes: bool) -> anyhow::Result<()> {
         let guard = self.lock()?;
-        let instance = self.resolve_for_mutation(selector)?;
-        self.remove_selected(&instance, volumes, guard)
+        match self.mutation_target(selector)? {
+            Container::Image(instance) => self.remove_selected(&instance, volumes, guard),
+            Container::Staged(staged) => staged.remove(self, volumes, &staged.record()?),
+        }
     }
 
     /// Stop and remove a container admitted through one selector lookup.
@@ -1869,9 +1919,18 @@ impl Store {
     /// A running isolated WAL fork child is terminated directly through its owner.
     /// This discards uncommitted private changes even if later cleanup fails.
     pub fn force_remove(&self, selector: &str, volumes: bool) -> anyhow::Result<()> {
+        let instance = match self.mutation_target(selector)? {
+            Container::Image(instance) => instance,
+            Container::Staged(staged) => {
+                ensure!(!volumes, "staged containers have no anonymous volumes");
+                let selected = staged.stop(Duration::ZERO, Some("KILL"))?;
+                let _guard = self.lock()?;
+                return staged.remove(self, volumes, &selected);
+            }
+        };
         let admitted = self
             .stop_selected(
-                || self.resolve_for_mutation(selector).map(Some),
+                || self.selected_generation(&instance),
                 Duration::ZERO,
                 StopIntent::Remove,
             )?
@@ -1954,7 +2013,7 @@ impl Store {
             !self.active(instance)? && instance.state != "starting",
             "cannot remove a running container"
         );
-        let _stages = staging::lock_previous(self, instance, true)?;
+        let _stages = staging::lock_previous(self, instance)?;
         self.retire_files(instance, volumes, Some(catalog))
     }
     /// Finish an authorized directory deletion by full container ID.
@@ -2247,91 +2306,6 @@ impl Store {
         }
         Ok(reply)
     }
-    /// Open output at the current log ends before starting a container, retaining
-    /// descriptors through automatic removal.
-    pub fn output(&self, instance: &Instance) -> anyhow::Result<Output> {
-        let open = |name| -> anyhow::Result<File> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(self.directory(&instance.id).join(name))?;
-            file.seek(SeekFrom::End(0))?;
-            Ok(file)
-        };
-        Ok(Output {
-            stdout: open("stdout.log")?,
-            stderr: open("stderr.log")?,
-            directory: self.directory(&instance.id),
-            auto_remove: instance.config.auto_remove,
-            store: self.clone(),
-            id: instance.id.clone(),
-        })
-    }
-    /// Stream the current or previous launch's stdout/stderr. The caller owns
-    /// terminal rendering; following ends after owner teardown and a final drain.
-    pub fn logs(
-        &self,
-        selector: &str,
-        follow: bool,
-        stdout: &mut impl Write,
-        stderr: &mut impl Write,
-    ) -> anyhow::Result<i32> {
-        self.logs_until(selector, follow, stdout, stderr, &|| false)
-    }
-
-    /// Stream logs as in [`Self::logs`], checking cancellation before each drain
-    /// and at most every 20 ms while idle. Cancellation returns zero without
-    /// stopping the container or claiming its exit status. Writers can block;
-    /// the callback does not interrupt an in-progress write. Errors may follow
-    /// partial output. Useful for cancelling sibling service log readers.
-    pub fn logs_until(
-        &self,
-        selector: &str,
-        follow: bool,
-        stdout: &mut impl Write,
-        stderr: &mut impl Write,
-        cancelled: &dyn Fn() -> bool,
-    ) -> anyhow::Result<i32> {
-        let instance = self.resolve(selector)?;
-        let directory = self.directory(&instance.id);
-        let mut out = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(directory.join("stdout.log"))?;
-        let mut err = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(directory.join("stderr.log"))?;
-        loop {
-            if cancelled() {
-                return Ok(0);
-            }
-            io::copy(&mut out, stdout)?;
-            io::copy(&mut err, stderr)?;
-            stdout.flush()?;
-            stderr.flush()?;
-            let active = directory.exists() && self.active(&instance)?;
-            if !follow || !active {
-                io::copy(&mut out, stdout)?;
-                io::copy(&mut err, stderr)?;
-                return Ok(self
-                    .resolve(&instance.id)
-                    .ok()
-                    .and_then(|i| i.exit_code)
-                    .unwrap_or(0));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 }
 
 fn lease_file(path: &Path) -> anyhow::Result<File> {
@@ -2459,8 +2433,8 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
     if mode == "--pvisor-internal-cold-run" {
         ensure!(args.len() == 4, "invalid cold run arguments");
         let images = crate::image::store::LocalStore::open(PathBuf::from(&args[3]))?;
-        let store = Store::open_with_images(PathBuf::from(&args[2]), images)?;
-        early_image::worker(&store)?;
+        let mut store = Store::open_with_images(PathBuf::from(&args[2]), images)?;
+        early_image::worker(&mut store)?;
         return Ok(true);
     }
     if !matches!(
@@ -3934,7 +3908,7 @@ mod tests {
             }
             assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
             assert!(store.staged_mount_stage(&instance.id, None).is_err());
-            assert!(staging::lock_previous(&store, &instance, false).is_ok());
+            assert!(staging::lock_previous(&store, &instance).is_ok());
             if partial {
                 fs::write(
                     stage.join("apply-ledger.json"),
@@ -3945,7 +3919,7 @@ mod tests {
                 fs::remove_file(stage.join("apply-ledger.json")).unwrap();
                 fs::create_dir(stage.join("upper")).unwrap();
                 fs::write(stage.join("upper/unknown"), b"retain").unwrap();
-                assert!(staging::lock_previous(&store, &instance, false).is_err());
+                assert!(staging::lock_previous(&store, &instance).is_err());
                 assert!(store.remove(&instance.id, false).is_err());
                 fs::remove_file(stage.join("upper/unknown")).unwrap();
             }
@@ -3970,7 +3944,7 @@ mod tests {
         drop(stages);
         assert_eq!(instance.state, "exited");
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
-        assert!(staging::lock_previous(&store, &instance, false).is_ok());
+        assert!(staging::lock_previous(&store, &instance).is_ok());
         store.remove(&instance.id, false).unwrap();
     }
 
@@ -4010,7 +3984,7 @@ mod tests {
         assert_eq!(instance.exit_code, Some(125));
         assert!(!stage.join("completion.json").exists());
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
-        assert!(staging::lock_previous(&store, &instance, false).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
     }
 
@@ -4059,13 +4033,16 @@ mod tests {
                     .unwrap();
                     assert_eq!(response.status, "blocked", "{:?}", response.blockers);
                 }
-                if !remove_directly {
-                    SessionService::drop(
-                        &ServiceContext::default(),
-                        DropRequest { session: session() },
-                    )
-                    .unwrap();
+                if remove_directly {
+                    assert!(store.remove(&instance.id, false).is_err());
+                    assert!(store.force_remove(&instance.id, false).is_err());
+                    assert_eq!(fs::read(stage.join("upper/change")).unwrap(), b"staged");
                 }
+                SessionService::drop(
+                    &ServiceContext::default(),
+                    DropRequest { session: session() },
+                )
+                .unwrap();
                 store.remove(&instance.id, false).unwrap();
                 if replaced {
                     assert_eq!(
@@ -4158,11 +4135,11 @@ mod tests {
     fn docker_staged_unknown_missing_session_and_active_failed_admission_are_retained() {
         let (_tmp, store, mut instance, _source) = staged_fixture();
         finish_instance(&store, &mut instance, 125, Some("unknown".into())).unwrap();
-        assert!(staging::lock_previous(&store, &instance, false).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
         staging::failed_admission(&store, &instance).unwrap();
         let vm = acquire_lease(&store.directory(&instance.id).join("vm.lock")).unwrap();
-        assert!(staging::lock_previous(&store, &instance, false).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
         drop(vm);
         store.remove(&instance.id, false).unwrap();
@@ -4301,18 +4278,18 @@ mod tests {
         let (record, lease) = record.lock_current().unwrap();
         record.require_stopped().unwrap();
         Store::check_bound_staged_record(&record).unwrap();
-        assert!(staging::lock_previous(&store, &instance, false).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
         drop(lease);
         let bundle = crate::RunBundle::read(&stage).unwrap();
         assert!(!bundle.safety.filesystem_non_bypassable);
-        assert!(staging::lock_previous(&store, &instance, false).is_ok());
+        assert!(staging::lock_previous(&store, &instance).is_ok());
         let session = SessionSelection {
             selector: Some(stage.clone()),
             storage: stage.clone(),
         };
         SessionService::drop(&ServiceContext::default(), DropRequest { session }).unwrap();
-        assert!(staging::lock_previous(&store, &instance, false).is_ok());
+        assert!(staging::lock_previous(&store, &instance).is_ok());
         let mut successor = instance.clone();
         successor.generation = uuid();
         store.save(&successor).unwrap();
@@ -4388,7 +4365,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            staging::lock_previous(&store, &instance, false)
+            staging::lock_previous(&store, &instance)
                 .err()
                 .unwrap()
                 .to_string()
@@ -4419,7 +4396,7 @@ mod tests {
             fs::read(source.path().join("accepted")).unwrap(),
             b"guest edit"
         );
-        assert!(staging::lock_previous(&store, &instance, false).is_ok());
+        assert!(staging::lock_previous(&store, &instance).is_ok());
         assert!(
             !store
                 .directory(&instance.id)
@@ -4446,7 +4423,7 @@ mod tests {
         store.save(&instance).unwrap();
         let stages = staging::prepare(&store, &instance).unwrap();
         drop(stages);
-        assert!(staging::lock_previous(&store, &instance, false).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.start(&instance.id).is_err());
         assert_eq!(
             store.resolve(&instance.id).unwrap().generation,

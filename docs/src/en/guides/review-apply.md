@@ -9,12 +9,12 @@ Start a staged run from the project directory:
 ```bash
 pvisor spawn --safe -- codex
 pvisor status --review last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 ```
 
 Without `--stage`, `--safe` keeps workspace changes in the Session store. To choose a location, pass `--stage PATH`, using a fresh directory outside the project for each Run.
 
-`last` resolves the most recent Session for the current workspace. If you passed `--stage`, address that path instead of `last`. `status --review` shows evidence and changes, and `inspect` runs check commands in a read-only view. See [Sessions and storage](../concepts/sessions.md).
+`last` resolves the most recent Session for the current workspace. If you passed `--stage`, address that path instead of `last`. `status --review` shows evidence and changes, and `inspect --files` runs check commands in a read-only view. See [Sessions and storage](../concepts/sessions.md).
 
 ## Apply in batches
 
@@ -48,7 +48,7 @@ Confirm the Session has stopped, then read the record in this order: outcome and
 
 ```bash
 pvisor status --review --diff ../stage-001
-pvisor inspect ../stage-001 -- git diff -- src
+pvisor inspect --files ../stage-001 -- git diff -- src
 pvisor apply ../stage-001 --path src
 pvisor status --review ../stage-001
 ```

@@ -22,6 +22,12 @@ mount/network implementations reside in their drivers. Embedding callers supply
 Core's injected approval channels. Core does not start processes or open
 control sockets. Policy evaluation does not itself prove enforcement.
 
+Executor records distinguish `process` (Host), `virtual_machine` (including
+OCI images run in a VM) and `container` (forwarded to an external OCI runtime).
+The reserved `wasm` and `remote` executor kinds and `wasm` isolation kind have
+been removed. Records from custom executors using those values fail to decode;
+use the original reader to inspect them. No other execution kind is substituted.
+
 Non-test Rust code denies direct `unwrap`/`expect` through crate-root Clippy
 lints. Test assertions and non-panicking fallbacks remain allowed. This guard
 does not rule out other panic sources or change the existing public interfaces.

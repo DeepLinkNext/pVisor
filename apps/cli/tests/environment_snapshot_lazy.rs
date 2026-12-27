@@ -47,8 +47,11 @@ fn publish(
 }
 
 #[test]
-#[ignore = "requires /dev/fuse or macFUSE; run with nextest --run-ignored only"]
-fn fuse_faults_restore_ram_and_private_mappings_isolate_forks() {
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires /dev/fuse; run with nextest --run-ignored only"
+)]
+fn restored_ram_and_private_mappings_isolate_forks() {
     use pvisor_vm::api::{MachineRestore, MachineSnapshot};
     use std::sync::Arc;
     use vm_memory::{Bytes, GuestAddress};
@@ -60,9 +63,8 @@ fn fuse_faults_restore_ram_and_private_mappings_isolate_forks() {
         let bytes = bytes()[..3 * 65536].to_vec();
         let id = publish(&store, &source, &bytes, compressed);
         let published = store.open_for_restore(&id, &compatibility()).unwrap();
-        // Exercise both public entry points with a legacy state-root hint.
         let legacy_parent = directory.path().join("ram-mounts");
-        let (mount, file) = if compressed {
+        let (mount, file) = if compressed && cfg!(target_os = "linux") {
             published.ram_mount(
                 std::path::Path::new(env!("CARGO_BIN_EXE_pvisor")),
                 &legacy_parent,

@@ -89,7 +89,10 @@ fn command_list(command: &Command) -> String {
 }
 
 fn decorate(command: Command) -> Command {
-    let name = command.get_bin_name().unwrap_or(command.get_name());
+    let name = command
+        .get_bin_name()
+        .unwrap_or(command.get_name())
+        .to_owned();
     if command.get_name() == "help" {
         let parent = name.strip_suffix(" help").unwrap_or("pvisor");
         let example = match parent {
@@ -110,9 +113,9 @@ fn decorate(command: Command) -> Command {
         .filter_map(|arg| arg.get_long().map(str::to_owned))
         .collect();
     names.sort_unstable();
-    let path = name.strip_prefix("pvisor ").unwrap_or(name);
+    let path = name.strip_prefix("pvisor ").unwrap_or(&name);
     let show_feature = matches!(path, "pvisor" | "feature" | "spawn" | "stage");
-    let image_inspect = path == "image inspect";
+    let grouped_inspect = matches!(path, "image inspect" | "container inspect");
     let aliases = command.get_visible_aliases().collect::<Vec<_>>();
     let mut extra = command
         .get_after_help()
@@ -131,25 +134,40 @@ fn decorate(command: Command) -> Command {
             extra.push_str(format!("\n  {name} {args}").trim_end());
         }
     }
-    let command = if matches!(path, "push" | "image push") {
-        let usage = format!("{name} [OPTIONS] <IMAGE> --to <URI>");
-        command.override_usage(usage)
-    } else if image_inspect {
-        command.override_usage("pvisor image inspect [OPTIONS] <IMAGE>...")
-    } else {
-        command
+    let command = match path {
+        "push" | "image push" | "image publish" =>
+            command.override_usage(format!("{name} [OPTIONS] <IMAGE> --to <URI>")),
+        "image inspect" => command.override_usage("pvisor image inspect [OPTIONS] <IMAGE>..."),
+        "container inspect" => command.override_usage("pvisor container inspect [OPTIONS] <CONTAINER>..."),
+        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SESSION] [-- COMMAND...]"),
+        _ => command,
     };
     let command = command
         .mut_args(|arg| {
             if arg.get_long() == Some("feature") && !show_feature {
                 return arg.hide(true);
             }
-            if image_inspect
+            if grouped_inspect
                 && matches!(
                     arg.get_id().as_str(),
-                    "files" | "checkpoint" | "output_dir" | "command" | "kind" | "selectors"
+                    "files"
+                        | "checkpoint"
+                        | "output_dir"
+                        | "after_separator"
+                        | "kind"
+                        | "selectors"
                 )
             {
+                return arg.hide(true);
+            }
+            if matches!(
+                (path, arg.get_id().as_str()),
+                ("container inspect", "images_dir")
+                    | (
+                        "container exec" | "container kill",
+                        "session" | "output_dir"
+                    )
+            ) {
                 return arg.hide(true);
             }
             match arg
@@ -184,9 +202,6 @@ fn examples(path: &str) -> &'static [&'static str] {
         "pull" | "image pull" => return &["alpine:3.20"],
         "images" | "image ls" => return &["", "-q"],
         "image" => return &["ls", "pull alpine:3.20"],
-        "run" | "container run" => {
-            return &["--rm alpine:3.20 echo hello", "-it --rm alpine:3.20 sh"];
-        }
         _ => {}
     }
     match path {
@@ -231,8 +246,10 @@ fn examples(path: &str) -> &'static [&'static str] {
         "image prune" => &["--dry-run", "--until 24h --dry-run"],
         "image prune-staging" => &[""],
         "images" | "image ls" => &["", "-q", "--images-dir ./templates"],
-        "inspect" | "container inspect" => &["web", "--format json web"],
-        "kill" | "container kill" => &["-s TERM web"],
+        "inspect" => &["web", "--format json web", "--files last -- ls"],
+        "container inspect" => &["web", "--format json web"],
+        "kill" => &["-s TERM web", "--session last"],
+        "container kill" => &["-s TERM web"],
         "logs" | "container logs" => &["web", "-f web"],
         "network" => &["ls", "inspect dev"],
         "network create" => &["dev", "--subnet 192.168.50.0/24 dev"],
@@ -245,7 +262,7 @@ fn examples(path: &str) -> &'static [&'static str] {
             "alpine:lazy --from \"$SOURCE\" --refresh",
             "base --images-dir ./templates",
         ],
-        "push" | "image push" => &[
+        "push" | "image push" | "image publish" => &[
             "alpine:3.20 --to file:///tmp/images",
             "myapp:dev --to s3://my-bucket/releases",
             "base --images-dir ./templates --to gs://my-bucket/templates",
@@ -253,11 +270,15 @@ fn examples(path: &str) -> &'static [&'static str] {
         "restart" | "container restart" => &["web", "-t 30 web db"],
         "rm" | "container rm" => &["web", "web db"],
         "rmi" | "image rm" => &["myapp:dev"],
+        #[cfg(target_os = "linux")]
         "run" | "container run" => &[
             "--rm alpine:3.20 echo hello",
             "-it --rm alpine:3.20 sh",
+            "--network none @host echo hello",
             "-it -v ../stage-review:/:stage @root /bin/sh",
         ],
+        #[cfg(not(target_os = "linux"))]
+        "run" | "container run" => &["--rm alpine:3.20 echo hello", "-it --rm alpine:3.20 sh"],
         "start" | "container start" => &["web", "web db"],
         "stop" | "container stop" => &["web", "-t 30 web db"],
         "volume" => &["create app-data", "ls"],
@@ -277,6 +298,12 @@ fn examples(path: &str) -> &'static [&'static str] {
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
         "review" => &["last --diff", "../stage-review --json"],
+        #[cfg(target_os = "macos")]
+        "spawn" => &[
+            "-- echo hello",
+            "--vm --rootfs image=alpine:3.20 --stage ../stage-review -- /bin/sh",
+        ],
+        #[cfg(not(target_os = "macos"))]
         "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
         "stage" => &["--network none --stage ../stage-review -- echo hello"],
         "status" => &["last", "last --lifecycle --json"],

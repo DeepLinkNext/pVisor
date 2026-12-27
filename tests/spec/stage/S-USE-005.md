@@ -1,6 +1,6 @@
 # S-USE-005：查看 Agent 看到的文件
 
-准备让 Agent 修改一份报告，先检查暂存内容与原件的区别。`inspect` 提供只读视图。
+准备让 Agent 修改一份报告，先检查暂存内容与原件的区别。`inspect --files` 提供只读视图。
 
 **语义**：原件保持 original，inspect 读到 proposed，review 列出报告改动。
 
@@ -12,7 +12,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-005 --timeout 180 <<'CASE'
 > printf original > report.txt
 > pvisor spawn --stage "$CASE_ROOT/draft" -- /bin/sh -c 'printf proposed > report.txt'
 > assert_content report.txt original
-> pvisor inspect "$CASE_ROOT/draft" -- /bin/cat report.txt > "$CASE_ROOT/view.txt"
+> pvisor inspect --files "$CASE_ROOT/draft" -- /bin/cat report.txt > "$CASE_ROOT/view.txt"
 > assert_content "$CASE_ROOT/view.txt" proposed
 > pvisor review "$CASE_ROOT/draft" --diff > "$CASE_ROOT/review.txt"
 > journey_contains "$CASE_ROOT/review.txt" report.txt

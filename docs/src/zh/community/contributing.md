@@ -19,7 +19,7 @@ mise run lint             # clippy 与 ruff
 mise run docs-build       # 构建并检查文档站点
 ```
 
-平台准备（FUSE/macFUSE、KVM/HVF、OCI runtime）见[开发环境与工程说明](development.md)，测试分工见[测试与 Scrut](testing.md)。
+平台准备（Linux FUSE、KVM/HVF、OCI runtime）见[开发环境与工程说明](development.md)，测试分工见[测试与 Scrut](testing.md)。
 
 ## 语义规格的规则
 

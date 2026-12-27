@@ -1326,7 +1326,7 @@ async fn start_guest(
     let visor = supervisor_builder()
         .storage(run_dir)
         .network(pvisor::NetworkDriverConfig::default())
-        .executors(vec![Arc::new(executor)])
+        .executor(Arc::new(executor))
         .build();
     run.runtime.max_output_bytes = 64 * 1024;
     pvisor::session_service::SessionService::start(&visor, run)
@@ -2695,9 +2695,6 @@ mod tests {
             plan.isolation = pvisor_core::IsolationKind::VirtualMachine;
             plan
         }
-        fn supports(&self, invocation: &pvisor_core::RunInvocation) -> bool {
-            pvisor::ProcessExecutor::default().supports(invocation)
-        }
         async fn execute(&self, session: &pvisor::ExecutionContext) -> pvisor::ExecutorOutput {
             pvisor::ProcessExecutor::default().execute(session).await
         }
@@ -2726,7 +2723,7 @@ mod tests {
                 pvisor::OverlayNetMode::Off,
                 Default::default(),
             ))
-            .executors(vec![Arc::new(VmLabelledProcess)])
+            .executor(Arc::new(VmLabelledProcess))
             .build();
         let mut run = pvisor_core::RunSpec::process("shared-execution", "test", "/bin/sleep");
         let pvisor_core::RunInvocation::Process(process) = &mut run.invocation;

@@ -1,7 +1,5 @@
 use crate::api::{KernelCacheConfig, KernelCachePolicy};
 use crate::cache::{CacheHandle, EFFECT_LIMIT, Effects};
-#[cfg(target_os = "macos")]
-use fuser::ReplyXTimes;
 use fuser::{
     FUSE_ROOT_ID, FileAttr, FileType, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite,
@@ -182,7 +180,6 @@ pub(crate) struct OverlayFs {
     pub(super) pending_inodes: HashMap<u64, usize>,
     profile: pvisor_overlay_core::profile::Profile,
     read_only: bool,
-    private_root: bool,
     access_policy: FileAccessPolicy,
     observation: Option<crate::api::FsMetrics>,
     kernel_cache: KernelCacheConfig,
@@ -473,11 +470,6 @@ impl OverlayFs {
         Ok(self)
     }
 
-    pub(crate) fn with_private_root(mut self, private_root: bool) -> Self {
-        self.private_root = private_root;
-        self
-    }
-
     pub(crate) fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -673,8 +665,7 @@ impl OverlayFs {
     }
 
     fn open_inode_with_backing(&mut self, ino: u64, flags: i32) -> io::Result<(File, PathBuf)> {
-        // FSKit may send O_RDWR even for a read. A read-only inspection must
-        // never copy lower files into the persistent upper merely by opening.
+        // Opening a read-only view must never cause copy-up.
         let flags = if self.read_only {
             if flags & (libc::O_TRUNC | libc::O_APPEND) != 0 {
                 return Err(io::Error::from_raw_os_error(libc::EROFS));
@@ -766,7 +757,6 @@ impl OverlayFs {
             pending_inodes: HashMap::new(),
             profile: pvisor_overlay_core::profile::Profile::from_env("host-fuse"),
             read_only: false,
-            private_root: false,
             access_policy: FileAccessPolicy::default(),
             observation: None,
             kernel_cache: KernelCacheConfig::default(),
@@ -1045,13 +1035,6 @@ impl OverlayFs {
         let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
         let atime = metadata.accessed().unwrap_or(mtime);
         let ctime = sys::unix_time(metadata.ctime(), metadata.ctime_nsec());
-        #[cfg(target_os = "macos")]
-        let flags = {
-            use std::os::macos::fs::MetadataExt as MacMetadataExt;
-            MacMetadataExt::st_flags(metadata)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let flags = 0;
         FileAttr {
             ino,
             size: metadata.len(),
@@ -1061,23 +1044,13 @@ impl OverlayFs {
             ctime,
             crtime: metadata.created().unwrap_or(ctime),
             kind: file_type(metadata),
-            // FSKit has no request credentials to enforce fuser's owner ACL.
-            // Keep its root private using the OS file permission check instead.
-            perm: if self.private_root && ino == FUSE_ROOT_ID {
-                0o700
-            } else {
-                (metadata.mode() & 0o7777) as u16
-            },
+            perm: (metadata.mode() & 0o7777) as u16,
             nlink: metadata.nlink().min(u32::MAX as u64) as u32,
-            uid: if self.private_root && ino == FUSE_ROOT_ID {
-                unsafe { libc::geteuid() }
-            } else {
-                metadata.uid()
-            },
+            uid: metadata.uid(),
             gid: metadata.gid(),
             rdev: metadata.rdev() as u32,
             blksize: metadata.blksize().min(u32::MAX as u64) as u32,
-            flags,
+            flags: 0,
         }
     }
 
@@ -1445,7 +1418,6 @@ impl OverlayFs {
                 return Err(io::Error::from_raw_os_error(libc::EBADF));
             }
             let path = self.node_path(ino)?;
-            // macFUSE can report a read-induced atime update through SETATTR.
             // Overlay views are mounted noatime, and an atime-only request must
             // not turn every file read into a full lower-to-upper copy-up.
             if !setattr_requires_copy_up(mode, uid, gid, size, atime, mtime, flags) {
@@ -1476,13 +1448,8 @@ impl OverlayFs {
                     nofollow,
                 )?;
             }
-            if let Some(flags) = flags {
-                #[cfg(target_os = "macos")]
-                sys::set_flags(&upper, flags)?;
-                #[cfg(not(target_os = "macos"))]
-                if flags != 0 {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
-                }
+            if flags.is_some_and(|flags| flags != 0) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
             }
             self.attr(ino, &path)
         })();
@@ -2037,9 +2004,6 @@ impl OverlayFs {
         let result = self.node_path(ino).and_then(|path| {
             let backing = self.core.observe_read_resolved(&path)?;
             if backing.is_upper_opacity_hint(name)? {
-                #[cfg(target_os = "macos")]
-                return Err(io::Error::from_raw_os_error(libc::ENOATTR));
-                #[cfg(not(target_os = "macos"))]
                 return Err(io::Error::from_raw_os_error(libc::ENODATA));
             }
             sys::get_xattr(&backing.resolved.path, name)
@@ -2308,35 +2272,6 @@ impl OverlayFs {
                 Err(error) => reply.error(errno(&error)),
             }
         });
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn exchange(
-        &mut self,
-        parent: u64,
-        name: &OsStr,
-        newparent: u64,
-        newname: &OsStr,
-        _options: u64,
-        reply: ReplyEmpty,
-    ) {
-        self.rename(parent, name, newparent, newname, RENAME_EXCHANGE, reply);
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn getxtimes(&mut self, ino: u64, reply: ReplyXTimes) {
-        let profile = self.profile.clone();
-        let _span = profile.span("getxtimes");
-        let result = self
-            .node_path(ino)
-            .and_then(|path| self.core.metadata(&path));
-        match result {
-            Ok(metadata) => {
-                let created = metadata.created().unwrap_or(UNIX_EPOCH);
-                reply.xtimes(created, created);
-            }
-            Err(error) => reply.error(errno(&error)),
-        }
     }
 }
 
@@ -4026,17 +3961,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fskit_private_root_uses_mount_owner_without_changing_the_lower() {
+    fn root_reports_lower_permissions_without_changing_them() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let lower = dir.path().join("lower");
         fs::create_dir(&lower).unwrap();
         fs::set_permissions(&lower, fs::Permissions::from_mode(0o755)).unwrap();
-        let overlay = OverlayFs::new(vec![lower.clone()], dir.path().join("upper"), None)
-            .unwrap()
-            .with_private_root(true);
+        let overlay = OverlayFs::new(vec![lower.clone()], dir.path().join("upper"), None).unwrap();
         let attr = overlay.attr(FUSE_ROOT_ID, Path::new("")).unwrap();
-        assert_eq!(attr.perm, 0o700);
+        assert_eq!(attr.perm, 0o755);
         assert_eq!(attr.uid, unsafe { libc::geteuid() });
         assert_eq!(fs::metadata(lower).unwrap().mode() & 0o777, 0o755);
     }
@@ -4091,7 +4024,7 @@ mod tests {
     }
 
     #[test]
-    fn readonly_inspection_accepts_fskit_open_without_staging_or_writing() {
+    fn readonly_inspection_downgrades_read_write_open_without_staging_or_writing() {
         let dir = tempfile::tempdir().unwrap();
         let lower = dir.path().join("lower");
         let upper = dir.path().join("upper");

@@ -69,7 +69,7 @@ impl Drop for Running {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
-        let _ = invoke(&self.stage, &["kill"]);
+        let _ = invoke(&self.stage, &["kill", "--session"]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -573,7 +573,11 @@ int main(void) {
     let source_before = counter(&stage).unwrap();
     wait_for(|| counter(&stage).filter(|current| *current > source_before));
     assert_eq!(counter(&child_stage), Some(branch_frozen));
-    assert!(invoke(&child_stage, &["kill"]).status.success());
+    assert!(
+        invoke(&child_stage, &["kill", "--session"])
+            .status
+            .success()
+    );
     assert!(!invoke(&child_stage, &["resume"]).status.success());
     assert!(!workspace.join("counter").exists());
     fs::write(workspace.join("counter"), b"external change").unwrap();

@@ -1,6 +1,6 @@
 # pVisor 命令模型
 
-在 Unix 上，`pvisor run` 创建使用独立 VM 的容器型 Session，`pvisor spawn` 创建任务型 Session。省略子命令时默认进入 `spawn`。`status`、`kill`、`inspect`、`fork`、`apply`、`drop` 直接操作 Session，`replay` 从已有轨迹创建 Session；Session、Run 与 Execution 的关系见[执行模型](../design/execution-model.md)。
+在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session，`pvisor spawn` 创建任务型 Session。`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 直接操作 Session，`replay` 从已有轨迹创建 Session。Docker 资源查找失败不回退到任务。Session、Run 与 Execution 的关系见[执行模型](../design/execution-model.md)。
 内部仍用 Run 记录保存 Session，配置类型仍是 `RunConfig`；配置文件必须显式传入，
 不会被当作隐式项目策略。
 
@@ -38,14 +38,14 @@ Evidence 会分维度记录。
 ```bash
 pvisor review last
 # Compatibility entry: pvisor status --review last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 pvisor apply last --path src
 pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
 pvisor apply last --all
 # 或：pvisor drop last
 ```
 
-`review` 和 `status --review` 解释历史 Run Bundle 的执行证据，并重新读取选定工作区的 staged change；`inspect` 在 Session 视图中执行只读命令；`apply`
+`review` 和 `status --review` 解释历史 Run Bundle 的执行证据，并重新读取选定工作区的 staged change；`inspect --files` 在 Session 只读视图中执行命令；`apply`
 提交选定路径并保留其余内容；`drop` 丢弃剩余文件变更，保留 Session 和 checkpoint。两者要求显式 Session 和已确认的停止终态。重置会
 创建新的 stage generation，避免旧 metadata 覆盖新的决定。
 
@@ -67,7 +67,8 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 `--config` 加载 TOML `RunConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
 `run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `RunConfig`
 应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
-`--container-image` 与 `--rootfs` 可以推断执行器；自动化场景建议显式指定 `--executor`。
+只有 `--executor` 或其 VM 简写 `--vm` 可以覆盖 `run.executor`（默认 `host`）。
+镜像、rootfs 和资源选项只配置已选定的执行器。
 
 `--spec` 接受准备好的 JSON `RunSpec`，不参与配置合并。必须指定 `--result-file`，
 另可指定 `--stage` 和 `--executor host`。
@@ -81,8 +82,8 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 | 职责 | 入口 |
 |---|---|
-| Session 生命周期与分支 | `spawn`、`status`、`kill`、`suspend`、`resume`、`fork` |
-| 查看、审查与接受文件变化 | `inspect`、`review`、`apply`、`drop` |
+| Session 生命周期与分支 | `spawn`、`status`、`kill --session`、`suspend`、`resume`、`fork` |
+| 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
 | 本机 sandbox 生命周期 | `pvisor daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
@@ -96,7 +97,7 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 ```bash
 pvisor daemon serve --help
 pvisor daemon protocol
-pvisor push --help
+pvisor image publish --help
 pvisor daemon memory-pool --help
 ```
 

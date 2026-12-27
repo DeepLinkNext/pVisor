@@ -3,8 +3,6 @@
 use crate::fs::{OverlayFs, setattr_requires_copy_up};
 #[cfg(test)]
 use fuser::FUSE_ROOT_ID;
-#[cfg(target_os = "macos")]
-use fuser::ReplyXTimes;
 use fuser::{
     Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
     ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
@@ -574,8 +572,7 @@ impl DispatchFs {
         }
         match self.state.lock() {
             Ok(mut fs) if fs.is_directory_inode(ino) => {
-                // macOS stat probes parent FinderInfo; directory observations
-                // have no regular-file contents to fingerprint.
+                // Directories have no regular-file contents to fingerprint.
                 callback(Ok(&mut fs));
             }
             Ok(fs) => {
@@ -1352,42 +1349,6 @@ impl Filesystem for DispatchFs {
             )),
         );
     }
-
-    #[cfg(target_os = "macos")]
-    fn exchange(
-        &mut self,
-        _request: &Request<'_>,
-        parent: u64,
-        name: &OsStr,
-        newparent: u64,
-        newname: &OsStr,
-        _options: u64,
-        reply: ReplyEmpty,
-    ) {
-        let name = name.to_owned();
-        let newname = newname.to_owned();
-        let preparation = CopyRequest::Rename {
-            parent,
-            name: name.clone(),
-            newparent,
-            newname: newname.clone(),
-            flags: 2,
-        };
-        self.enqueue(
-            preparation,
-            0,
-            &[parent, newparent],
-            Box::new(reply_callback!(
-                reply,
-                exchange(parent, &name, newparent, &newname, _options)
-            )),
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    fn getxtimes(&mut self, _request: &Request<'_>, ino: u64, reply: ReplyXTimes) {
-        self.metadata(reply_callback!(reply, getxtimes(ino)));
-    }
 }
 
 #[cfg(test)]
@@ -1461,9 +1422,6 @@ mod tests {
             let alias = request(&mut socket, 1, 1, b"two\0");
             assert_eq!(u64::from_ne_bytes(alias[..8].try_into().unwrap()), inode);
             let mut rename = 1u64.to_ne_bytes().to_vec();
-            if cfg!(target_os = "macos") {
-                rename.extend([0; 8]); // macFUSE's legacy rename includes flags/padding.
-            }
             rename.extend(b"one\0two\0");
             request(&mut socket, 12, 1, &rename); // RENAME, deliberately bypass VFS short-circuit
             request(&mut socket, 10, 1, b"two\0"); // UNLINK destination

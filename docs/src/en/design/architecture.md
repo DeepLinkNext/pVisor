@@ -36,7 +36,7 @@ Entries submit configuration, Runtime organizes Sessions and Executions, and hos
 
 ### Host data services {#host-services}
 
-File paths converge at `FilesystemService`. Host FUSE / FSKit adapters and the VM virtio-fs entry share OverlayCore authorization, layered lookup, copy-up and preimage semantics. Each entry retains its inode, handle, protocol-permission and queue state. The VM calls the file service directly without an intermediate host FUSE mount. Staged candidates and target workspace files have separate publication points; [Filesystem design](overlayfs.md#filesystem-service) owns write and recovery ordering.
+File paths converge at `FilesystemService`. The Linux Host FUSE adapter and VM virtio-fs entry share OverlayCore authorization, layered lookup, copy-up and preimage semantics. Each entry retains its inode, handle, protocol-permission and queue state. The VM calls the file service directly without an intermediate host FUSE mount. Staged candidates and target workspace files have separate publication points; [Filesystem design](overlayfs.md#filesystem-service) owns write and recovery ordering.
 
 OverlayNet owns connection authorization and forwarding. VM virtio-net delivers Ethernet frames to the host userspace data plane. Explicit proxy and VM NIC attachment have different coverage. Optional Gateway consumes model-protocol requests for routing, conversion, credential delegation and capture; ordinary network forwarding does not automatically acquire model semantics. See [Network design](overlaynet.md) and [Gateway](gateway.md) for attachment relationships.
 

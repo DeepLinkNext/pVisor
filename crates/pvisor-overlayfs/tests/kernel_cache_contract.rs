@@ -15,7 +15,6 @@ fn candidate(root: &Path) -> OverlayMountConfig {
         Some(root.join("work")),
         root.join("merged"),
     );
-    config.backend = None;
     config.read_only = true;
     config.lower_mutability = vec![LayerMutability::Immutable];
     config.kernel_cache = KernelCacheConfig {
@@ -166,7 +165,7 @@ fn each_missing_proof_and_observation_policy_is_explicitly_rejected_before_io() 
 }
 
 #[rstest::rstest]
-fn writable_and_macfuse_views_do_not_silently_downgrade() {
+fn unsupported_cache_views_do_not_silently_downgrade() {
     let root = tempfile::tempdir().unwrap();
     let mut config = candidate(root.path());
     config.read_only = false;
@@ -188,12 +187,12 @@ fn writable_and_macfuse_views_do_not_silently_downgrade() {
     } else {
         "Linux HOST"
     }));
-    config.read_only = true;
-    for backend in ["kernel", "fskit"] {
-        config.backend = Some(backend.into());
-        let error = OverlayFs::mount(config.clone()).unwrap_err();
-        assert!(error.to_string().contains("Linux HOST"));
-    }
+    assert!(
+        OverlayFs::mount(config)
+            .unwrap_err()
+            .to_string()
+            .contains(&error)
+    );
     assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }
 

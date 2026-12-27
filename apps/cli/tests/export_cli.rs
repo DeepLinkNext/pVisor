@@ -122,7 +122,7 @@ fn spawn_help_describes_static_policies_and_plain_stdio() {
     ] {
         assert!(text.contains(option), "missing {option}: {text}");
     }
-    for option in ["--tui", "--ask", "deny|ask|warn"] {
+    for option in ["--tui", "--ask", "deny|ask|warn", "--gateway-profile"] {
         assert!(!text.contains(option), "unexpected {option}: {text}");
     }
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -136,13 +136,13 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes the @root selector, storage and network defaults.
-            "c15d19a4e7b1791c1fcf4aa8460555c07d1326ccf98028b9e8ca6771b43a3c45",
+            // Includes target defaults and discovery via ps, inspect and wait.
+            "3564cbed3628fcb9c28541016325aaefc3d03d50a1758d5dad0a95e2e1c800d3",
         ),
         (
             "spawn",
-            // Includes the runc default and the deprecated OCI binary option.
-            "0b4a8ab345221f5faf436a784670ed1a57dbb62e7a2f9d525c433050eb4c9a7a",
+            // Includes explicit executor selection, listener defaults and the stage completion limit.
+            "34c2482ec8f0c292f0526b1056f5a02bc84d433bfab3ee82946ffd1ef81af4c0",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);

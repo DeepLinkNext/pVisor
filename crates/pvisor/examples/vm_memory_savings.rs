@@ -285,7 +285,7 @@ async fn run() -> anyhow::Result<()> {
         ..Default::default()
     };
     let runtime = PVisor::builder()
-        .executors(vec![Arc::new(VmExecutor::new(settings)?)])
+        .executor(Arc::new(VmExecutor::new(settings)?))
         .network(pvisor::NetworkDriverConfig::new(
             pvisor::OverlayNetMode::Off,
             pvisor_core::NetworkConfig {

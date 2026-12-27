@@ -8,11 +8,11 @@ Run these in the project directory where the command started. If you used an exp
 
 ```bash
 pvisor status last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 pvisor status --review last
 ```
 
-`status` tells you whether the Run is still running or has stopped. `inspect` runs a read-only command in the Run view, which separates staged changes from changes in the real project. `status --review` shows the persisted Run Bundle and Evidence to help you decide before you apply or drop.
+`status` tells you whether the Run is still running or has stopped. `inspect --files` runs a command in the read-only Run view, which separates staged changes from changes in the real project. `status --review` shows the persisted Run Bundle and Evidence to help you decide before you apply or drop.
 
 ## The agent changed the project directly
 
@@ -33,8 +33,8 @@ Treat request options as intent, not evidence. Open the Run Bundle and look at t
 First check the command's working directory and the stage path:
 
 ```bash
-pvisor inspect last -- pwd
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- pwd
+pvisor inspect --files last -- git status --short
 ```
 
 The agent modifies the Run-owned view. Writes outside that view may be recorded as an external Effect or may be something the executor cannot provide. Keep the stage outside the project directory, identify the Session by an explicit stage path, and do not compare the generated Run directory with the project root by filename alone.

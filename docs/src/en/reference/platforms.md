@@ -46,7 +46,7 @@ pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pV
 | Feature | Linux x86_64 | Apple Silicon macOS | Windows x86_64 |
 | --- | --- | --- | --- |
 | VM-backed execution | KVM, readable/writable `/dev/kvm`; Linux x86_64 guest | HVF, Hypervisor signing; Linux aarch64 guest | WHP enabled followed by reboot; nested hosts must expose virtualization; Linux x86_64 guest |
-| Host Sessions (`spawn`), OverlayFS, review/apply/drop | FUSE for staging; user namespaces and Landlock for sandbox | macFUSE 5.4.0+ FSKit for staging; Seatbelt for file/network controls | Not ported |
+| Host Sessions (`spawn`), [`run @host`](cli.md#run-host-process) | FUSE for staging; user namespaces and Landlock for sandbox | Direct writes and optional Seatbelt controls only; no Host staging or `@host` | Not ported |
 | Native OCI Sessions (`container` / `--executor container`) | `crun`/`runc` and a matching static Linux injected binary | Unsupported | Unsupported |
 | Docker-style VM containers and network policy | Implementation and separate contracts | Implementation; each capability needs HVF validation | Experimental WHP profile: image/lifecycle, bridge/none and stdin/PTY |
 | Experimental Compose | Native KVM VMs | Native HVF VMs | Unsupported |

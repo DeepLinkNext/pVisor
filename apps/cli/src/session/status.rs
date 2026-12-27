@@ -19,7 +19,7 @@ pub(crate) struct StatusCommandArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusArgs {
-    /// Session id, stage directory, upper directory, or workspace path.
+    /// Container name/ID, Session ID, stage directory, upper directory, or workspace path.
     pub selector: Option<PathBuf>,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -533,18 +533,12 @@ impl Drop for InspectRoot {
     }
 }
 
-pub(crate) fn drop_overlay(
-    context: &ServiceContext<'_>,
-    mut args: SelectArgs,
-) -> anyhow::Result<()> {
+pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> anyhow::Result<()> {
     use pvisor::session_service::{DropRequest, SessionService};
-    args.selector = crate::session::stage_source::resolve(
-        Some(&args.selector),
-        &args.output_dir,
-        args.mount.as_deref(),
-    )?
-    .context("drop source is required")?;
-    args.mount = None;
+    anyhow::ensure!(
+        args.mount.is_none(),
+        "drop source must be pinned before dispatch"
+    );
     let response = SessionService::drop(
         context,
         DropRequest {

@@ -1,10 +1,7 @@
 //! Native execution checkpoint RAM helper regressions.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
 
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #[test]
 fn ram_helper_failure_keeps_mount_and_spec_out_of_durable_state() {
     use pvisor::environment_snapshot::{Compatibility, SnapshotStore};

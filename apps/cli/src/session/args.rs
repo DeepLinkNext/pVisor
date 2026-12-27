@@ -3,7 +3,7 @@ use clap::{Args, ValueEnum};
 use pvisor::session_service::StageLaunch;
 use pvisor::{
     ContainerMount, ContainerNetwork, ContainerPlatform, FilesystemMode, GatewayMode,
-    GatewayProfile, OverlayNetMode, OverlayNetPolicy, RunExecutorKind, RunStdio,
+    OverlayNetMode, OverlayNetPolicy, RunExecutorKind, RunStdio,
 };
 use pvisor_core::gateway::{CaptureLevel, ModelRoute};
 use pvisor_core::network::{NetworkAccessRule, NetworkBandwidthLimit};
@@ -71,9 +71,10 @@ pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under p
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 
 #[cfg(any(target_os = "macos", test))]
-const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host execution preserves the host filesystem view by default. Use --filesystem sandbox for filesystem access restrictions, --stage for change staging, and --overlaynet for network policy.\n\nOn macOS, staged workspace views use macFUSE when requested, and Seatbelt is used for requested filesystem sandboxing or deny-all network isolation. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
+const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
 
-pub(crate) const RUN_COMMAND_ABOUT: &str = "Run an agent or command as a Session";
+pub(crate) const RUN_COMMAND_ABOUT: &str =
+    "Run an advanced Session; prefer run @host for staged Host commands";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 
@@ -91,9 +92,19 @@ const DENY_ALL_HELP: &str = "Deny all OverlayNet egress. VM `auto` enforces this
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const DENY_ALL_HELP: &str = "Deny all OverlayNet egress; direct sockets remain outside the cooperative host/container proxy rule";
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerLaunch {
+    pub name: Option<String>,
+    pub logs: bool,
+}
+
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunArgs {
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) container_launch: Option<ContainerLaunch>,
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stage_launch: Option<StageLaunch>,
@@ -108,7 +119,7 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "FILE")]
     pub(super) config: Option<PathBuf>,
 
-    /// Skip personal Agent defaults from `$XDG_CONFIG_HOME/pvisor/agents/<program>.toml`.
+    /// Skip personal Agent files and command-specific presets.
     #[arg(long)]
     pub(super) no_agent_defaults: bool,
 
@@ -141,6 +152,33 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
+    pub(crate) fn safe_host(
+        command: Vec<String>,
+        name: Option<String>,
+        offline: bool,
+        interactive: bool,
+    ) -> Self {
+        Self {
+            command,
+            run: RunOverrides {
+                executor: Some(RunExecutorKind::Host),
+                safe: true,
+                stdio: interactive.then_some(RunStdio::Inherit),
+                name,
+                ..Default::default()
+            },
+            overlaynet: OverlayNetOverrides {
+                overlaynet_deny_all: offline,
+                ..Default::default()
+            },
+            gateway: GatewayOverrides {
+                gateway_mode: offline.then_some(GatewayMode::Off),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {
         let Some(path) = &self.spec else {
             return Ok(self.stage_launch.as_ref().is_none_or(|stage| {
@@ -228,7 +266,7 @@ pub(super) struct RunOverrides {
     /// Maximum memory for the Agent execution (for example `256MiB` or `4GB`).
     #[arg(long, visible_alias = "mem", value_name = "SIZE")]
     pub(super) memory: Option<ByteSize>,
-    /// CPU count allocated to the executor.
+    /// VM vCPU count; requires --vm or --executor vm.
     #[arg(long, value_name = "COUNT")]
     pub(super) cpu: Option<u16>,
     /// Project one host environment variable by name; repeat as needed.
@@ -252,13 +290,13 @@ pub(super) struct RunOverrides {
     pub(super) max_file_size: Option<ByteSize>,
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ContainerOverrides {
     /// Native OCI runtime executable (defaults to `runc`).
     #[arg(long, value_name = "PATH")]
     pub(super) container_runtime: Option<PathBuf>,
-    /// OCI image containing the Agent command. Supplying this selects the container executor.
+    /// OCI image containing the Agent command; requires the container executor.
     #[arg(long, value_name = "IMAGE")]
     pub(super) container_image: Option<String>,
     /// Existing OCI rootfs directory (otherwise container image is prepared).
@@ -288,7 +326,7 @@ pub(super) struct ContainerOverrides {
     pub(super) container_mount: Vec<ContainerMountArg>,
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VmOverrides {
     /// Host-only VM control socket; requires an existing private (0700) parent and a new path.
@@ -297,7 +335,7 @@ pub(super) struct VmOverrides {
     /// Create a private file backing the VM's live RAM (must not already exist).
     #[arg(long = "vm-ram-backing", value_name = "FILE")]
     pub(super) vm_ram_backing: Option<PathBuf>,
-    /// Commit RAM as Seekable base/delta generations (requires FUSE/macFUSE).
+    /// Commit RAM as Seekable base/delta generations (requires Linux FUSE).
     #[arg(long = "vm-ram-compression", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub(super) vm_ram_compression: Option<bool>,
     /// Linux x86_64 live cold RAM compression in an instance-local store (requires kernel-fault userfaultfd access; no FUSE).
@@ -323,7 +361,7 @@ pub(super) struct VmOverrides {
     /// Shorthand for `--executor vm`.
     #[arg(long)]
     pub(super) vm: bool,
-    /// VM rootfs source: host (Linux default), <PATH>, or image=<PATH>.
+    /// Rootfs for the selected VM or container: host (Linux), <PATH>, or image=<IMAGE>.
     #[arg(long)]
     pub(super) rootfs: Option<String>,
     /// Private SnapshotStore containing a durably prepared rootfs.
@@ -340,7 +378,7 @@ pub(super) struct VmOverrides {
     pub(super) vm_library_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ContainerMountArg(pub(super) ContainerMount);
 
 impl FromStr for ContainerMountArg {
@@ -487,8 +525,7 @@ pub(super) struct OverlayFsOverrides {
     /// Explicitly remove default/config file rules before adding --access rules.
     #[arg(long)]
     pub(super) clear_access: bool,
-    /// Aggregate byte budget for the staged filesystem; the Session fails once the
-    /// stage exceeds it.
+    /// Fail completion if staged regular files exceed SIZE in total. Not a live disk quota.
     #[arg(long = "overlayfs-max-size", value_name = "SIZE")]
     pub(super) max_size: Option<ByteSize>,
 }
@@ -505,7 +542,7 @@ pub(super) struct OverlayNetOverrides {
         default_missing_value = "proxy"
     )]
     pub(super) overlaynet: Option<OverlayNetMode>,
-    /// Explicit proxy listen address; supplying it enables OverlayNet.
+    /// Proxy listen address (default 127.0.0.1:0; port 0 lets the OS choose). Enables OverlayNet.
     #[arg(long, value_name = "ADDR")]
     pub(super) overlaynet_listen: Option<String>,
     #[arg(long, value_parser = super::values::overlay_net_policy(), hide = true)]
@@ -673,13 +710,10 @@ impl FromStr for OverlayNetRuleArg {
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayOverrides {
-    /// Adapt a supported client and enable Gateway capture.
-    #[arg(long, value_parser = super::values::gateway_profile())]
-    pub(super) gateway_profile: Option<GatewayProfile>,
     /// Enable the in-process Gateway for LLM traffic capture, or disable it.
     #[arg(long, value_parser = super::values::gateway_mode())]
     pub(super) gateway_mode: Option<GatewayMode>,
-    /// Gateway admin API listen address.
+    /// Gateway admin API listen address (default 127.0.0.1:0; port 0 lets the OS choose).
     #[arg(long, value_name = "ADDR")]
     pub(super) gateway_admin_listen: Option<String>,
     /// Gateway capture detail level.
@@ -839,7 +873,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         for text in [
-            "macFUSE",
+            "Host staging is unsupported on macOS",
             "Seatbelt",
             "Full-disk reads remain ambient",
             "fail before Agent execution",
@@ -889,7 +923,7 @@ mod tests {
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for disclosure in [
             "filesystem sandbox",
-            "macFUSE",
+            "Host staging is unsupported on macOS",
             "Seatbelt",
             "Full-disk reads remain ambient",
             "selective network policies remain cooperative",

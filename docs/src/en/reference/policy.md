@@ -112,7 +112,6 @@ The requested command's basename selects model destination presets:
 | `codex`, `bash`, `sh`, `zsh`, `fish` | `api.openai.com`, `chatgpt.com`, `ab.chatgpt.com` |
 | `claude` | `api.anthropic.com` |
 | `gemini` | `generativelanguage.googleapis.com` |
-| `zcode` | `api.z.ai`, `open.bigmodel.cn` |
 | Other command names | Ordinary egress denied |
 
 Capture with explicit Gateway routes also denies ordinary agent egress so model traffic uses Gateway. Explicit CLI destination options override presets; scoped policy restrictions still intersect them. The presets select `auto` networking for a VM and `proxy` for other executors. Use the [network guide](../guides/policies/network.md) to choose an executor that enforces your required boundary.

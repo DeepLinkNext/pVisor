@@ -9,7 +9,7 @@ use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor};
 use async_trait::async_trait;
 use pvisor_core::{
     CapabilityEnforcementPlan, ExecutorKind, ExecutorPlan, IsolationKind, ProcessOutput,
-    RunFailure, RunFailureKind, RunInvocation, RunState,
+    RunFailure, RunFailureKind, RunState,
 };
 
 const UNSUPPORTED_MESSAGE: &str =
@@ -127,10 +127,6 @@ impl RunExecutor for VmExecutor {
             supports_checkpoint: false,
             supports_migration: false,
         }
-    }
-
-    fn supports(&self, invocation: &RunInvocation) -> bool {
-        matches!(invocation, RunInvocation::Process(_))
     }
 
     async fn execute(&self, _context: &ExecutionContext) -> ExecutorOutput {

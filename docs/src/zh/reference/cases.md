@@ -2,7 +2,7 @@
 
 从最简单的 Session 开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
 每个 case 先说明用途、准备和预期结果，再给出可执行命令；编号便于单独回归。
-`run` 创建 Session；`status`、`inspect`、`apply`、`drop`、`fork`、`kill` 直接操作 Session。`replay` 从轨迹启动 Session。编号（如 A01）只用于回归报告和问题定位。
+`spawn` 创建 Session；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作 Session。`replay` 从轨迹启动 Session。编号（如 A01）只用于回归报告和问题定位。
 
 
 
@@ -71,7 +71,7 @@ L01、L02 和 S-DOC-053、S-DOC-054 随 `env` 功能移除；这些 ID 不再复
 | 自动选择的 OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`；未设置时依次查找 crun/runc；F04 显式要求 runc |
 | VM 内 Agent | `PVISOR_CASE_AGENT`；需在 guest 中可执行 |
 
-Linux host stage 需要 user/mount namespace 和 FUSE，macOS stage 需要可用 macFUSE。
+Host 暂存需要 Linux、user/mount namespace 和 FUSE。
 VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保证具备运行容器的权限。
 这些限制仍会由实际运行和断言检验，不自动当作测试通过。
 
@@ -512,7 +512,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：pVisor 准备 OCI bundle，运行时直接执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
 
-**理由**：以 OCI 镜像启动最小容器运行。`--container-image` 同时选择容器 executor 和镜像来源。
+**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
 
 **违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
 
@@ -800,7 +800,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **语义**：审查结果列出一个文件；只读视图能读到 `staged`，写入被拒绝，原 workspace 不变。
 
-**理由**：运行后通过 `status --review` 查看变更，再用 `inspect` 读取暂存视图，并确认 inspect 无法写入。
+**理由**：运行后通过 `status --review` 查看变更，再用 `inspect --files` 读取暂存视图，并确认 inspect 无法写入。
 
 **违反示例**：inspect 可以写暂存视图，或原工作区出现 note.txt。
 

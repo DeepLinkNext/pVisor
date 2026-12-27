@@ -18,7 +18,7 @@ CI and wheel builds use mise 2026.10.18 with the committed tool versions and loc
 
 `mise run` selects the project tools and environment without shell activation. For direct Cargo or Python commands, use `mise exec -- cargo …` / `mise exec -- python3 …`, or activate your shell following mise's shell setup instructions. Separate task arguments from mise with `--`; Rust tests use a second `--` between package names and nextest options, for example `mise run test -- core -- --offline`.
 
-Platform package managers still provide native dependencies: Linux build libraries, FUSE, KVM and cgroup permissions, or macOS Xcode Command Line Tools, LLVM/GNU tools and macFUSE. See Build environment below and the executor guides. Machine-specific overrides belong in ignored `mise.local.toml`; keep personal paths and credentials out of shared configuration. Update tool versions in `mise.toml`, use CI's mise 2026.10.18 to run `mise lock --platform linux-x64,macos-arm64` and commit `mise.lock`; after changing Python dependencies, run `mise exec -- uv lock` and commit `uv.lock`.
+Platform package managers still provide native dependencies: Linux build libraries, FUSE, KVM and cgroup permissions, or macOS Xcode Command Line Tools and LLVM/GNU tools. See Build environment below and the executor guides. Machine-specific overrides belong in ignored `mise.local.toml`; keep personal paths and credentials out of shared configuration. Update tool versions in `mise.toml`, use CI's mise 2026.10.18 to run `mise lock --platform linux-x64,macos-arm64` and commit `mise.lock`; after changing Python dependencies, run `mise exec -- uv lock` and commit `uv.lock`.
 
 ## Repository layout and ownership
 
@@ -118,7 +118,6 @@ Run `mise run check-application-boundaries` to check the default runtime and app
 | `mise run test-py-unit` / `mise run test-py-regression` | Select isolated logic/mocked operations or real process/toolchain regressions |
 | `mise run test-benchmark-tools` | Benchmark-tool unittest checks; included in the no-argument `test` aggregate and CI |
 | `PVISOR_TEST_VM_BIN=target/release/pvisor mise run test-py -- tests.regression.test_vm_terminal` | Real VM terminal interaction regressions |
-| `PVISOR_TEST_ZCODE=1 mise run test-py -- tests.regression.test_zcode_integration` | Explicit integration requiring Linux rootless, FUSE3 and zcode |
 | `mise run test-isolation` | Strict Linux rootless/FUSE regressions; missing user namespaces do not skip checks |
 | `mise run smoke` | Build debug CLI and check main commands |
 | `mise run examples` | Build release CLI and run all examples; append names for a subset |

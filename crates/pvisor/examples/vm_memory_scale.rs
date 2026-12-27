@@ -498,7 +498,7 @@ async fn start(
     };
     let runtime = PVisor::builder()
         .network(network_profile())
-        .executors(vec![Arc::new(executor)])
+        .executor(Arc::new(executor))
         .storage(storage)
         .overlay(overlay)
         .build();
@@ -1385,7 +1385,7 @@ mod tests {
         .unwrap();
         let runtime = PVisor::builder()
             .network(network)
-            .executors(vec![Arc::new(executor)])
+            .executor(Arc::new(executor))
             .storage(root.path().join("records"))
             .overlay(OverlayHint {
                 lower_dirs: vec![root.path().to_owned()],

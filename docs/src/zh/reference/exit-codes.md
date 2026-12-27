@@ -15,11 +15,11 @@
 | 内部 host sandbox 安装失败 | 启动器使用 125；外层错误也可能以 1 返回，需结合诊断 |
 | 未知 CLI 选项 | 返回 125，包括 `daemon` 和 `replay` 的未知选项 |
 | 其他参数解析错误 | 通常返回 2。Unix 上的 `run` 和 `container run` 返回 125 |
-| `status` / `apply` / `drop` / `kill` 成功 | 返回 0 |
+| `status` / `apply` / `drop` / `kill --session` 成功 | 返回 0 |
 | apply 在预检或计划校验中返回 `blocked` | 返回 3；重试前检查阻断原因 |
 | 退出交互式 apply 选择器 | 返回 130 |
 | 上述命令发生运行或服务错误 | 返回 1；检查 stderr 和保留的恢复证据 |
-| `inspect` 中的命令结束 | 返回该检查命令的退出码 |
+| `inspect --files` 中的命令结束 | 返回该检查命令的退出码 |
 | 伴随工具 | 派发保留其退出码；replay 成功与质量还要查看结果协议 |
 
 apply 区分计划被阻断（3）与执行或服务错误（1）。Session 未找到与 UnsupportedPolicy 仍和其他错误共用退出码 1。工作负载自身也可能返回这些数字，应结合具体命令和诊断决定是否重试。
