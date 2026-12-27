@@ -676,6 +676,10 @@ are rejected, even on a terminal unless `--interactive` is explicit. Positive
 selection executes without prompting unless you add `--interactive` or choose
 `--dry-run`. Empty, absolute and `..`-containing selection paths are rejected.
 
+In the picker, Space on a directory toggles its eligible subtree. `[~]` means
+partial selection: unchecking a child does not reselect it via its parent.
+Check the final preview for dependencies. Scripted `--path` remains recursive.
+
 The planner displays explicitly `selected` changes separately from `required`
 dependencies such as new parent directories or hard-link peers. A dependency
 cannot silently cross the project boundary or override an exclusion; such a
@@ -778,9 +782,14 @@ changes. Review again before applying; the export may omit dependencies.
 
 ## Discard the remainder {#drop}
 
-Use `pvisor drop edit` only when you want to discard **all** remaining changes
+After each partial apply, run `pvisor review edit --diff` again. Use the new
+`pvisor drop edit --reviewed ID` only when you want to discard **all** remaining changes
 in the stage, including environment changes outside the project. For multiple
 staged binds, select one with `--mount` as in the [bind examples](#container-staged-binds).
+`--reviewed` checks the full remaining inventory before a new discard decision.
+Without it, `drop` uses the current state without this check. `--json` reports
+`dropped` or `already_dropped` on success. If the plan changed, review again;
+if an apply is pending, reconcile it first. See [batch decisions](../guides/review-apply.md).
 Drop cannot undo accepted host writes or external effects. It leaves the
 container in place; use `pvisor rm edit` separately after resolving all stages.
 

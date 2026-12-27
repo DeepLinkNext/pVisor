@@ -436,6 +436,40 @@ fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
 }
 
 #[test]
+fn fresh_review_can_discard_the_remainder_and_retry_without_reapplying() {
+    let mut fixture = Fixture::new(None, Path::new("/unused"));
+    let workspace = fixture.root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("accepted"), "preserve").unwrap();
+    fixture.record.workspace = Some(workspace.clone());
+    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.enable_overlay();
+    let stage = fixture.record.stage_dir();
+    fs::write(stage.join("upper/unused"), "discard").unwrap();
+    let reviewed = fixture.json();
+    let id = reviewed["review_context"]["review_id"].as_str().unwrap();
+    for expected in ["dropped", "already_dropped"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .arg("drop")
+            .arg(&stage)
+            .args(["--reviewed", id, "--json"])
+            .env("HOME", fixture.root.path())
+            .current_dir(fixture.root.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"operation":"drop","schema_version":1,"session_id":"review-fixture","status":expected})
+        );
+        assert_eq!(fs::read(workspace.join("accepted")).unwrap(), b"preserve");
+        assert!(!workspace.join("unused").exists());
+        assert!(!stage.join("upper").exists());
+    }
+}
+
+#[test]
 fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
     let mut fixture = Fixture::new(None, Path::new("/unused"));
     let workspace = fixture.root.path().join("workspace");

@@ -300,6 +300,45 @@ mod tests {
     }
 
     #[test]
+    fn pending_batch_blocks_guarded_drop_without_changing_the_ledger_or_upper() {
+        let root = tempfile::tempdir().unwrap();
+        let record = fixture(root.path());
+        let overlay = record.overlay.as_ref().unwrap();
+        std::fs::write(root.path().join("upper/proposal"), b"proposal").unwrap();
+        let changes =
+            crate::runtime::overlay_changes(overlay, std::slice::from_ref(&overlay.target))
+                .unwrap();
+        let id = super::super::apply_command::review_plan(&record, overlay, &changes).unwrap();
+        let path = root.path().join("apply-ledger.json");
+        for state in ["prepared", "target_applied"] {
+            let ledger = serde_json::to_vec(&serde_json::json!({
+                "schema_version":2, "records":[{
+                    "schema_version":2,"apply_id":"interrupted","created_at_unix_ms":1,
+                    "overlay_id":overlay.id,"overlay_generation":overlay.generation,
+                    "target":overlay.target,"selection":{},"changes":changes,
+                    "state":state,"remaining_changes":0
+                }]
+            }))
+            .unwrap();
+            std::fs::write(&path, &ledger).unwrap();
+            let error = SessionService::drop_reviewed(
+                &ServiceContext::default(),
+                DropRequest {
+                    session: session(&record),
+                },
+                &id,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("pending apply"), "{error:#}");
+            assert_eq!(std::fs::read(&path).unwrap(), ledger);
+            assert_eq!(
+                std::fs::read(root.path().join("upper/proposal")).unwrap(),
+                b"proposal"
+            );
+        }
+    }
+
+    #[test]
     fn pending_terminal_apply_blocks_runtime_and_core_recovery_keeps_original_fence() {
         use pvisor_core::overlay::ApplyRecordState;
         use pvisor_overlay_core::apply::{
