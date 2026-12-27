@@ -2,7 +2,9 @@
 
 These specifications describe design promises. Passing checks remain separate from human approval.
 
-### S-STAGE-001: Staged Sessions preserve the workspace
+<span id="s-stage-001-staged-sessions-preserve-the-workspace"></span>
+
+### S-STAGE-001: Staged edits preserve the workspace
 
 **Semantics**: After successful execution, a nonzero exit, or signal termination, paths, types, complete contents, permission bits and symlink targets before apply are identical to the initial state.
 
@@ -10,9 +12,11 @@ These specifications describe design promises. Passing checks remain separate fr
 
 Execution and assertions: [Scrut S-STAGE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-001.md).
 
-### S-STAGE-002: Sessions read their own changes
+<span id="s-stage-002-sessions-read-their-own-changes"></span>
 
-**Semantics**: Reads inside the Session observe its writes, deletions and renames; the host workspace remains unchanged before apply.
+### S-STAGE-002: Tasks read their own changes
+
+**Semantics**: Reads inside the task observe its writes, deletions and renames; the host workspace remains unchanged before apply.
 
 **Violation example**: Reading returns old content after a write, a deleted path remains visible, or a renamed file cannot be found.
 
@@ -20,7 +24,7 @@ Execution and assertions: [Scrut S-STAGE-002](https://github.com/DeepLinkNext/pV
 
 ### S-STAGE-003: Review describes the exact net effect
 
-**Semantics**: The review inventory exactly matches net file additions, deletions and modifications; a temporary file created and deleted during the Session is absent.
+**Semantics**: The review inventory exactly matches net file additions, deletions and modifications; a temporary file created and deleted during the task is absent.
 
 **Violation example**: Temporary files leak into review, deletions are missing, or touched paths with no net effect are reported.
 

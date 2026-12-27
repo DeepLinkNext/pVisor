@@ -20,7 +20,6 @@ pub(crate) mod review;
 mod safe;
 pub(crate) mod spawn;
 mod spec;
-pub(crate) mod stage;
 pub(crate) mod stage_source;
 pub(crate) mod status;
 mod trajectory;

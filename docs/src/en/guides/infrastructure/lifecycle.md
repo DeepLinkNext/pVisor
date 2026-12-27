@@ -122,7 +122,7 @@ print('PASS: same Execution, memory intact, task completed')
 PY
 ```
 
-**Expected result:** `PASS: same Execution, memory intact, task completed`. `memory_ok` is `true`; `steps` varies with the timing of your operations. The caller can associate its task ID with the Bundle's Session/Execution IDs before scoring or scheduling.
+**Expected result:** `PASS: same Execution, memory intact, task completed`. `memory_ok` is `true`; `steps` varies with the timing of your operations. The caller can associate its task ID with the Bundle's task/execution IDs before scoring or scheduling.
 
 The VM exits when the task finishes. Retain the records and results you need, then discard unapplied candidates:
 

@@ -122,7 +122,7 @@ print('PASS: same Execution, memory intact, task completed')
 PY
 ```
 
-**预期结果：**输出 `PASS: same Execution, memory intact, task completed`。`memory_ok` 为 `true`，`steps` 随操作时间变化。调用方可将自己的任务 ID 与 Bundle 中的 Session／Execution ID 关联，再进行评分或调度。
+**预期结果：**输出 `PASS: same Execution, memory intact, task completed`。`memory_ok` 为 `true`，`steps` 随操作时间变化。调用方可将自己的任务 ID 与 Bundle 中的任务／Execution ID 关联，再进行评分或调度。
 
 任务结束后 VM 已退出。保留需要的记录与结果，再丢弃未合入的候选：
 

@@ -1,8 +1,10 @@
-# pVisor Session 用户场景与回归示例
+<span id="pvisor-session"></span>
 
-从最简单的 Session 开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
+# 任务场景与回归示例
+
+从最简单的任务开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
 每个 case 先说明用途、准备和预期结果，再给出可执行命令；编号便于单独回归。
-`spawn` 创建 Session；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作 Session。`replay` 从轨迹启动 Session。编号（如 A01）只用于回归报告和问题定位。
+`spawn` 创建任务；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作任务。`replay` 从轨迹启动任务。编号（如 A01）只用于回归报告和问题定位。
 
 
 
@@ -21,7 +23,7 @@
 | 接入 Gateway 或记录轨迹 | H01–H02 |
 | 从配置文件或 RunSpec 执行 | I01–I03 |
 | 参考多能力组合 | J01–J03 |
-| 审查、选择性提交、分支或终止 Session | K01–K04 |
+| 审查、选择性提交、分支或终止任务 | K01–K04 |
 | 准备轨迹回放 | M01 |
 
 本文件保留用途、语义、违反示例和原 A01–M01 编号；每条场景链接到
@@ -57,7 +59,7 @@ L01、L02 和 S-DOC-053、S-DOC-054 随 `env` 功能移除；这些 ID 不再复
 
 每条原生规格保留原来的命令、退出预期和全部断言。预期非零退出必须实际发生并通过原断言，
 不作为 XFAIL。共享函数来自 `tests/spec/fixtures/`，读取当前 case 的 `run-bundle.json`、
-`run.json` 和命令日志。配置、Session 数据和夹具都在独立临时 CASE_ROOT；失败保留现场，
+`run.json` 和命令日志。配置、任务数据和夹具都在独立临时 CASE_ROOT；失败保留现场，
 `--keep` 也保留成功现场。缺少前提仍标记 SKIP，但返回失败，CI 不会把它算作通过。
 
 这些规格与 fixture 仍待人工审核，检查成功不等于人工批准。历史台账保持不变；Scrut 的摘要
@@ -79,14 +81,14 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 ## A. 基础调用与身份
 
-这一组适合第一次使用 pVisor。先从 A01 开始；只有需要固定显示名、采集输出或显式传递环境变量时，再选择后续例子。
+**迁移说明：** 下方 A01、A02 和 A07 记录旧版宿主行为，对应规范仍待人工审查。当前 `pvisor -- COMMAND` 在[默认断网的 `@root` VM](cli.md#run-host-tools) 中执行并暂存写入。需要默认直写宿主的原生任务时，请用 `pvisor spawn -- COMMAND`。
 
 ### S-DOC-001：A01 省略 `run` 的最简调用
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
-**语义**：输出当前 workspace 的绝对路径并成功退出。默认使用 host executor，不启用 stage；未配置网络策略时记录为 ambient。
+**旧版语义**：输出当前 workspace 的绝对路径并成功退出。使用宿主内核，不启用暂存；未配置网络策略时记录为 ambient。
 
 **理由**：在当前目录执行一个命令，不需要显式写出 `run`。`--` 后全部是交给 Agent 的命令和参数。
 
@@ -97,9 +99,9 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-002：A02 显式 `run` 与省略形式等价
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
-**语义**：两个输出文件内容相同，都是当前工作目录。两次运行会各自生成记录，Session ID 和时间可以不同。
+**旧版语义**：两个输出文件内容相同，都是当前工作目录。两次运行会各自生成记录，任务 ID 和时间可以不同。
 
 **理由**：对比省略和显式写出 `run` 的两种调用。分别保存 Agent 的标准输出，便于比较。
 
@@ -107,12 +109,14 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 运行与断言：[Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md)。
 
-### S-DOC-003：A03 Session 名称和 stdio capture
+<span id="s-doc-003a03-session-stdio-capture"></span>
+
+### S-DOC-003：A03 任务名称与标准输出捕获
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
-**语义**：Session 名称为 `smoke`，结果中的标准输出为 `hello`，未被截断。
+**语义**：任务名称为 `smoke`，结果中的标准输出为 `hello`，未被截断。
 
 **理由**：为这次运行命名，并将 Agent 输出保存到运行结果。`--name smoke` 指定显示名，`--stdio capture` 开启输出采集。
 
@@ -123,7 +127,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-004：A04 超时
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
 **语义**：pVisor 非零退出，运行结果的失败类型为 `deadline_exceeded`。
 
@@ -136,7 +140,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-005：A05 严格执行模式拒绝 best-effort 边界
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
 准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
 
@@ -153,7 +157,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-006：A06 显式环境投影
 
 
-建议场景：适合第一次使用 pVisor、确认命令和 Session 身份。
+建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
 **语义**：子进程可见 `TEST_PVISOR_VALUE=visible`；运行记录列出这个变量，但不声明整体继承宿主环境。
 
@@ -166,9 +170,9 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-007：A07 默认写入直接到 workspace
 
 
-**语义**：命令退出后，`direct.txt` 直接出现在原 workspace，记录中没有 OverlayFS stage。
+**旧版语义**：命令退出后，`direct.txt` 直接出现在原 workspace，记录中没有 OverlayFS stage。
 
-**理由**：验证普通 host Session 的默认可写 lower；无需为日常命令额外选择执行器或 stage。
+**理由**：验证普通 host 任务的默认可写 lower；无需为日常命令额外选择执行器或 stage。
 
 **违反示例**：没有请求 stage 的 host 写入没有直接出现在工作区。
 
@@ -260,7 +264,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 **语义**：命令成功，日志中给出的存储目录及 Run Bundle 保留，原 workspace 没有新建的文件。
 
-**理由**：无需手写存储路径。`--safe` 在没有指定 `--stage` 时使用持久 Session 存储，退出后保留改动。
+**理由**：无需手写存储路径。`--safe` 在没有指定 `--stage` 时使用持久任务存储，退出后保留改动。
 
 **违反示例**：日志中的 Run Bundle 路径在退出后消失，或 result.txt 出现在原工作区。
 
@@ -503,7 +507,9 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此选项接受匹配的原生架构断言，拒绝跨架构值，即使提供了预制 rootfs；host/VM 配置会拒绝它。它不是模拟执行、程序自动发现或下载选择器。现有用例检查组合启动，不是平台拒绝矩阵。见[容器准备](../guides/executors/container.md)与[配置](config.md#settings)。
 
-### S-DOC-030：F01 最小 container Session
+<span id="s-doc-030f01-container-session"></span>
+
+### S-DOC-030：F01 最小 OCI 容器
 
 
 建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
@@ -657,7 +663,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：curl 请求失败；`status --review` 的 Network access observations 可指出 `blocked.example:80` 被拒绝。host proxy 是协作式边界，本例只证明经过代理的请求被拦截。
 
-**理由**：通过 pVisor 注入的代理访问一个明确拒绝的域名，确认 Session 记录的是具体目标和拒绝次数，而不只是网络失败总数。请求在策略层被拒绝，不依赖该域名真实可访问。
+**理由**：通过 pVisor 注入的代理访问一个明确拒绝的域名，确认任务记录的是具体目标和拒绝次数，而不只是网络失败总数。请求在策略层被拒绝，不依赖该域名真实可访问。
 
 **违反示例**：请求失败，但审查记录没有 blocked.example:80 的具体拒绝目标和次数。
 
@@ -719,11 +725,11 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
 
-**语义**：运行名称为 `case-i02`，`run-result.json` 非空。该委托路径当前只支持 host executor，不套用普通 Session 的 rootless safe profile；不要把此例视为隔离模式示例。
+**语义**：运行名称为 `case-i02`，`run-result.json` 非空。该委托路径当前只支持 host executor，不套用普通任务的 rootless safe profile；不要把此例视为隔离模式示例。
 
 **理由**：执行已准备好的 JSON RunSpec，并把结果原子写入指定文件。手工运行前准备包含 run_id、agent 和 process invocation 的 `run-spec.json`；脚本预置的是运行 `/bin/true` 的 `case-i02`。
 
-**违反示例**：委托运行没有生成结果文件，或被误记成隔离的普通 Session。
+**违反示例**：委托运行没有生成结果文件，或被误记成隔离的普通任务。
 
 运行与断言：[Scrut S-DOC-044](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-044.md)。
 
@@ -789,9 +795,11 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 运行与断言：[Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md)。
 
-## K. Session 的审查与生命周期
+<span id="k-session"></span>
 
-Session 是面向用户的核心对象。以下命令都直接使用 Session 的 stage 路径作为 selector，无需额外的 `session` 子命令。
+## K. 任务的审查与生命周期
+
+这些原生任务命令使用暂存目录定位任务，无需额外的 `session` 子命令。
 
 ### S-DOC-049：K01 审查并只读查看暂存文件
 
@@ -819,29 +827,33 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 运行与断言：[Scrut S-DOC-050](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-050.md)。
 
-### S-DOC-051：K03 从已停止 Session fork
+<span id="s-doc-051k03-session-fork"></span>
+
+### S-DOC-051：K03 从已停止的任务分叉
 
 
 准备：Linux user/mount namespace 可用。
 
-**语义**：子 Session 读到 `inherited`，但两个 Session 的变更都没有直接写入原 workspace。
+**语义**：子任务读到 `inherited`，但两个任务的变更都没有直接写入原 workspace。
 
-**理由**：从源 Session 的暂存视图启动一个子 Session。子 Session 可以读取源改动，同时产生自己的独立变更。
+**理由**：从源任务的暂存视图启动一个子任务。子任务可以读取源改动，同时产生自己的独立变更。
 
-**违反示例**：fork 读不到源 Session 变更，或子 Session 写入穿透原工作区。
+**违反示例**：fork 读不到源任务变更，或子任务写入穿透原工作区。
 
 运行与断言：[Scrut S-DOC-051](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-DOC-051.md)。
 
-### S-DOC-052：K04 终止运行中的 Session
+<span id="s-doc-052k04-session"></span>
+
+### S-DOC-052：K04 终止运行中的任务
 
 
 准备：Linux user/mount namespace 可用。
 
-**语义**：Session 在睡眠结束前退出，`status --json` 报告 `cancelled`，不再处于 live 状态。
+**语义**：任务在睡眠结束前退出，`status --json` 报告 `cancelled`，不再处于 live 状态。
 
-**理由**：让一个长时间运行的 Session 进入后台，然后按 stage 路径请求正常终止。
+**理由**：让一个长时间运行的任务进入后台，然后按 stage 路径请求正常终止。
 
-**违反示例**：kill 后 Session 继续 live，或终态不是 cancelled。
+**违反示例**：kill 后任务继续 live，或终态不是 cancelled。
 
 运行与断言：[Scrut S-DOC-052](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-052.md)。
 

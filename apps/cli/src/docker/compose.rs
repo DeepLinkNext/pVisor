@@ -356,7 +356,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 "service has no unique container; use compose up -d"
             );
             invocation[0] = instances[0].id.clone();
-            return super::run(DockerCommand::Exec(Exec {
+            return super::container::exec(Exec {
                 session: false,
                 interactive,
                 tty: !no_tty,
@@ -365,7 +365,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 cwd,
                 user,
                 invocation,
-            }));
+            });
         }
     }
     Ok(0)

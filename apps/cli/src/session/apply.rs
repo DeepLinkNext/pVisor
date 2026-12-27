@@ -13,16 +13,16 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyArgs {
-    /// Session id, stage directory, workspace selector, or container name/id; internal stage paths are refused.
+    /// Container name/ID, task ID, stage directory or workspace selector; internal stage paths are refused.
     #[arg(value_name = "SOURCE")]
     pub selector: PathBuf,
-    /// Select a container's exact staged bind guest path (never a Session selector).
+    /// Select a staged bind by its exact path inside the container.
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
     /// Apply recorded system-root changes as root instead of the project scope.
     /// Requires a root-created stage in root-controlled storage; sudo apply of
-    /// another user's stage is unsupported by same-UID Session locks. This is not an
+    /// another user's stage is unsupported by same-UID task locks. This is not an
     /// atomic system upgrade: filtering package files separately from package
     /// metadata can leave the system/package database inconsistent.
     #[arg(long, help_heading = "Scope")]
@@ -65,7 +65,7 @@ pub(crate) struct ApplyArgs {
     #[arg(long, conflicts_with = "interactive", help_heading = "Output")]
     #[serde(default)]
     pub json: bool,
-    /// Session lookup storage.
+    /// Task lookup storage.
     #[arg(long, value_name = "DIR", default_value = DEFAULT_STORAGE, help_heading = "Storage")]
     pub store: PathBuf,
 }
@@ -559,7 +559,7 @@ mod tests {
         for warning in [
             "not an atomic system upgrade",
             "package metadata",
-            "same-UID Session locks",
+            "same-UID task locks",
         ] {
             assert!(help.contains(warning), "{help}");
         }

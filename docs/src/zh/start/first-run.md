@@ -71,7 +71,7 @@ pvisor ps -a
 | 名称已存在 | 用 `pvisor ps -a` 检查，选新名称；只清理确认属于本次演示的容器。 |
 | `exec` 找不到运行实例 | 用 `pvisor ps -a` 核对状态和名称，确认没有超过 `sleep` 时限。 |
 
-这些命令管理由 VM 隔离的容器；参数与卷的持久化规则见[容器参考](../reference/cli.md#container-commands)。未配置卷的演示不需要 Session 的 review/apply/drop。
+这些命令管理由 VM 隔离的镜像容器；参数与卷的持久化规则见[容器参考](../reference/cli.md#container-commands)。这里没有暂存挂载，无需处理文件改动。
 
 需要一起运行多个服务时，可使用[实验性 Compose](../reference/cli.md#compose)。
 
@@ -111,13 +111,13 @@ pwd
 运行下面的命令：
 
 ```bash
-pvisor run --network none @host sh -c '
+pvisor run --name edit-demo --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
 ```
 
-等待命令结束并回到终端提示符。`@host` 用 `spawn --safe` 预设启动 Host Session。`--network none` 拒绝出站网络并关闭 Gateway 捕获。`@host` 后面是程序及其参数。如果安装的版本尚不支持 `@host`，请在 `sh` 前使用 `pvisor spawn --safe --executor host --overlaynet-deny-all --gateway-mode off --`。
+`edit-demo` 是容器名。`@host` 直接使用 Linux 宿主内核和本机工具，自动暂存工作区改动，不启动 VM。`--network none` 拒绝出站网络并关闭 Gateway 捕获。若名称已占用，请换一个新名字，后续命令也用新名字。版本不支持 `@host` 时，请先[更新 CLI](installation.md#install-cli)。
 
 命令将内容写入文件，没有终端输出。两个文件应留在暂存区。检查它们是否都没有出现在原目录：
 
@@ -131,33 +131,31 @@ test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
 Workspace unchanged
 ```
 
-如果没有这行输出，请先停止后续合入操作，确认暂存 Session 成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
+如果没有这行输出，请先停止后续合入操作，确认容器成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
 
 ### 3. 审查暂存改动 {#review-changes}
 
-查看刚才 Session 的状态和文件差异：
+找到已退出的容器，按名称查看文件差异：
 
 ```bash
-pvisor status last
-pvisor review last --diff
+pvisor ps -a
+pvisor review edit-demo --diff
 ```
 
-`status` 应表明任务已停止；`review` 应列出 `hello.txt` 和 `scratch.txt` 两项新增，内容分别为 `Hello from pVisor` 和 `Temporary notes`。输出中的身份、路径和时间会随运行变化。
+`ps -a` 应列出已退出的 `edit-demo`；`review` 应列出 `hello.txt` 和 `scratch.txt` 两项新增，内容分别为 `Hello from pVisor` 和 `Temporary notes`。输出中的 ID、路径和时间会随运行变化。
 
-这里的 `last` 指当前工作区最近登记的 Session。完成本教程前不要在这个目录启动另一个 Session，否则 `last` 会指向新的任务。实际并行任务请使用明确的 [Session 身份](../reference/sessions.md)。
-
-还可以在只读的任务视图中查看文件：
+也可以在暂存区的只读视图中查看文件：
 
 ```bash
-pvisor inspect --files last -- cat hello.txt
+pvisor inspect --files edit-demo -- cat hello.txt
 ```
 
-预期输出 `Hello from pVisor`。你可以在 Session 内读取这个文件；直接在原目录执行 `cat hello.txt` 仍应提示文件不存在。
+预期输出 `Hello from pVisor`。直接在原目录执行 `cat hello.txt` 仍应提示文件不存在。
 
 写入原目录前，先预览所选路径：
 
 ```bash
-pvisor apply last --path hello.txt --dry-run --diff
+pvisor apply edit-demo --path hello.txt --dry-run --diff
 ```
 
 预览应只包含 `hello.txt`，两个文件仍留在暂存区。
@@ -167,7 +165,7 @@ pvisor apply last --path hello.txt --dry-run --diff
 假设你想保留问候文件，但不要临时笔记。只接受 `hello.txt`：
 
 ```bash
-pvisor apply last --path hello.txt
+pvisor apply edit-demo --path hello.txt
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
@@ -186,16 +184,17 @@ scratch.txt: absent
 确认不需要临时笔记后，丢弃剩余候选：
 
 ```bash
-pvisor drop last
+pvisor drop edit-demo
+pvisor rm edit-demo
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
 
-应再次看到相同的两行结果。`drop` 不会删除已经合入的 `hello.txt`。
+应再次看到相同的两行结果。`drop` 丢弃剩余改动，`rm` 释放容器名。两者都不会删除已经合入的 `hello.txt`。
 
 ### 刚才发生了什么？ {#what-happened}
 
-| 操作 | Session 中的文件 | 原目录中的文件 |
+| 操作 | 暂存区中的文件 | 原目录中的文件 |
 | --- | --- | --- |
 | `run @host` 完成 | 两个文件均为候选改动 | 两个文件均不存在 |
 | `apply --path hello.txt` 完成 | 临时笔记仍待处理 | 只有 `hello.txt` |
@@ -210,13 +209,13 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 | `pvisor: command not found` | 激活安装环境，或检查原生包的 `bin` 是否在 `PATH`；见[安装检查](installation.md#verify-installation)。 |
 | FUSE 或挂载失败 | 按[平台准备](installation.md#local-prerequisites)检查 Linux 设备与挂载工具。 |
 | `setgroups`、`uid_map` 或 user namespace 权限错误 | 检查系统的 user namespace 与 AppArmor 策略；见 [Host 执行器](../guides/executors/host.md)。 |
-| `last` 找不到任务或指向别的任务 | 回到启动 Session 的目录，用记录的 Session 身份定位；见 [Session 与存储](../reference/sessions.md)。 |
-| `apply` 拒绝执行 | 确认 Session 已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
+| 容器名与本地路径冲突 | 用 `pvisor ps -a --no-trunc` 查找[完整容器 ID](../reference/sessions.md)，用它代替名称。 |
+| `apply` 拒绝执行 | 确认容器已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
 
-`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：普通 Host Session 默认直接写入原工作区。
+`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：它默认在宿主上直接写入原工作区。
 
 ## 下一步 {#next-steps}
 
 离线演示跑通后，[接入你已经在用的 Agent 或脚本](../guides/agents/index.md)。在自己的项目里试一个小任务：先检查 diff，再写回选中的文件或丢弃提案。遇到冲突时，参照[审查与应用指南](../guides/review-apply.md)。
 
-如果先试了容器，可以继续做 [VM 工具执行示例](infrastructure.md)，用调用脚本收集结构化结果。命令参数、Session 定位和存储规则见 [CLI 参考](../reference/cli.md)。
+如果先试了镜像容器，可以继续做 [VM 工具执行示例](infrastructure.md)，用调用脚本收集结构化结果。命令参数、容器查找和存储规则见 [CLI 参考](../reference/cli.md)。

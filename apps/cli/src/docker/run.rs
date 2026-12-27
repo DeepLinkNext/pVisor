@@ -1,7 +1,7 @@
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
 
-pub(super) fn start(args: Run) -> anyhow::Result<i32> {
+pub(super) fn start(args: Run, features: Vec<pvisor::features::Feature>) -> anyhow::Result<i32> {
     match args.invocation[0].as_str() {
         HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR => {
             let container = crate::session::args::ContainerLaunch {
@@ -11,8 +11,9 @@ pub(super) fn start(args: Run) -> anyhow::Result<i32> {
             let mut run = if args.invocation[0] == HOST_PROCESS_SELECTOR {
                 args.into_host_run()?
             } else {
-                args.into_root_stage()?.into_run()?
+                args.into_root_run()?
             };
+            run.features = features;
             run.container_launch = Some(container);
             Frontend::new()?.call(SessionCommand::Run(Box::new(run)))
         }

@@ -30,9 +30,9 @@ nav = [
       { "Pi、DSH 和 Codex 插件" = "guides/agents/plugins.md" },
       { "任意脚本与自动化命令" = "guides/agents/custom-scripts.md" },
     ] },
-    { "执行器" = [
+    { "执行环境" = [
       { "选择执行环境" = "guides/executors/index.md" },
-      { "host 执行器" = "guides/executors/host.md" },
+      { "本机工具与宿主内核" = "guides/executors/host.md" },
       { "原生 OCI 容器" = "guides/executors/container.md" },
       { "pVisor VM" = "guides/executors/vm.md" },
     ] },
@@ -51,7 +51,7 @@ nav = [
     ] },
     { "任务学习路线" = [
       { "按任务学习 pVisor" = "cases/index.md" },
-      { "1. 从一个命令到一个 Session" = "cases/01-first-session.md" },
+      { "1. 运行原生任务" = "cases/01-first-session.md" },
       { "2. 先审查，再接受文件改动" = "cases/02-review-and-decide.md" },
       { "3. 保存提案，探索另一条分支" = "cases/03-checkpoint-and-fork.md" },
       { "4. 为不可信任务声明边界" = "cases/04-boundaries.md" },
@@ -75,7 +75,7 @@ nav = [
       { "配置文件参考" = "reference/config.md" },
       { "策略字段参考" = "reference/policy.md" },
       { "Run Bundle 格式" = "reference/run-bundle.md" },
-      { "Session 用法与存储" = "reference/sessions.md" },
+      { "容器与任务的查找和存储" = "reference/sessions.md" },
       { "机器可读输出" = "reference/json-output.md" },
       { "环境变量" = "reference/env-vars.md" },
       { "退出码与错误" = "reference/exit-codes.md" },
@@ -85,7 +85,7 @@ nav = [
   ] },
   { "基本概念" = [
     { "pVisor 概览" = "why/index.md" },
-    { "核心概念" = "concepts/sessions.md" },
+    { "容器与暂存改动" = "concepts/sessions.md" },
     { "核心功能" = [
       { "文件级监管与隔离" = "concepts/staging.md" },
       { "沙箱生命周期管理" = "concepts/lifecycle.md" },
@@ -205,7 +205,7 @@ nav = [
     ] },
     { "测试与语义规格" = [
       { "测试与 Scrut" = "community/testing.md" },
-      { "pVisor Session 用户场景与回归示例" = "reference/cases.md" },
+      { "任务场景与回归示例" = "reference/cases.md" },
       { "暂存、应用与丢弃规格（未审核草稿）" = "cases/06-stage-apply.md" },
     ] },
     { "发布与维护" = [

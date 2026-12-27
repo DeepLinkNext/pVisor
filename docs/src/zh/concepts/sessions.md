@@ -1,13 +1,23 @@
-# 核心概念 {#session}
+# 容器与暂存改动 {#session}
 
-pVisor 为沙箱增加面向 Agent 任务的管理能力，在 Host 侧管理访问边界、执行生命周期、任务状态与资源。Agent 的命令与工具在沙箱内执行，文件与网络接口连接环境内外的交互，任务记录关联执行过程与结果，状态与资源管理支持任务的持续运行和多次尝试。
+**用容器运行程序，用暂存区保留待审查的文件改动。** 用 `pvisor run --name edit …` 启动容器后，`pvisor ps -a` 可以找到已退出但未删除的容器。后续用同一个容器名 `edit` 或完整容器 ID 查看结果和处理改动。
 
+## 容器退出后，改动去哪了？ {#session-lifecycle}
 
-## Session 生命周期 {#session-lifecycle}
+从镜像启动的容器使用独立 Linux VM，默认不挂载项目。在 Linux 上，用 [`:stage` 挂载项目](../reference/cli.md#container-staged-binds)可先审查再写回；`:rw` 直接写入宿主目录。要使用本机工具，Linux 上的 `run @host` 使用宿主内核并自动暂存工作区改动，不启动 VM。
 
-Session 是对外统一的持久工作管理对象。执行停止后，策略、工作区变更、检查点和执行历史仍可保留。每次启动或恢复执行使用新的 `execution_id`；这个内部身份用于阻止上一轮执行的延迟消息或回执控制后继执行。
+在[首次运行](../start/first-run.md#agent-style)中，`edit-demo` 创建了两个文件。容器退出后，原目录里还没有它们：
 
-Rust 中，`Session` 保存持久化延续状态，`SessionService` 协调生命周期和工作区操作，`SessionRun` 在受管理执行期间持有完成流程。执行器接收当前执行的 `ExecutionContext`，它不是另一项持久会话。执行收尾回收进程、VM、代理和挂载，保留的暂存文件仍可 review、apply 或 drop。
+| 对容器的操作 | 原工作区 | 仍待处理的改动 |
+| --- | --- | --- |
+| `pvisor review edit-demo --diff` | 两个文件都不存在 | 两个文件 |
+| `pvisor apply edit-demo --path hello.txt` | 只有 `hello.txt` | `scratch.txt` |
+| `pvisor drop edit-demo` | 仍然只有 `hello.txt` | 无 |
+| `pvisor rm edit-demo` | 仍然只有 `hello.txt` | 无，容器名已释放 |
+
+`drop` 只丢弃未接受的改动，不删除容器，也不撤销已写回的文件或远程请求。先处理完暂存改动，再用 `rm` 清理容器。
+
+并行尝试不同方案时，为每个容器取不同的名字。需要自定义执行策略时可用 `spawn` 启动[原生任务](../reference/sessions.md#selectors)；普通宿主任务默认直写工作区，也不一定出现在 `ps` 中。
 
 ## 系统架构 {#objects}
 
@@ -69,13 +79,10 @@ Agent 发起工具调用，Host 侧的 pVisor 与执行后端负责访问监管�
 
 ## 任务、执行与记录 {#task-records}
 
-- **任务（Session）**：pVisor 原生工作流中持续管理的一项工作，关联命令、执行记录及启用暂存后的候选改动。命令结束后，仍可通过同一个 Session 查询结果、审查和处理文件改动。
-- **执行实例（Execution）**：Session 的一次具体执行，用于区分不同执行过程。一个 Execution 可以运行包含多轮工具调用的 Agent 程序。
+- **执行实例（Execution）**：容器或原生任务的一次执行。Agent 在一次执行中可以多次调用工具。
 - **运行记录包（Run Bundle）**：汇集任务与执行身份、退出状态、输出、实际控制生效的证据，以及启用暂存后的文件变化等信息，供审查、诊断和上层系统读取。
 
-一项工作以 Session 标识，具体运行以 Execution 区分，执行信息通过 Run Bundle 汇集和查看。从受支持的完整执行检查点恢复时，Session 身份保持不变，并创建新的 Execution；分叉探索则创建新的 Session，并保留来源关系。
-
-执行完成不等于接受文件改动，是否 Apply 由调用方审查后决定。
+从受支持的挂起检查点 `resume` 时，任务 ID 不变；用 `fork` 分叉时，子任务有独立的 ID。运行时如何保存这些身份和执行历史，见[执行模型](../design/execution-model.md)。
 
 <span id="session-storage"></span>
 <span id="_1"></span>
@@ -86,11 +93,11 @@ Agent 发起工具调用，Host 侧的 pVisor 与执行后端负责访问监管�
 <span id="retention-and-cleanup"></span>
 <span id="storage-location"></span>
 
-具体用法见[Session 用法与存储](../reference/sessions.md)，记录字段见[Run Bundle 格式](../reference/run-bundle.md)。
+具体用法见[容器与任务的查找和存储](../reference/sessions.md)，记录字段见[Run Bundle 格式](../reference/run-bundle.md)。
 
 <span id="interfaces"></span>
 
-以上概念描述原生 Session 工作流；独立容器和 daemon sandbox 使用各自的身份及接口，支持范围见[接入方式矩阵](../guides/infrastructure/integration.md)。
+daemon 的沙箱 ID 不能用作本地容器或任务 ID，支持范围见[接入方式矩阵](../guides/infrastructure/integration.md)。
 
 ## 状态与资源 {#state-resources}
 

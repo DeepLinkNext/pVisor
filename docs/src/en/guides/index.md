@@ -6,9 +6,9 @@ When an agent fixes a failing test, its source edits, tests, and scratch notes c
 
 1. ### Prepare a task you can check {#prepare}
 
-    Complete [installation and platform setup](../start/installation.md), then validate staging and review with the offline task in [your first run](../start/first-run.md). The demonstration needs no model account and lets you compare the host workspace with candidate files in the Session.
+    Complete [installation and platform setup](../start/installation.md), then validate staging and review with the offline task in [your first run](../start/first-run.md). The demonstration needs no model account and lets you compare the host workspace with candidate files in the task.
 
-    The steps below use `pvisor spawn` to start a native Session. If your tools are in a container image, Linux also supports [staged project mounts](../reference/cli.md#container-staged-binds) with `pvisor run`. After exit, apply writes selected files back to the mount source, not the whole container to the host.
+    The steps below use `pvisor spawn` to start a native task. If your tools are in a container image, Linux also supports [staged project mounts](../reference/cli.md#container-staged-binds) with `pvisor run`. After exit, apply writes selected files back to the mount source, not the whole container to the host.
 
 1. ### Choose execution boundaries {#boundaries}
 
@@ -16,7 +16,7 @@ When an agent fixes a failing test, its source edits, tests, and scratch notes c
 
     Explicitly select staging when file changes need acceptance afterward: `--safe` requests preset controls and stages the workspace; `--stage PATH` selects its storage location. Ordinary host execution writes through by default. See [CLI staging and storage](../reference/cli.md#暂存与存储) for writes and cleanup at each location.
 
-    For a custom stage, choose a fresh directory outside the project for each task. Address subsequent commands through that path or an explicit Session identity. [Sessions and storage](../concepts/sessions.md) defines the lookup scope of `last`.
+    For a custom stage, choose a fresh directory outside the project for each task. Address subsequent commands through that path or a specific task ID. [Finding containers and tasks](../reference/sessions.md) defines the lookup scope of `last`.
 
 1. ### Run a task with acceptance criteria {#run-task}
 
@@ -79,7 +79,7 @@ For local tasks, use [trajectory capture](capture.md) to track model interaction
 
 ## Extend to parallel tasks and CI {#automation}
 
-Give parallel tasks separate workspaces, stages, and Session identities. Collect results with the [parallel-agent workflow](parallel-agents.md#batch), then coordinate applying them to one target tree. You or your review process still determine acceptance as task volume increases.
+Give parallel tasks separate workspaces, stages, and task IDs. Collect results with the [parallel-agent workflow](parallel-agents.md#batch), then coordinate applying them to one target tree. You or your review process still determine acceptance as task volume increases.
 
 [CI workflows](ci.md) separate execution outcomes, artifact upload, and accepting changes. Retain failure and timeout evidence so review can decide whether to rerun, repair, or discard.
 

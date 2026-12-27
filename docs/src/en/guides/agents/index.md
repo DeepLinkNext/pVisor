@@ -1,5 +1,5 @@
 ---
-description: Run Claude Code, Codex CLI, or any script as a pVisor Session with workspace staging, network policy, and a recorded Run Bundle.
+description: Run Claude Code, Codex CLI, or any script as a pVisor task with workspace staging, network policy, and a recorded Run Bundle.
 ---
 
 # Connect your agent
@@ -12,7 +12,7 @@ To start independent staged tasks from an existing conversation, install the [Pi
 
 1. ### Check the agent and authentication {#prepare-agent}
 
-    Check the command in the terminal where you will launch the Session, for example Claude Code:
+    Check the command in the terminal where you will launch the task, for example Claude Code:
 
     ```bash title="Shell"
     command -v claude
@@ -20,7 +20,7 @@ To start independent staged tasks from an existing conversation, install the [Pi
 
     Expect an executable path. Host execution needs the command installed locally. VM or OCI execution needs it installed in the image; the host installation does not automatically carry over.
 
-    Choose model authentication with the [Claude Code](claude-code.md) or [Codex CLI](codex.md) guide. For API keys, set the variable in the current terminal using your existing credential manager and pass it explicitly. Keep real keys out of project files and example commands. HOME isolation may hide host login state; check that the agent can authenticate in the Session.
+    Choose model authentication with the [Claude Code](claude-code.md) or [Codex CLI](codex.md) guide. For API keys, set the variable in the current terminal using your existing credential manager and pass it explicitly. Keep real keys out of project files and example commands. HOME isolation may hide host login state; check that the agent can authenticate in the task.
 
 1. ### Launch from the project directory {#launch-agent}
 
@@ -30,7 +30,7 @@ To start independent staged tasks from an existing conversation, install the [Pi
     pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
-    Specify the goal, allowed file scope, and required tests. Wait for the agent to finish and exit back to the launching terminal. For model connectivity or dependency-download failures, check destinations and credentials against the network table below. Retain errors and Session records before changing configuration and retrying.
+    Specify the goal, allowed file scope, and required tests. Wait for the agent to finish and exit back to the launching terminal. For model connectivity or dependency-download failures, check destinations and credentials against the network table below. Retain errors and task records before changing configuration and retrying.
 
 1. ### Review and accept results {#accept-results}
 

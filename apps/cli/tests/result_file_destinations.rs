@@ -89,7 +89,7 @@ fn assert_unstarted(root: &Path, destination: &Path, prepared: bool) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--result-file must be outside Session storage"),
+            .contains("--result-file must be outside task storage"),
         "expected explicit destination refusal before execution: {output:?}"
     );
     assert_eq!(

@@ -37,7 +37,7 @@ impl From<RamStorage> for SnapshotRamStorage {
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
-    /// Explicit Session id, stage path, run.json, or last.
+    /// Explicit task ID, stage path, run.json or last.
     pub session: PathBuf,
     #[arg(long, short = 'o', default_value = super::DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -222,7 +222,7 @@ enum CheckpointCommand {
         #[arg(long, default_value = "120s")]
         timeout: super::args::DurationMs,
     },
-    /// List immutable savepoints belonging to a Session.
+    /// List immutable savepoints belonging to a task.
     List {
         #[command(flatten)]
         selection: Selection,
@@ -239,7 +239,7 @@ enum CheckpointCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Delete an unreferenced savepoint; workspace savepoints require a stopped Session.
+    /// Delete an unreferenced savepoint; workspace savepoints require a stopped task.
     Delete {
         #[command(flatten)]
         selection: Selection,
@@ -253,7 +253,7 @@ enum CheckpointCommand {
         selection: Selection,
         #[arg(long)]
         json: bool,
-        /// Omit to collect both stores; execution collection can run on a suspended Session.
+        /// Omit to collect both stores; execution collection can run on a suspended task.
         #[arg(long, value_enum)]
         kind: Option<Kind>,
     },
@@ -265,7 +265,7 @@ enum CheckpointCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Import a rootfs into the Session's immutable base store.
+    /// Import a rootfs into the task's immutable base store.
     ImportBase {
         #[command(flatten)]
         selection: Selection,
@@ -604,7 +604,7 @@ fn emit(json: bool, mut value: serde_json::Value) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!(
-            "{}: Session {}",
+            "{}: task {}",
             value["operation"].as_str().unwrap_or("checkpoint"),
             value["session_id"].as_str().unwrap_or("-")
         );

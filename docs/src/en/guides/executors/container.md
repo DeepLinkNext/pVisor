@@ -16,7 +16,7 @@ Install `runc` (the default) or select `crun` explicitly. The example below assu
 
 ## How it works
 
-pVisor prepares the workspace and proxy on the host and writes the workload argv into the OCI bundle. The OCI runtime starts the workload. One host Session owns the deadline, output, result, and any workspace changes retained for review.
+pVisor prepares the workspace and proxy on the host and writes the workload argv into the OCI bundle. The OCI runtime starts the workload. One host task owns the deadline, output, result, and any workspace changes retained for review.
 
 ```bash
 pvisor spawn --executor container \

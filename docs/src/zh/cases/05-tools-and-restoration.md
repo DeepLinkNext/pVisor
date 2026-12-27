@@ -1,6 +1,6 @@
 # 5. 回放轨迹与选择恢复工具
 
-先判断要恢复的是文件提案、Agent 历史，还是完整机器执行状态。workspace checkpoint 用于文件提案；`pvisor-replay` 处理 Agent 原生轨迹；Session execution checkpoint 保存受支持 VM 的完整状态。暂存文件通过 review/apply/drop 审查处理。Gateway 用于模型路由和捕获，cache/memory-pool 用于执行基础设施，不是 Session checkpoint 的替代入口。
+先判断要恢复的是文件提案、Agent 历史，还是完整机器执行状态。workspace checkpoint 用于文件提案；`pvisor-replay` 处理 Agent 原生轨迹；任务 execution checkpoint 保存受支持 VM 的完整状态。暂存文件通过 review/apply/drop 审查处理。Gateway 用于模型路由和捕获，cache/memory-pool 用于执行基础设施，不是任务 checkpoint 的替代入口。
 
 ### S-USE-015：离线准备轨迹，不重跑历史工具
 
@@ -14,11 +14,11 @@
 
 ### S-USE-016：完整执行 checkpoint 必须检查能力
 
-本例的 host Session 不支持 CPU/RAM 保存和恢复；兼容的原生 VM Session 支持。检查 capability，要求不支持的操作明确拒绝，不要偷偷改成 workspace fork。
+本例的 host 任务不支持 CPU/RAM 保存和恢复；兼容的原生 VM 任务支持。检查 capability，要求不支持的操作明确拒绝，不要偷偷改成 workspace fork。
 
-**语义**：execution checkpoint、suspend、resume 和 execution fork 均报告 CAPABILITY_UNSUPPORTED，Session 文件树不变。
+**语义**：execution checkpoint、suspend、resume 和 execution fork 均报告 CAPABILITY_UNSUPPORTED，任务文件树不变。
 
-**违反示例**：忽略 execution 选项或拒绝后修改 Session。
+**违反示例**：忽略 execution 选项或拒绝后修改任务。
 
 运行与断言：[Scrut S-USE-016](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-USE-016.md)。
 

@@ -1,28 +1,39 @@
-# Session usage and storage {#session-storage}
+# Finding containers and tasks {#session-storage}
 
-A **Session** is a persistent unit of work in pVisor: one managed command, its execution evidence, and staged changes.
+Use `pvisor ps -a --no-trunc` to find names and full IDs, including containers that exited but haven't been removed. This works for `run IMAGE`, `run @host` and `run @root`. The last two targets require Linux.
+
+| Goal | Identifier |
+| --- | --- |
+| Check container metadata or logs | Pass a container name or ID to `inspect` or `logs` |
+| Review, accept or discard staged changes | Pass the same container name or full ID to `review`, `apply` and `drop`. For multiple staged binds on an image container, [select the guest path with `--mount`](cli.md#container-staged-binds) |
+| Remove a stopped container | Resolve pending changes first, then pass the name or ID to `rm` |
+
+Review commands give existing paths and `last` precedence over names. Use the full container ID if the name collides with either.
+
+## Finding a native task {#selectors}
+
+`spawn --name` sets a label that need not be unique. Ordinary host tasks may not appear in `ps`. Use the task ID or stage directory instead. For example, with Codex configured and `--safe` staging available, choose a fresh directory outside the project:
 
 ```bash
 pvisor spawn --safe --stage ../stage-001 -- codex
-pvisor status --review ../stage-001
+pvisor status ../stage-001
+pvisor review ../stage-001 --diff
 ```
 
-`pvisor spawn` creates a Session; `status`, `kill --session`, `inspect --files`, `fork`, `apply`, and `drop` operate on it directly, with no `session` subcommand. On disk, the directory and Run Bundle use the `run-*` name.
+In `status` output, `id:` gives the task ID and `stage:` gives the stage directory. Scripts can read `run.run_id` and `run.stage` from `status --json`. The runtime and older CLI output call this persistent identity a Session. You don't need to create one separately.
 
-## Finding it again later {#selectors}
+Inside a stage directory, `last` selects the enclosing task. In a project, it selects the most recently started task in the nearest registered workspace, including tasks registered with an explicit `--stage` path. It does not mean the last container in `ps -a`.
 
-Lifecycle commands accept a selector: a Session ID, a stage directory, `run.json`, or a path within the view.
-
-`last` is a convenience that searches **default storage** only, by current workspace. With `--stage PATH` the Session lives in the stage directory, not default storage, so pass the path or ID explicitly:
+Each command resolves `last` again. If you review A and then start B in the same workspace, `apply last` may select B. To keep working with A, use its stage directory or full ID:
 
 ```bash
 pvisor status --review ../stage-001      # stage path
-pvisor status --review run-20260102-abc  # or the Session ID
+pvisor status --review run-20260102-abc  # or the task ID
 ```
 
-When no Session belongs to the current workspace, pVisor fails instead of substituting another project's Session.
+`last` fails if no task matches. Some internal paths accepted for inspection are invalid for writeback. See the [`apply` reference](cli.md#apply) for accepted sources.
 
-## Storage location {#storage}
+## Native task storage {#storage}
 
 | Invocation | Storage |
 | --- | --- |

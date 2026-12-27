@@ -1,10 +1,19 @@
 ---
-description: Review a staged Session's file changes, apply selected paths, and handle preimage conflicts through the recovery ledger.
+description: Review a staged task's file changes, apply selected paths, and handle preimage conflicts through the recovery ledger.
 ---
 
 # Review and apply changes
 
-Start a staged run from the project directory:
+For a Linux container with a [staged project mount](../reference/cli.md#container-staged-binds) or `@host`, use `pvisor ps -a` to find its name after exit. For example, to preview changes in `src` from a container named `edit`:
+
+```bash
+pvisor review edit --diff
+pvisor apply edit --path src --dry-run --diff
+```
+
+Use the same name instead of `last` in the batch examples below. For multiple staged mounts, add `--mount` with the exact guest path. Resolve pending changes before `pvisor rm edit`.
+
+For a native task, start the agent from the project directory:
 
 ```bash
 pvisor spawn --safe -- codex
@@ -12,9 +21,9 @@ pvisor status --review last
 pvisor inspect --files last -- git status --short
 ```
 
-Without `--stage`, `--safe` keeps workspace changes in the Session store. To choose a location, pass `--stage PATH`, using a fresh directory outside the project for each Run.
+Without `--stage`, `--safe` keeps workspace changes in the task store. To choose a location, pass `--stage PATH`, using a fresh directory outside the project for each Run.
 
-`last` resolves the most recent Session for the current workspace. If you passed `--stage`, address that path instead of `last`. `status --review` shows evidence and changes, and `inspect --files` runs check commands in a read-only view. See [Sessions and storage](../concepts/sessions.md).
+`last` resolves the most recent task for the current workspace. If you passed `--stage`, address that path instead of `last`. `status --review` shows evidence and changes, and `inspect --files` runs check commands in a read-only view. See [Finding containers and tasks](../reference/sessions.md).
 
 ## Apply in batches
 
@@ -44,7 +53,7 @@ Drop removes only the staged changes that have not been applied. It cannot undo 
 
 ## Review order and expected results
 
-Confirm the Session has stopped, then read the record in this order: outcome and exit code → actual file and network boundaries and warnings → denied or failed accesses → net file changes. Allow rules and captures do not replace mandatory-control evidence.
+Confirm the task has stopped, then read the record in this order: outcome and exit code → actual file and network boundaries and warnings → denied or failed accesses → net file changes. Allow rules and captures do not replace mandatory-control evidence.
 
 ```bash
 pvisor status --review --diff ../stage-001
@@ -57,6 +66,6 @@ After a successful selective apply, the host `src` shows the selected changes an
 
 ## Handling conflicts
 
-When a conflict occurs, keep the current workspace and stage; do not delete the preimage or hand-edit the ledger. Compare the host's current files, the staged files, and the original task to decide what to keep. To combine changes from both sides, resolve them explicitly in a fresh Session or a normal Git workflow and then retry; pVisor never performs an automatic three-way merge.
+When a conflict occurs, keep the current workspace and stage; do not delete the preimage or hand-edit the ledger. Compare the host's current files, the staged files, and the original task to decide what to keep. To combine changes from both sides, resolve them explicitly in a fresh task or a normal Git workflow and then retry; pVisor never performs an automatic three-way merge.
 
 Record your final decision before dropping. Applied batches cannot be rolled back by drop, and a full apply or drop cleans the one-time staging data, so fork first when you need another execution.

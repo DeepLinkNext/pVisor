@@ -54,9 +54,13 @@ impl Fixture {
     }
 
     fn review(&self, args: &[&str]) -> String {
+        self.query("review", args)
+    }
+
+    fn query(&self, command: &str, args: &[&str]) -> String {
         self.save();
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .arg("review")
+            .arg(command)
             .arg(self.record.stage_dir())
             .args(args)
             .env("PVISOR_RUN_HOME", self.root.path().join("runs"))
@@ -104,6 +108,22 @@ fn project_diff(text: &str) -> &str {
         .split_once("\nExperimental environment changes")
         .unwrap()
         .0
+}
+
+#[test]
+fn status_shows_one_id_even_when_recorded_ids_differ() {
+    let fixture = Fixture::new(None, Path::new("/"));
+    let text = fixture.query("status", &[]);
+    let ids: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("id: "))
+        .collect();
+    assert_eq!(ids, ["review-fixture"]);
+    assert!(!text.lines().any(|line| line.starts_with("session: ")));
+
+    let json: Value = serde_json::from_str(&fixture.query("status", &["--json"])).unwrap();
+    assert_eq!(json["run"]["run_id"], "review-fixture");
+    assert_eq!(json["run"]["session_id"], "review-session");
 }
 
 #[test]

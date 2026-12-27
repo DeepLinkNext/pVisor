@@ -96,8 +96,9 @@ The built-in [`pvisor daemon`](DAEMON.md) command manages shared services in sep
 Run `mise run setup` before building on Unix to install the guest adapter's Linux musl target.
 Use `pvisor image publish IMAGE --to URI` for lazy images and the Rust cache client to query files.
 `pvisor daemon serve --cache` serves the shared pool. Replay is the only
-companion. Use `pvisor -- COMMAND`
-for explicit workload execution.
+companion. `pvisor -- COMMAND` selects `run @root COMMAND` on Linux x86_64/KVM:
+guest networking is off, writes stay staged and readable host files remain visible.
+There is no fallback to a host process. Use an explicit image on other platforms.
 
 Companion lookup resolves the running executable's real installation directory,
 so Homebrew-style entry symlinks work on macOS as well as Linux. Companions in
@@ -336,18 +337,19 @@ for a staged workspace. `@host` and Host staging requests fail before execution.
 ## Staged system experiments (Linux preview)
 
 On Linux x86_64 with KVM, put `@root` in the image position to run host-installed
-tools without pulling an image. This creates a foreground Session in a VM with
+tools without pulling an image. This creates a foreground container in a VM with
 host `/` as a live, read-only lower. Unlike `spawn --vm --rootfs host`, it retains
 **whole-rootfs changes** after exit, not just workspace edits. Concurrent host
 changes remain visible.
 
 ```bash
-pvisor run -it -v ../experiment:/:stage @root /bin/sh
+pvisor run -it --name experiment @root /bin/sh
 # In the shell: echo changed > example.txt; exit
-pvisor review ../experiment --diff
-pvisor apply ../experiment --path example.txt --dry-run --diff
-pvisor apply ../experiment --path example.txt
-pvisor drop ../experiment
+pvisor review experiment --diff
+pvisor apply experiment --path example.txt --dry-run --diff
+pvisor apply experiment --path example.txt
+# If other changes remain, review them before discarding them with pvisor drop experiment.
+pvisor rm experiment
 ```
 
 With `@root`, `-v PATH:/:stage` selects an unused host directory for the retained
@@ -383,10 +385,15 @@ credentials and implicit loader paths retain the VM's existing environment scrub
 explicit `-e` values have Docker precedence. Unset entries remain absent, including
 HOME, PATH and TMPDIR.
 
-The legacy `pvisor stage` command stays compatible: it uses `--stage PATH` for
-storage and still defaults to `--network bridge`.
+`pvisor stage` is retired. Old invocations fail with migration guidance.
+Move launch options before `@root`, replace `--stage PATH` with `-v PATH:/:stage`,
+and put the command directly after `@root` without a separating `--`.
+Use `--network bridge` explicitly to retain the old network default. `--name`
+now reserves a unique container name. `--feature` is supported for `@root`
+only among `run` targets. `spawn --stage PATH` and image `:stage` binds
+are unchanged.
 
-Accepted `spawn`, `stage`, `run @host` and `run @root` launches register discovery in the
+Accepted `spawn`, `run @host` and `run @root` launches register discovery in the
 selected default Run home even when storage points elsewhere. `last` selects
 the enclosing stage when invoked inside it. Elsewhere it selects the latest
 Session in the nearest registered workspace. Both apply while running and
@@ -403,7 +410,7 @@ default-home index is stale or unavailable.
 
 ### Applying project changes
 
-For `run @root` and new `stage` Sessions, ordinary `apply` selects only changes
+For `run @root`, ordinary `apply` selects only changes
 beneath the recorded launch-time project, even though the stage retains the whole rootfs. Paths and
 globs are project-relative; outside-project changes remain staged. Non-root
 project apply is supported within this restricted contract:
@@ -430,7 +437,7 @@ stage and failed admission refuse entry to the picker.
 `--dry-run` does not write the target, journals, ledger or recovery state and
 does not consume staged changes. Preview locks open only existing lock files
 and leases: missing `session.lock` or required lease files fail closed, without
-creating them. New `stage` startup precreates these observation locks. Old
+creating them. `run @root` precreates these observation locks at startup. Old
 stages missing them remain blocked; preview does not install a compatibility
 adapter or repair storage. Apply still requires a stopped Session and valid
 completion evidence.
@@ -534,7 +541,7 @@ compressed replay runtime. See the runtime's independent-container contract.
 Foreground targets register their names in `PVISOR_RUN_HOME`; image containers
 live in `PVISOR_DOCKER_HOME`. Keep both settings stable. A name must be unique
 across the selected homes. Without `--name`, a foreground target uses its ID.
-Staged safe Host `spawn` and legacy `stage` share ID-based admission. Their
+Staged safe Host `spawn` tasks register by ID. Their
 `--name` values remain repeatable labels. Direct Host tasks are not promoted.
 
 `exec NAME COMMAND` requires a running image VM or a Host owner with an exec
@@ -551,8 +558,10 @@ stage selection. `rm` releases the name after confirmed exit and resolution of
 pending changes, preserving the stage and evidence by Session ID. `rm -f`
 cannot bypass review. Neither foreground profile supports `start` or `restart`.
 
-Unknown command names fail closed. Native tasks use explicit `spawn` or
-`pvisor [SESSION_OPTIONS] -- COMMAND`; options-only file-backed `--config` /
+Unknown command names fail closed. A bare `--` requires a command. Global
+`--feature` options do not change the `@root` shorthand. Native tasks use
+explicit `spawn` or the legacy `pvisor SESSION_OPTIONS -- COMMAND` form
+with at least one task option; options-only file-backed `--config` /
 `--spec` invocations remain supported. Leading options are parsed using spawn's
 declarations, but never reinterpret positional commands such as
 `pvisor --config ./docker images` as host workloads.
@@ -1401,8 +1410,7 @@ semantics. These interface changes do not establish a performance result.
   status, inspection, review, apply and export.
   - `spawn.rs` starts a fresh configured Session or a workspace fork. Only the
     fork carries a parent isolation requirement and checkpoint lineage.
-  - `stage.rs` converts a whole-root task into launch arguments. `spec.rs`
-    executes prepared JSON without applying presets or current policy defaults.
+  - `spec.rs` executes prepared JSON without applying presets or current policy defaults.
   - `layout.rs` resolves workspace, lower layers, storage and result destinations.
   - `execution.rs` connects runtime drivers, Owner notifications and cancellation.
     `exec.rs` attaches to the selected live Host sandbox for both `exec`
@@ -1528,7 +1536,7 @@ process. A regression checks removal after joining the owning thread. Abrupt
 process death can still leave temporary evidence and is not claimed cleaned.
 
 The ignored `native_stage_preserves_device_and_inode_across_ancestor_copy_up`
-stage CLI test requires Linux x86_64/KVM and `/usr/bin/python3`. It stages a
+`run @root` test requires Linux x86_64/KVM and `/usr/bin/python3`. It stages a
 write beneath the checkout's mount and checks pathname/open-FD device and inode
 identity across mutable-backing metadata expiry, as well as unchanged host files.
 Use `PVISOR_TEST_LIBRARY_DIR` for a GNU executable's local firmware;

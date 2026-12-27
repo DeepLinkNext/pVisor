@@ -73,6 +73,21 @@ fn linked_frontend_dispatches_companions_from_the_real_installation() {
 }
 
 #[test]
+fn container_workflows_do_not_require_session_terminology() {
+    for name in [
+        "run", "ps", "inspect", "status", "review", "apply", "drop", "export", "rm", "spawn",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args([name, "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(!help.contains("Session"), "{name}: {help}");
+    }
+}
+
+#[test]
 fn container_run_and_session_spawn_have_distinct_help_and_argument_contracts() {
     let temporary = tempfile::tempdir().unwrap();
     for (name, expected, absent) in [
@@ -594,7 +609,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
 }
 
 #[test]
-fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
+fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .env("PATH", "")
         .output()
@@ -614,7 +629,7 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     let core: Vec<_> = agent.into_iter().filter(|name| *name != "replay").collect();
     assert_eq!(
         core.join(" "),
-        "apply checkpoint daemon drop feature fork resume review spawn stage status suspend vm-check"
+        "apply checkpoint daemon drop feature fork resume review spawn status suspend vm-check"
     );
     let positions = [
         "Docker-compatible Commands:",
@@ -667,7 +682,7 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     assert!(String::from_utf8_lossy(&help_command.stdout).contains("Usage: pvisor help"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["--", "/bin/sh", "-c", "printf kernel-dispatched"])
+        .args(["spawn", "--", "/bin/sh", "-c", "printf kernel-dispatched"])
         .output()
         .unwrap();
     assert!(
@@ -771,12 +786,20 @@ fn retired_services_have_no_aliases_or_help_forwarding() {
 }
 
 #[test]
-fn explicit_default_execution_remains_available() {
+fn explicit_host_execution_remains_available() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
     let output = Command::new(&kernel)
-        .args(["--", "/bin/sh", "-c", "printf explicit-workload"])
+        .args([
+            "spawn",
+            "--executor",
+            "host",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf explicit-workload",
+        ])
         .output()
         .unwrap();
     assert!(

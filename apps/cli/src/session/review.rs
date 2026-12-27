@@ -16,9 +16,9 @@ const REVIEW_PATH_LIMIT: usize = 200;
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewArgs {
-    /// Session id, project workspace, run.json, a path inside the Session filesystem, or container name/id.
+    /// Container name/ID, task ID, project workspace, run.json or path inside the staged filesystem.
     pub selector: Option<PathBuf>,
-    /// Select a container's exact staged bind guest path (never a Session selector).
+    /// Select a staged bind by its exact path inside the container.
     #[arg(
         long,
         value_name = "GUEST_PATH",
@@ -92,7 +92,7 @@ pub(crate) fn review(
                 println!("reason: {}", unknown.reason);
                 println!("stage retained: {}", unknown.stage.display());
                 println!(
-                    "recovery: run `pvisor status <selector> --json` with this stage or Session ID to reconcile available receipts"
+                    "recovery: run `pvisor status <selector> --json` with this stage or task ID to reconcile available receipts"
                 );
                 println!(
                     "A missing receipt cannot establish success. Workspace mutation remains blocked."

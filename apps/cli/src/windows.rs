@@ -217,6 +217,12 @@ pub(crate) fn main() -> anyhow::Result<()> {
     }
     use clap::{CommandFactory, FromArgMatches};
     let mut args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--") {
+        eprintln!(
+            "pvisor -- COMMAND requires Linux x86_64/KVM; use pvisor run IMAGE COMMAND on Windows"
+        );
+        std::process::exit(125);
+    }
     let command = Cli::command();
     crate::help::normalize(&command, &mut args, 1);
     let command = crate::help::prepare(command);
