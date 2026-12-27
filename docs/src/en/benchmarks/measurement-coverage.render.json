@@ -44,7 +44,7 @@
     "Measured scope": "Original metrics and sources retained; no matching new measurements"
   },
   "[vm-memory](vm-memory/index.md)": {
-    "Data status": "Historical data",
-    "Measured scope": "Original metrics and sources retained; no matching new measurements"
+    "Data status": "Partially rerun",
+    "Measured scope": "Four instances, three working sets; 10 s idle, readback and private writes, one run each"
   }
 }

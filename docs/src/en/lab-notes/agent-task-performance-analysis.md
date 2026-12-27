@@ -16,7 +16,7 @@ Pin client versions, project inputs and local model responses to compare environ
 
 ## macOS
 
-These workloads were measured on Linux; macFUSE/FSKit overhead and capacity remain unmeasured. Existing macOS/HVF results are retained in [VM startup](../benchmarks/startup.md) and [VM memory](../benchmarks/vm-memory/index.md), and are not substituted for this workload.
+These workloads were measured on Linux; macFUSE/FSKit overhead and capacity remain unmeasured. [VM startup](../benchmarks/startup.md) and the [memory sharing diagnostic](vm-memory-performance-analysis.md) use different workloads and do not supply results for this page.
 
 ## Linux: 2026-10-04 {#results}
 

@@ -21,7 +21,7 @@ This scenario analysis reuses registered local Linux/x86_64 experiments; it make
 - [Active capacity](density.md): shared 2 CPU / 2 GiB / zero swap, five fresh batches per cell, barrier-released Python/Git tasks with 32 MiB private data; failures remain in capacity denominators.
 - [Repair](agent-tasks.md): prepared offline tools, warm caches, three warmups, 60 randomized fixed-plan trials per backend; completion includes launch and exit, excludes inference and preparation. CPU affinity is controlled, but host/container memory is uncapped and tool VMs have 16 GiB.
 - [Replay](replay-fidelity.md): twenty synthetic short prefixes per adapter, three shuffled repetitions, no warmups or cache clearing; exact historical arguments/observations, zero executed tools and unchanged workspace are required.
-- [Startup](startup.md) and [lazy images](lazy-image-startup.md): separate prepared-shell and cold/warm-client experiments; lazy services use local loopback and warm host caches. [Isolation](isolation-tests.md) checks final host/stage state; [VM memory](vm-memory/index.md) uses separate N=1 static readings.
+- [Startup](startup.md) and [lazy images](lazy-image-startup.md): separate prepared-shell and cold/warm-client experiments; lazy services use local loopback and warm host caches. [Isolation](isolation-tests.md) checks final host/stage state; [VM memory](vm-memory/index.md) explains how to evaluate sharing and private writes.
 
 Invalid outputs and failed executions do not enter successful timings; all valid slow samples remain. Counts and separated timing clusters are retained. These cohorts have different memory, cache and workload controls: do not pool them, sum their medians or turn them into a full RL cost ranking.
 

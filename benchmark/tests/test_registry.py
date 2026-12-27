@@ -386,7 +386,7 @@ class NativeCriterionEntryContracts(unittest.TestCase):
         cases = [
             ("not-a-real-entry", "unknown"),
             ("history/filesystem/curves.py", "unknown"),
-            ("history/memory/plot_pool.py", "unknown"),
+            ("history/memory/pool_evidence.py", "unknown"),
             ("history/startup/publish.py", "unknown"),
         ]
         for row in rows:

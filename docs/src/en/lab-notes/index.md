@@ -11,7 +11,7 @@ Complete CSV/JSON, provenance summaries and raw records remain in each batch's l
 | [VM startup performance analysis](vm-startup-performance-analysis.md) | Startup-path breakdowns, regressions, and acceptance records |
 | [VM kernel comparison](guest-kernels.md) | First command, compute, memory and file access with Linux firmware, RNGK and Firecracker |
 | [End-to-end task performance analysis](agent-task-performance-analysis.md) | End-to-end measurements of real agent tasks across executors |
-| [VM memory performance analysis](vm-memory-performance-analysis.md) | Static curves and readback costs for deduplication, shared libraries, and pooling |
+| [VM memory performance analysis](vm-memory-performance-analysis.md) | Four instances with a shared pool: charged memory, PSS, readback and private writes |
 | [Same-host VM pairs: shared ring versus Firecracker networking](native-peer-firecracker.md) | Same-host comparison of 256 B RPC, sustained goodput, and VMM CPU |
 | [OpenSandbox: startup, disk and memory](opensandbox-performance-analysis.md) | Native guest creation wait, compressed image inventory and complete service-group memory |
 | [V2 versus native Docker: storage, startup and memory](image-format-performance-analysis.md) | Same-digest native Docker inventories, CLI readiness and complete deployment memory |
