@@ -561,7 +561,7 @@ def install_smoke(
             _run([str(executable), "--help"], env=env)
 
         _run([str(scripts / "pvisor"), "daemon", "start", "--help"], env=env)
-        _run([str(scripts / "pvisor"), "image", "registry", "--help"], env=env)
+        _run([str(scripts / "pvisor"), "image", "publish", "--help"], env=env)
 
         _run([str(scripts / "pvisor"), "run", "--help"], env=env)
         _run([str(scripts / "pvisor"), "spawn", "--help"], env=env)

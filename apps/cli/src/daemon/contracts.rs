@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub(crate) use super::memory_pool::{PoolConfig, PoolMode};
+use super::previous::LegacyE2b;
 pub(crate) use crate::daemon::runtime::NativeRuntime;
 pub(crate) use crate::daemon::sandbox::Daemon;
-use crate::legacy_images::LegacyE2b;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,8 +91,6 @@ pub(crate) struct NativeRuntimeConfig {
     pub owner: String,
     /// Existing delegated cgroup v2 directory with cpu/memory/pids enabled.
     pub cgroup_root: PathBuf,
-    /// Explicit compatibility catalog only; never consulted for ordinary images.
-    pub legacy_dir: Option<PathBuf>,
     /// Trusted daemon executable implementing the hidden command and VM reentry.
     pub executable: PathBuf,
 }
@@ -108,7 +106,8 @@ pub(crate) struct WarmPoolProfile {
 
 /// Node-wide admission, authentication and durable registry configuration.
 pub(crate) struct Config {
-    pub e2b: super::sandbox::E2bAdmission,
+    pub e2b_cpu_millis: u64,
+    pub e2b_memory_bytes: u64,
     /// Private, current-user-owned durable directory, exclusively locked for this owner.
     pub state_dir: PathBuf,
     /// Lifecycle secret of at least 32 bytes; authenticate ingress and keep records private.

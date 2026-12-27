@@ -2,7 +2,6 @@
 use super::format::{Format, write_table};
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
-use crate::legacy_images::LegacyCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -177,31 +176,17 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
         "conflicting inspect resource types"
     );
     let kind = forced.or(args.kind.as_deref());
-    ensure!(
-        args.images_dir.is_none() || kind != Some("container"),
-        "--images-dir selects images, not containers"
-    );
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let catalog = args.images_dir.map(LegacyCatalog::new);
-    let store = if catalog.is_none() {
-        Some(Store::discover()?)
-    } else {
-        None
-    };
+    let store = Store::discover()?;
     let mut rows = vec![];
     let status = batch(&args.selectors, |selector| {
-        let row = if let Some(catalog) = &catalog {
-            catalog.inspect(selector)?
-        } else {
-            let store = store.as_ref().context("missing image store")?;
-            match kind {
-                Some("image") => store.inspect_image(selector)?,
-                Some("container") => store.inspect_container(selector)?,
-                _ => match store.find_container(selector)? {
-                    Some(container) => store.container_metadata(&container)?,
-                    None => store.inspect_image(selector)?,
-                },
-            }
+        let row = match kind {
+            Some("image") => store.inspect_image(selector)?,
+            Some("container") => store.inspect_container(selector)?,
+            _ => match store.find_container(selector)? {
+                Some(container) => store.container_metadata(&container)?,
+                None => store.inspect_image(selector)?,
+            },
         };
         if let Some(format) = &format {
             println!("{}", format.render(&row)?);

@@ -22,8 +22,6 @@ mod help;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
-mod legacy_images;
-#[cfg(unix)]
 mod replay;
 #[cfg(unix)]
 mod sandbox_validation;

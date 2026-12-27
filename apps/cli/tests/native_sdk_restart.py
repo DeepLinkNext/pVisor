@@ -1,9 +1,9 @@
 """Opt-in E2B SDK check that API restart retains a native VM and stdin session.
 
-Requires a local image or native E2B manifest, KVM and an empty delegated cgroup. The caller
+Requires a local image, KVM and an empty delegated cgroup. The caller
 supplies an unused state directory and OPEN_SANDBOX_API_KEY/E2B_API_KEY. Only this
 script's sandbox is removed; the API process is always stopped on completion.
-Use --warm-pool with the template's exact limits to exercise actual pooling.
+Use --warm-pool with the server's E2B limits to exercise actual pooling.
 """
 
 import argparse
@@ -21,9 +21,6 @@ from e2b import Sandbox
 def run(args):
     state = Path(args.state)
     state.mkdir(mode=0o700, parents=True, exist_ok=False)
-    if not args.image:
-        template = json.loads((Path(args.images_dir) / (args.template + ".json")).read_text())
-        assert template["native_guest"] and template["e2b"]
     key = os.environ.get("OPEN_SANDBOX_API_KEY") or os.environ["E2B_API_KEY"]
     command = [
         args.daemon,
@@ -31,11 +28,8 @@ def run(args):
         "start",
         "--foreground",
         "--sandbox-server",
-        *(
-            ["--sandbox-image", f"{args.template}={args.image}"]
-            if args.image
-            else ["--images-dir", args.images_dir]
-        ),
+        "--sandbox-image",
+        f"{args.template}={args.image}",
         "--cgroup-root",
         args.cgroup_root,
         "--state",
@@ -136,11 +130,9 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--daemon", required=True)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--images-dir", help="Compatibility: existing native catalog")
     parser.add_argument("--cgroup-root", required=True)
     parser.add_argument("--state", required=True)
     parser.add_argument("--template", default="native-e2b")
-    source.add_argument("--image", help="Existing local image instead of a legacy manifest")
+    parser.add_argument("--image", required=True, help="Existing local image")
     parser.add_argument("--warm-pool")
     run(parser.parse_args())

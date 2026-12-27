@@ -32,10 +32,10 @@ loopback TCP sockets. They reuse the CLI's synthetic TLS OCI registry and an
 owned static HTTP repository. No public registry, AWS account, guest, FUSE,
 hypervisor or container service is required. Missing prerequisites are failures,
 including in expected-failure cases.
-S-LAZY-005 uses an amd64 OCI fixture and verifies legacy template transfers.
+S-LAZY-005 uses an amd64 OCI fixture and checks ordinary image transfers after the OCI registry goes offline.
 On arm64, run the other implemented cases with
 `--case S-LAZY-001,S-LAZY-002,S-LAZY-003,S-LAZY-004,S-LAZY-006,S-LAZY-007,S-LAZY-008,S-LAZY-009 --strict`.
-S-LAZY-009 constructs a local prepared fixture from a real native build and
+S-LAZY-009 publishes an ordinary image from a real native build and
 checks the new command workflow on either architecture; it does not replace
 S-LAZY-005's TLS OCI pull prerequisite.
 

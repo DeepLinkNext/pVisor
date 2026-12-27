@@ -172,11 +172,10 @@ fn decorate(command: Command) -> Command {
             }
             if matches!(
                 (path, arg.get_id().as_str()),
-                ("container inspect", "images_dir")
-                    | (
-                        "container exec" | "container kill",
-                        "session" | "output_dir"
-                    )
+                (
+                    "container exec" | "container kill",
+                    "session" | "output_dir"
+                )
             ) {
                 return arg.hide(true);
             }
@@ -228,7 +227,6 @@ fn examples(path: &str) -> &'static [&'static str] {
             "--sandbox-server --sandbox-image ubuntu:24.04 --cgroup-root /sys/fs/cgroup/pvd",
         ],
         "daemon stop" | "daemon status" => &[""],
-        "image registry" => &["--images-dir ./templates list"],
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],
@@ -251,14 +249,10 @@ fn examples(path: &str) -> &'static [&'static str] {
         "export" => &["-o web.tar web", "last --output ./results --path src"],
         "image df" | "image verify" | "vm-check" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
-        "image inspect" => &[
-            "alpine:3.20",
-            "--format '{{.Pvisor.Source}}' alpine:lazy",
-            "base --images-dir ./templates",
-        ],
+        "image inspect" => &["alpine:3.20", "--format '{{.Pvisor.Source}}' alpine:lazy"],
         "image prune" => &["--dry-run", "--until 24h --dry-run"],
         "image prune-staging" => &[""],
-        "images" | "image ls" => &["", "-q", "--images-dir ./templates"],
+        "images" | "image ls" => &["", "-q"],
         "inspect" => &["web", "--format json web", "--files last -- ls"],
         "container inspect" => &["web", "--format json web"],
         "kill" => &["-s TERM web", "--session last"],
@@ -273,13 +267,11 @@ fn examples(path: &str) -> &'static [&'static str] {
             "alpine:3.20",
             "alpine:lazy --from \"$SOURCE\"",
             "alpine:lazy --from \"$SOURCE\" --refresh",
-            "base --images-dir ./templates",
         ],
         "image publish" => &["alpine:3.20 --to file:///tmp/images"],
         "push" | "image push" => &[
             "alpine:3.20 --to file:///tmp/images",
             "myapp:dev --to s3://my-bucket/releases",
-            "base --images-dir ./templates --to gs://my-bucket/templates",
         ],
         "restart" | "container restart" => &["web", "-t 30 web db"],
         "rm" | "container rm" => &["web", "web db"],

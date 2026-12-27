@@ -82,10 +82,6 @@ fn invoke_commit_hook(hook: Option<&CommitHook>, point: CommitPoint) -> anyhow::
 }
 
 impl Store {
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
     pub(crate) fn open(directory: &Path) -> anyhow::Result<(Self, Registry)> {
         fs::create_dir_all(directory)?;
         check_directory(directory)?;
@@ -326,79 +322,18 @@ fn validate_record(id: &str, record: &Record) -> anyhow::Result<()> {
             && record.endpoint_token.len() >= 32,
         "invalid sandbox reservation or credential"
     );
-    if let Some(claim) = &record.claim {
-        super::claims::validate_identity(&claim.identity)?;
-        ensure!(
-            id == format!("sb-{}", claim.identity.claim_id)
-                && claim.request_digest.len() == 64
-                && claim.request_digest.bytes().all(|b| b.is_ascii_hexdigit())
-                && claim
-                    .timeout
-                    .is_none_or(|t| ((if !record.protocol.is_open() { 1 } else { 60 })
-                        ..=365 * 24 * 60 * 60)
-                        .contains(&t)),
-            "invalid durable claim binding"
-        );
-        ensure!(claim.storage_charge > 0, "invalid claim storage charge");
-        // Fixed headroom covers two serialized errors and two status objects.
-        // Bound serialized size, not character count (JSON escaping can expand it).
-        for error in claim.error.iter().chain(
-            claim
-                .creation_result
-                .as_ref()
-                .and_then(|r| r.as_ref().err()),
-        ) {
-            ensure!(
-                serde_json::to_vec(error)?.len() <= 1024,
-                "claim error exceeds reserved envelope"
-            );
-        }
-        ensure!(
-            serde_json::to_vec(&record.sandbox.status)?.len() <= 1024,
-            "claim status exceeds reserved envelope"
-        );
-        if let Some(Ok(sandbox)) = &claim.creation_result {
-            ensure!(
-                sandbox.id == id && serde_json::to_vec(&sandbox.status)?.len() <= 1024,
-                "invalid claim creation snapshot"
-            );
-        }
-        match claim.phase {
-            super::models::ClaimPhase::Reserved => ensure!(
-                record.sandbox.status.state == "Reserved" && record.sandbox.expires_at.is_none(),
-                "invalid reserved claim"
-            ),
-            super::models::ClaimPhase::Released => ensure!(
-                record.sandbox.status.state == "Failed"
-                    && record.sandbox.expires_at.is_none()
-                    && claim.error.is_some(),
-                "invalid released claim"
-            ),
-            _ => ensure!(
-                record.sandbox.status.state != "Reserved",
-                "invalid launched claim"
-            ),
-        }
-    }
+    ensure!(
+        record.sandbox.status.state != "Reserved",
+        "unsupported distributed reservation"
+    );
     if !record.protocol.is_open() {
         record
             .protocol
             .check_limits(record.cpu_millis, record.memory_bytes)?;
         crate::sandbox_validation::validate_resources(record.cpu_millis, record.memory_bytes)?;
-        let reserved = record
-            .claim
-            .as_ref()
-            .is_some_and(|c| c.phase == super::models::ClaimPhase::Reserved);
-        let released = record
-            .claim
-            .as_ref()
-            .is_some_and(|c| c.phase == super::models::ClaimPhase::Released);
         ensure!(
-            (released
-                || record.env.get(crate::daemon::runtime::ENVD_TOKEN_ENV)
-                    == Some(&record.endpoint_token))
-                && (reserved || released || record.sandbox.expires_at.is_some())
-                && record.claim.as_ref().is_none_or(|c| c.timeout.is_some()),
+            record.env.get(crate::daemon::runtime::ENVD_TOKEN_ENV) == Some(&record.endpoint_token)
+                && record.sandbox.expires_at.is_some(),
             "invalid E2B reservation, credential or deadline"
         );
     }
@@ -465,29 +400,7 @@ fn load_records(path: &Path, owner: &str) -> anyhow::Result<(BTreeMap<String, Re
 // Account the logical snapshot, not repeated per-file owner envelopes, so a
 // valid v1 snapshot at the existing limit remains migratable and manageable.
 pub(super) fn record_weight(id: &str, record: &Record) -> anyhow::Result<usize> {
-    let actual = serde_json::to_vec(record)?.len() + id.len() + 4;
-    if let Some(claim) = &record.claim {
-        // No budget bypass: every byte must fit the admission-time reservation.
-        if actual > claim.storage_charge {
-            return Err(BudgetRejected.into());
-        }
-        Ok(claim.storage_charge)
-    } else {
-        Ok(actual)
-    }
-}
-
-/// Admission-only ceiling: one full record plus a full-record-sized result copy,
-/// plus 8 KiB for phase/status/deadline/error fields, JSON tags and charge digits.
-/// Errors/status objects are each bounded to 1 KiB; public lifecycle operations
-/// never grow env/image/argv/metadata. Persist this charge unchanged in all phases.
-/// Ordinary records retain their original v1-equivalent accounting.
-pub(super) fn claim_storage_charge(record: &Record) -> anyhow::Result<usize> {
-    serde_json::to_vec(record)?
-        .len()
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(record.sandbox.id.len() + 4 + 8192))
-        .context("claim storage charge overflow")
+    Ok(serde_json::to_vec(record)?.len() + id.len() + 4)
 }
 
 fn check_budget(owner: &str, total: usize, count: usize) -> anyhow::Result<()> {
@@ -673,8 +586,30 @@ mod tests {
             memory_bytes: 64 * 1024 * 1024,
             endpoint_token: "fixture-endpoint-token-at-least-32-bytes".into(),
             protocol: Default::default(),
-            claim: None,
         }
+    }
+
+    #[test]
+    fn distributed_records_are_not_admitted_as_local_sandboxes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, mut registry) = Store::open(directory.path()).unwrap();
+        store.initialize(&mut registry).unwrap();
+        store.commit_record(ID, Some(&record(ID))).unwrap();
+        drop(store);
+        let path = directory.path().join("records").join(format!("{ID}.json"));
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(old["record"]["sandbox"]["id"], ID);
+        for phase in ["Reserved", "Launching", "Finished", "Released"] {
+            old["record"]["claim"] = serde_json::json!({"phase":phase});
+            let bytes = serde_json::to_vec(&old).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let error = Store::open(directory.path()).err().unwrap();
+            assert!(format!("{error:#}").contains("unknown field `claim`"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let mut reserved = record(ID);
+        reserved.sandbox.status.state = "Reserved".into();
+        assert!(validate_record(ID, &reserved).is_err());
     }
 
     #[test]
@@ -1053,7 +988,7 @@ mod tests {
     fn e2b_records_bind_profile_credentials_and_deadline() {
         let mut value = record(ID);
         value.protocol =
-            crate::daemon::contracts::Protocol::LegacyE2b(crate::legacy_images::LegacyE2b {
+            crate::daemon::contracts::Protocol::LegacyE2b(crate::daemon::previous::LegacyE2b {
                 cpu_millis: value.cpu_millis,
                 memory_bytes: value.memory_bytes,
                 envd_version: "0.10.2".into(),

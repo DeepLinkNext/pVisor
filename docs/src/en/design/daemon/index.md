@@ -8,10 +8,10 @@
 
 | Owner | Responsibility | Outside its scope |
 | --- | --- | --- |
-| Caller | Workload, prepared image, input versions, retries and business effects | Assuming a timeout proves no execution occurred |
+| Caller | Workload, authorized image, input versions, retries and business effects | Assuming a timeout proves no execution occurred |
 | Daemon | Local admission, ownership, intentions, runtime reconciliation, TTL, authenticated endpoints | Cross-host scheduling or training transactions |
 | Native supervisor | Embedded pVisor/VM, RunHandle, vCPU controls, cgroup identity and guest protocol adaptation | Stage/apply/checkpoint API or automatic node sharing |
-| Prepared image | Pin userspace and select the SDK profile | Replacing lifecycle API authorization |
+| Authorized image | Pin userspace for both SDKs | Replacing lifecycle API authorization |
 | `pvisor-guest` | Shared PID 1, process launch/reaping, file and control protocol | Host HTTP authentication or SDK wire adapters |
 | Native pVisor | VM execution embedded by supervisors; public Session workflow remains separate | Automatic exposure of stage/checkpoint APIs |
 | Native node runtime | Separate immutable backing protocols | Automatic daemon acquisition/sharing |
@@ -26,11 +26,11 @@ Sandbox lifecycle, immutable backing and live RAM have separate owners and failu
 
 Before creating native VMs, bound the total resources of accepted sandboxes on the node. The daemon admits by the sum of hard limits; it does not queue, choose hosts, or infer available capacity from low RSS samples.
 
-OpenSandbox creation must provide a local prepared-image key in `image.uri`, a non-empty argv, and a `resourceLimits` containing only `cpu` and `memory`. CPU accepts integer/decimal cores or millicores; memory accepts bytes and supported decimal/binary suffixes. Amounts must be positive, exactly representable and overflow-checked. An optional platform must match the local Linux architecture. Unsupported snapshot/template, resource requests, network policy, credential proxy, secure access, volumes, image auth, lifecycle hooks and non-empty extensions fail before native creation. Environment and metadata maps are bounded and validated.
+OpenSandbox creation must provide an authorized local image name in `image.uri`, a non-empty argv, and a `resourceLimits` containing only `cpu` and `memory`. CPU accepts integer/decimal cores or millicores; memory accepts bytes and supported decimal/binary suffixes. Amounts must be positive, exactly representable and overflow-checked. An optional platform must match the local Linux architecture. Unsupported snapshot/template, resource requests, network policy, credential proxy, secure access, volumes, image auth, lifecycle hooks and non-empty extensions fail before native creation. Environment and metadata maps are bounded and validated.
 
 ```json
 {
-  "image": {"uri": "prepared-agent-1.1.0"},
+  "image": {"uri": "ubuntu"},
   "entrypoint": ["sleep", "600"],
   "resourceLimits": {"cpu": "500m", "memory": "256Mi"},
   "timeout": 600,
@@ -111,6 +111,6 @@ Partial profiles are pinned to OpenSandbox 1.1.0 and E2B Python SDK 2.59.0. The 
 
 The pressure service has its own validation scope and provides no node-wide memory savings guarantee.
 
-Implementation ownership: `daemon/models.rs` defines schemas/resource validation; `daemon/store.rs` persists per-sandbox records; `daemon/mod.rs` orchestrates admission/lifecycle; `daemon/http.rs` and `daemon/e2b.rs` provide the HTTP profiles. `runtime.rs` owns native supervisors, IPC/cgroups and VM ownership; `native.rs`/`native/` adapt guest process/file protocols; `prepared_image.rs` publishes templates; `cache_component.rs` and `memory_pool.rs` supervise independent components.
+Implementation ownership: `daemon/sandbox/models.rs` defines schemas/resource validation; `daemon/sandbox/store.rs` persists per-sandbox records; `daemon/sandbox/mod.rs` orchestrates admission/lifecycle; `daemon/sandbox/http.rs` and `daemon/sandbox/e2b.rs` provide the HTTP profiles. `runtime.rs` owns native supervisors, IPC/cgroups and VM ownership; `native.rs`/`native/` adapt guest process/file protocols; `cache_component.rs` and `memory_pool.rs` supervise independent components.
 
 Daemon services are private to `pvisor-cli`. Use `pvisor daemon` for local administration and authenticated HTTP routes for sandbox lifecycle operations. See the [service contracts](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md).

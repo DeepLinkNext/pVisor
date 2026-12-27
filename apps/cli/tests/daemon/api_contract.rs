@@ -43,7 +43,8 @@ fn config(dir: &TempDir) -> Config {
         cpu_millis: 1000,
         memory_bytes: 64 * MIB,
         max_timeout_seconds: 86400,
-        e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
+        e2b_cpu_millis: 1000,
+        e2b_memory_bytes: 512 * 1024 * 1024,
     }
 }
 fn create() -> Value {
@@ -234,7 +235,7 @@ fn launch_inputs_are_bounded_without_mutation() {
 }
 #[test]
 fn e2b_validation_checks_version_and_admitted_resources() {
-    let template = crate::legacy_images::LegacyE2b {
+    let template = crate::daemon::previous::LegacyE2b {
         cpu_millis: 1000,
         memory_bytes: 64 * MIB,
         envd_version: "0.10.2".into(),
@@ -539,7 +540,6 @@ async fn native_entrypoints_fail_explicitly_without_usable_platform_state() {
         state_dir: "relative".into(),
         owner: "invalid".into(),
         cgroup_root: "relative".into(),
-        legacy_dir: Some("relative".into()),
         executable: "relative".into(),
     };
     assert!(NativeRuntime::new(cfg).is_err());

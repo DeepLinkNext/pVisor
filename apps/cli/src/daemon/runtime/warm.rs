@@ -67,7 +67,7 @@ pub(crate) fn validate_profiles(profiles: &[WarmPoolProfile], config: &Config) -
 
 struct Job {
     spec: RuntimeSpec,
-    image: ImageBinding,
+    image: Image,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -80,7 +80,7 @@ pub(crate) struct Checkout {
     pub(crate) id: String,
     profile: WarmPoolProfile,
     pool: Weak<Pool>,
-    pending: Option<(Slot, ImageBinding)>,
+    pending: Option<(Slot, Image)>,
 }
 
 impl Checkout {
@@ -173,12 +173,7 @@ impl Pool {
         result
     }
 
-    pub(crate) fn take(
-        self: &Arc<Self>,
-        profile: WarmPoolProfile,
-        name: &str,
-        protocol: &Protocol,
-    ) -> Option<Checkout> {
+    pub(crate) fn take(self: &Arc<Self>, profile: WarmPoolProfile, name: &str) -> Option<Checkout> {
         if *self.shutdown.borrow()
             || !self
                 .ready
@@ -188,10 +183,7 @@ impl Pool {
         {
             return None;
         }
-        let image = self.runtime.resolve_image(name, protocol).ok()?;
-        if image.firmware().is_some() {
-            return None;
-        }
+        let image = self.runtime.resolve_image(name).ok()?;
         let slot = self
             .ready
             .lock()
@@ -372,14 +364,13 @@ fn publish_assignment(
     plan: &Plan,
     directory: &Path,
     spec: RuntimeSpec,
-    image: ImageBinding,
+    image: Image,
 ) -> Result<Identity> {
     validate_spec(&spec)?;
     ensure!(
         spec.id == plan.binding.id
             && spec.cpu_millis == plan.cpu_millis
-            && spec.memory_bytes == plan.memory_bytes
-            && image.matches(&spec.protocol),
+            && spec.memory_bytes == plan.memory_bytes,
         "warm assignment mismatch"
     );
     let identity = Identity {
@@ -388,7 +379,7 @@ fn publish_assignment(
         token: random_token(),
         generation: plan.binding.generation.clone(),
         spec,
-        image,
+        image: ImageBinding::Local(Box::new(image)),
         cgroup: plan.binding.cgroup.clone(),
         cgroup_device: plan.binding.cgroup_device,
         cgroup_inode: plan.binding.cgroup_inode,
@@ -562,7 +553,8 @@ mod tests {
     #[test]
     fn profiles_are_distinct_and_bound_idle_capacity() {
         let config = Config {
-            e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
+            e2b_cpu_millis: 1000,
+            e2b_memory_bytes: 512 * 1024 * 1024,
             state_dir: PathBuf::new(),
             api_key: String::new(),
             public_endpoint: String::new(),

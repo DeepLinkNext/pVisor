@@ -31,7 +31,7 @@ use crate::daemon::contracts::{
 };
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -70,7 +70,7 @@ pub(crate) mod warm;
 pub(crate) const EXECD_PORT: u16 = 44772;
 const EGRESS_PORT: u16 = 18080;
 pub(crate) const ENVD_PORT: u16 = 49983;
-use crate::legacy_images::{LegacyImage, validate_image_profile};
+use super::previous::{LegacyImage, validate_image_profile};
 pub(crate) use crate::sandbox_validation::ENVD_TOKEN_ENV;
 use crate::sandbox_validation::{cpu_quota, validate_argv_env, validate_resources};
 use pvisor::docker::Image;
@@ -604,12 +604,7 @@ impl NativeRuntime {
 #[async_trait::async_trait]
 impl Runtime for NativeRuntime {
     fn allows_image(&self, name: &str) -> bool {
-        if self.local_images.is_empty() {
-            self.config.legacy_dir.is_some()
-                && pvisor::docker::Store::validate_image_key(name).is_ok()
-        } else {
-            self.local_images.contains_key(name)
-        }
+        self.local_images.contains_key(name)
     }
 
     async fn preflight(&self) -> Result<()> {
@@ -668,9 +663,9 @@ impl Runtime for NativeRuntime {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        // The ID is unused under its lock; template errors cannot leave a VM behind.
+        // The ID is unused under its lock; lookup errors cannot leave a VM behind.
         let image = self
-            .resolve_image(&spec.image, &spec.protocol)
+            .resolve_image(&spec.image)
             .map_err(|_| CreateError::new("invalid or unavailable sandbox image", false))?;
         let generation = uuid::Uuid::new_v4().to_string();
         let group_path = self
@@ -689,7 +684,7 @@ impl Runtime for NativeRuntime {
                 token: random_token(),
                 generation,
                 spec: spec.clone(),
-                image,
+                image: ImageBinding::Local(Box::new(image)),
                 cgroup: group_path.clone(),
                 cgroup_device: 0,
                 cgroup_inode: 0,
@@ -853,9 +848,6 @@ impl NativeRuntime {
         if !marker.try_exists()? {
             reject_occupied_unclaimed_registry(&config.state_dir, &config.owner)?;
         }
-        if let Some(dir) = &config.legacy_dir {
-            trusted_directory(dir)?;
-        }
         trusted_file(&config.executable, false)?;
         ensure!(
             config.executable.metadata()?.mode() & 0o111 != 0,
@@ -908,25 +900,12 @@ impl NativeRuntime {
         Ok(())
     }
 
-    fn resolve_image(&self, name: &str, protocol: &Protocol) -> Result<ImageBinding> {
-        let binding = if self.local_images.is_empty() {
-            ImageBinding::Legacy(Box::new(legacy_image(
-                self.config
-                    .legacy_dir
-                    .as_deref()
-                    .context("image not authorized")?,
-                name,
-                &self.config.state_dir,
-            )?))
-        } else {
-            let (image, _) = self
-                .local_images
-                .get(name)
-                .context("image not authorized")?;
-            ImageBinding::Local(Box::new(image.clone()))
-        };
-        ensure!(binding.matches(protocol), "image protocol changed");
-        Ok(binding)
+    fn resolve_image(&self, name: &str) -> Result<Image> {
+        let (image, _) = self
+            .local_images
+            .get(name)
+            .context("image not authorized")?;
+        Ok(image.clone())
     }
 
     /// Consume configuration before handing the owner to the daemon. The optional
@@ -1957,13 +1936,6 @@ fn validate_owner(owner: &str) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn legacy_image(dir: &Path, name: &str, state: &Path) -> Result<LegacyImage> {
-    pvisor::docker::Store::validate_image_key(name)?;
-    let image = read_json(&dir.join(format!("{name}.json")))?;
-    validate_image(&image, state)?;
-    Ok(image)
-}
-
 impl Identity {
     fn pin_image(&self) -> Result<()> {
         if let ImageBinding::Local(image) = &self.image {
@@ -2301,48 +2273,6 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid native record"))
 }
 
-#[derive(Deserialize)]
-struct StoredImagePin {
-    image: ImageBinding,
-}
-
-/// Immutable image handles pinned by durable sandbox preparation or identity.
-/// Image maintenance treats these as GC roots so replacing a template cannot
-/// delete a revision still used by a running or recovering sandbox.
-pub(crate) fn active_image_handles(directory: &Path) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut handles = BTreeSet::new();
-    for entry in entries {
-        let sandbox = entry?.path();
-        let metadata = fs::symlink_metadata(&sandbox)?;
-        if !metadata.is_dir() {
-            continue;
-        }
-        // A tombstone proves native absence; its lingering identity is not a reader.
-        if sandbox.join("tombstone.json").try_exists()? {
-            continue;
-        }
-        for name in ["preparing.json", "identity.json"] {
-            let record = sandbox.join(name);
-            match fs::symlink_metadata(&record) {
-                Ok(metadata) if metadata.is_file() => {
-                    let pin: StoredImagePin = read_json(&record)?;
-                    handles.insert(pin.image.image().cache.handle.clone());
-                }
-                Ok(_) => bail!("sandbox image record is not a regular file"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    Ok(handles.into_iter().collect())
-}
-/// Publish immutable records without replacement. hard_link makes the final
-/// name atomic while preserving create-new semantics; fsync both file and dir.
 fn publish_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     publish_record(path, value, true)
 }
@@ -2657,7 +2587,6 @@ mod tests {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                legacy_dir: Some(directory.parent().unwrap().to_owned()),
                 executable: directory.join("unused"),
             },
             operations: SandboxLocks::default(),
@@ -2671,12 +2600,7 @@ mod tests {
         let mut runtime = runtime_fixture(&identity, &directory);
         let binding = identity.image.image().clone();
         publish_new(
-            &runtime
-                .config
-                .legacy_dir
-                .as_ref()
-                .unwrap()
-                .join("private.json"),
+            &runtime.config.state_dir.join("private.json"),
             &identity.image,
         )
         .unwrap();
@@ -2685,25 +2609,13 @@ mod tests {
             .insert("agent:v1".into(), (binding, None));
         assert!(runtime.allows_image("agent:v1"));
         assert!(!runtime.allows_image("private"));
-        assert!(
-            runtime
-                .resolve_image("private", &Protocol::OpenSandbox)
-                .is_err()
-        );
-        assert!(
-            runtime
-                .resolve_image("../private", &Protocol::OpenSandbox)
-                .is_err()
-        );
-        let open = runtime
-            .resolve_image("agent:v1", &Protocol::OpenSandbox)
-            .unwrap();
-        let e2b = runtime.resolve_image("agent:v1", &Protocol::E2b).unwrap();
-        assert!(matches!(open, ImageBinding::Local(_)));
-        assert!(matches!(e2b, ImageBinding::Local(_)));
-        assert_eq!(open.image().cache.handle, e2b.image().cache.handle);
+        assert!(runtime.resolve_image("private").is_err());
+        assert!(runtime.resolve_image("../private").is_err());
+        let open = runtime.resolve_image("agent:v1").unwrap();
         let mut local = identity;
-        local.image = e2b;
+        local.image = ImageBinding::Local(Box::new(runtime.resolve_image("agent:v1").unwrap()));
+        assert!(local.image.matches(&Protocol::OpenSandbox));
+        assert!(local.image.matches(&Protocol::E2b));
         local.spec.protocol = Protocol::E2b;
         local.spec.entrypoint.clear();
         let value = serde_json::to_value(&local).unwrap();
@@ -2711,29 +2623,11 @@ mod tests {
         assert!(value["spec"].get("e2b").is_none());
         assert_eq!(value["spec"]["protocol"], "e2b");
         let persisted: Identity = serde_json::from_value(value).unwrap();
-        assert_eq!(
-            persisted.image.image().cache.handle,
-            open.image().cache.handle
-        );
+        assert_eq!(persisted.image.image().cache.handle, open.cache.handle);
         let pvisor_core::RunInvocation::Process(process) =
             make_run_spec(&persisted).unwrap().invocation;
         assert_eq!(process.program, "/bin/sleep");
         assert_eq!(process.args, ["infinity"]);
-    }
-
-    #[test]
-    fn active_image_handles_read_preparation_and_identity_but_skip_tombstones() {
-        let temp = tempfile::tempdir().unwrap();
-        let (identity, directory) = identity_fixture(temp.path());
-        let state = directory.parent().unwrap();
-        let handle = identity.image.image().cache.handle.clone();
-
-        publish_new(&directory.join("preparing.json"), &identity).unwrap();
-        publish_new(&directory.join("identity.json"), &identity).unwrap();
-        assert_eq!(active_image_handles(state).unwrap(), vec![handle]);
-
-        publish_new(&directory.join("tombstone.json"), &serde_json::json!({})).unwrap();
-        assert!(active_image_handles(state).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2967,8 +2861,6 @@ mod tests {
     fn constructor_fixture(temp: &Path) -> NativeRuntimeConfig {
         let state = temp.join("daemon");
         private_directory(&state).unwrap();
-        let images = temp.join("images");
-        private_directory(&images).unwrap();
         let executable = temp.join("daemon-executable");
         fs::write(&executable, b"not executed by constructor tests").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2976,7 +2868,6 @@ mod tests {
             state_dir: state,
             owner: "22345678-1234-4234-8234-123456789abc".into(),
             cgroup_root: temp.join("groups"),
-            legacy_dir: Some(images),
             executable,
         }
     }
@@ -3553,7 +3444,6 @@ mod tests {
             state_dir: directory.parent().unwrap().to_owned(),
             owner: identity.owner.clone(),
             cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-            legacy_dir: Some(temp.path().to_owned()),
             executable: temp.path().join("unused"),
         };
         let runtime = NativeRuntime {
@@ -3592,7 +3482,6 @@ mod tests {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                legacy_dir: Some(temp.path().to_owned()),
                 executable: temp.path().join("unused"),
             },
             operations: SandboxLocks::default(),
@@ -3625,7 +3514,6 @@ mod tests {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                legacy_dir: Some(temp.path().to_owned()),
                 executable: temp.path().join("unused"),
             },
             operations: SandboxLocks::default(),
@@ -4090,7 +3978,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn template_lookup_failure_confirms_absence_only_for_unused_id() {
+    async fn image_lookup_failure_confirms_absence_only_for_unused_id() {
         for path in ["absent", "directory", "dangling-symlink"] {
             let temp = tempfile::tempdir().unwrap();
             let (identity, directory) = identity_fixture(temp.path());

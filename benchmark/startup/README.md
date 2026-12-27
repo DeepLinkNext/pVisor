@@ -164,8 +164,8 @@ trial fails the command. `diagnostic.json` and the public Ready table are unchan
 
 [B-DAEMON-WARM-POOL](../REGISTRY.md#b-daemon-warm-pool) compares the same
 optimized native daemon with and without one 4 vCPU / 256 MiB parked slot.
-Prepare an Ubuntu 24.04 native OpenSandbox template with the bundled or
-executable-adjacent Linux firmware; do not pass a template firmware override.
+Use a single Ubuntu 24.04 image in an isolated Docker home and bundled or
+executable-adjacent Linux firmware. The harness authorizes the frozen image ID.
 Prepare the inputs and compile the harness before starting the delegated scope:
 
 ```sh
@@ -185,7 +185,7 @@ Choose four available logical CPUs. Use an otherwise idle KVM host and do not
 run unrelated builds or tests on those CPUs. The scope includes both daemons,
 VMs, brokers and observer. It must be fresh; the harness creates and cleans only
 its own service and instance subtrees. It freezes the executable, Linux
-firmware when external, template manifest and harness for the cohort.
+firmware when external, ordinary image catalog and harness for the cohort.
 
 The client times loopback HTTP from create to `Running` and from create to the
 completed first shell command. Proof of a hit requires consuming the observed

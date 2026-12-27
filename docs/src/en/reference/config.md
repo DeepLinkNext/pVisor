@@ -59,7 +59,7 @@ workload-aware-memory-offloading = true
 
 | Option | Default / meaning |
 | --- | --- |
-| `--sandbox-image [NAME=]IMAGE` | Repeat to authorize local images for both SDKs. For existing manifests only, use `--images-dir PATH` instead. |
+| `--sandbox-image [NAME=]IMAGE` | Required. Repeat to authorize local images for both SDKs. |
 | `--e2b-cpu-millis` / `--e2b-memory-mib` | Per-instance defaults: 1000 millicores and 512 MiB |
 | `--images-max-bytes N` | Opt into periodic shared pool pruning with a soft byte target |
 | `--cgroup-root PATH` | Required: writable delegated cgroup v2 with CPU/memory/PID enabled and `cgroup.kill` |

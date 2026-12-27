@@ -12,7 +12,7 @@
 
 先在本机拉取或构建可信的 linux/amd64 镜像。启动时用 `--sandbox-image [NAME=]IMAGE` 授权，两种 SDK 可以共用同一镜像。带仓库路径的引用请设置短别名。服务不会自动拉取缺失镜像。镜像需包含 `/bin/sh`、`/bin/sleep` 和工作负载工具；E2B Shell 命令还需要 `/bin/bash`。
 
-可重复指定该选项。显式授权后，服务只接受列表中的名称。未指定时仅兼容 `--images-dir` 下已有的原生模板，不开放宿主镜像目录。见[镜像合同](../../design/daemon/operations.md#image-contract)。
+至少指定一个镜像。服务只接受授权列表中的名称，不扫描旧目录，也不开放其他宿主镜像。见[镜像合同](../../design/daemon/operations.md#image-contract)。
 
 ## 安装与启动 {#install}
 
@@ -104,7 +104,7 @@ asyncio.run(main())
 
 ## E2B 接口 {#e2b}
 
-为 `e2b-base` 模板使用固定的官方 SDK，并将数据端点设为包含 `/e2b` 的 URL：
+为 `e2b-base` 镜像别名使用固定的官方 SDK，并将数据端点设为包含 `/e2b` 的 URL：
 
 ```bash
 pip install 'e2b==2.59.0'
@@ -152,7 +152,7 @@ E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 
 - 默认模式在端点 `headers` 中提供随机、沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`。客户端必须保留这些 header；该 token 不授权生命周期操作或访问其他沙箱。
 - 转发到 guest 前会移除控制凭据。调用方提供的 guest execd access token 不会被生命周期 key 替换。
 
-OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates)。
+OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution)。
 
 默认拒绝非 loopback 监听；推荐在可信反向代理终止 TLS，daemon 后端保留 loopback，并用 `--public-endpoint HOST:PORT` 指定外部 authority。显式 `--allow-insecure-listen` 允许远程明文监听，但不安装 TLS。通配地址必须提供 public endpoint；loopback `127.0.0.1:0` 会公布实际分配端口。
 
@@ -204,7 +204,7 @@ JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用
 
 原生 OverlayNet 提供 VM 出口网络。OpenSandbox 网络策略请求不受支持，会被拒绝；拒绝请求不会将出口改为 deny-all。
 
-宿主账户、daemon/firmware 和预制镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
+宿主账户、daemon/firmware 和授权镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
 
 ## 原生任务、缓存与压力调度 {#native}
 
@@ -218,12 +218,12 @@ Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 
 
 | 现象 | 检查 |
 | --- | --- |
-| 绑定前启动失败 | Linux x86_64/KVM、短绝对状态路径、可信 manifest 和真实委派 cgroup v2 |
+| 绑定前启动失败 | Linux x86_64/KVM、短绝对状态路径、已授权的镜像 和真实委派 cgroup v2 |
 | 已有记录的 v1 registry 缺原生 `owner.json` | 保留旧状态／容器；使用全新原生状态，或通过旧 Podman daemon 清理全部 sandbox 后切换 |
 | v2 header 缺原生 `owner.json`，即使 map 为空 | 恢复原始归属状态；不要删除 `records/`、预留或伪造 marker |
 | 状态目录忙 | 其他 daemon 持有独占锁；不要删锁或状态绕过 |
 | 镜像不可用 | 检查本地标签和 `--sandbox-image` 授权列表。启动前先拉取镜像。 |
-| SDK 创建无法就绪 | 确认原生模板、guest 绑定与主进程状态 |
+| SDK 创建无法就绪 | 确认镜像授权、guest 绑定与主进程状态 |
 | 外部端点不可达 | TLS 代理路由、domain/protocol、`--public-endpoint` 与端点提供的 headers |
 | 失败/pause 后准入仍满 | Failed/uncertain/paused 保留硬预留；查询并确认删除 |
 | 过期沙箱仍存在 | 清理是 best effort；检查 daemon 在线时间、生命周期锁与原生清理错误 |

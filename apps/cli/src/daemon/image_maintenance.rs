@@ -1,10 +1,7 @@
 //! Report shared image usage. Periodic pruning of ordinary images requires an explicit quota.
-use crate::legacy_images::LegacyCatalog;
 use pvisor::docker::{PoolPruneOptions, PoolPruneReport, PoolUsage, Store};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
-    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,8 +33,6 @@ struct CacheStats {
 }
 
 struct ImageMaintenance {
-    legacy_dir: Option<PathBuf>,
-    state_dir: PathBuf,
     store: Store,
     max_bytes: Option<u64>,
     cache: Option<CacheStats>,
@@ -69,34 +64,9 @@ fn error_text(error: &anyhow::Error) -> String {
 }
 
 impl ImageMaintenance {
-    #[cfg(test)]
-    fn new(
-        images_dir: PathBuf,
-        state_dir: PathBuf,
-        max_bytes: Option<u64>,
-        cache_endpoint: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let store = Store::open(images_dir.join("store"))?;
-        Ok(Self::for_store(
-            store,
-            state_dir,
-            Some(images_dir),
-            max_bytes,
-            cache_endpoint,
-        ))
-    }
-
-    fn for_store(
-        store: Store,
-        state_dir: PathBuf,
-        legacy_dir: Option<PathBuf>,
-        max_bytes: Option<u64>,
-        cache_endpoint: Option<String>,
-    ) -> Self {
+    fn for_store(store: Store, max_bytes: Option<u64>, cache_endpoint: Option<String>) -> Self {
         let usage = store.pool_usage().ok();
         Self {
-            legacy_dir,
-            state_dir,
             store,
             max_bytes,
             cache: cache_endpoint.map(|endpoint| CacheStats {
@@ -123,31 +93,14 @@ impl ImageMaintenance {
     }
 
     fn run_once(&self) -> anyhow::Result<PoolPruneReport> {
-        let result = (|| {
-            let options = PoolPruneOptions {
+        let result = if self.max_bytes.is_some() {
+            self.store.prune_images(&PoolPruneOptions {
                 keep_storage: self.max_bytes,
                 ..Default::default()
-            };
-            let Some(dir) = &self.legacy_dir else {
-                return if self.max_bytes.is_some() {
-                    self.store.prune_images(&options)
-                } else {
-                    Ok(PoolPruneReport::default())
-                };
-            };
-            let catalog = LegacyCatalog::new(dir.clone()).list()?;
-            let pool = self.store.image_pool_location();
-            let mut roots: BTreeSet<_> = catalog
-                .into_iter()
-                .filter(|(_, image)| image.cache.location == pool)
-                .map(|(_, image)| image.cache.handle)
-                .collect();
-            roots.extend(crate::daemon::runtime::active_image_handles(
-                &self.state_dir,
-            )?);
-            let roots: Vec<_> = roots.into_iter().collect();
-            self.store.prune_images_with_roots(&roots, &options)
-        })();
+            })
+        } else {
+            Ok(PoolPruneReport::default())
+        };
         let usage = self.store.pool_usage().ok();
         let mut state = self
             .state
@@ -285,19 +238,14 @@ async fn run(maintenance: Arc<ImageMaintenance>) {
     }
 }
 
-/// Register one metrics owner. Only legacy stores or an explicit byte target
-/// enable pruning; ordinary pins are collected by the store under the GC lock.
+/// Sample usage at startup and every six hours. Shared pruning requires a byte target.
 pub(crate) fn start_image_maintenance(
     store: Store,
-    state_dir: PathBuf,
-    legacy_dir: Option<PathBuf>,
     max_bytes: Option<u64>,
     cache_endpoint: Option<String>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let maintenance = Arc::new(ImageMaintenance::for_store(
         store,
-        state_dir,
-        legacy_dir,
         max_bytes,
         cache_endpoint,
     ));
@@ -325,11 +273,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_prepared_store_sweep_is_safe_and_reports_metrics() {
+    fn empty_store_sweep_is_safe_and_reports_metrics() {
         let temporary = tempfile::tempdir().unwrap();
         let images = temporary.path().join("images");
-        let state = temporary.path().join("state");
-        let maintenance = ImageMaintenance::new(images, state, Some(0), None).unwrap();
+        let maintenance = ImageMaintenance::for_store(Store::open(images).unwrap(), Some(0), None);
         let report = maintenance.run_once().unwrap();
         assert_eq!(report.removed_revisions, 0);
         assert_eq!(report.removed_objects, 0);
@@ -343,10 +290,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod prepared_tests {
+mod image_tests {
     use super::*;
     use pvisor::docker::build::{BuildOptions, build};
-    use std::{collections::BTreeMap, os::unix::fs::OpenOptionsExt, path::Path};
+    use std::{collections::BTreeMap, path::Path};
 
     fn build_image(store: &Store, context: &std::path::Path) -> pvisor::docker::Image {
         std::fs::create_dir_all(context).unwrap();
@@ -395,19 +342,6 @@ mod prepared_tests {
         }
     }
 
-    fn write_state_pin(state: &Path, name: &str, prepared: &crate::legacy_images::LegacyImage) {
-        let directory = state.join(name);
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join("identity.json"))
-            .unwrap();
-        serde_json::to_writer(&mut file, &serde_json::json!({"image": prepared})).unwrap();
-        file.sync_all().unwrap();
-    }
-
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn bind_only_operator_selected_images_before_starting_gc() {
@@ -422,7 +356,6 @@ mod prepared_tests {
             state_dir: base.join("state"),
             owner: "test-owner".into(),
             cgroup_root: base.join("groups"),
-            legacy_dir: None,
             executable: std::env::current_exe().unwrap(),
         })
         .unwrap();
@@ -468,82 +401,21 @@ mod prepared_tests {
         age_revisions(&store.image_pool_location());
         let (_, lease) = store.pin_local_image(&image.id).unwrap();
         store.rmi(&image.reference, true).unwrap();
-        let maintenance =
-            ImageMaintenance::for_store(store, temporary.path().join("state"), None, Some(0), None);
+        let maintenance = ImageMaintenance::for_store(store, Some(0), None);
         assert_eq!(maintenance.run_once().unwrap().removed_revisions, 0);
         drop(lease);
         assert_eq!(maintenance.run_once().unwrap().removed_revisions, 1);
     }
 
     #[test]
-    fn prepared_manifest_handles_are_gc_roots() {
-        let temporary = tempfile::tempdir().unwrap();
-        let images = temporary.path().join("images");
-        let store = Store::open(images.join("store")).unwrap();
-        let image = build_image(&store, &temporary.path().join("context"));
-        let prepared = crate::legacy_images::LegacyImage {
-            rootfs: images.join("store"),
-            entrypoint: vec![],
-            cmd: vec![],
-            env: BTreeMap::new(),
-            library_dir: None,
-            e2b: None,
-            pooled_image: image,
-            native_opensandbox: false,
-            native_e2b: false,
-            native_guest: false,
-        };
-        std::fs::write(
-            images.join("keep.json"),
-            serde_json::to_vec(&prepared).unwrap(),
-        )
-        .unwrap();
-        let state = temporary.path().join("state");
-        let maintenance = ImageMaintenance::new(images, state, Some(0), None).unwrap();
-        let report = maintenance.run_once().unwrap();
-        assert_eq!(report.removed_revisions, 0);
-        let value = maintenance.snapshot();
-        assert_eq!(value["gc"]["runs"], 1);
-        assert!(value["pool"]["revisions"].as_u64().unwrap() >= 1);
-    }
-
-    #[test]
-    fn active_sandbox_pin_prevents_reclaiming_a_replaced_template() {
-        let temporary = tempfile::tempdir().unwrap();
-        let images = temporary.path().join("images");
-        let state = temporary.path().join("state");
-        let store = Store::open(images.join("store")).unwrap();
-        let image = build_image(&store, &temporary.path().join("context"));
-        let prepared = crate::legacy_images::LegacyImage {
-            rootfs: images.join("store"),
-            entrypoint: vec![],
-            cmd: vec![],
-            env: BTreeMap::new(),
-            library_dir: None,
-            e2b: None,
-            pooled_image: image,
-            native_opensandbox: false,
-            native_e2b: false,
-            native_guest: false,
-        };
-        for image in store.images().unwrap() {
-            store.rmi(&image.reference, true).unwrap();
-        }
-        write_state_pin(&state, "running", &prepared);
+    fn maintenance_never_prunes_shared_images_without_a_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let image = build_image(&store, &tmp.path().join("context"));
+        store.rmi(&image.reference, true).unwrap();
         age_revisions(&store.image_pool_location());
-
-        let maintenance = ImageMaintenance::new(images, state.clone(), Some(0), None).unwrap();
-        let report = maintenance.run_once().unwrap();
-        assert_eq!(report.removed_revisions, 0);
-        assert!(
-            maintenance.snapshot()["pool"]["revisions"]
-                .as_u64()
-                .unwrap()
-                >= 1
-        );
-
-        std::fs::remove_dir_all(&state).unwrap();
-        let report = maintenance.run_once().unwrap();
-        assert_eq!(report.removed_revisions, 1);
+        let maintenance = ImageMaintenance::for_store(store, None, None);
+        assert_eq!(maintenance.run_once().unwrap().removed_revisions, 0);
+        assert_eq!(maintenance.store.pool_usage().unwrap().revisions, 1);
     }
 }

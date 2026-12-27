@@ -155,9 +155,6 @@ pub(super) enum ContainerCommand {
     help_template = crate::cli::COMMAND_HELP
 )]
 pub(super) enum ImageCommand {
-    /// Manage sources only for explicit legacy catalog transfers.
-    #[command(hide = true)]
-    Registry(crate::legacy_images::Registry),
     Build(Box<build::Build>),
     Pull(transfer::Pull),
     Push(transfer::Push),
@@ -215,7 +212,6 @@ impl DockerCommand {
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
-                | ImageCommand::Registry(_)
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
                 | ImageCommand::Df(_)
@@ -548,9 +544,6 @@ pub(super) struct List {
 /// List local images.
 #[derive(Debug, Args)]
 pub(super) struct ListImages {
-    /// Compatibility: query a legacy catalog instead of ordinary images.
-    #[arg(long)]
-    images_dir: Option<PathBuf>,
     /// Print only image IDs.
     #[arg(short, long)]
     quiet: bool,
@@ -576,9 +569,6 @@ pub(super) struct Logs {
 }
 #[derive(Debug, Args)]
 pub(super) struct Inspect {
-    /// Compatibility: inspect a legacy record without downloading it.
-    #[arg(long, conflicts_with = "files")]
-    images_dir: Option<PathBuf>,
     /// Format each result as json or with a template.
     #[arg(short = 'f', long)]
     format: Option<String>,
@@ -782,9 +772,6 @@ pub(super) fn run(
         } => Store::discover()?
             .set_branch_offloaded(&child, false)
             .map(|()| 0),
-        DockerCommand::Image {
-            command: ImageCommand::Registry(args),
-        } => args.run().map(|()| 0),
         DockerCommand::Image {
             command: ImageCommand::Prune(args),
         } => maintenance::prune(args),

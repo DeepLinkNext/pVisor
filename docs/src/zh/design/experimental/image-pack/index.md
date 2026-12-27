@@ -47,7 +47,7 @@ meta/<image-key>/platforms/<platform>/uploads/<upload-id>/
 data/blobs/<aa>/<bb>/<encoded-object-sha256>
 ```
 
-`aa`、`bb` 分别是摘要的前两个和接下来的两个十六进制字符。上述对象路径相对于一个存储根。独立分发包只携带一个固定 revision 和它的依赖，不携带 HEAD、上传日志或其他 revision；另含 `image.json` 和可按 OCI config ID 验证的 `configs/<sha256>.json`。普通镜像和预制模板沿用各自的 `image.json` 记录，底层对象格式相同。
+`aa`、`bb` 分别是摘要的前两个和接下来的两个十六进制字符。上述对象路径相对于一个存储根。独立分发包只携带一个固定 revision 和它的依赖，不携带 HEAD、上传日志或其他 revision；另含 `image.json` 和可按 OCI config ID 验证的 `configs/<sha256>.json`。
 
 | 记录 | 字段与约束 |
 | --- | --- |
@@ -82,7 +82,7 @@ JSON 控制对象使用 UTF-8，V1 schema 拒绝未知或重复字段。摘要�
 ### 生成、发布与导入 {#publication}
 
 1. `build` / 普通 OCI `pull` 准备 rootfs 和 OCI 配置，再按池策略编码。写入者先观察 HEAD 和 CAS token，写并核验不可变依赖，再写 `COMMIT.json`，最后 CAS 更新 HEAD。旧 HEAD 不参与布局；只复用字节一致的完整对象。
-2. `image push --to` 一次固定本地标签指向的镜像，原样导出已验证的编码依赖和 OCI 配置，保留句柄。独立分发包用 `image.json` 原始字节的 SHA-256 作为根路径；先上传依赖，再写 `image.json`，预制模板的 `refs/<name>.json` 随后 CAS 更新。[仓库 URL](../../../reference/shared-image-cache.md) 选择可写的本地目录、S3 或 GCS，或只读 HTTP(S)。
+2. `image push --to` 一次固定本地标签指向的镜像，原样导出已验证的编码依赖和 OCI 配置，保留句柄。独立分发包用 `image.json` 原始字节的 SHA-256 作为根路径；先上传依赖，再写 `image.json`。[仓库 URL](../../../reference/shared-image-cache.md) 选择可写的本地目录、S3 或 GCS，或只读 HTTP(S)。
 3. `image pull --from` 验证分发根描述符、版本、OCI 配置（普通镜像必需）和已固定的根元数据，再原子更新本地目录。现有名字需显式 `--refresh`；失败保留旧引用。运行中只按固定句柄读取，不跟随 HEAD 或标签变化。
 
 上传失败可留下未引用对象；CAS 冲突不能覆盖赢家。丢失提交 ACK 时，用确切的提交字节及 publication ID 对账，无法确认就返回结果未知。V1 导出比对清单与可达引用，拒绝携带任何不可达帧或 slot 的 blob。旧版本中已删除的文件不会进入新 revision 的规范布局。

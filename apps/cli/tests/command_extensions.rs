@@ -199,7 +199,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
     for args in [
         vec!["daemon", "--help"],
         vec!["help", "daemon"],
-        vec!["help", "image", "registry", "list"],
+        vec!["help", "image", "publish"],
         vec!["help", "daemon", "stop"],
         vec![
             "daemon",
@@ -209,7 +209,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
             "space argument",
             "--help",
         ],
-        vec!["image", "registry", "--help"],
+        vec!["image", "publish", "--help"],
     ] {
         let output = Command::new(&kernel)
             .args(&args)
@@ -246,6 +246,7 @@ fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
         &["daemon", "start", "--cache"],
         &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
         &["image", "registry", "list"],
+        &["image", "registry", "--help"],
         &[
             "image",
             "publish",
@@ -275,6 +276,47 @@ fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
         );
         assert!(!state.exists());
         assert!(!temp.path().join(".pvisor").exists());
+    }
+}
+
+#[test]
+fn retired_catalog_selection_cannot_read_or_create_a_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["pull", "test"][..],
+        &["push", "test"],
+        &["inspect", "test"],
+        &["images"],
+        &["image", "pull", "test"],
+        &["image", "push", "test"],
+        &["image", "ls"],
+        &["image", "inspect", "test"],
+        &["image", "publish", "test", "--to", "file:///unused"],
+        &[
+            "daemon",
+            "start",
+            "--sandbox-server",
+            "--sandbox-image",
+            "test",
+            "--cgroup-root",
+            "/groups",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(tmp.path())
+            .env("PVISOR_DOCKER_HOME", tmp.path().join("docker"))
+            .env("PVISOR_DAEMON_HOME", tmp.path().join("daemon"))
+            .env("PVISOR_IMAGE_STORE", tmp.path().join("pool"))
+            .args(args)
+            .args(["--images-dir", "retired"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--images-dir"),
+            "{args:?}: {output:?}"
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }
 
@@ -615,13 +657,13 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
         let push = help(&[prefix.as_slice(), &["push", "--help"]].concat());
         assert!(pull.contains("on-demand file reads"));
         assert!(pull.contains("--from \"$SOURCE\" --refresh"));
-        assert!(pull.contains("base --images-dir ./templates"));
+        assert!(!pull.contains("--images-dir") && !push.contains("--images-dir"));
         assert!(push.contains("<IMAGE> --to <URI>"));
         assert!(push.contains("source, image_handle, digest and platform"));
     }
     let inspect = help(&["image", "inspect", "--help"]);
     assert!(inspect.contains("{{.Pvisor.Source}}"));
-    assert!(inspect.contains("--images-dir") && !inspect.contains("--files"));
+    assert!(!inspect.contains("--images-dir") && !inspect.contains("--files"));
     assert!(help(&["inspect", "--help"]).contains("--files"));
     assert!(!help(&["container", "inspect", "--help"]).contains("--files"));
     assert!(!help(&["container", "kill", "--help"]).contains("--session"));

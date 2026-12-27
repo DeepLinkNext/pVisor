@@ -219,45 +219,10 @@ impl Store {
         Ok(true)
     }
 
-    /// Validate prepared-image/registry keys without filesystem or network I/O.
+    /// Validate a local image key without filesystem or network I/O.
     /// Accepts 1..=128 ASCII alphanumeric/`-_.` characters, not leading `.`.
     pub fn validate_image_key(name: &str) -> anyhow::Result<()> {
-        cache::validate_registry_name(name)
-    }
-
-    /// Validate ordered registry configuration without network I/O. At most
-    /// eight entries, unique names/locations, S3 or credential-free HTTP(S).
-    pub fn validate_image_registries(registries: &[ImageRegistry]) -> anyhow::Result<()> {
-        cache::validate_registries(registries)
-    }
-
-    /// Resolve a mutable name in configured order, then fetch the authenticated
-    /// template only from mirrors of that exact publication. Download-only
-    /// entries cannot resolve names. No name fallback after selecting a version.
-    /// Each source gets at most five seconds, each resolution/read stage thirty
-    /// seconds total. Nothing is installed or downloaded in full by this call.
-    pub fn resolve_image_repository(
-        name: &str,
-        registries: &[ImageRegistry],
-    ) -> anyhow::Result<ResolvedImageRepository> {
-        cache::resolve_repository(name, registries)
-    }
-
-    /// Observe `refs/NAME.json` before publishing a complete immutable bundle,
-    /// then update the reference conditionally. Conflicting updates fail rather than overwrite
-    /// an unobserved winner; uncertain acknowledgements are read back. Failure
-    /// can leave an unreferenced bundle. Returns its immutable repository root.
-    pub fn publish_registry_image(
-        &self,
-        image: &Image,
-        name: &str,
-        destination: &str,
-        template: &[u8],
-    ) -> anyhow::Result<String> {
-        let reference = cache::PublicationReference::observe(destination, name)?;
-        let location = self.publish_image_repository(image, destination, template)?;
-        reference.commit(&location)?;
-        Ok(location)
+        cache::validate_name(name)
     }
 
     /// Publish a local pinned image to S3 or a `file:///ABSOLUTE/PATH` static

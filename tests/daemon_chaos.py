@@ -2,7 +2,7 @@
 """Opt-in bounded OpenSandbox SDK correctness/chaos driver; not a benchmark.
 
 Run under Linux with KVM, a delegated systemd user manager, a test-owned
-aggregate slice, a frozen daemon and a native prepared image. SDK imports occur
+aggregate slice, a frozen daemon and a local Ubuntu image. SDK imports occur
 only in the isolated worker, so ordinary test discovery needs no SDK.
 """
 
@@ -177,8 +177,8 @@ def serve(config):
         "--sandbox-server",
         "--listen",
         cfg["domain"],
-        "--images-dir",
-        cfg["images"],
+        "--sandbox-image",
+        f"native-ubuntu={cfg['image_id']}",
         "--state",
         cfg["state"],
         "--cgroup-root",
@@ -204,7 +204,15 @@ def serve(config):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     while not stopping:
-        child = subprocess.Popen(argv, env={**os.environ, "OPEN_SANDBOX_API_KEY": cfg["key"]})
+        child = subprocess.Popen(
+            argv,
+            env={
+                **os.environ,
+                "OPEN_SANDBOX_API_KEY": cfg["key"],
+                "PVISOR_DOCKER_HOME": cfg["docker_home"],
+                "PVISOR_IMAGE_STORE": str(Path(cfg["docker_home"]) / "images"),
+            },
+        )
         save(Path(cfg["output"]) / "api-pid.json", {"pid": child.pid})
         code = child.wait()
         event = {"pid": child.pid, "code": code, "stopping": stopping, "time": time.time()}
@@ -785,9 +793,8 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--prepared-manifest", type=Path, required=True)
     parser.add_argument(
-        "--pool-store", type=Path, required=True, help="Prepared local pooled-image store"
+        "--docker-home", type=Path, required=True, help="Isolated store with one local Ubuntu image"
     )
     parser.add_argument("--sdk-python", type=Path, required=True)
     parser.add_argument("--product-slice", required=True)
@@ -803,23 +810,13 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     shutil.copy2(__file__, root / "daemon_chaos.py")
-    manifest = json.loads(args.prepared_manifest.read_text())
-    # This input is a new manifest, never a rewrite of historical evidence.
-    assert manifest.get("native_guest"), "requires a native guest template"
-    manifest["rootfs"] = str(args.pool_store.resolve(strict=True))
-    cache = manifest["pooled_image"]["cache"]
-    handle = cache["handle"]
-    if handle.startswith("pvisor-image-pack:v1:"):
-        pool = "image-pack-v1"
-    elif handle.startswith("pvisor-v2:"):
-        pool = "pool-v2"
-    else:
-        raise ValueError("prepared manifest does not contain a supported image handle")
-    cache["location"] = str((args.pool_store / "images" / pool).resolve(strict=True))
-    manifest["library_dir"] = str(args.binary.resolve().parent)
-    images = root / "images"
-    images.mkdir()
-    save(images / "native-ubuntu.json", manifest)
+    store = args.docker_home.resolve(strict=True)
+    catalog = (store / "images.json").read_bytes()
+    (image,) = json.loads(catalog)
+    assert image["platform"] == "linux/amd64" and not image["cache"].get("repository")
+    assert Path(image["cache"]["location"]).resolve(strict=True).parent == store / "images"
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["id"])
+    (root / "images.json").write_bytes(catalog)
     state = Path(tempfile.mkdtemp(prefix="pvsoak-"))
     ports = random.Random(args.seed)
     # Keep this controller-owned endpoint below the host ephemeral client range.
@@ -837,7 +834,8 @@ def main():
     cfg = {
         "output": str(root),
         "binary": str(args.binary.resolve()),
-        "images": str(images),
+        "image_id": image["id"],
+        "docker_home": str(store),
         "state": str(state),
         "domain": domain,
         "key": "pvisor-local-chaos-" + uuid.uuid4().hex,
@@ -854,9 +852,8 @@ def main():
         {
             "binary_sha256": sha(args.binary.read_bytes()),
             "driver_sha256": sha((root / "daemon_chaos.py").read_bytes()),
-            "original_manifest_sha256": sha(args.prepared_manifest.read_bytes()),
-            "derived_manifest_sha256": sha((images / "native-ubuntu.json").read_bytes()),
-            "pool_handle": manifest["pooled_image"]["cache"]["handle"],
+            "catalog_sha256": sha(catalog),
+            "pool_handle": image["cache"]["handle"],
         },
     )
     child = None

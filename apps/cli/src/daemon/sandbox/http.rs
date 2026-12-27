@@ -863,7 +863,8 @@ mod tests {
                     cpu_millis: 8000,
                     memory_bytes: 512 * 1024 * 1024,
                     max_timeout_seconds: 86400,
-                    e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
+                    e2b_cpu_millis: 1000,
+                    e2b_memory_bytes: 512 * 1024 * 1024,
                 },
                 move |_owner| Ok(factory_runtime as Arc<dyn Runtime>),
             )

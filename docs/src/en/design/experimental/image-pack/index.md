@@ -47,7 +47,7 @@ meta/<image-key>/platforms/<platform>/uploads/<upload-id>/
 data/blobs/<aa>/<bb>/<encoded-object-sha256>
 ```
 
-`aa` and `bb` are the first and next two hexadecimal characters of the digest, respectively. Object paths are relative to the storage root. A standalone publication carries one pinned revision and its dependencies, without HEAD, upload records or other revisions. It adds `image.json` and the original `configs/<sha256>.json`, verifiable by OCI config ID. Ordinary images and prepared templates keep their respective `image.json` records and share the underlying object format.
+`aa` and `bb` are the first and next two hexadecimal characters of the digest, respectively. Object paths are relative to the storage root. A standalone publication carries one pinned revision and its dependencies, without HEAD, upload records or other revisions. It adds `image.json` and the original `configs/<sha256>.json`, verifiable by OCI config ID.
 
 | Record | Fields and constraints |
 | --- | --- |
@@ -82,7 +82,7 @@ JSON control objects use UTF-8. V1 schemas reject unknown or duplicate fields. R
 ### Generation, publication and import {#publication}
 
 1. `build` and ordinary OCI `pull` prepare the rootfs and OCI config, then encode using the pool policy. The writer observes HEAD and its CAS token, writes and verifies immutable dependencies, writes `COMMIT.json`, then updates HEAD by CAS. Previous HEAD does not influence layout; only complete objects with matching bytes are reused.
-2. `image push --to` snapshots the local tag's image once and exports its verified encoded dependencies and OCI config without changing the handle. The SHA-256 of the original `image.json` bytes names the standalone publication root. Upload dependencies first, then write `image.json`; a prepared template updates `refs/<name>.json` by CAS afterward. [Repository URLs](../../../reference/shared-image-cache.md) select writable local directories, S3 or GCS, or read-only HTTP(S).
+2. `image push --to` snapshots the local tag's image once and exports its verified encoded dependencies and OCI config without changing the handle. The SHA-256 of the original `image.json` bytes names the standalone publication root. Upload dependencies first, then write `image.json`. [Repository URLs](../../../reference/shared-image-cache.md) select writable local directories, S3 or GCS, or read-only HTTP(S).
 3. `image pull --from` verifies the published root descriptor, format version, OCI config (mandatory for ordinary images) and pinned root metadata before atomically updating the local catalog. An existing name requires explicit `--refresh`; failure preserves the old reference. Running readers use pinned handles and ignore HEAD or tag changes.
 
 A failed upload may leave unreferenced objects; a CAS conflict cannot overwrite the winner. On lost commit acknowledgment, reconcile exact bytes and the publication ID, or return an unknown outcome. V1 export checks the inventory against reachable references and rejects blobs that contain any unreachable frame or slot. Files removed since a prior revision stay out of the new canonical layout.

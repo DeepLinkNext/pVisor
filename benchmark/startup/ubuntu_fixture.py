@@ -22,18 +22,6 @@ def main(binary, directory):
     # An index digest and its selected platform manifest can differ.
     if image["platform"] != "linux/amd64" or image["reference"] != reference:
         raise ValueError("unexpected Ubuntu benchmark image")
-    # Older baselines can only read the native manifest, not the user's catalog.
-    manifest = {
-        "rootfs": str(store),
-        "entrypoint": [],
-        "cmd": ["/bin/sleep", "infinity"],
-        "env": image["env"],
-        "pooled_image": image,
-        "native_guest": True,
-    }
-    with (root / "ubuntu.json").open("x") as output:
-        os.fchmod(output.fileno(), 0o600)
-        json.dump(manifest, output)
 
 
 if __name__ == "__main__":
