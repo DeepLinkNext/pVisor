@@ -9,3 +9,9 @@ impl From<Stream> for crate::api::NetworkStream {
         Self { inner }
     }
 }
+
+impl From<Stream> for crate::api::WorkloadSignalStream {
+    fn from(inner: Stream) -> Self {
+        Self { inner }
+    }
+}

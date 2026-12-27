@@ -14,6 +14,29 @@ const MAX_JOBS: usize = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Signal {
+    number: i32,
+}
+
+impl Signal {
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!((1..=64).contains(&self.number), "invalid workload signal");
+        Ok(())
+    }
+
+    fn deliver(&self, agent: libc::pid_t) -> anyhow::Result<()> {
+        self.validate()?;
+        ensure!(agent > 1, "invalid main workload");
+        // PID 1 alone reaps this child, on this same thread.
+        if unsafe { libc::kill(agent, self.number) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub argv: Vec<String>,
     pub tty: bool,
@@ -63,6 +86,22 @@ impl Broker {
         ];
         send(self.socket.as_raw_fd(), &serde_json::to_vec(request)?, &fds)?;
         Ok(reply)
+    }
+
+    pub(crate) fn signal(&self, number: i32) -> anyhow::Result<()> {
+        let signal = Signal { number };
+        signal.validate()?;
+        let (mut response, child) = UnixStream::pair()?;
+        response.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        send(
+            self.socket.as_raw_fd(),
+            &serde_json::to_vec(&signal)?,
+            &[child.as_raw_fd()],
+        )?;
+        drop(child);
+        let ack: Result<(), String> = crate::host_transport::read_host_frame_sync(&mut response)
+            .context("signal acknowledgement lost; delivery uncertain, not retried")?;
+        ack.map_err(anyhow::Error::msg)
     }
 }
 
@@ -346,6 +385,15 @@ pub(crate) fn supervise(agent: libc::pid_t, socket: UnixDatagram) -> ! {
         let Ok((bytes, mut fds)) = receive(socket.as_raw_fd(), MAX_PACKET) else {
             continue;
         };
+        if fds.len() == 1 {
+            let mut response = UnixStream::from(fds.remove(0));
+            let ack = serde_json::from_slice::<Signal>(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|request| request.deliver(agent))
+                .map_err(|error| error.to_string());
+            reply(&mut response, serde_json::json!(ack));
+            continue;
+        }
         if fds.len() != 4 {
             continue;
         }
@@ -385,6 +433,25 @@ pub(crate) fn supervise(agent: libc::pid_t, socket: UnixDatagram) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_targets_the_supervised_child_without_cancelling_its_parent() {
+        use std::os::unix::process::ExitStatusExt;
+        for number in [-1, 0, 65] {
+            assert!(Signal { number }.validate().is_err());
+        }
+        let kill = Signal {
+            number: libc::SIGKILL,
+        };
+        for invalid in [-1, 0, 1] {
+            assert!(kill.deliver(invalid).is_err());
+        }
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let result = kill.deliver(child.id() as i32);
+        let status = child.wait().unwrap();
+        result.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
 
     #[test]
     fn request_bounds_and_ancillary_ownership() {

@@ -99,7 +99,7 @@ async fn run() -> anyhow::Result<()> {
         let stage = root.join("stage");
         std::fs::create_dir_all(&workspace)?;
         let builder = PVisor::builder()
-            .executors(vec![Arc::new(VmExecutor::new(VmSettings {
+            .executor(Arc::new(VmExecutor::new(VmSettings {
                 memory_pool: std::env::var_os("PVISOR_CASE_MEMORY_POOL")
                     .or_else(|| std::env::var_os("PVISOR_EXPERIMENTAL_MEMORY_POOL"))
                     .map(PathBuf::from),
@@ -109,7 +109,7 @@ async fn run() -> anyhow::Result<()> {
                 memory_mib: 256,
                 cpus: 2,
                 ..Default::default()
-            })?)])
+            })?))
             .storage(root.join("sdk"))
             .overlay(OverlayHint {
                 lower_dirs: vec![workspace.clone()],

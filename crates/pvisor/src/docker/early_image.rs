@@ -87,7 +87,7 @@ impl Store {
         let result = (|| {
             serde_json::to_writer(
                 child.stdin.take().context("missing cold run input")?,
-                &(&config, ephemeral),
+                &(&config, ephemeral, &self.run_home),
             )?;
             let output = BufReader::new(child.stdout.take().context("missing cold run output")?);
             for line in output.lines() {
@@ -411,11 +411,14 @@ fn prepare(
     Ok((image, Some(prepared)))
 }
 
-pub(super) fn worker(store: &Store) -> anyhow::Result<()> {
+pub(super) fn worker(store: &mut Store) -> anyhow::Result<()> {
     let frontend = unsafe { libc::getppid() };
     let mut admitted = false;
     let result = (|| {
-        let (config, ephemeral): (Create, bool) = serde_json::from_reader(io::stdin().lock())?;
+        let (config, ephemeral, run_home): (Create, bool, Option<PathBuf>) =
+            serde_json::from_reader(io::stdin().lock())?;
+        store.run_home = run_home;
+        let store = &*store;
         let id = uuid();
         let dir = imports(store).join(&id);
         let lease = {

@@ -3,6 +3,7 @@ use anyhow::ensure;
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 pub(crate) const HOST_ROOT_SELECTOR: &str = "@root";
+pub(crate) const HOST_PROCESS_SELECTOR: &str = "@host";
 
 pub(crate) fn batch(
     values: &[String],
@@ -36,7 +37,7 @@ pub(crate) struct PsRow<'a> {
 }
 
 impl<'a> PsRow<'a> {
-    fn display_id(&self, no_trunc: bool) -> &'a str {
+    pub(crate) fn display_id(&self, no_trunc: bool) -> &'a str {
         if no_trunc {
             self.id
         } else {
@@ -46,7 +47,9 @@ impl<'a> PsRow<'a> {
 
     pub(crate) fn cells(&self, no_trunc: bool) -> [String; 6] {
         let status = match self.state {
-            "exited" => format!("Exited ({})", self.exit_code.unwrap_or(125)),
+            "exited" => self
+                .exit_code
+                .map_or_else(|| "Exited".into(), |code| format!("Exited ({code})")),
             "running" => "Up".into(),
             state => state.into(),
         };

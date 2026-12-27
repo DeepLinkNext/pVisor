@@ -142,7 +142,6 @@ fn invalid_lower_mutability_fails_before_preparation() {
         None,
         root.path().join("merged"),
     );
-    config.backend = None;
     config.lower_mutability = vec![pvisor_overlay_core::LayerMutability::Immutable; 2];
     for foreground in [false, true] {
         let error = if foreground {
@@ -162,15 +161,12 @@ fn invalid_lower_mutability_fails_before_preparation() {
 #[rstest::rstest]
 fn invalid_input_fails_before_fuse_mounting() {
     let root = tempfile::tempdir().unwrap();
-    let mut config = OverlayMountConfig::new(
+    let config = OverlayMountConfig::new(
         vec![],
         root.path().join("upper"),
         None,
         root.path().join("merged"),
     );
-    // Skip the macOS installation probe, so this test requires neither macFUSE
-    // nor a device. Validation still rejects the empty lower list first.
-    config.backend = None;
     for foreground in [false, true] {
         let error = if foreground {
             OverlayFs::run_foreground(config.clone()).unwrap_err()
@@ -183,14 +179,23 @@ fn invalid_input_fails_before_fuse_mounting() {
 
     let lower = root.path().join("lower");
     std::fs::create_dir(&lower).unwrap();
-    let mut overlap = OverlayMountConfig::new(
+    let overlap = OverlayMountConfig::new(
         vec![lower.clone()],
         lower.clone(),
         None,
         root.path().join("merged"),
     );
-    overlap.backend = None;
-    let error = OverlayFs::mount(overlap).unwrap_err();
+    let error = OverlayFs::mount(overlap.clone()).unwrap_err();
+    if !cfg!(target_os = "linux") {
+        for error in [error, OverlayFs::run_foreground(overlap).unwrap_err()] {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        }
+        assert!(!root.path().join("merged").exists());
+        return;
+    }
     assert!(error.to_string().contains("lowerdir must not overlap"));
     // Preparation is intentionally not transactional.
     assert!(root.path().join("merged").is_dir());
@@ -243,14 +248,6 @@ fn assert_construction(
     assert!(config.default_permissions);
     assert!(!config.allow_other && !config.allow_root && !config.read_only && !config.debug);
     assert_eq!(config.fsname, "pvisor-overlayfs");
-    assert_eq!(
-        config.backend.as_deref(),
-        if cfg!(target_os = "macos") {
-            Some("fskit")
-        } else {
-            None
-        }
-    );
     assert!(config.baseline_lower.is_none() && config.preimage_dir.is_none());
     assert!(!config.compact_preimages && config.excluded_paths.is_empty());
     assert!(config.observation.is_none());
@@ -284,7 +281,6 @@ proptest! {
         let root = tempfile::tempdir().unwrap();
         let mut config = OverlayMountConfig::new((0..count).map(|i| root.path().join(format!("lower-{i}"))).collect(),
             root.path().join("upper"), None, root.path().join("merged"));
-        config.backend = None;
         let declarations = if shorter && count > 1 { 1 + excess % (count - 1) } else { count + excess };
         config.lower_mutability = vec![pvisor_overlay_core::LayerMutability::Immutable; declarations];
         let error = if foreground { OverlayFs::run_foreground(config).unwrap_err() }

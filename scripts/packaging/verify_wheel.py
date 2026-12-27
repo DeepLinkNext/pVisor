@@ -197,11 +197,28 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
 
     hello = workspace / "hello.txt"
     scratch = workspace / "scratch.txt"
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            [str(executable), "run", "@host", "/usr/bin/touch", "hello.txt"],
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        record("host-staging-unsupported", result.returncode, result.stdout + result.stderr)
+        if (
+            result.returncode != 125
+            or "@host requires Linux" not in result.stderr
+            or hello.exists()
+        ):
+            raise RuntimeError("macOS must reject Host staging without running the command")
+        return
     run(
-        "spawn",
-        "--safe",
-        "--overlaynet-deny-all",
-        "--",
+        "run",
+        "--network",
+        "none",
+        "@host",
         "sh",
         "-c",
         'echo "Hello from pVisor" > hello.txt; echo "Temporary notes" > scratch.txt',
@@ -465,7 +482,7 @@ fn main() {
                 raise RuntimeError(
                     "cold restore did not preserve Session and replace Execution identity"
                 )
-            run(["kill", stage, "--json"])
+            run(["kill", "--session", stage, "--json"])
             resumed.wait(timeout=60)
             review = json.loads(run(["status", stage, "--review", "--json"]))
             if review.get("schema_version") != RUN_BUNDLE_SCHEMA_VERSION:
@@ -484,7 +501,7 @@ fn main() {
             if any(process.poll() is None for process in processes):
                 try:
                     deadline = time.monotonic() + 15
-                    while run(["kill", stage, "--json"], busy_ok=True) is None:
+                    while run(["kill", "--session", stage, "--json"], busy_ok=True) is None:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Session stayed busy during acceptance cleanup")
                         time.sleep(0.1)

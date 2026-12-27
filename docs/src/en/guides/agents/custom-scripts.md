@@ -28,7 +28,7 @@ Run an offline script, inspect its report, then accept the report and discard te
     ```bash title="Shell"
     pvisor spawn --safe --overlaynet-deny-all -- ./agent.sh
     pvisor status --review last
-    pvisor inspect last -- cat output/report.txt
+    pvisor inspect --files last -- cat output/report.txt
     ```
 
     The last command should print `Report generated`. Review should list `output/report.txt` and `scratch.txt`; neither report nor notes should exist in the original directory yet. Failed commands can also leave candidates, so inspect records before deciding.

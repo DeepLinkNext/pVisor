@@ -166,6 +166,7 @@ fn public_behavior_has_one_canonical_surface() {
             "CONTROL_READY_PORT",
             "SERIAL_COMMAND_PORT",
             "SERIAL_SIGNAL_PORT",
+            "WORKLOAD_SIGNAL_PORT",
             "SERIAL_MAX_REQUESTS",
             "MAX_FRAME",
             "EXIT_CLAIM_IOCTL",

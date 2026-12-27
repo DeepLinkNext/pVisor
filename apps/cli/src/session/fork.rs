@@ -38,7 +38,7 @@ pub(crate) struct ForkArgs {
     /// Encoding for a newly captured execution checkpoint only.
     #[arg(long, value_enum)]
     ram_storage: Option<crate::session::checkpoint::RamStorage>,
-    /// Read all captured RAM before starting an execution branch; default is lazy.
+    /// Read all captured RAM before starting an execution branch (already done for local macOS restores).
     #[arg(long)]
     eager_ram: bool,
     /// Durable idempotency key for an execution branch.
@@ -118,11 +118,6 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
             None
         }
     };
-    // Inherited policy omits execution-local endpoints. Follow the same
-    // default listener selection as a fresh execution.
-    if config.overlaynet.mode == pvisor::OverlayNetMode::Proxy {
-        config.overlaynet.listen = pvisor::OverlayNetSettings::default().listen;
-    }
     let parent_isolation = source
         .executor
         .as_ref()
@@ -345,8 +340,8 @@ async fn execute_restored(
     let stage = execution.stage.clone();
     let managed = execution
         .start_with(|config, stage, executor, overlay| {
-            let builder = execution::builder(config, stage, overlay)?
-                .executors(vec![Arc::new(executor)])
+            let builder = execution::builder(config, stage, overlay, false)?
+                .executor(Arc::new(executor))
                 .event_sink(Arc::new(super::trajectory::open(config, stage)?));
             Ok(builder.build())
         })

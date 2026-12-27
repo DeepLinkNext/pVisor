@@ -45,7 +45,7 @@ tar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time", "net"] }
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
@@ -64,11 +64,6 @@ proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
-
-[target.'cfg(target_os = "macos")'.dependencies]
-fuser = { workspace = true, features = ["abi-7-19", "libfuse", "macfuse-5"] }
-
-[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, default-features = false, features = ["abi-7-31"] }

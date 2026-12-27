@@ -3,25 +3,38 @@
 use anyhow::{Context, ensure};
 use std::path::Path;
 
+pub(crate) fn select(selector: &Path) -> anyhow::Result<pvisor::RunRecord> {
+    super::selected(
+        &Default::default(),
+        Some(selector),
+        Path::new(super::DEFAULT_STORAGE),
+    )
+}
+
 pub(crate) fn run(
-    selector: &Path,
+    select: impl FnOnce() -> anyhow::Result<pvisor::RunRecord>,
     argv: &[String],
     interactive: bool,
     tty: bool,
 ) -> anyhow::Result<i32> {
     #[cfg(target_os = "linux")]
     {
-        linux(selector, argv, interactive, tty)
+        linux(&select()?, argv, interactive, tty)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (selector, argv, interactive, tty);
+        let _ = (select, argv, interactive, tty);
         anyhow::bail!("CAPABILITY_UNSUPPORTED: Session exec is Linux Host only")
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux(selector: &Path, argv: &[String], interactive: bool, tty: bool) -> anyhow::Result<i32> {
+fn linux(
+    record: &pvisor::RunRecord,
+    argv: &[String],
+    interactive: bool,
+    tty: bool,
+) -> anyhow::Result<i32> {
     use pvisor::host_transport::{InstanceCommand, read_host_frame_sync, write_host_frame_sync};
     use pvisor::{
         AGENTCTL_HOST_VERSION, AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget,
@@ -32,11 +45,6 @@ fn linux(selector: &Path, argv: &[String], interactive: bool, tty: bool) -> anyh
         !tty || (interactive && unsafe { libc::isatty(0) } == 1),
         "Session exec -t requires -i and a terminal"
     );
-    let record = super::selected(
-        &Default::default(),
-        Some(selector),
-        Path::new(super::DEFAULT_STORAGE),
-    )?;
     let execution = record
         .execution_id
         .as_deref()

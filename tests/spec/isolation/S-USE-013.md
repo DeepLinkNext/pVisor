@@ -13,7 +13,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-013 --timeout 180 <<'CASE'
 > pvisor spawn --safe --no-agent-defaults --overlaynet-deny-all --stage "$CASE_ROOT/policy" --access 'secret.txt:deny' -- /bin/sh -c 'if cat secret.txt > leaked.txt; then exit 9; fi; printf public > public.txt'
 > assert_content secret.txt sentinel
 > assert_absent public.txt
-> pvisor inspect "$CASE_ROOT/policy" -- /bin/cat public.txt > "$CASE_ROOT/public.txt"
+> pvisor inspect --files "$CASE_ROOT/policy" -- /bin/cat public.txt > "$CASE_ROOT/public.txt"
 > assert_content "$CASE_ROOT/public.txt" public
 > CASE
 PASS S-USE-013

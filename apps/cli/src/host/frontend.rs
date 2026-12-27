@@ -294,23 +294,6 @@ impl Frontend {
         if let Some(code) = self.interruption() {
             return Ok(code);
         }
-        if let SessionCommand::Review(args) = &mut command {
-            args.selector = crate::session::stage_source::resolve(
-                args.selector.as_deref(),
-                &args.output_dir,
-                args.mount.as_deref(),
-            )?;
-            args.mount = None;
-        }
-        if let SessionCommand::Drop(args) = &mut command {
-            args.selector = crate::session::stage_source::resolve(
-                Some(&args.selector),
-                &args.output_dir,
-                args.mount.as_deref(),
-            )?
-            .context("drop source is required")?;
-            args.mount = None;
-        }
         let target = command.pin_target()?;
         if let Some(code) = self.interruption() {
             return Ok(code);

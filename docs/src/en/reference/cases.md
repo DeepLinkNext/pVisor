@@ -2,7 +2,7 @@
 
 Start with a simple Session, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
 
-`run` creates a Session; `status`, `inspect`, `apply`, `drop`, `fork` and `kill` operate on it directly. `replay` creates a Session from a trajectory. Labels such as A01 identify regressions and reports.
+`spawn` creates a Session; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a Session from a trajectory. Labels such as A01 identify regressions and reports.
 
 ## Choose by need
 
@@ -57,7 +57,7 @@ These specifications and fixtures still await human review; passing checks are n
 | Automatically selected OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`; otherwise crun then runc; F04 explicitly requires runc |
 | VM agent | `PVISOR_CASE_AGENT`; must execute inside the guest |
 
-Linux host staging requires user/mount namespaces and FUSE; macOS requires working macFUSE. These VM cases require Linux and `/dev/kvm`. An OCI executable alone does not prove permission to run containers. Actual execution/assertions still verify these requirements rather than treating them as passes.
+Host staging requires Linux, user/mount namespaces and FUSE. These VM cases require Linux and `/dev/kvm`. An OCI executable alone does not prove permission to run containers. Actual execution/assertions still verify these requirements rather than treating them as passes.
 
 ## Executable cases
 
@@ -493,7 +493,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Semantics**: Container executes /bin/true, succeeds and records isolation type container.
 
-**Rationale**: --container-image selects both container executor and image source.
+**Rationale**: `--executor container` selects native OCI execution; `--container-image` supplies the image.
 
 **Violation example**: Minimal container exits nonzero or records a different executor.
 
@@ -782,7 +782,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Semantics**: Review lists one file; the read-only view reads staged, rejects writes and leaves the original workspace unchanged.
 
-**Rationale**: Use status --review then inspect staged content and verify inspect cannot write.
+**Rationale**: Use `status --review` then `inspect --files` to read staged content and verify the view refuses writes.
 
 **Violation example**: Allow inspect writes or put note.txt in the original workspace.
 

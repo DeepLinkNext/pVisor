@@ -40,15 +40,10 @@ fn protected(extra: &[&Path]) -> io::Result<Vec<PathBuf>> {
         .map(|path| resolved(path))
         .collect::<io::Result<Vec<_>>>()?;
     roots.push(resolved(&std::env::current_dir()?)?);
-    for name in [
-        "HOME",
-        "CODEX_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-        "PVISOR_RUN_HOME",
-    ] {
+    for name in crate::env::STATE_ROOT_KEYS
+        .into_iter()
+        .chain(["PVISOR_RUN_HOME"])
+    {
         if let Some(path) = std::env::var_os(name).filter(|value| !value.is_empty()) {
             roots.push(resolved(Path::new(&path))?);
         }
@@ -95,6 +90,7 @@ fn validate(root: &Path, uid: u32, shared: bool, protected: &[PathBuf]) -> io::R
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn private(root: &Path, extra: &[&Path]) -> io::Result<()> {
     validate(root, unsafe { libc::geteuid() }, false, &protected(extra)?)
 }

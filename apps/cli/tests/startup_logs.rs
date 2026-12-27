@@ -366,8 +366,7 @@ fn opt_in_profiles_use_diagnostics_routing_and_leave_workload_stdout_clean() {
 }
 
 #[test]
-#[cfg(unix)]
-#[cfg_attr(target_os = "macos", ignore = "requires macFUSE")]
+#[cfg(target_os = "linux")]
 fn printed_stage_guidance_runs_unchanged_in_a_posix_shell() {
     fn output(command: &mut Command) -> std::process::Output {
         use std::process::Stdio;
@@ -438,7 +437,7 @@ fn printed_stage_guidance_runs_unchanged_in_a_posix_shell() {
         let reviewed = output(command(binary).args(["review", stage.to_str().unwrap(), "--diff"]));
         assert!(reviewed.status.success(), "{:?}", reviewed.stderr);
         let text = String::from_utf8(reviewed.stdout).unwrap();
-        for prefix in ["pvisor inspect ", "pvisor drop "] {
+        for prefix in ["pvisor inspect --files ", "pvisor drop "] {
             let instruction = text
                 .lines()
                 .map(str::trim_start)

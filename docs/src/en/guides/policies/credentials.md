@@ -1,14 +1,12 @@
 # Credentials and environment
 
-By default the agent cannot see your credentials: pVisor projects only a small set of necessary environment variables, and credentials require an explicit grant.
+Fresh CLI launches project a small baseline environment. Credentials in readable files can still be visible to the agent.
 
 ## Environment projection
 
 | Case | Behavior |
 | --- | --- |
-| Most commands | Disables host environment inheritance and projects only necessary variables such as `HOME`, `PATH`, `LANG`, `SHELL`, `TERM`, `USER`, and `LOGNAME` |
-| Running Codex directly (without `--safe`) | Keeps host environment inheritance to preserve account and routing configuration |
-| Running `zcode` directly on a Linux host | Applies a compatibility policy that inherits the host environment |
+| Fresh `spawn` commands, including Codex and ZCode | Disable host environment inheritance and project baseline variables such as `HOME`, `PATH`, `LANG`, `SHELL`, `TERM`, `USER`, and `LOGNAME` |
 | Explicit `--pass-env NAME` | Hands the named variable to the agent |
 | `--clear-pass-env` | Clears `run.pass_env` from the config file; later `--pass-env` flags still apply |
 
@@ -18,7 +16,7 @@ pVisor also injects runtime variables such as `PVISOR_RUN_ID` and `PVISOR_AGENTC
 
 ## HOME and local credential files
 
-With `--safe`, HOME (and an explicitly set `CODEX_HOME`) uses a separate private stage. On macOS the agent uses a temporary HOME and cannot read the original home directory directly; on Linux the launcher projects the host HOME through a private stage. HOME changes are discarded when the Run ends.
+Linux Host `--safe` uses private views of `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`. State changes there are discarded at exit. Passing an application-specific path with `--pass-env` does not grant filesystem access or create another private view. macOS Host does not support staging; use a VM for staged work.
 
 The `--safe` preset denies access to `.ssh`, `.gnupg` and private-key files within the view; see [file policies](files.md). On Linux, overlay deny rules do not hide secret files at original paths outside the workspace view. Use `--filesystem sandbox` or a VM when you need a stronger guarantee.
 

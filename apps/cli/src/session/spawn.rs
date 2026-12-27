@@ -1,10 +1,10 @@
 //! Prepare configured Session launches and report their results.
 use super::{
-    args::RunArgs,
+    args::{ContainerLaunch, RunArgs},
     config::{
         ValidatedExecutor, apply_run_options, load_run_config, normalize_filesystem_config,
         personal_config_root, reject_ask_config, resolve_default_vm_rootfs, resolve_policy_drivers,
-        use_ephemeral_default_listeners, validate, warn_safe_preset,
+        validate, warn_safe_preset,
     },
     execution,
     layout::{
@@ -34,10 +34,22 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     let run_id = format!("run-{}", uuid::Uuid::new_v4());
     let mut config = load_run_config(&args, personal_config_root().as_deref())?;
     let explicit_grants = args.has_explicit_grants();
+    let agent_defaults = !args.no_agent_defaults;
     let stage_launch = args.stage_launch.take();
+    let container = args.container_launch.take();
     let result_file = args.result_file.take();
     apply_run_options(&mut config, args)?;
     normalize_filesystem_config(&mut config)?;
+    // Legacy --name is a repeatable Agent label, not a container reservation.
+    let container = container.or_else(|| {
+        let staged_host = config.run.executor == RunExecutorKind::Host
+            && config.run.profile == pvisor_core::RunProfile::Safe
+            && config.overlayfs.is_some();
+        (stage_launch.is_some() || staged_host).then_some(ContainerLaunch {
+            name: None,
+            logs: false,
+        })
+    });
     if config.run.profile == pvisor_core::RunProfile::Safe {
         warn_safe_preset(&config, explicit_grants);
     }
@@ -48,46 +60,26 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     execute_config(
         config,
         run_id,
-        Launch::Fresh {
+        Launch::Fresh(LaunchOptions {
             stage: stage_launch,
+            container,
             result_file,
-        },
+            agent_defaults,
+        }),
     )
     .await
 }
 
-fn directory_size_bytes(root: &Path) -> anyhow::Result<u64> {
-    fn visit(path: &Path) -> anyhow::Result<u64> {
-        let metadata = std::fs::symlink_metadata(path)
-            .with_context(|| format!("stat stage entry {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            return Ok(0);
-        }
-        if metadata.is_file() {
-            return Ok(metadata.len());
-        }
-        if !metadata.is_dir() {
-            return Ok(0);
-        }
-        let mut total = 0u64;
-        for entry in std::fs::read_dir(path)
-            .with_context(|| format!("read stage directory {}", path.display()))?
-        {
-            total = total
-                .checked_add(visit(&entry?.path())?)
-                .ok_or_else(|| anyhow::anyhow!("stage size overflows u64"))?;
-        }
-        Ok(total)
-    }
-    visit(root)
+#[derive(Default)]
+pub(super) struct LaunchOptions {
+    stage: Option<StageLaunch>,
+    container: Option<ContainerLaunch>,
+    result_file: Option<PathBuf>,
+    agent_defaults: bool,
 }
 
-// A workspace branch must use its parent's policy, never today's defaults.
 pub(super) enum Launch {
-    Fresh {
-        stage: Option<StageLaunch>,
-        result_file: Option<PathBuf>,
-    },
+    Fresh(LaunchOptions),
     WorkspaceFork {
         lineage: RunLineage,
         parent_isolation: pvisor_core::IsolationKind,
@@ -99,24 +91,23 @@ pub(super) async fn execute_config(
     run_id: String,
     launch: Launch,
 ) -> anyhow::Result<i32> {
-    let (policy_source, lineage, stage_launch, result_file) = match launch {
-        Launch::Fresh { stage, result_file } => {
-            (PolicySource::CurrentDefaults, None, stage, result_file)
-        }
+    // A workspace branch must use its parent's policy, never today's defaults.
+    let (policy_source, lineage, options) = match launch {
+        Launch::Fresh(options) => (PolicySource::CurrentDefaults, None, options),
         Launch::WorkspaceFork {
             lineage,
             parent_isolation,
         } => (
             PolicySource::Inherited(parent_isolation),
             Some(lineage),
-            None,
-            None,
+            LaunchOptions::default(),
         ),
     };
+    let whole_root = options.stage.is_some();
     let safe = config.run.profile == pvisor_core::RunProfile::Safe;
     // Resolve the same workspace used by the eventual executor before reading
     // policy defaults. Overlay bases can select a workspace different from cwd.
-    let workspace = resolve_execution_workspace(&config, stage_launch.is_some())?;
+    let workspace = resolve_execution_workspace(&config, whole_root)?;
     policy_source.load_defaults(&mut config, &workspace, personal_config_root().as_deref())?;
     reject_ask_config(&config)?;
     if config.run.executor == RunExecutorKind::Vm {
@@ -136,10 +127,15 @@ pub(super) async fn execute_config(
     pvisor::startup_mark_run("cli.rootfs_begin", &run_id);
     resolve_default_vm_rootfs(&mut config)?;
     let filesystem = LaunchFilesystem::prepare(&mut config).await?;
-    resolve_layout(&mut config, &workspace, stage_launch.is_some())?;
+    resolve_layout(&mut config, &workspace, whole_root)?;
     resolve_policy_drivers(&mut config);
     let executor = validate(&config)?;
-    use_ephemeral_default_listeners(&mut config);
+    anyhow::ensure!(
+        cfg!(target_os = "linux")
+            || config.run.executor == RunExecutorKind::Vm
+            || config.overlayfs.is_none(),
+        "Host staging requires Linux FUSE; use --executor vm with a Linux image or prepared rootfs"
+    );
 
     #[cfg(target_os = "linux")]
     let filesystem_isolated = config.filesystem == FilesystemMode::Sandbox;
@@ -182,13 +178,17 @@ pub(super) async fn execute_config(
         }
         crate::host::reject_guest_exposure(sources)?;
     }
-    let (storage, overlay) =
-        resolve_storage_layout(&config, &workspace, &run_id, stage_launch.is_some())?;
-    if let Some(path) = &result_file {
+    let (storage, overlay) = resolve_storage_layout(&config, &workspace, &run_id, whole_root)?;
+    if let Some(path) = &options.result_file {
         validate_result_file_destination(path, &storage)?;
     }
     let overlay_enabled = overlay.is_some();
-    let builder = execution::builder(&config, &storage, overlay.unwrap_or_default())?;
+    let builder = execution::builder(
+        &config,
+        &storage,
+        overlay.unwrap_or_default(),
+        options.agent_defaults,
+    )?;
 
     #[cfg(feature = "gateway")]
     if config.gateway.debug {
@@ -204,13 +204,18 @@ pub(super) async fn execute_config(
         None => false,
     };
 
+    let foreground_logs = options.container.as_ref().is_some_and(|launch| launch.logs)
+        && config.run.stdio == pvisor::RunStdio::Inherit;
+    if foreground_logs {
+        config.run.stdio = pvisor::RunStdio::Capture;
+    }
     let mut spec = SessionService::configured_spec(
         &config,
         ConfiguredLaunch {
             run_id: &run_id,
             workspace: &workspace,
             storage: &storage,
-            stage: stage_launch.as_ref(),
+            stage: options.stage.as_ref(),
             image: filesystem.image(),
             lineage: lineage.as_ref(),
         },
@@ -235,11 +240,11 @@ pub(super) async fn execute_config(
                 landlock_only_boundary =
                     descriptor.isolation == pvisor_core::IsolationKind::SandboxedProcess;
             }
-            builder.executors(vec![Arc::new(executor)])
+            builder.executor(Arc::new(executor))
         }
         ValidatedExecutor::Container(executor) => {
             policy_source.validate_executor(&executor.descriptor())?;
-            builder.executors(vec![executor])
+            builder.executor(executor)
         }
         ValidatedExecutor::Vm(executor) => {
             pvisor::startup_mark_run("cli.vm_inputs_ready", &run_id);
@@ -259,14 +264,23 @@ pub(super) async fn execute_config(
         landlock_only_boundary,
     );
     pvisor::startup_mark_run("cli.session_begin", &run_id);
-    let stage_limit = config
-        .overlayfs
-        .as_ref()
-        .and_then(|overlay| overlay.stage_size_bytes);
-    let managed = SessionService::start_managed(&pvisor, spec, config).await?;
+    let admission = options
+        .container
+        .map(|launch| pvisor::docker::ContainerAdmission::reserve(&run_id, launch.name.as_deref()))
+        .transpose()?;
+    let mut prepared = SessionService::prepare_managed(&pvisor, spec, config)?;
+    if foreground_logs {
+        prepared = prepared.with_foreground_logs()?;
+    }
+    let managed = prepared.start().await?;
     drop(pvisor);
-    let registration = resolve_run(Some(&storage), &storage)
-        .and_then(|record| record.register_discovery(&default_run_home()));
+    let registration = resolve_run(Some(&storage), &storage).and_then(|record| {
+        record.register_discovery(&default_run_home())?;
+        if let Some(admission) = admission {
+            admission.publish(&record)?;
+        }
+        Ok(())
+    });
     if let Err(error) = registration {
         managed.cancel();
         let drained = match managed.wait().await {
@@ -285,26 +299,11 @@ pub(super) async fn execute_config(
     pvisor::startup_mark_run("cli.session_started", &run_id);
     let result = execution::wait(managed).await?;
     pvisor::startup_mark_run("cli.run_finished", &run_id);
-    if let Some(path) = result_file {
+    if let Some(path) = options.result_file {
         pvisor::write_private_json(&path, &result)
             .with_context(|| format!("write RunResult to {}", path.display()))?;
     }
-    if result.state == RunState::Completed
-        && let Some(limit) = stage_limit
-        && overlay_enabled
-        && storage.exists()
-    {
-        let actual = directory_size_bytes(&storage).context("measure OverlayFS stage size")?;
-        if actual > limit {
-            bail!(
-                "stage size limit exceeded: {} uses {} bytes (limit {})",
-                storage.display(),
-                actual,
-                limit
-            );
-        }
-    }
-    report_result(&run_id, &storage, &result, stage_launch.is_some())
+    report_result(&run_id, &storage, &result, whole_root)
 }
 
 fn report_result(
@@ -432,11 +431,7 @@ fn report_boundaries(
                 );
             }
             #[cfg(target_os = "macos")]
-            if filesystem_isolated && overlay_enabled {
-                run_log!(
-                    "boundary: Seatbelt-enforced staged writes; reads and selective network policies remain ambient/cooperative"
-                );
-            } else if filesystem_isolated {
+            if filesystem_isolated {
                 run_log!(
                     "boundary: Seatbelt-enforced filesystem writes; reads and selective network policies remain ambient/cooperative"
                 );
@@ -571,10 +566,10 @@ mod tests {
         let error = execute_config(
             config.clone(),
             "workspace-policy-rejection".into(),
-            Launch::Fresh {
-                stage: None,
-                result_file: None,
-            },
+            Launch::Fresh(LaunchOptions {
+                agent_defaults: true,
+                ..Default::default()
+            }),
         )
         .await
         .unwrap_err();
@@ -603,6 +598,25 @@ mod tests {
             resolve_execution_workspace(&config, false).unwrap(),
             selected
         );
+    }
+
+    #[test]
+    fn host_target_pins_the_safe_host_and_honors_model_configuration() {
+        let mut config = RunConfig::default();
+        config.run.executor = RunExecutorKind::Vm;
+        config.gateway.mode = pvisor::GatewayMode::Capture;
+        let request = RunArgs::safe_host(vec!["claude".into()], None, false, false);
+        apply_run_options(&mut config, request).unwrap();
+        assert_eq!(config.run.executor, RunExecutorKind::Host);
+        assert_eq!(config.run.profile, pvisor_core::RunProfile::Safe);
+        assert_eq!(config.filesystem, FilesystemMode::Sandbox);
+        assert!(config.overlayfs.is_some());
+        assert_eq!(config.gateway.mode, pvisor::GatewayMode::Capture);
+        let offline = RunArgs::safe_host(vec!["claude".into()], None, true, false);
+        apply_run_options(&mut config, offline).unwrap();
+        assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+        assert_eq!(config.gateway.mode, pvisor::GatewayMode::Off);
+        assert!(config.overlaynet.rules.is_empty());
     }
 
     #[test]

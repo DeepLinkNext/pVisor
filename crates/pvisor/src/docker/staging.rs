@@ -135,7 +135,14 @@ impl Store {
         mount: Option<&Path>,
     ) -> anyhow::Result<PathBuf> {
         let _catalog = self.lock()?;
-        let instance = self.resolve(selector)?;
+        let container = self.resolve_container(selector)?;
+        let instance = match container {
+            Container::Image(instance) => *instance,
+            Container::Staged(staged) => {
+                ensure!(mount.is_none(), "--mount selects an image container bind");
+                return Ok(staged.record()?.stage_dir());
+            }
+        };
         let staged: Vec<_> = instance
             .config
             .mounts
@@ -363,13 +370,27 @@ pub(super) struct PreviousStages {
     _partial: Vec<StagedRunLease>,
 }
 
+pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
+    let overlay = record.overlay.as_ref().context("missing stage overlay")?;
+    ensure!(
+        !pvisor_overlay_core::apply::has_pending_applies(overlay)?,
+        "container stage has pending apply ledger; reconcile before start/remove"
+    );
+    if !matches!(
+        overlay.state,
+        OverlayState::Applied | OverlayState::Discarded
+    ) {
+        ensure!(
+            runtime::overlay_changes(overlay, &record.overlay_lowers)?.is_empty(),
+            "container has unaccepted staged changes; apply/drop before start/remove"
+        );
+    }
+    Ok(())
+}
+
 // Both catalog mutations hold these nonblocking leases through publication or
 // deletion. Operations holding a stage may briefly acquire the catalog safely.
-pub(super) fn lock_previous(
-    store: &Store,
-    instance: &Instance,
-    removing: bool,
-) -> anyhow::Result<PreviousStages> {
+pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Result<PreviousStages> {
     let mut previous = PreviousStages {
         _stages: vec![],
         _partial: vec![],
@@ -439,28 +460,16 @@ pub(super) fn lock_previous(
         if !failed {
             record.require_stopped()?;
         }
-        let overlay = record.overlay.as_ref().context("missing stage overlay")?;
-        ensure!(
-            !pvisor_overlay_core::apply::has_pending_applies(overlay)?,
-            "container stage has pending apply ledger; reconcile before start/remove"
-        );
         if failed {
             ensure!(
-                overlay.state == OverlayState::Active,
+                record
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|o| o.state == OverlayState::Active),
                 "failed admission has unexpected stage state; reconcile before start/remove"
             );
         }
-        if (failed || !removing)
-            && !matches!(
-                overlay.state,
-                OverlayState::Applied | OverlayState::Discarded
-            )
-        {
-            ensure!(
-                runtime::overlay_changes(overlay, &record.overlay_lowers)?.is_empty(),
-                "container has unaccepted staged changes; apply/drop before starting a new generation"
-            );
-        }
+        require_resolved(&record)?;
         previous._stages.push(Stage {
             record,
             _directory: directory,

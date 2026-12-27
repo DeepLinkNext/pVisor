@@ -163,6 +163,12 @@ pub enum InstanceCommand {
         /// Stdio descriptors refer to a caller-owned PTY slave.
         tty: bool,
     },
+    /// Deliver a Linux signal to this Execution's main workload. Never cancels
+    /// the owner. Executors without a signal channel return Unsupported.
+    Signal {
+        /// Linux signal number, in 1..=64.
+        number: i32,
+    },
     /// Request cancellation; completion and resource release remain owner-owned.
     Terminate {},
     /// Pause vCPUs of the same live VM Execution.

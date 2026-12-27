@@ -55,10 +55,10 @@ When an agent fixes a failing test, its source edits, tests, and scratch notes c
 
     ```bash title="Shell"
     pvisor review last --diff
-    pvisor inspect last -- git diff --check
+    pvisor inspect --files last -- git diff --check
     ```
 
-    The Git check applies to Git projects and checks formatting, not functionality. `inspect` is read-only. Run tests that write caches or artifacts during task execution, then validate again in the target environment after acceptance.
+    The Git check applies to Git projects and checks formatting, not functionality. `inspect --files` provides a read-only view. Run tests that write caches or artifacts during task execution, then validate again in the target environment after acceptance.
 
     Check which changes belong in the project and which are experiment residue, including dependencies between source, tests, and configuration. Review displays file changes; you decide how to classify them. It does not certify files as safe. Accept paths that exist in your project, for example when both source and tests are needed:
 

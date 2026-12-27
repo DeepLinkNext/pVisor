@@ -4,6 +4,13 @@ Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
+On Linux, `VmConfiguration::workload_signal_port` appends a single duplex
+virtio-console port to the primary console without replacing task stdio.
+The caller transfers one Unix stream endpoint and retains its peer for
+`GuestConfig.workload_signals`. Snapshot data records the port layout, not
+the host connection. Drain the acknowledgement before capture and attach a
+new pair before restoring a machine that includes the port.
+
 pVisor 的 Rust VM 运行时。VMM、设备、架构支持和虚拟化后端在同一个 crate 中编译，对外使用统一的 Rust API。
 
 ## 实验性 Rust native kernel
@@ -835,7 +842,7 @@ CPU/设备写入由宿主 COW 隔离。共享对象一直持有到替换完成�
 重新合并，先复制为匿名私有页，去掉对原文件的 shadow 关系，才释放旧槽。
 首次替换后在屏障外回收原 RAM 文件范围。错误映射转换终止 runner。
 
-不依赖 macFUSE、userfaultfd、KSM 或 Linux memfd。物理池不做压缩，也不与同一
+不依赖宿主文件系统挂载、userfaultfd、KSM 或 Linux memfd。物理池不做压缩，也不与同一
 VM 的冷压缩 pager 同时运行。Apple Silicon 的宿主页为 16 KiB，当前 guest
 内核页为 4 KiB；相同应用数据的物理排列不同，可能不能组成相同的 16 KiB 块。
 不能据应用内容相同或 pinned 字节数推导全部应用内存共享或宿主净节省。
@@ -1081,7 +1088,7 @@ protocol OPEN, and upper aliases. NOREPLACE returns Linux EEXIST; ordinary renam
 then destination unlink must preserve cached source GETATTR/OPEN/READ, without
 an intervening source LOOKUP that could repair lost adapter state. A no-op must
 not retain a detached replacement. This is an in-process protocol-adapter check,
-paired with the host FUSE wire and real FSKit mount traces; it does not qualify
+paired with host FUSE protocol traces; it does not qualify
 all partial materialization histories or a real guest kernel on every backend.
 Already-open read-only lower descriptions keep their original lower binding.
 Snapshots save additional names in optional `node_aliases`, validate their shared

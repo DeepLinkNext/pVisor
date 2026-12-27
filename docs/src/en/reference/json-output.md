@@ -11,7 +11,7 @@ Use JSON to connect tasks to scripts: check the outcome, inspect the actual boun
 | `status --json` | Status and optional filesystem/network summaries | Liveness/stage overview; not complete control evidence |
 | `status --review --json` | Complete versioned Run Bundle | Post-run review and machine consumers |
 | `review --json` | Schema-6 Bundle plus `review_context` | Same review path; `--checkpoint ID` selects a saved workspace |
-| `kill --json` | Schema 1, operation `kill` | Distinguish a termination request from an already stopped Session |
+| `kill --session --json` | Schema 1, operation `kill` | Distinguish a termination request from an already stopped Session |
 | `checkpoint create/list/show/delete/gc --json` | Schema 1, operation `checkpoint.*` | Session-scoped workspace and execution checkpoint management |
 
 `--review --json` and `--diff` are mutually exclusive. Do not parse human review text.
@@ -91,6 +91,6 @@ All checkpoint success envelopes include `schema_version = 1`, `operation`, and 
 | `checkpoint.delete` | `checkpoint_id`, `deleted = true` |
 | `checkpoint.gc` | `scope`, `root`, `removed_transactions`, `execution_removed_transactions`, `published_checkpoints_deleted = 0` |
 
-`kill --json` returns `already_stopped = true` with the stored state for a stopped Session. Otherwise it returns `state = "stopping"`, `termination_requested = true`; this confirms the request, not completed shutdown. Poll status for the resulting state.
+`kill --session --json` returns `already_stopped = true` with the stored state for a stopped Session. Otherwise it returns `state = "stopping"`, `termination_requested = true`; this confirms the request, not completed shutdown. Poll status for the resulting state.
 
 Companion commands such as replay own their output formats. Use [`apply --json`](cli.md#apply-results) for the apply result and recovery evidence. Ordinary `run`, `resume`, `fork`, and `drop` do not emit a JSON success envelope. Read status or the Bundle and preserve the exit status. `suspend --json` succeeds only after checkpoint publication and native termination: it returns `schema_version = 1`, `operation = "suspend"`, `session_id`, `state = "suspended"`, `request_id`, `checkpoint_id`, `kind = "execution"`, and `checkpoint`. Unsupported profiles report errors on stderr without a checkpoint success object. `pvisor --help` lists the commands available in the current installation.

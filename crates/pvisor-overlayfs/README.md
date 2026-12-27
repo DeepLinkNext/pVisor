@@ -4,7 +4,7 @@ Implementation guards scan every Rust source recursively and exempt only the
 crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.
 
-**Cross-platform FUSE overlay for pVisor staging (macFUSE / libfuse).**
+**Linux FUSE overlay for pVisor staging.**
 
 Owns the unprivileged, in-process FUSE overlay: ordered multi-`lowerdir` merge,
 directory upper, portable `.wh.*` whiteouts, and the embedded mounting API. This crate produces no standalone executable.
@@ -42,10 +42,7 @@ an independent native filesystem oracle, including inode identity and bytes:
 mise run test -- pvisor-overlayfs -- --test same_inode_rename_mount --run-ignored all --no-capture
 ```
 
-It explicitly requires working host FUSE. macOS uses a uniquely named FSKit
-volume, waits for its mount-table entry, asserts the rename callback was reached,
-and unmounts even after a failed assertion. This confirms user reachability on
-the tested macFUSE/FSKit host. Linux VFS normally short-circuits same-inode
+It explicitly requires working Linux FUSE. Linux VFS normally short-circuits same-inode
 renames before the FUSE callback; the socket regression bypasses that shortcut.
 
 Linux-only container features are out of scope: UID/GID namespace mapping,
@@ -58,8 +55,10 @@ The only public module is `pvisor_overlayfs::api`. It contains declarations and
 contracts only: no method bodies, default trait implementations or conditional
 API shapes. All public methods are declared in API traits and implemented by
 private adapters; do not add public inherent methods or expose FUSE state.
-Low-level tests stay inside the crate. Linux and macOS share the same signatures;
-backend selection and platform checks remain private.
+Low-level tests stay inside the crate. Linux and macOS share the same signatures.
+Only Linux compiles the FUSE adapter. On macOS both mounting methods reject
+valid requests with `Unsupported` before preparing paths; configuration and
+metrics remain available. `OverlayMountConfig` no longer has a `backend` field.
 
 | Trait | Implementing type | Responsibility |
 | --- | --- | --- |
@@ -87,7 +86,7 @@ DTOs.
 Mount preparation is not transactional: errors may leave directories or journal
 initialization behind. Explicit unmount consumes ownership even on failure;
 drop executions cleanup but discards errors. A finished request thread does not
-prove mount detachment. The macOS mount-table probe fails closed, while Linux's
+prove mount detachment. The
 metadata heuristic can miss same-device bind mounts. Metrics clones share a
 thread-safe sink; snapshots do not freeze the filesystem, retain at most 8192
 paths, and do not represent all host filesystem activity. See `src/api.rs` for
@@ -140,12 +139,11 @@ errors instead of reporting every failed probe as ENOENT.
 
 ## Host request scheduling
 
-The FUSE receive thread serves LOOKUP, GETATTR, ACCESS, STATFS, macOS GETXTIMES,
+The FUSE receive thread serves LOOKUP, GETATTR, ACCESS, STATFS,
 READDIR/READDIRPLUS, FORGET, BATCH_FORGET and atime-only SETATTR through the shared state lock.
 BATCH_FORGET applies all lookup count decrements under one lock acquisition.
 If any inodes can be reclaimed, it scans the object-to-inode map once for the batch.
-Directory GETXATTR/LISTXATTR use that path too: macOS stat can probe parent
-FinderInfo before LOOKUP, and directories have no regular-file bytes to hash.
+Directory GETXATTR/LISTXATTR use that path too: directories have no regular-file bytes to hash.
 Both xattr reads and listings hide Core's backing opacity hint on a recreated
 upper directory. Core identifies it by its reserved name, the value `y` and
 the accompanying upper whiteout marker. Lower attributes remain visible.
@@ -162,8 +160,7 @@ Core hashes file fingerprints outside its journal locks; directory xattr
 observations do not wait for an unrelated file's fingerprint computation.
 Publication, inode maps,
 hardlink groups, open-handle rebinding and cache effects remain serialized by
-the existing operation handlers. macOS EXCHANGE uses the same held-handle and
-inode-remapping path as RENAME_EXCHANGE.
+the existing operation handlers.
 
 Callbacks requiring no copy preparation execute under the state lock on the
 receive thread when the mutation lane is idle. Read callbacks do the same only
@@ -231,11 +228,6 @@ metadata in one Core resolution. Writable OPEN opens the prepared upper directly
 after alias copy-up and existing-handle rebinding, retaining O_NOFOLLOW and native
 open/truncation flags. MKDIR, MKNOD and SYMLINK reuse their post-creation metadata
 for both inode allocation and reply attributes.
-A macOS FSKit mount smoke check also verified stat, read-only open/read and
-directory enumeration completion while a 2 GiB copy remained in progress,
-hardlink sharing, held descriptors and rename. This
-is a concurrency/correctness check, not a performance A/B; Linux mounting is
-not covered by that check.
 
 ## Lower stability and cache experiments
 
@@ -244,7 +236,7 @@ Set `api::OverlayMountConfig::lower_mutability` using the shared
 declare every lower Immutable; transparent/live sources must explicitly select
 Mutable. Clearing declarations retains the legacy all-mutable behavior. Mounting
 rejects a nonempty length mismatch before path
-preparation, after the existing macOS backend installation probe. The caller
+preparation. The caller
 must keep physical backing contents, metadata, namespace, ancestors and mount
 identities stable until session teardown; `read_only` is not such proof. Upper
 and the merged mount must never be declared immutable. Private mount preparation
@@ -455,10 +447,8 @@ compatibility, a snapshot or an audit of each read. Journals/custom policies/
 exclusions/metrics remain explicitly rejected; no read logging is silently skipped.
 
 `validate_kernel_cache()` is portable and side-effect free; mount entry points
-perform it before macFUSE installation probing or directory/journal preparation.
-macOS is rejected even with `backend=kernel`, since no notification capability
-has been validated there. Production notification workers and the termination
-probe compile only on Linux; portable worker tests also run on macOS.
+perform it before directory/journal preparation. Notification workers and the
+termination probe compile only on Linux.
 **No VM mode exists**: virtio-fs has NotifyOpcode
 declarations but no equivalent verified output notification transport; this
 host-only DTO is not propagated through runtime/VM configuration. Runtime source
@@ -560,19 +550,8 @@ API contracts remain in the outside-crate integration suites. Run with
 
 ### Prerequisites
 
-macOS: install [macFUSE](https://macfuse.github.io/) (`brew install --cask macfuse`),
-and enable its FSKit file system extension in System Settings → General →
-Login Items & Extensions. The default backend is `fskit`; no kernel extension
-or reduced boot security is needed. Use macFUSE 5.4.0 or later; older FSKit versions can corrupt small writes. The patched
-`fuser` loads libfuse at runtime and uses channel callbacks, since FSKit does
-not expose a device file descriptor. Standalone mounts must use a path under
-`/Volumes`; pVisor chooses a unique mountpoint automatically.
-FSKit requests do not provide caller credentials. The default overlay therefore
-uses an owner-only root directory (`0700`) and OS permission checks;
-`default_permissions` is required and `allow_root` is rejected for this backend.
-
-
-Linux: FUSE3 development packages, for example `libfuse3-dev`.
+Linux: real mounts require access to `/dev/fuse` and a mount helper such as
+`fusermount3`. VM workspaces use virtio-fs directly, not this host adapter.
 
 ### Build and test
 

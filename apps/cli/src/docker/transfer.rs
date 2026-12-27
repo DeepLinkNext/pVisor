@@ -2,7 +2,7 @@
 use super::*;
 use crate::daemon::contracts::PreparedCatalog;
 
-/// Publish a lazy image to a directory, S3 or GCS.
+/// OCI push unsupported; --to opts into lazy image publication.
 #[derive(Debug, Args)]
 #[command(
     after_help = "The JSON receipt contains source, image_handle, digest and platform.\nPass source to pull --from. OCI registry push is unsupported."
@@ -49,10 +49,10 @@ pub(crate) struct Pull {
     images_dir: Option<PathBuf>,
 }
 
-pub(super) fn push(args: Push) -> anyhow::Result<i32> {
+pub(super) fn publish(args: Push) -> anyhow::Result<i32> {
     let destination = args
         .to
-        .context("OCI registry push is not implemented; specify a repository URL with --to")?;
+        .context("OCI registry push is not implemented; lazy images require pvisor image publish IMAGE --to URI")?;
     Store::validate_image_destination(&destination)?;
     let receipt = if let Some(images) = args.images_dir {
         PreparedCatalog::new(images).push(&args.image, &destination)?

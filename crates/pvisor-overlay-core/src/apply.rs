@@ -171,46 +171,102 @@ pub fn check_apply_inventory(
     Ok(())
 }
 
-fn prepare_overlay_apply(
-    record: &OverlayRecord,
-    lowers: &[PathBuf],
-    selection: &ApplySelection,
-    kind: ApplyTargetKind,
-) -> Result<(ApplyPlan, Vec<PathPreimage>), OverlayError> {
-    validate_apply_admission(record)?;
-    let plan = plan_overlay_apply_for_target(record, lowers, selection, kind)?;
-    validate_upper_logical_identities(record)?;
-    let preimages = prepare_apply_preimages(record, &plan.selected_paths, &plan.selected)?;
-    validate_target_preimages(record, &preimages, &plan.selected, false)?;
-    Ok((plan, preimages))
+/// A single read of a stopped stage for inventory, selection and preview.
+/// Keep writers excluded throughout the request. Never reuse after a mutation:
+/// execution always builds its own inventory under the target lock.
+pub struct ApplyInventory<'a> {
+    record: &'a OverlayRecord,
+    entries: Vec<UpperEntry>,
+    changes: Vec<ChangeEntry>,
+    profile: crate::profile::Profile,
 }
 
-fn apply_preview(
-    record: &OverlayRecord,
-    lowers: &[PathBuf],
-    selection: &ApplySelection,
-    plan: ApplyPlan,
-    prefix: Option<&Path>,
-) -> Result<ApplyPreview, OverlayError> {
-    let compiled = CompiledApplySelection::compile(selection)?;
-    let (selected, required) = plan
-        .selected
-        .into_iter()
-        .partition(|change| compiled.requested(&change.relative_path()));
-    let candidates = overlay_changes(record, lowers)?
-        .into_iter()
-        .filter(|change| {
-            prefix.is_none_or(|prefix| {
-                let path = change.relative_path();
-                path != prefix && path.starts_with(prefix)
-            })
+impl<'a> ApplyInventory<'a> {
+    /// Read the complete upper in overlay coordinates. This is not apply admission.
+    pub fn read(record: &'a OverlayRecord, lowers: &[PathBuf]) -> Result<Self, OverlayError> {
+        crate::OverlayLayout::with_baseline(
+            lowers.to_vec(),
+            record.target.clone(),
+            record.baseline_lower.as_deref(),
+        )?;
+        let profile = crate::profile::Profile::from_env("apply-plan");
+        let entries = upper_inventory(record.upper.path())?;
+        let changes = {
+            let _span = profile.span("collect_changes");
+            overlay_changes_from_inventory(record, lowers, &entries)?
+        };
+        Ok(Self {
+            record,
+            entries,
+            changes,
+            profile,
         })
-        .collect();
-    Ok(ApplyPreview {
-        selected,
-        required,
-        candidates,
-    })
+    }
+
+    /// All classified changes, including those outside a project boundary.
+    pub fn changes(&self) -> &[ChangeEntry] {
+        &self.changes
+    }
+
+    /// Consume this inventory for one preview without writing or recovering. The selection
+    /// uses overlay coordinates; a project boundary must come from the launch record.
+    pub fn preview(
+        self,
+        compiled: &CompiledApplySelection,
+        boundary: Option<&ProjectApplyBoundary>,
+    ) -> Result<ApplyPreview, OverlayError> {
+        let mut observed = self.record.clone();
+        reconcile_terminal_overlay(&mut observed)?;
+        validate_apply_admission(&observed)?;
+        if boundary.is_some() {
+            require_root_project_record(&observed)?;
+        }
+        self.preview_admitted(compiled, boundary)
+    }
+
+    fn preview_admitted(
+        self,
+        compiled: &CompiledApplySelection,
+        boundary: Option<&ProjectApplyBoundary>,
+    ) -> Result<ApplyPreview, OverlayError> {
+        let plan = if let Some(boundary) = boundary {
+            self.prepare_project(compiled, boundary)?.1
+        } else {
+            self.prepare_overlay(compiled, ApplyTargetKind::resolve(self.record)?)?
+                .0
+        };
+        let (selected, required) = plan
+            .selected
+            .into_iter()
+            .partition(|change| compiled.requested(&change.relative_path()));
+        let candidates = self
+            .changes
+            .into_iter()
+            .filter(|change| {
+                boundary.is_none_or(|b| {
+                    let path = change.relative_path();
+                    path != b.overlay_prefix && path.starts_with(&b.overlay_prefix)
+                })
+            })
+            .collect();
+        Ok(ApplyPreview {
+            selected,
+            required,
+            candidates,
+        })
+    }
+
+    fn prepare_overlay(
+        &self,
+        selection: &CompiledApplySelection,
+        kind: ApplyTargetKind,
+    ) -> Result<(ApplyPlan, Vec<PathPreimage>), OverlayError> {
+        let plan = plan_inventory(self, selection, kind, None)?;
+        validate_upper_logical_identities(self.record, &self.entries)?;
+        let preimages = prepare_apply_preimages(self.record, &plan.selected_paths, &plan.selected)?;
+        validate_target_preimages(self.record, &preimages, &plan.selected, false)?;
+        Ok((plan, preimages))
+    }
 }
 
 /// Check execution admission, dependency closure, upper identities and target
@@ -224,13 +280,9 @@ pub fn preview_overlay_apply(
 ) -> Result<ApplyPreview, OverlayError> {
     let mut observed = record.clone();
     reconcile_terminal_overlay(&mut observed)?;
-    let (plan, _) = prepare_overlay_apply(
-        &observed,
-        lowers,
-        selection,
-        ApplyTargetKind::resolve(&observed)?,
-    )?;
-    apply_preview(&observed, lowers, selection, plan, None)
+    validate_apply_admission(&observed)?;
+    ApplyInventory::read(&observed, lowers)?
+        .preview_admitted(&CompiledApplySelection::compile(selection)?, None)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -604,7 +656,8 @@ pub fn restore_overlay_upper(source: &Path, destination: &Path) -> Result<(), Ov
     Ok(())
 }
 
-struct CompiledApplySelection {
+/// A validated matcher shared by the picker, planner, and recovery paths.
+pub struct CompiledApplySelection {
     paths: Vec<PathBuf>,
     includes: GlobSet,
     excludes: GlobSet,
@@ -612,7 +665,8 @@ struct CompiledApplySelection {
 }
 
 impl CompiledApplySelection {
-    fn compile(selection: &ApplySelection) -> Result<Self, OverlayError> {
+    /// Normalize relative paths and compile separator-sensitive include/exclude globs.
+    pub fn compile(selection: &ApplySelection) -> Result<Self, OverlayError> {
         let paths = selection
             .paths
             .iter()
@@ -626,7 +680,9 @@ impl CompiledApplySelection {
         })
     }
 
-    fn requested(&self, path: &Path) -> bool {
+    /// Whether the path matches the positive selection, before exclusions.
+    /// No positive filters means all; directory paths include their descendants.
+    pub fn requested(&self, path: &Path) -> bool {
         !self.has_positive
             || self
                 .paths
@@ -634,8 +690,13 @@ impl CompiledApplySelection {
                 .any(|selected| path == selected || path.starts_with(selected))
             || self.includes.is_match(path)
     }
+    /// Whether the path is explicitly selected after ancestor exclusions.
+    pub fn matches(&self, path: &Path) -> bool {
+        self.requested(path) && !self.excluded(path)
+    }
 
-    fn excluded(&self, path: &Path) -> bool {
+    /// Exclusions apply to the path and every ancestor, including the scope root.
+    pub fn excluded(&self, path: &Path) -> bool {
         let mut current = Some(path);
         while let Some(candidate) = current {
             if self.excludes.is_match(candidate) {
@@ -721,34 +782,35 @@ fn plan_overlay_apply_in_scope(
     target_kind: ApplyTargetKind,
     prefix: Option<&Path>,
 ) -> Result<ApplyPlan, OverlayError> {
-    let profile = crate::profile::Profile::from_env("apply-plan");
+    plan_inventory(
+        &ApplyInventory::read(record, lower_dirs)?,
+        &CompiledApplySelection::compile(selection)?,
+        target_kind,
+        prefix,
+    )
+}
+
+fn plan_inventory(
+    inventory: &ApplyInventory<'_>,
+    compiled: &CompiledApplySelection,
+    target_kind: ApplyTargetKind,
+    prefix: Option<&Path>,
+) -> Result<ApplyPlan, OverlayError> {
+    let profile = &inventory.profile;
     let _total_span = profile.span("plan");
-    crate::OverlayLayout::with_baseline(
-        lower_dirs.to_vec(),
-        record.target.clone(),
-        record.baseline_lower.as_deref(),
-    )?;
-    // Request-local only: never carry these observations across publication
-    // or pruning, where target/source identities must be checked again.
-    let inventory = upper_inventory(record.upper.path())?;
-    let changes = {
-        let _span = profile.span("collect_changes");
-        overlay_changes_from_inventory(record, lower_dirs, &inventory)?
-    };
+    let changes = inventory.changes();
     profile.add("changes", changes.len() as u64);
-    replacement_paths(&changes)?;
-    let compiled = CompiledApplySelection::compile(selection)?;
+    replacement_paths(changes)?;
     let mut selected_paths = changes
         .iter()
         .map(|change| change.relative_path())
         .filter(|path| {
-            compiled.requested(path)
-                && !compiled.excluded(path)
+            compiled.matches(path)
                 && prefix.is_none_or(|prefix| path.starts_with(prefix) && path != prefix)
         })
         .collect::<BTreeSet<_>>();
 
-    if !selection.is_all() && selected_paths.is_empty() {
+    if (compiled.has_positive || !compiled.excludes.is_empty()) && selected_paths.is_empty() {
         return Err(OverlayError::Apply(
             "no staged changes matched the apply selection".into(),
         ));
@@ -761,7 +823,7 @@ fn plan_overlay_apply_in_scope(
         .collect::<Vec<_>>();
     let hard_link_groups = {
         let _span = profile.span("hard_link_groups");
-        upper_hard_link_groups(&inventory)
+        upper_hard_link_groups(&inventory.entries)
     };
     // Only creating/replacing an ancestor is a dependency of a selected child.
     // Existing-directory metadata is independent (including the root marker):
@@ -813,7 +875,7 @@ fn plan_overlay_apply_in_scope(
                 )));
             }
             if selected_paths.contains(opaque) {
-                for change in &changes {
+                for change in changes {
                     let path = change.relative_path();
                     if at_or_below(&path, opaque) {
                         if compiled.excluded(&path) {
@@ -885,7 +947,7 @@ fn plan_overlay_apply_in_scope(
             "apply dependency closure crosses project boundary".into(),
         ));
     }
-    validate_protected_effects(record, &selected, &compiled)?;
+    validate_protected_effects(inventory.record, &selected, compiled)?;
     target_kind.validate_changes(&selected)?;
     Ok(ApplyPlan {
         selected,
@@ -1011,7 +1073,9 @@ fn apply_overlay_selected_locked(
         }
         OverlayState::Active | OverlayState::Staged => {}
     }
-    let (plan, preimages) = prepare_overlay_apply(record, lower_dirs, selection, target_kind)?;
+    validate_apply_admission(record)?;
+    let (plan, preimages) = ApplyInventory::read(record, lower_dirs)?
+        .prepare_overlay(&CompiledApplySelection::compile(selection)?, target_kind)?;
     check_target(&record.target)?;
     let apply_id = uuid::Uuid::new_v4().to_string();
     apply_attempt(&apply_id, None, |confirmed| {
@@ -1431,13 +1495,12 @@ fn validate_project_permissions(
 }
 
 fn validate_project_upper_links(
-    record: &OverlayRecord,
+    inventory: &[UpperEntry],
     paths: &BTreeSet<PathBuf>,
     prefix: &Path,
 ) -> Result<(), OverlayError> {
-    let inventory = upper_inventory(record.upper.path())?;
     let mut groups = HashMap::<(u64, u64), Vec<&UpperEntry>>::new();
-    for entry in &inventory {
+    for entry in inventory {
         if !entry.whiteout && entry.metadata.is_file() && entry.metadata.nlink() > 1 {
             groups
                 .entry((entry.metadata.dev(), entry.metadata.ino()))
@@ -1467,29 +1530,44 @@ fn prepare_project_apply(
     boundary: &ProjectApplyBoundary,
 ) -> Result<(ProjectTarget, ApplyPlan, Vec<PathPreimage>), OverlayError> {
     validate_apply_admission(record)?;
-    let target = ProjectTarget::open(record, boundary)?;
-    require_project_preimages(record)?;
-    let plan = plan_overlay_apply_in_scope(
-        record,
-        lowers,
-        selection,
-        ApplyTargetKind::FilesystemRoot,
-        Some(&boundary.overlay_prefix),
-    )?;
-    validate_project_changes(&target, &plan.selected, &plan.selected_paths)?;
-    validate_project_permissions(record, &plan.selected)?;
-    validate_project_upper_links(record, &plan.selected_paths, &boundary.overlay_prefix)?;
-    validate_upper_logical_identities(record)?;
-    let preimages = prepare_apply_preimages(record, &plan.selected_paths, &plan.selected)?
-        .into_iter()
-        .filter(|preimage| {
-            preimage
-                .relative_path()
-                .starts_with(&boundary.overlay_prefix)
-        })
-        .collect::<Vec<_>>();
-    target.validate_preimages(record, &preimages, &plan.selected, false)?;
-    Ok((target, plan, preimages))
+    ApplyInventory::read(record, lowers)?
+        .prepare_project(&CompiledApplySelection::compile(selection)?, boundary)
+}
+
+impl ApplyInventory<'_> {
+    fn prepare_project(
+        &self,
+        selection: &CompiledApplySelection,
+        boundary: &ProjectApplyBoundary,
+    ) -> Result<(ProjectTarget, ApplyPlan, Vec<PathPreimage>), OverlayError> {
+        let record = self.record;
+        let target = ProjectTarget::open(record, boundary)?;
+        require_project_preimages(record)?;
+        let plan = plan_inventory(
+            self,
+            selection,
+            ApplyTargetKind::FilesystemRoot,
+            Some(&boundary.overlay_prefix),
+        )?;
+        validate_project_changes(&target, &plan.selected, &plan.selected_paths)?;
+        validate_project_permissions(record, &plan.selected)?;
+        validate_project_upper_links(
+            &self.entries,
+            &plan.selected_paths,
+            &boundary.overlay_prefix,
+        )?;
+        validate_upper_logical_identities(record, &self.entries)?;
+        let preimages = prepare_apply_preimages(record, &plan.selected_paths, &plan.selected)?
+            .into_iter()
+            .filter(|preimage| {
+                preimage
+                    .relative_path()
+                    .starts_with(&boundary.overlay_prefix)
+            })
+            .collect::<Vec<_>>();
+        target.validate_preimages(record, &preimages, &plan.selected, false)?;
+        Ok((target, plan, preimages))
+    }
 }
 
 fn require_project_preimages(record: &OverlayRecord) -> Result<(), OverlayError> {
@@ -1536,14 +1614,9 @@ fn preview_project_apply(
 ) -> Result<ApplyPreview, OverlayError> {
     let mut observed = record.clone();
     reconcile_terminal_overlay(&mut observed)?;
-    let (_, plan, _) = prepare_project_apply(&observed, lowers, selection, boundary)?;
-    apply_preview(
-        &observed,
-        lowers,
-        selection,
-        plan,
-        Some(&boundary.overlay_prefix),
-    )
+    validate_apply_admission(&observed)?;
+    ApplyInventory::read(&observed, lowers)?
+        .preview_admitted(&CompiledApplySelection::compile(selection)?, Some(boundary))
 }
 
 /// Apply regular-file changes within the recorded project root without granting
@@ -1660,7 +1733,8 @@ fn publish_project_apply(
     let paths = apply.planned_paths.iter().cloned().collect::<BTreeSet<_>>();
     validate_project_changes(target, &apply.changes, &paths)?;
     validate_project_permissions(record, &apply.changes)?;
-    validate_project_upper_links(record, &paths, &target.boundary.overlay_prefix)?;
+    let entries = upper_inventory(record.upper.path())?;
+    validate_project_upper_links(&entries, &paths, &target.boundary.overlay_prefix)?;
     if paths.iter().any(|path| {
         !apply
             .preimages
@@ -1671,7 +1745,8 @@ fn publish_project_apply(
             "project intent missing selected preimage".into(),
         ));
     }
-    validate_upper_logical_identities(record)?;
+    validate_upper_logical_identities(record, &entries)?;
+    drop(entries);
     validate_protected_effects(
         record,
         &apply.changes,
@@ -2409,7 +2484,7 @@ fn apply_prepared_target(
     target_kind.validate_changes(changes)?;
     // Prepared records can predate logical identity support. Validate every
     // publishable upper identity before restoring backups or writing any target.
-    validate_upper_logical_identities(record)?;
+    validate_upper_logical_identities(record, &upper_inventory(record.upper.path())?)?;
     let backup = target_kind.backup_dir(record, apply_id)?;
     // Recovery can consume a plan made by an older writer. Recheck before
     // restoring backups or publishing any target mutation.
@@ -2565,15 +2640,18 @@ fn apply_prepared_target(
     Ok(())
 }
 
-fn validate_upper_logical_identities(record: &OverlayRecord) -> Result<(), OverlayError> {
+fn validate_upper_logical_identities(
+    record: &OverlayRecord,
+    entries: &[UpperEntry],
+) -> Result<(), OverlayError> {
     let upper = record.upper.path();
     if !upper.is_dir() {
         return Ok(());
     }
     crate::logical_identity(upper, &fs::symlink_metadata(upper)?)?;
-    for entry in upper_inventory(upper)? {
+    for entry in entries {
         if !entry.whiteout {
-            crate::logical_identity(&upper.join(entry.relative), &entry.metadata)?;
+            crate::logical_identity(&upper.join(&entry.relative), &entry.metadata)?;
         }
     }
     Ok(())
@@ -6177,6 +6255,51 @@ mod tests {
             protect_target: false,
             state: OverlayState::Staged,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::path("src", false, 2)]
+    #[case::directory_glob("src", true, 1)]
+    #[case::file_glob("src/*.rs", true, 1)]
+    fn inventory_and_preview_share_selection_and_ancestor_exclusions(
+        #[case] pattern: &str,
+        #[case] glob: bool,
+        #[case] count: usize,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let upper = tmp.path().join("upper");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir_all(upper.join("src/build")).unwrap();
+        fs::write(upper.join("src/lib.rs"), b"source").unwrap();
+        fs::write(upper.join("src/build/cache"), b"ignored").unwrap();
+        let record = late_conflict_record(&target, &upper);
+        let mut selection = ApplySelection {
+            excludes: vec!["src/build".into()],
+            ..Default::default()
+        };
+        if glob {
+            selection.includes.push(pattern.into());
+        } else {
+            selection.paths.push(pattern.into());
+        }
+        let compiled = CompiledApplySelection::compile(&selection).unwrap();
+        let inventory = ApplyInventory::read(&record, std::slice::from_ref(&target)).unwrap();
+        assert!(compiled.excluded(Path::new("src/build/cache")));
+        let changes = inventory.changes().to_vec();
+        let preview = inventory.preview(&compiled, None).unwrap();
+        assert_eq!(preview.candidates, changes);
+        assert_eq!(preview.candidates.len(), 4);
+        assert_eq!(preview.selected.len(), count);
+        assert_eq!(preview.required.len(), usize::from(pattern == "src/*.rs"));
+        assert!(
+            preview
+                .selected
+                .iter()
+                .all(|c| !compiled.excluded(&c.relative_path()))
+        );
+        assert!(!target.join("src").exists());
+        assert!(!record.stage_dir.exists());
     }
 
     #[test]

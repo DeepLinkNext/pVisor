@@ -151,7 +151,7 @@ fn owned_workspace_builder_authenticates_and_rejects_executor_replacement() {
         "dry admission must not initialize a stage"
     );
     let error = builder
-        .executors(vec![Arc::new(pvisor::ProcessExecutor::default())])
+        .executor(Arc::new(pvisor::ProcessExecutor::default()))
         .build()
         .resolve_operation(RunSpec::process("owned-replaced", "sh", "/bin/true"))
         .unwrap_err();

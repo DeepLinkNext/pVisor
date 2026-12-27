@@ -112,7 +112,6 @@ Safe 对以下匹配发出 warn：
 | `codex`、`bash`、`sh`、`zsh`、`fish` | `api.openai.com`、`chatgpt.com`、`ab.chatgpt.com` |
 | `claude` | `api.anthropic.com` |
 | `gemini` | `generativelanguage.googleapis.com` |
-| `zcode` | `api.z.ai`、`open.bigmodel.cn` |
 | 其他命令名 | 拒绝普通出口 |
 
 启用 capture 且提供显式 Gateway routes 时，也会拒绝 Agent 普通出口，让模型请求经过 Gateway。显式 CLI 目标选项覆盖预设；作用域策略仍与其取交集。预设为 VM 选择 `auto` 网络，其他执行器选择 `proxy`。按[网络指南](../guides/policies/network.md)选择能落实所需边界的执行器。

@@ -156,6 +156,11 @@ pub struct GuestConfig {
     /// rejected. Device paths are masked before any workload is started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub serial_control: bool,
+    /// Attach the signal-only console port to the main process group. Requires
+    /// an attached process in its own session, without either command adapter.
+    /// PID 1 retains bootstrap stdin ownership. Missing ports fail startup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workload_signals: bool,
     /// Optional ext4-backed Linux workload root, separate from bootstrap shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_disk: Option<RootDisk>,
@@ -317,6 +322,10 @@ pub const SERIAL_COMMAND_PORT: &str = "pvisor-command";
 
 /// Independent named console port for workload signals.
 pub const SERIAL_SIGNAL_PORT: &str = "pvisor-signal";
+
+/// Duplex virtio-console port for attached workloads. One framed `Request::Stop`
+/// at a time; `Reply::Ready` confirms delivery, not exit. No input or exec.
+pub const WORKLOAD_SIGNAL_PORT: &str = "pvisor-workload-signal";
 
 /// Maximum simultaneously admitted operations on each host-only serial port.
 pub const SERIAL_MAX_REQUESTS: usize = 32;

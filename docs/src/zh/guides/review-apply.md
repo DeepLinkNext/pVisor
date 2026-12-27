@@ -9,12 +9,12 @@ description: 审查暂存 Session 的文件改动，按路径选择性应用，�
 ```bash
 pvisor spawn --safe -- codex
 pvisor status --review last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 ```
 
 不传 `--stage` 时，`--safe` 把工作区改动保留在 Session 存储中；需要指定位置时，用 `--stage PATH`，放在项目外，且每次 Run 使用新目录。
 
-`last` 解析当前工作区最新的 Session。使用了 `--stage` 时，用该路径代替 `last`。`status --review` 展示证据和改动，`inspect` 在只读视图中执行检查命令。见 [Session 与存储](../concepts/sessions.md)。
+`last` 解析当前工作区最新的 Session。使用了 `--stage` 时，用该路径代替 `last`。`status --review` 展示证据和改动，`inspect --files` 在只读视图中执行检查命令。见 [Session 与存储](../concepts/sessions.md)。
 
 ## 分批应用
 
@@ -48,7 +48,7 @@ pvisor drop last
 
 ```bash
 pvisor status --review --diff ../stage-001
-pvisor inspect ../stage-001 -- git diff -- src
+pvisor inspect --files ../stage-001 -- git diff -- src
 pvisor apply ../stage-001 --path src
 pvisor status --review ../stage-001
 ```

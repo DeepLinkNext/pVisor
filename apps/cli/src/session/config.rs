@@ -4,8 +4,8 @@ use anyhow::{Context, bail};
 pub(super) use pvisor::session_service::validate_prepared_workspace_request;
 use pvisor::{
     ContainerExecutor, ContainerNetwork, FilesystemAccessLevel, FilesystemMode, GatewayMode,
-    OverlayFsCommit, OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, OverlayNetSettings,
-    RunConfig, RunExecutorKind, RunPolicy, VmExecutor,
+    OverlayFsCommit, OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, RunConfig,
+    RunExecutorKind, RunPolicy, VmExecutor,
 };
 use pvisor_core::{FilesystemAccess, FilesystemCapability, RunSpec};
 use std::path::{Path, PathBuf};
@@ -166,9 +166,9 @@ pub(super) fn command_name(command: &[String]) -> Option<&str> {
 }
 
 fn apply_command_defaults(config: &mut RunConfig) {
-    // Preserve Codex account/routing discovery independently of the display name.
+    // CLI launches project a baseline plus named keys, independent of the executable.
+    config.run.inherit_env = false;
     let program = command_name(&config.run.command);
-    config.run.inherit_env = program == Some("codex");
     if config.run.agent == "agent"
         && let Some(name) = program
     {
@@ -194,17 +194,6 @@ pub(super) fn resolve_policy_drivers(config: &mut RunConfig) {
         if layer.network.is_some() && config.overlaynet.mode == OverlayNetMode::Auto {
             config.overlaynet.mode = network_driver(config.run.executor);
         }
-    }
-}
-
-// The listening sockets select and retain their ports at bind time; both
-// drivers publish their actual addresses before starting the workload.
-pub(super) fn use_ephemeral_default_listeners(config: &mut RunConfig) {
-    if config.overlaynet.listen == OverlayNetSettings::default().listen {
-        config.overlaynet.listen = "127.0.0.1:0".into();
-    }
-    if config.gateway.admin_listen == pvisor::GatewaySettings::default().admin_listen {
-        config.gateway.admin_listen = "127.0.0.1:0".into();
     }
 }
 
@@ -312,9 +301,9 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
     reject_ask_config(config)?;
     // Resolve preset inputs first; explicit grants and restrictions still win below.
     apply_execution_options(config, &args.run, args.command, args.container, args.vm)?;
-    apply_gateway(config, args.gateway, args.overlaynet.overlaynet)?;
+    apply_gateway(config, args.gateway, args.overlaynet.overlaynet);
     if args.run.safe || config.run.profile == pvisor_core::RunProfile::Safe {
-        safe::apply(config);
+        safe::apply(config, !args.no_agent_defaults);
     }
     if args.run.clear_pass_env {
         config.run.pass_env.clear();
@@ -348,14 +337,42 @@ fn apply_execution_options(
     run: &RunOverrides,
     command: Vec<String>,
     container: ContainerOverrides,
-    vm: VmOverrides,
+    mut vm: VmOverrides,
 ) -> anyhow::Result<()> {
-    let explicit_executor = run.executor;
-    let rootfs_source = vm.rootfs.as_deref();
+    let executor = match (run.executor, vm.vm) {
+        (None | Some(RunExecutorKind::Vm), true) => RunExecutorKind::Vm,
+        (Some(_), true) => bail!("--vm cannot be combined with a non-vm --executor"),
+        (selected, false) => selected.unwrap_or(config.run.executor),
+    };
+    let rootfs_source = vm.rootfs.take();
+    let container_rootfs = executor == RunExecutorKind::Container;
+    anyhow::ensure!(
+        container_rootfs || container == ContainerOverrides::default(),
+        "container options require --executor container or run.executor = 'container'"
+    );
+    anyhow::ensure!(
+        rootfs_source.is_none() || executor != RunExecutorKind::Host,
+        "--rootfs requires --executor vm or container"
+    );
     anyhow::ensure!(
         vm.rootfs_base.is_some() == vm.rootfs_base_store.is_some(),
         "--rootfs-base and --rootfs-base-store are required together"
     );
+    if vm.rootfs_base.is_some() || config.vm.prepared_rootfs.is_some() {
+        anyhow::ensure!(
+            !container_rootfs,
+            "prepared rootfs cannot be combined with container execution"
+        );
+        anyhow::ensure!(
+            executor == RunExecutorKind::Vm,
+            "prepared rootfs requires the VM executor"
+        );
+    }
+    anyhow::ensure!(
+        executor == RunExecutorKind::Vm || (vm == VmOverrides::default() && run.cpu.is_none()),
+        "VM options require --vm, --executor vm or run.executor = 'vm'"
+    );
+    config.run.executor = executor;
     if let (Some(id), Some(store)) = (&vm.rootfs_base, &vm.rootfs_base_store) {
         anyhow::ensure!(
             rootfs_source.is_none() && config.vm.rootfs.is_none() && config.vm.image.is_none(),
@@ -370,31 +387,16 @@ fn apply_execution_options(
         rootfs_source.is_none() || config.vm.prepared_rootfs.is_none(),
         "--rootfs conflicts with vm.prepared_rootfs"
     );
-    anyhow::ensure!(
-        !(vm.vm && explicit_executor.is_some_and(|executor| executor != RunExecutorKind::Vm)),
-        "--vm cannot be combined with a non-vm --executor"
-    );
-    let host_rootfs = rootfs_source == Some("host");
-    let container_rootfs = explicit_executor == Some(RunExecutorKind::Container)
-        || container.container_runtime.is_some()
-        || container.container_image.is_some()
-        || container.container_rootfs.is_some();
-    anyhow::ensure!(
-        config.vm.prepared_rootfs.is_none() || !container_rootfs,
-        "prepared rootfs cannot be combined with container execution"
-    );
-    if host_rootfs {
+    if let Some(source) = rootfs_source.as_deref() {
+        let host_rootfs = source == "host";
         anyhow::ensure!(
-            cfg!(target_os = "linux"),
+            !host_rootfs || cfg!(target_os = "linux"),
             "--rootfs host is only supported on Linux"
         );
         anyhow::ensure!(
-            explicit_executor
-                .is_none_or(|executor| container_rootfs || executor == RunExecutorKind::Vm),
-            "--rootfs requires --executor vm or container (or no explicit executor)"
+            container.container_rootfs.is_none() && container.container_image.is_none(),
+            "--rootfs conflicts with --container-rootfs and --container-image"
         );
-    }
-    if let Some(source) = rootfs_source {
         if let Some(path) = source.strip_prefix("image=") {
             anyhow::ensure!(!path.is_empty(), "--rootfs image=<PATH> requires a path");
             if container_rootfs {
@@ -419,12 +421,6 @@ fn apply_execution_options(
     }
     if let Some(value) = &run.name {
         config.run.agent.clone_from(value);
-    }
-    if let Some(value) = explicit_executor {
-        config.run.executor = value;
-    }
-    if vm.vm {
-        config.run.executor = RunExecutorKind::Vm;
     }
     if let Some(value) = run.timeout {
         config.run.timeout_ms = Some(value.0);
@@ -453,25 +449,15 @@ fn apply_execution_options(
     if !command.is_empty() {
         config.run.command = command;
     }
-    apply_container(config, container, explicit_executor);
-    apply_vm(config, vm, run)
+    match executor {
+        RunExecutorKind::Host => {}
+        RunExecutorKind::Container => apply_container(config, container),
+        RunExecutorKind::Vm => apply_vm(config, vm, run)?,
+    }
+    Ok(())
 }
 
-fn apply_container(
-    config: &mut RunConfig,
-    container: ContainerOverrides,
-    explicit_executor: Option<RunExecutorKind>,
-) {
-    let enables_container = container.container_runtime.is_some()
-        || container.container_image.is_some()
-        || container.container_rootfs.is_some()
-        || container.container_pvisor_binary.is_some()
-        || container.container_platform.is_some()
-        || container.container_network.is_some()
-        || container.container_workdir.is_some()
-        || container.container_user.is_some()
-        || container.container_read_only_rootfs.is_some()
-        || !container.container_mount.is_empty();
+fn apply_container(config: &mut RunConfig, container: ContainerOverrides) {
     if let Some(value) = container.container_runtime {
         config.container.runtime = value;
     }
@@ -506,26 +492,9 @@ fn apply_container(
             .map(|mount| mount.0)
             .collect();
     }
-    if enables_container && explicit_executor.is_none() {
-        config.run.executor = RunExecutorKind::Container;
-    }
 }
 
 fn apply_vm(config: &mut RunConfig, vm: VmOverrides, run: &RunOverrides) -> anyhow::Result<()> {
-    let enables_vm = vm.rootfs_base.is_some()
-        || config.vm.control_socket.is_some()
-        || vm.vm_control_socket.is_some()
-        || vm.rootfs.is_some()
-        || vm.vm_ram_compression == Some(true)
-        || vm.vm_cold_ram_compression == Some(true)
-        || vm.vm_ram_dedup == Some(true)
-        || vm.vm_memory_pool.is_some()
-        || vm.vm_shared_memory_pool
-        || vm.vm_node_socket.is_some()
-        || vm.vm_snapshot_filesystem_pool.is_some()
-        || vm.vm_ram_backing.is_some()
-        || vm.vm_image_store.is_some()
-        || vm.vm_library_dir.is_some();
     if let Some(value) = vm.vm_image_store {
         config.vm.image_store = Some(value);
     }
@@ -566,13 +535,6 @@ fn apply_vm(config: &mut RunConfig, vm: VmOverrides, run: &RunOverrides) -> anyh
         config.vm.memory_mib = u32::try_from(mib)
             .map_err(|_| anyhow::anyhow!("--memory value is too large for VM memory"))?;
     }
-    if enables_vm && run.executor.is_none() {
-        config.run.executor = RunExecutorKind::Vm;
-    }
-    anyhow::ensure!(
-        config.vm.prepared_rootfs.is_none() || config.run.executor == RunExecutorKind::Vm,
-        "prepared rootfs requires the VM executor"
-    );
     Ok(())
 }
 
@@ -736,19 +698,13 @@ fn apply_gateway(
     config: &mut RunConfig,
     options: GatewayOverrides,
     explicit_overlaynet_mode: Option<OverlayNetMode>,
-) -> anyhow::Result<()> {
+) {
     if let Some(value) = options.gateway_mode {
         config.gateway.mode = value;
         if value == GatewayMode::Capture && explicit_overlaynet_mode.is_none() {
             config.overlaynet.mode = network_driver(config.run.executor);
         }
     }
-    super::agent::apply_profile(
-        config,
-        options.gateway_profile,
-        options.gateway_mode,
-        explicit_overlaynet_mode,
-    )?;
     if let Some(value) = options.gateway_admin_listen {
         config.gateway.admin_listen = value;
     }
@@ -769,8 +725,6 @@ fn apply_gateway(
             .map(|route| route.0)
             .collect();
     }
-
-    Ok(())
 }
 
 pub(super) fn resolve_default_vm_rootfs(config: &mut RunConfig) -> anyhow::Result<()> {
@@ -840,7 +794,6 @@ pub(super) fn validate(config: &RunConfig) -> anyhow::Result<ValidatedExecutor> 
             "composed filesystem layers cannot be combined with automatic apply"
         );
     }
-    super::agent::validate(config)?;
     if safe {
         anyhow::ensure!(
             config.filesystem == FilesystemMode::Sandbox,
@@ -931,15 +884,16 @@ pub(super) fn validate(config: &RunConfig) -> anyhow::Result<ValidatedExecutor> 
     if config.overlaynet.mode == OverlayNetMode::Proxy
         || config.gateway.mode == GatewayMode::Capture
     {
-        let listen: std::net::SocketAddr = config.overlaynet.listen.parse().with_context(|| {
-            format!(
-                "invalid OverlayNet listen address {}",
-                config.overlaynet.listen
-            )
-        })?;
-        if listen.port() == 0 {
-            bail!("OverlayNet port 0 is not supported; choose an explicit free port");
-        }
+        config
+            .overlaynet
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .with_context(|| {
+                format!(
+                    "invalid OverlayNet listen address {}",
+                    config.overlaynet.listen
+                )
+            })?;
     }
     if config.overlaynet.policy != OverlayNetPolicy::Allowlist
         && (!config.overlaynet.allow.is_empty() || !config.overlaynet.rules.is_empty())
@@ -1023,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_preset_uses_inferred_executor_and_keeps_denials_and_limits() {
+    fn safe_preset_uses_selected_executor_and_keeps_denials_and_limits() {
         let mut config = RunConfig::default();
         config.overlaynet.allow.push("old.example".into());
         config.overlaynet.deny.push(NetworkAccessRule {
@@ -1040,7 +994,14 @@ mod tests {
         let original = config.overlaynet.clone();
         apply_run_options(
             &mut config,
-            preset_args(&["--safe", "--rootfs", "image=local", "--", "unknown-agent"]),
+            preset_args(&[
+                "--safe",
+                "--vm",
+                "--rootfs",
+                "image=local",
+                "--",
+                "unknown-agent",
+            ]),
         )
         .unwrap();
         assert_eq!(config.run.executor, RunExecutorKind::Vm);
@@ -1096,11 +1057,17 @@ mod tests {
     }
 
     #[test]
-    fn control_socket_selects_vm_and_preserves_or_overrides_config() {
+    fn control_socket_preserves_or_overrides_config_without_selecting_vm() {
         let mut config = RunConfig::default();
         apply_run_options(
             &mut config,
-            preset_args(&["--vm-control-socket", "/private/control.sock", "--", "true"]),
+            preset_args(&[
+                "--vm",
+                "--vm-control-socket",
+                "/private/control.sock",
+                "--",
+                "true",
+            ]),
         )
         .unwrap();
         assert_eq!(config.run.executor, RunExecutorKind::Vm);
@@ -1125,14 +1092,20 @@ mod tests {
         let mut configured = RunConfig::default();
         configured.vm.control_socket = Some(PathBuf::from("/private/control.sock"));
         apply_run_options(&mut configured, preset_args(&["--", "true"])).unwrap();
-        assert_eq!(configured.run.executor, RunExecutorKind::Vm);
+        assert_eq!(configured.run.executor, RunExecutorKind::Host);
+        assert!(
+            validate(&configured)
+                .unwrap_err()
+                .to_string()
+                .contains("control_socket")
+        );
     }
 
     #[test]
     fn control_socket_does_not_override_explicit_non_vm_executor() {
         for executor in ["host", "container"] {
             let mut config = RunConfig::default();
-            apply_run_options(
+            let error = apply_run_options(
                 &mut config,
                 preset_args(&[
                     "--executor",
@@ -1143,15 +1116,66 @@ mod tests {
                     "true",
                 ]),
             )
-            .unwrap();
-            assert_ne!(config.run.executor, RunExecutorKind::Vm);
+            .unwrap_err();
+            assert!(error.to_string().contains("--executor vm"));
+        }
+    }
+
+    #[test]
+    fn executor_specific_options_never_select_or_replace_an_executor() {
+        for flags in [
+            &["--container-image", "example"][..],
+            &["--container-pvisor-binary", "/unused"],
+            &["--executor", "host", "--rootfs", "/guest"],
+            &["--executor", "host", "--vm-ram-backing", "file"],
+            &["--executor", "container", "--vm-ram-dedup=false"],
+            &["--vm", "--container-image", "example"],
+            &["--executor", "vm", "--container-image", "example"],
+            &["--container-runtime", "runc", "--rootfs", "image=example"],
+            &["--rootfs", "image=example"],
+            &["--cpu", "2"],
+            &["--image-store", "dir"],
+            &["-M"],
+        ] {
+            let mut config = RunConfig::default();
+            let error = apply_run_options(&mut config, preset_args(flags)).unwrap_err();
             assert!(
-                validate(&config)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("control_socket")
+                error.to_string().contains("--executor"),
+                "{flags:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn rootfs_uses_the_configured_executor_and_vm_alias_matches_explicit_vm() {
+        let mut container: RunConfig = toml::from_str("[run]\nexecutor = 'container'").unwrap();
+        apply_run_options(
+            &mut container,
+            preset_args(&["--rootfs", "/guest", "--", "true"]),
+        )
+        .unwrap();
+        assert_eq!(
+            container.container.rootfs.as_deref(),
+            Some(Path::new("/guest"))
+        );
+        assert_eq!(container.vm, pvisor::VmSettings::default());
+        let mut vm = RunConfig::default();
+        let mut alias = RunConfig::default();
+        apply_run_options(
+            &mut vm,
+            preset_args(&["--executor", "vm", "--rootfs", "image=test", "--", "true"]),
+        )
+        .unwrap();
+        apply_run_options(
+            &mut alias,
+            preset_args(&["--vm", "--rootfs", "image=test", "--", "true"]),
+        )
+        .unwrap();
+        assert_eq!(vm.vm.image.as_deref(), Some("test"));
+        assert_eq!(
+            serde_json::to_value(vm).unwrap(),
+            serde_json::to_value(alias).unwrap()
+        );
     }
 
     #[test]
@@ -1191,6 +1215,7 @@ mod tests {
                 );
                 for initial in [false, true] {
                     let mut config = RunConfig::default();
+                    config.run.executor = RunExecutorKind::Vm;
                     match index {
                         0 => config.vm.ram_compression = initial,
                         1 => config.vm.cold_ram_compression = initial,
@@ -1208,14 +1233,7 @@ mod tests {
                         "{flag}: {option:?}, initial={initial}"
                     );
                     assert_eq!(config.run.command, ["echo", "hello"]);
-                    assert_eq!(
-                        config.run.executor,
-                        if expected == Some(true) {
-                            RunExecutorKind::Vm
-                        } else {
-                            RunExecutorKind::Host
-                        }
-                    );
+                    assert_eq!(config.run.executor, RunExecutorKind::Vm);
                     if !initial && option.as_deref() == Some(flag) {
                         assert_eq!(config.vm.ram_compression, flag == "--vm-ram-compression");
                         assert!(config.vm.ram_backing.is_none() && config.vm.memory_pool.is_none());
@@ -1232,11 +1250,11 @@ mod tests {
     }
 
     #[test]
-    fn vm_memory_path_overrides_select_vm_and_preserve_omitted_config() {
+    fn vm_memory_path_overrides_preserve_omitted_config() {
         for flag in ["--vm-node-socket", "--vm-snapshot-filesystem-pool"] {
             let args = preset_args(&[flag, "relative/path with spaces", "--", "true"]);
             let mut config: RunConfig = toml::from_str(
-                "[vm]\nnode_socket = 'configured/node.sock'\nsnapshot_filesystem_pool = 'configured/snapshots'\n",
+                "[run]\nexecutor = 'vm'\n[vm]\nnode_socket = 'configured/node.sock'\nsnapshot_filesystem_pool = 'configured/snapshots'\n",
             )
             .unwrap();
             apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
@@ -1288,8 +1306,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_pool_is_explicit_and_selects_vm_without_fuse() {
-        let args = preset_args(&["--vm-memory-pool", "/private/tmp/pool/socket", "--", "bash"]);
+    fn memory_pool_configures_an_explicit_vm_without_fuse() {
+        let args = preset_args(&[
+            "--vm",
+            "--vm-memory-pool",
+            "/private/tmp/pool/socket",
+            "--",
+            "bash",
+        ]);
         let mut config = RunConfig::default();
         assert!(config.vm.memory_pool.is_none());
         apply_run_options(&mut config, args).unwrap();
@@ -1305,8 +1329,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_pool_shortcut_selects_vm_and_preserves_guest_arguments() {
-        let args = preset_args(&["-M", "--", "bash", "-M"]);
+    fn shared_pool_shortcut_preserves_guest_arguments() {
+        let args = preset_args(&["--vm", "-M", "--", "bash", "-M"]);
         assert_eq!(args.command, ["bash", "-M"]);
         let mut config = RunConfig::default();
         apply_run_options(&mut config, args).unwrap();
@@ -1341,6 +1365,7 @@ mod tests {
                 vec!["--vm-ram-dedup", option, "--", "true"]
             };
             let mut config = RunConfig::default();
+            config.run.executor = RunExecutorKind::Vm;
             apply_run_options(&mut config, preset_args(&values)).unwrap();
             assert!(
                 validate(&config)
@@ -1477,28 +1502,40 @@ mod tests {
     }
 
     #[test]
-    fn only_default_listeners_defer_port_selection_to_bind() {
-        let mut config = RunConfig::default();
-        use_ephemeral_default_listeners(&mut config);
+    fn listeners_default_to_ephemeral_and_honor_explicit_ports() {
+        let config = RunConfig::default();
         assert_eq!(config.overlaynet.listen, "127.0.0.1:0");
         assert_eq!(config.gateway.admin_listen, "127.0.0.1:0");
 
-        config.overlaynet.listen = "127.0.0.1:19082".into();
-        config.gateway.admin_listen = "127.0.0.1:9877".into();
-        use_ephemeral_default_listeners(&mut config);
-        assert_eq!(config.overlaynet.listen, "127.0.0.1:19082");
-        assert_eq!(config.gateway.admin_listen, "127.0.0.1:9877");
+        for (listen, admin) in [
+            ("127.0.0.1:0", "127.0.0.1:0"),
+            ("127.0.0.1:19081", "127.0.0.1:9876"),
+            ("127.0.0.1:19082", "127.0.0.1:9877"),
+        ] {
+            let mut config = RunConfig::default();
+            apply_run_options(
+                &mut config,
+                preset_args(&[
+                    "--overlaynet-listen",
+                    listen,
+                    "--gateway-admin-listen",
+                    admin,
+                    "--",
+                    "true",
+                ]),
+            )
+            .unwrap();
+            validate(&config).unwrap();
+            assert_eq!(config.overlaynet.listen, listen);
+            assert_eq!(config.gateway.admin_listen, admin);
+        }
     }
 
     #[test]
     fn toml_safe_profile_resolves_the_same_preset_as_the_cli_flag() {
         let mut from_toml: RunConfig = toml::from_str("[run]\nprofile = 'safe'\n").unwrap();
-        from_toml.overlaynet.listen = "127.0.0.1:0".into();
-        from_toml.gateway.admin_listen = "127.0.0.1:0".into();
         apply_run_options(&mut from_toml, preset_args(&["--", "codex"])).unwrap();
         let mut from_cli = RunConfig::default();
-        from_cli.overlaynet.listen = "127.0.0.1:0".into();
-        from_cli.gateway.admin_listen = "127.0.0.1:0".into();
         apply_run_options(&mut from_cli, preset_args(&["--safe", "--", "codex"])).unwrap();
         assert_eq!(
             serde_json::to_value(from_toml).unwrap(),
@@ -1535,7 +1572,7 @@ mod tests {
             ),
             ("claude", vec!["api.anthropic.com"]),
             ("gemini", vec!["generativelanguage.googleapis.com"]),
-            ("zcode", vec!["api.z.ai", "open.bigmodel.cn"]),
+            ("zcode", vec![]),
             ("unknown-agent", vec![]),
         ] {
             let mut config = RunConfig::default();
@@ -1765,6 +1802,8 @@ sandbox = "required""#
     #[test]
     fn cli_selects_and_configures_container_executor() {
         let args = preset_args(&[
+            "--executor",
+            "container",
             "--container-runtime",
             "podman",
             "--container-image",
@@ -1803,6 +1842,8 @@ sandbox = "required""#
             ("linux/arm64", "linux-arm64", "aarch64"),
         ] {
             let args = preset_args(&[
+                "--executor",
+                "container",
                 "--container-image",
                 "example/agent:latest",
                 "--container-platform",
@@ -1896,6 +1937,7 @@ sandbox = "required""#
         let libraries = temporary.path().join("lib");
         std::fs::create_dir(&libraries).unwrap();
         let args = preset_args(&[
+            "--vm",
             "--rootfs",
             temporary.path().to_str().unwrap(),
             "--vm-library-dir",
@@ -1917,12 +1959,13 @@ sandbox = "required""#
     }
 
     #[test]
-    fn ram_backing_flag_selects_vm_and_overrides_config() {
+    fn ram_backing_flag_overrides_vm_config() {
         let mut config = RunConfig::default();
         config.vm.ram_backing = Some("old.ram".into());
         apply_run_options(
             &mut config,
             preset_args(&[
+                "--vm",
                 "--vm-ram-backing",
                 "new ram.file",
                 "--vm-ram-compression",
@@ -1989,7 +2032,7 @@ sandbox = "required""#
 
     #[test]
     fn host_rootfs_obeys_the_linux_vm_boundary() {
-        let args = preset_args(&["--rootfs", "host", "--", "/bin/true"]);
+        let args = preset_args(&["--vm", "--rootfs", "host", "--", "/bin/true"]);
         let mut config = RunConfig::default();
         let result = apply_run_options(&mut config, args);
 
@@ -2112,6 +2155,7 @@ sandbox = "required""#
     #[test]
     fn cli_exposes_overlay_path_and_ordered_compose_layers() {
         let args = preset_args(&[
+            "--vm",
             "--rootfs",
             "image=ubuntu:latest",
             "--mount",
@@ -2131,8 +2175,9 @@ sandbox = "required""#
     }
 
     #[test]
-    fn image_selects_the_daemonless_vm_executor() {
+    fn image_configures_the_daemonless_vm_executor() {
         let args = preset_args(&[
+            "--vm",
             "--rootfs",
             "image=ubuntu:24.04",
             "--image-store",
@@ -2197,14 +2242,14 @@ sandbox = "required""#
     }
 
     #[test]
-    fn safe_environment_uses_the_command_identity_not_the_session_name() {
+    fn safe_environment_never_grants_inheritance_by_program_or_session_name() {
         let mut codex = RunConfig::default();
         apply_run_options(
             &mut codex,
             preset_args(&["--safe", "--name", "other", "--", "/usr/bin/codex"]),
         )
         .unwrap();
-        assert!(codex.run.inherit_env);
+        assert!(!codex.run.inherit_env);
 
         let mut shell = RunConfig::default();
         apply_run_options(
@@ -2222,6 +2267,22 @@ sandbox = "required""#
         .unwrap();
         assert!(!shell.run.inherit_env);
         assert_eq!(shell.run.pass_env, ["AUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn no_agent_defaults_keeps_safe_isolation_without_client_grants() {
+        for program in ["codex", "zcode", "claude", "bash"] {
+            let mut config = RunConfig::default();
+            apply_run_options(
+                &mut config,
+                preset_args(&["--safe", "--no-agent-defaults", "--", program]),
+            )
+            .unwrap();
+            assert!(!config.run.inherit_env);
+            assert_eq!(config.filesystem, FilesystemMode::Sandbox);
+            assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+            assert!(config.overlaynet.rules.is_empty());
+        }
     }
 
     #[test]

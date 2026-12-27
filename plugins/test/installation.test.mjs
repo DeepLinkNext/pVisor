@@ -17,6 +17,8 @@ test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and unin
   const project = path.join(root, "project");
   const prefix = path.join(root, "prefix");
   await mkdir(project);
+  const rootfs = path.join(root, "rootfs");
+  await mkdir(rootfs, { mode: 0o700 });
   const source = fileURLToPath(new URL("../", import.meta.url));
   const plugin = JSON.parse(await readFile(path.join(source, "package.json"), "utf8"));
   assert.equal(plugin.optionalDependencies, undefined);
@@ -32,6 +34,8 @@ test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and unin
 const args=process.argv.slice(2);
 if(args.includes("--help"))console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ");
 else if(args.includes("--version"))console.log("pvisor external-runtime-fixture");
+else if(args[0]==="vm-check")console.log(JSON.stringify({schema_version:1,operation:"vm-check",
+  backend:"fixture",can_create_vm:true,firmware:"embedded",boot_verified:false,reason:"fixture"}));
 else console.log(JSON.stringify(args));
 `;
   const native = path.join(nativeBin, "pvisor");
@@ -42,7 +46,8 @@ else console.log(JSON.stringify(args));
     ...process.env, npm_config_userconfig: config, npm_config_cache: path.join(root, "cache"),
     npm_config_audit: "false", npm_config_fund: "false", npm_config_ignore_scripts: "true",
     npm_config_prefix: prefix,
-    PVISOR_PLUGIN_EXECUTION: "host",
+    PVISOR_PLUGIN_EXECUTION: "vm",
+    PVISOR_PLUGIN_VM_ROOTFS: rootfs,
   };
   delete npmEnv.PVISOR_PLUGIN_BINARY;
   async function packed(directory, metadata) {

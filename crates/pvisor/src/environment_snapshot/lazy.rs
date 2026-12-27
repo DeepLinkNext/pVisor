@@ -1,12 +1,11 @@
-//! Read-only, authenticated snapshot RAM. Cached FUSE reads are driven by host
-//! page faults; MAP_PRIVATE guest mappings own all subsequent writes.
+//! Read-only, authenticated snapshot RAM. Linux serves faults over FUSE;
+//! macOS materializes a private file before mapping.
 #[path = "ram_runtime.rs"]
 mod ram_runtime;
 use super::{EnvironmentManifest, RamBlocks, SnapshotStore, store::valid_id};
 use crate::ram_backing::BLOCK_BYTES;
-#[cfg(target_os = "macos")]
-use anyhow::Context;
 use anyhow::ensure;
+#[cfg(target_os = "linux")]
 use fuser::{
     BackgroundSession, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr,
     ReplyData, ReplyEntry, ReplyOpen, Request,
@@ -15,14 +14,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileExt, OpenOptionsExt, PermissionsExt},
-    },
+    io::{self, Write},
+    os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    io::Read,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -372,11 +373,14 @@ fn read_direct_block(file: &File, output: &mut [u8], offset: u64) -> io::Result<
     result
 }
 
-/// Must outlive the VM and its RAM mappings. Dropping it unmounts the pager and
-/// releases content pins; it must never be dropped at the guest-ready callback.
+/// Owns the Linux fault server or macOS materialized RAM file. Must outlive
+/// all VM mappings, not just the guest-ready callback.
 pub struct SnapshotRamMount {
+    #[cfg(target_os = "linux")]
     session: Option<BackgroundSession>,
+    #[cfg(target_os = "linux")]
     server: Option<(Child, ChildStdin)>,
+    #[cfg(target_os = "linux")]
     watchdog: Option<(Child, ChildStdin)>,
     directory: tempfile::TempDir,
 }
@@ -385,53 +389,60 @@ impl SnapshotRamMount {
         self.directory.path().join("ram")
     }
 
-    /// The ordinary executor owns its pager in the supervisor, whose binary
-    /// enters internal modes before parsing CLI arguments.
-    pub(crate) fn watch_native_owner_exit(&mut self, executable: &Path) -> io::Result<()> {
-        use std::os::unix::process::CommandExt;
-        if self.watchdog.is_some() {
-            return Err(io::Error::other("RAM exit watchdog already installed"));
-        }
-        let mut child = Command::new(executable)
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            )
-            .env(
-                crate::env::runner::RESTORE_RAM_WATCHDOG_ENV,
-                self.directory.path(),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()?;
-        let pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing RAM watchdog pipe"))?;
-        self.watchdog = Some((child, pipe));
-        Ok(())
-    }
-
-    /// Mount in a private host runtime directory, never in durable state.
+    /// Prepare in a private host runtime directory, never in durable state.
+    /// macOS reads the full authenticated image before returning a read-only file.
     /// `directory` is retained for API compatibility and treated as an excluded
     /// environment/state root, not a mount parent; it need not exist.
     pub fn new(reader: SnapshotRamReader, directory: &Path) -> io::Result<(Self, File)> {
-        Self::runtime(reader, &[directory])
-    }
-
-    pub(crate) fn runtime(
-        reader: SnapshotRamReader,
-        protected: &[&Path],
-    ) -> io::Result<(Self, File)> {
-        let mut roots = protected.to_vec();
-        roots.push(&reader.store_root);
-        let temporary = ram_runtime::temporary(&roots)?;
+        let temporary = ram_runtime::temporary(&[directory, &reader.store_root])?;
         Self::mount_at(reader, temporary)
     }
 
+    pub(crate) fn for_supervisor(
+        reader: SnapshotRamReader,
+        store: &Path,
+    ) -> io::Result<(Self, File)> {
+        #[cfg(target_os = "linux")]
+        {
+            let (mut mount, file) = Self::new(reader, store)?;
+            mount.watch_runner_exit(&std::env::current_exe()?)?;
+            Ok((mount, file))
+        }
+        #[cfg(target_os = "macos")]
+        Self::new(reader, store)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn materialize(mut reader: SnapshotRamReader, directory: &Path) -> io::Result<File> {
+        let path = directory.join("ram");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        let mut buffer = vec![0u8; BLOCK_BYTES];
+        let mut offset = 0;
+        while offset < reader.len() {
+            let count = reader
+                .read_at(offset, &mut buffer)
+                .map_err(io::Error::other)?;
+            file.write_all(&buffer[..count])?;
+            offset += count as u64;
+        }
+        file.sync_all()?;
+        File::open(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount_at(
+        reader: SnapshotRamReader,
+        directory: tempfile::TempDir,
+    ) -> io::Result<(Self, File)> {
+        let file = Self::materialize(reader, directory.path())?;
+        Ok((Self { directory }, file))
+    }
+
+    #[cfg(target_os = "linux")]
     fn mount_at(
         reader: SnapshotRamReader,
         temporary: tempfile::TempDir,
@@ -443,17 +454,12 @@ impl SnapshotRamMount {
             MountOption::NoExec,
             MountOption::NoSuid,
             MountOption::NoDev,
-            #[cfg(target_os = "macos")]
-            MountOption::CUSTOM("backend=kernel".into()),
         ];
-        #[cfg(target_os = "linux")]
         let session = BackgroundSession::new_interruptible(fuser::Session::new(
             RamFs { reader },
             temporary.path(),
             &options,
         )?)?;
-        #[cfg(not(target_os = "linux"))]
-        let session = fuser::spawn_mount2(RamFs { reader }, temporary.path(), &options)?;
         let mount = Self {
             session: Some(session),
             server: None,
@@ -488,6 +494,7 @@ impl SnapshotRamMount {
     /// wait on a FUSE server that was killed along with its vCPUs.
     /// The public ram_mount directory argument is an excluded state root, not
     /// a staging or mount parent. Both spec and mount use private runtime storage.
+    #[cfg(target_os = "linux")]
     pub(super) fn external(
         object: &Path,
         manifest: &EnvironmentManifest,
@@ -595,6 +602,7 @@ impl SnapshotRamMount {
     /// A VMM can terminate with _exit or SIGKILL, bypassing Rust destructors.
     /// A separate process group watches this pipe and unmounts after EOF. It
     /// inherits no RAM descriptors and does not require FUSE allow_other.
+    #[cfg(target_os = "linux")]
     pub fn watch_runner_exit(&mut self, executable: &Path) -> io::Result<()> {
         use std::os::unix::process::CommandExt;
         if self.watchdog.is_some() || self.server.is_some() {
@@ -622,7 +630,17 @@ impl SnapshotRamMount {
         self.watchdog = Some((child, pipe));
         Ok(())
     }
+
+    /// Materialized files have no FUSE server to detach.
+    #[cfg(target_os = "macos")]
+    pub fn watch_runner_exit(&mut self, _executable: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "RAM mount watchdogs require Linux FUSE",
+        ))
+    }
 }
+#[cfg(target_os = "linux")]
 impl Drop for SnapshotRamMount {
     fn drop(&mut self) {
         if let Some((mut child, pipe)) = self.server.take() {
@@ -675,6 +693,7 @@ impl Drop for SnapshotRamMount {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -693,6 +712,7 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<std::proces
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RamServerSpec {
@@ -704,6 +724,7 @@ struct RamServerSpec {
 }
 /// Private snapshot pager entry point; keep answering faults until its sole
 /// owning runner closes the pipe, including during kernel process teardown.
+#[cfg(target_os = "linux")]
 pub(crate) fn serve_ram(spec: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     ram_runtime::private(
@@ -755,17 +776,12 @@ pub(crate) fn serve_ram(spec: &Path) -> anyhow::Result<()> {
         MountOption::NoExec,
         MountOption::NoSuid,
         MountOption::NoDev,
-        #[cfg(target_os = "macos")]
-        MountOption::CUSTOM("backend=kernel".into()),
     ];
-    #[cfg(target_os = "linux")]
     let session = BackgroundSession::new_interruptible(fuser::Session::new(
         RamFs { reader },
         mount,
         &options,
     )?)?;
-    #[cfg(not(target_os = "linux"))]
-    let session = fuser::spawn_mount2(RamFs { reader }, mount, &options)?;
     let result = (|| -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !mount.join("ram").try_exists()? {
@@ -796,6 +812,7 @@ pub(crate) fn serve_ram(spec: &Path) -> anyhow::Result<()> {
 
 /// Internal CLI watchdog entry point. EOF means the sole owning runner has
 /// exited or explicitly released its mount after all RAM users were dropped.
+#[cfg(target_os = "linux")]
 pub(crate) fn watch_mount(path: &Path) -> anyhow::Result<()> {
     ensure!(
         path.is_absolute()
@@ -807,8 +824,8 @@ pub(crate) fn watch_mount(path: &Path) -> anyhow::Result<()> {
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     detach_mount(path)
 }
+#[cfg(target_os = "linux")]
 fn detach_mount(path: &Path) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
     {
         let native = super::native_path(path)?;
         // Privileged deployments may mount directly without fusermount.
@@ -838,19 +855,6 @@ fn detach_mount(path: &Path) -> anyhow::Result<()> {
             let status =
                 result.ok_or_else(|| anyhow::anyhow!("FUSE unmount helper unavailable"))?;
             ensure!(status.success(), "snapshot RAM unmount failed: {status}");
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let native = super::native_path(path)?;
-        // The sole runner has closed its ownership pipe, so no VM mappings
-        // may still use this private read-only mount. Match fuser's Darwin
-        // detach policy: ordinary umount can wait forever on a dead server.
-        // SAFETY: native is a live NUL-terminated path; the OS checks ownership.
-        let detached = unsafe { libc::unmount(native.as_ptr(), libc::MNT_FORCE) } == 0;
-        let error = io::Error::last_os_error();
-        if !detached && !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
-            return Err(error).context("snapshot RAM detach failed");
         }
     }
     match fs::remove_dir(path) {
@@ -885,11 +889,15 @@ fn linux_mount_present(path: &Path) -> io::Result<bool> {
     }))
 }
 
+#[cfg(target_os = "linux")]
 const ROOT: u64 = 1;
+#[cfg(target_os = "linux")]
 const RAM: u64 = 2;
+#[cfg(target_os = "linux")]
 struct RamFs {
     reader: SnapshotRamReader,
 }
+#[cfg(target_os = "linux")]
 impl RamFs {
     fn attr(&self, ino: u64) -> FileAttr {
         FileAttr {
@@ -919,6 +927,7 @@ impl RamFs {
         }
     }
 }
+#[cfg(target_os = "linux")]
 impl Filesystem for RamFs {
     fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), i32> {
         // Fetch bounded blocks near the fault, rather than the entire snapshot.
@@ -979,6 +988,38 @@ impl Filesystem for RamFs {
 #[cfg(test)]
 mod raw_index_tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::valid(false)]
+    #[case::corrupt_tail(true)]
+    fn materialized_ram_authenticates_short_tail_and_is_read_only(#[case] corrupt: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let object = dir.path().join("objects/test");
+        fs::create_dir_all(&object).unwrap();
+        let path = object.join("ram.bin");
+        let bytes = vec![42; BLOCK_BYTES + 3];
+        fs::write(&path, &bytes).unwrap();
+        let (index, digest) = RawRamIndex::capture(&File::open(&path).unwrap()).unwrap();
+        if corrupt {
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .write_all_at(&[0], BLOCK_BYTES as u64)
+                .unwrap();
+        }
+        let reader = SnapshotRamReader::from_parts(&object, None, Some(&index), &digest).unwrap();
+        let result = SnapshotRamMount::materialize(reader, dir.path());
+        if corrupt {
+            assert!(result.unwrap_err().to_string().contains("digest mismatch"));
+        } else {
+            let file = result.unwrap();
+            let mut actual = vec![0; bytes.len()];
+            file.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, bytes);
+            assert!(file.write_all_at(b"x", 0).is_err());
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

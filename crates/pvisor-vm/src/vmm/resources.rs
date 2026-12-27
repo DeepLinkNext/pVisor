@@ -212,6 +212,7 @@ pub struct VmResources {
     pub serial_consoles: Vec<SerialConsoleConfig>,
     /// Virtio consoles to attach to the guest
     pub virtio_consoles: Vec<VirtioConsoleConfigMode>,
+    pub(crate) workload_signals: Option<crate::transport::Stream>,
     /// Enable the embedded dhcp client in init.c
     pub dhcp_client: bool,
 }
@@ -451,6 +452,7 @@ mod tests {
             disable_implicit_console: false,
             serial_consoles: Vec::new(),
             virtio_consoles: Vec::new(),
+            workload_signals: None,
             kernel_console: None,
             dhcp_client: false,
         }

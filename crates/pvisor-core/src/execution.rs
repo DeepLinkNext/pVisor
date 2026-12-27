@@ -516,10 +516,9 @@ impl RunState {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutorKind {
     Process,
+    /// Execution delegated to an external OCI runtime, not a VM running an OCI image.
     Container,
     VirtualMachine,
-    Wasm,
-    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,7 +531,6 @@ pub enum IsolationKind {
     SandboxedProcess,
     Container,
     VirtualMachine,
-    Wasm,
 }
 
 /// Strength of the boundary claimed for one capability dimension.

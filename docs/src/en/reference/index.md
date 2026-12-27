@@ -7,11 +7,11 @@ Use `spawn` to start a native task, `status` to read the outcome, and `apply` if
 ```bash
 pvisor spawn --safe --overlaynet-deny-all --stage ../stage-reference-001 -- /bin/sh -c 'printf proposal > report.txt'
 pvisor status --review --json ../stage-reference-001 > ../review-reference-001.json
-pvisor inspect ../stage-reference-001 -- /bin/cat report.txt
+pvisor inspect --files ../stage-reference-001 -- /bin/cat report.txt
 pvisor apply ../stage-reference-001 --path report.txt
 ```
 
-When `spawn` exits, `report.txt` exists only in staging. `inspect` reads that copy; the file reaches the original project when `apply` succeeds. Use `drop` for remaining edits you do not want. Check the task and `apply` exit codes separately: a successful task can produce an unwanted file, and a writeback can encounter a conflict. See [Exit codes and errors](exit-codes.md) and the [CLI arguments and storage defaults](cli.md).
+When `spawn` exits, `report.txt` exists only in staging. `inspect --files` reads that copy; the file reaches the original project when `apply` succeeds. Use `drop` for remaining edits you do not want. Check the task and `apply` exit codes separately: a successful task can produce an unwanted file, and a writeback can encounter a conflict. See [Exit codes and errors](exit-codes.md) and the [CLI arguments and storage defaults](cli.md).
 
 ## Read records and use protocols
 

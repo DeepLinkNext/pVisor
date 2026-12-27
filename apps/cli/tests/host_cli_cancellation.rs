@@ -47,7 +47,7 @@ try:
                 assert response['result']['Err']['code'] == 'conflict', response
             assert child.poll() is None, 'stale cancellation must not terminate the Session'
         if kind == 'missing-endpoint': os.unlink(endpoint)  # only this test-owned owner's socket
-        killed = subprocess.run([binary, 'kill', 'last', '--json'], cwd=root,
+        killed = subprocess.run([binary, 'kill', '--session', 'last', '--json'], cwd=root,
             env=dict(os.environ, PVISOR_RUN_HOME=os.path.join(root, 'runs'), PVISOR_STARTUP_TIMING='0'),
             capture_output=True, timeout=6)
         if kind == 'missing-endpoint':

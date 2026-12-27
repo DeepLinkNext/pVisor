@@ -20,7 +20,8 @@ complete rootfs, private RAM and no network devices. Host root `/`, writable RAM
 backing, memory pools and cold-page compression are unsupported. The runtime
 rejects incompatible configurations instead of changing them. Restoration binds
 to the same host boot, binary and firmware and preserves the captured guest
-environment. `--eager-ram` reads all RAM before startup; the default is demand loading.
+environment. `--eager-ram` reads all RAM before startup. Local Linux restore
+defaults to demand loading. Local macOS restore always materializes RAM once.
 See [CLI limits](../reference/cli.md#full-vm-execution-checkpoints).
 
 ## Ownership and retries
@@ -43,7 +44,7 @@ management directories authenticated by the launch binding are excluded.
 
 The store verifies content, compatibility and ownership. Imported base seals
 require a version 2 digest-bound content index. Deletion checks heads, branch
-references and reader leases. `drop` and `kill` do not release branch references.
+references and reader leases. `drop` and `kill --session` do not release branch references.
 `gc` handles unused RAM objects, pending objects, tombstones and workspace
 transactions within the Session's stores, not published checkpoints across Sessions.
 

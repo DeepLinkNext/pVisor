@@ -284,12 +284,13 @@ impl Project {
         );
         let _stages = previous
             .as_ref()
-            .map(|previous| staging::lock_previous(store, previous, true))
+            .map(|previous| staging::lock_previous(store, previous))
             .transpose()?;
         let name = self.document.services[service]
             .container_name
             .as_ref()
             .unwrap();
+        let _names = store.check_staged_names(&[name], Default::default())?;
         ensure!(
             !store
                 .all()?

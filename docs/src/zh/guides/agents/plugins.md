@@ -10,7 +10,7 @@ description: 通过 Homebrew 或 pip 安装 pVisor，接入 Pi、DSH、Codex 插
 
 ## 安装 {#install}
 
-准备 Node.js 22.19+、目标 Agent，并通过 [Homebrew 或 pip](../../start/installation.md) 单独安装 pVisor。Host 暂存支持 Linux x64、macOS arm64，需要满足 [Host 暂存前提](../../start/installation.md#local-prerequisites)。插件不会安装 runtime、自行提权安装 FUSE、启用扩展或改变 namespace 策略。
+准备 Node.js 22.19+、目标 Agent，并通过 [Homebrew 或 pip](../../start/installation.md) 单独安装 pVisor。[Host 暂存](../../start/installation.md#local-prerequisites)需要 Linux x64。在 Apple Silicon macOS 上，请使用带预备 Linux rootfs 的 VM。插件不会安装 runtime、自行提权安装 FUSE 或改变 namespace 策略。
 
 启动 Agent 宿主时，确保其 PATH 中可以找到 `pvisor`。桌面应用可能不继承终端 PATH，必要时在宿主环境中设置 `PVISOR_PLUGIN_BINARY` 为已安装 CLI 的绝对路径。插件忽略空或相对 PATH 项，并在工作前检查必需的 CLI 参数。
 

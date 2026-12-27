@@ -308,7 +308,8 @@ pub(crate) struct ControlReply {
 
 struct Connection {
     stream: UnixStream,
-    backing: RamBacking,
+    workload_signals: Option<UnixStream>,
+    backing: Option<RamBacking>,
     checkpoint: Option<super::checkpoint::LaunchBinding>,
     filesystem_lowers: Arc<Vec<super::checkpoint::RetainedLower>>,
     private_files: Option<Arc<crate::environment_snapshot::PrivateFilesystemOwner>>,
@@ -361,14 +362,16 @@ impl VmControl {
 
     #[cfg(test)]
     pub(super) async fn attach(&self, stream: UnixStream, backing: RamBacking) {
-        self.attach_with_checkpoint(stream, backing, None).await;
+        self.attach_with_checkpoint(stream, Some(backing), None, None)
+            .await;
     }
 
     pub(super) async fn attach_with_checkpoint(
         &self,
         stream: UnixStream,
-        backing: RamBacking,
+        backing: Option<RamBacking>,
         checkpoint: Option<super::checkpoint::LaunchBinding>,
+        workload_signals: Option<UnixStream>,
     ) {
         #[allow(unused_mut)]
         let mut filesystem_lowers = Vec::new();
@@ -376,7 +379,10 @@ impl VmControl {
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
-        if let (Some(binding), Some(restore)) = (&checkpoint, &backing.restored) {
+        if let (Some(binding), Some(restore)) = (
+            &checkpoint,
+            backing.as_ref().and_then(|ram| ram.restored.as_ref()),
+        ) {
             for owner in &restore._filesystem_owners {
                 if binding.filesystem_pool.as_deref() == Some(owner.pool())
                     && let Some(lower) = binding
@@ -394,12 +400,60 @@ impl VmControl {
         }
         *self.connection.lock().await = Some(Connection {
             stream,
+            workload_signals,
             backing,
             checkpoint,
             filesystem_lowers: Arc::new(filesystem_lowers),
             private_files: None,
             suspension: None,
         });
+    }
+
+    pub(crate) fn signal_supported(&self) -> bool {
+        self.connection.try_lock().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|connection| connection.workload_signals.is_some())
+        })
+    }
+
+    // The caller fences VM transitions. One request owns the channel until
+    // its acknowledgement, even if the frontend disconnects.
+    pub(crate) async fn signal_workload(&self, number: i32) -> anyhow::Result<()> {
+        use pvisor_guest::api::{GuestFrameWrite, Reply, Request};
+        anyhow::ensure!((1..=64).contains(&number), "invalid guest signal");
+        let mut request = Vec::new();
+        request.write_frame(&Request::Stop { signal: number })?;
+        let mut guard = self.connection.try_lock().context("VM control is busy")?;
+        let connection = guard.as_mut().context("VM is detached")?;
+        let mut channel = connection
+            .workload_signals
+            .take()
+            .context("no guest signal channel")?;
+        // An unacknowledged request can still be queued in guest memory.
+        // Never capture it for redelivery by a restored Execution.
+        let checkpoint = connection.checkpoint.take();
+        let exchange = async {
+            channel.write_all(&request).await?;
+            let size = channel.read_u32().await? as usize;
+            anyhow::ensure!(size <= MAX_FRAME, "oversized guest signal acknowledgement");
+            let mut bytes = vec![0; size];
+            channel.read_exact(&mut bytes).await?;
+            Ok::<Reply, anyhow::Error>(serde_json::from_slice(&bytes)?)
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(5), exchange)
+            .await
+            .context("guest signal timed out; delivery uncertain, not retried")?
+            .context("guest signal acknowledgement lost; delivery uncertain, not retried")?;
+        let result = match reply {
+            Reply::Ready => Ok(()),
+            Reply::Failure { message, .. } => {
+                Err(anyhow::anyhow!("guest rejected signal: {message}"))
+            }
+            _ => anyhow::bail!("unexpected guest signal reply; delivery uncertain, not retried"),
+        };
+        connection.workload_signals = Some(channel);
+        connection.checkpoint = checkpoint;
+        result
     }
 
     pub(super) async fn detach(&self) -> Option<pvisor_core::operation::ExecutionSuspension> {
@@ -523,15 +577,22 @@ impl VmControl {
         let connection = guard.as_mut().ok_or_else(|| {
             anyhow::anyhow!("VM control unavailable: not a VM, not started, or stopped")
         })?;
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        anyhow::ensure!(
-            !(matches!(operation, OperationKind::RunOffload { .. })
-                && connection.backing.restored.is_some()),
-            "CAPABILITY_UNSUPPORTED: restored private COW RAM cannot use writable-backing offload"
-        );
+        if let OperationKind::RunOffload { file } = &operation {
+            let backing = connection.backing.as_mut().context(
+                "CAPABILITY_UNSUPPORTED: whole-VM offload requires writable shared RAM backing",
+            )?;
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            anyhow::ensure!(
+                backing.restored.is_none(),
+                "CAPABILITY_UNSUPPORTED: restored private COW RAM cannot use writable-backing offload"
+            );
+            if let Some(path) = file {
+                backing.select_path(path)?;
+            }
+        }
         if let OperationKind::RunCheckpoint {
             request_id,
             ram_storage,
@@ -566,9 +627,6 @@ impl VmControl {
                 });
             }
         }
-        if let OperationKind::RunOffload { file: Some(path) } = &operation {
-            connection.backing.select_path(path)?;
-        }
         let capture_directory = if matches!(
             operation,
             OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. }
@@ -598,8 +656,8 @@ impl VmControl {
         ) {
             connection
                 .backing
-                .restored
                 .as_ref()
+                .and_then(|ram| ram.restored.as_ref())
                 .and_then(|restore| restore._ram_owner._base.clone())
         } else {
             None
@@ -626,7 +684,12 @@ impl VmControl {
                 ram_delta: incremental_base
                     .as_ref()
                     .map(|base| -> std::io::Result<_> {
-                        let metadata = connection.backing.file.metadata()?;
+                        let metadata = connection
+                            .backing
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::other("missing RAM delta backing"))?
+                            .file
+                            .metadata()?;
                         Ok(pvisor_vm::api::RamDeltaSpec {
                             device: metadata.dev(),
                             inode: metadata.ino(),
@@ -846,13 +909,20 @@ impl VmControl {
                 return Ok(Ok(reply));
             }
             anyhow::ensure!(reply.state == Some(expected), "unexpected VM control state");
-            if expected == VmState::Offloaded {
+            let offload = if expected == VmState::Offloaded {
+                let backing = connection
+                    .backing
+                    .as_ref()
+                    .context("missing offload backing")?;
                 let memory = reply
                     .memory
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("missing RAM reclaim report"))?;
-                memory.backing_file = connection.backing.path.clone();
-            }
+                memory.backing_file = backing.path.clone();
+                Some(backing)
+            } else {
+                None
+            };
             let value = if let OperationKind::RunCheckpoint { ram_storage, .. }
             | OperationKind::RunSuspend { ram_storage, .. } = &operation
             {
@@ -885,11 +955,11 @@ impl VmControl {
                 }
             };
             pvisor_core::operation::Outcome::success(value).validate()?;
-            if expected == VmState::Offloaded {
+            if let Some(backing) = offload {
                 // A valid runner report acknowledges RAM writeback/reclaim only.
                 // Publish completion after the host compressed head is committed;
                 // any failure or timeout here must take the fail-stop path below.
-                connection.backing.finish_offload().await?;
+                backing.finish_offload().await?;
             }
             if let OperationKind::RunSuspend { request_id, .. } = &operation {
                 connection.suspension = Some(pvisor_core::operation::ExecutionSuspension {
@@ -927,6 +997,138 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn workload_signals_are_separate_from_checkpoint_and_do_not_cross_attachments() {
+        use pvisor_guest::api::{GuestFrameWrite, Reply, Request};
+        let dir = tempfile::tempdir().unwrap();
+        let cancellation = CancellationToken::new();
+        let control = VmControl::new(cancellation.clone());
+        assert!(!control.signal_supported());
+        let (host, runner) = UnixStream::pair().unwrap();
+        let (signals, mut guest) = UnixStream::pair().unwrap();
+        control
+            .attach_with_checkpoint(
+                host,
+                None,
+                Some(checkpoint_binding(dir.path())),
+                Some(signals),
+            )
+            .await;
+        assert!(control.signal_supported());
+        assert!(control.signal_workload(0).await.is_err());
+        assert!(control.signal_workload(65).await.is_err());
+        for (number, reply) in [
+            (10, Reply::Ready),
+            (
+                15,
+                Reply::Failure {
+                    errno: libc::ESRCH,
+                    message: "exited".into(),
+                },
+            ),
+        ] {
+            let peer = async {
+                let size = guest.read_u32().await.unwrap() as usize;
+                let mut bytes = vec![0; size];
+                guest.read_exact(&mut bytes).await.unwrap();
+                assert!(matches!(serde_json::from_slice::<Request>(&bytes).unwrap(),
+                    Request::Stop { signal } if signal == number));
+                let mut frame = Vec::new();
+                frame.write_frame(&reply).unwrap();
+                guest.write_all(&frame).await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(control.signal_workload(number), peer)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), matches!(reply, Reply::Ready));
+            assert!(
+                control
+                    .connection
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .checkpoint
+                    .is_some()
+            );
+            assert_eq!(
+                runner.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        control.detach().await;
+        assert!(!control.signal_supported());
+        assert_eq!(guest.read(&mut [0]).await.unwrap(), 0);
+        let (next, _runner) = UnixStream::pair().unwrap();
+        control.attach_with_checkpoint(next, None, None, None).await;
+        assert!(control.signal_workload(9).await.is_err());
+        assert!(!cancellation.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncertain_workload_signal_blocks_replay_without_cancelling_the_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancellation = CancellationToken::new();
+        let control = VmControl::new(cancellation.clone());
+        let (host, _runner) = UnixStream::pair().unwrap();
+        let (signals, _silent_guest) = UnixStream::pair().unwrap();
+        control
+            .attach_with_checkpoint(
+                host,
+                None,
+                Some(checkpoint_binding(dir.path())),
+                Some(signals),
+            )
+            .await;
+        let error = control.signal_workload(15).await.unwrap_err();
+        assert!(error.to_string().contains("uncertain"), "{error:#}");
+        assert!(!control.signal_supported());
+        assert!(control.signal_workload(9).await.is_err());
+        assert!(
+            control
+                .connection
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .checkpoint
+                .is_none()
+        );
+        assert!(!cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn anonymous_offload_rejects_before_publication_or_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("published.ram");
+        let cancellation = CancellationToken::new();
+        let control = VmControl::new(cancellation.clone());
+        let (host, runner) = UnixStream::pair().unwrap();
+        control.attach_with_checkpoint(host, None, None, None).await;
+        for file in [None, Some(path.clone())] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                control.command(OperationKind::RunOffload { file }),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(ControlFailure::BeforeDispatch(_))
+            ));
+            assert!(error.to_string().contains("writable shared RAM"));
+        }
+        assert!(!path.exists());
+        assert!(!cancellation.is_cancelled());
+        assert_eq!(
+            runner.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[tokio::test]
     async fn confirmed_control_survives_completion_sink_failure_and_dropped_waiter() {
@@ -1198,8 +1400,9 @@ mod tests {
         control
             .attach_with_checkpoint(
                 host,
-                RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                 Some(binding.clone()),
+                None,
             )
             .await;
         let peer = tokio::spawn(async move {
@@ -1252,8 +1455,9 @@ mod tests {
         control
             .attach_with_checkpoint(
                 host,
-                RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                 Some(binding),
+                None,
             )
             .await;
         let peer = tokio::spawn(async move {
@@ -1342,8 +1546,9 @@ mod tests {
             control
                 .attach_with_checkpoint(
                     host,
-                    RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
+                    Some(RamBacking::create(Some(&directory.path().join("ram"))).unwrap()),
                     Some(binding),
+                    None,
                 )
                 .await;
             let peer = tokio::spawn(async move {

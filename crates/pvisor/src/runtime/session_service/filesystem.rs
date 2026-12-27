@@ -90,7 +90,7 @@ impl LaunchFilesystem {
         if let Some(base) = self.workspace {
             builder.with_workspace_base(base, workspace.to_owned(), executor)
         } else {
-            Ok(builder.executors(vec![executor]))
+            Ok(builder.executor(executor))
         }
     }
 }

@@ -36,7 +36,7 @@ core 不拥有执行循环，也不启动进程或打开控制 socket。pvisor �
 
 ### 宿主数据服务 {#host-services}
 
-文件路径在 `FilesystemService` 汇合。Host 的 FUSE / FSKit 适配器与 VM 的 virtio-fs 入口共享 OverlayCore 的授权、分层查找、copy-up 和 preimage 语义；inode、handle、协议权限与队列仍由各入口持有。VM 直接调用文件服务，不建立中间宿主 FUSE 挂载。暂存的候选文件与目标工作区分别发布，具体写入和恢复顺序见[文件系统设计](overlayfs.md#filesystem-service)。
+文件路径在 `FilesystemService` 汇合。Linux Host 的 FUSE 适配器与 VM 的 virtio-fs 入口共享 OverlayCore 的授权、分层查找、copy-up 和 preimage 语义；inode、handle、协议权限与队列仍由各入口持有。VM 直接调用文件服务，不建立中间宿主 FUSE 挂载。暂存的候选文件与目标工作区分别发布，具体写入和恢复顺序见[文件系统设计](overlayfs.md#filesystem-service)。
 
 OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame 交给宿主用户态数据面。显式代理与 VM 网卡接入具有不同的覆盖范围。可选 Gateway 消费模型协议请求，负责路由、转换、凭据委托和捕获；普通网络转发不会自动产生模型语义。接入关系见[网络设计](overlaynet.md)和[Gateway](gateway.md)。
 

@@ -3,25 +3,29 @@ use super::backend::RemoteFs;
 use super::{CacheClient, Request as CacheRequest, Response, architecture, hash};
 use crate::image::oci::PreparedImage;
 use anyhow::{Context, ensure};
+#[cfg(target_os = "linux")]
 use fuser::{
     BackgroundSession, FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyXattr, Request, Session,
 };
-#[cfg(target_os = "macos")]
-use pvisor_overlayfs::api::{OverlayFs, OverlayMounting};
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 const TTL: Duration = Duration::from_secs(3600);
 
+#[cfg(target_os = "linux")]
 pub(crate) struct FuseMount {
     session: Option<BackgroundSession>,
     path: PathBuf,
 }
+#[cfg(target_os = "linux")]
 impl Drop for FuseMount {
     fn drop(&mut self) {
         crate::util::startup_mark("image.unmount_begin");
@@ -33,7 +37,6 @@ impl Drop for FuseMount {
                 self.path.display()
             ));
         }
-        #[cfg(target_os = "linux")]
         let _ = fs::remove_dir(&self.path);
         crate::util::startup_mark("image.unmount_ready");
     }
@@ -69,13 +72,14 @@ pub fn prepare_vm_image(
 }
 
 /// Retain the lazy backend for the complete native Run lifetime.
-/// Host consumers own a FUSE mount; VM consumers own a direct attachment.
+/// Linux Host consumers own a FUSE mount; VM consumers own a direct attachment.
 pub struct LazyImage {
     digest: String,
     backing: ImageBacking,
 }
 
 enum ImageBacking {
+    #[cfg(target_os = "linux")]
     Host(FuseMount),
     Vm(super::direct::DirectImage),
 }
@@ -83,6 +87,7 @@ enum ImageBacking {
 impl LazyImage {
     pub fn rootfs(&self) -> &Path {
         match &self.backing {
+            #[cfg(target_os = "linux")]
             ImageBacking::Host(mount) => &mount.path,
             ImageBacking::Vm(image) => image.root(),
         }
@@ -92,6 +97,20 @@ impl LazyImage {
     }
 }
 
+/// Host lazy images require Linux FUSE; VM attachments do not mount on the host.
+#[cfg(not(target_os = "linux"))]
+pub fn open_image_handle_for_host(
+    _config: super::CacheConfig,
+    _handle: &str,
+) -> anyhow::Result<LazyImage> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Host lazy image mounts require Linux FUSE; use a VM image",
+    )
+    .into())
+}
+
+#[cfg(target_os = "linux")]
 pub fn open_image_handle_for_host(
     config: super::CacheConfig,
     handle: &str,
@@ -115,6 +134,7 @@ pub fn open_image_handle_for_host(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn mount_prepared(
     client: CacheClient,
     response: Response,
@@ -238,52 +258,23 @@ fn prepare_remote(
     ))
 }
 
-fn mount(filesystem: RemoteFs, _store: &Path) -> anyhow::Result<FuseMount> {
-    #[cfg(target_os = "macos")]
-    let mountpoint =
-        PathBuf::from("/Volumes").join(format!("pvisor-image-{}", uuid::Uuid::new_v4()));
-    #[cfg(target_os = "linux")]
-    let mountpoint = {
-        let path = _store.join(format!(".lazy-mount-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        path
-    };
-    #[allow(unused_mut)]
-    let mut options = vec![
+#[cfg(target_os = "linux")]
+fn mount(filesystem: RemoteFs, store: &Path) -> anyhow::Result<FuseMount> {
+    let mountpoint = store.join(format!(".lazy-mount-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&mountpoint)?;
+    fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o700))?;
+    let options = [
         MountOption::FSName("pvisor-image".into()),
         MountOption::RO,
         MountOption::NoAtime,
     ];
-    #[cfg(target_os = "macos")]
-    options.push(MountOption::DefaultPermissions);
-    #[cfg(target_os = "macos")]
-    options.push(MountOption::CUSTOM("backend=fskit".into()));
     let session = Session::new(filesystem, &mountpoint, &options)
         .context("mount lazy image lower (FUSE is required for host access); VM image preparation uses a direct lazy lower without a host FUSE mount")?;
-    #[cfg(target_os = "linux")]
     let session = BackgroundSession::new_interruptible(session)?;
-    #[cfg(not(target_os = "linux"))]
-    let session = BackgroundSession::new(session)?;
     let mount = FuseMount {
         session: Some(session),
         path: mountpoint.clone(),
     };
-    // FSKit attaches asynchronously after its request loop starts.
-    #[cfg(target_os = "macos")]
-    for _ in 0..250 {
-        if OverlayFs::is_mountpoint(&mountpoint) {
-            break;
-        }
-        if mount
-            .session
-            .as_ref()
-            .is_some_and(|s| s.guard.is_finished())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     ensure!(
         mountpoint.is_dir(),
         "lazy image mount did not become available"
@@ -291,6 +282,7 @@ fn mount(filesystem: RemoteFs, _store: &Path) -> anyhow::Result<FuseMount> {
     Ok(mount)
 }
 
+#[cfg(target_os = "linux")]
 fn errno(error: anyhow::Error) -> i32 {
     let code = error
         .chain()
@@ -309,6 +301,7 @@ fn errno(error: anyhow::Error) -> i32 {
     code
 }
 // Host FUSE adapter; VM consumers access RemoteFs through the direct backend.
+#[cfg(target_os = "linux")]
 impl Filesystem for RemoteFs {
     fn getxattr(&mut self, _: &Request<'_>, ino: u64, name: &OsStr, size: u32, reply: ReplyXattr) {
         match self.node(ino) {
@@ -362,7 +355,6 @@ impl Filesystem for RemoteFs {
         }
     }
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        // FSKit can request O_RDWR for a read on a read-only volume.
         if flags & (libc::O_TRUNC | libc::O_APPEND) != 0 {
             reply.error(libc::EROFS);
             return;
@@ -437,6 +429,7 @@ impl Filesystem for RemoteFs {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fuse_kind(kind: pvisor_overlay_core::backend::FileType) -> FileType {
     use pvisor_overlay_core::backend::FileType as Kind;
     match kind {
@@ -449,6 +442,7 @@ fn fuse_kind(kind: pvisor_overlay_core::backend::FileType) -> FileType {
         Kind::CharDevice => FileType::CharDevice,
     }
 }
+#[cfg(target_os = "linux")]
 fn fuse_attr(a: &pvisor_overlay_core::backend::FileAttr) -> FileAttr {
     FileAttr {
         ino: a.ino,
@@ -459,21 +453,9 @@ fn fuse_attr(a: &pvisor_overlay_core::backend::FileAttr) -> FileAttr {
         ctime: a.ctime,
         crtime: a.crtime,
         kind: fuse_kind(a.kind),
-        perm: if cfg!(target_os = "macos") && a.ino == 1 {
-            0o700
-        } else {
-            a.perm
-        },
-        uid: if cfg!(target_os = "macos") {
-            unsafe { libc::geteuid() }
-        } else {
-            a.uid
-        },
-        gid: if cfg!(target_os = "macos") {
-            unsafe { libc::getegid() }
-        } else {
-            a.gid
-        },
+        perm: a.perm,
+        uid: a.uid,
+        gid: a.gid,
         nlink: a.nlink,
         rdev: a.rdev,
         blksize: a.blksize,

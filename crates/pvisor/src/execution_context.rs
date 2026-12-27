@@ -21,6 +21,7 @@ pub struct ExecutionContext {
     pub(crate) drivers: Option<crate::runtime::SessionDrivers>,
     pub(crate) server: Option<crate::AgentCtlServer>,
     pub(crate) output_observer: Option<crate::runtime::run::ExecutorOutputObserver>,
+    pub(crate) foreground_logs: bool,
 }
 
 impl ExecutionContext {

@@ -48,7 +48,7 @@ mise run docs-build       # build and check the documentation site
 ```
 
 See [development](https://deeplinknext.github.io/pVisor/community/development/)
-for platform setup (FUSE/macFUSE, KVM/HVF, OCI runtimes).
+for platform setup (Linux FUSE, KVM/HVF, OCI runtimes).
 
 ### Local tool overrides
 

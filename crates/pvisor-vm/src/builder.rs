@@ -280,6 +280,17 @@ impl<B: Backend> Builder<B> {
         Ok(())
     }
 
+    pub(crate) fn workload_signal_port(&mut self, stream: crate::transport::Stream) -> io::Result<()> {
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "workload signals require Linux"));
+        }
+        if self.resources.workload_signals.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "workload signal port already attached"));
+        }
+        self.resources.workload_signals = Some(stream);
+        Ok(())
+    }
+
     pub(crate) fn on_exit(
         &mut self,
         hook: Box<dyn FnOnce() + Send + 'static>,

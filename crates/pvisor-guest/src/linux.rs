@@ -565,7 +565,7 @@ impl Drop for AttachedInput {
     }
 }
 
-fn workload(config: &GuestConfig) -> io::Result<i32> {
+fn workload(config: &GuestConfig, signals: Option<File>) -> io::Result<i32> {
     let mut startup = startup_profile::Span::start("guest.spawn", startup_profile_enabled(config));
     let processes = process::Processes::default();
     let listener = config.control.then(control::listener).transpose()?;
@@ -606,6 +606,22 @@ fn workload(config: &GuestConfig) -> io::Result<i32> {
         })
         .collect();
     let mut attached_input = None;
+    if let Some(port) = signals {
+        let registry = processes.clone();
+        let (pid, generation) = (process.id(), process.generation());
+        if let Err(error) = std::thread::Builder::new()
+            .name("workload-signal".into())
+            .spawn(move || {
+                if let Err(error) = control::workload_loop(port, registry, pid, generation) {
+                    eprintln!("workload signal channel closed: {error}");
+                }
+            })
+        {
+            let _ = processes.signal(pid, libc::SIGKILL);
+            let _ = processes.supervise(process);
+            return Err(error);
+        }
+    }
     if let Some(listener) = listener {
         control::start(
             listener,
@@ -787,6 +803,10 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     startup.complete();
     drop(startup);
     let mut startup = startup_profile::Span::start("guest.helpers", profiling);
+    let signals = config
+        .workload_signals
+        .then(control::workload_port)
+        .transpose()?;
     if let Some(argv) = &config.agent {
         let program = argv
             .first()
@@ -875,7 +895,7 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     }
     startup.complete();
     drop(startup);
-    workload(&config)
+    workload(&config, signals)
 }
 
 /// How long one bridged connection waits for its guest service to start
@@ -1518,12 +1538,12 @@ mod tests {
             limits: std::collections::BTreeMap::from([("RLIMIT_NOFILE".into(), (32, 32))]),
             ..Default::default()
         };
-        assert_eq!(workload(&config).unwrap(), 7);
+        assert_eq!(workload(&config, None).unwrap(), 7);
         config.argv[2] = "exit 0".into();
-        assert_eq!(workload(&config).unwrap(), 0);
+        assert_eq!(workload(&config, None).unwrap(), 0);
         config.argv[2] = "kill -TERM $$".into();
-        assert_eq!(workload(&config).unwrap(), 143);
+        assert_eq!(workload(&config, None).unwrap(), 143);
         config.argv = vec!["/pvisor-no-such-program".into()];
-        assert_eq!(workload(&config).unwrap(), 127);
+        assert_eq!(workload(&config, None).unwrap(), 127);
     }
 }

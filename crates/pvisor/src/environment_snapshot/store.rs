@@ -1450,12 +1450,25 @@ impl PublishedEnvironment {
     /// published lease stays held until the server has acquired backing pins.
     /// `directory` identifies an excluded state root, not the mount parent;
     /// transient mount/spec storage is selected in a private host runtime area.
+    /// Outside Linux the external FUSE pager returns `Unsupported`. Use
+    /// `SnapshotRamMount::new` with `ram_reader()` for a local RAM view.
     pub fn ram_mount(
         &self,
         executable: &Path,
         directory: &Path,
     ) -> std::io::Result<(super::SnapshotRamMount, File)> {
-        super::SnapshotRamMount::external(&self.path, &self.manifest, directory, executable)
+        #[cfg(target_os = "linux")]
+        {
+            super::SnapshotRamMount::external(&self.path, &self.manifest, directory, executable)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (executable, directory);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "external RAM pager requires Linux FUSE",
+            ))
+        }
     }
     /// Independent leases must outlive restored VMs, including after object deletion.
     pub fn base_leases(&self) -> anyhow::Result<Vec<super::SnapshotBase>> {

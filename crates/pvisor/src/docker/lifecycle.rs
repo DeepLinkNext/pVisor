@@ -1,5 +1,10 @@
-//! Restart decisions and exact-generation lifecycle observations.
+//! Restart decisions, signals and exact-generation lifecycle observations.
 use super::*;
+use crate::RunRecord;
+use crate::runtime::completion::Completion as Receipt;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const KILL_CONFIRMATION: Duration = Duration::from_secs(10);
 
 /// Restart a workload after an observed process exit, while its owner is alive.
 /// Admission/transport failures, manual stops and health failures never trigger
@@ -65,6 +70,16 @@ impl From<RestartPolicy> for String {
 
 pub(super) fn default_stop_timeout() -> u64 {
     10_000
+}
+
+pub(super) fn stop_deadline(grace: Duration) -> anyhow::Result<Option<Instant>> {
+    if grace == Duration::MAX {
+        return Ok(None);
+    }
+    Instant::now()
+        .checked_add(grace)
+        .map(Some)
+        .context("stop timeout exceeds monotonic clock range")
 }
 
 pub(super) fn validate(config: &Create) -> anyhow::Result<()> {
@@ -235,7 +250,11 @@ impl Store {
     /// Missing completion after owner death reports an error, never a guessed
     /// success. Receipts remain private in the store until explicitly cleaned.
     pub fn wait(&self, selector: &str) -> anyhow::Result<i32> {
-        self.wait_for(self.resolve(selector)?)
+        let selected = {
+            let _guard = self.lock()?;
+            self.resolve_container(selector)?
+        };
+        WaitTarget::bind(selected)?.wait(self)
     }
 
     /// Select generations together and observe their exit codes in argument order.
@@ -245,35 +264,127 @@ impl Store {
         &self,
         selectors: &[String],
     ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<i32>>> {
-        let snapshot = self.instances(true)?;
+        let snapshot = {
+            let _guard = self.lock()?;
+            self.containers()?
+        };
         let selected: Vec<_> = selectors
             .iter()
             .map(|selector| {
-                Self::find_in(&snapshot, selector)?
-                    .cloned()
-                    .with_context(|| format!("No such container: {selector}"))
+                let container = Container::select(&snapshot, selector)?
+                    .with_context(|| format!("No such container: {selector}"))?;
+                WaitTarget::bind(container.clone())
             })
             .collect();
-        Ok(selected
-            .into_iter()
-            .map(|instance| self.wait_for(instance?)))
+        Ok(selected.into_iter().map(|target| target?.wait(self)))
+    }
+}
+
+// Bind every Execution before waiting for the first member of a batch.
+enum WaitTarget {
+    Image(Box<Instance>),
+    Staged(Box<RunRecord>),
+}
+
+impl WaitTarget {
+    fn bind(container: Container) -> anyhow::Result<Self> {
+        match container {
+            Container::Image(instance) => Ok(Self::Image(instance)),
+            Container::Staged(staged) => Ok(Self::Staged(Box::new(staged.record()?))),
+        }
     }
 
-    fn wait_for(&self, instance: Instance) -> anyhow::Result<i32> {
-        if instance.state == "created" && instance.generation.is_empty() {
-            return Ok(0);
-        }
+    fn wait(self, store: &Store) -> anyhow::Result<i32> {
         loop {
-            let active = self.generation_active(&instance)?;
-            if let Some(result) = self.completion(&instance)? {
-                return Ok(result.code);
+            // The owner can publish and release its lease between these reads.
+            let active = match &self {
+                Self::Image(instance) => {
+                    if instance.state == "created" && instance.generation.is_empty() {
+                        return Ok(0);
+                    }
+                    let active = store.generation_active(instance)?;
+                    if let Some(result) = store.completion(instance)? {
+                        return Ok(result.code);
+                    }
+                    active
+                }
+                Self::Staged(record) => {
+                    let active = crate::is_live(&record.stage_dir())?;
+                    if let Some(receipt) = Receipt::load(record)? {
+                        return receipt
+                            .result
+                            .exit_code
+                            .context("container has no recorded exit code");
+                    }
+                    active
+                }
+            };
+            if !active {
+                bail!("container owner exited without a completion receipt");
             }
-            ensure!(
-                active,
-                "container owner exited without a completion receipt"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(POLL_INTERVAL);
         }
+    }
+}
+
+fn send_signal(record: &RunRecord, number: i32) -> anyhow::Result<()> {
+    let endpoint = record
+        .live_control
+        .as_ref()
+        .context("container has no live signal channel")?;
+    let ack = endpoint.exchange(
+        &record.run_id,
+        record
+            .execution_id
+            .as_deref()
+            .context("missing Execution identity")?,
+        crate::host_transport::InstanceCommand::Signal { number },
+    )?;
+    ensure!(ack["signal"] == number, "unconfirmed workload signal");
+    Ok(())
+}
+
+impl StagedContainer {
+    pub(super) fn signal(&self, number: i32) -> anyhow::Result<()> {
+        send_signal(&self.record()?, number)
+    }
+
+    pub(super) fn stop(
+        &self,
+        grace: Duration,
+        requested: Option<&str>,
+    ) -> anyhow::Result<RunRecord> {
+        let signal = GuestSignal::parse_signal(requested.unwrap_or("TERM"))?;
+        let record = self.record()?;
+        if record.state.is_stopped() {
+            record.require_stopped()?;
+            return Ok(record);
+        }
+        let deadline = stop_deadline(grace)?;
+        let stage = record.stage_dir();
+        send_signal(&record, signal)?;
+        if signal != 9 {
+            while crate::is_live(&stage)? {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    if Receipt::load(&record)?.is_none() {
+                        send_signal(&record, 9)?;
+                    }
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+        // Unlike wait, stop must confirm teardown before a subsequent removal.
+        let end = Instant::now() + KILL_CONFIRMATION;
+        while crate::is_live(&stage)? {
+            ensure!(
+                Instant::now() < end,
+                "container termination not confirmed after SIGKILL"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        Receipt::load(&record)?.context("owner exited without a completion receipt")?;
+        Ok(record)
     }
 }
 

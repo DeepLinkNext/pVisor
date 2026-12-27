@@ -96,7 +96,7 @@ KSM 不合并文件 page cache；当前 `MAP_SHARED` live backing 不能只添�
 
 ## 当前接入与验证基础 {#direction}
 
-`[vm].ram_dedup` 是默认关闭的布尔字段；`--vm-ram-dedup` 启用它并选择 VM executor。runner 在 VM 启动时显式调用 `handle.advise_ram_dedup()`，将尽力而为的建议安装报告写入 stderr；建议失败不阻止 VM 继续运行。入口见 [CLI](../../reference/cli.md#vm-ram-dedup) 与[配置参考](../../reference/config.md#all-fields)。
+`[vm].ram_dedup` 是默认关闭的布尔字段；`--vm-ram-dedup` 为已选择的 VM 启用它。runner 在 VM 启动时显式调用 `handle.advise_ram_dedup()`，将尽力而为的建议安装报告写入 stderr；建议失败不阻止 VM 继续运行。入口见 [CLI](../../reference/cli.md#vm-ram-dedup) 与[配置参考](../../reference/config.md#all-fields)。
 
 Linux 上，普通私有匿名 RAM 与从快照恢复的私有 COW 映射可接受 `MADV_MERGEABLE`。live `MAP_SHARED` RAM 被跳过，不转换为私有或匿名映射。设备窗口、huge-page、不可写或未对齐映射被排除；活跃冷页回收或设备准备也会阻止建议。macOS 对其他条件合格的映射报告不支持。报告按映射记录接受、跳过、不支持或错误状态；`accepted_bytes` 仅统计建议被接受的区间字节数，不是已合并字节、内存节省，也不证明 KSM scanner 已启用。pVisor 不修改宿主全局 KSM 参数，不启动新服务。
 

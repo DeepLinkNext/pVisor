@@ -15,7 +15,7 @@
 | `mise run test-benchmark-tools` | benchmark 工具正确性检查，不执行性能测量 |
 | `mise run test-doc` | Cargo 原生 API doctest |
 | `mise run test-isolation` | Linux rootless/FUSE 严格验收 |
-| `mise run test-macos-fuse` | macOS 显式挂载验收 |
+| `mise run test -- pvisor-cli -- --test macos_safe` | macOS Seatbelt 与拒绝 Host 暂存的回归 |
 | `mise run examples -- SCENARIO` | 端到端产品示例 |
 | `mise run cases -- --suite stage` | STAGE 语义规格 |
 | `mise run test-spec-fixtures` | Scrut 原生解析、声明保全、隔离与异常清理 |

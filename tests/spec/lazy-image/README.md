@@ -1,7 +1,7 @@
 # Lazy image command specifications
 
 This feature specifies publication of local Image Pack V1 images through
-`pvisor push IMAGE --to URI` (equivalently `pvisor image push`), lazy import
+`pvisor image publish IMAGE --to URI` (also `push --to` or `image push --to`), lazy import
 through explicit image pull options, and retirement of `pvisor daemon image`.
 Read [spec.md](spec.md) for the command contracts and supported replacements.
 

@@ -278,7 +278,7 @@ An ordinary-OCI real-VM acceptance test is required before replaying a batch.
 pvisor daemon start --memory-pool
 pvisor daemon status
 pvisor run -M --rm alpine:3.20 echo hello
-pvisor spawn -M --rootfs image=alpine:3.20 -- /bin/echo hello
+pvisor spawn --vm -M --rootfs image=alpine:3.20 -- /bin/echo hello
 pvisor daemon stop
 ```
 
@@ -509,9 +509,10 @@ origin's name index is queried in that configuration.
 
 ## S3 and HTTP/HTTPS lazy image repositories
 
-Use `pvisor image push/pull` with an explicit prepared-template catalog for an
-S3-compatible bucket/prefix or a static mirror. Root `pvisor push` is equivalent
-to `pvisor image push`. Catalog commands use `PreparedCatalog` in the caller without starting a service:
+Use `pvisor image publish` and `pvisor image pull` with an explicit prepared-template
+catalog for an S3-compatible bucket/prefix or a static mirror. `push --to` and
+`image push --to` retain the explicit publication mode. Without `--to`, OCI push is
+unsupported. Catalog commands use `PreparedCatalog` in the caller without starting a service:
 
 ```sh
 # Publisher: host AWS credentials and region come from its environment.
@@ -1383,7 +1384,7 @@ depend on the live compressed pool. Kernel cache files/page-cache overhead are
 outside compressed payload limits, with no automatic kernel-cache GC. Do not
 modify/truncate cache files or expose the directory to guests.
 
-Connect ordinary Sessions using `pvisor spawn --vm-memory-pool SOCKET -- COMMAND`,
+Connect ordinary Sessions using `pvisor spawn --vm --vm-memory-pool SOCKET -- COMMAND`,
 or containers using `pvisor run --memory-pool SOCKET IMAGE COMMAND`. With the
 example state above, SOCKET is `/tmp/pvisor-pool/memory-pool/pool.sock` (the JSON
 record includes its canonical macOS `/private/tmp` spelling). No OpenSandbox

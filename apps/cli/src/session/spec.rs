@@ -42,8 +42,8 @@ pub(super) async fn run(args: RunArgs) -> anyhow::Result<i32> {
             ..Default::default()
         });
     }
-    let pvisor = execution::builder(&config, &storage, OverlayHint::default())?
-        .executors(vec![Arc::new(ProcessExecutor::default())])
+    let pvisor = execution::builder(&config, &storage, OverlayHint::default(), false)?
+        .executor(Arc::new(ProcessExecutor::default()))
         .build();
     let managed = SessionService::start_managed(&pvisor, spec, config).await?;
     execution::announce(managed.handle());

@@ -60,8 +60,8 @@ printf 'A=%s B=%s\n' "$code_a" "$code_b"
 
 pvisor status --review ../stage-batch-a
 pvisor status --review ../stage-batch-b
-pvisor inspect ../stage-batch-a -- cat result-a.txt
-pvisor inspect ../stage-batch-b -- cat result-b.txt
+pvisor inspect --files ../stage-batch-a -- cat result-a.txt
+pvisor inspect --files ../stage-batch-b -- cat result-b.txt
 ```
 
 预期两个任务的退出码都是零，暂存文件分别是 A、B，两个 worktree 中还没有这些新文件。评审后接受 A、放弃 B：

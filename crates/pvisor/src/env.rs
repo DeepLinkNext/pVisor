@@ -5,6 +5,16 @@
 
 use std::ffi::OsString;
 
+/// Standard Host state directories. Passing other variables grants no state root.
+/// Projection, sandboxing and private RAM placement must agree on these roots.
+pub(crate) const STATE_ROOT_KEYS: [&str; 5] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
 /// Decoding failures contain the setting name, never its potentially secret value.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ReadError {
@@ -96,7 +106,9 @@ pub(crate) mod runner {
     pub(crate) const ENOMEM_OVERRIDE_ENV: &str = "PVISOR_KRUN_ENOMEM_WORKAROUND";
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) const ENOMEM_WORKAROUND_ENV: &str = "KRUN_ENOMEM_WORKAROUND";
+    #[cfg(target_os = "linux")]
     pub(crate) const RESTORE_RAM_WATCHDOG_ENV: &str = "PVISOR_VM_RESTORE_RAM_WATCHDOG";
+    #[cfg(target_os = "linux")]
     pub(crate) const RESTORE_RAM_SERVER_ENV: &str = "PVISOR_VM_RESTORE_RAM_SERVER";
     pub(crate) const LOADER_ENV: [&str; 3] = [
         "LD_LIBRARY_PATH",

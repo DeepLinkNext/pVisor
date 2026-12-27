@@ -508,8 +508,7 @@ pub(super) fn start(
     }
 }
 
-pub(super) fn serial_ports() -> io::Result<(std::fs::File, std::fs::File)> {
-    use pvisor_guest::api::{SERIAL_COMMAND_PORT, SERIAL_SIGNAL_PORT};
+fn open_ports<const N: usize>(names: [&str; N]) -> io::Result<[std::fs::File; N]> {
     use std::{
         fs,
         path::Path,
@@ -517,11 +516,16 @@ pub(super) fn serial_ports() -> io::Result<(std::fs::File, std::fs::File)> {
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut paths = BTreeMap::new();
-    while paths.len() != 2 {
-        for entry in fs::read_dir("/sys/class/virtio-ports")? {
+    while paths.len() != N {
+        let entries = match fs::read_dir("/sys/class/virtio-ports") {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        for entry in entries.into_iter().flatten() {
             let entry = entry?;
             if let Ok(name) = fs::read_to_string(entry.path().join("name"))
-                && [SERIAL_COMMAND_PORT, SERIAL_SIGNAL_PORT].contains(&name.trim())
+                && names.contains(&name.trim())
             {
                 paths.insert(
                     name.trim().to_owned(),
@@ -529,7 +533,7 @@ pub(super) fn serial_ports() -> io::Result<(std::fs::File, std::fs::File)> {
                 );
             }
         }
-        if paths.len() == 2 {
+        if paths.len() == N {
             break;
         }
         if Instant::now() >= deadline {
@@ -540,17 +544,55 @@ pub(super) fn serial_ports() -> io::Result<(std::fs::File, std::fs::File)> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let open = |name| -> io::Result<std::fs::File> {
-        let path = paths.get(name).unwrap();
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        // Preserve PID 1's descriptor, but never give workload root a path to
-        // steal host requests or forge replies. The launch contract also drops
-        // mknod/mount/ptrace/module capabilities and sysfs is remounted read-only.
-        super::mount_with_options("/dev/null", path, "", libc::MS_BIND, None)?;
-        Ok(file)
-    };
-    let command = open(SERIAL_COMMAND_PORT)?;
-    let signal = open(SERIAL_SIGNAL_PORT)?;
+    names
+        .into_iter()
+        .map(|name| {
+            let path = &paths[name];
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?;
+            // PID 1 keeps the exclusive open descriptor, not a workload-visible path.
+            super::mount_with_options("/dev/null", path, "", libc::MS_BIND, None)?;
+            Ok(file)
+        })
+        .collect::<io::Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| io::Error::other("incomplete serial port set"))
+}
+
+pub(super) fn workload_port() -> io::Result<std::fs::File> {
+    let [port] = open_ports([control::WORKLOAD_SIGNAL_PORT])?;
+    Ok(port)
+}
+
+pub(super) fn workload_loop(
+    mut port: impl Read + Write,
+    processes: Processes,
+    pid: u32,
+    generation: u64,
+) -> io::Result<()> {
+    loop {
+        let result = match port.read_frame::<Request>()? {
+            Request::Stop { signal } => processes.signal_tracked(pid, generation, signal),
+            _ => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        };
+        let reply = match result {
+            Ok(()) => Reply::Ready,
+            Err(error) => Reply::Failure {
+                errno: error.raw_os_error().unwrap_or(libc::EINVAL),
+                message: error.to_string(),
+            },
+        };
+        port.write_frame(&reply)?;
+    }
+}
+
+pub(super) fn serial_ports() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::path::Path;
+    let [command, signal] =
+        open_ports([control::SERIAL_COMMAND_PORT, control::SERIAL_SIGNAL_PORT])?;
     for path in ["/sys/fs/cgroup", "/sys"] {
         super::mount_with_options(
             "none",
@@ -873,6 +915,84 @@ mod tests {
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         }
+    }
+
+    #[test]
+    fn workload_signals_use_the_main_generation_and_leave_input_attached() {
+        use pvisor_guest::api::{ProcessConfig, StdinMode};
+        let processes = Processes::default();
+        let config = GuestConfig {
+            argv: vec!["/bin/cat".into()],
+            cwd: "/".into(),
+            workload_signals: true,
+            process: Some(ProcessConfig {
+                new_session: true,
+                attached: true,
+                stdin: StdinMode::Pipe,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Spawned {
+            process,
+            input,
+            mut outputs,
+        } = processes.spawn(&config, false).unwrap();
+        let mut input = input.unwrap();
+        let pid = process.id();
+        let generation = process.generation();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let registry = processes.clone();
+        let worker = std::thread::spawn(move || workload_loop(guest, registry, pid, generation));
+        for request in [
+            Request::Input {},
+            Request::Stop { signal: 0 },
+            Request::Stop { signal: 65 },
+        ] {
+            host.write_frame(&request).unwrap();
+            assert!(matches!(
+                host.read_frame::<Reply>().unwrap(),
+                Reply::Failure { .. }
+            ));
+        }
+        assert!(
+            processes
+                .signal_tracked(pid, generation + 1, libc::SIGKILL)
+                .is_err()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut stdout, _) = outputs.remove(0);
+        let reader = std::thread::spawn(move || {
+            let mut bytes = [0; 6];
+            stdout.read_exact(&mut bytes).unwrap();
+            tx.send(bytes).unwrap();
+        });
+        input.write_all(b"stdin\n").unwrap();
+        let echo = rx.recv_timeout(std::time::Duration::from_secs(3));
+        host.write_frame(&Request::Stop {
+            signal: libc::SIGKILL,
+        })
+        .unwrap();
+        assert!(matches!(host.read_frame::<Reply>().unwrap(), Reply::Ready));
+        drop(input);
+        assert_eq!(processes.supervise(process).unwrap(), 137);
+        host.write_frame(&Request::Stop {
+            signal: libc::SIGTERM,
+        })
+        .unwrap();
+        assert!(matches!(
+            host.read_frame::<Reply>().unwrap(),
+            Reply::Failure { .. }
+        ));
+        drop(host);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        reader.join().unwrap();
+        assert_eq!(&echo.unwrap(), b"stdin\n");
     }
 
     #[test]

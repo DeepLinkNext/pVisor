@@ -340,6 +340,9 @@ impl VmConfiguration for VmBuilder {
     fn task_stdio(&mut self, stdin: RawFd, stdout: RawFd, stderr: RawFd) -> io::Result<()> {
         self.inner.task_stdio(stdin, stdout, stderr)
     }
+    fn workload_signal_port(&mut self, stream: impl Into<WorkloadSignalStream>) -> io::Result<()> {
+        self.inner.workload_signal_port(stream.into().inner)
+    }
     fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
         self.inner.on_exit(hook)
     }
@@ -1197,7 +1200,15 @@ impl RamFileMapping for RamFileMount {
         store: Arc<std::sync::Mutex<dyn RamFileStore>>,
         directory: &Path,
     ) -> io::Result<(Self, File)> {
-        crate::ram_file::Mount::new(store, directory)
-            .map(|(inner, file)| (Self { _inner: inner }, file))
+        #[cfg(target_os = "linux")]
+        {
+            crate::ram_file::Mount::new(store, directory)
+                .map(|(inner, file)| (Self { _inner: inner }, file))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (store, directory);
+            Err(unsupported("Linux FUSE RAM mapping"))
+        }
     }
 }
