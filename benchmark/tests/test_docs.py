@@ -18,6 +18,49 @@ spec.loader.exec_module(DOCS)
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_container_memory_tables_match_group_pss_and_readback(self):
+        from measurement_coverage import memory_sharing_publication
+
+        results = memory_sharing_publication()["results"]
+        arms = ("docker", "linux", "linux-pool", "rngk", "rngk-pool")
+        shared = results["random-shared"]
+        for locale in ("zh", "en"):
+            article = DOCS.REPO / "docs/src" / locale / "benchmarks/vm-memory/index.md"
+            text = article.read_text()
+
+            def rows(anchor):
+                section = text.split("{#" + anchor + "}", 1)[1].split("\n### ", 1)[0]
+                lines = [line for line in section.splitlines() if line.startswith("| ")][2:]
+                return [[cell.strip() for cell in line.split("|")[2:-1]] for line in lines]
+
+            with self.subTest(locale=locale):
+                patterns = ("random-shared", "random-unique", "repeated")
+                self.assertEqual(
+                    rows("linux-lifecycle"),
+                    [[f"{results[p][a]['idle_pss_MiB']:.1f}" for p in patterns] for a in arms],
+                )
+                self.assertEqual(
+                    rows("readback-cost"),
+                    [
+                        [
+                            f"{shared[a]['cpu_seconds']:.2f}",
+                            f"{shared[a]['read_ms']:.0f}",
+                            f"{shared[a]['read_pss_MiB']:.1f}",
+                        ]
+                        for a in arms
+                    ],
+                )
+                self.assertEqual(
+                    rows("private-writes"),
+                    [
+                        [
+                            f"{shared[a][phase + '_pss_MiB']:.1f}"
+                            for phase in ("cow25", "cow100", "later")
+                        ]
+                        for a in arms
+                    ],
+                )
+
     def test_image_pack_tables_match_published_measurements(self):
         from measurement_coverage import image_pack_publication
 

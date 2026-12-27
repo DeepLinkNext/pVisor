@@ -20,9 +20,8 @@
 
 ## Memory
 
-[plot_pool.py](memory/plot_pool.py) 和 [analyze_pool.py](memory/analyze_pool.py)
-核验已有的 [B-MEMORY-SCALE](../REGISTRY.md#b-memory-scale) 记录。相邻模块保留内存
-映射、文件身份和 Docker 所有权校验，不启动 Docker、systemd 或虚拟机。
+[历史证据校验](memory/pool_evidence.py)保留 [B-MEMORY-SCALE](../REGISTRY.md#b-memory-scale)
+的内存映射、文件身份和 Docker 所有权检查，不启动 Docker、systemd 或虚拟机。
 新实验使用[原生准备工具](../memory/README.md)。
 
 ## Startup

@@ -16,7 +16,7 @@
 
 ## macOS
 
-本轮在 Linux 实测，以下工作负载没有 macOS 样本；macFUSE/FSKit 开销与并发容量均未测。既有 macOS/HVF 数据继续保留在 [VM 启动时间](../benchmarks/startup.md)与[VM 内存报告](../benchmarks/vm-memory/index.md)，不移作本页结果。
+本轮在 Linux 实测，以下工作负载没有 macOS 样本；macFUSE/FSKit 开销与并发容量均未测。[VM 启动时间](../benchmarks/startup.md)与[内存共享诊断](vm-memory-performance-analysis.md)使用不同的负载，不移作本页结果。
 
 ## Linux：2026-10-04 {#results}
 

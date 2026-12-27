@@ -89,7 +89,7 @@ Markdown 保留面向用户的表格，仅为必要的用户统计提供共享 C
 | [replay-fidelity](replay-fidelity.md) | 部分复测 | 固定 task 0 的完整 CLI 时间；20 任务历史分布另列 |
 | [startup](startup.md) | 部分复测 | 新实例首条输出；同镜像 Docker 与 pVisor VM 对照为探索性试测 |
 | [supervision-cost](supervision-cost.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
-| [vm-memory](vm-memory/index.md) | 历史数据 | 保留原始指标与来源；暂无匹配的新测量 |
+| [vm-memory](vm-memory/index.md) | 部分复测 | 四实例共享池：三种工作集，空闲 10 秒、读回与私有写入，每项一次 |
 
 文件系统覆盖对应九配置、19项负载的N3协议，四个资源单元不完整；历史 N5/N30 数据不填补新协议的缺失。
 

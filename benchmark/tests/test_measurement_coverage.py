@@ -145,6 +145,27 @@ class LazyStageCoverageTests(unittest.TestCase):
             COVERAGE.lazy_stage_publication()
 
 
+class MemorySharingCoverageTests(unittest.TestCase):
+    def test_partial_matrix_or_failed_checks_cannot_supply_user_tables(self):
+        evidence = COVERAGE.memory_sharing_publication()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(COVERAGE, "REPO", Path(directory)),
+        ):
+            path = Path(directory) / "docs/overrides/assets/benchmarks/vm-memory.provenance.json"
+            path.parent.mkdir(parents=True)
+            self.assertIsNone(COVERAGE.memory_sharing_publication())
+            arms = evidence["results"]["random-shared"]
+            arms["linux-pool"]["checks"] = 57
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "incomplete VM sharing observation"):
+                COVERAGE.memory_sharing_publication()
+            del arms["linux-pool"]
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "missing VM sharing configuration"):
+                COVERAGE.memory_sharing_publication()
+
+
 class ImagePackCoverageTests(unittest.TestCase):
     def test_same_python_image_and_distinct_rounds_required(self):
         with (

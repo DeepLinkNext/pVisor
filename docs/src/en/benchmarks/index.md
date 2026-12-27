@@ -89,7 +89,7 @@ This table separates new measurements from historical evidence. Data is updated 
 | [replay-fidelity](replay-fidelity.md) | Partially rerun | Whole CLI time for fixed task 0; historical 20-task distributions are separate |
 | [startup](startup.md) | Partially rerun | First output from fresh instances; same-image Docker and pVisor VM comparison is exploratory |
 | [supervision-cost](supervision-cost.md) | Historical data | Original metrics and sources retained; no matching new measurements |
-| [vm-memory](vm-memory/index.md) | Historical data | Original metrics and sources retained; no matching new measurements |
+| [vm-memory](vm-memory/index.md) | Partially rerun | Four instances, three working sets; 10 s idle, readback and private writes, one run each |
 
 Filesystem coverage refers to the nine-mode, 19-workload N3 protocol, with four incomplete resource cells; historical N5/N30 data does not fill those gaps.
 

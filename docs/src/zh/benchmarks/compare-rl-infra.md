@@ -21,7 +21,7 @@
 - [活跃容量](density.md)：共享 2 CPU / 2 GiB / 零 swap，每格五个新批次；Python/Git 任务触碰 32 MiB 私有数据，到共同 barrier 后释放；失败保留在容量分母中。
 - [修复任务](agent-tasks.md)：预备离线工具、热缓存、三次预热，每个后端 60 次随机交替的固定工具计划；completion 包含启动与退出，排除推理和准备。CPU 亲和性受控，但宿主/容器内存无上限，工具 VM 配置 16 GiB。
 - [回放](replay-fidelity.md)：每个适配器二十条合成短前缀，三次打乱顺序重复，无预热或缓存清除；要求历史参数/观测准确、工具执行为零且工作区不变。
-- [启动](startup.md)与[按需镜像](lazy-image-startup.md)：已准备 shell 与冷/热客户端分别成批；lazy 服务使用本机 loopback，宿主页缓存保持热。[隔离](isolation-tests.md)检查最终宿主/stage 状态；[VM 内存](vm-memory/index.md)使用独立 N=1 静态读数。
+- [启动](startup.md)与[按需镜像](lazy-image-startup.md)：已准备 shell 与冷/热客户端分别成批；lazy 服务使用本机 loopback，宿主页缓存保持热。[隔离](isolation-tests.md)检查最终宿主/stage 状态；[VM 内存](vm-memory/index.md)说明如何评估共享和私有写入成本。
 
 输出无效或执行失败不进入成功耗时，所有有效慢样本保留；保留样本数与分离时间簇。各批次的内存、缓存和负载控制不同，不能合并、相加中位数或据此形成完整 RL 成本排名。
 

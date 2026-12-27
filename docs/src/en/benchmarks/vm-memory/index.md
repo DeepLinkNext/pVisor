@@ -1,86 +1,77 @@
-# How can multiple VMs use less memory?
+# How much memory can VMs save by sharing pages?
 
 ## Motivation {#motivation}
 
-Agent tools load dependencies, read files and process data, and several environments may use identical contents at the same time. pVisor shares duplicate pages early and keeps that sharing across later reads, cutting resident memory. Choose by the working set's lifetime: short-lived tools and long-lived library pages exercise different trade-offs.
+When agents in separate VMs repeatedly read the same data, pVisor’s physical page pool can reduce the group’s resident memory. Reads preserve sharing, but writes create private copies. If each agent soon overwrites most of the data, prefer the default configuration.
 
-In the shared-random preflight, the physical pool reaches the observed sustained 128 MiB drop at about 1.7 s, while KSM takes about 27.8 s and finishes with lower memory. Evaluate scanning CPU, end-of-window memory and private-RAM restoration cost together rather than one peak.
+Four VMs each loaded the same 64 MiB of random data. After 10 seconds idle, enabling the pool reduced group PSS from 475.0 to **281.0 MiB** with the default Linux firmware and from 424.2 to **196.5 MiB** with the experimental Rust guest kernel (RNGK). Full readback and verification took 471 ms instead of 244 ms on Linux and 466 ms instead of 206 ms on RNGK.
 
 ## Experiment design {#interpretation}
 
-Measure whole-group charged memory over time, PSS and the cost of the first complete readback as memory occupancy. That occupancy is what the group costs while it runs; lower occupancy at the same readback cost fits more environments.
+Measure the sum of proportional set sizes (PSS) for the instances and their helpers as group memory use. PSS divides shared pages among mappings: if four processes each map a page once, each counts a quarter of it. Lower group PSS means a smaller resident footprint for those processes under the same workload.
 
-Four instances per group, 64 MiB of data each, inside a four-CPU / 2 GiB / zero-swap budget. VMs use 256 MiB and one vCPU; each container has a 256 MiB limit and one CPU quota. Each condition runs one 60-second window after readiness; content, private-write, exit and resource checks must pass, and incomplete cohorts are excluded.
+### Which data can be shared? {#dedup-modes}
 
-Report whole-group totals. PSS allocates shared pages proportionally, and group-charged memory is the cgroup's `memory.current`; per-VM averages divide these totals by four and do not measure the marginal cost of another VM. Docker uses a dedicated rootless daemon, Firecracker and pVisor use different kernels and file paths, and global ksmd runs outside the group's CPU quota. Repeated rounds, real-Agent latency and long-term capacity remain unmeasured.
+pVisor compares resident 4 KiB pages. When their contents match, several VMs can read the same physical page. A write creates a copy only for the writer. **Even data that compresses poorly can be worth sharing.**
 
-### Distinguishing deduplication from compression {#dedup-modes}
+Each instance runs the same program to generate 64 MiB. Identical random data models agents loading the same read-only index. Unique random data models agents processing different inputs. Finally, filling each working set with copies of one page shows what happens when duplication is unusually high.
 
-The labels below are experimental controls, not combinable options. Physical sharing works on 4 KiB pages; local and pooled compression use 64 KiB blocks and reject poorly compressible data. Immutable-file DAX maps one backing file directly, and file-read hints only prioritize scanner candidates.
+### What is compared? {#environment}
 
-| Experimental label | Memory mechanism | Cross-VM reuse | On subsequent reads |
-|---|---|---|---|
-| `off` | Extra RAM deduplication and cold compression disabled | No active RAM merging | Read existing pages |
-| `ksm` | Host kernel scans and merges identical pages | Kernel-managed shared pages | Retain sharing; copy on write |
-| `local` | Each instance compresses cold blocks and can deduplicate within its local store | No shared compressed objects across VMs | Restore instance-private RAM |
-| `physical` | Daemon holds shared physical pages with identical contents | VMs map the same page | Retain sharing; copy on write |
-| `compressed` | Daemon stores reusable compressed cold blocks | VMs reuse compressed objects | Restore instance-private RAM |
+On a Ryzen 7 9700X running Fedora Linux/KVM, the comparison uses pVisor 0.4.0 with Linux firmware and RNGK, each with and without a physical pool. A dedicated rootless Docker 29.10.2 service provides a reference. Each group has four fresh instances with one CPU and 256 MiB each, a four-CPU group quota, 2 GiB and no swap. Host KSM is off. Group PSS includes clients, control processes and the dedicated pool or Docker service. Sharing an existing Docker daemon changes the per-group cost.
+
+Images are local. Docker and Linux firmware form one batch, RNGK another. Each working set runs configurations in random order within its batch, once each without warmup. Ten seconds after all instances are ready, they read back the data, overwrite a quarter, then overwrite all of it. All instances verify their contents after each write. Survivors verify again after each exit. Failed content, exit, resource or interference checks invalidate the batch.
 
 ## Data and analysis {#results}
 
-### Deduplication and shared-library curves {#linux-lifecycle}
+### How much memory is saved at idle? {#linux-lifecycle}
 
-The [static working-set curves](../../lab-notes/vm-memory-performance-analysis.md#pool-static-results) include stock Firecracker, dedicated rootless Docker, and pVisor off, KSM, physical, compressed and local. Each of the three workloads has 0–60-second group-charged memory and PSS curves, with first-readback and CPU readings retained.
+Group PSS in MiB ten seconds after all four instances are ready. One observation per cell. In all three tables the two RNGK rows come from a separate batch. Compare pool settings within each kernel only.
 
-![60-second memory curves for three working sets: Firecracker, Docker and pVisor](../../assets/benchmarks/memory-pool-static-idle.svg)
+| Runtime | Identical random data | Unique random data | Repeated pages |
+| --- | ---: | ---: | ---: |
+| Docker | 513.5 | 514.6 | 515.2 |
+| pVisor Linux | 475.0 | 474.9 | 475.1 |
+| pVisor Linux + pool | 281.0 | 459.1 | 206.2 |
+| pVisor RNGK | 424.2 | 424.1 | 424.1 |
+| pVisor RNGK + pool | 196.5 | 375.1 | 122.1 |
 
-Rows show repeated contents, identical random contents across instances, and instance-unique random contents. The left column shows whole-group cgroup charges; the right column shows process PSS. The horizontal axis is seconds after all instances are ready, and the vertical axis is MiB, with N=1 per condition. The physical pool drops earlier for shared random contents, while KSM uses less memory at the end of the window. Unique random contents show limited sharing benefit.
+Keeping one copy of four identical 64 MiB working sets could save up to 192 MiB of application data. Group PSS also includes pages outside that data, so it can fall by more than 192 MiB. Both kernels showed much smaller savings with unique inputs. The repeated-pages case has duplicates even within each instance, so it is a poor estimate for a typical application.
 
-### Reclamation speed and CPU cost {#reclaim-cost}
+PSS excludes unmapped file cache and kernel memory. With identical random data on RNGK, PSS fell while the cgroup’s `memory.current` rose. **A PSS reduction does not directly measure memory freed on the host or extra headroom under a container limit.**
 
-The table uses identical random contents across instances, with N=1 per condition. Memory is whole-group charged MiB at 60 seconds; CPU is cumulative CPU seconds over the 60-second window. Reclamation time is the sampled interval for a 128 MiB drop from each condition's all-ready charge, sustained through the end of the window. “Not reached” means the target was not met within the window.
+### How long does the next read take? {#readback-cost}
 
-| Mode | Charged MiB at 60 s | Group CPU s | Time to sustained 128 MiB drop, s |
-|---|---:|---:|---:|
-| firecracker | 365.67 | 0.164 | Not reached |
-| docker-rootless | 423.99 | 0.183 | Not reached |
-| pvisor-off | 398.91 | 0.386 | Not reached |
-| pvisor-ksm | 177.33 | 0.384 | 27.723–27.773 |
-| pvisor-physical | 222.61 | 5.924 | 1.688–1.739 |
-| pvisor-compressed | 377.89 | 2.838 | Not reached |
-| pvisor-local | 373.48 | 2.341 | Not reached |
+Identical random data only. CPU seconds are cumulative for the group over the 10-second idle window. Readback includes sequential reads, byte checks, digest computation and replies from all four instances. One observation per cell.
 
-KSM additionally has **0.41 CPU seconds** of global ksmd work outside the group quota, which cannot be attributed entirely to this group. Group CPU includes VMs, the pool and in-group control work; these readings measure the complete path.
+| Runtime | CPU s | Full readback ms | PSS after readback (MiB) |
+| --- | ---: | ---: | ---: |
+| Docker | 0.17 | 182 | 514.1 |
+| pVisor Linux | 0.35 | 244 | 475.0 |
+| pVisor Linux + pool | 4.29 | 471 | 281.3 |
+| pVisor RNGK | 0.23 | 206 | 424.2 |
+| pVisor RNGK + pool | 3.14 | 466 | 196.9 |
 
-These curves trade reclamation speed against sustained cost. The physical pool reaches the observed target in about 1.7 s; KSM takes about 27.8 s but reads lower on memory and CPU at 60 s. Short-lived working sets place more value on memory released in the first few seconds; long-lived pages have more time to accumulate sharing benefits. Selection depends on shareable page lifetime and CPU budget.
+**Reading the entire working set changed PSS by less than 1 MiB in both pooled groups.** Scanning consumed CPU and full readback took longer. For short-lived tools, first check whether they stay alive long enough to reuse shared pages.
 
-This experiment does not measure real-Agent call-duration distributions or establish benefits for subsecond calls. Time to target is not the first merge or full convergence time; pages in persistent VMs can retain sharing across multiple tool calls.
+### What happens when each VM writes its own data? {#private-writes}
 
-### Does readback preserve the saving? {#readback-cost}
+Starting with identical random data, each instance in turn overwrites its first 25%, then each overwrites all its data. Group PSS in MiB is recorded after each round of checks and five seconds after the last check. One observation per cell.
 
-These separate readings use repeated contents, with N=1 per condition and whole-group charged MiB. Complete readback time includes all four instances, full-byte and digest verification, and control transport.
+| Runtime | 25% rewritten | 100% rewritten | 5 s after full rewrite |
+| --- | ---: | ---: | ---: |
+| Docker | 514.1 | 514.1 | 514.1 |
+| pVisor Linux | 475.0 | 475.0 | 475.0 |
+| pVisor Linux + pool | 345.7 | 538.1 | 517.9 |
+| pVisor RNGK | 424.2 | 424.2 | 424.2 |
+| pVisor RNGK + pool | 261.1 | 453.9 | 430.0 |
 
-| Mode | MiB before read | MiB after read | Complete read ms |
-|---|---:|---:|---:|
-| pvisor-off | 398.92 | 399.09 | 621.99 |
-| pvisor-local | 117.46 | 374.58 | 1157.44 |
-| pvisor-compressed | 186.17 | 419.73 | 1099.13 |
-| pvisor-physical | 149.14 | 149.10 | 839.57 |
+Each VM rewrote 16 MiB, creating 64 MiB of private data in total. PSS rose by about 64 MiB from the readback level in both pooled groups. Five seconds after a full rewrite, both were still above their unpooled baselines. This observation does not establish the longer-term footprint.
 
-Physical sharing retains low usage after reads but still incurs access costs. Compressed paths rise from their low idle readings as private RAM is restored; frequent reuse needs to account for that cost. The paths also differ in block size, admission and IPC, so their full timing difference cannot be attributed to the compression algorithm.
+For a read-only index used by several agents, look at PSS after readback. For tasks that modify their own data, measure the write phase rather than sizing concurrency from the idle minimum.
 
-### Shared libraries: file hints and DAX {#library-curves}
+### Enable sharing {#run}
 
-The [shared-library curves](../../lab-notes/vm-memory-performance-analysis.md#pool-library-results) compare loading paths for the same `.so`, including file hints off/on and explicit DAX. Time starts when all instances are ready; sharing during startup appears in the initial footprint. Complete readback and private-write validation remain intact; post-write curves are omitted.
+On Linux, add `-M` to each participating container, for example `pvisor run -M --rm alpine:3.20 echo hello`. Containers under the same user can connect to the same pool automatically. The experiment selects a dedicated physical pool with `--memory-pool SOCKET` to exclude unrelated VMs.
 
-![60-second charged-memory and PSS curves for the shared-library workload](../../assets/benchmarks/memory-pool-library-idle.svg)
-
-![Shared-library memory curves zoomed into the first five seconds after readiness](../../assets/benchmarks/memory-pool-library-early.svg)
-
-Both library figures use the same N=1 preflight and whole-group MiB on the vertical axes. The first-five-second view retains original samples to show early differences with file hints off/on; explicit DAX sharing is already reflected in the initial footprint. See the [detailed analysis](../../lab-notes/vm-memory-performance-analysis.md#pool-readback) for scanning CPU and readback costs.
-
-### Sources and configuration {#run}
-
-The [memory experiment record](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/memory/README.md#published-curves-and-archived-history) retains current curve provenance and reproduction protocols. Failed executions, incomplete repeated measurements and post-write evidence remain intact and excluded from successful preflights.
-
-See the [daemon guide](../../guides/daemon/index.md#memory-pool) to enable the physical pool and [CLI control options](../../reference/cli.md#vm-instance-control) for VM compression, deduplication and offload configuration.
+[Source summary](../../assets/benchmarks/vm-memory.provenance.json) · [Experiment protocol](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/memory/README.md#container-sharing) · [Pool configuration and limits](../../guides/daemon/index.md#memory-pool) · [Charged memory versus PSS](../../lab-notes/vm-memory-performance-analysis.md#linux-pool-curves)

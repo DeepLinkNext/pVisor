@@ -179,11 +179,56 @@ def image_pack_publication():
     return evidence
 
 
+def memory_sharing_publication():
+    """Only the static four-instance comparison, not idle-resume coverage."""
+    path = REPO / "docs/overrides/assets/benchmarks/vm-memory.provenance.json"
+    if not path.exists():
+        return None
+    evidence = json.loads(path.read_text())
+    if (
+        evidence["benchmark_id"] != "B-VM-MEMORY"
+        or evidence["role"] != "user-facing"
+        or evidence["scope"] != "linux-container-sharing"
+        or evidence.get("metric") != "group PSS"
+        or not evidence.get("rngk_batch")
+        or evidence["rngk_batch"] == evidence["batch"]
+        or evidence["instances"] != 4
+        or evidence["idle_seconds"] != 10
+        or evidence["samples_per_cell"] != 1
+        or set(evidence["results"]) != {"random-shared", "random-unique", "repeated"}
+    ):
+        raise ValueError("invalid VM sharing scope")
+    for arms in evidence["results"].values():
+        if set(arms) != {"docker", "linux", "linux-pool", "rngk", "rngk-pool"}:
+            raise ValueError("missing VM sharing configuration")
+        for metrics in arms.values():
+            if metrics["checks"] != 58 or not all(
+                metrics[key] > 0
+                for key in (
+                    "idle_MiB",
+                    "idle_pss_MiB",
+                    "read_pss_MiB",
+                    "cow25_pss_MiB",
+                    "cow100_pss_MiB",
+                    "later_pss_MiB",
+                    "cpu_seconds",
+                    "read_MiB",
+                    "cow25_MiB",
+                    "cow100_MiB",
+                    "later_MiB",
+                    "read_ms",
+                )
+            ):
+                raise ValueError("incomplete VM sharing observation")
+    return evidence
+
+
 def coverage():
     inventory = json.loads((ROOT / "docs.json").read_text())
     entries = list(csv.DictReader((ROOT / "registry.csv").open()))
     filesystem_evidence = filesystem_publication()
     pack = image_pack_publication()
+    memory = memory_sharing_publication()
     rows = []
     for page in inventory["pages"]:
         if page["locale"] != "zh" or not page["page"].startswith("benchmarks/"):
@@ -227,6 +272,8 @@ def coverage():
             current = ["B-FS-TOOLS accepted reference cohort " + filesystem_evidence["batch"]]
         if page["page"] == "benchmarks/lazy-image-startup.md" and pack:
             current.extend("storage/image-pack.md " + batch["batch"] for batch in pack["batches"])
+        if page["page"] == "benchmarks/vm-memory/index.md" and memory:
+            current.append("Linux container sharing " + memory["batch"])
         rows.append(
             dict(
                 page=page["page"],
@@ -281,6 +328,12 @@ def coverage():
                             else "Native metadata/read whole commands; seven-tool cross-backend task not rerun"
                         )
                     )
+            elif page == "vm-memory/index.md" and memory:
+                description = (
+                    "四实例共享池：三种工作集，空闲 10 秒、读回与私有写入，每项一次"
+                    if locale == "zh"
+                    else "Four instances, three working sets; 10 s idle, readback and private writes, one run each"
+                )
             elif page == "lazy-image-startup.md" and pack:
                 description = (
                     "Image Pack V1 与完整 OCI 拉取：两种镜像、三项任务，冷、热各 30 轮"
