@@ -57,13 +57,13 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。VM 工作区直接使用 virtio-fs。
 
-若 `pvisor --help` 列出 `vm-check`，检查当前进程能否创建 VM；否则直接进行下方的镜像测试。
+若 `pvisor --help` 列出 `doctor`，检查当前进程能否创建 VM；否则直接进行下方的镜像测试。
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-检查 `can_create_vm` 和 `firmware`。预检只创建空 VM，并单独报告固件发现结果。接下来还需确认 guest 能启动。
+检查 `vm.can_create_vm` 和 `vm.firmware`。预检只创建空 VM，并单独报告固件发现结果。接下来还需确认 guest 能启动。
 
 首次运行需要访问 Docker Hub，并留出镜像缓存空间。按[Docker 教程](first-run.md#docker-style)启动 VM，确认配置可以正常工作。
 

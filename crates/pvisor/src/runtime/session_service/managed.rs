@@ -33,8 +33,8 @@ pub struct PreparedSession<'a> {
 
 impl SessionService {
     /// Resolve once and derive continuation inputs from the bound executor.
-    /// The supplied configuration retains frontend restoration settings; its VM
-    /// and feature fields are replaced by the executor's actual owned settings.
+    /// The supplied configuration retains frontend restoration settings; the
+    /// bound executor supplies VM settings, including vCPU wait observation.
     /// Executor mismatch, missing durable storage and unsupported continuation
     /// fail before control sockets, drivers or workload startup.
     pub fn prepare_managed<'a>(
@@ -68,12 +68,10 @@ impl SessionService {
             let storage = visor
                 .storage_path()
                 .context("managed VM execution requires a durable prepared Run record")?;
-            let (settings, features) = resolved
+            config.vm = resolved
                 .executor
                 .continuation_settings()
                 .context("selected VM executor does not provide Session continuation settings")?;
-            config.vm = settings;
-            config.features = features;
             if let Some(path) = &mut config.vm.library_dir {
                 *path = path.canonicalize()?;
             }
@@ -372,11 +370,8 @@ mod tests {
 
     #[async_trait]
     impl RunExecutor for GatedProcess {
-        fn continuation_settings(
-            &self,
-        ) -> Option<(crate::VmSettings, crate::features::FeatureSettings)> {
-            (self.1 == ExecutorKind::VirtualMachine)
-                .then(|| (Default::default(), Default::default()))
+        fn continuation_settings(&self) -> Option<crate::VmSettings> {
+            (self.1 == ExecutorKind::VirtualMachine).then(Default::default)
         }
         fn descriptor(&self) -> ExecutorPlan {
             let mut plan = ProcessExecutor::default().descriptor();
@@ -822,10 +817,8 @@ mod tests {
 
     #[async_trait]
     impl RunExecutor for CompletedVm {
-        fn continuation_settings(
-            &self,
-        ) -> Option<(crate::VmSettings, crate::features::FeatureSettings)> {
-            Some((Default::default(), Default::default()))
+        fn continuation_settings(&self) -> Option<crate::VmSettings> {
+            Some(Default::default())
         }
 
         fn descriptor(&self) -> ExecutorPlan {

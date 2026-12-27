@@ -34,8 +34,9 @@ test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and unin
 const args=process.argv.slice(2);
 if(args.includes("--help"))console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ");
 else if(args.includes("--version"))console.log("pvisor external-runtime-fixture");
-else if(args[0]==="vm-check")console.log(JSON.stringify({schema_version:1,operation:"vm-check",
-  backend:"fixture",can_create_vm:true,firmware:"embedded",boot_verified:false,reason:"fixture"}));
+else if(args[0]==="doctor")console.log(JSON.stringify({schema_version:1,operation:"doctor",
+  vm:{schema_version:1,operation:"vm-check",backend:"fixture",can_create_vm:true,
+    firmware:"embedded",boot_verified:false,reason:"fixture"}}));
 else console.log(JSON.stringify(args));
 `;
   const native = path.join(nativeBin, "pvisor");

@@ -185,11 +185,6 @@ fn retired_stage_refuses_launch_and_help_without_creating_storage() {
         vec!["stage", "--help"],
         vec!["help", "stage"],
         vec!["stage", "--stage", "../stage", "--", "touch", "unexpected"],
-        vec![
-            "--feature=workload-aware-memory-offloading",
-            "stage",
-            "true",
-        ],
     ] {
         let output = fixture.run(fixture.command().args(args));
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -228,15 +223,10 @@ fn retired_stage_refuses_launch_and_help_without_creating_storage() {
 #[test]
 fn empty_command_separator_never_opens_a_shell() {
     let fixture = Fixture::new();
-    for args in [
-        vec!["--"],
-        vec!["--feature=workload-aware-memory-offloading", "--"],
-    ] {
-        let result = fixture.run(fixture.command().args(args));
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("requires a command"));
-        fixture.assert_inert();
-    }
+    let result = fixture.run(fixture.command().arg("--"));
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires a command"));
+    fixture.assert_inert();
 }
 
 #[test]
@@ -258,10 +248,12 @@ fn foreground_only_options_fail_before_image_lookup() {
 }
 
 #[test]
-fn container_features_are_limited_to_root_and_never_start_other_targets() {
+fn retired_feature_flag_never_starts_any_target() {
     let fixture = Fixture::new();
     for args in [
         vec!["run", "@host", "true"],
+        vec!["run", "@root", "true"],
+        vec!["--", "true"],
         vec!["container", "run", "alpine", "true"],
         vec!["ps"],
     ] {
@@ -272,7 +264,7 @@ fn container_features_are_limited_to_root_and_never_start_other_targets() {
                 .args(args),
         );
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("run @root"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--feature"));
         fixture.assert_inert();
     }
 }
@@ -450,13 +442,7 @@ fn root_run_rejects_unsupported_options_without_creating_storage() {
     let fixture = Fixture::new();
     for (options, expected) in [
         (&["--stage", "../stage"][..], "--stage"),
-        (
-            &[
-                "--feature=workload-aware-memory-offloading",
-                "--network=host",
-            ],
-            "@root --network must be bridge or none",
-        ),
+        (&["--feature=workload-aware-memory-offloading"], "--feature"),
         (&["--rm"], "--rm is unsupported with @root"),
         (&["-d"], "--detach is unsupported with @root"),
         (&["--restart=always"], "--restart is unsupported with @root"),

@@ -205,13 +205,13 @@ Do not remove safety flags to make a failed task work.
 
 ### Choose the execution environment
 
-This working-tree addition requires a native runtime with `pvisor vm-check --json`.
+The plugin reads the `vm` field of `pvisor doctor --json`.
 An older runtime is refused in `auto`/`vm` mode. On Linux, explicitly selecting
 `host` retains the old Host workflow without requiring the new preflight command.
 On macOS neither explicit Host staging nor Host fallback is available.
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 

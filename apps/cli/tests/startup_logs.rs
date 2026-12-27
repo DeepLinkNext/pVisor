@@ -11,7 +11,7 @@ fn informational_commands_do_not_emit_execution_diagnostics() {
         vec!["help", "status"],
         vec!["spawn", "--help"],
         vec!["--version"],
-        vec!["feature", "--json"],
+        vec!["doctor", "--json"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .args(&args)

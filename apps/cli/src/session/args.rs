@@ -141,10 +141,6 @@ pub(crate) struct RunArgs {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stage_launch: Option<StageLaunch>,
-    /// Explicit runtime enables, also parsed by companions reusing RunArgs.
-    #[arg(long = "feature", value_name = "NAME", value_delimiter = ',')]
-    #[serde(default)]
-    pub(crate) features: Vec<pvisor::features::Feature>,
     /// Prepared JSON RunSpec for delegated execution; requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
@@ -376,9 +372,6 @@ pub(super) struct ContainerOverrides {
     /// Existing OCI rootfs directory (otherwise container image is prepared).
     #[arg(long, value_name = "PATH")]
     pub(super) container_rootfs: Option<PathBuf>,
-    /// Deprecated compatibility option; direct OCI execution ignores it.
-    #[arg(long, value_name = "PATH")]
-    pub(super) container_pvisor_binary: Option<PathBuf>,
     /// Assert the native OCI platform (`linux/amd64` or `linux/arm64`).
     /// Must match the host architecture; cross-platform selection is unsupported.
     #[arg(long, value_name = "PLATFORM")]
@@ -894,7 +887,7 @@ mod tests {
         }
     }
     #[test]
-    fn companions_reusing_run_args_parse_features_and_preserve_guest_boundary() {
+    fn companions_reusing_run_args_preserve_guest_boundary() {
         use clap::Parser;
         #[derive(clap::Parser)]
         struct Companion {
@@ -908,9 +901,6 @@ mod tests {
         let parsed = Companion::try_parse_from([
             "companion",
             "spawn",
-            "--feature",
-            "workload-aware-memory-offloading,workload-aware-memory-offloading",
-            "--feature=workload-aware-memory-offloading",
             "--",
             "echo",
             "--feature",
@@ -918,7 +908,6 @@ mod tests {
         ])
         .unwrap();
         let Action::Spawn(args) = parsed.action;
-        assert_eq!(args.features.len(), 3);
         assert_eq!(args.command, ["echo", "--feature", "guest-only"]);
     }
 

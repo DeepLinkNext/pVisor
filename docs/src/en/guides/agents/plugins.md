@@ -315,11 +315,11 @@ Each task gets a fresh private HOME and XDG state paths, without host HOME login
 
 ### VM-first policy {#execution-policy}
 
-Run `vm-check --json` and configure a prepared Linux rootfs before starting
+Check `vm` in `pvisor doctor --json` and configure a prepared Linux rootfs before starting
 the Agent host:
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 

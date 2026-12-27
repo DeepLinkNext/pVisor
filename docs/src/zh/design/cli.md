@@ -13,7 +13,7 @@ pvisor -- /bin/pwd
 pvisor run @root /bin/pwd
 ```
 
-原生任务请用 `pvisor spawn -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`，仅指定全局 `--feature` 不会切换到原生任务。
+原生任务请用 `pvisor spawn -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`。
 
 `--stage PATH` 将 changeset 保留在指定目录。普通 host Session 省略时直接写入工作区；
 `--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host、container 或 VM Provider 会在
@@ -125,7 +125,7 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 
 工作区和原生 VM 执行状态的保存与恢复见 [Session 检查点支持范围](session-checkpoint-cli.md#10-当前实现与验收边界)。[完整环境快照](environment-snapshot.md)说明存储 SDK 的职责。
 
-帮助、版本和 feature 查询返回时不输出 startup 日志。执行命令仅在解析完成后、
+帮助、版本和 doctor 查询返回时不输出 startup 日志。执行命令仅在解析完成后、
 派发 Session 请求前打出 `process.entry` 和 `cli.parsed`。标记名称不代表已测量
 完整的进程入口或参数解析开销。
 

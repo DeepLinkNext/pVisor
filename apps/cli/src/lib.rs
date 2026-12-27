@@ -17,8 +17,6 @@ mod daemon;
 #[cfg(unix)]
 mod docker;
 mod doctor;
-#[cfg(unix)]
-mod features;
 mod help;
 #[cfg(unix)]
 mod host;

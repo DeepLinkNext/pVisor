@@ -15,7 +15,11 @@ async function fixture(t) {
 
 const capability = (extra = {}) => ({ schema_version: 1, operation: "vm-check", backend: "kvm",
   can_create_vm: true, firmware: "embedded", boot_verified: false, reason: "created", ...extra });
-const transport = (value) => async () => ({ exit_code: 0, interrupted: false, truncated: false, stdout: JSON.stringify(value) });
+const transport = (vm, extra = {}) => async (_, args) => {
+  assert.deepEqual(args, ["doctor", "--json"]);
+  return { exit_code: 0, interrupted: false, truncated: false,
+    stdout: JSON.stringify({ schema_version: 1, operation: "doctor", vm, ...extra }) };
+};
 
 test("execution defaults to VM-first without Host fallback; invalid operator values never become defaults", () => {
   assert.deepEqual(executionPolicy(), { mode: "auto", allowHostFallback: false, rootfs: undefined });
@@ -52,6 +56,10 @@ test("only explicit auto fallback authorizes Host, never vm-only mode or a broke
   assert.equal(strict.selected, null);
   await assert.rejects(selectExecution(executionPolicy("auto", "true"),
     { ...context, execute: transport({}) }), /Invalid native/);
+  for (const extra of [{ operation: "other" }, { schema_version: 2 }, { vm: null }]) {
+    await assert.rejects(selectExecution(executionPolicy("auto", "true"),
+      { ...context, execute: transport(capability({ can_create_vm: false }), extra) }), /Invalid native/);
+  }
   await assert.rejects(selectExecution(executionPolicy("auto", "true"),
     { ...context, execute: async () => ({ exit_code: 1 }) }), /upgrade/);
   await assert.rejects(selectExecution(executionPolicy("auto", "true"),

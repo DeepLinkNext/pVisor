@@ -476,10 +476,8 @@ impl RunExecutor for SelectedExecutor {
         self.selections.fetch_add(1, Ordering::SeqCst);
         self.descriptor().capability_plan
     }
-    fn continuation_settings(&self) -> Option<(VmSettings, pvisor::features::FeatureSettings)> {
-        self.vm
-            .clone()
-            .map(|settings| (settings, Default::default()))
+    fn continuation_settings(&self) -> Option<VmSettings> {
+        self.vm.clone()
     }
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
         ProcessExecutor::default().execute(context).await

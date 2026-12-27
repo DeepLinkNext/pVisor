@@ -31,10 +31,10 @@ if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --ti
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
 appendFileSync(log,JSON.stringify({args,env:{HOME:process.env.HOME,CARGO_HOME:process.env.CARGO_HOME}})+"\\n");
 if(args[0]==="--version"){console.log("pvisor fixture");process.exit(0);}
-if(args[0]==="vm-check"){
- console.log(JSON.stringify(config.invalid_vm?{}:{schema_version:1,operation:"vm-check",
+if(args[0]==="doctor"){
+ console.log(JSON.stringify({schema_version:1,operation:"doctor",vm:config.invalid_vm?{}:{schema_version:1,operation:"vm-check",
   backend:"kvm",can_create_vm:config.vm_available??false,firmware:config.vm_firmware??"embedded",
-  boot_verified:false,reason:config.vm_available?"KVM_CREATE_VM succeeded":"KVM permission denied"}));
+  boot_verified:false,reason:config.vm_available?"KVM_CREATE_VM succeeded":"KVM permission denied"}}));
  process.exit(0);
 }
 let stage=args[1];

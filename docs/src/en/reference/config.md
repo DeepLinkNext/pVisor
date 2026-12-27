@@ -36,22 +36,20 @@ pvisor inspect --files ../stage-config-001 -- cat result.txt
 
 Proxy deny applies to traffic reaching the proxy; this example does not establish mandatory offline execution. Add `--overlaynet-deny-all` to block ordinary egress through a mandatory boundary. Staging and filesystem sandboxing are independent.
 
-## Experimental feature settings {#features}
+## Observe vCPU waits {#features}
 
-Use boolean values under `[features]` in an explicitly loaded Run configuration:
+To observe waits in a native VM task, use a Run configuration:
 
 ```toml
 [run]
 executor = "vm"
 command = ["/bin/sleep", "10"]
 
-[features]
-workload-aware-memory-offloading = true
+[vm]
+observe_vcpu_waits = true
 ```
 
-`features.workload-aware-memory-offloading` defaults to `false` and enables EXP-001 M0 native VM observation. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; automatic offload is not implemented and HVF runtime validation remains outstanding. Unknown feature keys and non-boolean values reject loading.
-
-`--feature workload-aware-memory-offloading` enables the feature after configuration merging, including when the configured value is `false`. Omission preserves the configured value. Feature settings are passed explicitly to the native runner and retained with the saved Run configuration. `pvisor feature` lists registry defaults and current CLI enables without loading this file. See [feature commands](cli.md#features).
+`vm.observe_vcpu_waits` is a boolean, off by default. It enables EXP-001 M0 observation, not automatic offload. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; HVF runtime validation remains outstanding. Resume and execution fork preserve the setting. Remove the retired `[features]` table and `container.pvisor_binary` from input files.
 
 ## Daemon configuration {#daemon}
 
@@ -82,7 +80,7 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 
 | TOML path | Type/default | CLI / purpose |
 | --- | --- | --- |
-| `features.workload-aware-memory-offloading` | Boolean, `false` | `--feature workload-aware-memory-offloading`; native VM observation |
+| `vm.observe_vcpu_waits` | Boolean, `false` | Native VM observation only |
 | `filesystem` | `host` (default) / `sandbox` | `--filesystem`; top-level string, not a `[filesystem]` table |
 | `run.executor` | `host` (default) / `container` / `vm` | `--executor` |
 | `run.command` | String array, empty | Command after `--`; required to execute |
@@ -143,7 +141,7 @@ Enforcement depends on the executor. Check requested, effective, mechanisms, and
 | Table | Fields and defaults |
 | --- | --- |
 | `container` | `runtime = "runc"`, `image = ""`, `network = "host"`, `read_only_rootfs = false`, `mounts = []` |
-| Optional `container` fields | `rootfs`, `pvisor_binary`, `platform`, `workdir`, `user` |
+| Optional `container` fields | `rootfs`, `platform`, `workdir`, `user` |
 | Each `container.mounts` entry | `source`, `target`, `read_only = false` |
 | `vm` | `memory_mib = 2048`, `cpus = 2`, `rootfs_immutable = false`, `ram_compression = false`, `cold_ram_compression = false`, `ram_dedup = false` |
 | Optional `vm` fields | `rootfs`, `prepared_rootfs`, `image`, `image_store`, `library_dir`, `control_socket`, `ram_backing`, `memory_pool`, `node_socket`, `snapshot_filesystem_pool` |
@@ -318,8 +316,6 @@ Field names and types are checked against the Rust serde structures during the d
 <!-- config-fields:start -->
 | TOML path / entry field | Rust type | Default | Purpose |
 | --- | --- | --- | --- |
-| `features` | `crate::features::FeatureSettings` | `{}` | Runtime experimental feature settings |
-| `features.workload-aware-memory-offloading` | `bool` | `false` | EXP-001 M0 native VM observation; `--feature workload-aware-memory-offloading` enables |
 | `run` | `RunSettings` | `{}` | Command and process settings |
 | `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |
@@ -343,7 +339,6 @@ Field names and types are checked against the Rust serde structures during the d
 | `container.runtime` | `PathBuf` | `"runc"` | OCI runtime executable; `--container-runtime` |
 | `container.image` | `String` | `""` | OCI image reference; `--container-image` |
 | `container.rootfs` | `Option<PathBuf>` | `unset` | Prepared rootfs instead of image; `--container-rootfs` |
-| `container.pvisor_binary` | `Option<PathBuf>` | `unset` | Legacy field accepted but ignored; `--container-pvisor-binary` |
 | `container.platform` | `Option<ContainerPlatform>` | `unset` | Native architecture assertion: linux-amd64 or linux-arm64; container only; `--container-platform` |
 | `container.network` | `ContainerNetwork` | `"host"` | host, bridge, none; `--container-network` |
 | `container.workdir` | `Option<PathBuf>` | `unset` | Container cwd when no Run cwd is mounted; `--container-workdir` |
@@ -353,6 +348,7 @@ Field names and types are checked against the Rust serde structures during the d
 | `container.mounts[].source` | `PathBuf` | `required` | Host path |
 | `container.mounts[].target` | `PathBuf` | `required` | Container path |
 | `container.mounts[].read_only` | `bool` | `false` | Read-only bind mount |
+| `vm.observe_vcpu_waits` | `bool` | `false` | Observe native vCPU waits; does not enable offload |
 | `vm.control_socket` | `Option<PathBuf>` | `unset` | Host-only live Execution endpoint; default automatic private socket; existing same-UID 0700 parent and new path required; `--vm-control-socket` |
 | `vm.ram_backing` | `Option<PathBuf>` | `unset` | New RAM backing path; existing files rejected; `--vm-ram-backing` |
 | `vm.ram_compression` | `bool` | `false` | Seekable compressed backing; `--vm-ram-compression` |

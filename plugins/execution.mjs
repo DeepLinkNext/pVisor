@@ -43,15 +43,17 @@ export async function selectExecution(policy, { binary, project, state, execute,
       throw new Error("VM rootfs must be an owned/non-writable-by-others directory disjoint from project and plugin state; host / is forbidden");
     }
   }
-  const observed = await execute(binary, ["vm-check", "--json"], {
+  const observed = await execute(binary, ["doctor", "--json"], {
     cwd: project, signal, deadlineMs: 10_000, outputLimit: 256 * 1024,
   });
   if (observed.exit_code !== 0 || observed.interrupted || observed.truncated) {
-    throw new Error("VM preflight unavailable; upgrade the native runtime for vm-check. No automatic downgrade or task launch occurred");
+    throw new Error("VM preflight unavailable; upgrade the native runtime for doctor --json. No automatic downgrade or task launch occurred");
   }
-  let capability;
-  try { capability = JSON.parse(observed.stdout); } catch { throw new Error("Invalid native VM preflight; no downgrade allowed"); }
-  if (capability.schema_version !== 1 || capability.operation !== "vm-check" ||
+  let report;
+  try { report = JSON.parse(observed.stdout); } catch { throw new Error("Invalid native VM preflight; no downgrade allowed"); }
+  const capability = report?.vm;
+  if (report?.schema_version !== 1 || report.operation !== "doctor" ||
+      capability?.schema_version !== 1 || capability.operation !== "vm-check" ||
       typeof capability.can_create_vm !== "boolean" || typeof capability.reason !== "string" ||
       typeof capability.backend !== "string" || capability.boot_verified !== false ||
       !["embedded", "bundled_unloaded", "missing", "unsupported"].includes(capability.firmware)) {

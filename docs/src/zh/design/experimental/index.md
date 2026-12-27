@@ -11,19 +11,9 @@
 | EXP-003 | [Agent 异步 I/O 与完成队列](agent-io-completion/index.md) | **受限 PoC**（M0 与 host 写缓存基础已实现；完整 IOCP 未实现） | host 接管下载、模型请求与待写字节，后台 I/O 与 guest 内存卸载重叠，并由 Execution owner 恢复交付 |
 | EXP-004 | [pVisor Image Pack V1](image-pack/index.md) | **初版实现** | 根据数据分派读取器；按固定规则聚合，blob 目标由池统一设置 |
 
-## CLI 特性入口
+## VM 等待观测
 
-```bash
-pvisor feature
-pvisor feature list --json
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-```
-
-运行时 registry 在 `crates/pvisor/src/features.rs`，集中定义稳定名称、阶段、默认值与描述。`--feature NAME` 可重复或逗号分隔，默认不启用，未知名称明确拒绝；`--` 后保留给工作负载。查询中的 `enabled` 只表示注册默认值叠加本次 CLI 启用，不加载 Run 配置或验证实际运行。
-
-`workload-aware-memory-offloading` 处于实验阶段，默认 `false`。它开启 EXP-001 M0 观测，不开启自动卸载。执行器必须为 VM。接入平台为 Linux x86_64/KVM 与 Apple Silicon macOS/HVF，HVF 尚未运行验收。在 `[features]` 下设置 `workload-aware-memory-offloading = true`，或在 CLI 启用。CLI 启用覆盖配置的 `false`，省略则保留配置。CLI 不能禁用该功能或持久保存选择。冷 RAM 参数独立配置。
-
-功能选择通过 Host 请求、RunConfig、runner spec 显式传递；native runner 实际调用 `VcpuObservationControl`。新增实验能力需先完成真实接入和支持范围检查，再加入 registry，不能登记空开关。用户接口详见[CLI 参考](../../reference/cli.md#features)。
+通过 [`vm.observe_vcpu_waits`](../../reference/config.md#features) 开启 EXP-001 M0。仅在显式启用时，原生 runner 才调用 `VcpuObservationControl`。该设置不会启用自动卸载，也不改变冷 RAM 配置。
 
 ## 状态与晋级
 

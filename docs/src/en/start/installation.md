@@ -58,14 +58,14 @@ Expect `x86_64` and `KVM accessible`. If the device is missing or inaccessible, 
 
 On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). VM workspaces use virtio-fs directly.
 
-If `pvisor --help` lists `vm-check`, check whether the current process can
+If `pvisor --help` lists `doctor`, check whether the current process can
 create a VM. Otherwise proceed to the image test below.
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-Inspect `can_create_vm` and `firmware`. This probe creates an empty VM and reports firmware discovery separately. Booting a guest is the next check.
+Inspect `vm.can_create_vm` and `vm.firmware`. This probe creates an empty VM and reports firmware discovery separately. Booting a guest is the next check.
 
 First use needs Docker Hub access and image-cache space. Start a VM with the [Docker tutorial](first-run.md#docker-style) to confirm that the setup works.
 

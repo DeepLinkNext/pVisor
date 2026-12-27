@@ -11,12 +11,12 @@
 
 在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 现在等价于 [`pvisor run @root COMMAND`](#run-host-tools)**。VM 默认断网，暂存写入，可以读取宿主上可读的文件，包括凭据。缺少 VM 支持时直接报错，不回退到宿主执行。其他平台请使用 `run IMAGE`。
 
-`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。全局 `--feature` 不改变简写的含义。为兼容旧脚本，`--` 前带原生任务参数（如 `--name`、`--timeout`）仍走 `spawn`，可能直接写入宿主。需要旧版原生行为时请显式写 `pvisor spawn -- COMMAND`。
+`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。为兼容旧脚本，`--` 前带原生任务参数（如 `--name`、`--timeout`）仍走 `spawn`，可能直接写入宿主。需要旧版原生行为时请显式写 `pvisor spawn -- COMMAND`。
 
 用 `pvisor ps -a` [查找已退出的容器](sessions.md)。原生任务还可以用暂存目录定位。执行环境的限制见[执行指南](../guides/executors/index.md)，Windows 见[平台支持](platforms.md)。
 
 在 Unix 上，`pvisor --help` 按任务分组。**Infrastructure** 列出
-[`doctor`](#doctor) 和 [`vm-check`](#vm-check)，**Core changes** 列出
+[`doctor`](#doctor)，**Core changes** 列出
 `review`、`apply` 和 `drop`，旧入口 `spawn` 位于 **Legacy entry points**。
 
 用 `pvisor container --help` 查看容器子命令和别名。
@@ -30,7 +30,7 @@ pvisor help review
 pvisor help apply
 ```
 
-帮助、版本和 feature 查询不输出 startup 日志。执行命令仅在命令解析完成后
+帮助、版本和 doctor 查询不输出 startup 日志。执行命令仅在命令解析完成后
 打出 `process.entry` 和 `cli.parsed`；这些标记不测量完整的进程入口或参数
 解析开销。
 
@@ -380,31 +380,10 @@ AgentCtl token。响应丢失、超时和取消之后，副作用仍可能已经
 控制协议所有权见 [Host 与 Guest AgentCtl](../design/architecture.md#host-agentctl)，
 持久状态见[记录矩阵](../design/records-and-versions.md)。
 
-## 实验性特性 {#features}
+## 迁移运行时实验设置 {#features}
 
-在调用方查询运行时特性，无需启动任务或连接 owner：
-
-```bash
-pvisor feature
-pvisor feature list --json
-pvisor --feature workload-aware-memory-offloading feature --json
-```
-
-每项包含 `name`、`stage`、`default`、`enabled` 和 `description`。`default` 是注册默认值；`enabled` 是默认值叠加本次查询的 `--feature` 选项。查询不加载 Run 配置，也不检查正在运行的任务。启用值不代表平台可用或运行成功。
-
-全局 `--feature NAME` 可重复，可放在 `spawn` 前后，也接受逗号分隔名称。未知名称被拒绝。`--` 后的参数属于工作负载。
-
-```bash
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-```
-
-| 特性 | 阶段 | 默认值 | 范围 |
-|---|---|---|---|
-| `workload-aware-memory-offloading` | `experimental` | `false` | EXP-001 M0 原生 VM vCPU 观测；自动 offload 尚未实现 |
-
-`workload-aware-memory-offloading` 要求最终 executor 为 VM，且构建平台为 Linux x86_64/KVM 或 Apple Silicon macOS/HVF。它不替换 executor 选择。HVF 运行验收尚未完成。原生 runner 会实际开启观测；目前没有 live Host 观测查询接口。
-
-特性启用仅适用于 `spawn`、`run --feature NAME @root` 和特性查询，其他生命周期命令拒绝该选项；execution resume/fork 保留存储的配置。显式 Run 配置中的 `[features]` 也可启用特性；CLI 启用覆盖 `false`，省略保留配置。当前没有 CLI 禁用选项或持久化的 `feature enable` 操作。见[特性配置](config.md#features)。运行时特性与 Cargo 编译特性独立，既有 VM 内存参数保持不变。
+`pvisor feature` 和 `--feature` 已退役。原生 VM 等待观测改用 Run 配置中的
+[`vm.observe_vcpu_waits`](config.md#features)。Cargo 编译特性和 VM 内存参数不变。
 
 ## Daemon 与缓存命令 {#service}
 
@@ -1106,7 +1085,7 @@ pvisor spawn --executor container \
 上方示例假设 Linux x86_64。`--container-platform linux/amd64` 或 `linux/arm64`
 断言原生宿主架构；匹配时接受，跨架构值会被拒绝，即使提供了预制
 `--container-rootfs`。host 和 VM 配置会拒绝此选项。它不启用模拟执行。
-旧版 `--container-pvisor-binary` 仍可传入，但不再生效。参见[容器准备](../guides/executors/container.md)与
+请从旧脚本删除 `--container-pvisor-binary`。参见[容器准备](../guides/executors/container.md)与
 [配置取值](config.md#settings)。
 
 进程内 Gateway 和显式 OverlayNet 代理当前要求 `container.network = "host"`，
@@ -1247,10 +1226,11 @@ pvisor doctor --json
 ### VM 可用性预检 {#vm-check}
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-此源码版命令返回 schema version 1，包含 `operation: "vm-check"`、
+请读取报告中的 `vm` 对象，不再调用已退役的 `pvisor vm-check`。
+该对象使用 schema version 1，包含 `operation: "vm-check"`、
 `platform`、`architecture`、`backend`、`can_create_vm`、`reason`、
 `firmware`、`boot_verified` 和 `scope`。Linux 打开 `/dev/kvm`、要求
 KVM API 12，并创建和关闭空 VM。Apple Silicon 尝试创建和销毁 HVF VM。

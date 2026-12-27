@@ -298,9 +298,8 @@ pub(super) async fn execute_config(
         }
         ValidatedExecutor::Vm(executor) => {
             pvisor::startup_mark_run("cli.vm_inputs_ready", &run_id);
-            let executor = executor.with_features(config.features.clone())?;
             policy_source.validate_executor(&executor.descriptor())?;
-            filesystem.bind_vm(builder, executor, &workspace)?
+            filesystem.bind_vm(builder, *executor, &workspace)?
         }
     };
     let pvisor = builder.build();

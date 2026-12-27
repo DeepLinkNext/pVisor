@@ -30,9 +30,51 @@ struct ParsedTaskSession {
     session: std::sync::Arc<Session>,
 }
 
+// Older task records serialized both retired fields even at their defaults.
+// Only persisted sessions may use this layout, never new Run configurations.
+fn parse_task_session(bytes: &[u8]) -> anyhow::Result<Session> {
+    let error = match serde_json::from_slice(bytes) {
+        Ok(session) => return Ok(session),
+        Err(error) if error.is_data() => error,
+        Err(error) => return Err(error.into()),
+    };
+    let mut record: serde_json::Value = serde_json::from_slice(bytes)?;
+    let Some(config) = record
+        .pointer_mut("/profile/config")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return Err(error.into());
+    };
+    let Some(serde_json::Value::Object(features)) = config.remove("features") else {
+        return Err(error.into());
+    };
+    let Some(observe) = features
+        .get("workload-aware-memory-offloading")
+        .and_then(serde_json::Value::as_bool)
+    else {
+        return Err(error.into());
+    };
+    let Some(serde_json::Value::Object(vm)) = config.get_mut("vm") else {
+        return Err(error.into());
+    };
+    if features.len() != 1 || vm.contains_key("observe_vcpu_waits") {
+        return Err(error.into());
+    }
+    vm.insert("observe_vcpu_waits".into(), observe.into());
+    if let Some(serde_json::Value::Object(container)) = config.get_mut("container")
+        && !matches!(
+            container.remove("pvisor_binary"),
+            None | Some(serde_json::Value::Null | serde_json::Value::String(_))
+        )
+    {
+        return Err(error.into());
+    }
+    Ok(serde_json::from_value(record)?)
+}
+
 fn decode_task_session(bytes: &[u8]) -> anyhow::Result<Session> {
     if bytes.len() > MAX_CACHED_SESSION_BYTES {
-        return Ok(serde_json::from_slice(bytes)?);
+        return parse_task_session(bytes);
     }
     let hash = blake3::hash(bytes);
     let cached = PARSED_TASK_SESSION.lock().ok().and_then(|entry| {
@@ -45,7 +87,7 @@ fn decode_task_session(bytes: &[u8]) -> anyhow::Result<Session> {
         // Snapshots remain independent; cloning happens outside the cache lock.
         return Ok((*session).clone());
     }
-    let session: Session = serde_json::from_slice(bytes)?;
+    let session = parse_task_session(bytes)?;
     let parsed = ParsedTaskSession {
         hash,
         session: std::sync::Arc::new(session.clone()),
@@ -1083,6 +1125,30 @@ mod tests {
             .set_len(MAX_SESSION_BYTES + 1)
             .unwrap();
         assert!(read().is_err(), "oversized records must not be read");
+    }
+
+    #[test]
+    fn stored_task_migrates_observation_without_accepting_unknown_settings() {
+        let (_root, session, ..) = fixture();
+        let mut record = serde_json::to_value(session).unwrap();
+        let config = &mut record["profile"]["config"];
+        config["vm"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observe_vcpu_waits");
+        config["container"]["pvisor_binary"] = "/unused".into();
+        config["features"] = serde_json::json!({"workload-aware-memory-offloading": true});
+        let restored = decode_task_session(&serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(restored.config().vm.observe_vcpu_waits);
+        let saved = serde_json::to_value(restored).unwrap();
+        assert!(saved["profile"]["config"].get("features").is_none());
+        assert!(
+            saved["profile"]["config"]["container"]
+                .get("pvisor_binary")
+                .is_none()
+        );
+        record["profile"]["config"]["features"]["unknown"] = true.into();
+        assert!(decode_task_session(&serde_json::to_vec(&record).unwrap()).is_err());
     }
 
     fn fixture() -> (

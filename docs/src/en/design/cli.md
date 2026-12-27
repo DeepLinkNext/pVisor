@@ -11,7 +11,7 @@ pvisor -- /bin/pwd
 pvisor run @root /bin/pwd
 ```
 
-Use `pvisor spawn -- COMMAND` for a native task. The legacy form with native task options before `--` still selects `spawn`. Global `--feature` alone does not select a native task.
+Use `pvisor spawn -- COMMAND` for a native task. The legacy form with native task options before `--` still selects `spawn`.
 
 `--stage PATH` retains the changeset in that directory. An ordinary host Session without staging writes directly to the workspace. `--safe` retains staged workspace changes by default; see [Staging and storage](../reference/cli.md#暂存与存储). The selected host, container or VM provider records actual capabilities and limits in the Run Bundle.
 
@@ -112,7 +112,7 @@ Embedded callers use `RunHandle::execution()` for status and cancellation, and `
 
 See [Session checkpoint support](session-checkpoint-cli.md#10-当前实现与验收边界) for workspace and native VM capture and restoration. [Environment snapshots](environment-snapshot.md) explains the storage SDK.
 
-Help, version and feature queries return without startup logs. Execution
+Help, version and doctor queries return without startup logs. Execution
 commands emit `process.entry` and `cli.parsed` only after parsing, before Session
 request dispatch. The marker names do not establish a measurement of complete
 process-entry or argument-parsing overhead.

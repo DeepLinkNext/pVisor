@@ -542,7 +542,7 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 **Semantics**: Container succeeds. read_only=false makes the bind writable despite read-only rootfs; --container-workdir is fallback only when Run lacks cwd. This case checks combined launch, not user identity/read-write behavior separately.
 
-**Rationale**: Select runc, platform, uid/gid, workdir, read-only rootfs and a host bind at /workspace. The fixture also passes the legacy binary option, which is accepted but ignored.
+**Rationale**: Select runc, platform, uid/gid, workdir, read-only rootfs and a host bind at /workspace. The host launches the workload without injecting a pVisor binary.
 
 **Violation example**: Accepted advanced options fail container execution or record another executor.
 

@@ -45,13 +45,11 @@ pub trait RunExecutor: Send + Sync {
     ) -> pvisor_core::CapabilityEnforcementPlan {
         self.descriptor().capability_plan
     }
-    /// Capture this executor's actual VM settings and feature selection for durable
+    /// Capture this executor's actual VM settings for durable
     /// continuation. None means no native Session continuation contract. Managed VM
     /// startup rejects None before starting drivers; bare Execution startup remains
     /// available. Wrappers must delegate this method to preserve continuation.
-    fn continuation_settings(
-        &self,
-    ) -> Option<(crate::VmSettings, crate::features::FeatureSettings)> {
+    fn continuation_settings(&self) -> Option<crate::VmSettings> {
         None
     }
     /// Whether this executor consumes pVisor's VM network attachment.

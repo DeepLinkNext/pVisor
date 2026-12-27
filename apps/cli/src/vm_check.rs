@@ -42,20 +42,6 @@ pub(super) fn report() -> Report {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn print(json: bool) -> anyhow::Result<()> {
-    let result = report();
-    if json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        println!(
-            "{}: {}; firmware: {}",
-            result.backend, result.reason, result.firmware
-        );
-    }
-    Ok(())
-}
-
 #[cfg(target_os = "linux")]
 fn platform() -> (&'static str, bool, String) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

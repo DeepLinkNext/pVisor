@@ -516,67 +516,26 @@ owns OverlayFS staging, any OverlayNet/Gateway proxy, stdio, cancellation,
 deadlines and completion. The container receives the mounted workspace view and
 proxy configuration; proxy use in `host` network mode remains cooperative.
 The OCI bundle and runtime state are host-private. No pVisor executable, Session
-control socket, or result handoff directory is mounted. `container.pvisor_binary`
-remains readable for compatibility but is ignored. The runtime's init PID file
+control socket, or result handoff directory is mounted. The runtime's init PID file
 distinguishes launch failure from a workload exit; no workload file is accepted
 as outcome or enforcement evidence.
 
-## Explicit runtime experiments
+## Native VM wait observation
 
-Runtime feature names and metadata live in `src/features.rs::REGISTRY`, with
-`name`, `stage`, `default` and `description`. This registry does not imply
-upstream Codex behavior or compatibility. Runtime features are not Cargo build
-features.
-
-```bash
-pvisor feature                       # name / stage / default / enabled / description
-pvisor feature list --json           # same list as a JSON array
-pvisor --feature workload-aware-memory-offloading feature --json
-pvisor --feature workload-aware-memory-offloading spawn --executor vm -- /bin/sleep 10
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-pvisor --feature workload-aware-memory-offloading --executor vm -- /bin/sleep 10
-```
-
-`--feature NAME` is global, repeatable, accepts comma-separated names and rejects
-unknown names. Arguments after `--` belong to the guest and are never feature
-options. Feature queries run locally without starting a Session or contacting its
-owner. Their `enabled` column means registry defaults plus this invocation's
-CLI enables, not a live VM status or a scan of personal/project config files.
-Global enables are supported by `spawn` and feature queries, not other Session actions
-or extensions; extension arguments and help requests are forwarded to
-companions. Companion help also supports leading feature options, without
-forwarding those options as runtime enables; use `pvisor help COMMAND` or
-`pvisor COMMAND --help`.
-
-Run TOML supports strict bool keys in a centralized table:
+Set `vm.observe_vcpu_waits` in Run TOML to enable EXP-001 M0:
 
 ```toml
 [run]
 executor = "vm"
 command = ["/bin/sleep", "10"]
 
-[features]
-workload-aware-memory-offloading = false
+[vm]
+observe_vcpu_waits = true
 ```
 
-Run configuration and personal Agent defaults are loaded during Run resolution;
-omitting `--feature` preserves their value, while CLI enables override `false`.
-There is no CLI disable switch yet. VM-only features require the resolved VM
-executor (`--executor vm`, `--vm`, or `run.executor = "vm"`); otherwise
-execution is refused, never silently ignored or switched from host/container.
-Host-only delegated JSON `--spec` cannot enable this feature.
-
-The registered name `workload-aware-memory-offloading` (workload aware memory
-offloading) registers **EXP-001 M0**, stage `experimental`, default `false`.
-The former CLI/config name is rejected; there is no compatibility alias.
-It travels as serialized `RunArgs.features` in the internal typed
-Host request, resolves into `RunConfig.features`, and is explicitly passed through
-`VmExecutor::with_features()` into `RunnerSpec.features`. Resume/execution-fork
-retain the stored Run feature settings. Embedded callers use public
-`features::Feature::WorkloadAwareMemoryOffloading`,
-`features::FeatureSettings::workload_aware_memory_offloading` and
-`VmExecutor::with_features()`; a stored RunConfig alone does not configure an
-independently constructed executor.
+Embedded callers set `VmSettings::observe_vcpu_waits` before constructing
+`VmExecutor`. Resume and execution fork retain the executor's VM settings.
+Run configuration rejects observation for Host and native OCI tasks.
 
 The native runner calls `pvisor_vm::api::VcpuObservationControl::
 set_vcpu_observation(true)` on the built VM handle. Failure aborts VM startup;
@@ -1062,7 +1021,7 @@ and [configuration example](../../docs/src/en/reference/config.md#vm-control-mem
 
 With the `gateway` Cargo feature, an embedded native VM owner can install an
 Execution-local wait coordinator. It is disabled by default and is separate from
-the `workload-aware-memory-offloading` observation experiment. The first version
+the `vm.observe_vcpu_waits` experiment. The first version
 optimizes one outstanding Host-observed model call per Execution and requires a
 one/two-vCPU guest-kernel idle handoff. Agent/client code needs no declaration.
 Two vCPUs support pause/resume only, retain normal PSI/TX-watchdog behavior,
@@ -2082,7 +2041,7 @@ Docker SDK conformance, database durability or performance.
 ## Source and application boundary
 
 Runtime APIs are exported explicitly from `src/lib.rs`: `PVisor`, Session/Execution
-handles, configuration and feature settings, `session_service`, durable Session/checkpoint
+handles, configuration, `session_service`, durable Session/checkpoint
 records, transport, and filesystem review primitives. The implementation module
 `runtime` remains private. The runtime library has no Clap dependency and does
 not depend on `pvisor-cli`; application enums are parsed by app-local Clap

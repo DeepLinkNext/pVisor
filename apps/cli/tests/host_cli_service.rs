@@ -47,13 +47,6 @@ fn removed_ctrl_is_not_a_builtin() {
         vec!["ctrl", "--socket", "/retired.sock", "status"],
         vec!["ctrl", "--help"],
         vec!["help", "ctrl"],
-        vec![
-            "--feature",
-            "workload-aware-memory-offloading",
-            "ctrl",
-            "--help",
-        ],
-        vec!["--feature=workload-aware-memory-offloading", "help", "ctrl"],
     ] {
         let rejected = command(root.path())
             .env("PATH", &tools)

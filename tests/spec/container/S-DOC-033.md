@@ -7,7 +7,7 @@
 
 **语义**：容器成功退出。`read_only=false` 使绑定目录可写，即使 rootfs 只读；`--container-workdir` 在 Run 没有 cwd 时才作为回退。此例仅检查组合启动，未分别检查用户身份和读写行为。
 
-**理由**：显式覆盖高级容器选项：使用 runc 和指定 pVisor 构建，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。
+**理由**：由指定的 pVisor 构建直接调用 runc，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。不向容器注入 pVisor。
 
 **违反示例**：高级 OCI 参数被接受但容器失败，或被错误记为其他 executor。
 
@@ -21,7 +21,6 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-033 --timeout 180 <<'CASE'
 > pvisor --executor container \
 >   --container-runtime runc \
 >   --rootfs "image=$CASE_CONTAINER_IMAGE" \
->   --container-pvisor-binary "$SUBJECT_BIN" \
 >   --container-platform linux/amd64 \
 >   --container-network none \
 >   --container-workdir /workspace \
