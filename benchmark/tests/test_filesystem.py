@@ -1,7 +1,6 @@
 """Fixture helpers and read-only auditing of historical filesystem evidence."""
 
 import csv
-import importlib.util
 import json
 import shlex
 import sys
@@ -13,14 +12,9 @@ from tests.fixtures import workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "filesystem"))
-SPEC = importlib.util.spec_from_file_location(
-    "filesystem_archive_audit", ROOT / "filesystem/audit.py"
-)
-AUDIT = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(AUDIT)
 from common import digest, save  # noqa: E402
-from filesystem.historical import (  # noqa: E402
+from history.filesystem import audit as AUDIT  # noqa: E402
+from history.filesystem.historical import (  # noqa: E402
     FIELDS,
     FIXTURE_SCOPE,
     ROWS,
@@ -30,8 +24,8 @@ from filesystem.historical import (  # noqa: E402
     command,
     summarize,
 )
+from history.filesystem.workload import execute, prepare_fixture, validate_fixture  # noqa: E402
 from update import publish, validate_batch  # noqa: E402
-from workload import execute, prepare_fixture, validate_fixture  # noqa: E402
 
 
 def frozen_filesystem_batch(batch, modes=("metadata", "read")):
@@ -115,6 +109,15 @@ def frozen_filesystem_batch(batch, modes=("metadata", "read")):
 
 
 class FilesystemContracts(unittest.TestCase):
+    def test_archived_command_keeps_the_original_subject_identity(self):
+        batch = Path("batch")
+        argv = command(batch, "metadata")
+        self.assertEqual(
+            argv[1:], [str(ROOT / "filesystem/workload.py"), "metadata", str(batch / "fixture")]
+        )
+        moved = str(ROOT / "history/filesystem/workload.py")
+        self.assertFalse(AUDIT._same_trial_command([argv[0], moved, *argv[2:]], argv))
+
     def test_interpreter_alias_requires_same_bin_directory_binary_and_arguments(self):
         with workspace() as (root, resources):
             binary = root / "interpreter"

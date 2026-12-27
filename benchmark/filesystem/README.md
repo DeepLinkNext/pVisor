@@ -64,9 +64,20 @@ git and C tools inside the workload remain real application subjects, not timers
 Requirements include Linux/KVM, user/mount/PID namespaces, musl, filesystem tools,
 Firecracker, QEMU and prepared firmware/rootfs inputs.
 
-Each operation randomizes all 19 cases across all nine modes. Select the returned
-clock using `PVISOR_BENCH_CASE` (default `S01`) and `PVISOR_BENCH_BACKEND`
-(default `vm`). Each environment has three correlated resident rounds.
+Each operation randomizes **all 19 cases across all nine modes**. A layer only
+selects which clock is returned to Criterion. `micro/filesystem` accepts M01–M12,
+`capacity/filesystem` R01–R04 and `e2e/filesystem` S01–S03. Each defaults to the
+first case in its range. The original `filesystem/user_workloads` accepts all
+19 and defaults to S01. `--case` overrides `PVISOR_BENCH_CASE`; a case outside
+the selected range fails before preparation. `PVISOR_BENCH_BACKEND` defaults
+to `vm`. Check the selected case and mode without setting up any subjects:
+
+```sh
+mise run benchmark -- capacity/filesystem --case R04 --list
+PVISOR_BENCH_BACKEND=docker mise run benchmark -- e2e/filesystem --case S02 --list
+```
+
+Each environment has three correlated resident rounds.
 Ready, setup, work, final sync, validation and exit remain separate. The selected
 work+sync interval is passed to Criterion; all observations remain in raw records.
 An invalid cell fails the complete operation, not a shortened matrix.
@@ -106,8 +117,10 @@ mise run test -- pvisor-benchmarks -- \
 
 Offline tests are not KVM, DAX, cgroup, Docker or mount acceptance.
 Experiment designs and recorded results remain in [WORKLOADS.md](WORKLOADS.md),
-[CURVES.md](CURVES.md) and the relevant engineering reports. They are not
-alternative measurement entry points.
+[CURVES.md](CURVES.md) and the relevant engineering reports. The
+[historical tools](../history/README.md#filesystem) are not measurement entries.
+Keep the shared V2 guest and scenario sources here: Rust preparation freezes
+both alongside the current launchers. The `wal_*` scripts serve CI and nightly.
 
 ### Interpreting historical cache experiments
 

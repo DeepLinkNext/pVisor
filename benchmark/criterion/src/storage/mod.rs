@@ -34,7 +34,7 @@ enum Experiment {
     Remote(remote::Remote),
 }
 impl Experiment {
-    fn prepare(e: &mut Evidence, config: &Config, entry: &str) -> Result<Self> {
+    fn prepare(e: &mut Evidence, config: &Config, entry: &str, unit: &str) -> Result<Self> {
         if entry == "image_format" {
             return Ok(Self::Format(format::Format::prepare(e, config)?));
         }
@@ -78,11 +78,7 @@ impl Experiment {
             })
             .context("required image absent")?
             .clone();
-        if !local
-            && ["empty", "one", "four", "one_increment", "four_increment"]
-                .iter()
-                .any(|suffix| config.metric.ends_with(&format!(".{suffix}")))
-        {
+        if !local && unit == "bytes" {
             return Ok(Self::Memory(image));
         }
         let payload = if local {
@@ -154,63 +150,35 @@ impl Experiment {
     }
 }
 
-/// Register only the explicitly selected storage entry.
-///
-/// Requires `PVISOR_BENCH_ENTRY=storage/<stem>` and a JSON configuration path in
-/// `PVISOR_STORAGE_CONFIG`. No entry means no preparation, services or measurements.
-/// A complete operation executes both randomized arms, but reports only the named
-/// real metric to Criterion. Other metrics stay in the immutable per-arm evidence.
-pub fn register(c: &mut Criterion) {
-    let Ok(entry) = std::env::var("PVISOR_BENCH_ENTRY") else {
-        return;
-    };
-    let Some(entry) = entry.strip_prefix("storage/") else {
-        return;
-    };
-    let entry = entry.trim_end_matches(".json");
-    let valid = [
-        "lazy_local_reads",
-        "lazy_storage",
-        "lazy_runtime",
-        "lazy_remote",
-        "image_format",
-        "image_storage",
-        "native_runtime",
-    ];
-    if !valid.contains(&entry) {
-        return;
-    }
-    let result = run(c, entry);
-    if let Err(error) = result {
-        panic!("storage experiment failed: {error:#}");
-    }
-}
-fn run(c: &mut Criterion, entry: &str) -> Result<()> {
+/// Execute both arms and report only the configured metric for this registration.
+pub fn register(
+    c: &mut Criterion,
+    path: &str,
+    benchmark_id: &str,
+    role: &str,
+    layer: Option<&str>,
+) -> Result<()> {
+    let entry = path
+        .strip_prefix("storage/")
+        .and_then(|s| s.strip_suffix(".json"))
+        .context("invalid storage registration")?;
     let config_path = std::env::var("PVISOR_STORAGE_CONFIG")
         .context("explicit PVISOR_STORAGE_CONFIG JSON path required")?;
     let mut config: Config = serde_json::from_slice(&std::fs::read(config_path)?)?;
     if let Some(output) = std::env::var_os("PVISOR_BENCH_OUTPUT") {
         config.output = std::path::PathBuf::from(output).join("storage-evidence");
     }
-    let unit = validate_metric(entry, &config)?;
+    let unit = validate_metric(entry, &config, layer)?;
     let mut e = Evidence::new(&config, entry)?;
     config.worker = e.root.join("storage-worker");
     e.manifest["metric"] = json!({"name":config.metric,"unit":unit,"scope":"sum of selected real arm observations divided by Criterion iteration count; paired arm not included in this metric"});
-    e.manifest["benchmark_id"] = json!(match entry {
-        "image_format" => "B-IMAGE-FORMAT-ENG",
-        "image_storage" => "B-IMAGE-STORAGE-ENG",
-        "native_runtime" => "B-NATIVE-DOCKER-ENG",
-        _ => "B-LAZY-STARTUP",
-    });
-    e.manifest["role"] = json!(if ["image_format", "image_storage", "native_runtime"]
-        .contains(&entry)
-    {
-        "engineering A/B"
-    } else {
-        "user-facing"
-    });
+    e.manifest["benchmark_id"] = json!(benchmark_id);
+    e.manifest["role"] = json!(role);
+    if let Some(layer) = layer {
+        e.manifest["layer"] = json!(layer);
+    }
     e.persist()?;
-    let mut experiment = match Experiment::prepare(&mut e, &config, entry) {
+    let mut experiment = match Experiment::prepare(&mut e, &config, entry, unit) {
         Ok(experiment) => experiment,
         Err(error) => {
             let result = Err(error);
@@ -308,7 +276,7 @@ fn ensure_integer(value: f64) -> Result<()> {
     );
     Ok(())
 }
-fn validate_metric(entry: &str, config: &Config) -> Result<&'static str> {
+fn validate_metric(entry: &str, config: &Config, layer: Option<&str>) -> Result<&'static str> {
     let components = config.metric.split('.').collect::<Vec<_>>();
     ensure!(
         components.len() >= 2,
@@ -372,6 +340,13 @@ fn validate_metric(entry: &str, config: &Config) -> Result<&'static str> {
         });
     }
     ensure!(
+        matches!(
+            entry,
+            "native_runtime" | "lazy_runtime" | "lazy_local_reads"
+        ),
+        "unknown storage entry {entry}"
+    );
+    ensure!(
         ["docker", "pvisor"].contains(&components[0]),
         "unknown runtime arm"
     );
@@ -400,6 +375,17 @@ fn validate_metric(entry: &str, config: &Config) -> Result<&'static str> {
         ensure!(
             key.ends_with("_ns"),
             "local reads does not perform memory rounds"
+        );
+    } else if let Some(layer) = layer {
+        let expected = if key.ends_with("_ns") {
+            "runtime"
+        } else {
+            "capacity"
+        };
+        ensure!(
+            layer == expected,
+            "metric {} belongs to {expected} rather than {layer}",
+            config.metric
         );
     }
     Ok(if key.ends_with("_ns") { "ns" } else { "bytes" })
@@ -491,6 +477,26 @@ pub fn worker_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_and_memory_cannot_be_substituted_for_each_other() {
+        for entry in ["native_runtime", "lazy_runtime"] {
+            for (metric, layer, unit, other) in [
+                ("docker.ready_ns", "runtime", "ns", "capacity"),
+                ("pvisor.exit_ns", "runtime", "ns", "capacity"),
+                ("docker.empty", "capacity", "bytes", "runtime"),
+                ("pvisor.four_increment", "capacity", "bytes", "runtime"),
+            ] {
+                let config: Config = serde_json::from_value(json!({
+                    "output":"unused", "worker":"unused", "metric":metric
+                }))
+                .unwrap();
+                assert_eq!(validate_metric(entry, &config, None).unwrap(), unit);
+                assert_eq!(validate_metric(entry, &config, Some(layer)).unwrap(), unit);
+                assert!(validate_metric(entry, &config, Some(other)).is_err());
+            }
+        }
+    }
+
     #[test]
     fn non_time_formatter_does_not_encode_bytes_as_nanoseconds() {
         let units = Units {

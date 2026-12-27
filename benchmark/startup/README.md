@@ -6,16 +6,31 @@ and the [benchmark entry guide](../README.md).
 
 ## Prepared-environment measurements
 
-The [Rust implementation](../criterion/src/startup/mod.rs) supports native,
-pVisor host/staged/VM, Docker, Firecracker, QEMU q35 and QEMU microvm:
+`startup/timing` is one experiment: start a prepared environment and observe
+the same command's first correct output and normal exit. Use `--list` to inspect
+the selected streams and inputs without creating output, loading images or
+requiring KVM:
 
 ```sh
-mise run benchmark -- startup/native_timing \
+mise run benchmark -- startup/timing --list
+mise run benchmark -- startup/timing --backend native,docker,pvisor-vm --list
+mise run benchmark -- startup/timing --backend native \
   --output benchmark/startup/.data/NEW-native
 ```
 
-`startup/timing.json` selects all eight conditions. Individual registered
-`*_timing.json` entries select one condition.
+Without a filter the [plan](../criterion/src/startup_plan.rs) selects `native`,
+`pvisor-host`, `pvisor-staged`, `pvisor-vm`, `docker`, `fc-system`, `qemu`
+and `qemu-microvm` in that order. Repeat `--backend` or use a comma-separated
+list. Selection preserves plan order. Unknown or duplicate names fail before
+preparation. Only the selected backends need inputs. This is **not** the
+[three-path CLI comparison](../suite/paths.md): `pvisor-vm` uses `spawn` with
+a prepared rootfs, not `pvisor run` on an OCI image.
+
+Old single-backend identifiers such as `startup/native_timing` and
+`startup/pvisor_vm_timing.json` remain CLI aliases, not descriptor files.
+`startup/timing "pvisor vm"` and `startup/timing --row "pvisor vm"` also
+select `pvisor-vm`. Do not combine a legacy entry with another selector.
+Historical publication bindings refer to the original batch names only.
 
 | Variable | Input |
 | --- | --- |
@@ -30,7 +45,9 @@ need KVM/FUSE, matching firmware, prepared userspace and the required permission
 A live Host listener must match the selected executable digest.
 
 An untimed preflight and three correctness warmups precede Criterion's adaptive
-calibration. Each operation is a fresh execution. Ready stops at the complete,
+calibration. Each stream uses flat sampling with 60 statistical samples, a
+one-second Criterion warmup and a five-second target measurement budget.
+Each operation is a fresh execution. Ready stops at the complete,
 exact `REFERENCE_READY` line; Completion requires normal zero exit.
 Both clocks start immediately before spawn, and raw records retain both.
 Criterion's streams perform separate fresh operations, not reuse cached values.
@@ -42,6 +59,23 @@ isolation/Run Bundle where applicable. Pipes are drained concurrently with
 bounded output and deadlines. Failure retains evidence and cleans owned process
 groups. Disposable disks are removed only after successful validation; Docker
 cleanup requires exact cohort ownership labels.
+
+### Reading a batch
+
+After all selected streams pass, `report.md` lists Criterion median estimates
+in ms per invocation. `summary.json` stores the same estimates in ns, with
+the backend, clock, Criterion ID and path to the batch's copy of `benchmark.json`,
+`sample.json` and `estimates.json`. A missing, stale or mismatched stream fails
+the batch. See `status.json`, `manifest.json` and the trial directories for
+validation and provenance. Callback records include calibration and are not
+the statistical sample set.
+
+The [runner](../criterion/src/startup/mod.rs) keeps `startup/<backend>/ready`
+and `startup/<backend>/exit` as separate Criterion IDs. For baseline comparisons
+pass the same `--criterion-output` directory to both runs and a different
+`--output` for each. Do not run two writers concurrently in that directory.
+The streams run sequentially, not in paired blocks: these estimates do not
+establish a cross-backend speedup or reproduce the published Python cohort.
 
 ## Image and same-stage comparisons {#stage-lazy}
 
@@ -85,6 +119,9 @@ mise run test -- pvisor-benchmarks -- \
 
 Fixtures do not establish real KVM, FUSE, Docker, stock-kernel or lab capability.
 The [TurboOCI protocol](TURBO_OCI.md) does not qualify unprepared entries.
+The [retained Ready/Exit and image readers](../history/README.md#startup)
+validate historical evidence, not current Criterion samples. The live firmware
+diagnostics and OverlayBD lab tools stay in this directory.
 
 The [historical KVM experiments](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark/startup/STARTUP_EXPERIMENTS.md)
 based on `705ba52d` found no end-to-end startup gain from removing an

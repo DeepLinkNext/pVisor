@@ -34,7 +34,7 @@ UV_PYTHON_DOWNLOADS = "never"
 TMPDIR = "{{ get_env(name='TMPDIR', default=get_env(name='TEMP', default='/tmp')) | canonicalize }}"
 
 [tasks.benchmark]
-description = "Rust Criterion 实验；使用预先准备的制品，--list 查看注册入口"
+description = "按 micro / runtime / e2e / capacity --list 找负载；suite 查看三条容器路径"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -42,11 +42,11 @@ cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/crite
 '''
 
 [tasks.microbench]
-description = "KVM 三后端分类对照：all（默认）/ list / core / io / 子系统 / 负载名，可加 --quick"
+description = "benchmark -- vm-micro 的兼容入口（Linux FW / RNGK / Firecracker）"
 file = "scripts/tasks/microbench.sh"
 
 [tasks.benchmark-compare]
-description = "Criterion estimates 的进程回归门禁；不重新采样或计算统计"
+description = "按 --entry 选择进程或 VM 门禁，只读 Criterion 估计值"
 hide = true
 run = '''
 #!/usr/bin/env bash
@@ -899,9 +899,12 @@ run = '''
 set -euo pipefail
 mise run test -- pvisor-benchmarks -- --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml"
 export PYTHONPATH="$MISE_PROJECT_ROOT/benchmark/support${PYTHONPATH:+:$PYTHONPATH}"
-for suite in support tests filesystem memory network; do
-  uv run --locked --only-group dev python -m unittest discover -s "benchmark/$suite" "$@"
+status=0
+for suite in support tests network history/filesystem history/memory; do
+  echo "Testing benchmark/$suite"
+  uv run --locked --only-group dev python -m unittest discover -s "benchmark/$suite" "$@" || status=1
 done
+exit "$status"
 '''
 
 [tasks.test-rust]

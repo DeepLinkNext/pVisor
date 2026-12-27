@@ -6,7 +6,7 @@ not import or execute these Python modules. Publication requirements remain in
 
 Retained callers are separate from that measurement chain:
 
-- `startup/audit.py` reads `reference_inputs.py` and `firecracker_kernels.py`
+- [history/startup/audit.py](../history/startup/audit.py) reads `reference_inputs.py` and `firecracker_kernels.py`
   to verify saved input and kernel identities.
 - `lazy_startup.py` and `lazy_image_v2.py` supply independent image/protocol
   fixtures and their correctness tests.

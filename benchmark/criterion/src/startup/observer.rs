@@ -18,11 +18,11 @@ use std::{
 };
 
 #[derive(Debug, Serialize)]
-pub(super) struct Observation {
+pub(crate) struct Observation {
     pub ready_ns: u64,
     pub exit_ns: u64,
     pub exit_code: i32,
-    pub events: Vec<Event>,
+    pub(super) events: Vec<Event>,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,7 +134,7 @@ pub(crate) fn guest_command_start(cmd: Command, dir: &Path) -> Result<Duration> 
     Ok(Duration::from_nanos(sample.ready_ns))
 }
 
-fn observe(
+pub(crate) fn observe(
     mut command: Command,
     directory: &Path,
     marker: &[u8],

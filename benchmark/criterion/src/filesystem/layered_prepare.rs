@@ -565,11 +565,7 @@ pub fn prepare(output: &Path) -> Result<()> {
         Path::new(string(&config, "docker_setup")?),
         &harness,
     )?;
-    let cases: Vec<_> = (1..=12)
-        .map(|i| format!("M{i:02}"))
-        .chain((1..=4).map(|i| format!("R{i:02}")))
-        .chain((1..=3).map(|i| format!("S{i:02}")))
-        .collect();
+    let cases = super::cases(None);
     let mut tools = serde_json::Map::new();
     for name in [
         "usr/bin/cc",
@@ -594,7 +590,7 @@ pub fn prepare(output: &Path) -> Result<()> {
     }
     let protocol = json!({"schema":2,"benchmark_id":"B-FS-TOOLS","role":"user-facing","rounds":3,"ram_mib":512,
         "samples":"Criterion fresh randomized cohorts, not old N3 statistics","cases":cases,"trial_timeout_seconds":90,
-        "backends":(super::layered::MODES.map(|id|json!({"id":id}))),
+        "backends":(super::MODES.map(|id|json!({"id":id}))),
         "toolroot":toolroot,"fixture":fixture,"prepared_tools":tools,"reference_configuration":refs,
         "fixture_manifest_sha256":sha(&output.join("fixture-manifest.json"))?,"artifacts":artifact_hashes,
         "quiet_gate":false,"interference_gate":false,"skip_remaining_on_case_failure":true,
@@ -624,10 +620,41 @@ mod tests {
             fs::read(root.join("sentinel.bin")).unwrap(),
             fs::read(root.join("read.bin")).unwrap()[..64]
         );
-        assert_eq!(
-            fs::read_to_string(root.join("build/unit099.c")).unwrap(),
-            "int unit099(void) { return 99; }\n"
-        );
+        for i in 0..100 {
+            assert_eq!(
+                fs::read_to_string(root.join(format!("build/unit{i:03}.c"))).unwrap(),
+                format!("int unit{i:03}(void) {{ return {i}; }}\n")
+            );
+        }
+        let main = fs::read_to_string(root.join("build/main.c")).unwrap();
+        assert_eq!(main.matches("sum += unit").count(), 100);
+        assert!(main.contains("printf(\"%d\\n\", sum);"));
+        for i in [0, 31, 32, 1023] {
+            let path = root.join(format!("repo/d{:02}/f{:03}.txt", i / 32, i % 32));
+            let header = format!("file {i:04} V2_NEEDLE\n");
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                format!("{header:x<4096}")
+            );
+        }
+        let mut archive = tar::Archive::new(File::open(root.join("package.tar")).unwrap());
+        for (i, entry) in archive.entries().unwrap().enumerate() {
+            use std::io::Read;
+            let mut entry = entry.unwrap();
+            let header = entry.header();
+            assert!(header.entry_type().is_file());
+            assert_eq!(header.uid().unwrap(), 0);
+            assert_eq!(header.gid().unwrap(), 0);
+            assert_eq!(header.mtime().unwrap(), 0);
+            assert_eq!(
+                entry.path().unwrap(),
+                Path::new(&format!("d{:02}/f{:03}.dat", i / 32, i % 32))
+            );
+            let mut content = String::new();
+            entry.read_to_string(&mut content).unwrap();
+            let prefix = format!("package {i:04}\n");
+            assert_eq!(content, format!("{prefix:p<4096}"));
+        }
         let listing =
             checked(Command::new("tar").arg("-tf").arg(root.join("package.tar"))).unwrap();
         assert_eq!(listing.lines().count(), 1024);

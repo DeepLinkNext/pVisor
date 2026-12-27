@@ -1,7 +1,6 @@
 """Retained subject/helpers and publication from synthetic frozen Ready evidence."""
 
 import csv
-import importlib.util
 import io
 import json
 import sys
@@ -13,13 +12,10 @@ from test_ready import frozen_ready_batch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "startup"))
-SPEC = importlib.util.spec_from_file_location("startup_archive_identity", ROOT / "common.py")
-COMMON = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(COMMON)
-from hooks import validate_output  # noqa: E402
+import common as COMMON  # noqa: E402
+from history.startup.hooks import validate_output  # noqa: E402
+from history.startup.publish import compact_configuration, publish_startup  # noqa: E402
 from public_assets import csv_path as public_csv_path  # noqa: E402 - import after module-loading setup
-from publish import compact_configuration, publish_startup  # noqa: E402
 
 OUTPUT = 'REFERENCE_READY\nREFERENCE_RESULT {"mode":"ready","correctness":"passed"}\n'
 
@@ -101,7 +97,7 @@ class StartupContracts(unittest.TestCase):
                 self.assertFalse((root / "docs").exists())
 
     def test_subjects_require_explicit_prepared_paths_without_shell_splitting(self):
-        from subjects import subject
+        from history.startup.subjects import subject
 
         with self.assertRaisesRegex(ValueError, "unresolved subject path"):
             subject("pvisor-vm", {})
@@ -118,7 +114,7 @@ class StartupContracts(unittest.TestCase):
         self.assertIn("/prepared path/batch/current/stage", argv)
 
     def test_eight_subjects_exclude_python_taskset_and_timeout_wrappers(self):
-        from subjects import SUBJECTS
+        from history.startup.subjects import SUBJECTS
 
         subjects = SUBJECTS
         self.assertEqual(

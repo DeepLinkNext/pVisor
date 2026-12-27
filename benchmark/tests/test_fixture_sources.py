@@ -1,6 +1,6 @@
 """Fixture source isolation and explicit provenance for independent CLI probes."""
 
-import importlib.util
+import ast
 import json
 import shutil
 import subprocess
@@ -8,7 +8,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,24 +40,17 @@ print(json.dumps(lazy_startup.workload('ubuntu-shell')[1].decode()))
             )
             self.assertEqual(json.loads(result.stdout), "LAZY_READY ubuntu 26.04\n")
 
-    def test_anchor_is_required_only_when_preparing_a_new_cli_cohort(self):
-        for name in ("curves_cli", "guest_writeback_cli"):
-            with self.subTest(name=name):
-                spec = importlib.util.spec_from_file_location(
-                    "retirement_" + name, ROOT / "filesystem" / (name + ".py")
-                )
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                with (
-                    patch.object(sys, "argv", [name, "--prepare", "/unused", "--setup", "/unused"]),
-                    self.assertRaisesRegex(ValueError, "explicit --template"),
-                ):
-                    module.main()
-                with (
-                    patch.object(sys, "argv", [name, "--config", "/unused", "--check"]),
-                    patch.object(module, "load", return_value={}),
-                    patch.object(module, "verify", return_value={}) as verify,
-                    patch("builtins.print"),
-                ):
-                    module.main()
-                    verify.assert_called_once()
+    def test_history_does_not_own_subjects_or_process_launchers(self):
+        history = ROOT / "history"
+        for source in history.rglob("*"):
+            if not source.is_file() or source.name.startswith("test_"):
+                continue
+            with self.subTest(source=source):
+                self.assertNotIn(source.suffix, {".rs", ".c", ".sh"})
+                if source.suffix != ".py":
+                    continue
+                for node in ast.walk(ast.parse(source.read_text())):
+                    if isinstance(node, ast.Import):
+                        self.assertNotIn("subprocess", [alias.name for alias in node.names])
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertNotEqual(node.module, "subprocess")

@@ -20,7 +20,7 @@ use std::{
 };
 
 mod handoff;
-mod micro;
+pub(crate) mod micro;
 pub(crate) mod publication;
 
 struct Subjects {
@@ -73,7 +73,7 @@ fn rootfs(root: &Path, guest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn duration(stdout: &str, metric: &str) -> Result<Duration> {
+pub(crate) fn duration(stdout: &str, metric: &str) -> Result<Duration> {
     let mut lines = stdout.lines().filter(|s| s.starts_with("VM_GUEST_OK"));
     let line = lines.next().context("missing guest completion record")?;
     let ns: u64 = line
@@ -336,6 +336,8 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
     )?;
     fs::write(batch.join("vm_guest.rs"), include_str!("vm_guest.rs"))?;
     fs::write(batch.join("vm_matrix.rs"), include_str!("vm_matrix.rs"))?;
+    fs::write(batch.join("registry.rs"), include_str!("registry.rs"))?;
+    fs::write(batch.join("registry.csv"), crate::registry::CSV)?;
     subjects.prepare_template(&batch)?;
 
     let mut group = c.benchmark_group(if startup {
@@ -385,7 +387,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
     Ok(())
 }
 
-fn backing_fs(batch: &Path) -> Result<String> {
+pub(crate) fn backing_fs(batch: &Path) -> Result<String> {
     let filesystem = checked(Command::new("stat").args(["-f", "-c", "%T"]).arg(batch))?;
     let filesystem = filesystem.trim();
     ensure!(

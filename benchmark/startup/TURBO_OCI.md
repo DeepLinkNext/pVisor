@@ -8,10 +8,9 @@ TurboOCI 复现、pVisor 性能结论或用户 benchmark 成绩页。
 归属 [B-LAZY-STARTUP](../../benchmark/REGISTRY.md#b-lazy-startup)，遵守
 [benchmark 规则](../../benchmark/REGISTRY.md)和
 [新入口的证据与发布规则](../README.md)。
-[registry.csv](../registry.csv) 已登记 `startup/lazy_startup.json`，但
-[该模板](lazy_startup.json)目前仍为未准备的占位表。四组设计已登记于
-B-LAZY-STARTUP；正式测量前，仍须接通、预检实际的单条件命令；不能将
-占位表或历史 campaign 当作可执行的新对照。
+[registry.csv](../registry.csv) 中的 `startup/lazy_startup.json` 只保留未准备的实验标识。
+四组设计已登记于 B-LAZY-STARTUP；正式测量前，仍须接通、预检实际的单条件命令；
+不能将历史 campaign 当作可执行的新对照。
 
 ## 要回答的问题
 

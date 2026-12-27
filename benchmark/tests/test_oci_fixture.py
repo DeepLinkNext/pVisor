@@ -89,7 +89,11 @@ class OciOracleContracts(unittest.TestCase):
                 implementation = (directory / locator["implementation"]).resolve()
                 self.assertTrue(implementation.is_file())
                 self.assertEqual(implementation.suffix, ".rs")
-                self.assertIn("pub fn register(c: &mut Criterion)", implementation.read_text())
+                self.assertRegex(
+                    implementation.read_text(),
+                    r"pub fn register\(\s*c: &mut Criterion,\s*path: &str,\s*"
+                    r"benchmark_id: &str,\s*role: &str,\s*layer: Option<&str>,?\s*\) -> Result<\(\)>",
+                )
 
     def test_registry_counts_get_bodies_but_not_head_and_retains_404_bodies(self):
         with workspace() as (root, _):

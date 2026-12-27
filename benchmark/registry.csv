@@ -1,70 +1,64 @@
-benchmark_id,role,entry,status,implementation
-B-ALLOCATOR-RECLAIM-ENG,engineering A/B,memory/allocator_reclaim.json,criterion-rust,criterion/src/memory/mod.rs
-B-LAZY-STARTUP,user-facing,storage/lazy_local_reads.json,criterion-rust,criterion/src/storage/mod.rs
-B-LAZY-STARTUP,user-facing,storage/lazy_storage.json,criterion-rust,criterion/src/storage/mod.rs
-B-LAZY-STARTUP,user-facing,storage/lazy_runtime.json,criterion-rust,criterion/src/storage/mod.rs
-B-LAZY-STARTUP,user-facing,storage/lazy_remote.json,criterion-rust,criterion/src/storage/mod.rs
-B-OPENSANDBOX-ENG,engineering A/B,startup/opensandbox.json,requires-single-condition-command,
-B-SANDBOX-ENGINE-ENG,engineering A/B,startup/sandbox_engine.json,requires-single-condition-command,
-B-DAEMON-WARM-POOL,user-facing,startup/daemon_warm_pool.json,criterion-rust,criterion/src/startup/warm_pool.rs
-B-OPENSANDBOX-BURST-DIAG,diagnostic,startup/opensandbox_burst.json,requires-single-condition-command,
-B-OPENSANDBOX-MEMORY-ENG,engineering A/B,memory/opensandbox_memory.json,requires-single-condition-command,
-B-LAZY-STARTUP,user-facing,startup/lazy_startup.json,requires-single-condition-command,
-B-LAZY-STARTUP,user-facing,startup/image_compare.json,criterion-rust,criterion/src/startup/images/mod.rs
-B-LAZY-STARTUP,user-facing,startup/image_lazy_compare.json,criterion-rust,criterion/src/startup/images/mod.rs
-B-LAZY-STARTUP,user-facing,startup/stage_lazy_compare.json,criterion-rust,criterion/src/startup/images/mod.rs
-B-STARTUP-ENG,engineering A/B,startup/guest_init.json,requires-single-condition-command,
-B-KERNEL-ENG,engineering A/B,startup/kernel.json,requires-single-condition-command,
-B-STARTUP-DIAG,diagnostic,startup/diagnostic.json,requires-single-condition-command,
-B-FS-TOOLS,user-facing,filesystem/tools.md,criterion-rust,criterion/src/filesystem/native.rs
-B-FS-TOOLS,user-facing,filesystem/user_workloads.json,criterion-rust,criterion/src/filesystem/mod.rs
-B-FS-ENG,engineering A/B,filesystem/ab.json,requires-single-condition-command,
-B-FS-ENG,engineering A/B,filesystem/dax_ab.json,criterion-rust,criterion/src/filesystem/mod.rs
-B-FS-DIAG,diagnostic,filesystem/diagnostic.json,requires-single-condition-command,
-B-LAZY-ENG,engineering A/B,filesystem/lazy_image.json,requires-single-condition-command,
-B-APPLY,user-facing,workflow/apply.json,requires-single-condition-command,
-B-APPLY-ENG,engineering A/B,workflow/apply_ab.json,requires-single-condition-command,
-B-APPLY-DIAG,diagnostic,workflow/apply_diagnostic.json,requires-single-condition-command,
-B-SUPERVISION,user-facing,workflow/review.json,requires-single-condition-command,
-B-WORKFLOW,user-facing,workflow/workflow.json,requires-single-condition-command,
-B-NETWORK,user-facing,network/network.json,requires-single-condition-command,
-B-NETWORK-PROFILE-ENG,engineering A/B,network/profile_ab.json,criterion-rust,criterion/src/network/mod.rs
-B-PEER-NET-ENG,engineering A/B,network/peer.json,requires-single-condition-command,
-B-FOUR-PEER-ENG,engineering A/B,network/four_peer.json,requires-single-condition-command,
-B-PEER-CHAOS-ENG,diagnostic,network/peer_chaos.json,requires-single-condition-command,
-B-DENSITY,user-facing,density/density.json,requires-single-condition-command,
-B-ISOLATION,user-facing,isolation/isolation.json,requires-single-condition-command,
-B-AGENT-TASK,user-facing,agent/agent.json,requires-single-condition-command,
-B-REPLAY,user-facing,replay/replay.md,criterion-rust,criterion/src/replay/mod.rs
-B-VM-MEMORY,user-facing,memory/memory.json,requires-single-condition-command,
-B-MEMORY-SCALE,engineering A/B,memory/scale.json,requires-single-condition-command,
-B-MEMORY-SCALE,engineering A/B,memory/scanner_compare.json,criterion-rust,criterion/src/memory/mod.rs
-B-MEMORY-SCALE,engineering A/B,memory/pool_compare.json,criterion-rust,criterion/src/memory/mod.rs
-B-MEMORY-SCALE,engineering A/B,memory/library_compare.json,criterion-rust,criterion/src/memory/mod.rs
-B-MEMORY-DIAG,diagnostic,memory/diagnostic.json,requires-single-condition-command,
-B-COLD-RUNTIME-ENG,engineering A/B,memory/cold_runtime.json,requires-single-condition-command,
-B-VCPU-IDLE-ENG,engineering A/B,memory/vcpu_idle.json,requires-single-condition-command,
-B-COLD-STORAGE-DIAG,diagnostic,memory/cold_storage.json,requires-single-condition-command,
-B-MACOS,user-facing,agent/macos.json,requires-single-condition-command,
-B-MACOS-ENG,engineering A/B,agent/macos_ab.json,requires-single-condition-command,
-B-STARTUP,user-facing,startup/pvisor_vm_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-PROCESS,engineering A/B,process/smoke.md,criterion-rust,criterion/src/process.rs
-B-PROCESS,engineering A/B,process/nightly.md,criterion-rust,criterion/src/process.rs
-B-STARTUP,user-facing,startup/native_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/pvisor_host_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/pvisor_staged_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/docker_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/fc_system_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/qemu_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/qemu_microvm_timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP,user-facing,startup/timing.json,criterion-rust,criterion/src/startup/mod.rs
-B-STARTUP-REVISION-ENG,engineering A/B,startup/revision.json,requires-single-condition-command,
-B-SWE-RESIDENT-ENG,engineering A/B,agent/swe_resident.json,requires-single-condition-command,
-B-IMAGE-STORAGE-ENG,engineering A/B,storage/image_storage.json,criterion-rust,criterion/src/storage/mod.rs
-B-IMAGE-FORMAT-ENG,engineering A/B,storage/image_format.json,criterion-rust,criterion/src/storage/mod.rs
-B-NATIVE-DOCKER-ENG,engineering A/B,storage/native_runtime.json,criterion-rust,criterion/src/storage/mod.rs
-B-VM-GUEST-ENG,engineering A/B,vm/guest.md,criterion-rust,criterion/src/vm_guest.rs
-B-VM-GUEST-ENG,engineering A/B,vm/tree-granularity.md,criterion-rust,criterion/src/tree_granularity.rs
-B-VM-STARTUP-ENG,engineering A/B,vm/startup.md,criterion-rust,criterion/src/vm_guest.rs
-B-GUEST-KERNEL,user-facing,vm/guest-kernels.md,criterion-rust,criterion/src/vm_guest/publication.rs
-B-FS-ENG,engineering A/B,vm/shared-paths.md,criterion-rust,criterion/src/shared_paths.rs
+benchmark_id,role,entry,status,implementation,workloads,gate,question
+B-PATHS,diagnostic,suite/paths.md,criterion-rust,criterion/src/suite/mod.rs,micro/paths|runtime/paths|e2e/paths,,How do Docker and both pVisor kernels compare on the same image?
+B-VM-MICRO,diagnostic,suite/vm-micro.md,criterion-rust,criterion/src/vm_guest/micro.rs,micro/vm|runtime/vm,,What remains without the container CLI using Firecracker as reference?
+B-PROCESS,engineering A/B,process/smoke.md,criterion-rust,criterion/src/process.rs,runtime/process,process,Did minimal Session or Bundle reads regress?
+B-PROCESS,engineering A/B,process/nightly.md,criterion-rust,criterion/src/process.rs,runtime/process-nightly,process-nightly,Do process costs regress after extended warmup?
+B-VM-GUEST-ENG,engineering A/B,vm/guest.md,criterion-rust,criterion/src/vm_guest.rs,micro/guest,vm-guest,Did guest operations regress at either CPU tier with Stage I/O?
+B-VM-STARTUP-ENG,engineering A/B,vm/startup.md,criterion-rust,criterion/src/vm_guest.rs,runtime/command-start,vm-startup,Did direct or warm-pool command entry regress?
+B-GUEST-KERNEL,user-facing,vm/guest-kernels.md,criterion-rust,criterion/src/vm_guest/publication.rs,micro/guest-kernels,,How do kernels compare over direct boot and 17 fixed guest operations?
+B-VM-GUEST-ENG,engineering A/B,vm/tree-granularity.md,criterion-rust,criterion/src/tree_granularity.rs,micro/tree-writes,,How does write granularity affect tree publication?
+B-FS-ENG,engineering A/B,vm/shared-paths.md,criterion-rust,criterion/src/shared_paths.rs,runtime/shared-paths,,What does workspace search and verified tree publication cost?
+B-FS-TOOLS,user-facing,filesystem/tools.md,criterion-rust,criterion/src/filesystem/native.rs,runtime/files,,How long do native metadata and read commands take?
+B-FS-TOOLS,user-facing,filesystem/user_workloads.json,criterion-rust,criterion/src/filesystem/mod.rs,micro/filesystem|capacity/filesystem|e2e/filesystem,,How do file operations and complete workflows scale across nine runtimes?
+B-FS-ENG,engineering A/B,filesystem/dax_ab.json,criterion-rust,criterion/src/filesystem/mod.rs,micro/dax,,How does DAX affect immutable share reads?
+B-ALLOCATOR-RECLAIM-ENG,engineering A/B,memory/allocator_reclaim.json,criterion-rust,criterion/src/memory/mod.rs,capacity/reclaim,,Does heap trimming reduce VMM footprint on Apple Silicon?
+B-MEMORY-SCALE,engineering A/B,memory/scanner_compare.json,criterion-rust,criterion/src/memory/mod.rs,capacity/scanner,,What memory does each scanning policy reclaim?
+B-MEMORY-SCALE,engineering A/B,memory/pool_compare.json,criterion-rust,criterion/src/memory/mod.rs,capacity/pool,,How much memory stays shared after private writes?
+B-MEMORY-SCALE,engineering A/B,memory/library_compare.json,criterion-rust,criterion/src/memory/mod.rs,capacity/library,,How much library memory is shared across VMs?
+B-NETWORK-PROFILE-ENG,engineering A/B,network/profile_ab.json,criterion-rust,criterion/src/network/mod.rs,runtime/network-profile,,Does the network build profile change RPC latency and throughput?
+B-REPLAY,user-facing,replay/replay.md,criterion-rust,criterion/src/replay/mod.rs,runtime/replay,,Can a trace be prepared faithfully without running tools?
+B-STARTUP,user-facing,startup/timing.json,criterion-rust,criterion/src/startup/mod.rs,runtime/startup,,How long until first output and normal exit with prepared inputs?
+B-DAEMON-WARM-POOL,user-facing,startup/daemon_warm_pool.json,criterion-rust,criterion/src/startup/warm_pool.rs,runtime/warm-pool,,How much API wait does a confirmed warm hit save?
+B-LAZY-STARTUP,user-facing,startup/image_compare.json,criterion-rust,criterion/src/startup/images/mod.rs,runtime/prepared-image,,What is the startup cost of a prepared image?
+B-LAZY-STARTUP,user-facing,startup/image_lazy_compare.json,criterion-rust,criterion/src/startup/images/mod.rs,runtime/lazy-image,,How do cold and warm image clients differ?
+B-LAZY-STARTUP,user-facing,startup/stage_lazy_compare.json,criterion-rust,criterion/src/startup/images/mod.rs,runtime/staged-image,,How much does changing the read-only image source cost?
+B-IMAGE-STORAGE-ENG,engineering A/B,storage/image_storage.json,criterion-rust,criterion/src/storage/mod.rs,capacity/image-store,,How many disk blocks and inodes does each local store use?
+B-IMAGE-FORMAT-ENG,engineering A/B,storage/image_format.json,criterion-rust,criterion/src/storage/mod.rs,micro/image-format,,How does image format affect lookup and scan times?
+B-NATIVE-DOCKER-ENG,engineering A/B,storage/native_runtime.json,criterion-rust,criterion/src/storage/mod.rs,runtime/native-container|capacity/native-container,,How do Docker and V2 compare on prepared startup or deployment memory?
+B-LAZY-STARTUP,user-facing,storage/lazy_local_reads.json,criterion-rust,criterion/src/storage/mod.rs,runtime/local-reads,,How costly are local Python startup and repeated scans?
+B-LAZY-STARTUP,user-facing,storage/lazy_storage.json,criterion-rust,criterion/src/storage/mod.rs,capacity/lazy-store,,How much disk space do individual or combined image sets use?
+B-LAZY-STARTUP,user-facing,storage/lazy_runtime.json,criterion-rust,criterion/src/storage/mod.rs,runtime/lazy-container|capacity/lazy-container,,What is the prepared image startup or memory cost?
+B-LAZY-STARTUP,user-facing,storage/lazy_remote.json,criterion-rust,criterion/src/storage/mod.rs,runtime/remote-image,,How long does remote supply take and how much is transferred?
+B-OPENSANDBOX-ENG,engineering A/B,startup/opensandbox.json,requires-single-condition-command,,runtime/opensandbox,,How long does sandbox creation take through the SDK?
+B-SANDBOX-ENGINE-ENG,engineering A/B,startup/sandbox_engine.json,requires-single-condition-command,,runtime/sandbox-engine,,How much latency does the guest execution engine add?
+B-OPENSANDBOX-BURST-DIAG,diagnostic,startup/opensandbox_burst.json,requires-single-condition-command,,capacity/opensandbox-burst,,Can ten concurrent creates fit a low memory budget?
+B-OPENSANDBOX-MEMORY-ENG,engineering A/B,memory/opensandbox_memory.json,requires-single-condition-command,,capacity/opensandbox,,What does the complete local service cost in memory?
+B-LAZY-STARTUP,user-facing,startup/lazy_startup.json,requires-single-condition-command,,runtime/turbo-oci,,What are the four image supply paths' cold and warm costs?
+B-STARTUP-ENG,engineering A/B,startup/guest_init.json,requires-single-condition-command,,runtime/guest-init,,Does guest initialization change the wait for first output?
+B-KERNEL-ENG,engineering A/B,startup/kernel.json,requires-single-condition-command,,runtime/firmware,,Does trimming the guest firmware reduce startup time?
+B-STARTUP-DIAG,diagnostic,startup/diagnostic.json,requires-single-condition-command,,micro/boot-phases,,Where does firmware boot time go?
+B-FS-ENG,engineering A/B,filesystem/ab.json,requires-single-condition-command,,runtime/filesystem-ab,,Did a filesystem change improve tool latency?
+B-FS-DIAG,diagnostic,filesystem/diagnostic.json,requires-single-condition-command,,micro/filesystem-requests,,Which filesystem requests dominate costs?
+B-LAZY-ENG,engineering A/B,filesystem/lazy_image.json,requires-single-condition-command,,micro/image-requests,,How many small-file requests does prefetching avoid?
+B-APPLY,user-facing,workflow/apply.json,requires-single-condition-command,,runtime/apply,,How does applying reviewed changes scale with file count?
+B-APPLY-ENG,engineering A/B,workflow/apply_ab.json,requires-single-condition-command,,runtime/apply-index,,Does the directory index reduce apply time?
+B-APPLY-DIAG,diagnostic,workflow/apply_diagnostic.json,requires-single-condition-command,,micro/apply-plan,,Which apply planner operations dominate costs?
+B-SUPERVISION,user-facing,workflow/review.json,requires-single-condition-command,,runtime/review,,What does machine-side review cost?
+B-WORKFLOW,user-facing,workflow/workflow.json,requires-single-condition-command,,e2e/selective-apply,,What does a complete edit and selective merge workflow cost?
+B-NETWORK,user-facing,network/network.json,requires-single-condition-command,,runtime/network,,What overhead does proxied or VM networking add?
+B-PEER-NET-ENG,engineering A/B,network/peer.json,requires-single-condition-command,,micro/peer-forwarding,,What is the cost of peer frame forwarding?
+B-FOUR-PEER-ENG,engineering A/B,network/four_peer.json,requires-single-condition-command,,runtime/four-peers,,How well do four live peers communicate?
+B-PEER-CHAOS-ENG,diagnostic,network/peer_chaos.json,requires-single-condition-command,,runtime/peer-recovery,,Do healthy peers survive another peer restarting?
+B-DENSITY,user-facing,density/density.json,requires-single-condition-command,,capacity/density,,How many environments can run concurrently?
+B-ISOLATION,user-facing,isolation/isolation.json,requires-single-condition-command,,runtime/isolation,,Which filesystem and network controls are enforced?
+B-AGENT-TASK,user-facing,agent/agent.json,requires-single-condition-command,,e2e/agent-repair,,Can agent CLIs complete a controlled repair and test loop?
+B-VM-MEMORY,user-facing,memory/memory.json,requires-single-condition-command,,capacity/idle-resume,,What is the idle saving and resume cost per VM?
+B-MEMORY-SCALE,engineering A/B,memory/scale.json,requires-single-condition-command,,capacity/scale,,How does VM memory sharing scale across instances?
+B-MEMORY-DIAG,diagnostic,memory/diagnostic.json,requires-single-condition-command,,micro/page-sharing,,Which memory pages are actually shared?
+B-COLD-RUNTIME-ENG,engineering A/B,memory/cold_runtime.json,requires-single-condition-command,,capacity/cold-runtime,,How much memory does cold compression reclaim?
+B-VCPU-IDLE-ENG,engineering A/B,memory/vcpu_idle.json,requires-single-condition-command,,capacity/idle-cpu,,How much host CPU does an idle vCPU consume?
+B-COLD-STORAGE-DIAG,diagnostic,memory/cold_storage.json,requires-single-condition-command,,micro/cold-codec,,What does page encoding and restoration cost?
+B-MACOS,user-facing,agent/macos.json,requires-single-condition-command,,runtime/macos-tools,,What is the cost of tool commands on macOS?
+B-MACOS-ENG,engineering A/B,agent/macos_ab.json,requires-single-condition-command,,runtime/macos-migration,,Did macOS CLI migration change tool latency?
+B-STARTUP-REVISION-ENG,engineering A/B,startup/revision.json,requires-single-condition-command,,runtime/revision,,Did a revision change the wait for first output or exit?
+B-SWE-RESIDENT-ENG,engineering A/B,agent/swe_resident.json,requires-single-condition-command,,capacity/swe-resident,,What resources stay resident while SWE tasks wait for a model?

@@ -1,6 +1,6 @@
 //! Nine-runtime layered workloads. Each operation is one randomized cohort of
 //! fresh environments; three resident rounds remain correlated observations.
-use super::support::*;
+use super::{MODES, support::*};
 use anyhow::{Context, Result, bail, ensure};
 use criterion::{Criterion, SamplingMode};
 use serde_json::{Value, json};
@@ -12,17 +12,6 @@ use std::{
     time::Duration,
 };
 
-pub(super) const MODES: [&str; 9] = [
-    "native",
-    "host",
-    "staged",
-    "vm",
-    "vm-writeback",
-    "docker",
-    "fc-system",
-    "qemu",
-    "qemu-microvm",
-];
 const LABEL: &str = "org.pvisor.benchmark.user-filesystem-trial";
 pub(super) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key]
@@ -336,7 +325,9 @@ impl Experiment {
             .map(|v| Ok(v.as_str().context("case ID")?.to_owned()))
             .collect::<Result<Vec<_>>>()?;
         ensure!(
-            cases.len() == 19 && cases.iter().collect::<BTreeSet<_>>().len() == 19,
+            cases.len() == 19
+                && cases.iter().collect::<BTreeSet<_>>()
+                    == super::cases(None).iter().collect::<BTreeSet<_>>(),
             "full 19-case layered catalog required"
         );
         protocol["measurement_harness"] = json!({"language":"Rust","criterion_operation":"one randomized all-case nine-mode cohort",
@@ -1095,16 +1086,10 @@ fn run_marked(
         "wrapper_prepare_ns":launch-started,"done_ns":done,"ended_ns":ended,"exit_after_done_ns":ended-done}),
     ))
 }
-pub fn register(c: &mut Criterion) {
+pub fn register(c: &mut Criterion, selected_case: String, selected_backend: String) {
     let output = output().expect("new layered evidence directory");
     let mut experiment =
         Experiment::prepare(output.join("experiment")).expect("layered asset preparation");
-    let selected_case = std::env::var("PVISOR_BENCH_CASE").unwrap_or_else(|_| "S01".into());
-    let selected_backend = std::env::var("PVISOR_BENCH_BACKEND").unwrap_or_else(|_| "vm".into());
-    assert!(
-        experiment.cases.contains(&selected_case) && MODES.contains(&selected_backend.as_str()),
-        "unknown selected layered case/backend"
-    );
     let mut group = c.benchmark_group("filesystem/user_workloads");
     // Each iteration randomizes all 19 cases across nine modes. The independent
     // unit is a fresh case environment, not a Criterion sample.
@@ -1259,19 +1244,75 @@ mod tests {
     }
     #[test]
     fn rejects_unknown_markers() {
-        let temp = tempfile::tempdir().unwrap();
-        let upper = temp.path().join("upper");
-        fs::create_dir(&upper).unwrap();
-        fs::write(upper.join(".wh.invented"), b"").unwrap();
-        assert!(materialize(&upper, &temp.path().join("view"), "M06").is_err());
+        for (case, marker, content, conflict) in [
+            ("M06", ".wh.invented", "", false),
+            ("S03", ".wh.temp-0000.bin", "", false),
+            ("M12", ".wh.temp-0128.bin", "", false),
+            ("M12", ".wh.sentinel.bin", "", false),
+            ("M12", "nested/.wh.temp-0000.bin", "", false),
+            ("M12", ".wh.temp-0000.bin", "", true),
+            ("S03", ".wh..wh..opq", "not empty", false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let upper = temp.path().join("upper");
+            let path = upper.join(marker);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+            if conflict {
+                fs::write(upper.join("temp-0000.bin"), b"survived").unwrap();
+            }
+            assert!(
+                materialize(&upper, &temp.path().join("view"), case).is_err(),
+                "{case}: {marker}"
+            );
+        }
     }
     #[test]
-    fn rejects_symlink_output() {
-        let temp = tempfile::tempdir().unwrap();
+    fn host_oracle_sees_all_payload_files_but_not_valid_whiteouts() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for (case, expected) in [
+            ("S03", [".wh..wh..opq", "published/.wh..wh..opq"]),
+            ("M12", [".wh.renamed-0127.bin", ".wh.temp-0000.bin"]),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let upper = temp.path().join("upper");
+            let view = temp.path().join("view");
+            fs::create_dir_all(upper.join("published"))?;
+            for marker in expected {
+                fs::write(upper.join(marker), b"")?;
+            }
+            fs::write(upper.join("published/retained.dat"), b"complete bytes")?;
+            fs::write(upper.join("unexpected.dat"), b"unexpected")?;
+            let mut markers = materialize(&upper, &view, case)?;
+            markers.sort();
+            assert_eq!(markers, expected);
+            assert!(expected.iter().all(|marker| !view.join(marker).exists()));
+            assert_eq!(fs::read(view.join("unexpected.dat"))?, b"unexpected");
+            let file = "published/retained.dat";
+            assert_eq!(fs::read(view.join(file))?, b"complete bytes");
+            assert_eq!(
+                fs::metadata(view.join(file))?.ino(),
+                fs::metadata(upper.join(file))?.ino()
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn host_oracle_rejects_links_and_special_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
         let upper = temp.path().join("upper");
-        fs::create_dir(&upper).unwrap();
-        std::os::unix::fs::symlink("/tmp", upper.join("escape")).unwrap();
-        assert!(materialize(&upper, &temp.path().join("view"), "S03").is_err());
+        fs::create_dir(&upper)?;
+        let file = temp.path().join("outside");
+        fs::write(&file, b"outside")?;
+        for (kind, target) in [("file", file.as_path()), ("directory", temp.path())] {
+            std::os::unix::fs::symlink(target, upper.join("escape"))?;
+            assert!(materialize(&upper, &temp.path().join(kind), "S03").is_err());
+            fs::remove_file(upper.join("escape"))?;
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(upper.join("special"))?;
+        let error = materialize(&upper, &temp.path().join("view"), "S03").unwrap_err();
+        assert!(error.to_string().contains("special output file"));
+        Ok(())
     }
     #[test]
     fn exited_leader_with_pipe_holding_descendant_cannot_hang_reader_join() {

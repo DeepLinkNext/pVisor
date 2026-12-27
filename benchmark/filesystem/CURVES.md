@@ -5,8 +5,8 @@
 下述曲线与诊断使用各批次保存的 Python 协调器和 Rust payload，不是 Criterion
 采样结果，也不是当前 checkout 可直接执行的测量入口。
 
-批次的 `curves.py` 定义下表中的条件。已保存批次按其冻结的 harness、配置与制品复核；
-分析器读取批次记录的条件，不将不同条件的数据合并。
+下文的协调器、驱动和探针名称指批次 `harness/` 中的冻结文件。复核须使用当时的
+配置与制品；[离线分析器](../history/README.md#filesystem)读取批次记录的条件，不将不同条件的数据合并。
 
 ## 结论范围
 
@@ -45,12 +45,12 @@ backing 调用。把 WRITE 提前回复只移动等待位置；若随后 flush�
 
 ### 被测对象与固定条件
 
-[curves_driver.rs](curves_driver.rs) 经 `pvisor_vm::api` 构造一个 rootfs
+`curves_driver.rs` 经 `pvisor_vm::api` 构造一个 rootfs
 Overlay 连接；输出位于 `/curve-work`。这是 SDK 机制探针，不经过普通
 `pvisor run --safe` 的完整 Session、Gateway、stage journal、Bundle 和 apply 流程。
 不把它的绝对耗时解释为 CLI Ready 或整个 Agent 的完成时间。
 
-[curves_guest.rs](curves_guest.rs) 编译为同一个静态 Linux x86_64 payload。
+`curves_guest.rs` 编译为同一个静态 Linux x86_64 payload。
 VM 和 `native` 条件执行逐字节相同的 `bin/payload`，读取同一对内的计划文件。
 `native` 在宿主文件系统运行，作为参考；它与 VM 的内核、执行边界不同，不能
 单独用其差值归因某一个 FUSE 组件。
@@ -315,7 +315,7 @@ metadata，最后再次等待新提交 WRITE；双屏障都保留。
 离线可用的 Cargo 依赖、预先准备且受调用方控制的兼容 rootfs/固件，以及批次保存的
 完整 harness 与执行依赖。绘图另需 matplotlib；`--no-plots` 只生成 CSV/JSON。
 
-`--prepare` 会构建机制 subject 和静态 payload，并复制固件、harness、源码和
+冻结协调器的 `--prepare` 构建机制 subject 和静态 payload，并复制固件、harness、源码和
 输入计划；构建不计入样本。它不供应或下载 rootfs。当前 rootfs 在协议中记录
 绝对路径，不复制或完整哈希；调用方应保存其准备收据并保持内容不变，不能声称
 runner 已独立证明 rootfs 不变。backing 挂载选项和缓存状态也须随报告说明。
@@ -401,7 +401,7 @@ condition/total 汇总是不同诊断 trial 的工作量之和，不是平均工
 逐环境点和逐轮聚合保留；逐操作原始行、完整清单和日志仍在 `.data/`。
 
 ```sh
-python3 benchmark/filesystem/publish_io_curves.py \
+python3 benchmark/history/filesystem/publish_io_curves.py \
   --shape "$shape_batch" --parameters "$parameter_batch" \
   --confirm "$confirm_batch" --cli /absolute/path/to/cli-batch \
   --read-cache "$read_batch" --read-diagnostic "$read_diag" \

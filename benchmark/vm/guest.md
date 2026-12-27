@@ -93,47 +93,9 @@ stage 路径不同，这组门禁用于检查候选变化，不作为等价 stag
 
 ## 本地三后端分类对照 {#microbench}
 
-工程诊断 B-VM-GUEST-ENG，复用[三后端随机区组](guest-kernels.md)的运行与统计协议。
-这里比较同一套制品的三种后端，**不是** PR 的两版 Stage 回归门禁。pVisor 的文件树与
-磁盘负载使用普通 virtio-fs，Firecracker 使用 ext4/virtio-blk；既不测 WAL 又不测断电持久性。
-启动项测宿主启动 VMM 到观察到首条用户命令标记，不含 daemon 预热。
-
-先按[本地复现](#本地复现)准备 VM API runner、Linux 固件和固定版本的 Firecracker 与 Linux 内核。
-任务只构建测量工具和静态探针，不自动下载或替换被测制品。无需准备制品即可列目录。
-
-```bash
-mise run microbench -- list
-export PVISOR_BENCH_LINUX_FW=/prepared/libkrunfw.so.5
-export PVISOR_BENCH_FIRECRACKER=/prepared/firecracker
-export PVISOR_BENCH_FC_KERNEL=/prepared/vmlinux
-# 可选：PVISOR_BENCH_BINARY 覆盖 target/release/examples/vm_api_case
-# 可选：CPU_LIST=2,3,4,5；默认在当前允许的 CPU 中选 4 个不同物理核
-mise run microbench                              # all，22 项 × 两档 CPU + 直接启动
-mise run microbench -- core                      # 只跑内核机制分片
-mise run microbench -- io                        # 只跑文件与存储分片
-mise run microbench -- memory                    # 只跑内存子系统
-mise run microbench -- sync-futex-roundtrip      # 单一负载的两档 CPU
-mise run microbench -- memory-discard-4vcpu --quick
-```
-
-| 子系统选择器 | 项目 |
-|---|---|
-| `cpu` / `syscall` | 整数运算 / getpid |
-| `process` / `sync` / `timer` | fork 回收 / 同核 futex / timerfd 设置取消 |
-| `ipc` / `smp` | 普通管道 / 强制跨核管道（2、4 vCPU） |
-| `memory` | 拷贝、首次触页、匿名页丢弃 |
-| `vfs` | FD 复用、文件树、tmpfs 元数据及目录遍历 |
-| `storage` / `tmpfs` | 磁盘文件 / 内存文件数据路径 |
-| `startup` | 4 vCPU 直接启动 |
-
-`core` 和 `io` 沿用 CI 的调度分片；例如 `vfs` 下的 FD 复用属于 `core`，文件树属于 `io`。
-完整模式每项先预热一组，再执行 30 个三后端平衡随机区组。`--quick` 只跑 6 个正式区组，
-不计算区间，也不做回归判定。每台 VM 均执行正确性检查。任何一项失败即停止，不生成完整报告。
-
-每次在 `benchmark/vm/.data/micro.*/result/` 生成 `report.md` 总表、按子系统命名的
-Markdown 分表、`summary.json`、`manifest.json` 和逐次原始证据。表中两列比值取各臂
-中位数之比；最后一列是同一区组内 RNGK 减 Firecracker 的配对差中位数及符号区间，
-区间跨零时不要仅凭比值下结论。每项区间未做多重比较校正。
+[VM 机制对照](../suite/vm-micro.md)以 Firecracker 为参照，
+[容器路径对照](../suite/paths.md)以 Docker 为参照。两套诊断复用上述探针和负载名，
+但都不运行本页的两版 Stage 门禁。
 
 ## 本地复现
 

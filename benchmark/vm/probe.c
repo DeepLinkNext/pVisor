@@ -1,4 +1,4 @@
-/* Guest workload for B-VM-GUEST-ENG. One operation per fresh guest. */
+/* Shared B-VM-GUEST-ENG and B-PATHS workload. One operation per fresh instance. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -207,13 +207,20 @@ static uint64_t memory_discard(void) {
     return elapsed;
 }
 
-static int pipe_wake_cross_vcpu_once(uint64_t *elapsed) {
+static int pipe_wake_cross_vcpu_once(uint64_t *elapsed, const cpu_set_t *cpuset) {
     enum { ROUNDS = 4096 };
     int to_child[2], reply[2], status;
     CHECK(pipe(to_child) == 0 && pipe(reply) == 0);
     int parent_cpu = sched_getcpu();
     CHECK(parent_cpu >= 0);
     int peer_cpu = parent_cpu == 0 ? 1 : 0;
+    if (cpuset) {
+        /* Docker cpusets retain host CPU numbers. */
+        for (peer_cpu = 0; peer_cpu < CPU_SETSIZE; ++peer_cpu)
+            if (peer_cpu != parent_cpu && CPU_ISSET(peer_cpu, cpuset))
+                break;
+        CHECK(peer_cpu < CPU_SETSIZE);
+    }
     // Set the child's initial mask before fork; changing it later may not migrate it.
     pin_cpu(peer_cpu);
     pid_t child = fork();
@@ -269,11 +276,11 @@ static int pipe_wake_cross_vcpu_once(uint64_t *elapsed) {
     return 1;
 }
 
-static uint64_t pipe_wake_cross_vcpu(void) {
+static uint64_t pipe_wake_cross_vcpu(const cpu_set_t *cpuset) {
     CHECK(sysconf(_SC_NPROCESSORS_ONLN) >= 2);
     for (int attempt = 0; attempt < 8; ++attempt) {
         uint64_t ns;
-        if (pipe_wake_cross_vcpu_once(&ns))
+        if (pipe_wake_cross_vcpu_once(&ns, cpuset))
             return ns;
     }
     CHECK(0 && "pipe endpoints did not start on distinct CPUs");
@@ -519,16 +526,24 @@ static uint64_t dirscan(void) {
 }
 
 int main(int argc, char **argv) {
-    int init = getpid() == 1;
-    const char *condition = init ? getenv("BENCH_METRIC") : argc == 2 ? argv[1] : NULL;
+    int docker = argc == 3 && !strcmp(argv[1], "--docker");
+    int pvisor = argc == 3 && !strcmp(argv[1], "--pvisor");
+    int init = !docker && !pvisor && getpid() == 1;
+    const char *condition = docker || pvisor ? argv[2] :
+        init ? getenv("BENCH_METRIC") : argc == 2 ? argv[1] : NULL;
     CHECK(condition != NULL);
     const char *metric = condition;
     const char suffix[] = "-4vcpu";
     size_t len = strlen(condition);
     int smp = len > sizeof(suffix) - 1 && !strcmp(condition + len - (sizeof(suffix) - 1), suffix);
     char workload[64];
+    cpu_set_t cpuset;
+    if (docker) {
+        CHECK(getpid() == 1 && sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0);
+        CHECK(CPU_COUNT(&cpuset) == 4);
+    }
     if (smp) {
-        CHECK(sysconf(_SC_NPROCESSORS_ONLN) == 4);
+        CHECK(docker || sysconf(_SC_NPROCESSORS_ONLN) == 4);
         len -= sizeof(suffix) - 1;
         CHECK(len < sizeof(workload));
         memcpy(workload, condition, len);
@@ -537,7 +552,8 @@ int main(int argc, char **argv) {
     }
     struct statfs fs;
     CHECK(statfs("/", &fs) == 0);
-    CHECK(fs.f_type == (init ? EXT4_SUPER_MAGIC : FUSE_SUPER_MAGIC));
+    if (!docker)
+        CHECK(fs.f_type == (init ? EXT4_SUPER_MAGIC : FUSE_SUPER_MAGIC));
     uint64_t ns;
     if (!strcmp(metric, "cpu-integer")) {
         ns = cpu();
@@ -556,7 +572,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(metric, "ipc-pipe-roundtrip")) {
         ns = pipe_roundtrip();
     } else if (!strcmp(metric, "ipc-wake-cross-vcpu")) {
-        ns = pipe_wake_cross_vcpu();
+        ns = pipe_wake_cross_vcpu(docker ? &cpuset : NULL);
     } else if (!strcmp(metric, "memory-copy")) {
         ns = memory();
     } else if (!strcmp(metric, "memory-map-touch")) {
@@ -591,7 +607,10 @@ int main(int argc, char **argv) {
         else
             return 1;
     } else {
-        CHECK(mount("tmpfs", "/ram", "tmpfs", 0, NULL) == 0);
+        if (pvisor)
+            CHECK(mkdir("/ram", 0755) == 0 || errno == EEXIST);
+        if (!docker)
+            CHECK(mount("tmpfs", "/ram", "tmpfs", 0, NULL) == 0);
         CHECK(chdir("/ram") == 0 && statfs(".", &fs) == 0 && fs.f_type == TMPFS_MAGIC);
         if (!strcmp(metric, "tmpfs-read"))
             ns = file_io(1, 0);

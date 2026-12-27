@@ -1,6 +1,5 @@
 """Read-only contracts for retained Ready/Exit cohorts; Rust observes new runs."""
 
-import importlib.util
 import json
 import shlex
 import sys
@@ -12,10 +11,7 @@ from tests.fixtures import workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "startup"))
-SPEC = importlib.util.spec_from_file_location("ready_archive_audit", ROOT / "startup/audit.py")
-AUDIT = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(AUDIT)
+from history.startup import audit as AUDIT  # noqa: E402
 
 
 def frozen_ready_batch(root, backend="pvisor-vm"):

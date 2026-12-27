@@ -52,7 +52,7 @@ def validate_batch(directory):
         manifest["entry"] in ("filesystem/tools.md", "filesystem/tools.json")
         and manifest["metric_scope"] != FILESYSTEM_SCOPE
     ):
-        raise ValueError("filesystem validation requires the current Python command timer")
+        raise ValueError("filesystem validation requires the historical Python command timer")
     if digest(directory / "in.json") != manifest["input_sha256"]:
         raise ValueError("benchmark input changed")
     if manifest["status"] == "prepared":
@@ -88,24 +88,13 @@ def validate_batch(directory):
         or evidence["template"] != str(directory / "in.json")
     ):
         raise ValueError("command evidence does not match the prepared input/cwd")
-    if manifest["metric_scope"] == READY_EXIT_SCOPE:
-        sys.path.insert(0, str(ROOT / "startup"))
-        from audit import audit_timing
+    if manifest["metric_scope"] in (READY_EXIT_SCOPE, FILESYSTEM_SCOPE):
+        if manifest["metric_scope"] == READY_EXIT_SCOPE:
+            from history.startup.audit import audit_timing as audit
+        else:
+            from history.filesystem.audit import audit_filesystem as audit
 
-        results = audit_timing(directory, manifest, evidence, resolved, template)
-        manifest["exports"], manifest["status"] = exports, "passed"
-        save(manifest_path, manifest)
-        return manifest, resolved, results
-    if manifest["metric_scope"] == FILESYSTEM_SCOPE:
-        import importlib.util
-
-        sys.path.insert(0, str(ROOT / "filesystem"))
-        spec = importlib.util.spec_from_file_location(
-            "filesystem_audit", ROOT / "filesystem/audit.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        results = module.audit_filesystem(directory, manifest, evidence, resolved, template)
+        results = audit(directory, manifest, evidence, resolved, template)
         manifest["exports"], manifest["status"] = exports, "passed"
         save(manifest_path, manifest)
         return manifest, resolved, results
@@ -257,8 +246,7 @@ if __name__ == "__main__":
     args = p.parse_args()
     try:
         if args.startup_docs:
-            sys.path.insert(0, str(ROOT / "startup"))
-            from publish import publish_startup
+            from history.startup.publish import publish_startup
 
             publish_startup(args.directory, args.startup_docs)
         else:

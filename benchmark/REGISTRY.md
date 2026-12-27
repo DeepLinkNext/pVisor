@@ -1,10 +1,17 @@
 # Benchmark requirements and publication rules
 
-实验入口与准备状态以 [registry.csv](registry.csv) 为准。`entry` 标识实验，
-`implementation` 指向 Rust 注册模块，`requires-single-condition-command` 条目拒绝执行。
+实验入口与准备状态以 [registry.csv](registry.csv) 为准。`entry` 是稳定的 CLI 标识。
+有实现时它也是复现手册或定位文件的路径，`implementation` 指向 Rust 注册模块。
+`workloads` 按问题列出唯一的 `层/负载` 名，多个名称用 `|` 分隔。`micro` 测单项机制，
+`runtime` 测一次运行时操作或服务，`e2e` 测交付任务，`capacity` 测资源占用与可承载规模。
+`question` 说明能回答的问题；`gate` 仅指定可用的版本比较策略，留空表示不接受门禁比较。
+门禁不是第五层，工程 A/B 也不自动成为门禁。注册表使用无逗号、引号或换行的简单字段。
+`requires-single-condition-command` 只保留标识和下文的实验设计，不创建空表或目录；
+带或不带 `.json` 的旧调用均在创建输出前拒绝执行。
 产品规格由 Scrut 执行，活动测量由 Rust/Criterion 执行。站点表格直接写在 Markdown 中，
 `benchmark/docs.py check` 校验保留的 JSON/CSV 与内联展示一致，不在构建时展开宏。
-下文的 Python 脚本名和固定采样次数标识原批次协议，复现需使用对应的冻结制品。
+下文的历史脚本名和固定采样次数标识原批次协议，复现需使用对应的冻结制品。
+文件系统、内存和启动的历史证据工具见 [history/](history/README.md)，不作为新测量入口。
 当前复现方式见 [README.md](README.md)，支持模块见 [support/README.md](support/README.md)。
 原始 `.data/` 证据不参与活动代码依赖；保留时维持原位置与原字节，清理须有明确授权。
 来源清单不能替代原始测量。
@@ -126,6 +133,25 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **实验设计：** 复用已登记 user-facing 主题，不引入新测量，也不拼接不同口径为排名。
 - **入口脚本：** 无独立入口；每个数据点链接到所属主题。
 
+开发者用 `mise run benchmark -- <层> --list` 按问题发现实验，`--list --gates` 查看
+支持比较的入口。目录只导航，不是测量或发布协议。每次执行仍属于一条登记记录；
+按层选择不得删减配对臂、混合指标、改变采样或将未准备的实验当作可执行项。
+
+### B-PATHS：同一任务在三条容器路径上，差距出现在哪一层 {#b-paths}
+
+- **角色：** diagnostic。入口 `mise run benchmark -- suite`，[协议](suite/paths.md)。
+- **Motivation：** 要判断短工具和完整任务的等待是否同向变化，不能拿 VM 内的单项成绩代替 CLI 体验。
+- **想要的结论：** 分别列出 Docker、pVisor + Linux FW、pVisor + RNGK 的单项操作、首条输出与正常退出、完整任务耗时，以及三组同区组配对差。给出可复核的相关负载，不将差值归因于单个组件，不合成总分。
+- **实验设计：** Linux x86_64/KVM，四个不同物理核，同一预备好的本地 OCI 配置 ID，同一 pVisor 制品显式选择两种内核。每次 `run --rm`，4 CPU、256 MiB、禁网；Docker 限额不等于 VM 资源成本。micro 复用 B-VM-GUEST-ENG 的 22 个 4 vCPU 探针，在容器内部计时；runtime 分开观察无挂载与挂载工作区的命令标记和退出；e2e 从 CLI 启动至离线修复并测试、打包并验证各自正常退出，另验宿主产物和输入不变。不含镜像获取、模型、服务启动与人类审查，不替代 B-AGENT-TASK、B-WORKFLOW 或 CI 门禁。
+- **准入：** 每项预热一个完整区组，然后 30 组，每六组随机平衡全部排列；快速模式 6 组仅供探索。保留慢值；制品、标记、内容、退出、超时或清理校验失败即停，保留失败现场，不补值。正式模式给出配对差中位数的 95.72% 符号区间；未经分布复核不发布结论。
+
+### B-VM-MICRO：绕过容器 CLI 后哪些操作仍有差距 {#b-vm-micro}
+
+- **角色：** diagnostic。入口 `mise run benchmark -- vm-micro`，[协议](suite/vm-micro.md)。
+- **Motivation：** 判断三路径任务中值得排查的操作，在直接 VM API 下表现如何。
+- **想要的结论：** 按子系统、操作和 vCPU 档列出 Linux FW、RNGK 和 Firecracker 的耗时及同区组配对差，不能用 Firecracker 补 Docker 数据，也不作 Stage 回归判定。
+- **实验设计：** 复用 B-VM-GUEST-ENG 的 22 项静态探针和两档 vCPU，另列 4 vCPU 直接启动。沿用 B-GUEST-KERNEL 的普通 virtio-fs / ext4、四物理核绑定、每项一组预热和 30 组随机平衡对照；快速 6 组仅供探索。每次新 VM，逐项检查，失败停测。`mise run microbench` 是同一诊断的兼容入口。
+
 ### B-STARTUP：启动一个可用环境要等多久 {#b-startup}
 
 - **文档：** `startup.md`
@@ -141,7 +167,8 @@ Design: 负载、对照、控制变量与有效样本判据。
   - 环境和镜像预先准备好，准备时间单独记录；热缓存与冷镜像分成两组。
   - 统一 CPU 和内存预算，随机交替执行，每格至少 30 个样本。
   - 完整 Ubuntu 只作为"完整 OS 启动成本"的对照，不与最小 VM 做 VMM 排名。
-- **入口脚本：** `benchmark/startup/timing.json` 是八个后端的 Ready / Exit 对比表，每行调用固定的 Python timing 脚本（3 次预热、60 次样本，同一次 Popen 记录精确 Ready 行与正常退出）。启动命令由 `subjects.py` 固定；解释器启动和输入准备不计时。`mise run benchmark -- startup/timing` 输出整表并生成 `timing.render.json`；`--row` 可选择单行。单后端 `*_timing.json` 可独立执行。旧 hyperfine completion 模板已删除，历史完成时间数据保留原口径。显式保留的成功批次可通过 `update.py --startup-docs` 发布，历史报告归档于 `benchmark/startup/.data/history/`。Firecracker 使用 stock 内核/MMIO，预检失败不报告有效 Exit。复现见 [`benchmark/startup/README.md`](../benchmark/startup/README.md)。历史 runner 已退役，冻结制品和原批次保留原口径；工程实验与诊断见下列独立条目。
+- **当前入口：** `mise run benchmark -- startup/timing` 默认选择八个后端，`--backend` 选取子集，`--list` 仅列计划。旧 `startup/*_timing.json` 名称是单后端别名，不再单独注册。由 [Rust/Criterion](criterion/src/startup/mod.rs) 采样，保留同次调用的 Ready 和 Exit 原始时钟。每后端、每时钟独立采样；本地报告只列 Criterion 中位估计值，不是随机交替比较，不据此发布跨后端加速结论。Firecracker 使用 stock 内核/MMIO，预检失败不报告有效 Exit。制品和复现见 [startup/README.md](startup/README.md)。
+- **历史协议：** 固定 Python 命令、3 次预热、60 次样本及 `timing.render.json` 只适用于原批次。[历史审计器](history/startup/audit.py)核验原命令、准备输入和同一次 Popen 的精确 Ready 行与正常退出。`update.py --startup-docs` 仅处理符合原协议的留存证据；历史报告在 `benchmark/startup/.data/history/`。不将新采样交给旧发布器。
 
 ### B-DAEMON-WARM-POOL：预留一个 VM 槽位能缩短多少 API 等待 {#b-daemon-warm-pool}
 
@@ -154,7 +181,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-LAZY-STARTUP：惰性镜像的本地与远程供给成本 {#b-lazy-startup}
 
-- **JSON 入口状态：** 当前 V2 对原生 Docker 的入口为 [storage/lazy_storage.json](storage/lazy_storage.json)、[storage/lazy_runtime.json](storage/lazy_runtime.json)、[storage/lazy_remote.json](storage/lazy_remote.json)、[storage/lazy_local_reads.json](storage/lazy_local_reads.json)，复现前提见 [storage/README.md](storage/README.md)。已有制品的专项入口保留 [startup/image_compare.json](startup/image_compare.json)、[startup/image_lazy_compare.json](startup/image_lazy_compare.json)、[startup/stage_lazy_compare.json](startup/stage_lazy_compare.json)；完整 TurboOCI 四组 [startup/lazy_startup.json](startup/lazy_startup.json) 尚未准备（拒绝测量）。
+- **入口状态：** 当前 V2 对原生 Docker 的入口为 [storage/lazy_storage.json](storage/lazy_storage.json)、[storage/lazy_runtime.json](storage/lazy_runtime.json)、[storage/lazy_remote.json](storage/lazy_remote.json)、[storage/lazy_local_reads.json](storage/lazy_local_reads.json)，复现前提见 [storage/README.md](storage/README.md)。已有制品的专项入口保留 [startup/image_compare.json](startup/image_compare.json)、[startup/image_lazy_compare.json](startup/image_lazy_compare.json)、[startup/stage_lazy_compare.json](startup/stage_lazy_compare.json)；完整 TurboOCI 四组 `startup/lazy_startup.json` 尚未准备（拒绝测量）。
 
 - **文档：** `lazy-image-startup.md`（中英文同步）。
 - **角色：** user-facing。
@@ -183,7 +210,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-LAZY-ENG：小文件 lazy image V2 的工程对照 {#b-lazy-eng}
 
-- **JSON 入口状态：** 未准备 [filesystem/lazy_image.json](filesystem/lazy_image.json)（拒绝测量）。
+- **未准备：** `filesystem/lazy_image.json`。
 
 - **文档：** 工程结果保留 `benchmark/pvisor/LAZY_IMAGE_V2_REPORT.md`、`benchmark/pvisor/LAZY_INDEX_PAGES_REPORT.md`、`benchmark/pvisor/LAZY_BRIDGE_REPORT.md` 和 `.data/`；不混入用户启动页的历史 Docker 对照。
 - **角色：** engineering A/B。
@@ -205,7 +232,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **角色：** user-facing
 - **Motivation：** Agent 的大部分时间花在遍历、读写、git、搜索、编译和装依赖上。用户需要知道选择 staged 或 VM 后，这些工具会慢多少，以便选择模式和设置超时。
 - **想要的结论：** 分别给出仓库检查、真实增量编译、离线解包发布的等待时间，再用调用形状及工作集/并发对照说明各执行模式的适用条件；不再合成七工具或19项总分。
-- **当前分层用户协议：** `benchmark/filesystem/user_workloads.py`，复用
+- **分层用户协议：** [当前 Rust 入口](filesystem/README.md#user-workloads)和历史 `user_workloads.py` 复用
   `WORKLOADS.md` 的12个机制、4个资源边界、3个完整工作流，但重新创建
   B-FS-TOOLS 用户配置对照批次，不复用 B-FS-ENG 的写回开关样本。
   快速覆盖 Native、普通 pVisor host、staged、CLI VM 默认、CLI VM 显式 guest
@@ -274,7 +301,7 @@ Design: 负载、对照、控制变量与有效样本判据。
   另一次 7 组路径查询配对中，已有和不存在文件的逐项查询耗时中位降幅分别为
   15.5% 和 24.8%，整目录枚举接近。该小样本只作诊断，不能外推为整项任务收益。
   批次：`benchmark/filesystem/.data/native-intro-metadata/`。
-- **JSON 入口状态：** 可执行 [filesystem/dax_ab.json](filesystem/dax_ab.json)；未准备 [filesystem/ab.json](filesystem/ab.json)（拒绝测量）。
+- **入口状态：** 可执行 [filesystem/dax_ab.json](filesystem/dax_ab.json)；未准备 `filesystem/ab.json`。
 
 - **文档：** `docs/src/*/lab-notes/filesystem-performance-analysis.md`、
   `docs/src/*/lab-notes/filesystem-io-performance-analysis.md`
@@ -382,7 +409,7 @@ Design: 负载、对照、控制变量与有效样本判据。
   为无效尝试；后续独立 `flife16b` 仅比较写合并关闭，每版 5 个 CLI 与 5 个 SDK
   环境，三轮计时均通过。49 个指标逐项保留，单项区间未作多重比较校正。
 - **分层文件系统负载 V2（协议、离线计划与guest写回浅测）：**
-  `benchmark/filesystem/WORKLOADS.md` 与 `workloads_v2.py` 以机制、资源边界、
+  [WORKLOADS.md](filesystem/WORKLOADS.md) 记录旧计划 `workloads_v2.py` 如何以机制、资源边界、
   完整任务三层替代七工具系统总分。quick目录19点（12+4+3），处理按适用case
   生成计划；`case×condition×pair`各自fresh环境、内部三轮，避免跨case互暖。
   三个完整工作流独立为主要应用结果，不合成任意总分；旧七工具及历史CSV保持原口径。
@@ -395,8 +422,8 @@ Design: 负载、对照、控制变量与有效样本判据。
   工作与同步完成分列，准备/全量验证/退出另记；host验证最终保留字节与逻辑命名空间。
   实际CPU/内存预算须记录，guest队列/脏页峰值仍未知；不能用计划JSON更新用户表。
 - **host-owned 写缓存曲线协议：** 问题是“相同显式持久化语义下，异步接管与合批
-  随请求粒度、并发、屏障频率和容量如何影响完成吞吐、延迟与内存？”入口为
-  `benchmark/filesystem/curves.py`，静态 Rust payload 在 native 与 VM 中使用相同字节。
+  随请求粒度、并发、屏障频率和容量如何影响完成吞吐、延迟与内存？”历史协议见
+  [CURVES.md](filesystem/CURVES.md)，静态 Rust payload 在 native 与 VM 中使用相同字节。
   WB=0、DAX=0；同步、异步不合并、异步合并使用同一冻结 host 制品；
   私有有界参数逐项改变，不做未经声明的全因子搜索。每个点分列 WRITE 返回、
   checked dup/close 的 FLUSH 排空、逐文件 fsync、最终 close 和总时间；off/on 都显式
@@ -409,8 +436,8 @@ Design: 负载、对照、控制变量与有效样本判据。
   分开，不将前者绝对时间当 CLI Ready。参数选择后的验证使用独立样本；N5 结果只作
   探索，不能宣称完成论文级跨机器、开放负载尾延迟或掉电耐久验证。
 - **guest writeback 合并后续协议：** 问题是“在相同文件与目录 fsync 完成边界下，
-  guest 页缓存合并能否减少跨 VM 的 WRITE，而不只减少宿主 backing 调用？”新入口
-  `benchmark/filesystem/guest_writeback_curves.py` 比较新固件 `off`、`guest-wb`、
+  guest 页缓存合并能否减少跨 VM 的 WRITE，而不只减少宿主 backing 调用？”历史协议
+  `guest_writeback_curves.py` 比较新固件 `off`、`guest-wb`、
   旧固件 `old-wb` 及同静态 payload 的 `native` 参照；host writeback=0、DAX=0，
   其他实验性缓存关闭。同一 host、payload 和 guest 配置下，`old-wb` 与 `guest-wb`
   均为 WB=1，单独隔离 0048 的增量；`off` 与 `guest-wb` 比较开启 writeback 的
@@ -442,7 +469,7 @@ Design: 负载、对照、控制变量与有效样本判据。
   慢值保留，无干扰/清单门禁；新结果使用独立 tuning namespace，不覆盖0048来源。
 - **普通 CLI guest writeback 落地对照：** 问题是“当前 host 与最终固件下，开启
   guest writeback 能否改善真实普通 CLI 七工具合计，而不仅是 SDK 小块写曲线？”
-  独立入口 `benchmark/filesystem/guest_writeback_cli.py`，同一新构建的普通
+  历史协议 `guest_writeback_cli.py`，同一新构建的普通
   `pvisor`、同一最终固件和两份已公开准备的 owned rootfs/workspace
   generation，仅切换 `PVISOR_VM_FS_WRITEBACK=0/1`；host writeback、DAX、DATA、
   readonly FLUSH、NE、SQ 与 Core 两种缺项缓存均固定关闭，guest cache=1、目录容量256。
@@ -458,7 +485,7 @@ Design: 负载、对照、控制变量与有效样本判据。
   generation，不伪称重新封存，也不把该对照当作某个内核补丁的独立增量。
 - **不可变 lower 读缓存曲线：** 问题是“同一物理不可变输入上，保留 guest 数据页
   随工作集与 reopen 复用程度减少多少 READ 和完成时间，超过 guest RAM 时在哪里
-  失效？”`benchmark/filesystem/read_cache_curves.py` 使用同一冻结 public-API
+  失效？”[历史协议](filesystem/CURVES.md)使用同一冻结 public-API
   subject、相同物理 fixture、WB=0/DAX=0，仅切换 root-data/off。工作集覆盖
   1/16/64/256/384/448/512/768 MiB，在 RAM 边界加密取点；每 cell 连续五遍
   reopen/read/close，分列首遍与后四遍；
@@ -722,7 +749,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-DIAG：文件系统请求成本分解 {#b-fs-diag}
 
-- **JSON 入口状态：** 未准备 [filesystem/diagnostic.json](filesystem/diagnostic.json)（拒绝测量）。
+- **未准备：** `filesystem/diagnostic.json`。
 
 - **guest writeback 流水诊断：** `benchmark/filesystem/guest_writeback_pipeline.py`，
   同一冻结 SDK host/guest 以旧 0047 与新 0048 固件分别开启 WB，关闭 host 写缓存与 DAX。
@@ -773,7 +800,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-OPENSANDBOX-ENG：本地兼容后端的就绪等待 {#b-opensandbox-eng}
 
-- **JSON 入口状态：** 未准备 [startup/opensandbox.json](startup/opensandbox.json)（拒绝测量）。
+- **未准备：** `startup/opensandbox.json`。
 
 - **角色：** engineering A/B。
 - **Motivation：** 判断本地 pVisor OpenSandbox 后端是否能缩短 SDK 创建到可执行命令的等待。
@@ -784,7 +811,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-SANDBOX-ENGINE-ENG：原生 guest 执行后端的启动与命令延迟 {#b-sandbox-engine-eng}
 
-- **JSON 入口状态：** 未准备 [startup/sandbox_engine.json](startup/sandbox_engine.json)（拒绝测量）。
+- **未准备：** `startup/sandbox_engine.json`。
 
 - **角色：** engineering A/B；完整证据保留 `benchmark/.data/sandbox-engine-*`，不进入用户 benchmark 页。
 - **Motivation：** 判断以共享 Rust guest 引擎替代每 VM 官方 execd/envd 后，SDK 首次/稳态创建与命令完成是否改善。
@@ -797,7 +824,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-OPENSANDBOX-BURST-DIAG：低内存预算下十请求突发 {#b-opensandbox-burst-diag}
 
-- **JSON 入口状态：** 未准备 [startup/opensandbox_burst.json](startup/opensandbox_burst.json)；通用行计时未接线，本地诊断使用冻结在 `.data/` 的专用 harness。
+- **未准备：** `startup/opensandbox_burst.json`；本地诊断使用冻结在 `.data/` 的专用 harness。
 - **角色：** diagnostic；原始证据与结论仅留 `.data/`，不进入用户 benchmark 页。
 - **Motivation：** 回答当前 OpenSandbox 接口同时收到 10 个创建请求时，整批到可用/首命令完成需要多久，并确认小内存设置不会耗尽宿主内存。
 - **想要的结论：** 分列每批全部 create 返回、全部首命令正确完成、每请求时延与发起偏移、实验 cgroup 内存峰值、宿主可用内存下界、失败和 OOM；只解释单机串行批次的突发场景，不作 A/B 加速、并发容量上限或吞吐排名。
@@ -805,7 +832,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-OPENSANDBOX-MEMORY-ENG：本地兼容服务的完整内存成本 {#b-opensandbox-memory-eng}
 
-- **JSON 入口状态：** 未准备 [memory/opensandbox_memory.json](memory/opensandbox_memory.json)（拒绝测量）。
+- **未准备：** `memory/opensandbox_memory.json`。
 
 - **角色：** engineering A/B；综合报告位于 `docs/src/{zh,en}/lab-notes/opensandbox-performance-analysis.md`，原始证据保留 `benchmark/.data/opensandbox-memory-*`。
 - **Motivation：** 判断默认 pVisor 及显式共享内存池在本地 OpenSandbox 用法中能否降低服务与实例的实际内存，而不是把配置 RAM 当作占用。
@@ -815,7 +842,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-STARTUP-ENG：初始化实现的工程 A/B {#b-startup-eng}
 
-- **JSON 入口状态：** 未准备 [startup/guest_init.json](startup/guest_init.json)（拒绝测量）。
+- **未准备：** `startup/guest_init.json`。
 
 - **角色：** engineering A/B
 - **Motivation：** 判断 guest init 实现变化是否改变启动等待。
@@ -827,6 +854,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-STARTUP-REVISION-ENG：提交版本的启动与收尾对照 {#b-startup-revision-eng}
 
+- **未准备：** `startup/revision.json`。
 - **角色：** engineering A/B；结果独立保存在 `benchmark/startup/.data/`，不更新用户启动水位。
 - **Motivation：** 定位指定提交与父提交或已归档历史版本是否改变首条有效输出和正常退出等待。
 - **想要的结论：** host、staged、VM 的 Ready / Exit 统计及同轮中位数差的 95% 配对 bootstrap 区间；不能用跨批次数字归因。
@@ -837,7 +865,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-KERNEL-ENG：裁剪固件是否缩短当前产品的启动 {#b-kernel-eng}
 
-- **JSON 入口状态：** 未准备 [startup/kernel.json](startup/kernel.json)（拒绝测量）。
+- **未准备：** `startup/kernel.json`。
 
 - **角色：** engineering A/B；放入 `docs/src/*/lab-notes/vm-startup-performance-analysis.md`，不作为跨产品用户排名。
 - **Motivation：** 判断裁剪 guest 内核的收益，以及它是否仍支持工作区、开发工具和网络所需能力。
@@ -847,7 +875,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-STARTUP-DIAG：固件启动阶段诊断 {#b-startup-diag}
 
-- **JSON 入口状态：** 未准备 [startup/diagnostic.json](startup/diagnostic.json)（拒绝测量）。
+- **未准备：** `startup/diagnostic.json`。
 
 - **角色：** diagnostic
 - **Motivation：** 定位内核、初始化和宿主启动/收尾阶段对就绪时间及正常退出的贡献。
@@ -864,7 +892,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-AGENT-TASK：一次完整的 Agent 修复任务要多久，主流 CLI 能否正常运行 {#b-agent-task}
 
-- **JSON 入口状态：** 未准备 [agent/agent.json](agent/agent.json)（拒绝测量）。
+- **未准备：** `agent/agent.json`。
 
 - **文档：** `agent-tasks.md`
 - **角色：** user-facing
@@ -878,7 +906,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-APPLY：审查后合入改动要多久，并行修改是否安全 {#b-apply}
 
-- **JSON 入口状态：** 未准备 [workflow/apply.json](workflow/apply.json)（拒绝测量）。
+- **未准备：** `workflow/apply.json`。
 
 - **文档：** `supervision-cost.md#apply-cost`
 - **角色：** user-facing
@@ -892,7 +920,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-APPLY-ENG：合入目录索引的工程 A/B {#b-apply-eng}
 
-- **JSON 入口状态：** 未准备 [workflow/apply_ab.json](workflow/apply_ab.json)（拒绝测量）。
+- **未准备：** `workflow/apply_ab.json`。
 
 - **角色：** engineering A/B，不进入用户页正文。
 - **Motivation：** 判断目录依赖闭包索引是否减少大批合入的等待，同时保持冲突检测和完整结果。
@@ -902,7 +930,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-APPLY-DIAG：合入计划的计数分解 {#b-apply-diag}
 
-- **JSON 入口状态：** 未准备 [workflow/apply_diagnostic.json](workflow/apply_diagnostic.json)（拒绝测量）。
+- **未准备：** `workflow/apply_diagnostic.json`。
 
 - **角色：** diagnostic。
 - **Motivation：** 判断时间是否花在收集改动、硬链接分组、目录索引或依赖闭包上。
@@ -912,7 +940,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-NETWORK：网络代理和 VM 网络有多大开销 {#b-network}
 
-- **JSON 入口状态：** 未准备 [network/network.json](network/network.json)（拒绝测量）。
+- **未准备：** `network/network.json`。
 
 - **文档：** `network.md`
 - **角色：** user-facing
@@ -935,7 +963,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-PEER-NET-ENG：同机直连转发的可靠性与热路径成本 {#b-peer-net-eng}
 
-- **JSON 入口状态：** 未准备 [network/peer.json](network/peer.json)（拒绝测量）。
+- **未准备：** `network/peer.json`。
 
 - **角色：** engineering A/B；原始证据和工程分析保存在 `benchmark/peer/.data/`，不进入用户网络页。
 - **Motivation：** 验证 daemonless peer 网络在拥塞、重启和双向流量中保持隔离与完整性，并避免转发热路径出现明显性能退化。
@@ -946,7 +974,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FOUR-PEER-ENG：512 MiB 上限下四实例的真实网络通信 {#b-four-peer-eng}
 
-- **JSON 入口状态：** 未准备 [network/four_peer.json](network/four_peer.json)（拒绝测量）。
+- **未准备：** `network/four_peer.json`。
 
 - **角色：** engineering A/B；Docker 对照报告 `benchmark/peer/FOUR_NODE_REPORT.md`，转发优化报告 `benchmark/peer/PEER_OPTIMIZATION_REPORT.md`；原始证据在该目录 `.data/`，不更新用户网络 benchmark 页。
 - **Motivation：** 判断真实四 pVisor 的复杂通信是否稳定，以及相对四 Docker bridge 容器的网络性能成本。
@@ -962,7 +990,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-PEER-CHAOS-ENG：持续流量中的四实例故障隔离与恢复 {#b-peer-chaos-eng}
 
-- **JSON 入口状态：** 未准备 [network/peer_chaos.json](network/peer_chaos.json)（拒绝测量）。
+- **未准备：** `network/peer_chaos.json`。
 
 - **角色：** diagnostic；正确性与有界持续运行检查，不是性能比较，也不进入用户 benchmark 页。
 - **Motivation：** 检查批量转发实现是否在持续通信、节点不可用和地址代际变化下保持数据完整性，并隔离故障节点。
@@ -973,7 +1001,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-DENSITY：一台机器能同时跑多少个环境 {#b-density}
 
-- **JSON 入口状态：** 未准备 [density/density.json](density/density.json)（拒绝测量）。
+- **未准备：** `density/density.json`。
 
 - **文档：** `density.md`
 - **角色：** user-facing
@@ -989,7 +1017,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-ISOLATION：隔离是否真的生效 {#b-isolation}
 
-- **JSON 入口状态：** 未准备 [isolation/isolation.json](isolation/isolation.json)（拒绝测量）。
+- **未准备：** `isolation/isolation.json`。
 
 - **文档：** `isolation-tests.md`
 - **角色：** user-facing（正确性，不是性能）
@@ -1002,7 +1030,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-SUPERVISION：审查改动的机器成本有多大 {#b-supervision}
 
-- **JSON 入口状态：** 未准备 [workflow/review.json](workflow/review.json)（拒绝测量）。
+- **未准备：** `workflow/review.json`。
 
 - **文档：** `supervision-cost.md`
 - **角色：** user-facing
@@ -1013,7 +1041,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-WORKFLOW：保留少量改动的完整任务流程是否更便宜 {#b-workflow}
 
-- **JSON 入口状态：** 未准备 [workflow/workflow.json](workflow/workflow.json)（拒绝测量）。
+- **未准备：** `workflow/workflow.json`。
 
 - **文档：** `supervision-cost.md`
 - **角色：** user-facing
@@ -1042,7 +1070,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VM-MEMORY：VM 闲置时能省多少内存，恢复要付出什么 {#b-vm-memory}
 
-- **JSON 入口状态：** 未准备 [memory/memory.json](memory/memory.json)（拒绝测量）。
+- **未准备：** `memory/memory.json`。
 
 - **文档：** `vm-memory/index.md`
 - **角色：** user-facing
@@ -1063,7 +1091,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-MEMORY-SCALE：最多四个 VM 的共享、写入退化与卸载恢复 {#b-memory-scale}
 
-- **JSON 入口状态：** 可执行 [memory/scanner_compare.json](memory/scanner_compare.json)、[memory/pool_compare.json](memory/pool_compare.json)、[memory/library_compare.json](memory/library_compare.json)；未准备 [memory/scale.json](memory/scale.json)（拒绝测量）。
+- **入口状态：** 可执行 [memory/scanner_compare.json](memory/scanner_compare.json)、[memory/pool_compare.json](memory/pool_compare.json)、[memory/library_compare.json](memory/library_compare.json)；未准备 `memory/scale.json`。
 
 - **角色：** engineering A/B；实验计划与报告留在 `benchmark/pvisor/`，不填充用户 benchmark 数字。
 - **Motivation：** 验证内存去重设计在多个独立 runner 中是否保持同一基线、写入隔离和独立退出；区分基线共享、动态 KSM 合并与单实例 offload 的收益及成本。
@@ -1079,6 +1107,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-MEMORY-DIAG：去重登记、COW 与文件回收的机制验证 {#b-memory-diag}
 
+- **未准备：** `memory/diagnostic.json`。
 - **角色：** diagnostic；结果不进入用户 benchmark 正文。
 - **Motivation：** 在没有 KVM/FUSE 或没有启用 KSM 扫描的宿主上，区分区域建议登记、不可变基线共享、私有写入隔离和原始 backing 回收，避免把登记字节或进程 RSS 当成实际去重收益。
 - **想要的结论：** 给出当前宿主上 advice 安装状态、每映射 smaps 的 PSS/KSM 字节、COW 完整性、原始文件回收后的驻留与读回校验；缺少真实 VM 或扫描器时明确记为未测。
@@ -1087,7 +1116,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-COLD-RUNTIME-ENG：Linux 实例内冷压缩的真实回收与恢复 {#b-cold-runtime-eng}
 
-- **JSON 入口状态：** 未准备 [memory/cold_runtime.json](memory/cold_runtime.json)（拒绝测量）。
+- **未准备：** `memory/cold_runtime.json`。
 
 - **角色：** engineering A/B；报告留在 `benchmark/pvisor/`，不发布生产密度结论。
 - **Motivation：** 验证 Linux 内核缺页恢复、自动回收和实例内压缩存储的组合能否安全降低运行 VM 的宿主占用。
@@ -1097,7 +1126,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VCPU-IDLE-ENG：真实 guest 的 vCPU 等待窗口与观测开销 {#b-vcpu-idle-eng}
 
-- **JSON 入口状态：** 未准备 [memory/vcpu_idle.json](memory/vcpu_idle.json)（拒绝测量）。
+- **未准备：** `memory/vcpu_idle.json`。
 
 - **角色**：engineering A/B；EXP-001 M0 observe-only，不进入用户 benchmark 正文。
 - **历史入口：** `benchmark/pvisor/vcpu_idle.py`，真实 VM SDK example `vm_vcpu_observe`；协议 `benchmark/pvisor/vcpu_idle_plan.md`。
@@ -1107,6 +1136,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-COLD-STORAGE-DIAG：冷压缩存储的空间与完整性边界 {#b-cold-storage-diag}
 
+- **未准备：** `memory/cold_storage.json`。
 - **角色：** diagnostic；不进入用户 benchmark 正文。
 - **Motivation：** 当本机没有 live pager 或实例内后端时，验证可运行的编码存储是否保持全部内容，并区分 encoded payload 缩减与真实 VM 驻留收益。
 - **想要的结论：** 64 MiB fill、非填充可压缩和确定性随机数据的编码字节、对象数、两次完整读回及编码/恢复墙钟成本；真实自动回收和实例内 pager 明确标 unsupported/not implemented，不以存储测试替代。
@@ -1155,7 +1185,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-MACOS：macOS 上的工具和迁移成本 {#b-macos}
 
-- **JSON 入口状态：** 未准备 [agent/macos.json](agent/macos.json)（拒绝测量）。
+- **未准备：** `agent/macos.json`。
 
 - **文档：** 并入 `filesystem.md` 和 `startup.md` 的 macOS 小节
 - **角色：** user-facing
@@ -1166,7 +1196,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-MACOS-ENG：macOS CLI 迁移的工程对照 {#b-macos-eng}
 
-- **JSON 入口状态：** 未准备 [agent/macos_ab.json](agent/macos_ab.json)（拒绝测量）。
+- **未准备：** `agent/macos_ab.json`。
 
 - **文档：** 技术分析与工程报告，不进入用户页正文。
 - **角色：** engineering A/B
@@ -1201,7 +1231,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-VM-GUEST-ENG：guest 内部操作的回归门禁 {#b-vm-guest-eng}
 
-- **本地机制对照（诊断，不替代 Stage 门禁）：** `mise run microbench` 用同一静态探针按子系统比较 Linux FW、RNGK 与 Firecracker。运行时覆盖两档 vCPU，另列 4 vCPU 直接启动。沿用 B-GUEST-KERNEL 的普通 virtio-fs / ext4、四物理核绑定和随机平衡区组；30 组给出配对差区间，快速 6 组仅给探索性中位数。不同分组不合并为总分。
+- **同名操作的本地对照：** 见 [B-VM-MICRO](#b-vm-micro)，不替代 Stage 门禁。
 - **当前 PR 矩阵：** 保留 17 个既有负载，增加 fork/exit/wait、Futex 等待唤醒、定时器重设取消、FD 复用、匿名页丢弃。按 `core`（11 项内核机制）和 `io`（11 项文件与存储）并行分片，分片间不比较时钟；每片在同一 runner 顺序测两版、三个后端和两档 vCPU。两片合计每版 88 个产品门禁、44 个必测参照，全部通过才放行。只复核超阈值的产品项，读路径专项诊断仅在对应读项超阈值时运行。保留 15% 阈值、16 对复核、逐项校验和独立新 VM；不改变 B-GUEST-KERNEL 的 17 项运行时口径。
 - **角色与问题：** engineering A/B。候选版本是否使 Linux 固件或 Rust native guest 的计算、系统调用、进程间通信、跨 vCPU 唤醒、内存、磁盘文件或 virtio-fs 多文件元数据操作变慢？
 - **结论形式：** 按后端、负载列出基线和候选的 Criterion 中位耗时。两个 pVisor 后端各自对比本后端基线；顺序比较单项变慢超过 15% 时，用 16 对平衡试次复核，复核的配对变化下四分位仍超过 15% 才失败。固定 Firecracker 是同机参照，不是产品性能下限。
@@ -1269,7 +1299,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 - **Model-free single-task adapter:** `replay/workload.py` reuses normalized command/wait semantics with current pVisor CLI and optional AgentENV transports. See `replay/README.md` for initialization, evaluator classification and create-through-cleanup timing. This is engineering-only tooling, not a replacement for B-REPLAY native context recovery, a prepared density campaign, or evidence for historical offload gains. It does not change the unprepared `agent/swe_resident.json` measurement/publication entry.
 
-- **JSON 入口状态：** 未准备 [agent/swe_resident.json](agent/swe_resident.json)（拒绝测量）。
+- **未准备：** `agent/swe_resident.json`。
 
 - **角色：** engineering A/B（resident 基线与可选单 vCPU 管理对照）。
 - **Motivation：** 为判断模型等待期间 VM 保留的内存是否值得卸载，先把真实工具调用与宿主资源时间序列对齐。

@@ -63,11 +63,8 @@ def csv_table(csv_path, names, columns, scope, benchmark_id):
 
 
 def check_live_tables(inventory):
-    from importlib.util import module_from_spec, spec_from_file_location
+    from history.startup import subjects as startup
 
-    spec = spec_from_file_location("startup_public_data", ROOT / "startup/subjects.py")
-    startup = module_from_spec(spec)
-    spec.loader.exec_module(startup)
     for page in inventory["pages"]:
         base = REPO / "docs/src" / page["locale"]
         for descriptor in page["tables"]:
@@ -187,10 +184,7 @@ def publish_docs(batch):
     if "fixture_scope" in binding and metadata.get("fixture_scope") != binding["fixture_scope"]:
         raise ValueError("workload configuration differs from documentation binding")
     if binding.get("kind") == "startup":
-        import sys
-
-        sys.path.insert(0, str(ROOT / "startup"))
-        from publish import publish_startup
+        from history.startup.publish import publish_startup
 
         publish_startup(batch, REPO / "docs/src")
         from measurement_coverage import coverage

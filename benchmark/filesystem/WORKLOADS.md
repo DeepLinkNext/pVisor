@@ -4,16 +4,17 @@
 
 **后续文件系统评估改为三层性能图谱：用机制负载解释收益，用资源边界寻找失效点，用完整任务判断产品价值。七工具保留为历史应用回归，不再承担系统性能总分。**
 
-这是一份实验协议，不是性能结果。`workloads_v2_run.py` 已实现全部19个锚点的
+当前测量使用 [Rust 分层实验](README.md#user-workloads)。下文保留旧协议，不是性能结果。
+批次中冻结的 `workloads_v2_run.py` 实现全部19个锚点的
 guest写回关闭/开启对照，包括静态Rust负载、固定fixture、逐case新VM、分阶段
 时钟、guest逐轮校验、host最终状态校验及CSV/SVG/PDF分析。按快速摸底要求，
-当前执行profile为每case三对独立环境、内部三轮；实际成功、失败与缺失库存以
+旧执行协议为每case三对独立环境、内部三轮；实际成功、失败与缺失库存以
 各批次`records.json`及分析为准，不从计划数推断已完成测量。
 
-`workloads_v2.py` 保留最初的离线设计快照，其N5计划和
+原 `workloads_v2.py` 生成的离线设计快照中，N5计划和
 `executor="not_implemented"`描述该离线提案，不是当前执行器的运行状态。
 host写缓存、lower读缓存对照及扩展曲线仍未接入新执行器；细粒度压力与队列
-插桩仍缺失。旧入口、CSV、曲线与结论独立保留。
+插桩仍缺失。原批次的 CSV、曲线与结论独立保留。
 
 本协议登记在 [B-FS-ENG](../../benchmark/REGISTRY.md#b-fs-eng)，独立计数属于
 [B-FS-DIAG](../../benchmark/REGISTRY.md#b-fs-diag)。历史曲线协议见 [CURVES.md](CURVES.md)。
@@ -155,7 +156,7 @@ RAM参数不等于实际cgroup已安装，执行器还需记录实际CPU、memor
   认证/lease及copy-up语义保持相同。纯写压力不冒充这个处理的适用负载。
 - native：同数据、同调用与相同工作量的独立参考，不当成隔离语义等价或单组件消融。
 
-以上列出完整设计的对照边界。当前`workloads_v2_run.py`仅实现guest写回两臂，
+以上列出完整设计的对照边界。历史 `workloads_v2_run.py` 仅实现guest写回两臂，
 其他处理和native仍是后续设计，不能据离线计划中的arm认定已经运行。当前入口
 使用SDK VM及相同prepared rootfs/fixture，未接通普通CLI、网络代理或Immutable
 lower读缓存的所有权认证实验。
@@ -239,34 +240,26 @@ cgroup计量大多是整个owner/环境范围。每case采样窗口、guest dirt
 命中率、单case资源成本或CPU耗时占比；inclusive span不能相加作为精确归因。
 每完成单位的CPU和内存成本，与等待时guest RAM可否卸载分别验证。
 
-## 可执行的计划入口与实施顺序
+## 查看当前计划与复核历史批次
 
 ```sh
-python3 benchmark/filesystem/workloads_v2.py --profile quick \
-  --comparison guest-writeback --output /tmp/filesystem-workloads-v2.json
-python3 benchmark/filesystem/workloads_v2.py --profile quick \
-  --comparison guest-writeback --layer resource
-python3 benchmark/filesystem/workloads_v2.py --profile curves \
-  --comparison lower-read-cache
+mise run benchmark -- micro/filesystem --list
+mise run benchmark -- capacity/filesystem --list
+mise run benchmark -- e2e/filesystem --list
 ```
 
-以上旧离线入口只输出设计catalog、适用case、随机采样计划和所需观测，不执行。
-其中`executor="not_implemented"`、`performance_samples=false`和
-`measured_environments=0`保持原提案语义；它们不是实际采集库存。
-`curves`中的轴也只是deferred规范，没有运行时样本。输出拒绝覆盖。
-`--layer`可分别计划12个机制、4个资源或3个任务锚点，
-并与处理适用性取交集。当前编码7类deferred轴及其子集取点；混合比例、突发量和
-上表中更广的网格仍是未编码的扩展蓝图。native参考须显式选择，不混入A/B区间。
+上述命令只列出当前 Rust/Criterion 计划。层与 `--case` 选择返回给 Criterion 的时钟，
+实测仍执行完整的 19 个用例和 9 种模式，见[运行说明](README.md#user-workloads)。
+旧离线计划中的 `performance_samples=false` 和 `measured_environments=0` 描述设计，
+不是实际采集库存。扩展曲线也不是运行时样本。
 
-当前 Rust/Criterion 入口、制品准备条件及指标选择见[运行说明](README.md#user-workloads)。
-
-准备冻结来源、编译静态payload与SDK driver并生成fixture，在测量外完成；
+历史协议在测量外冻结来源、编译静态payload与SDK driver并生成fixture；
 `--cases M06,M07`可采集明确子集，正式19点省略该选项。计数使用独立新批次的
 `--diagnostic --samples 1`，其计数是包含setup、验证和退出的case生命周期范围，
 不是逐轮工作阶段计数。分析需要matplotlib才能生成SVG/PDF；`--no-plots`仅生成
-CSV/JSON和报告。不能把离线计划JSON交给
-发布器或填进用户表作为新结果。`curves.py`、`guest_writeback_curves.py`
-和CLI冻结入口不改写；扩展曲线、阶段压力插桩与新对照继续单独实施。
+CSV/JSON和报告。不能把离线计划JSON交给发布器或填进用户表作为新结果。
+[历史审计器](../history/filesystem/workloads_v2_audit.py)按批次冻结的命令和校验器核验证据，
+不会用当前的执行器补测。
 
 ## 方法参考
 
