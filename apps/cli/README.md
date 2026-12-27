@@ -493,7 +493,8 @@ pvisor apply ./experiment --path src --dry-run --json
 ```
 
 The picker starts with nothing checked when no positive selection was supplied.
-Use ↑/↓ to move, Space to toggle, `a` for all eligible paths, `n` for none,
+Use ↑/↓ to move, Space to toggle the eligible subtree (`[~]` indicates a
+partial selection), `a` for all eligible paths, `n` for none,
 `d` for a diff, Enter for preview, and `q` to cancel. Preview offers `a` to apply,
 `b` to go back, `d` for a diff, and `q` to quit. Explicit selection with
 `--interactive` preselects matching paths. Execution checks the preview's

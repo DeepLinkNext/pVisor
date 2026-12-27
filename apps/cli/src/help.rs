@@ -302,7 +302,10 @@ fn examples(path: &str) -> &'static [&'static str] {
         "volume" => &["create app-data", "ls"],
         "volume create" | "volume inspect" | "volume rm" => &["app-data"],
         "wait" | "container wait" => &["web", "web db"],
-        "apply" => &["last --path src --dry-run", "last --interactive"],
+        "apply" => &[
+            "edit --interactive",
+            "edit --reviewed REVIEW_ID --path src --dry-run --diff",
+        ],
         "checkpoint" => &["list last", "create last --kind workspace"],
         "checkpoint create" => &["last --kind workspace", "last --kind execution"],
         "checkpoint delete" | "checkpoint show" | "checkpoint verify" => &["last CHECKPOINT_ID"],
@@ -310,12 +313,12 @@ fn examples(path: &str) -> &'static [&'static str] {
         "checkpoint import-base" => &["last ./rootfs"],
         "checkpoint list" => &["last", "last --kind execution --json"],
         "checkpoint verify-base" => &["last BASE_ID"],
-        "drop" => &["../stage-review"],
+        "drop" => &["edit --reviewed REMAINING_REVIEW_ID --json"],
         "feature" => &["list", "--json"],
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
-        "review" => &["last --diff", "../stage-review --json"],
+        "review" => &["edit --diff", "../stage-review --json"],
         #[cfg(target_os = "macos")]
         "spawn" => &[
             "-- echo hello",
