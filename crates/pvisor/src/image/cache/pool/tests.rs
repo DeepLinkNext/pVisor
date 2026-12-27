@@ -2,6 +2,15 @@ use super::*;
 use pvisor_overlay_core::{OverlayCore, backend};
 use std::{collections::BTreeMap, fs};
 
+fn binding(location: &Path, handle: &str, repository: Option<&str>) -> crate::docker::CachedImage {
+    crate::docker::CachedImage {
+        location: location.into(),
+        repository: repository.map(str::to_owned),
+        mirrors: vec![],
+        handle: handle.into(),
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[rstest::rstest]
 #[case::root(0, 0, 0o755, 0o644)]
@@ -52,7 +61,13 @@ fn oci_identity_survives_publication_and_projection(
     let handle = publish_local_image(&pool, &source, &image, "example:identity", "amd64")?;
     let scratch = tmp.path().join("scratch");
     fs::create_dir(&scratch)?;
-    let projection = open_local_image(&pool, None, &[], &handle, "amd64", &image.digest, &scratch)?;
+    let projection = open_local_image(
+        &binding(&pool, &handle, None),
+        "amd64",
+        &image.digest,
+        &scratch,
+        None,
+    )?;
     for root in [image.rootfs.as_path(), projection.root()] {
         for (name, expected) in [
             ("repo", (uid, gid, libc::S_IFDIR | directory)),
@@ -255,13 +270,11 @@ fn http_repository_opens_and_reads_lazily_without_the_publishers_pool() {
     let scratch = temporary.path().join("scratch");
     fs::create_dir(&scratch).unwrap();
     let image = open_local_image(
-        &location,
-        Some(&address),
-        &[],
-        &handle,
+        &binding(&location, &handle, Some(&address)),
         "amd64",
         &digest,
         &scratch,
+        None,
     )
     .unwrap();
     assert!(
@@ -473,23 +486,19 @@ fn images_share_content_survive_source_removal_and_copy_up_without_raw_mirror() 
             ),
             "V2 pool and filesystem share one physical encoding"
         );
-        assert!(
-            open_local_image(&location, None, &[], &handle, "arm64", &digest, &scratch).is_err()
-        );
+        let cached = binding(&location, &handle, None);
+        assert!(open_local_image(&cached, "arm64", &digest, &scratch, None).is_err());
         assert!(
             open_local_image(
-                &location,
-                None,
-                &[],
-                &handle,
+                &cached,
                 "amd64",
                 &format!("sha256:{}", "c".repeat(64)),
-                &scratch
+                &scratch,
+                None
             )
             .is_err()
         );
-        let image =
-            open_local_image(&location, None, &[], &handle, "amd64", &digest, &scratch).unwrap();
+        let image = open_local_image(&cached, "amd64", &digest, &scratch, None).unwrap();
         let path = image.root().join("file");
         assert_eq!(
             backend::read_at(&path, super::super::MAX_READ as u64 - 2, 5)

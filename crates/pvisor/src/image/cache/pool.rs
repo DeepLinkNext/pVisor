@@ -92,15 +92,15 @@ pub(crate) fn published_local_image(
 }
 
 pub(crate) fn open_local_image(
-    location: &Path,
-    repository: Option<&str>,
-    mirrors: &[String],
-    handle: &str,
+    cached: &crate::docker::CachedImage,
     architecture: &str,
     expected_digest: &str,
     scratch: &Path,
+    guest_index: Option<String>,
 ) -> anyhow::Result<DirectImage> {
-    let client = match repository {
+    let handle = cached.handle.as_str();
+    let mirrors = &cached.mirrors;
+    let client = match cached.repository.as_deref() {
         Some(address) => {
             CacheClient::from_binding(super::client::ClientBinding::repository(address, mirrors)?)?
         }
@@ -109,7 +109,7 @@ pub(crate) fn open_local_image(
                 mirrors.is_empty(),
                 "local images cannot have remote mirrors"
             );
-            CacheClient::configured_pool(location, true)?
+            CacheClient::configured_pool(&cached.location, true)?
         }
     };
     let (response, _) = client.request(Request::Open {
@@ -134,13 +134,14 @@ pub(crate) fn open_local_image(
     );
     // There is no persistent decoded-content or metadata mirror for a local pool.
     // Projection owns sparse placeholders and removes them on normal teardown.
-    let source = RemoteFs::new(
+    let mut source = RemoteFs::new(
         client,
         handle.into(),
         scratch.join("unused-block-cache"),
         None,
         false,
     )?;
+    source.guest_index = guest_index;
     DirectImage::new(source, scratch)
 }
 

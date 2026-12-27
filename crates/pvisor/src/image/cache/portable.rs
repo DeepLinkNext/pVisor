@@ -882,7 +882,7 @@ impl PortableCache {
         Ok(bytes)
     }
 }
-fn read_local(path: &std::path::Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+pub(super) fn read_local(path: &std::path::Path, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(file) = std::fs::OpenOptions::new()

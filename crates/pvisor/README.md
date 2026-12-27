@@ -1686,10 +1686,29 @@ objects and there is no automatic remote GC.
 
 `Store::push_image` selects one local catalog snapshot and publishes its portable
 `Image` descriptor through that same exporter; it never pulls a missing source
-or changes the catalog. `Store::pull_image_repository` authenticates that
+or changes the catalog. For representable V1 trees it also uploads
+`guest-index-v1.zst` before `image.json`. The optional `guest_index_v1`
+descriptor binds encoded and decoded lengths and SHA-256 digests to the
+hash-named publication. The compressed `PVIMETA1` region contains directory
+metadata only. The publisher's private cache table, paths on the host and
+file data are excluded. This extension changes the publication URL, not the
+Image Pack handle. Clients with the earlier strict descriptor schema need
+an upgrade before importing an extended publication. Prepared templates
+and caller-supplied templates keep their existing schema.
+
+`Store::pull_image_repository` authenticates that
 descriptor, the original OCI config and the pinned root before atomically
 installing a reference. Existing names require explicit refresh; failed imports
-leave their previous record unchanged. Original configs travel as bounded,
+leave their previous record unchanged. Import retains the extension's pinned
+descriptor, not the index itself. When `rust-native` opens the image, the host
+fetches and verifies the compressed object on a cache miss. The runner verifies
+the decoded bytes, checks the directory layout and reconstructs relative file
+paths before mapping the index. File reads still use the pinned Image Pack
+reader. Linux firmware never needs this object. Older publications and static
+roots without a publication hash keep the client-side builder. A corrupt
+advertised object fails the RNGK open instead of silently changing the image.
+
+Original configs travel as bounded,
 digest-checked `configs/SHA256.json` assets, so inspect, health checks and later
 builds retain the OCI defaults. `Image::inspect` reads only local metadata and
 exposes remote source/handle/digest/platform under `Pvisor`. Prepared templates
