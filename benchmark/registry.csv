@@ -29,6 +29,7 @@ B-LAZY-STARTUP,user-facing,storage/lazy_local_reads.json,criterion-rust,criterio
 B-LAZY-STARTUP,user-facing,storage/lazy_storage.json,criterion-rust,criterion/src/storage/mod.rs,capacity/lazy-store,,How much disk space do individual or combined image sets use?
 B-LAZY-STARTUP,user-facing,storage/lazy_runtime.json,criterion-rust,criterion/src/storage/mod.rs,runtime/lazy-container|capacity/lazy-container,,What is the prepared image startup or memory cost?
 B-LAZY-STARTUP,user-facing,storage/lazy_remote.json,criterion-rust,criterion/src/storage/mod.rs,runtime/remote-image,,How long does remote supply take and how much is transferred?
+B-LAZY-STARTUP,user-facing,storage/image-pack.md,criterion-rust,criterion/src/storage/pack.rs,runtime/image-pack,,When does Image Pack reduce cold start latency and transfer?
 B-OPENSANDBOX-ENG,engineering A/B,startup/opensandbox.json,requires-single-condition-command,,runtime/opensandbox,,How long does sandbox creation take through the SDK?
 B-SANDBOX-ENGINE-ENG,engineering A/B,startup/sandbox_engine.json,requires-single-condition-command,,runtime/sandbox-engine,,How much latency does the guest execution engine add?
 B-OPENSANDBOX-BURST-DIAG,diagnostic,startup/opensandbox_burst.json,requires-single-condition-command,,capacity/opensandbox-burst,,Can ten concurrent creates fit a low memory budget?

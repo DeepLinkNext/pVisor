@@ -44,6 +44,10 @@ Never pull images or build subjects during sampling. VM and staged conditions
 need KVM/FUSE, matching firmware, prepared userspace and the required permissions.
 A live Host listener must match the selected executable digest.
 
+Docker uses the selected CPU pair, a two-CPU quota and 128 MiB of memory
+with no additional swap. These container limits exclude the Docker daemon;
+the VM settings are two vCPUs and 128 MiB of guest RAM, not a host memory cap.
+
 An untimed preflight and three correctness warmups precede Criterion's adaptive
 calibration. Each stream uses flat sampling with 60 statistical samples, a
 one-second Criterion warmup and a five-second target measurement budget.

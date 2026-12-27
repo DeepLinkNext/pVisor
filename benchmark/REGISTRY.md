@@ -172,7 +172,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-DAEMON-WARM-POOL：预留一个 VM 槽位能缩短多少 API 等待 {#b-daemon-warm-pool}
 
-- **角色：** user-facing；在 `startup.md` 独立展示，不与进程到 Ready 的跨后端表合并。
+- **角色：** user-facing；历史结果保留在 `lab-notes/vm-startup-performance-analysis.md#daemon-warm-pool`，不与 `startup.md` 的新实例启动对照合并。
 - **Motivation：** 本地 API 用户要判断是否值得为同规格的短任务预留一个 VM 槽位。
 - **想要的结论：** 冷启动与确认命中的 `Create → Running`、`Create → 首条正确命令完成` 各自的 P50、参考 P95 和配对中位数差的 95% bootstrap 区间。池空回退的耗时和实际命中数单列。
 - **实验设计：** 同一冻结 performance daemon、Linux 固件和本地已准备的 Ubuntu native guest 镜像，Linux x86_64/KVM、每实例 4 vCPU / 256 MiB cgroup 上限。在专用 Linux cgroup v2 scope 内，将观察者与两台 daemon 固定于同四个宿主逻辑 CPU，共用四核 CPU 配额、2 GiB 内存上限和零 swap。两个服务的准入预算、HTTP 客户端与请求完全相同，唯一设置差异为一个 `4cx256M` 槽位。使用 loopback HTTP，不含 SDK 构造、daemon 启动、预热等待和镜像导入；计时包括请求内的镜像接入和实际服务就绪。
@@ -181,7 +181,8 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-LAZY-STARTUP：惰性镜像的本地与远程供给成本 {#b-lazy-startup}
 
-- **入口状态：** 当前 V2 对原生 Docker 的入口为 [storage/lazy_storage.json](storage/lazy_storage.json)、[storage/lazy_runtime.json](storage/lazy_runtime.json)、[storage/lazy_remote.json](storage/lazy_remote.json)、[storage/lazy_local_reads.json](storage/lazy_local_reads.json)，复现前提见 [storage/README.md](storage/README.md)。已有制品的专项入口保留 [startup/image_compare.json](startup/image_compare.json)、[startup/image_lazy_compare.json](startup/image_lazy_compare.json)、[startup/stage_lazy_compare.json](startup/stage_lazy_compare.json)；完整 TurboOCI 四组 `startup/lazy_startup.json` 尚未准备（拒绝测量）。
+- **Image Pack V1 对照：** [协议](storage/image-pack.md)，`mise run benchmark -- runtime/image-pack`。空客户端从 `image pull` 到 `run --rm` 首条正确输出要等多久，传输多少？同一固定 amd64 镜像、同一台 HTTPS 源站，Docker 完整拉取、pVisor 完整拉取和 `--from` 按需导入，后两者各测 Linux 固件和 RNGK。2 CPU、512 MiB，三轮预热、30 轮随机交替，每次冷启动后立即复用缓存启动新实例。分负载报告冷、热 Ready 和完整响应体积；单列发布准备，不混用旧 V2、cache daemon 或 `spawn` 成绩。
+- **独立协议：** V2 对原生 Docker 的入口为 [storage/lazy_storage.json](storage/lazy_storage.json)、[storage/lazy_runtime.json](storage/lazy_runtime.json)、[storage/lazy_remote.json](storage/lazy_remote.json)、[storage/lazy_local_reads.json](storage/lazy_local_reads.json)，复现前提见 [storage/README.md](storage/README.md)。已有制品的专项入口保留 [startup/image_compare.json](startup/image_compare.json)、[startup/image_lazy_compare.json](startup/image_lazy_compare.json)、[startup/stage_lazy_compare.json](startup/stage_lazy_compare.json)；完整 TurboOCI 四组 `startup/lazy_startup.json` 尚未准备（拒绝测量）。
 
 - **文档：** `lazy-image-startup.md`（中英文同步）。
 - **角色：** user-facing。
@@ -195,7 +196,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **历史同执行器对照：** `stage-lazy-20261017-a` 在同一 Host staged 执行器上读取四个文件，
   不测 VM 应用启动。该批次的[来源及两份 CSV 摘要](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/lazy-stage.provenance.json)
   与[原表](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/data/lazy)
-  仅供历史核验。当前页面采用独立的 V2 对原生 Docker 批次；同执行器实验仍可按
+  仅供历史核验。V2 对原生 Docker 批次保留在 `lab-notes/lazy-image-v2-results.md`；同执行器实验仍可按
   [stage 对照协议](startup/README.md#stage-lazy)运行。
 
 - **当前压缩存储全路径复测：** `benchmark/storage/lazy_benefits.py` 复用原生 Docker 库存／运行时适配器，分别以独立 `storage`、`runtime`、`remote` 批次回答本地磁盘、预准备实例成本和按需供给收益。四种固定 amd64 镜像单独及组合库存各三次；运行时三次预热、三十轮随机配对和五组内存协议不变。远程批次以同 digest Ubuntu shell、Python 标准库校验和完整文件遍历／mmap 校验三种工作集独立统计，三次预热、三十轮随机配对，每臂冷客户端后紧接热客户端。Docker 从新的私有 rootless daemon 空库存经只读本机 OCI registry 拉取；pVisor 从预先发布的同镜像 cache 服务经计数代理取数，每对使用空客户端目录，热复用内容但创建新 VM；不清全局页缓存。应用 CPU 0,1、服务 2,3，2 CPU／512 MiB 容器限额与 2 vCPU／512 MiB guest RAM，明确不同边界与辅助进程预算，不声称等整机内存。时钟包括 pull+run 或实际 lazy spawn 到正确 Ready／正常退出，排除服务准备和私有 daemon 启动；服务发布从已验证的压缩 OCI blobs 出发，registry manifest 解析仍需访问上游，单列准备耗时和完整服务库存，不与 loopback Docker 导入作速度比。逐次核对 digest、内容／版本、私有文件、VM Bundle、冷非零／热零内容响应、完整响应计数与资源清理；代理保留原始帧并校验 body digest，统计应用响应而非 WAN wire bytes。任何错误使批次无效，不删慢样本，N30 不报告 P99；分布分离报告簇比例和中位数。整文件扫描不能外推随机写入或 DAX，mmap 指 guest page cache。此用户决策批次不与旧格式、旧 OverlayBD 或 OpenSandbox 工程批次拼接；本地结果可改变用户页的容量／启动判断。
@@ -1264,7 +1265,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-GUEST-KERNEL：为何做 Rust guest 内核、何时值得试用 {#b-guest-kernel}
 
-- **文档：** `guest-kernels.md`（中英文），user-facing。独立于启动与运行时工程门禁。
+- **文档：** `lab-notes/guest-kernels.md`（中英文）保留完整实验记录。用户页按负载组织，在各主题中并列展示同一实验的 Linux 固件和 RNGK 结果，不跨批次补数。
 - **问题与结论：** 在同机预算下，默认 Linux 固件、实验性 Rust native guest 与 Firecracker 在首命令、计算、IPC、内存和文件访问上各有什么取舍？解释对 Agent VM 的架构动机与当前试用边界，区分已支持能力、实测结论和未验证目标。按操作报告中位耗时与同区组差值区间，不合成总分；工程 A/B 与诊断只链接原报告。
 - **设计：** Linux x86_64/KVM，4 vCPU、256 MiB、四个不同物理核的逻辑 CPU，同一静态探针和全新可写根。pVisor 两臂共用 VMM 和 virtio-fs；Firecracker 使用 Linux 与 ext4/virtio-blk，比较整条路径。直接启动从宿主 spawn 到探针首个命令标记；其余 17 项沿用 [guest 探针](vm/guest.md#测量内容)的 4 vCPU 口径。每项先运行一个不取样的区组，再做 30 个三臂区组；每连续六组覆盖随机打乱的全部六种顺序。不丢慢样本；挂载、输出、内容、退出或超时校验失败即停止并保留证据。报告 P50 和配对差的保守至少 95% 符号区间；检查分布形状，无尾分位。未测驻留内存、生产密度、网络、整条 Agent 工作流或等价持久性。
 - **入口：** `mise run benchmark -- vm/guest-kernels`；[复现](vm/guest-kernels.md)。Rust benchmark 工具使用固定样本区组，不使用 Criterion 自适应采样或门禁基线。
