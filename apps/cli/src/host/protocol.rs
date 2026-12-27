@@ -169,14 +169,18 @@ impl SessionCommand {
         let Some((selector, output)) = self.selection() else {
             return Ok(None);
         };
-        let stage = |mount: Option<&Path>| {
-            let source = stage_source::resolve(selector, output, mount)?;
-            pvisor::resolve_run(source.as_deref(), output)
+        use stage_source::MountHint;
+        let mut container = None;
+        let mut stage = |mount: Option<&Path>, hint| {
+            let source = stage_source::resolve(selector, output, mount, hint)?;
+            container = source.container;
+            pvisor::resolve_run(source.path.as_deref(), output)
         };
         let record = match &*self {
-            Self::Review(a) => stage(a.mount.as_deref())?,
-            Self::Drop(a) => stage(a.mount.as_deref())?,
-            Self::Status(_) | Self::Inspect(_) => stage(None)?,
+            Self::Review(a) => stage(a.mount.as_deref(), MountHint::Review(a))?,
+            Self::Drop(a) => stage(a.mount.as_deref(), MountHint::Select)?,
+            Self::Status(_) => stage(None, MountHint::Unsupported("status"))?,
+            Self::Inspect(_) => stage(None, MountHint::Unsupported("inspect --files"))?,
             Self::Checkpoint(_) | Self::Fork(_) | Self::Suspend(_) | Self::Resume(_) => {
                 checkpoint::resolve_source(selector.context("missing state source")?, output)?
             }
@@ -191,11 +195,13 @@ impl SessionCommand {
             Self::Status(a) => a.selector = Some(root),
             Self::Inspect(a) => a.selector = Some(root),
             Self::Review(a) => {
+                a.container = container;
                 a.selector = Some(root);
                 a.mount = None;
             }
             Self::Kill(a) => a.selector = root,
             Self::Drop(a) => {
+                a.container = container;
                 a.selector = root;
                 a.mount = None;
             }

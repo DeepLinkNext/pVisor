@@ -59,7 +59,13 @@ impl Fixture {
 
     fn query(&self, command: &str, args: &[&str]) -> String {
         self.save();
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        let output = self.invoke(command, args);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn invoke(&self, command: &str, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .arg(command)
             .arg(self.record.stage_dir())
             .args(args)
@@ -67,13 +73,28 @@ impl Fixture {
             .env("HOME", self.root.path())
             .current_dir(self.root.path())
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+            .unwrap()
     }
 
     fn json(&self) -> Value {
         serde_json::from_str(&self.review(&["--json"])).unwrap()
+    }
+
+    fn workspace() -> (Self, std::path::PathBuf) {
+        let mut fixture = Self::new(None, Path::new("/unused"));
+        let workspace = fixture.root.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fixture.record.workspace = Some(workspace.clone());
+        fixture.bundle["filesystem"]["target"] = json!(workspace);
+        fixture.enable_overlay();
+        (fixture, workspace)
+    }
+
+    // Unlike query(), do not republish the original record between decisions.
+    fn result(&self, command: &str, flags: &[&str]) -> Value {
+        let output = self.invoke(command, &[&["--json"][..], flags].concat());
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     fn changes(&mut self, paths: &[&str]) {
@@ -167,6 +188,12 @@ fn root_stage_partitions_by_components_and_preserves_every_bundle_field() {
         "environment manifest leaked into default text"
     );
     assert!(text.contains("not a safety certification"));
+    assert!(text.contains("3 project changes; 3 environment; 0 unclassified"));
+    let details = fixture.review(&["--details"]);
+    assert!(
+        details.contains("environment Added etc/config"),
+        "{details}"
+    );
     assert!(!text.contains("sudo"));
     assert!(text.contains("Historical evidence only"));
     assert!(!text.contains("pvisor drop"));
@@ -266,7 +293,7 @@ fn root_stage_diff_contains_only_project_content_and_handoff_matches_platform() 
     assert!(!text.contains("ENVIRONMENT_MARKER"));
     let export_available = cfg!(target_os = "linux");
     assert_eq!(
-        text.contains("--output NEWDIR --path src"),
+        text.contains("--output NEWDIR --path=src"),
         export_available,
         "{text}"
     );
@@ -314,11 +341,11 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
 
     // This tests advisory guidance, not authorization: apply still revalidates
     // the launch contract, completion binding and source before writeback.
-    let text = fixture.review(&[]);
+    let text = fixture.review(&["--details"]);
     let apply_available = cfg!(target_os = "linux");
     assert_eq!(text.contains("pvisor apply"), apply_available, "{text}");
     assert_eq!(
-        text.contains("--path <project-relative-path> --dry-run"),
+        text.contains("--path=result --dry-run --diff"),
         apply_available,
         "{text}"
     );
@@ -334,6 +361,278 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
     );
     assert!(text.contains("pvisor inspect --files"), "{text}");
     assert!(text.contains("pvisor drop"), "{text}");
+}
+
+#[test]
+fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
+    let mut fixture = Fixture::new(None, Path::new("/unused"));
+    let workspace = fixture.root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fixture.record.workspace = Some(workspace.clone());
+    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    fs::write(upper.join("chosen"), "chosen line\n".repeat(30_000)).unwrap();
+    fs::write(upper.join("another"), "UNSELECTED\n").unwrap();
+    fixture.enable_overlay();
+    let review = fixture.json();
+    let args = ["--path=chosen", "--dry-run", "--json"];
+    let plain: Value = serde_json::from_str(&fixture.query("apply", &args)).unwrap();
+    assert!(plain.get("diff").is_none());
+    assert_eq!(plain["status"], "ready");
+    assert_eq!(plain["plan"], review["review_context"]["review_id"]);
+    let plan = plain["plan"].as_str().unwrap();
+    let mut combined: Value = serde_json::from_str(&fixture.query(
+        "apply",
+        &["--path=chosen", "--dry-run", "--json", "--json-diff"],
+    ))
+    .unwrap();
+    let diff = combined.as_object_mut().unwrap().remove("diff").unwrap();
+    assert_eq!(
+        combined
+            .as_object_mut()
+            .unwrap()
+            .remove("diff_summary")
+            .unwrap(),
+        json!({"complete":false, "skipped_files":0, "truncated":true})
+    );
+    assert_eq!(combined, plain);
+    assert_eq!(plain["selected"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["selected"][0]["path"], "chosen");
+    assert_eq!(plain["remaining"]["in_scope"], 1);
+    let text = diff.as_str().unwrap();
+    assert!(text.contains("+chosen line"));
+    assert!(text.ends_with("diff truncated at 262144 bytes\n"));
+    assert!(text.len() <= 512 * 1024);
+    assert!(!text.contains("UNSELECTED"));
+
+    let help = fixture.invoke("apply", &["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--json-diff"));
+    for flags in [
+        vec!["--path=chosen", "--json", "--json-diff"],
+        vec!["--path=chosen", "--dry-run", "--json-diff"],
+        vec!["--path=chosen", "--dry-run", "--json", "--diff"],
+    ] {
+        assert_eq!(fixture.invoke("apply", &flags).status.code(), Some(2));
+    }
+    fs::write(upper.join("another"), "CHANGED\n").unwrap();
+    for preview in [true, false] {
+        let mut flags = vec!["--path=chosen", "--json", "--reviewed", plan];
+        if preview {
+            flags.extend(["--dry-run", "--json-diff"]);
+        }
+        let stale = fixture.invoke("apply", &flags);
+        assert_eq!(stale.status.code(), Some(3), "{stale:?}");
+        let blocked: Value = serde_json::from_slice(&stale.stdout).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert!(blocked.get("diff").is_none());
+    }
+    assert!(!workspace.join("chosen").exists());
+    assert!(!stage.join("apply-ledger.json").exists());
+}
+
+#[test]
+fn compact_review_prioritizes_decisions_and_keeps_evidence_available() {
+    let (fixture, _) = Fixture::workspace();
+    fs::write(fixture.record.stage_dir().join("upper/report"), "ready\n").unwrap();
+    let summary = fixture.review(&[]);
+    assert!(summary.lines().count() <= 20, "{summary}");
+    assert!(summary.contains("Added report") && summary.contains("--interactive --reviewed"));
+    assert!(summary.contains("1 project change; 0 environment; 0 unclassified"));
+    assert!(summary.contains("--details") && !summary.contains("projected env keys"));
+    assert!(!summary.contains("--path=report --dry-run"));
+    let details = fixture.review(&["--details", "--diff"]);
+    for item in [
+        "+ready",
+        "projected env keys",
+        "requested limits",
+        "Bundle:",
+    ] {
+        assert!(details.contains(item), "{details}");
+    }
+    let manual = fixture.query("apply", &["--path", "report", "--dry-run"]);
+    assert!(manual.contains("Selection ID: selection-v1:"));
+    let conflict = fixture.invoke(
+        "apply",
+        &["--path", "report", "--dry-run", "--diff", "--json"],
+    );
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--dry-run --json --json-diff"));
+    for i in 0..9 {
+        fs::write(
+            fixture.record.stage_dir().join(format!("upper/file-{i}")),
+            "text",
+        )
+        .unwrap();
+    }
+    let summary = fixture.review(&[]);
+    assert!(summary.contains("10 project changes") && summary.contains("more project paths"));
+    assert_eq!(summary.matches("  Added ").count(), 8);
+    assert!(!summary.contains("pvisor drop "));
+    let instruction = summary
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("pvisor review "))
+        .unwrap();
+    assert!(instruction.ends_with(" --files"));
+    let files = fixture.review(&["--files"]);
+    assert_eq!(files.matches("  Added ").count(), 10);
+    assert!(files.contains("Added report") && files.contains("0 environment; 0 unclassified"));
+    assert!(!files.contains("Next:") && !files.contains("projected env keys"));
+    assert!(!files.contains("ready\n") && !files.contains(" --reviewed "));
+    assert_eq!(
+        fixture.review(&["--details"]).matches("  Added ").count(),
+        10
+    );
+    assert_eq!(
+        fixture.json()["filesystem"]["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+}
+
+#[test]
+fn interactive_discard_rejects_pipes_and_mixed_authority() {
+    let (fixture, _) = Fixture::workspace();
+    let candidate = fixture.record.stage_dir().join("upper/notes");
+    fs::write(&candidate, "keep").unwrap();
+    let report = fixture.json();
+    let id = report["review_context"]["review_id"].as_str().unwrap();
+    for flags in [&["-i"][..], &["-i", "--json"], &["-i", "--reviewed", id]] {
+        let output = fixture.invoke("drop", flags);
+        assert!(!output.status.success(), "{output:?}");
+        if flags.len() == 1 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("terminal"));
+        }
+        assert_eq!(fs::read(&candidate).unwrap(), b"keep");
+    }
+    for flag in ["--history", "--json", "--diff", "--details"] {
+        assert!(
+            !fixture
+                .invoke("review", &["--files", flag])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn interactive_discard_rechecks_after_unlocked_confirmation() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    fs::write(workspace.join("existing"), "host").unwrap();
+    fs::write(stage.join("upper/notes"), "first").unwrap();
+    fixture.save();
+    let script = r#"
+import os, select, subprocess, sys, time
+from pathlib import Path
+binary, stage = sys.argv[1:]
+notes = Path(stage) / "upper/notes"
+for action, expected in [('cancel', 130), ('default', 130), ('stale', 1), ('confirm', 0)]:
+    master, slave = os.openpty()
+    flags = [] if action == 'default' else ['-i']
+    child = subprocess.Popen([binary, 'drop', *flags, stage], stdin=slave, stdout=slave, stderr=slave)
+    try:
+        buf = b''
+        deadline = time.monotonic()+8
+        while b'[y/N]' not in buf:
+            assert time.monotonic()<deadline and len(buf)<65536, buf
+            if select.select([master], [], [], 0.1)[0]:
+                buf += os.read(master, 4096)
+            else:
+                assert child.poll() is None, buf
+        assert b'Added notes' in buf and b'0 environment; 0 unclassified' in buf, buf
+        assert b'--reviewed' not in buf and b'first' not in buf, buf
+        if action == 'stale':
+            # Another reader must be able to acquire the stage during user input.
+            subprocess.run([binary, 'review', stage, '--files'], timeout=5, check=True, capture_output=True)
+            notes.write_text('other')
+        os.write(master, b'\n' if expected == 130 else b'y\n')
+        assert child.wait(timeout=8) == expected, (action, child.returncode, buf)
+        while select.select([master], [], [], 0)[0]:
+            buf += os.read(master, 4096)
+        if expected == 130:
+            assert b'Nothing discarded' in buf and notes.read_text() == 'first', buf
+        if action == 'stale':
+            assert b'drop plan changed' in buf and notes.read_text() == 'other', buf
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        os.close(master)
+        os.close(slave)
+"#;
+    let result = Command::new("python3")
+        .args(["-c", script, env!("CARGO_BIN_EXE_pvisor")])
+        .arg(&stage)
+        .current_dir(fixture.root.path())
+        .env("HOME", fixture.root.path())
+        .env("PVISOR_RUN_HOME", fixture.root.path().join("runs"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fixture.result("review", &[])["filesystem"]["state"],
+        "discarded"
+    );
+    assert_eq!(fs::read(workspace.join("existing")).unwrap(), b"host");
+    assert!(!workspace.join("notes").exists());
+}
+
+#[test]
+fn compact_review_counts_all_risks_and_prioritizes_them_before_truncation() {
+    let mut fixture = Fixture::new(Some(Path::new("/manual")), Path::new("/"));
+    fixture.changes(&[
+        "manual/1",
+        "manual/2",
+        "manual/3",
+        "manual/4",
+        "manual/5",
+        "manual/6",
+        "manual/7",
+        "manual/8",
+        "manual/9",
+        "manual/zz removed",
+        "manual/zz replaced",
+        "manual/zz opaque",
+        "outside/removed",
+    ]);
+    let changes = &mut fixture.bundle["filesystem"]["changes"];
+    for index in [9, 12] {
+        changes[index]["kind"] = json!("deleted");
+        changes[index]["old_type"] = json!("file");
+        changes[index]["new_type"] = Value::Null;
+    }
+    changes[10]["kind"] = json!("type_changed");
+    changes[10]["old_type"] = json!("directory");
+    changes[11]["kind"] = json!("opaque");
+    changes[11]["new_type"] = json!("directory");
+    let text = fixture.review(&[]);
+    assert!(
+        text.contains("deletions: 2, type changes: 1, opaque directories: 1"),
+        "{text}"
+    );
+    assert!(text.contains("12 project changes; 1 environment; 0 unclassified"));
+    for path in [
+        "Deleted zz removed",
+        "TypeChanged zz replaced",
+        "Opaque zz opaque",
+    ] {
+        assert!(text.find(path).unwrap() < text.find("Added 1").unwrap());
+    }
+    assert!(text.contains("4 more project paths"));
+    assert!(
+        fixture
+            .review(&["--files"])
+            .contains("environment Deleted outside/removed")
+    );
+    assert!(
+        fixture
+            .review(&["--details"])
+            .contains("environment Deleted outside/removed")
+    );
 }
 
 #[test]
@@ -374,6 +673,339 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
 }
 
 #[test]
+fn approval_binds_selection_while_review_covers_the_inventory() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    for name in ["a", "b"] {
+        fs::write(stage.join("upper").join(name), name).unwrap();
+    }
+    let review = fixture.json();
+    let inventory = review["review_context"]["review_id"].as_str().unwrap();
+    let preview = |path| {
+        fixture.result(
+            "apply",
+            &["--reviewed", inventory, "--path", path, "--dry-run"],
+        )
+    };
+    let first = preview("a");
+    let second = preview("b");
+    assert_eq!(first["plan"], second["plan"]);
+    assert_ne!(first["approval_id"], second["approval_id"]);
+    let approval = first["approval_id"].as_str().unwrap();
+    let missing = preview("missing");
+    assert_eq!(missing["status"], "no_changes");
+    assert!(missing.get("approval_id").is_none());
+    for selection in [
+        &["--path", "b"][..],
+        &["--path", "missing"],
+        &["--all"],
+        &["--include", "a"],
+    ] {
+        let flags = [&["--approved", approval, "--json"][..], selection].concat();
+        let output = fixture.invoke("apply", &flags);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let blocked: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert!(blocked.get("approval_id").is_none());
+    }
+    assert!(
+        !fixture
+            .invoke("apply", &["--approved", inventory, "--path", "a"])
+            .status
+            .success()
+    );
+    fs::write(stage.join("upper/b"), "changed").unwrap();
+    assert_eq!(
+        fixture
+            .invoke("apply", &["--approved", approval, "--path", "a"])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert!(!stage.join("apply-ledger.json").exists());
+    assert_eq!(fs::read_dir(workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn project_relative_deletion_requires_exact_confirmation_when_cwd_also_matches() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    let src = workspace.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(stage.join("upper/src")).unwrap();
+    for dir in ["", "src"] {
+        fs::write(workspace.join(dir).join("app.py"), dir).unwrap();
+        fs::write(stage.join("upper").join(dir).join(".wh.app.py"), "").unwrap();
+    }
+    let review = fixture.json();
+    let run = |path: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .arg("apply")
+            .arg(&stage)
+            .args(["--path", path, "--json"])
+            .args(flags)
+            .current_dir(&src)
+            .env("HOME", fixture.root.path())
+            .output()
+            .unwrap()
+    };
+    for path in ["app.py", "./app.py"] {
+        let blocked = run(
+            path,
+            &[
+                "--reviewed",
+                review["review_context"]["review_id"].as_str().unwrap(),
+            ],
+        );
+        assert_eq!(blocked.status.code(), Some(3), "{blocked:?}");
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("src/app.py"));
+    }
+    assert!(!stage.join("apply-ledger.json").exists());
+    assert!(workspace.join("app.py").exists() && src.join("app.py").exists());
+    let preview = fixture.result("apply", &["--dry-run", "--path", "./app.py"]);
+    let accepted = run(
+        "./app.py",
+        &["--approved", preview["approval_id"].as_str().unwrap()],
+    );
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(!workspace.join("app.py").exists() && src.join("app.py").exists());
+    assert!(run("src/app.py", &[]).status.success());
+    assert!(!src.join("app.py").exists());
+}
+
+#[test]
+fn moved_workspace_is_not_an_empty_baseline() {
+    let (fixture, workspace) = Fixture::workspace();
+    fs::write(workspace.join("notes"), "original").unwrap();
+    fs::write(fixture.record.stage_dir().join("upper/notes"), "proposal").unwrap();
+    assert!(fixture.review(&["--diff"]).contains("Modified notes"));
+    let original = fixture.json();
+    let review_id = original["review_context"]["review_id"].as_str().unwrap();
+    fs::rename(workspace, fixture.root.path().join("archive")).unwrap();
+    let review = fixture.result("review", &[]);
+    assert_eq!(
+        review["review_context"]["unavailable_reason"],
+        "target_unavailable"
+    );
+    assert!(review["review_context"]["review_id"].is_null());
+    assert!(review["filesystem"].is_null());
+    assert_eq!(review["handoff"]["classification_available"], false);
+    let text = fixture.review(&["--diff"]);
+    assert!(text.contains("REVIEW INCOMPLETE") && text.contains("--history"));
+    assert!(!text.contains("Added notes") && !text.contains("+proposal"));
+    assert_eq!(
+        fixture
+            .invoke("apply", &["--all", "--dry-run"])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert!(
+        !fixture
+            .invoke("drop", &["--reviewed", review_id])
+            .status
+            .success()
+    );
+    assert!(fixture.record.stage_dir().join("upper/notes").exists());
+}
+
+#[test]
+fn selected_diff_distinguishes_text_from_skipped_content() {
+    let (fixture, _) = Fixture::workspace();
+    let upper = fixture.record.stage_dir().join("upper");
+    fs::write(upper.join("small"), "text\n").unwrap();
+    fs::write(upper.join("binary"), b"a\0b").unwrap();
+    fs::write(upper.join("large"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    fixture.json();
+    for (path, skipped) in [("small", 0), ("binary", 1), ("large", 1)] {
+        let result = fixture.result("apply", &["--path", path, "--dry-run", "--json-diff"]);
+        assert_eq!(
+            result["diff_summary"],
+            json!({"complete":skipped == 0, "skipped_files":skipped, "truncated":false})
+        );
+    }
+}
+
+#[test]
+fn operator_can_distinguish_pending_committed_and_unreadable_evidence() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    fs::write(stage.join("upper/other"), "pending").unwrap();
+    fixture.json();
+    let ledger = stage.join("apply-ledger.json");
+    for phase in ["prepared", "target_applied", "committed"] {
+        let bytes = serde_json::to_vec(&json!({"schema_version":2,"records":[{
+            "schema_version":2,"apply_id":"attempt-1","created_at_unix_ms":1,
+            "overlay_id":"review-fixture","overlay_generation":1,"target":workspace,
+            "selection":{},"changes":[{"path":"keep","kind":"added"}],
+            "state":phase,"remaining_changes":1
+        }]}))
+        .unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+        let status = fixture.result("status", &[]);
+        let lifecycle = fixture.result("status", &["--lifecycle"]);
+        assert_eq!(lifecycle["writeback_checked"], false);
+        assert_eq!(lifecycle["state"], "completed");
+        assert_eq!(status["schema_version"], 3);
+        assert_eq!(status["state"], "completed");
+        let summary = &status["apply_summary"];
+        assert_eq!(summary["phase"], phase);
+        assert_eq!(summary["pending"], usize::from(phase != "committed"));
+        let detail = fixture.result("review", &["--history"]);
+        assert_eq!(detail["summary"], *summary);
+        assert_eq!(detail["batches"][0]["changes"][0]["path"], "keep");
+        let review = fixture.result("review", &[]);
+        let context = &review["review_context"];
+        assert_eq!(context["apply_summary"], *summary);
+        if phase != "committed" {
+            assert_eq!(context["unavailable_reason"], "pending_apply");
+            assert!(context["review_id"].is_null());
+            assert!(
+                String::from_utf8_lossy(&fixture.invoke("review", &["--history"]).stdout)
+                    .contains("RECOVERY REQUIRED")
+            );
+        }
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+    }
+    fs::write(&ledger, b"[").unwrap();
+    let review = fixture.result("review", &[]);
+    assert_eq!(
+        review["review_context"]["unavailable_reason"],
+        "ledger_unreadable"
+    );
+    assert!(review["review_context"]["review_id"].is_null());
+    assert!(!fixture.invoke("review", &["--history"]).status.success());
+    assert_eq!(fs::read(ledger).unwrap(), b"[");
+}
+
+#[test]
+fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
+    reviewed_batch(false);
+}
+
+#[test]
+fn reviewed_deletion_survives_guarded_discard_and_retry() {
+    reviewed_batch(true);
+}
+
+fn reviewed_batch(delete: bool) {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    if delete {
+        fs::write(workspace.join("keep"), "obsolete\n").unwrap();
+        fs::write(upper.join(".wh.keep"), b"").unwrap();
+    } else {
+        fs::write(upper.join("keep"), "keep\n").unwrap();
+    }
+    fs::write(upper.join("discard"), "not approved\n").unwrap();
+    fixture.save();
+    let review = fixture.result("review", &[]);
+    let id = review["review_context"]["review_id"].as_str().unwrap();
+    let preview = fixture.result(
+        "apply",
+        &[
+            "--reviewed",
+            id,
+            "--path",
+            "keep",
+            "--dry-run",
+            "--json-diff",
+        ],
+    );
+    assert_eq!(preview["plan"], id);
+    assert_eq!(preview["selected"][0]["path"], "keep");
+    let diff = preview["diff"].as_str().unwrap();
+    assert!(diff.contains(if delete { "-obsolete" } else { "+keep" }));
+    assert!(!diff.contains("not approved"));
+    assert_eq!(workspace.join("keep").exists(), delete);
+    let approved = preview["approval_id"].as_str().unwrap();
+    let applied = fixture.result("apply", &["--approved", approved, "--path", "keep"]);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["remaining"]["in_scope"], 1);
+    assert_eq!(applied["execution"]["ledger_confirmed"], true);
+    let history = fixture.result("review", &["--history"]);
+    assert_eq!(
+        history["batches"][0]["apply_id"],
+        applied["execution"]["apply_id"]
+    );
+    assert_eq!(history["batches"][0]["phase"], "committed");
+    let stale = fixture.invoke("drop", &["--reviewed", id]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    let next = fixture.result("review", &[]);
+    assert_eq!(next["filesystem"]["changes"][0]["path"], "discard");
+    let remaining = next["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, remaining);
+    for status in ["dropped", "already_dropped"] {
+        let receipt = fixture.result("drop", &["--reviewed", remaining]);
+        assert_eq!(receipt["status"], status);
+        assert_eq!(receipt["session_id"], next["review_context"]["session_id"]);
+    }
+    let terminal = fixture.result("review", &[]);
+    assert_eq!(terminal["filesystem"]["state"], "discarded");
+    assert!(terminal["review_context"]["review_id"].is_null());
+    if delete {
+        assert!(!workspace.join("keep").exists());
+    } else {
+        assert_eq!(fs::read(workspace.join("keep")).unwrap(), b"keep\n");
+    }
+    assert!(!workspace.join("discard").exists());
+}
+
+#[test]
+fn fresh_review_can_discard_the_remainder_and_retry_without_reapplying() {
+    let (fixture, workspace) = Fixture::workspace();
+    fs::write(workspace.join("accepted"), "preserve").unwrap();
+    let stage = fixture.record.stage_dir();
+    fs::write(stage.join("upper/unused"), "discard").unwrap();
+    let reviewed = fixture.json();
+    let id = reviewed["review_context"]["review_id"].as_str().unwrap();
+    for expected in ["dropped", "already_dropped"] {
+        let receipt = fixture.result("drop", &["--reviewed", id]);
+        assert_eq!(
+            receipt,
+            json!({"operation":"drop","schema_version":1,"session_id":"review-fixture","status":expected})
+        );
+        assert_eq!(fs::read(workspace.join("accepted")).unwrap(), b"preserve");
+        assert!(!workspace.join("unused").exists());
+        assert!(!stage.join("upper").exists());
+    }
+}
+
+#[test]
+fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
+    let (fixture, _) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    fs::write(upper.join("a"), "first").unwrap();
+    let reviewed = fixture.json();
+    let id = reviewed["review_context"]["review_id"].as_str().unwrap();
+    let text = fixture.review(&["--diff"]);
+    assert!(
+        text.lines().any(
+            |line| line.contains("pvisor drop ") && line.ends_with(&format!("--reviewed {id}"))
+        )
+    );
+
+    fs::write(upper.join("b"), "later").unwrap();
+    let refused = fixture.invoke("drop", &["--reviewed", id, "--json"]);
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("drop plan changed"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(upper.join("a")).unwrap(), b"first");
+    assert_eq!(fs::read(upper.join("b")).unwrap(), b"later");
+    assert!(!stage.join("apply-ledger.json").exists());
+    assert_ne!(
+        fixture.result("review", &[])["review_context"]["review_id"],
+        id
+    );
+}
+
+#[test]
 fn empty_and_terminal_stages_do_not_offer_mutations() {
     for (state, message) in [
         ("staged", "No pending changes"),
@@ -399,7 +1031,9 @@ fn environment_only_changes_are_pending_but_not_a_project_selection() {
     assert!(text.contains("0 project changes"), "{text}");
     assert!(text.contains("including environment changes"), "{text}");
     assert!(text.contains("pvisor review") && text.contains("--json"));
-    assert!(text.contains("pvisor drop"));
+    assert!(!text.contains("pvisor drop"));
+    let details = fixture.review(&["--details"]);
+    assert!(details.contains("environment Added other") && details.contains("pvisor drop"));
     assert!(!text.contains("pvisor apply") && !text.contains("pvisor export"));
 }
 

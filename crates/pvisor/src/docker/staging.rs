@@ -5,6 +5,17 @@ use pvisor_core::overlay::{ApplyRecordState, OverlayState};
 
 const BINDING: &str = "pvisor.docker_staged_bind";
 
+/// An image selector needs an explicit, exact guest mount before stage lookup.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}; available guest targets: {targets:?}")]
+pub struct MountSelectionError {
+    reason: &'static str,
+    /// Resolved container ID for an unambiguous follow-up command.
+    pub id: String,
+    /// Staged guest destinations only, in configuration order.
+    pub targets: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ChangeState {
@@ -32,12 +43,21 @@ impl ChangeState {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(super) struct Changes {
+pub(super) struct Changes<'a> {
     state: ChangeState,
     stage_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mounts: Vec<MountChanges<'a>>,
 }
 
-impl Changes {
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct MountChanges<'a> {
+    destination: &'a Path,
+    state: ChangeState,
+}
+
+impl<'a> Changes<'a> {
     pub(super) fn foreground(selected: &RunRecord) -> Self {
         let state = if selected.state.is_stopped() {
             observe_changes(selected, None).unwrap_or(ChangeState::Unknown)
@@ -47,38 +67,51 @@ impl Changes {
         Self {
             state,
             stage_count: 1,
+            mounts: Vec::new(),
         }
     }
 
-    pub(super) fn image(store: &Store, instance: &Instance) -> Self {
-        let mounts = instance
-            .config
-            .mounts
+    pub(super) fn image(store: &Store, instance: &'a Instance) -> Self {
+        let confirmed = instance.generation.len() == 32
+            && instance.generation.bytes().all(|c| c.is_ascii_hexdigit())
+            && instance.config.mounts.iter().any(|mount| mount.staged)
+            && stopped(store, instance).is_ok();
+        Self::from_mounts(&instance.config.mounts, |index, mount| {
+            if !confirmed {
+                return ChangeState::Unknown;
+            }
+            let stage = path(store, &instance.id, &instance.generation, index);
+            RunRecord::read(&stage)
+                .and_then(|record| {
+                    observe_changes(&record, Some(&binding(store, instance, index, mount)))
+                })
+                .unwrap_or(ChangeState::Unknown)
+        })
+    }
+
+    fn from_mounts(
+        config: &'a [Mount],
+        mut observe: impl FnMut(usize, &Mount) -> ChangeState,
+    ) -> Self {
+        let mounts: Vec<_> = config
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.staged);
-        let stage_count = mounts.clone().count();
-        let state = if stage_count == 0 {
-            ChangeState::NotStaged
-        } else if instance.generation.len() != 32
-            || !instance.generation.bytes().all(|c| c.is_ascii_hexdigit())
-            || stopped(store, instance).is_err()
-        {
-            ChangeState::Unknown
-        } else {
-            mounts
-                .map(|(index, mount)| {
-                    let stage = path(store, &instance.id, &instance.generation, index);
-                    RunRecord::read(&stage)
-                        .and_then(|record| {
-                            observe_changes(&record, Some(&binding(store, instance, index, mount)))
-                        })
-                        .unwrap_or(ChangeState::Unknown)
-                })
-                .reduce(ChangeState::combine)
-                .unwrap_or(ChangeState::Unknown)
-        };
-        Self { state, stage_count }
+            .filter(|(_, mount)| mount.staged)
+            .map(|(index, mount)| MountChanges {
+                destination: &mount.target,
+                state: observe(index, mount),
+            })
+            .collect();
+        let state = mounts
+            .iter()
+            .map(|mount| mount.state)
+            .reduce(ChangeState::combine)
+            .unwrap_or(ChangeState::NotStaged);
+        Self {
+            state,
+            stage_count: mounts.len(),
+            mounts,
+        }
     }
 }
 
@@ -154,7 +187,7 @@ pub(super) fn validate_mounts(config: &mut Create) -> anyhow::Result<()> {
     );
     ensure!(
         !config.auto_remove,
-        "--rm conflicts with staged bind mounts; remove explicitly after review"
+        "--rm conflicts with staged bind mounts; omit --rm and use --name NAME. After exit: pvisor review NAME --files. Apply or discard remaining changes before pvisor rm NAME."
     );
     for mount in &mut config.mounts {
         validate_target(&mount.target)?;
@@ -265,14 +298,33 @@ impl Store {
             .enumerate()
             .filter(|(_, m)| m.staged)
             .collect();
-        let (index, selected) = if let Some(target) = mount {
-            staged.iter().copied().find(|(_, m)| m.target == target).context("--mount must exactly name a staged bind guest target; ordinary mounts cannot be reviewed/applied/dropped")?
-        } else {
-            ensure!(
-                staged.len() == 1,
-                "container requires exactly one staged bind to omit --mount; select an exact guest target"
-            );
-            staged[0]
+        let selection_error = |reason| {
+            if staged.is_empty() {
+                return anyhow::anyhow!(
+                    "no staged binds configured; only :stage binds support review/apply/drop"
+                );
+            }
+            MountSelectionError {
+                reason,
+                id: instance.id.clone(),
+                targets: staged.iter().map(|(_, m)| m.target.clone()).collect(),
+            }
+            .into()
+        };
+        let (index, selected) = match mount {
+            Some(target) => staged
+                .iter()
+                .copied()
+                .find(|(_, m)| m.target == target)
+                .ok_or_else(|| {
+                    selection_error("--mount must exactly name a staged bind guest target")
+                })?,
+            None if staged.len() == 1 => staged[0],
+            None => {
+                return Err(selection_error(
+                    "container requires exactly one staged bind",
+                ));
+            }
         };
         ensure!(
             !instance.generation.is_empty(),
@@ -502,11 +554,38 @@ pub(super) struct PreviousStages {
     _partial: Vec<StagedRunLease>,
 }
 
-pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
+/// A stopped container still owns changes. The identifiers describe the
+/// blocked operation, not permission to discard or remove anything.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "container has unaccepted staged changes. Review first: pvisor review {selector} --diff. Resolve all stages before start/remove; export alone does not clear them."
+)]
+pub struct PendingStage {
+    /// Stable container identity at the failed operation.
+    pub id: String,
+    /// Catalog name at the failed operation.
+    pub name: String,
+    /// Exact guest destination for an image bind, absent for foreground tasks.
+    pub mount: Option<PathBuf>,
+    selector: String,
+}
+
+pub(super) fn require_resolved(
+    record: &RunRecord,
+    id: &str,
+    name: &str,
+    mount: Option<&Path>,
+) -> anyhow::Result<()> {
     let overlay = record.overlay.as_ref().context("missing stage overlay")?;
+    let selector = match mount.and_then(Path::to_str) {
+        Some(target) if !target.chars().any(char::is_control) => {
+            format!("{id} --mount '{}'", target.replace('\'', "'\\''"))
+        }
+        _ => id.to_owned(),
+    };
     ensure!(
         !pvisor_overlay_core::apply::has_pending_applies(overlay)?,
-        "container stage has pending apply ledger; reconcile before start/remove"
+        "container stage has pending apply ledger; do not retry or remove. Preserve the stage and target. Inspect: pvisor review {selector} --history"
     );
     if !matches!(
         overlay.state,
@@ -514,7 +593,12 @@ pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
     ) {
         ensure!(
             runtime::overlay_changes(overlay, &record.overlay_lowers)?.is_empty(),
-            "container has unaccepted staged changes; apply/drop before start/remove"
+            PendingStage {
+                id: id.into(),
+                name: name.into(),
+                mount: mount.map(Path::to_owned),
+                selector
+            }
         );
     }
     Ok(())
@@ -601,7 +685,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                 "failed admission has unexpected stage state; reconcile before start/remove"
             );
         }
-        require_resolved(&record)?;
+        require_resolved(&record, &instance.id, &instance.name, Some(&mount.target))?;
         previous._stages.push(Stage {
             record,
             _directory: directory,
@@ -677,6 +761,49 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::mixed(ChangeState::Partial, "partial", "mixed")]
+    #[case::uncertain(ChangeState::Unknown, "unknown", "unknown")]
+    #[case::intent(
+        ChangeState::RecoveryRequired,
+        "recovery_required",
+        "recovery_required"
+    )]
+    fn inspect_projects_only_staged_destinations_once(
+        #[case] second: ChangeState,
+        #[case] expected: &str,
+        #[case] aggregate: &str,
+    ) {
+        let mounts = ["/work", "/readonly", "/data"].map(|target| Mount {
+            source: format!("/private{target}").into(),
+            target: target.into(),
+            staged: target != "/readonly",
+            read_only: target == "/readonly",
+            volume: None,
+        });
+        let mut observed = Vec::new();
+        let changes = Changes::from_mounts(&mounts, |index, _| {
+            observed.push(index);
+            if index == 0 {
+                ChangeState::Applied
+            } else {
+                second
+            }
+        });
+        assert_eq!(observed, [0, 2]);
+        assert_eq!(
+            json!(changes),
+            json!({"State":aggregate,"StageCount":2,"Mounts":[
+                {"Destination":"/work","State":"applied"},
+                {"Destination":"/data","State":expected}
+            ]})
+        );
+        assert_eq!(
+            json!(Changes::from_mounts(&mounts[1..2], |_, _| unreachable!())),
+            json!({"State":"not_staged","StageCount":0})
+        );
+    }
+
+    #[rstest::rstest]
     #[case::ordinary(0, "not_staged")]
     #[case::before_start(2, "unknown")]
     fn inspect_counts_only_configured_stages(#[case] count: usize, #[case] state: &str) {
@@ -695,10 +822,20 @@ mod tests {
         }
         let mut instance = store.create(config).unwrap();
         let changes = || store.inspect_container("test").unwrap()["Pvisor"]["Changes"].clone();
-        assert_eq!(changes(), json!({"State":state,"StageCount":count}));
         if count == 0 {
+            assert_eq!(changes(), json!({"State":state,"StageCount":count}));
             return;
         }
+        let check = |aggregate: &str, first: &str, second: &str| {
+            assert_eq!(
+                changes(),
+                json!({"State":aggregate,"StageCount":count,"Mounts":[
+                    {"Destination":"/work-0","State":first},
+                    {"Destination":"/work-1","State":second}
+                ]})
+            );
+        };
+        check(state, "unknown", "unknown");
         instance.generation = uuid();
         instance.state = "starting".into();
         store.save(&instance).unwrap();
@@ -707,7 +844,7 @@ mod tests {
         complete(&mut stages, 0).unwrap();
         drop(stages);
         finish_instance(&store, &mut instance, 0, None).unwrap();
-        assert_eq!(changes()["State"], "staged");
+        check("staged", "staged", "staged");
         SessionService::drop(
             &Default::default(),
             DropRequest {
@@ -718,9 +855,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(changes()["State"], "mixed");
+        check("mixed", "dropped", "staged");
         fs::remove_file(stage.join("completion.json")).unwrap();
-        assert_eq!(changes()["State"], "unknown");
+        check("unknown", "unknown", "staged");
     }
 
     #[test]
@@ -771,7 +908,9 @@ mod tests {
             assert_eq!(row["State"]["ExitCode"], 7);
             assert_eq!(
                 row["Pvisor"]["Changes"],
-                json!({"State": state, "StageCount":1})
+                json!({"State": state, "StageCount":1,"Mounts":[
+                    {"Destination":"/workspace","State":state}
+                ]})
             );
         };
         check("staged");

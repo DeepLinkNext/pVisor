@@ -435,6 +435,7 @@ fn workspace_checkpoint_and_fork_keep_the_registered_parent_identity() {
     let conflict = cli(&["fork", "coding", "--name", "coding", "--stage", "../child"]);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("container name already in use"));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("pvisor ps -a --no-trunc"));
     assert!(!root.join("child").exists());
     let branch = cli(&[
         "fork",

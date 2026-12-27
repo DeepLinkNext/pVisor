@@ -199,7 +199,9 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
                 Some("container") => store.inspect_container(selector)?,
                 _ => match store.find_container(selector)? {
                     Some(container) => store.container_metadata(&container)?,
-                    None => store.inspect_image(selector)?,
+                    None => store
+                        .find_image_metadata(selector)?
+                        .with_context(|| format!("No such container or image: {selector}"))?,
                 },
             }
         };
@@ -292,6 +294,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         ]
     });
     let now_ms = pvisor::unix_now_ms();
+    let mut changes = Vec::new();
     if !args.quiet {
         if let Some(format) = &format {
             if let Some(header) = format.header() {
@@ -327,8 +330,18 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
     }
     entries.sort_by_key(|(created, ..)| std::cmp::Reverse(*created));
     for (created_ms, container, listing) in entries {
-        let metadata = if format.is_some() || !args.filters.is_empty() {
+        let staged = match &listing {
+            Listing::Image(i) => i.config.mounts.iter().any(|mount| mount.staged),
+            Listing::Staged(_) => true,
+        };
+        let metadata = if format.is_some()
+            || !args.filters.is_empty()
+            || (table.is_some() && args.all && staged)
+        {
             match &listing {
+                Listing::Image(_) if format.is_none() && args.filters.is_empty() => {
+                    store.container_metadata(container).unwrap_or(Value::Null)
+                }
                 Listing::Image(_) => store.container_metadata(container)?,
                 Listing::Staged(status) => status.inspect(),
             }
@@ -384,6 +397,16 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
             let data = formatted_row(&row, args.no_trunc, config, &metadata);
             println!("{}", format.render(&data)?);
         } else if let Some(table) = &mut table {
+            if args.all {
+                changes.push(if staged {
+                    metadata["Pvisor"]["Changes"]["State"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                        .to_owned()
+                } else {
+                    "-".to_owned()
+                });
+            }
             table.push(terminal_row(
                 &row,
                 args.no_trunc,
@@ -396,7 +419,19 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         }
     }
     if let Some(table) = table {
-        write_table(&mut io::stdout().lock(), &table)?;
+        if !changes.iter().any(|state| state != "-") {
+            write_table(&mut io::stdout().lock(), &table)?;
+            return Ok(0);
+        }
+        let states = std::iter::once("CHANGES".to_owned()).chain(changes);
+        let rows: Vec<_> = table
+            .into_iter()
+            .zip(states)
+            .map(|([id, image, command, age, status, ports, name], state)| {
+                [id, image, command, age, status, state, ports, name]
+            })
+            .collect();
+        write_table(&mut io::stdout().lock(), &rows)?;
     }
     Ok(0)
 }

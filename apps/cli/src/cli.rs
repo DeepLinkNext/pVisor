@@ -31,6 +31,9 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Check local Host and VM prerequisites without running a workload.
+    #[command(long_about = crate::doctor::HELP)]
+    Doctor(crate::doctor::Args),
     /// Check VM access and firmware availability.
     VmCheck {
         /// Emit bounded structured preflight evidence.
@@ -56,7 +59,7 @@ pub(crate) enum Command {
     Apply(apply::ApplyArgs),
     /// Discard pending changes without removing the container.
     #[command(
-        long_about = "Discard all remaining changes in the selected stage, including environment changes outside the project. Use --mount for a specific staged bind. Review first: drop cannot restore discarded files, undo accepted writes or reverse external effects. It does not remove the container."
+        long_about = "Discard all remaining changes in the selected stage, including environment changes outside the project. Terminal input prompts by default; Enter cancels. Use -i to require a terminal. Scripts should use --reviewed ID: without it, non-terminal input or --json discards immediately. Use --mount for a specific staged bind. Drop cannot restore discarded files, undo accepted writes or reverse external effects. To confirm discard and release one stopped @host or @root name together, use pvisor rm -i NAME."
     )]
     Drop(status::SelectArgs),
     /// Show task status and execution evidence.
@@ -78,10 +81,11 @@ pub(crate) enum Command {
 
 #[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
-  pvisor run --rm alpine:3.20 echo hello
+  pvisor doctor
   pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
   pvisor review edit --diff
   pvisor apply edit --path hello.txt --dry-run
+  pvisor run --rm alpine:3.20 echo hello
   pvisor run -it --name experiment @root /bin/sh
   pvisor review experiment --diff
   pvisor apply experiment --path src --dry-run
@@ -106,7 +110,7 @@ fn root_command_groups(command: &clap::Command) -> String {
         let group = match sub.get_name() {
             "apply" | "drop" | "review" => &mut changes,
             "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
-            "daemon" | "feature" | "vm-check" => &mut infrastructure,
+            "daemon" | "doctor" | "feature" | "vm-check" => &mut infrastructure,
             "spawn" => &mut legacy,
             "export" | "help" => &mut docker,
             name if docker::DockerCommand::has_subcommand(name) => &mut docker,
@@ -354,11 +358,13 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")
     {
-        apply::render_error(
-            true,
-            options.iter().any(|arg| arg == "--dry-run"),
-            &error.to_string(),
-        );
+        let mut message = error.to_string();
+        if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            && options.iter().any(|arg| arg == "--diff")
+        {
+            message.push_str("\nFor a JSON preview with text diffs use --dry-run --json --json-diff instead of --diff.");
+        }
+        apply::render_error(true, options.iter().any(|arg| arg == "--dry-run"), &message);
         finish(if unknown { 125 } else { 2 });
         return Ok(());
     }
@@ -393,7 +399,11 @@ fn dispatch(
 ) -> anyhow::Result<()> {
     if !matches!(
         command,
-        Command::Feature(_) | Command::VmCheck { .. } | Command::Container(_) | Command::Daemon(_)
+        Command::Feature(_)
+            | Command::Doctor(_)
+            | Command::VmCheck { .. }
+            | Command::Container(_)
+            | Command::Daemon(_)
     ) {
         mark_session_start(startup_entry);
     }
@@ -415,6 +425,7 @@ fn dispatch(
         return Ok(());
     }
     let request = match command {
+        Command::Doctor(args) => return crate::doctor::print(args),
         Command::VmCheck { json } => return vm_check::print(json),
         Command::Feature(query) => return query.print(&features),
         Command::Daemon(args) => return crate::daemon::dispatch(*args),

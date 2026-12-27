@@ -31,6 +31,16 @@ The experimental `Pvisor.Changes` object contains `State` and `StageCount`.
 `Changes`; the default columns stay the same. A failed command can leave edits,
 and a successful exit does not accept them.
 
+For image containers with staged binds, `Pvisor.Changes.Mounts` lists those
+binds in configuration order. Each entry contains only `Destination` (the
+exact guest path for `review --mount`) and `State`. Before a confirmed exit,
+each state is `unknown`. The array is absent for `@host`, `@root` and images
+without staged binds. For example, to find which bind needs recovery:
+
+```bash
+pvisor inspect edit | jq -r '.[0].Pvisor.Changes.Mounts[]? | select(.State == "recovery_required") | .Destination'
+```
+
 | `State` | Meaning |
 | --- | --- |
 | `not_staged` | No staged binds. Direct writes and image rootfs changes are outside this summary. |
@@ -104,7 +114,8 @@ The schema number belongs to the output format, not the CLI as a whole. `status 
 | `workspace_checkpoint_count` | Number of workspace checkpoints |
 | `execution` | Durable Session state, suspended head, active Execution and checkpoint/capture/resume/fork request counts; null without native handoff |
 | `workspace_generation` | Integer, or null without an overlay |
-| `apply_batch_count` | Number of previous apply batches |
+| `apply_batch_count` | All recorded batches, including incomplete ones |
+| `apply_summary` | `committed`, `pending`, `batch_id`, `phase`. The last two describe the latest pending batch, otherwise the latest commit. Missing summary from an older owner means unknown. |
 | `observations.filesystem/network` | Aggregate counters with `source` (`live` or `durable`), overflow counts and at most five bounded denied samples; null when unavailable |
 | `filesystem` | `changed_files`, `whiteouts`, `sample_paths`, `samples_truncated`; null without staging |
 
@@ -112,9 +123,31 @@ Base summaries are limited to 256 KiB. Each path/destination sample is limited t
 
 Review outputs add `review_context` to the Bundle: `session_id`, `execution_id`, nullable `checkpoint_id`, `workspace_generation`, `file_view`, and `execution_evidence`. Execution evidence remains historical; the selected filesystem view is refreshed at review time, including after apply/drop. Reviewing a checkpoint selects its saved files without rerunning its workload.
 
-`review_context.review_id` is optional. Pass it to [`apply --reviewed`](cli.md#apply)
+`review_context.review_id` is optional. Pass it to [`apply --reviewed`](cli.md#apply) or `drop --reviewed`
 to check the same staged contents. Checkpoints, terminal stages and inventories
 that cannot be confirmed (for example, pending apply recovery) omit this field.
+
+After partial acceptance, obtain a new ID from the remaining inventory. A successful
+`drop --reviewed ID --json` returns `schema_version: 1`, `operation: "drop"`,
+`session_id` and `status` (`dropped` or `already_dropped`). The latter means an
+existing discard decision, not a new approval. On failure check the nonzero exit
+and stderr; never retry without the ID.
+
+When `apply --help` lists `--json-diff`, use `apply SOURCE --path PATH --dry-run --json --json-diff`
+to collect the plan and selected diff under the same locks. A `ready` preview
+adds a `diff` string to the schema-1 result. Diff bodies share 256 KiB;
+the string including skip and truncation notices is limited to 512 KiB.
+An empty string does not prove the files are unchanged. Ordinary `--json`
+and blocked or failed previews omit `diff`. Locks end before approval.
+`plan` identifies the inventory, not the selection. A nonempty ready preview
+also returns `approval_id`. After approval repeat the same source and selection
+with `--approved` and that ID. If revalidation fails, start a new review.
+
+If `review_context.review_id` is absent, stop. Check `unavailable_reason`
+and `apply_summary` inside that context. `pending_apply` or `ledger_unreadable`
+means preserve the original stage and target. `review SOURCE --history --json`
+returns history schema 1 with `summary` and `batches` (ID, generation, phase,
+changes relative to `target`). An unreadable ledger is an error, not zero batches.
 
 All checkpoint success envelopes include `schema_version = 1`, `operation`, and `session_id`:
 

@@ -164,6 +164,18 @@ struct DirectoryEntry {
     attr: Option<FileAttr>,
 }
 
+impl DirectoryEntry {
+    fn dirent_ino(&self) -> u64 {
+        // Bash skips zero as a deleted directory slot. Match libfuse's
+        // FUSE_UNKNOWN_INO without turning an unmaterialized entry into a pin.
+        if self.ino == 0 {
+            u64::from(u32::MAX)
+        } else {
+            self.ino
+        }
+    }
+}
+
 pub(super) struct Mutation {
     handle: CacheHandle,
     effects: Effects,
@@ -1881,7 +1893,12 @@ impl OverlayFs {
             return;
         };
         for (index, entry) in entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(entry.ino, (index + 1) as i64, entry.kind, &entry.name) {
+            if reply.add(
+                entry.dirent_ino(),
+                (index + 1) as i64,
+                entry.kind,
+                &entry.name,
+            ) {
                 break;
             }
         }
@@ -3733,6 +3750,7 @@ mod tests {
         );
         assert!(entries.iter().all(|e| e.attr.is_none()));
         assert!(entries[2..].iter().all(|e| e.ino == 0));
+        assert!(entries.iter().all(|e| e.dirent_ino() != 0));
         assert!(!overlay.by_path.contains_key(Path::new("a")));
         let fh = overlay.allocate_handle();
         overlay.open_directories.insert(fh, entries);
@@ -3742,6 +3760,7 @@ mod tests {
         let b = overlay.directory_entry_attr(fh, 3).unwrap();
         assert_eq!(a.size, 19);
         assert_eq!(a.ino, b.ino);
+        assert_eq!(overlay.open_directories[&fh][2].dirent_ino(), a.ino);
         assert_eq!(overlay.open_directories[&fh].len(), 4);
         overlay.reclaim_inode(a.ino);
         assert!(overlay.nodes.contains_key(&a.ino));

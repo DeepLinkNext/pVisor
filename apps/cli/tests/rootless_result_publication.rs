@@ -2,6 +2,7 @@
 
 use pvisor::RunBundle;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -68,10 +69,7 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
             command
         };
         let destination = if seed % 2 == 0 {
-            let path = exports.join("result");
-            fs::create_dir(&path).unwrap();
-            fs::write(path.join("obstruction"), b"owned-obstruction").unwrap();
-            path
+            exports.join("result")
         } else {
             fs::write(exports.join("blocked"), b"owned-obstruction").unwrap();
             exports.join("blocked/result")
@@ -83,27 +81,45 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
         let payload = format!("seed-{seed}-");
         let expected = payload.repeat(chunks as usize);
         let script = format!(
-            "set -eu; printf once >> effects; \
+            "set -eu; printf R; read -r proceed; printf once >> effects; \
              i=0; while test \"$i\" -lt {chunks}; do printf '{payload}' >> temporary; i=$((i+1)); done; \
              mv temporary accepted; printf scratch > scratch; \
              mv original renamed; printf changed > renamed; exit {exit}"
         );
-        let output = command()
+        let mut child = command()
             .args([
                 "spawn",
                 "--no-agent-defaults",
                 "--safe",
                 "--overlaynet-deny-all",
                 "--stdio",
-                "capture",
+                "inherit",
                 "--stage",
             ])
             .arg(&stage)
             .arg("--result-file")
             .arg(&destination)
             .args(["--", "/bin/sh", "-c", &script])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        // Occupy the destination after admission but before the workload exits.
+        let mut ready = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"R");
+        if seed % 2 == 0 {
+            fs::create_dir(&destination).unwrap();
+            fs::write(destination.join("obstruction"), b"owned-obstruction").unwrap();
+        }
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("RunResult"),

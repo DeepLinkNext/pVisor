@@ -215,7 +215,9 @@ try:
     assert row['Id'].startswith(short) and row['Name']=='/coding'
     assert row['Config']['Image']=='@host' and row['Pvisor']['Executor']=='host'
     assert row['Id']==json.loads(cli('status','last','--lifecycle','--json'))['run']['run_id']
-    assert 'already in use' in cli('run','--name','coding','--network','none','@host','true',ok=False)
+    conflict = cli('run','--name','coding','--network','none','@host','true',ok=False)
+    assert 'already in use: coding (running)' in conflict and 'pvisor ps -a' in conflict, conflict
+    assert 'launch request' not in conflict and 'pvisor review' not in conflict, conflict
     while cli('logs','coding')!='started':
         assert time.monotonic()<deadline, 'missing live stdout'
         time.sleep(.05)
@@ -230,10 +232,82 @@ try:
     assert cli('inspect','--format','{{.State.ExitCode}}','coding')=='7'
     assert cli('logs','coding')=='started'
     assert '+signalled' in cli('review','coding','--diff')
-    assert 'unaccepted' in cli('rm','-f','coding',ok=False)
-    cli('drop','coding')
+    def terminal(*args):
+        master, slave = os.openpty()
+        try:
+            p = subprocess.run([binary,*args],cwd=work,env=env,stdin=slave,stdout=slave,
+                               stderr=subprocess.PIPE,timeout=10)
+            assert p.returncode == 0, p.stderr
+            import select
+            data = b''
+            while select.select([master],[],[],0)[0]:
+                data += os.read(master,4096)
+            return data.decode()
+        finally:
+            os.close(master)
+            os.close(slave)
+    listing = terminal('ps','-a')
+    assert 'CHANGES' in listing and 'staged' in listing, listing
+    assert 'CHANGES' not in cli('ps','-a')
+    assert cli('ps','-a','--format','{{.Changes}}') == 'staged'
+    assert terminal('ps','-aq').strip() == short
+    review = terminal('review','coding','--diff')
+    for line in ['pvisor apply coding --interactive','pvisor drop -i coding','pvisor export coding']:
+        assert line in review, review
+    assert '--reviewed' not in review and str(root/'runs') not in review, review
+    assert '--reviewed' in terminal('review','coding','--details')
+    conflict = cli('run','--name','coding','@host','true',ok=False)
+    assert 'pvisor review coding --files' in conflict and 'launch request' not in conflict, conflict
+    refused = cli('cp',f'coding:{work}/result','../copied',ok=False)
+    assert 'pvisor export coding --path=result -o ../build-results' in refused, refused
+    assert not (root/'copied').exists()
+    exported = cli('export','coding','--path=result','-o','../build-results')
+    assert 'pvisor rm -i coding' in exported, exported
+    assert (root/'build-results/files/result').read_text().strip() == 'signalled'
+    refused = cli('rm','-f','coding',ok=False)
+    assert 'unaccepted' in refused and 'pvisor drop -i coding' in refused and 'pvisor apply coding' in refused, refused
+    assert 'pvisor rm coding' in refused and 'pvisor review coding --diff' in refused, refused
+    assert 'pvisor rm -i coding' in refused, refused
+    assert 'terminal' in cli('rm','-i','coding',ok=False)
+    (work/'coding').write_text('unrelated')
+    refused = cli('rm','coding',ok=False)
+    assert f"pvisor review {row['Id']} --diff" in refused and 'pvisor drop -i coding' not in refused, refused
+    assert (work/'coding').read_text() == 'unrelated'
+    (work/'coding').unlink()
+    assert 'pvisor rm coding' in cli('drop','coding')
+    assert 'dropped' in terminal('ps','-a')
     cli('rm','coding')
     assert not cli('ps','-aq')
+    cli('run','--name','coding','@host','sh','-c','echo temporary > scratch')
+    import select
+    for answer, expected in [(b'\n',130),(b'y\n',0)]:
+        master, slave = os.openpty()
+        child = subprocess.Popen([binary,'rm','-i','coding'], cwd=work, env=env,
+                                 stdin=slave,stdout=slave,stderr=slave)
+        try:
+            data = b''
+            deadline = time.monotonic()+10
+            while b'[y/N]' not in data:
+                assert time.monotonic()<deadline and len(data)<65536, data
+                if select.select([master],[],[],0.1)[0]:
+                    data += os.read(master,4096)
+                else:
+                    assert child.poll() is None, data
+            assert b'coding' in data and b'Added scratch' in data and b'release' in data, data
+            os.write(master,answer)
+            assert child.wait(timeout=8)==expected, data
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+        if expected == 130:
+            assert 'Added scratch' in cli('review','coding','--files')
+    assert not cli('ps','-aq') and not (work/'scratch').exists()
+    assert (root/'build-results/files/result').read_text().strip()=='signalled'
+    cli('run','--name','coding','@host','true')
+    cli('rm','coding')
 finally:
     if owner.poll() is None:
         owner.terminate()

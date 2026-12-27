@@ -15,12 +15,9 @@ Everything after `--` is literal workload input. For network access, a terminal 
 
 Use `pvisor ps -a` to [find a stopped container](sessions.md). Native tasks can also be addressed by stage directory. See the [executor guides](../guides/executors/index.md) for environment limits and [platform support](platforms.md) for Windows.
 
-On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two
-groups, each sorted alphabetically. **Docker-compatible Commands** lists
-container and image commands such as `run` and `inspect`. **Agent Commands**
-lists task workflows such as `spawn` and `review`, along with pVisor tools
-such as `vm-check` and the built-in `daemon` command and installed `replay` companion.
-Examples after the options show how to run a container and review staged changes.
+On Unix, `pvisor --help` groups commands by task. Look under **Infrastructure**
+for [`doctor`](#doctor) and [`vm-check`](#vm-check), **Core changes** for
+`review`, `apply` and `drop`, and **Legacy entry points** for `spawn`.
 
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show examples
@@ -47,8 +44,13 @@ Existing experiments, plugins and replay can keep using `spawn`. No removal date
 | `--cpu N` | Image, `@root` | Alias for `--cpus N`. Use one spelling and a whole vCPU count. |
 | `--memory SIZE` | Image, `@root` | Accepts `KiB`, `MiB`, `GiB` as well as Docker sizes. Prefer `MiB` or `GiB` when migrating: `run` treats `MB` and `GB` as binary units, `spawn` as decimal. |
 | `--timeout DURATION` | `@host`, `@root` | Workload deadline, distinct from `--stop-timeout`. Use `ms`, `s`, `m` or `h`; bare numbers mean milliseconds. |
-| `--result-file FILE` | `@host`, `@root` | Writes the final `RunResult` JSON directly on the host, outside task storage, even for a nonzero workload exit. This file is not staged. |
+| `--result-file FILE` | `@host`, `@root` | Writes the final `RunResult` JSON to a new private host file (`0600`) outside task storage, even for a nonzero workload exit. This file is not staged. |
 | `--no-agent-defaults` | `@host`, `@root` | Skip personal Agent configuration and presets. Already enabled on `@root`. Use `--network none` to explicitly disable egress. |
+
+For `run`, `spawn` and `--spec`, choose a fresh `--result-file` path each time.
+If the path already exists, even as a dangling symlink, pVisor refuses to start
+the workload. If it appears during execution, the CLI reports an export error
+without replacing it. Check the workload's effects before retrying.
 
 For a Linux x86_64/KVM experiment that needs host tools in an offline VM, choose an unused name and result path:
 
@@ -158,8 +160,9 @@ foreground container. Linux FUSE, user namespaces
 and the required sandbox controls must be available. Failure never retries
 with direct workspace writes.
 
-`--name` sets the container name. `-i` and `-t` request inherited stdio; `-t`
-requires an existing terminal. `@host` now defaults to `--network none`, its
+`--name` sets the container name. Without `-i` or `-t`, `@host` detaches
+terminal input but preserves pipes and redirected files. Use `-i` for terminal
+input; `-t` requires an existing terminal. `@host` defaults to `--network none`, its
 only supported mode. A private network namespace blocks external IP traffic.
 Program names grant no network access. Gateway capture is off; configured
 Gateway routes and scoped network policies cause startup to fail. Existing
@@ -429,6 +432,8 @@ For a newly started, filesystem-isolated Linux host task, use
 sandbox and ends when the main workload exits. Paused tasks and the
 Landlock-only Host path reject attachment. Use
 `pvisor status SELECTOR --lifecycle --json` for lightweight lifecycle polling.
+`writeback_checked: false` means `completed` describes execution only. Use
+full status or `review --history --json` to check pending writes.
 
 See [Host and Guest AgentCtl](../design/architecture.md#host-agentctl) for
 control ownership and the [record matrix](../design/records-and-versions.md)
@@ -610,6 +615,14 @@ stopped task can still be reviewed and applied or dropped.
 
 ## Review pending changes {#review}
 
+`pvisor review edit` counts project, environment and unclassified changes.
+It flags deletions, type changes and opaque directories across scopes and
+lists up to eight project paths, prioritizing those risks. Use `pvisor review edit --files`
+for every recorded path by scope, without contents, logs or action suggestions.
+Use `--details` for execution evidence and guarded commands. `--details --diff` adds the project diff.
+`status edit --review` keeps the detailed view. `--json` and `--history`
+are separate from `--details`.
+
 After the workload stops, run `pvisor review edit --diff`. The outcome describes
 the original execution; the current stage shows what still needs a decision.
 A failed task can leave useful but incomplete results. A checkpoint or historical
@@ -626,13 +639,18 @@ to reconcile available receipts. Preserve the stage if evidence is missing.
 
 ```bash
 pvisor apply SOURCE [OPTIONS]
-pvisor review edit --diff
+pvisor review edit --details --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
-pvisor apply edit --reviewed "$REVIEW_ID" --path src
+pvisor apply edit --approved "${APPROVAL_ID:?}" --path src
 pvisor review edit --diff
 ```
 
 Use the ID printed in the `apply` suggestion from that review as `REVIEW_ID`.
+Set `APPROVAL_ID` to the Selection ID from the approved dry run, not `REVIEW_ID`.
+For a ready text preview, copy the suggested `pvisor apply ... --approved ...`
+command after checking the selection and diff. It preserves the exact paths and
+filters. Simply removing `--dry-run` does not bind your write to this preview.
+If a diff was skipped or truncated, inspect the files separately before deciding.
 For automation, read `review_context.review_id` from the same `review --json`
 result you inspected. If absent, stop rather than retrying without the check.
 The ID covers the source, scope and **all staged changes**, including binary
@@ -656,14 +674,16 @@ Writeback cannot be redirected to an arbitrary directory. `apply` rejects
 
 | Argument | Contract |
 | --- | --- |
-| `--path RELATIVE_PATH` | Select this path and descendants; repeatable. |
+| `--path RELATIVE_PATH` | Relative to the project root (`/` for `--rootfs`), not the current directory. Selects descendants; repeatable. |
 | `--reviewed ID` | Require the reviewed plan for preview or execution. Without it, the command resolves the current source independently. |
+| `--approved ID` | Require the preview's `approval_id` and exactly the same explicit selection, including option order within each repeatable list. Unlike the inventory ID, it binds selected paths and dependencies. Incompatible with `--reviewed` and `--interactive`. |
 | `--include GLOB` | Select paths using git-style globs; repeatable. Quote globs against shell expansion. |
 | `--exclude GLOB` | Exclude matching paths; repeatable. Exclusions take precedence. Alone, requires `--interactive`. |
 | `--all` | Select every change in the current scope. Allows `--exclude`; conflicts with `--path` and `--include`. |
 | `-i`, `--interactive` | Open the terminal picker; explicit positive selections preselect matching paths. Conflicts with `--dry-run` and `--json`. |
 | `--dry-run` | Read-only preflight: selected changes, required dependencies, blockers and remaining counts. Does not consume staged changes. |
 | `--diff` | Bounded text diffs, skipping binary content. Requires `--dry-run`; conflicts with `--json`. |
+| `--json-diff` | Collect selected text diffs under the preview locks. `diff_summary` reports `complete`, `skipped_files` and `truncated`. Check `required` separately. |
 | `--json` | One schema-version-1 result object on stdout; requires `--path`, `--include` or `--all`, and never opens a picker. Diagnostics go to stderr. |
 | `--store DIR` | task lookup storage, default `.pvisor/capture`. |
 | `--mount GUEST` | Select the exact staged-bind guest target for a container name/ID; optional for one staged bind, required for multiple. |
@@ -676,6 +696,10 @@ are rejected, even on a terminal unless `--interactive` is explicit. Positive
 selection executes without prompting unless you add `--interactive` or choose
 `--dry-run`. Empty, absolute and `..`-containing selection paths are rejected.
 
+In the picker, Space on a directory toggles its eligible subtree. `[~]` means
+partial selection: unchecking a child does not reselect it via its parent.
+Check the final preview for dependencies. Scripted `--path` remains recursive.
+
 The planner displays explicitly `selected` changes separately from `required`
 dependencies such as new parent directories or hard-link peers. A dependency
 cannot silently cross the project boundary or override an exclusion; such a
@@ -686,7 +710,7 @@ applying: preimage checks do not provide a multi-file transaction.
 
 In the picker, ↑/↓ moves, Space toggles, `a` selects all eligible paths, `n`
 clears selection, `d` shows a diff, Enter opens preview, and `q` cancels.
-Excluded paths cannot be checked. In preview, `a` applies, `b` returns to the
+Excluded paths cannot be checked. In preview, only `y` applies, `b` returns to the
 picker, `d` shows a diff, and `q` quits. Execution pins the source and checks the
 preview's expected-plan token. If the plan changes, it shows a fresh preview
 and requires confirmation again.
@@ -751,9 +775,19 @@ confirmed committed intent. Errors before source resolution may have null
 | `1` | Execution or service error. |
 | `130` | Interactive cancellation. |
 
-An execution with no matching changes prints `No matching staged changes` and
-succeeds without broadening the selection. An empty dry-run is a `ready` result
-with no selected changes. A blocked preflight makes no target changes. A pending
+When both project-relative and current-directory interpretations match staged
+paths, direct project writeback stops. Use `--interactive` or preview the intended
+project-relative selection and repeat it with `--approved`. `--reviewed` alone
+does not confirm the selection.
+
+An execution with no matches succeeds without broadening the selection.
+An empty `--path` preview returns `no_changes` (exit 0); other empty previews
+remain `ready`. Neither issues an approval ID. A skipped or truncated text
+diff has `diff_summary.complete: false`, even when the plan can be approved.
+If `review_context.file_view` is `target_unavailable`, the original comparison
+root could not be verified. No current filesystem inventory or review ID is
+provided; preserve the stage and check `review --history`.
+A blocked preflight makes no target changes. A pending
 apply is blocked without implicit recovery: preserve the stage, its existing
 `apply-ledger.json` and recovery evidence for inspection and explicit
 reconciliation. No new recovery CLI or automatic repair on retry is provided.
@@ -778,11 +812,31 @@ changes. Review again before applying; the export may omit dependencies.
 
 ## Discard the remainder {#drop}
 
-Use `pvisor drop edit` only when you want to discard **all** remaining changes
-in the stage, including environment changes outside the project. For multiple
+After each partial apply, run `pvisor review edit --diff` again. Discard affects
+**all** remaining changes, including those outside the project. For multiple
 staged binds, select one with `--mount` as in the [bind examples](#container-staged-binds).
+
+- **Terminal:** `pvisor drop -i edit` lists the current paths, not a content diff.
+  Only `y` followed by Enter confirms. Enter alone cancels (exit 130). The
+  confirmation is bound to that list and its content, not to an earlier review.
+  A change during the prompt blocks the discard. Requires terminal input and
+  output; incompatible with `--reviewed` and `--json`.
+- **Scripts:** `pvisor drop edit --reviewed ID` checks the exact inventory from
+  the review you approved. Read `review_context.review_id` from that review's JSON.
+
+With terminal input, plain `drop edit` asks for confirmation and requires
+terminal output. Use `-i` to require a terminal even in a script. Without
+`--reviewed` or `-i`, redirected input or `--json` discards immediately. `--json` reports
+`dropped` or `already_dropped` on success. If the plan changed, review again;
+if an apply is pending, reconcile it first. See [batch decisions](../guides/review-apply.md).
 Drop cannot undo accepted host writes or external effects. It leaves the
 container in place; use `pvisor rm edit` separately after resolving all stages.
+
+For one stopped `@host` or `@root` task with pending changes, use
+`pvisor rm -i edit` to review all remaining paths, discard them and release
+the name with one confirmation. Enter cancels both. Exported copies and applied
+files remain. If release fails after discard, check `pvisor ps -a --no-trunc`
+before retrying plain `rm` by ID. This shortcut does not remove image containers.
 
 <span id="session-checkpoint-management"></span>
 
@@ -1143,6 +1197,8 @@ hidden project configuration file.
 
 `--spec` executes a prepared JSON `RunSpec` on the host. It requires
 `--result-file` and accepts only `--stage` and `--executor host` alongside it.
+Like ordinary `spawn`, it requires a new path outside task storage. The JSON
+wraps the `RunResult` in `result` alongside `agentctl`.
 Set timeouts, resource limits and policy in the JSON itself. Other options
 and replacement commands are rejected before execution.
 
@@ -1376,6 +1432,34 @@ pause or a true read-access heat detector. No production-density gain is promise
 On Linux, a fresh VM with dedup enabled and no explicit `vm.ram_backing` uses private anonymous RAM eligible for KSM. This path does not support whole-VM offload. Explicit writable RAM backing keeps shared mappings and skips dedup advice.
 
 The runner calls `handle.advise_ram_dedup()` explicitly and writes a best-effort installation report to stderr; advice failure does not stop execution. Linux advice covers ordinary private anonymous RAM and restored private COW mappings. Live `MAP_SHARED` RAM is skipped without mapping conversion; macOS reports unsupported for otherwise eligible mappings. `accepted_bytes` means advice was accepted for those ranges, not merged bytes, savings or an enabled KSM scanner. No global KSM settings change and no new service is required. See [current integration and evidence](../design/memory-optimization/deduplication.md#direction) for eligibility, snapshot ownership and validation limits.
+
+### Check local prerequisites {#doctor}
+
+```bash
+pvisor doctor
+pvisor doctor --json
+```
+
+Run this check in the same terminal or runner that will launch the task.
+An outer sandbox can change which directory owners, devices and namespaces
+the process sees. If an ownership check fails, verify the executable path and
+UID mapping rather than changing system directory permissions.
+
+Read the checks for your intended mode. Missing VM firmware does not rule out
+`@host`, and a successful KVM probe says nothing about Host staging. A preflight
+does not run your workload, boot a guest or prove isolation. Verify staging with
+the [first-run exercise](../start/first-run.md#agent-style).
+
+Exit 0 means the report was produced, **not** that all checks passed. In
+schema 1, `operation` is `doctor`. Read `checks.owner_executable`, `checks.fuse`,
+`checks.filesystem_namespaces` and `checks.network_namespaces`. Each has a
+`status` (`available`, `unavailable`, `unknown` or `unsupported`) and `reason`.
+`unknown` is not a pass; `unsupported` can mean the probe itself is not
+implemented on this platform. The FUSE check opens the device without mounting.
+`vm` contains the [VM report](#vm-check); `next_steps` gives guidance for
+`host`, `root`, `image` and `staged_bind`.
+`cli_version` identifies the build version. `host_checks_passed` requires all
+four Host checks to be `available`, independent of VM availability.
 
 ### VM availability preflight {#vm-check}
 

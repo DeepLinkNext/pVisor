@@ -22,10 +22,11 @@ from pathlib import Path
 
 LIMIT = 32768
 REGULAR_SCENARIOS = ("chain", "conflict", "symlink", "rebind", "project_all", "nested_all")
-FAULT_SCENARIOS = ("parallel_apply", "parallel_drop", "live_cancel", "kill_apply")
+KILL_SCENARIOS = ("kill_apply", "kill_after_partial")
+FAULT_SCENARIOS = ("parallel_apply", "parallel_drop", "live_cancel", *KILL_SCENARIOS)
 SCENARIOS = (*REGULAR_SCENARIOS, *FAULT_SCENARIOS)
 # A named 40-round cycle; round-dependent seeds vary payloads and race order.
-DEFAULT_SCENARIOS = (*SCENARIOS,) * 4
+DEFAULT_SCENARIOS = tuple(name for name in SCENARIOS if name != "kill_after_partial") * 4
 UNCOVERED = [
     "owner/runner-specific SIGKILL and host power loss",
     "automatic pending-apply recovery (pending is observed, never repaired by the driver)",
@@ -416,6 +417,27 @@ def apply_object(result, exit_code, status=None):
     return obj
 
 
+def interrupted_batch(records, prior, gate, project, names):
+    require(len(records) == len(prior) + 1, "expected exactly one new apply intent")
+    require(records[:-1] == prior, "prior commits changed")
+    current = records[-1]
+    require(
+        current["apply_id"] and all(r["apply_id"] != current["apply_id"] for r in prior),
+        "missing or reused apply identity",
+    )
+    if gate:
+        require(current["apply_id"] == gate["confirmed"]["apply_id"], "gated apply ID changed")
+    expected = sorted(str((project / name).relative_to("/")) for name in names)
+    require(
+        sorted(change["path"] for change in current["changes"]) == expected
+        and sorted(current["planned_paths"]) == expected,
+        "unexpected fault batch paths",
+    )
+    state = current["state"]
+    require(state in ("prepared", "target_applied", "committed"), "unexpected apply ledger state")
+    return state
+
+
 def committed_completion(run, completion):
     if not run or not completion:
         return False
@@ -649,6 +671,7 @@ class Driver:
         self.oracle("drop never undoes target", snapshot(self.project), before)
         self.oracle("drop never writes environment", snapshot(self.sentinel), outside)
         require((result["exit"] == 0) == success, "unexpected drop exit")
+        return result
 
     def run_case(self):
         self.case = self.root / f"case-{self.round:07d}"
@@ -858,7 +881,7 @@ class Driver:
     def fault_case(self, rng):
         names = (
             [f"payload-{index:02d}" for index in range(64)]
-            if self.scenario == "kill_apply"
+            if self.scenario in KILL_SCENARIOS
             else ["race.txt"]
         )
         old = b"original\n" if len(names) == 1 else b"A" * 65536
@@ -877,6 +900,8 @@ class Driver:
         script = "set -eu\n" + "\n".join(
             f"cp {shlex.quote(str(source))} {shlex.quote(name)}" for name in names
         )
+        if self.scenario == "kill_after_partial":
+            script += "\numask 022\nprintf accepted > accepted.txt"
         script += (
             f"\nprintf %s staged-environment > {shlex.quote(str(self.sentinel / 'sentinel'))}\n"
         )
@@ -913,7 +938,7 @@ class Driver:
         require(result["exit"] == 23, "fault fixture did not complete real VM workload")
         self.oracle("fault stage host unchanged", snapshot(self.project), initial)
         self.oracle("fault stage environment unchanged", snapshot(self.sentinel), environment)
-        if self.scenario == "kill_apply":
+        if self.scenario in KILL_SCENARIOS:
             return self.kill_apply(rng, names, old, new, environment)
         return self.parallel_case(rng, old, new, environment)
 
@@ -1120,6 +1145,26 @@ class Driver:
         return self.finish_case("unknown_verified", retain=True)
 
     def kill_apply(self, rng, names, old, new, environment):
+        prior = []
+        accepted = None
+        if self.scenario == "kill_after_partial":
+            before = content_snapshot(self.project)
+            applied = self.apply(["--path", "accepted.txt"], status="applied")
+            prior = self.ledger()["records"]
+            execution = applied["execution"]
+            require(
+                execution["applied"] == 1
+                and execution["ledger_confirmed"] is True
+                and len(prior) == 1
+                and prior[0]["state"] == "committed"
+                and prior[0]["apply_id"] == execution["apply_id"],
+                "partial apply lacks a single confirmed commit",
+            )
+            before["accepted.txt"] = dict(
+                mode=stat.S_IFREG | 0o644, sha256=hashlib.sha256(b"accepted").hexdigest()
+            )
+            self.oracle("only accepted file published", content_snapshot(self.project), before)
+            accepted = snapshot(self.project)["accepted.txt"]
         upper_before = content_snapshot(self.stage / "upper")
         command = self.start_command(["apply", self.stage, "--all", "--json"])
         self.injections["miss"] += 1
@@ -1169,13 +1214,11 @@ class Driver:
             upper=snapshot(self.stage / "upper"),
         )
         self.oracle("kill-apply environment unchanged", snapshot(self.sentinel), environment)
-        states = [record.get("state") for record in ledger["records"]]
-        require(
-            all(state in ("prepared", "target_applied", "committed") for state in states),
-            "unexpected apply ledger state",
-        )
+        state = interrupted_batch(ledger["records"], prior, gate, self.project, names)
         old_hash, new_hash = hashlib.sha256(old).hexdigest(), hashlib.sha256(new).hexdigest()
         target = snapshot(self.project)
+        if accepted is not None:
+            self.oracle("previously accepted file unchanged", target["accepted.txt"], accepted)
         for name in names:
             require(
                 target.get(name, {}).get("sha256") in (old_hash, new_hash),
@@ -1184,7 +1227,7 @@ class Driver:
             require(target[name]["mode"] == stat.S_IFREG | 0o644, "crash target mode changed")
         # A crash can leave the product's private atomic-publication temp namespace.
         for name, item in target.items():
-            if name == "." or name in names:
+            if name == "." or name in names or (accepted is not None and name == "accepted.txt"):
                 continue
             require(
                 name.split("/")[0].startswith(".pvisor-apply-")
@@ -1197,23 +1240,34 @@ class Driver:
                     stat.S_ISDIR(item["mode"]) and not item["mode"] & 0o077,
                     "crash publication namespace is not private",
                 )
-        pending = any(state != "committed" for state in states)
+        pending = state != "committed"
         if injected:
             require(
                 result["exit"] == -signal.SIGKILL,
                 "injection did not kill the observed apply process",
             )
-            require(bool(states), "observed Prepared ledger disappeared after kill")
+        if state != "prepared":
+            require(
+                all(target[name]["sha256"] == new_hash for name in names),
+                "published ledger disagrees with completed project payload",
+            )
         if pending:
-            if "prepared" in states:
+            if state == "prepared":
                 self.oracle(
                     "Prepared retains all upper payload",
                     content_snapshot(self.stage / "upper"),
                     upper_before,
                 )
-            self.apply(["--all", "--dry-run"], code=3, status="blocked", preview=True)
+            for flags in (["--all", "--dry-run"], ["--all"]):
+                refusal = self.apply(flags, code=3, status="blocked", preview="--dry-run" in flags)
+                require(
+                    "pending apply" in " ".join(refusal["blockers"]).lower()
+                    and refusal.get("execution") is None,
+                    "expected pending apply refusal before execution",
+                )
             before = snapshot(self.stage)
-            self.drop(success=False)
+            drop = self.drop(success=False)
+            require("pending apply" in drop["stderr"].lower(), "missing pending drop refusal")
             after = snapshot(self.stage)
             for tree in (before, after):
                 tree.get("session.lock", {}).pop("mtime_ns", None)
@@ -1221,17 +1275,8 @@ class Driver:
                 tree.get("session.lock", {}).pop("size", None)
                 tree.get("session.lock", {}).pop("sha256", None)
             self.oracle("pending drop retains ledger and upper", after, before)
-        else:
-            require(
-                bool(states) and all(state == "committed" for state in states),
-                "apply exited without a ledger or a gated fault",
-            )
-            require(
-                all(target[name]["sha256"] == new_hash for name in names),
-                "Committed ledger disagrees with completed project payload",
-            )
         # Keep the real ledger, upper, temporary publication state and bounded logs.
-        return self.finish_case("pass" if injected else "miss", retain=True)
+        return self.finish_case("pass" if injected and pending else "miss", retain=True)
 
     def run(self):
         failure = None

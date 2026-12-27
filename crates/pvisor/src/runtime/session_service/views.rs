@@ -1,8 +1,43 @@
-use super::{ServiceContext, SessionSelection, SessionService, check_selected_record};
+use super::{
+    ApplySummary, ServiceContext, SessionSelection, SessionService, check_selected_record,
+};
 use crate::RunBundle;
-
 use crate::runtime::RunRecord;
 use anyhow::Context;
+use pvisor_core::overlay::{ApplyRecordState, ChangeEntry, OverlayState};
+
+/// Read-only writeback evidence. Paths are relative to the recorded overlay
+/// target, not necessarily the project. No target files are read or replayed.
+#[derive(serde::Serialize)]
+pub struct ApplyHistory {
+    /// History format version, independent of the status schema.
+    pub schema_version: u16,
+    /// Run whose current stage was inspected.
+    pub session_id: String,
+    /// Selected execution when recorded.
+    pub execution_id: Option<String>,
+    /// Recorded overlay root for interpreting paths.
+    pub target: std::path::PathBuf,
+    /// Current disposition, including a terminal discard.
+    pub stage_state: OverlayState,
+    /// Aggregate phase counts.
+    pub summary: ApplySummary,
+    /// Oldest to newest. A prepared batch does not prove any path was written.
+    pub batches: Vec<ApplyBatch>,
+}
+
+/// Historical batch projection without private preimages.
+#[derive(serde::Serialize)]
+pub struct ApplyBatch {
+    /// Stable ledger identifier.
+    pub apply_id: String,
+    /// Stage generation at admission.
+    pub generation: u64,
+    /// Last durable phase, not proof that files still match today.
+    pub phase: ApplyRecordState,
+    /// Recorded changes, including paths needed by the selection.
+    pub changes: Vec<ChangeEntry>,
+}
 
 pub struct ReviewRequest {
     pub session: SessionSelection,
@@ -18,6 +53,12 @@ pub struct ReviewContext {
     /// checkpoints, terminal stages or an inventory that cannot be confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
+    /// Reason this view cannot supply a review ID; never a new authorization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<&'static str>,
+    /// Current ledger summary, omitted for historical views and unreadable evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_summary: Option<ApplySummary>,
     pub file_view: &'static str,
     pub execution_evidence: &'static str,
 }
@@ -50,6 +91,46 @@ impl ReviewResponse {
     }
 }
 impl SessionService {
+    /// Inspect a stopped stage under its execution lease, independently of
+    /// Bundle availability. Missing authority or invalid ledger data is an
+    /// error, never an empty history. This does not recover a pending batch.
+    pub fn apply_history(
+        context: &ServiceContext<'_>,
+        session: &SessionSelection,
+    ) -> anyhow::Result<ApplyHistory> {
+        let selected = Self::resolve(context, session)?;
+        let (record, _lease) = selected.observe_current()?;
+        check_selected_record(&selected, &record)?;
+        context.check(&record)?;
+        record.require_stopped()?;
+        let overlay = record.overlay.as_ref().context("no retained stage")?;
+        let ledger = crate::runtime::load_apply_records(&overlay.stage_dir)
+            .context("writeback history unavailable; preserve the stage, ledger and target; do not retry or discard")?;
+        anyhow::ensure!(
+            ledger
+                .iter()
+                .all(|r| r.overlay_id == overlay.id && r.target == overlay.target),
+            "writeback history does not match the selected overlay; preserve the stage and target"
+        );
+        Ok(ApplyHistory {
+            schema_version: 1,
+            session_id: record.run_id,
+            execution_id: record.execution_id,
+            target: overlay.target.clone(),
+            stage_state: overlay.state,
+            summary: ApplySummary::from_ledger(&ledger),
+            batches: ledger
+                .into_iter()
+                .map(|r| ApplyBatch {
+                    apply_id: r.apply_id,
+                    generation: r.overlay_generation,
+                    phase: r.state,
+                    changes: r.changes,
+                })
+                .collect(),
+        })
+    }
+
     pub fn review(
         context: &ServiceContext<'_>,
         request: ReviewRequest,
@@ -84,6 +165,9 @@ impl SessionService {
         })?;
         // Refresh files after apply/drop while retaining the Bundle's execution evidence.
         let mut review_id = None;
+        let mut unavailable_reason = Some("no_retained_stage");
+        let mut apply_summary = None;
+        let mut file_view = "staged_upper_with_external_lowers";
         if let Some(overlay) = &record.overlay {
             let status = crate::runtime::overlay_status(overlay)?;
             let filesystem = bundle
@@ -97,20 +181,54 @@ impl SessionService {
             filesystem.whiteouts = status.whiteouts;
             filesystem.sample_paths = status.sample_paths;
             let lowers = super::apply_command::inventory_lowers(&record, overlay);
-            filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
-            if checkpoint_id.is_none() && overlay.state == crate::runtime::OverlayState::Staged {
-                // Historical evidence remains readable even when confirmation is unavailable.
-                review_id =
-                    super::apply_command::review_plan(&record, overlay, &filesystem.changes).ok();
+            // Without the baseline, an existing modification can look like a new file.
+            let unavailable = overlay.state == OverlayState::Staged
+                && super::apply_command::check_comparison_roots(&record, overlay).is_err();
+            if !unavailable {
+                filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            }
+            unavailable_reason = if checkpoint_id.is_some() {
+                Some("checkpoint")
+            } else {
+                match crate::runtime::load_apply_records(&overlay.stage_dir) {
+                    Err(_) => Some("ledger_unreadable"),
+                    Ok(ledger) => {
+                        let summary = ApplySummary::from_ledger(&ledger);
+                        let pending = summary.pending > 0;
+                        apply_summary = Some(summary);
+                        if pending {
+                            Some("pending_apply")
+                        } else if unavailable {
+                            Some("target_unavailable")
+                        } else if overlay.state != OverlayState::Staged {
+                            Some("stage_not_staged")
+                        } else {
+                            review_id = super::apply_command::review_plan_with_ledger(
+                                &record,
+                                overlay,
+                                &filesystem.changes,
+                                &ledger,
+                            )
+                            .ok();
+                            review_id.is_none().then_some("inventory_unconfirmed")
+                        }
+                    }
+                }
+            };
+            if unavailable {
+                file_view = "target_unavailable";
+                bundle.filesystem = None;
             }
         }
         let review_context = ReviewContext {
             review_id,
+            unavailable_reason,
+            apply_summary,
             session_id: record.run_id.clone(),
             execution_id: record.execution_id.clone(),
             checkpoint_id,
             workspace_generation: record.overlay.as_ref().map(|overlay| overlay.generation),
-            file_view: "staged_upper_with_external_lowers",
+            file_view,
             execution_evidence: "historical_bundle",
         };
         Ok(ReviewResponse {

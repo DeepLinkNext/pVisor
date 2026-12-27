@@ -26,6 +26,38 @@ from tests.packaging_fixtures import (
 )
 
 
+def _smoke_wheel(wheel):
+    _write_wheel(wheel, "1.2.3")
+    with zipfile.ZipFile(wheel, "a") as archive:
+        for name in APPLICATION_BINARIES:
+            binary = zipfile.ZipInfo(f"pvisor_sandbox-1.2.3.data/scripts/{name}")
+            binary.external_attr = 0o100755 << 16
+            archive.writestr(binary, b"binary")
+
+
+def _smoke_environment(builder, environment):
+    # Relocated standalone Python copies cannot find libpython on macOS.
+    assert builder.symlinks
+    scripts = wheel_verify._installed_script_dir(environment)
+    scripts.mkdir(parents=True)
+    for name in APPLICATION_BINARIES:
+        executable = scripts / name
+        executable.write_bytes(b"binary")
+        executable.chmod(0o755)
+
+
+def _smoke_output(command, **kwargs):
+    if command[1:] == ["--version"]:
+        return f"{Path(command[0]).name} 1.2.3"
+    return {
+        "doctor": "--json",
+        "run": "--name --network --result-file @host",
+        "review": "--diff --json --files",
+        "apply": "--path --interactive --reviewed --approved",
+        "drop": "--reviewed --interactive",
+    }.get(command[1], "")
+
+
 class ReleasePackagingTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(
@@ -66,29 +98,19 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_install_receipt_is_published_only_after_success_and_never_claims_vm(self):
         with workspace() as (root, resources):
             wheel = root / "pvisor_sandbox-1.2.3-py3-none-macosx_11_0_arm64.whl"
-            wheel.write_bytes(b"installed wheel")
+            _smoke_wheel(wheel)
             resources.enter_context(mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}))
             report = root / "result.json"
 
-            def create_environment(builder, environment):
-                scripts = wheel_verify._installed_script_dir(environment)
-                scripts.mkdir(parents=True)
-                for name in wheel_verify.expected_binaries(wheel):
-                    executable = scripts / name
-                    executable.write_bytes(b"binary")
-                    executable.chmod(0o755)
-
             resources.enter_context(
-                mock.patch.object(wheel_verify.venv.EnvBuilder, "create", create_environment)
+                mock.patch.object(wheel_verify.venv.EnvBuilder, "create", _smoke_environment)
             )
-            run = resources.enter_context(
-                mock.patch.object(wheel_verify, "_run", return_value="pvisor 1.2.3")
-            )
+            run = resources.enter_context(mock.patch.object(wheel_verify, "_run"))
             run.side_effect = RuntimeError("installation failed")
             with self.assertRaisesRegex(RuntimeError, "installation failed"):
                 wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
             self.assertFalse(report.exists())
-            run.side_effect = None
+            run.side_effect = _smoke_output
             wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
             receipt = json.loads(report.read_text())
             self.assertEqual(
@@ -107,19 +129,21 @@ class ReleasePackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "retry installation failed"):
                 wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
             self.assertFalse(report.exists())
-            run.side_effect = None
+            run.side_effect = _smoke_output
             wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
             self.assertEqual(json.loads(report.read_text())["status"], "PASS")
 
-            def mutate_wheel(*args, **kwargs):
-                wheel.write_bytes(b"replaced while installing")
-                return "pvisor 1.2.3"
+            def mutate_wheel(command, **kwargs):
+                if command[1] == "drop":
+                    wheel.write_bytes(b"replaced while installing")
+                return _smoke_output(command)
 
             run.side_effect = mutate_wheel
             with self.assertRaisesRegex(RuntimeError, "wheel changed"):
                 wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
             self.assertFalse(report.exists())
-            run.side_effect = None
+            _smoke_wheel(wheel)
+            run.side_effect = _smoke_output
 
             def accept(*args):
                 report.write_text(json.dumps({"steps": [{"step": "finished"}]}))
@@ -148,7 +172,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 )
             self.assertFalse(report.exists())
             self.assertFalse(install_report.exists())
-            run.side_effect = None
+            run.side_effect = _smoke_output
             with mock.patch.object(wheel_verify, "acceptance", side_effect=accept):
                 wheel_verify.install_smoke(
                     wheel, "1.2.3", acceptance_log=report, install_log=install_report
@@ -1258,28 +1282,23 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_install_smoke_uses_image_frontend_and_daemon(self):
         for platform in ["manylinux_2_28_x86_64", "macosx_11_0_arm64"]:
             with self.subTest(platform=platform):
-                with ExitStack() as resources:
+                with workspace() as (root, resources):
                     commands = []
-                    wheel = Path(f"pvisor_sandbox-1.2.3-py3-none-{platform}.whl")
+                    wheel = root / f"pvisor_sandbox-1.2.3-py3-none-{platform}.whl"
+                    _smoke_wheel(wheel)
                     expected = wheel_verify.expected_binaries(wheel)
 
-                    def create_environment(self, environment):
-                        # Relocated standalone Python copies cannot find libpython on macOS.
-                        assert self.symlinks
-                        scripts = wheel_verify._installed_script_dir(environment)
-                        scripts.mkdir(parents=True)
-                        for name in expected:
-                            executable = scripts / name
-                            executable.write_bytes(b"binary")
-                            executable.chmod(0o755)
-
                     def run(command, **kwargs):
+                        scripts = wheel_verify._installed_script_dir(kwargs["cwd"] / "venv")
+                        self.assertEqual(Path(command[0]).parent, scripts)
+                        self.assertNotIn("PYTHONPATH", kwargs["env"])
+                        self.assertNotIn("PVISOR_BIN", kwargs["env"])
                         commands.append([Path(command[0]).name, *command[1:]])
-                        return "pvisor 1.2.3"
+                        return _smoke_output(command)
 
                     resources.enter_context(
                         mock.patch.object(
-                            wheel_verify.venv.EnvBuilder, "create", create_environment
+                            wheel_verify.venv.EnvBuilder, "create", _smoke_environment
                         )
                     )
                     resources.enter_context(mock.patch.object(wheel_verify, "_run", run))
@@ -1289,7 +1308,16 @@ class ReleasePackagingTests(unittest.TestCase):
                         assert [name, "--help"] in commands
                     for command in ("build", "pull", "push", "inspect"):
                         assert ["pvisor", "image", command, "--help"] in commands
-                    for command in ("run", "spawn", "replay"):
+                    for command in (
+                        "doctor",
+                        "run",
+                        "spawn",
+                        "replay",
+                        "review",
+                        "apply",
+                        "drop",
+                        "rm",
+                    ):
                         assert ["pvisor", command, "--help"] in commands
                     assert ["pvisor", "daemon", "start", "--help"] in commands
                     assert ["pvisor", "image", "registry", "--help"] in commands
@@ -1299,6 +1327,34 @@ class ReleasePackagingTests(unittest.TestCase):
                         or "pvisor-memory-pool" in command
                         for command in commands
                     )
+
+    def test_install_rejects_wrong_bytes_version_or_missing_cleanup_guard(self):
+        for fault, message in [
+            ("bytes", "does not match the wheel"),
+            ("version", "expected version"),
+            ("guard", "drop --help lacks --reviewed"),
+        ]:
+            with self.subTest(fault=fault), workspace() as (root, resources):
+                wheel = root / "pvisor_sandbox-1.2.3-py3-none-manylinux_2_28_x86_64.whl"
+                _smoke_wheel(wheel)
+                report = root / "result.json"
+
+                def install(command, **kwargs):
+                    if fault == "bytes" and "install" in command:
+                        (Path(command[0]).parent / "pvisor").write_bytes(b"wrong")
+                    if fault == "guard" and command[1] == "drop":
+                        return "--reviewed-old"
+                    if fault == "version" and command[1] == "--version":
+                        return "pvisor 1.2.30"
+                    return _smoke_output(command)
+
+                resources.enter_context(mock.patch.object(wheel_verify, "_run", install))
+                resources.enter_context(
+                    mock.patch.object(wheel_verify.venv.EnvBuilder, "create", _smoke_environment)
+                )
+                with self.assertRaisesRegex(RuntimeError, message):
+                    wheel_verify.install_smoke(wheel, "1.2.3", install_log=report)
+                self.assertFalse(report.exists())
 
     def test_acceptance_rejects_reused_execution_and_wrong_applied_bytes(self):
         # Exercise the acceptance oracle itself; these mocks are not VM evidence.

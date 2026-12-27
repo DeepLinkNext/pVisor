@@ -55,7 +55,7 @@ mod startup_deadline;
 use startup_deadline::StartupDeadline;
 mod volumes;
 pub use lifecycle::RestartPolicy;
-pub use staging::StagedMount;
+pub use staging::{MountSelectionError, PendingStage, StagedMount};
 pub use volumes::Volume;
 /// Persistent Docker-style network management and IPAM.
 pub mod network;
@@ -1935,6 +1935,33 @@ impl Store {
             Container::Image(instance) => self.remove_selected(&instance, volumes, guard),
             Container::Staged(staged) => staged.remove(self, volumes, &staged.record()?),
         }
+    }
+
+    /// Release only the foreground binding selected before a confirmed discard.
+    /// Rechecks identity and stopped state under the catalog and Session locks.
+    /// A renamed, replaced or missing binding is never resolved as a new target.
+    /// Failure does not undo the earlier discard.
+    pub fn release_discarded(&self, selected: &crate::RunRecord, name: &str) -> anyhow::Result<()> {
+        let _guard = self.lock()?;
+        let container = self.resolve_container(&selected.run_id)?;
+        ensure!(
+            container.id() == selected.run_id && container.name() == name,
+            "foreground binding changed after discard"
+        );
+        let Container::Staged(binding) = container else {
+            bail!("foreground binding changed after discard");
+        };
+        let current = binding.record()?;
+        ensure!(
+            current.execution_id == selected.execution_id
+                && current.stage_dir() == selected.stage_dir()
+                && current
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|o| o.state == crate::runtime::OverlayState::Discarded),
+            "discarded execution no longer matches the container"
+        );
+        binding.remove(self, false, &current)
     }
 
     /// Stop and remove a container admitted through one selector lookup.

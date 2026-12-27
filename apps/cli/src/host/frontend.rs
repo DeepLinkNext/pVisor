@@ -2,7 +2,7 @@
 //! Running commands address that owner's recorded socket; stopped commands run here.
 use super::{
     FINALIZATION_GRACE, GRACE, INTERNAL, INTERNAL_FD, SessionCommand, daemon,
-    executable::{Executable, current_executable, validate_executable},
+    executable::{Executable, verified_executable},
     execute,
     process::TerminalOwner,
     protocol::{ContextData, OwnerEvent, OwnerInstruction, Request},
@@ -15,6 +15,7 @@ use pvisor::host_transport::{
 use pvisor::session_service::ServiceContext;
 use pvisor_core::host_protocol::{AGENTCTL_HOST_VERSION, AgentCtlTarget};
 use std::{
+    io::{IsTerminal, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
@@ -30,6 +31,7 @@ use std::{
 fn spawn_owner(
     channel: &UnixStream,
     executable: &Executable,
+    stdin: Stdio,
 ) -> anyhow::Result<std::process::Child> {
     let raw = unsafe { libc::fcntl(channel.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
     ensure!(raw >= 0, "duplicate private owner channel");
@@ -38,7 +40,7 @@ fn spawn_owner(
     command
         .arg(INTERNAL)
         .env_clear()
-        .stdin(Stdio::inherit())
+        .stdin(stdin)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .process_group(0);
@@ -98,17 +100,33 @@ fn launch(
     command: SessionCommand,
     target: Option<AgentCtlTarget>,
 ) -> anyhow::Result<i32> {
-    let interactive = command.inherits_terminal_input()?;
-    if interactive {
-        TerminalOwner::check_interactive()?;
-    }
-    pvisor::startup_mark("cli.owner_image_begin");
-    let executable = current_executable()?;
-    validate_executable(&executable)?;
+    // A noninteractive @host command needs neither a controlling terminal
+    // nor its foreground group. Keep redirected files and pipelines intact.
+    let detach_tty = matches!(&command, SessionCommand::Run(args) if args.noninteractive_host())
+        && std::io::stdin().is_terminal();
+    let interactive = !detach_tty && command.inherits_terminal_input()?;
+    let executable = (|| -> anyhow::Result<_> {
+        if interactive {
+            TerminalOwner::check_interactive()?;
+        }
+        pvisor::startup_mark("cli.owner_image_begin");
+        verified_executable()
+    })()
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "{} preflight failed before owner startup; no new workload, container record or logs were created: {error:#}",
+            command.operation()
+        )
+    })?;
     pvisor::startup_mark("cli.owner_image_ready");
     let (mut channel, owner_channel) = UnixStream::pair()?;
     pvisor::startup_mark("cli.owner_spawn_begin");
-    let child = spawn_owner(&owner_channel, &executable)?;
+    let stdin = if detach_tty {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+    let child = spawn_owner(&owner_channel, &executable, stdin)?;
     pvisor::startup_mark("cli.owner_spawn_returned");
     drop(owner_channel);
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -278,6 +296,43 @@ impl Frontend {
         Ok(())
     }
 
+    fn confirm_discard(&self, release: Option<&str>) -> anyhow::Result<bool> {
+        if let Some(name) = release {
+            print!("Discard ALL listed changes and release {name:?}? ");
+        } else {
+            print!("Discard ALL listed changes? ");
+        }
+        print!("Type y then Enter to confirm, or Enter to cancel. [y/N] ");
+        std::io::stdout().flush()?;
+        // The frontend handles SIGINT via Tokio. Don't wait for another line
+        // after the terminal driver consumes Ctrl-C.
+        let mut input = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while self.interruption().is_none() {
+            // SAFETY: input is one live pollfd for the duration of this call.
+            let ready = unsafe { libc::poll(&mut input, 1, 100) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if ready > 0 {
+                if input.revents != libc::POLLIN {
+                    return Ok(false);
+                }
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                return Ok(answer.ends_with('\n') && answer.trim().eq_ignore_ascii_case("y"));
+            }
+        }
+        Ok(false)
+    }
+
     /// Live controls never enter owner launch or Session locking.
     pub(crate) fn call_vm(
         &self,
@@ -293,6 +348,9 @@ impl Frontend {
     pub(crate) fn call(&self, mut command: SessionCommand) -> anyhow::Result<i32> {
         if let Some(code) = self.interruption() {
             return Ok(code);
+        }
+        if let SessionCommand::Run(args) = &command {
+            args.check_result_file()?;
         }
         let target = command.pin_target()?;
         if let Some(code) = self.interruption() {
@@ -337,6 +395,43 @@ impl Frontend {
         }
         if live && matches!(&command, SessionCommand::Drop(_)) {
             anyhow::bail!("Session owner still holds stage; drop refused while it is running");
+        }
+        if let SessionCommand::Drop(args) = &mut command
+            && args.reviewed.is_none()
+            && !args.json
+            && std::io::stdin().is_terminal()
+        {
+            args.interactive = true;
+        }
+        if let SessionCommand::Drop(args) = &mut command
+            && args.interactive
+        {
+            ensure!(
+                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "interactive discard needs terminal input and output; scripts must review and use drop --reviewed ID"
+            );
+            TerminalOwner::check_interactive()?;
+            let id = {
+                let record = record.as_ref().context("missing discard target")?;
+                if let Some((expected, name)) = &args.release {
+                    ensure!(
+                        record.run_id == *expected,
+                        "container changed before review"
+                    );
+                    println!(
+                        "Remove container {name:?} and release its name after discarding the changes below."
+                    );
+                }
+                let _lock = pvisor::SessionDirectoryLock::acquire(record, "review")?;
+                crate::session::review::discard_preview(&context, args)?
+            };
+            if !self.confirm_discard(args.release.as_ref().map(|(_, name)| name.as_str()))? {
+                println!("Cancelled. Nothing discarded.");
+                return Ok(130);
+            }
+            // Keep the pinned target and recheck this exact inventory under
+            // the normal mutation locks. Never refresh a stale confirmation.
+            args.reviewed = Some(id);
         }
         let _lock = if !live {
             record

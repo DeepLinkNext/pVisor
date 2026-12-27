@@ -7,13 +7,18 @@ use pvisor::session_service::{
     SessionService,
 };
 use pvisor::{ApplySelection, RunRecord};
-use pvisor_core::overlay::{ChangeEntry, ChangeEntryType};
+use pvisor_core::overlay::ChangeEntryType;
+use pvisor_overlay_core::apply::CompiledApplySelection;
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyArgs {
+    #[arg(skip)]
+    #[serde(skip)]
+    container: Option<super::stage_source::ContainerHint>,
     /// Container name/ID, task ID, stage directory or workspace selector; internal stage paths are refused.
     #[arg(value_name = "SOURCE")]
     pub selector: PathBuf,
@@ -21,10 +26,14 @@ pub(crate) struct ApplyArgs {
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
-    /// Require the source and staged contents from review --json (review_context.review_id).
+    /// Check the entire reviewed inventory, not the path selection.
     #[arg(long, value_name = "ID")]
     #[serde(default)]
     pub reviewed: Option<String>,
+    /// Require the exact nonempty selection and dependencies from a dry run's approval_id.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["reviewed", "interactive"])]
+    #[serde(default)]
+    pub approved: Option<String>,
     /// Apply recorded system-root changes as root instead of the project scope.
     /// Requires a root-created stage in root-controlled storage; sudo apply of
     /// another user's stage is unsupported by same-UID task locks. This is not an
@@ -33,7 +42,7 @@ pub(crate) struct ApplyArgs {
     #[arg(long, help_heading = "Scope")]
     #[serde(default)]
     pub rootfs: bool,
-    /// Apply this relative path and its descendants. Repeatable.
+    /// Select a path and descendants relative to the project root (or / for --rootfs), not the current directory. Repeatable.
     #[arg(
         long = "path",
         value_name = "RELATIVE_PATH",
@@ -49,7 +58,7 @@ pub(crate) struct ApplyArgs {
     /// Select every change in scope; exclusions remain effective.
     #[arg(long, conflicts_with_all = ["paths", "include"], help_heading = "Selection")]
     pub all: bool,
-    /// Choose paths with an interactive terminal picker.
+    /// Choose paths with a terminal picker. Press d to preview, then y to apply or q to quit.
     #[arg(long, short = 'i', conflicts_with_all = ["dry_run", "json"], help_heading = "Selection")]
     #[serde(default)]
     pub interactive: bool,
@@ -66,6 +75,10 @@ pub(crate) struct ApplyArgs {
     )]
     #[serde(default)]
     pub diff: bool,
+    /// Include bounded selected-file diff text in the same locked JSON preview.
+    #[arg(long, requires_all = ["dry_run", "json"], help_heading = "Preview")]
+    #[serde(default)]
+    pub json_diff: bool,
     /// Emit one JSON object; requires --all, --path or --include.
     #[arg(long, conflicts_with = "interactive", help_heading = "Output")]
     #[serde(default)]
@@ -94,7 +107,14 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
                     )
                 })
         });
-    let invalid = if invalid_selection {
+    let invalid = if args
+        .approved
+        .as_deref()
+        .is_some_and(|id| !id.starts_with("selection-v1:"))
+        || args.approved.is_some() && !positive
+    {
+        Some("--approved requires a preview approval_id and the same explicit selection")
+    } else if invalid_selection {
         Some("apply selection must be relative without '..'")
     } else if args.json && !positive {
         Some("--json requires --all, --path or --include")
@@ -112,21 +132,24 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         return 2;
     }
     let result = (|| {
-        args.selector = crate::session::stage_source::resolve(
+        let source = crate::session::stage_source::resolve(
             Some(&args.selector),
             &args.store,
             args.mount.as_deref(),
-        )?
-        .context("apply source is required")?;
+            super::stage_source::MountHint::Select,
+        )?;
+        args.selector = source.path.context("apply source is required")?;
+        args.container = source.container;
         args.mount = None;
         if picker {
+            args.interactive = true;
             interactive(&mut args)
         } else {
-            let response = if args.diff {
+            let response = if args.diff || args.json_diff {
                 preview_diff(&args, None)?
             } else {
                 let response = request(&args, args.dry_run, None)?;
-                render(&response, args.json)?;
+                render(&response, &args)?;
                 response
             };
             Ok(exit_code(&response))
@@ -187,8 +210,20 @@ fn apply_request(
         },
         all: args.all,
         dry_run,
-        expected_plan: args.reviewed.clone().or(expected_plan),
+        expected_plan: expected_plan
+            .or_else(|| args.approved.clone())
+            .or_else(|| args.reviewed.clone()),
     }
+}
+
+const DIFF_DISPLAY_LIMIT: usize = 512 * 1024;
+const DIFF_DISPLAY_NOTICE: &str = "diff and notices truncated at the display limit\n";
+
+#[derive(Default, serde::Serialize)]
+struct DiffSummary {
+    complete: bool,
+    skipped_files: usize,
+    truncated: bool,
 }
 
 fn preview_diff(
@@ -196,16 +231,78 @@ fn preview_diff(
     expected_plan: Option<String>,
 ) -> anyhow::Result<ApplyCommandResponse> {
     let mut text = String::new();
+    let mut summary = DiffSummary::default();
     let response = SessionService::observe_apply_preview(
         &Default::default(),
         apply_request(args, true, expected_plan),
-        |record, preview| collect_diff(record, preview, &mut text),
+        |record, preview| collect_diff(record, preview, &mut text, &mut summary),
     )?;
-    render(&response, false)?;
-    if exit_code(&response) == 0 {
-        print!("{text}");
+    if args.json_diff && matches!(response.status.as_str(), "ready" | "no_changes") {
+        #[derive(serde::Serialize)]
+        struct Preview<'a> {
+            #[serde(flatten)]
+            response: &'a ApplyCommandResponse,
+            diff: String,
+            diff_summary: DiffSummary,
+        }
+        if text.len() > DIFF_DISPLAY_LIMIT {
+            summary.truncated = true;
+            let limit = DIFF_DISPLAY_LIMIT - DIFF_DISPLAY_NOTICE.len();
+            text.truncate(crate::terminal::diff::bounded_text_prefix(text.as_bytes(), limit).len());
+            text.push_str(DIFF_DISPLAY_NOTICE);
+        }
+        summary.complete = !summary.truncated && summary.skipped_files == 0;
+        let preview = Preview {
+            response: &response,
+            diff: text,
+            diff_summary: summary,
+        };
+        println!("{}", serde_json::to_string(&preview)?);
+    } else {
+        render(&response, args)?;
+        if !summary.truncated && summary.skipped_files == 0 {
+            print_approved_command(&response, args);
+        }
+        if !args.json_diff && exit_code(&response) == 0 {
+            print!("{text}");
+        }
     }
     Ok(response)
+}
+
+fn print_approved_command(response: &ApplyCommandResponse, args: &ApplyArgs) {
+    use crate::terminal::shell::quote_path;
+    let Some(id) = &response.approval_id else {
+        return;
+    };
+    if args.json || args.interactive || response.status != "ready" || !response.blockers.is_empty()
+    {
+        return;
+    }
+    let stage = &response.source.stage;
+    if stage.to_str().is_none() || args.paths.iter().any(|p| p.to_str().is_none()) {
+        return;
+    }
+    let mut command = format!("pvisor apply {} --approved {id}", quote_path(stage));
+    if args.rootfs {
+        command.push_str(" --rootfs");
+    }
+    if args.all {
+        command.push_str(" --all");
+    }
+    for path in &args.paths {
+        command.push_str(&format!(" --path={}", quote_path(path)));
+    }
+    for (option, patterns) in [("include", &args.include), ("exclude", &args.exclude)] {
+        for pattern in patterns {
+            command.push_str(&format!(" --{option}={}", quote_path(Path::new(pattern))));
+        }
+    }
+    if !command.chars().any(char::is_control) {
+        println!(
+            "Only after checking the preview, apply this exact selection (changes invalidate it):\n  {command}"
+        );
+    }
 }
 
 fn exit_code(response: &ApplyCommandResponse) -> i32 {
@@ -216,8 +313,8 @@ fn exit_code(response: &ApplyCommandResponse) -> i32 {
     }
 }
 
-fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
-    if json {
+fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<()> {
+    if args.json {
         println!("{}", serde_json::to_string(response)?);
         for blocker in &response.blockers {
             eprintln!("{blocker}");
@@ -225,10 +322,20 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     println!("apply: {}", response.status);
-    println!("Source: {}", response.source.session_id);
-    println!("Stage: {}", response.source.stage.display());
+    if !args.interactive {
+        println!("Source: {}", response.source.session_id);
+        println!("Stage: {}", response.source.stage.display());
+    }
     if let Some(target) = &response.scope.target {
         println!("{} target: {}", response.scope.kind, target.display());
+    }
+    if !args.interactive
+        && let Some(id) = &response.approval_id
+    {
+        println!("Selection ID: {id}");
+        println!(
+            "Removing --dry-run alone starts a new decision. Use --approved to bind this selection."
+        );
     }
     for (name, changes) in [
         ("selected", &response.selected),
@@ -243,7 +350,37 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         eprintln!("blocker: {blocker}");
     }
     if let Some(execution) = &response.execution {
-        if let Some(apply_id) = &execution.apply_id {
+        if args.interactive
+            && response.status == "applied"
+            && execution.ledger_confirmed
+            && !execution.recovery_required
+            && execution.error.is_none()
+            && let (Some(inside), Some(outside)) = (
+                response.remaining.in_scope,
+                response.remaining.outside_scope,
+            )
+        {
+            println!("Apply succeeded. Verify the files; tests were not run.");
+            if inside == 0 && outside == 0 {
+                println!("No pending changes in this stage.");
+            } else {
+                let stage = args
+                    .container
+                    .as_ref()
+                    .filter(|hint| hint.mounted || !Path::new(&hint.argument).exists())
+                    .map(|hint| hint.argument.clone())
+                    .unwrap_or_else(|| crate::terminal::shell::quote_path(&response.source.stage));
+                println!(
+                    "Remaining staged: {inside} in scope, {outside} outside. Keep them for later or review before discarding:"
+                );
+                println!("  pvisor review {stage} --files");
+                println!("  pvisor drop -i {stage}");
+            }
+            return Ok(());
+        }
+        if (!args.interactive || execution.recovery_required || execution.error.is_some())
+            && let Some(apply_id) = &execution.apply_id
+        {
             println!("Apply ID: {apply_id}");
         }
         println!(
@@ -257,6 +394,9 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         }
     }
     println!("{}", outcome(response));
+    if !args.diff && !args.json_diff {
+        print_approved_command(response, args);
+    }
     Ok(())
 }
 
@@ -268,14 +408,16 @@ fn outcome(response: &ApplyCommandResponse) -> String {
     let stage = crate::terminal::shell::quote_path(&response.source.stage);
     let execution = response.execution.as_ref();
     if execution.is_some_and(|e| e.recovery_required) {
-        return "Recovery required: some target changes may have been written. Preserve the stage, apply-ledger.json and recovery evidence. Compare the target with the ledger and reconcile before retrying or dropping.".into();
+        return format!(
+            "Recovery required: some target changes may have been written. Preserve the stage, apply-ledger.json and target. Do not retry or drop.\nInspect recorded paths: pvisor review {stage} --history"
+        );
     }
     if response.status == "error" || execution.is_some_and(|e| e.error.is_some()) {
         return "Apply failed. Some target changes may have been written. Preserve the stage and check the target and ledger before retrying or dropping.".into();
     }
     if response.status == "blocked" {
         return format!(
-            "No target changes were made (blocked during preflight).\nResolve the blocker first. For a pending or unreadable ledger, preserve the stage and reconcile before retrying or dropping.\nReview again: pvisor review {stage} --diff"
+            "No target changes were made (blocked during preflight).\nResolve the blocker first. For a pending or unreadable ledger, preserve the stage and inspect: pvisor review {stage} --history\nReview again: pvisor review {stage} --diff"
         );
     }
     let ApplyCommandRemaining {
@@ -312,7 +454,7 @@ fn outcome(response: &ApplyCommandResponse) -> String {
         "--json"
     };
     format!(
-        "{result}\nRemaining staged: {counts}.\nReview before another selection: pvisor review {stage} {view}\nUse a fresh review ID for the next project apply. Drop discards all remaining changes in this stage, including changes outside project scope."
+        "{result}\nRemaining staged: {counts}.\nReview before another selection: pvisor review {stage} {view}\nUse a fresh review ID for the next project apply or drop --reviewed. Drop discards all remaining changes in this stage, including changes outside project scope."
     )
 }
 
@@ -381,17 +523,70 @@ fn sequence_key() -> anyhow::Result<Option<u8>> {
     key().map(Some)
 }
 
-fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
-    'refresh: loop {
-        let explicit = args.all || !args.paths.is_empty() || !args.include.is_empty();
-        let initial = if explicit {
-            Some(request(args, true, None)?)
-        } else {
-            None
-        };
-        if let Some(response) = &initial {
-            args.selector = response.source.stage.clone();
+#[derive(Default)]
+struct PickerSelection {
+    checked: HashSet<PathBuf>,
+    partial: HashSet<PathBuf>,
+}
+
+impl PickerSelection {
+    fn update(&mut self, eligible: &HashSet<PathBuf>) {
+        self.checked.retain(|path| eligible.contains(path));
+        // Runtime paths are recursive. Never submit an ancestor of an unchecked row.
+        for path in eligible {
+            if !self.checked.contains(path) {
+                for parent in path.ancestors().skip(1) {
+                    self.checked.remove(parent);
+                }
+            }
         }
+        self.partial.clear();
+        for path in &self.checked {
+            for parent in path.ancestors().skip(1) {
+                if eligible.contains(parent) && !self.checked.contains(parent) {
+                    self.partial.insert(parent.to_owned());
+                }
+            }
+        }
+    }
+
+    fn toggle(&mut self, eligible: &HashSet<PathBuf>, root: &Path) {
+        let select = !self.checked.contains(root);
+        for path in eligible {
+            if path.starts_with(root) {
+                if select {
+                    self.checked.insert(path.clone());
+                } else {
+                    self.checked.remove(path);
+                }
+            }
+        }
+        self.update(eligible);
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        self.checked
+            .iter()
+            .filter(|path| !path.ancestors().skip(1).any(|p| self.checked.contains(p)))
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    path.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
+    let explicit = args.all || !args.paths.is_empty() || !args.include.is_empty();
+    let mut initial = explicit
+        .then(|| CompiledApplySelection::compile(&apply_request(args, true, None).selection))
+        .transpose()?;
+    let mut selection = PickerSelection::default();
+    let mut refresh_preview = false;
+    'refresh: loop {
         let mut inventory_args = args.clone();
         inventory_args.all = true;
         inventory_args.paths.clear();
@@ -399,11 +594,11 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
         let inventory = request(&inventory_args, true, None)?;
         args.selector = inventory.source.stage.clone();
         let Some(picker) = &inventory.picker else {
-            render(&inventory, false)?;
+            render(&inventory, args)?;
             return Ok(3);
         };
         if inventory.candidates.is_empty() {
-            render(&inventory, false)?;
+            render(&inventory, args)?;
             return Ok(exit_code(&inventory));
         }
         if let Some(target) = &inventory.scope.target {
@@ -412,100 +607,118 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
         for blocker in &inventory.blockers {
             println!("inventory blocker: {blocker}");
         }
-        let excluded: std::collections::HashSet<_> = picker.excluded.iter().copied().collect();
-        let enabled: Vec<_> = inventory
+        let excluded: HashSet<_> = picker.excluded.iter().copied().collect();
+        let paths: Vec<_> = inventory
             .candidates
             .iter()
-            .enumerate()
-            .map(|(index, _)| !excluded.contains(&index))
+            .map(|change| change.relative_path())
             .collect();
-        let candidates = inventory.candidates;
-        let mut selected: Vec<bool> = candidates
+        let eligible: HashSet<_> = paths
             .iter()
             .enumerate()
-            .map(|(index, c)| {
-                enabled[index]
-                    && initial.as_ref().is_some_and(|p| {
-                        p.selected
-                            .iter()
-                            .any(|s| s.relative_path() == c.relative_path())
-                    })
-            })
+            .filter(|(i, _)| !excluded.contains(i))
+            .map(|(_, path)| path.clone())
             .collect();
+        if let Some(initial) = initial.take() {
+            selection.checked.extend(
+                eligible
+                    .iter()
+                    .filter(|path| initial.requested(path))
+                    .cloned(),
+            );
+        }
+        selection.update(&eligible);
         let _terminal = Terminal::acquire()?;
         let mut cursor = 0usize;
         loop {
             println!(
-                "\nChoose paths: ↑/↓ move, space toggle, a all, n none, d diff, Enter preview, q quit"
+                "\nChoose paths: ↑/↓ move, space toggle subtree, [~] partial, a all, n none, d diff, Enter preview, q quit"
             );
-            for (i, change) in candidates.iter().enumerate() {
+            for (i, path) in paths.iter().enumerate() {
                 println!(
                     "{} [{}] {:?}{}",
                     if i == cursor { ">" } else { " " },
-                    if !enabled[i] {
+                    if excluded.contains(&i) {
                         "-"
-                    } else if selected[i] {
+                    } else if selection.checked.contains(path) {
                         "x"
+                    } else if selection.partial.contains(path) {
+                        "~"
                     } else {
                         " "
                     },
-                    change.path,
-                    if enabled[i] { "" } else { " (excluded)" }
+                    path,
+                    if excluded.contains(&i) {
+                        " (excluded)"
+                    } else {
+                        ""
+                    }
                 );
             }
-            let input = key()?;
+            let input = if std::mem::take(&mut refresh_preview) {
+                b'\r'
+            } else {
+                key()?
+            };
             match input {
                 b'q' | 3 | 4 => return Ok(130),
                 27 => {
                     if sequence_key()? == Some(b'[') {
                         match sequence_key()? {
                             Some(b'A') => cursor = cursor.saturating_sub(1),
-                            Some(b'B') if cursor + 1 < candidates.len() => cursor += 1,
+                            Some(b'B') if cursor + 1 < paths.len() => cursor += 1,
                             _ => {}
                         }
                     }
                 }
-                b' ' if cursor < candidates.len() && enabled[cursor] => {
-                    selected[cursor] = !selected[cursor]
+                b' ' if !excluded.contains(&cursor) => {
+                    selection.toggle(&eligible, &paths[cursor]);
                 }
-                b'a' => selected.clone_from(&enabled),
-                b'n' => selected.fill(false),
+                b'a' => {
+                    selection.checked.clone_from(&eligible);
+                    selection.partial.clear();
+                }
+                b'n' => selection = PickerSelection::default(),
                 b'd' | b'\r' | b'\n' => {
-                    let pressed = key_selection(args, &candidates, &selected);
-                    if !pressed {
+                    if selection.checked.is_empty() {
                         println!("Select at least one path.");
                         continue;
                     }
+                    args.all = false;
+                    args.include.clear();
+                    args.paths = selection.paths();
                     let mut preview = if input == b'd' {
-                        preview_diff(args, None)?
+                        preview_diff(args, inventory.plan.clone())?
                     } else {
-                        let preview = request(args, true, None)?;
-                        render(&preview, false)?;
+                        let preview = request(args, true, inventory.plan.clone())?;
+                        render(&preview, args)?;
                         preview
                     };
                     loop {
-                        println!(
-                            "[a] apply  [b] back  [d] diff  [q] quit{}",
-                            if exit_code(&preview) == 3 {
-                                " (apply blocked)"
-                            } else {
-                                ""
-                            }
-                        );
+                        let can_apply = exit_code(&preview) == 0 && preview.approval_id.is_some();
+                        if can_apply {
+                            println!("[y] apply  [b] back  [d] diff  [q] quit");
+                        } else {
+                            println!("(apply blocked)  [b] back  [q] quit");
+                        }
                         match key()? {
                             b'q' | 3 | 4 => return Ok(130),
                             b'b' => continue 'refresh,
                             b'd' if exit_code(&preview) == 0 && preview.plan.is_some() => {
                                 preview = preview_diff(args, preview.plan.clone())?;
                             }
-                            b'a' if exit_code(&preview) == 0 && preview.plan.is_some() => {
-                                let execution = request(args, false, preview.plan.clone())?;
-                                render(&execution, false)?;
+                            b'a' if can_apply => {
+                                println!(
+                                    "Nothing applied. Press y to apply or b to change the selection."
+                                );
+                            }
+                            b'y' if can_apply => {
+                                let execution = request(args, false, preview.approval_id.clone())?;
+                                render(&execution, args)?;
                                 if execution.status == "blocked" {
-                                    // Never execute a changed plan without showing a fresh preview
-                                    // and requiring another explicit keypress.
-                                    preview = request(args, true, None)?;
-                                    render(&preview, false)?;
+                                    // Reconcile exact checks before previewing a changed tree.
+                                    refresh_preview = true;
+                                    continue 'refresh;
                                 } else {
                                     return Ok(exit_code(&execution));
                                 }
@@ -519,22 +732,12 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
         }
     }
 }
-fn key_selection(args: &mut ApplyArgs, candidates: &[ChangeEntry], selected: &[bool]) -> bool {
-    args.all = false;
-    args.include.clear();
-    args.paths = candidates
-        .iter()
-        .zip(selected)
-        .filter(|(_, yes)| **yes)
-        .map(|(c, _)| c.relative_path())
-        .collect();
-    !args.paths.is_empty()
-}
 
 fn collect_diff(
     record: &RunRecord,
     response: &ApplyCommandResponse,
     text: &mut String,
+    summary: &mut DiffSummary,
 ) -> anyhow::Result<()> {
     use std::fmt::Write;
     let overlay = record
@@ -553,11 +756,13 @@ fn collect_diff(
     };
     let mut remaining = 256 * 1024;
     for change in &response.selected {
-        if text.len() >= 512 * 1024 {
-            text.push_str("diff and notices truncated at the display limit\n");
+        if text.len() >= DIFF_DISPLAY_LIMIT {
+            summary.truncated = true;
+            text.push_str(DIFF_DISPLAY_NOTICE);
             break;
         }
         if remaining == 0 {
+            summary.truncated = true;
             text.push_str("diff truncated at 262144 bytes\n");
             break;
         }
@@ -583,6 +788,7 @@ fn collect_diff(
             Ok(vec![])
         };
         let (Ok(old), Ok(new)) = (old, new) else {
+            summary.skipped_files += 1;
             writeln!(
                 text,
                 "{:?}: content diff skipped (unsafe, unreadable, special or large file)",
@@ -591,10 +797,12 @@ fn collect_diff(
             continue;
         };
         if !crate::terminal::diff::is_text(&old) || !crate::terminal::diff::is_text(&new) {
+            summary.skipped_files += 1;
             writeln!(text, "{:?}: binary (text diff unavailable)", change.path)?;
             continue;
         }
         if old.is_empty() && new.is_empty() {
+            summary.skipped_files += 1;
             writeln!(
                 text,
                 "{:?}: metadata/symlink/directory change (no text diff)",
@@ -607,6 +815,7 @@ fn collect_diff(
         text.push_str(prefix);
         remaining -= prefix.len();
         if prefix.len() < output.len() {
+            summary.truncated = true;
             text.push_str("diff truncated at 262144 bytes\n");
             break;
         }
@@ -618,6 +827,47 @@ fn collect_diff(
 mod tests {
     use super::*;
     use pvisor::session_service::{ApplyCommandExecution, ApplyCommandScope, ApplyCommandSource};
+
+    #[test]
+    fn picker_refresh_never_expands_checked_directories_to_new_children() {
+        let mut eligible = ["src", "src/sub", "src/sub/a", "src/empty", "src2"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut selection = PickerSelection::default();
+        selection.toggle(&eligible, Path::new("src"));
+        assert_eq!(selection.paths(), [Path::new("src")]);
+        eligible.insert("src/sub/b".into());
+        selection.update(&eligible);
+        assert_eq!(
+            selection.partial,
+            HashSet::from([PathBuf::from("src"), PathBuf::from("src/sub")])
+        );
+        let mut paths = selection.paths();
+        paths.sort();
+        assert_eq!(paths, [Path::new("src/empty"), Path::new("src/sub/a")]);
+        selection.toggle(&eligible, Path::new("src/sub"));
+        assert!(selection.checked.contains(Path::new("src/sub/b")));
+        selection.toggle(&eligible, Path::new("src/sub"));
+        assert_eq!(selection.paths(), [Path::new("src/empty")]);
+        eligible.remove(Path::new("src/empty"));
+        selection.update(&eligible);
+        assert!(selection.paths().is_empty());
+        assert!(selection.partial.is_empty());
+    }
+
+    #[test]
+    fn picker_distinguishes_byte_paths_with_identical_lossy_display() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"src/\xff"));
+        let display = Path::new("src/�");
+        let eligible = HashSet::from([PathBuf::from("src"), raw.into(), display.into()]);
+        let mut selection = PickerSelection::default();
+        selection.toggle(&eligible, Path::new("src"));
+        selection.toggle(&eligible, display);
+        assert_eq!(selection.paths(), [raw]);
+        assert!(selection.partial.contains(Path::new("src")));
+    }
 
     fn partial_apply() -> ApplyCommandResponse {
         ApplyCommandResponse {
@@ -656,6 +906,7 @@ mod tests {
             }),
             candidates: vec![],
             plan: None,
+            approval_id: None,
             picker: None,
         }
     }
@@ -707,7 +958,8 @@ mod tests {
         response.execution.as_mut().unwrap().recovery_required = true;
         let text = outcome(&response);
         assert!(text.contains("Recovery required") && text.contains("apply-ledger.json"));
-        assert!(!text.contains("Apply succeeded") && !text.contains("pvisor review"));
+        assert!(!text.contains("Apply succeeded") && !text.contains("--diff"));
+        assert!(text.contains("pvisor review '/stage with spaces' --history"));
     }
 
     #[derive(Debug, clap::Parser)]

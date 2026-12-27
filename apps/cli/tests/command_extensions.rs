@@ -2,6 +2,100 @@
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .env("HOME", temp.path())
+            .env("TMPDIR", temp.path())
+            .env("PVISOR_RUN_HOME", temp.path().join("runs"))
+            .env("PVISOR_DOCKER_HOME", temp.path().join("docker"))
+            .env("PVISOR_IMAGE_STORE", temp.path().join("images"))
+            .env("PVISOR_DAEMON_HOME", temp.path().join("daemon"))
+            .env("PVISOR_STARTUP_PROFILE", "1")
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&["doctor", "--json"]);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["operation"], "doctor");
+    assert_eq!(report["cli_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["host_checks_passed"],
+        report["checks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|check| check["status"] == "available")
+    );
+    assert_eq!(report["platform"], std::env::consts::OS);
+    assert_eq!(report["architecture"], std::env::consts::ARCH);
+    assert_eq!(report["vm"]["operation"], "vm-check");
+    assert_eq!(report["vm"]["boot_verified"], false);
+    assert!(report["vm"]["can_create_vm"].is_boolean());
+    assert!(report["vm"]["firmware"].is_string());
+    for name in [
+        "owner_executable",
+        "fuse",
+        "filesystem_namespaces",
+        "network_namespaces",
+    ] {
+        let check = &report["checks"][name];
+        assert!(!check["reason"].as_str().unwrap().is_empty());
+        let status = check["status"].as_str().unwrap();
+        if !cfg!(target_os = "linux") && name != "owner_executable" {
+            assert_eq!(status, "unsupported");
+        } else {
+            assert!(matches!(status, "available" | "unavailable" | "unknown"));
+        }
+    }
+    for mode in ["host", "root", "image", "staged_bind"] {
+        assert!(!report["next_steps"][mode].as_str().unwrap().is_empty());
+    }
+    let text = invoke(&["doctor"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for label in [
+        "CLI: ",
+        "Local prerequisites only",
+        "firmware",
+        "@host",
+        "@root",
+        "IMAGE",
+        ":stage",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn doctor_help_and_argument_errors_are_informational() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["doctor", "--help"]);
+    assert!(help.status.success());
+    assert_eq!(help.stdout, run(&["help", "doctor"]).stdout);
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("pvisor doctor --json"));
+    assert!(help.contains("Exit 0"));
+    assert_eq!(run(&["doctor", "--unknown"]).status.code(), Some(125));
+    assert_eq!(run(&["doctor", "alpine"]).status.code(), Some(2));
+}
+
+#[test]
 fn owner_requires_non_writable_installation_ancestors() {
     let temporary = tempfile::tempdir().unwrap();
     let cellar = temporary.path().join("Cellar");
@@ -20,11 +114,37 @@ fn owner_requires_non_writable_installation_ancestors() {
     };
     for mode in [0o775, 0o777] {
         fs::set_permissions(&cellar, fs::Permissions::from_mode(mode)).unwrap();
+        let doctor = Command::new(&kernel)
+            .args(["doctor", "--json"])
+            .env("PVISOR_RUN_HOME", &sessions)
+            .output()
+            .unwrap();
+        assert!(doctor.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        let owner = &report["checks"]["owner_executable"];
+        assert_eq!(owner["status"], "unavailable");
+        assert!(
+            owner["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unsafe owner executable ancestor")
+        );
+        #[cfg(target_os = "linux")]
+        for probe in ["filesystem_namespaces", "network_namespaces"] {
+            assert_eq!(report["checks"][probe]["status"], "unknown");
+        }
         let output = run();
         assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unsafe owner executable ancestor")
-        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        for hint in [
+            "unsafe owner executable ancestor",
+            "no new workload",
+            "owner uid",
+            "mode",
+            "UID mapping",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
         assert!(
             !sessions.exists(),
             "untrusted installation admitted a Session"
@@ -731,7 +851,7 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     }
     assert_eq!(
         command_names(&help, "Infrastructure"),
-        ["daemon", "feature", "vm-check"]
+        ["daemon", "doctor", "feature", "vm-check"]
     );
     assert_eq!(command_names(&help, "Legacy entry points"), ["spawn"]);
     let positions = [

@@ -25,20 +25,56 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: DropRequest,
     ) -> anyhow::Result<MutationResponse> {
+        Self::drop_matching(context, request, None)
+    }
+
+    /// Discard the complete remaining inventory only if it matches the stopped
+    /// stage's review ID. Rechecks under the execution lease before committing
+    /// discard. A stale or unavailable review never authorizes a new decision.
+    /// As with `drop`, a committed discard may still need cleanup on retry.
+    pub fn drop_reviewed(
+        context: &ServiceContext<'_>,
+        request: DropRequest,
+        review_id: &str,
+    ) -> anyhow::Result<MutationResponse> {
+        Self::drop_matching(context, request, Some(review_id))
+    }
+
+    fn drop_matching(
+        context: &ServiceContext<'_>,
+        request: DropRequest,
+        review_id: Option<&str>,
+    ) -> anyhow::Result<MutationResponse> {
         let selected = Self::resolve(context, &request.session)?;
         let _session = lock_selected_session(context, &selected)?;
         let (mut record, _lease) = selected.lock_current()?;
         check_selected_record(&selected, &record)?;
         context.check(&record)?;
         record.require_stopped()?;
-        let mut overlay = record
+        let overlay = record
             .overlay
-            .take()
+            .as_ref()
             .context("this Session has no OverlayFS workspace")?;
-        if pvisor_overlay_core::apply::has_pending_applies(&overlay)? {
+        if pvisor_overlay_core::apply::has_pending_applies(overlay)? {
             bail!(
                 "Session {} has a pending apply; explicit reconciliation is required before drop",
                 record.run_id
+            );
+        }
+        if let Some(expected) = review_id
+            && overlay.state != OverlayState::Discarded
+        {
+            anyhow::ensure!(
+                overlay.state == OverlayState::Staged,
+                "drop requires a reviewable stage; check the current state"
+            );
+            super::apply_command::check_comparison_roots(&record, overlay)?;
+            let lowers = super::apply_command::inventory_lowers(&record, overlay);
+            let changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            let current = super::apply_command::review_plan(&record, overlay, &changes)?;
+            anyhow::ensure!(
+                current == expected,
+                "drop plan changed; review all remaining changes again before discarding"
             );
         }
         let (generation, outcome) = match overlay.state {
@@ -56,10 +92,10 @@ impl SessionService {
                 MutationOutcome::Dropped,
             ),
         };
-        discard_overlay(&mut overlay)?;
+        let overlay = record.overlay.as_mut().context("missing stage")?;
+        discard_overlay(overlay)?;
         overlay.generation = generation;
         let target = overlay.target.clone();
-        record.overlay = Some(overlay);
         record
             .write()
             .context("discard committed; retry drop to publish the Run record")?;
@@ -262,6 +298,45 @@ mod tests {
     fn rootfs_storage_rejects_user_or_shared_ancestors() {
         let root = tempfile::tempdir().unwrap();
         assert!(validate_rootfs_storage(root.path()).is_err());
+    }
+
+    #[test]
+    fn pending_batch_blocks_guarded_drop_without_changing_the_ledger_or_upper() {
+        let root = tempfile::tempdir().unwrap();
+        let record = fixture(root.path());
+        let overlay = record.overlay.as_ref().unwrap();
+        std::fs::write(root.path().join("upper/proposal"), b"proposal").unwrap();
+        let changes =
+            crate::runtime::overlay_changes(overlay, std::slice::from_ref(&overlay.target))
+                .unwrap();
+        let id = super::super::apply_command::review_plan(&record, overlay, &changes).unwrap();
+        let path = root.path().join("apply-ledger.json");
+        for state in ["prepared", "target_applied"] {
+            let ledger = serde_json::to_vec(&serde_json::json!({
+                "schema_version":2, "records":[{
+                    "schema_version":2,"apply_id":"interrupted","created_at_unix_ms":1,
+                    "overlay_id":overlay.id,"overlay_generation":overlay.generation,
+                    "target":overlay.target,"selection":{},"changes":changes,
+                    "state":state,"remaining_changes":0
+                }]
+            }))
+            .unwrap();
+            std::fs::write(&path, &ledger).unwrap();
+            let error = SessionService::drop_reviewed(
+                &ServiceContext::default(),
+                DropRequest {
+                    session: session(&record),
+                },
+                &id,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("pending apply"), "{error:#}");
+            assert_eq!(std::fs::read(&path).unwrap(), ledger);
+            assert_eq!(
+                std::fs::read(root.path().join("upper/proposal")).unwrap(),
+                b"proposal"
+            );
+        }
     }
 
     #[test]

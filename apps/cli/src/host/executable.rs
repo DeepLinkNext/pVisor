@@ -111,17 +111,19 @@ fn verified_digest(
     );
     Ok(digest)
 }
-pub(super) fn current_executable() -> anyhow::Result<Executable> {
+pub(super) fn verified_executable() -> anyhow::Result<Executable> {
     let path = fs::canonicalize(std::env::current_exe()?)?;
     let m = fs::symlink_metadata(&path)?;
-    Ok(Executable {
+    let executable = Executable {
         path,
         device: m.dev(),
         inode: m.ino(),
         digest: running_digest()?,
-    })
+    };
+    validate_executable(&executable)?;
+    Ok(executable)
 }
-pub(super) fn validate_executable(executable: &Executable) -> anyhow::Result<()> {
+fn validate_executable(executable: &Executable) -> anyhow::Result<()> {
     for parent in executable.path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent)?;
         #[cfg(target_os = "linux")]
@@ -132,8 +134,15 @@ pub(super) fn validate_executable(executable: &Executable) -> anyhow::Result<()>
         let sticky_root = m.uid() == 0 && m.mode() & sticky_bit != 0;
         ensure!(
             m.is_dir() && [0, uid()].contains(&m.uid()) && (m.mode() & 0o022 == 0 || sticky_root),
-            "unsafe owner executable ancestor {}",
-            parent.display()
+            "unsafe owner executable ancestor {} (owner uid {}, mode {:04o}) for {}. \
+             Expected a directory owned by uid {} or root, not writable by group/others \
+             except for root-owned sticky directories. Check the installation path and \
+             sandbox UID mapping; do not loosen system directory permissions.",
+            parent.display(),
+            m.uid(),
+            m.mode() & 0o7777,
+            executable.path.display(),
+            uid()
         );
     }
     let mut file = OpenOptions::new()

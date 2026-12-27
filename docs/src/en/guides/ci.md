@@ -1,5 +1,91 @@
 # Run agents in CI
 
+## Rehearse the approval handoff offline {#approval}
+
+From a source checkout with a built CLI, Python 3.10+ and `diff`, run:
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+```
+
+This uses a disposable stopped-task fixture, not a sandbox launch. It previews
+one deletion and checks that changing the selection to `--all` is refused.
+Add `--execute` to confirm the deletion in the temporary project and inspect
+the committed batch. No model, FUSE or KVM is needed for this exercise.
+
+## Run without terminal input {#unattended}
+
+On Linux, set `RECEIPTS` to an existing private absolute directory outside
+the project and task storage. Create a **directory**, not an empty receipt
+file, per attempt. This example stages `result.txt` and preserves the exit
+code and any receipt; an early startup failure may produce none.
+
+```bash
+set -eu
+attempt=$(mktemp -d "${RECEIPTS:?}/attempt.XXXXXXXX")
+printf 'Evidence: %s\n' "$attempt"
+rc=0
+pvisor run --network none --no-agent-defaults --result-file "$attempt/run.json" \
+  @host sh -c 'echo generated > result.txt' </dev/null || rc=$?
+if (( rc != 0 )); then exit "$rc"; fi
+run_id=$(jq -er '.run_id | strings | select(length > 0)' "$attempt/run.json")
+STAGE=$(pvisor status "$run_id" --json | jq -er '.run.stage | strings | select(startswith("/"))')
+printf 'Stage: %s\n' "$STAGE"
+```
+
+## Approve a specific result {#approve-result}
+
+For real approvals keep the same trusted runner, CLI, stage and original
+workspace. Stop other writers. Set the same absolute `STAGE` and `EVIDENCE_DIR`
+paths in both Bash steps. Use the retained stage and a fresh, private, empty
+directory created by the trusted runner outside the workspace and stage, not
+writable by the agent. This `jq` example accepts only a complete text diff
+for `result.txt` with no extra dependencies. An empty preview can exit 0 with
+`no_changes`. Check the selection, not just the exit code:
+
+```bash
+set -euC
+umask 077
+dir=${EVIDENCE_DIR:?}
+pvisor review "${STAGE:?}" --json > "$dir/review.json" 2> "$dir/review.stderr"
+id=$(jq -er '.review_context.review_id | strings | select(length > 0)' "$dir/review.json")
+pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff \
+  > "$dir/preview.json" 2> "$dir/preview.stderr"
+jq '{status,source,scope,selected,required,remaining,diff_summary,diff}' "$dir/preview.json"
+jq -e '.status == "ready" and .blockers == [] and .diff_summary.complete == true and
+  [.selected[].path] == ["result.txt"] and .required == [] and
+  (.approval_id | type == "string" and length > 0)' "$dir/preview.json"
+```
+
+**Pause here.** The preview file is not authorization. Have a human check
+the target, operation and contents of this exact preview. Gate the separate
+step below on CI approval. Protect the file against replacement; never regenerate
+the ID. Stop for separate review on a failed preview, empty selection, skipped
+or truncated content. `set -C` prevents reruns from overwriting receipts.
+
+```bash
+set -euC
+umask 077
+dir=${EVIDENCE_DIR:?}
+approval=$(jq -er '.approval_id | strings | select(length > 0)' "$dir/preview.json")
+rc=0
+pvisor apply "${STAGE:?}" --approved "$approval" --path result.txt --json \
+  > "$dir/apply.json" 2> "$dir/apply.stderr" || rc=$?
+evidence_rc=0
+printf '%s\n' "$rc" > "$dir/apply.exit" || evidence_rc=$?
+pvisor review "$STAGE" --history --json \
+  > "$dir/history.json" 2> "$dir/history.stderr" || evidence_rc=$?
+if (( rc != 0 )); then exit "$rc"; fi
+if (( evidence_rc != 0 )); then exit "$evidence_rc"; fi
+jq -e '.status == "applied" and .execution.ledger_confirmed and
+  (.execution.recovery_required == false)' "$dir/apply.json"
+jq -e '.summary.pending == 0' "$dir/history.json"
+```
+
+Verify `result.txt` on the host. Keep stdout, stderr and the actual exit code
+on failure. Do not retry with weaker flags. A fresh runner with a downloaded
+artifact is not the original workspace: use a separately reviewed patch instead.
+
 Let an agent complete a CI task and hand its changes to a reviewer as an artifact. Upload the Stage and execution evidence after the task; the review step decides whether to apply the changes.
 
 Prepare a Linux self-hosted runner that can run `pvisor spawn --safe`, with pVisor installed. First verify the workflow with a script that needs no model credentials, then replace it with your agent. See [Platform support](../reference/platforms.md) for host prerequisites.

@@ -7,6 +7,22 @@
 
 ## Run
 
+### 离线演练 CI 审批
+
+从仓库根目录执行，需要 Python 3.10+、`diff` 和当前 Unix CLI，不需要 KVM、FUSE 或模型。
+脚本只在临时目录构造一份已停止的旧格式记录，用真实 CLI 校验选集；不能用于证明隔离或真实任务完成。
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor --execute
+```
+
+默认只读预览。第二条命令要求输入 `DELETE` 后才删除临时项目的 `obsolete.txt`，
+核对已提交的批次和未接受的 `notes.txt`。两次演练都检查审批后改成 `--all` 会被拒绝。
+退出会清理演练临时目录；真实 CI 必须保留失败现场，不能清理未决写回。
+
+### Host 暂存流程
+
 ```bash
 ./run.sh
 mise run examples -- 02-changeset-management  # 从仓库根执行并验证

@@ -1,19 +1,19 @@
 //! Owner-process VM preflight. Never boots a guest or changes host permissions.
 #[derive(serde::Serialize)]
-struct Report {
+pub(super) struct Report {
     schema_version: u32,
     operation: &'static str,
     platform: &'static str,
     architecture: &'static str,
-    backend: &'static str,
-    can_create_vm: bool,
-    reason: String,
-    firmware: &'static str,
+    pub(super) backend: &'static str,
+    pub(super) can_create_vm: bool,
+    pub(super) reason: String,
+    pub(super) firmware: &'static str,
     boot_verified: bool,
     scope: &'static str,
 }
 
-fn report() -> Report {
+pub(super) fn report() -> Report {
     let (backend, available, reason) = platform();
     #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     let firmware = {
@@ -42,6 +42,7 @@ fn report() -> Report {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn print(json: bool) -> anyhow::Result<()> {
     let result = report();
     if json {

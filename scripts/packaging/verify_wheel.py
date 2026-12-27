@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import platform
+import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,11 +100,12 @@ def _wheel_contents(
         return version, scripts, firmware[0] if firmware else None
 
 
-def _run(command: list[str], *, env: dict[str, str] | None = None) -> str:
+def _run(command: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
     result = subprocess.run(
         command,
         check=True,
         env=env,
+        cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -169,6 +172,51 @@ def verify_native_payloads(
                     _assert_static_linux(name, executable)
 
 
+def _check_additions(diff: str, expected: dict[str, str]) -> None:
+    additions = [line for line in diff.splitlines() if line.startswith("+")]
+    if sorted(additions) != sorted(
+        line for name, text in expected.items() for line in (f"+++ b/{name}", f"+{text}")
+    ):
+        raise RuntimeError(f"expected only these staged additions: {expected}")
+
+
+def _interactive_step(args, workspace: Path, env: dict[str, str], record, interact) -> None:
+    """Exercise an installed terminal command with bounded waits and output."""
+    master, slave = os.openpty()
+    output = bytearray()
+    deadline = time.monotonic() + 60
+    try:
+        with subprocess.Popen(
+            args, cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave
+        ) as process:
+
+            def expect(prompt: bytes) -> str:
+                start = len(output)
+                while prompt not in output[start:]:
+                    if len(output) > 65536 or time.monotonic() >= deadline:
+                        raise RuntimeError(f"picker exceeded limit waiting for {prompt!r}")
+                    if select.select([master], [], [], 0.25)[0]:
+                        output.extend(os.read(master, 4096))
+                    elif process.poll() is not None:
+                        raise RuntimeError(f"picker exited before {prompt!r}")
+                return output[start:].decode().replace("\r\n", "\n")
+
+            try:
+                interact(master, expect)
+                if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                    raise RuntimeError(f"interactive {args[1]} failed")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                record(
+                    f"host-staging-{args[1]}", process.returncode, output.decode(errors="replace")
+                )
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def accept_host_staging(executable: Path, directory: Path, path: str, record) -> None:
     home = directory / "home"
     workspace = home / "pvisor-demo"
@@ -196,7 +244,6 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
         return result.stdout
 
     hello = workspace / "hello.txt"
-    scratch = workspace / "scratch.txt"
     if sys.platform == "darwin":
         result = subprocess.run(
             [str(executable), "run", "@host", "/usr/bin/touch", "hello.txt"],
@@ -214,8 +261,13 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
         ):
             raise RuntimeError("macOS must reject Host staging without running the command")
         return
+    doctor = json.loads(run("doctor", "--json"))
+    if doctor.get("host_checks_passed") is not True:
+        raise RuntimeError(f"Host prerequisites not confirmed: {doctor.get('checks')}")
     run(
         "run",
+        "--name",
+        "edit-demo",
         "--network",
         "none",
         "@host",
@@ -223,23 +275,91 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
         "-c",
         'echo "Hello from pVisor" > hello.txt; echo "Temporary notes" > scratch.txt',
     )
-    if hello.exists() or scratch.exists():
+    if any(workspace.iterdir()):
         raise RuntimeError("safe Host Session wrote directly into the original workspace")
-    diff = run("review", "last", "--diff")
-    if not all(
-        value in diff
-        for value in ("hello.txt", "scratch.txt", "Hello from pVisor", "Temporary notes")
-    ):
-        raise RuntimeError("safe Host review did not show both staged file additions")
-    run("apply", "last", "--path", "hello.txt")
-    if hello.read_bytes() != b"Hello from pVisor\n" or scratch.exists():
-        raise RuntimeError("safe Host apply did not publish only hello.txt")
-    run("drop", "last")
-    if hello.read_bytes() != b"Hello from pVisor\n" or scratch.exists():
-        raise RuntimeError("safe Host drop changed the accepted workspace")
-    filesystem = json.loads(run("review", "last", "--json"))["filesystem"]
+
+    def review(expected):
+        diff = run("review", "edit-demo", "--diff")
+        _check_additions(diff, expected)
+        if "0 environment; 0 unclassified" not in diff:
+            raise RuntimeError("review did not explain the full discard scope")
+        report = json.loads(run("review", "edit-demo", "--json"))
+        prefix = Path(report["handoff"]["project_prefix"])
+        changes = report["filesystem"]["changes"]
+        if sorted((change["path"], change["kind"]) for change in changes) != sorted(
+            (str(prefix / name), "added") for name in expected
+        ):
+            raise RuntimeError(f"expected only these staged additions: {expected}")
+        reviewed = report["review_context"]["review_id"]
+        stage = home / ".pvisor/runs" / report["review_context"]["session_id"]
+        suggestions = [
+            shlex.split(line)
+            for line in diff.splitlines()
+            if line.strip().startswith("pvisor drop ")
+        ]
+        if not reviewed or suggestions != [["pvisor", "drop", str(stage), "--reviewed", reviewed]]:
+            raise RuntimeError("missing or stale reviewed drop suggestion")
+        return suggestions[0][1:]
+
+    def verify_workspace():
+        if (
+            list(workspace.iterdir()) != [hello]
+            or hello.is_symlink()
+            or hello.read_bytes() != b"Hello from pVisor\n"
+        ):
+            raise RuntimeError("expected only the accepted hello.txt in the workspace")
+
+    def accept_greeting(master, expect):
+        picker = expect(b'"scratch.txt"')
+        if '[x] "hello.txt"' not in picker or '[ ] "scratch.txt"' not in picker:
+            raise RuntimeError("picker did not preselect only hello.txt")
+        os.write(master, b"d")
+        preview = expect(b"[y] apply")
+        _check_additions(preview, {"hello.txt": "Hello from pVisor"})
+        if (
+            f"project target: {workspace}" not in preview.splitlines()
+            or "scratch.txt" in preview
+            or "selection-v1:" in preview
+            or any(workspace.iterdir())
+        ):
+            raise RuntimeError("unexpected greeting preview or premature write")
+        os.write(master, b"y")
+        expect(b"apply: applied")
+
+    def discard_notes(master, expect):
+        preview = expect(b"[y/N]")
+        if (
+            f"project root: {workspace}" not in preview
+            or "1 project change; 0 environment; 0 unclassified" not in preview
+            or "Added scratch.txt" not in preview
+            or "hello.txt" in preview
+        ):
+            raise RuntimeError("unexpected discard preview")
+        verify_workspace()
+        os.write(master, b"y\n")
+        expect(b"dropped remaining staged changes")
+
+    original = review({"hello.txt": "Hello from pVisor", "scratch.txt": "Temporary notes"})
+    _interactive_step(
+        [executable, "apply", "edit-demo", "--interactive", "--path", "hello.txt"],
+        workspace,
+        env,
+        record,
+        accept_greeting,
+    )
+    verify_workspace()
+    remaining = review({"scratch.txt": "Temporary notes"})
+    if remaining[-1] == original[-1]:
+        raise RuntimeError("review ID did not change after selective apply")
+    _interactive_step(
+        [executable, "drop", "-i", "edit-demo"], workspace, env, record, discard_notes
+    )
+    verify_workspace()
+    filesystem = json.loads(run("review", "edit-demo", "--json"))["filesystem"]
     if filesystem["state"] != "discarded" or filesystem["changes"] != []:
         raise RuntimeError("safe Host drop left the unaccepted file staged")
+    run("rm", "edit-demo")
+    verify_workspace()
     record("host-staging-first-run", 0, "PASS; used default Session storage under HOME")
 
 
@@ -528,11 +648,33 @@ def install_smoke(
             previous.unlink(missing_ok=True)
     wheel_digest = hashlib.sha256(wheel.read_bytes()).hexdigest() if report else None
     with tempfile.TemporaryDirectory(prefix="pvisor-wheel-") as temporary:
-        environment = Path(temporary) / "venv"
+        root = Path(temporary).resolve()
+        environment = root / "venv"
         venv.EnvBuilder(with_pip=True, symlinks=True).create(environment)
         scripts = _installed_script_dir(environment)
         python = scripts / ("python.exe" if os.name == "nt" else "python")
-        _run([str(python), "-m", "pip", "install", "--no-deps", str(wheel)])
+        home = root / "home"
+        home.mkdir()
+        env = {
+            "HOME": str(home),
+            "PATH": os.pathsep.join((str(scripts), os.defpath)),
+            "TMPDIR": str(root),
+            "PIP_CONFIG_FILE": os.devnull,
+        }
+        _run(
+            [
+                str(python),
+                "-I",
+                "-m",
+                "pip",
+                "install",
+                "--no-index",
+                "--no-deps",
+                str(wheel.resolve()),
+            ],
+            cwd=root,
+            env=env,
+        )
         _run(
             [
                 str(python),
@@ -541,43 +683,56 @@ def install_smoke(
                 "import pvisor; from importlib.metadata import version; "
                 "import sys; assert pvisor.__version__ == version('pvisor-sandbox') == sys.argv[1]",
                 version,
-            ]
+            ],
+            cwd=root,
+            env=env,
         )
 
-        env = os.environ.copy()
-        env.pop("PVISOR_BIN", None)
-        env["PATH"] = os.pathsep.join((str(scripts), env.get("PATH", "")))
-        for name in expected_binaries(wheel):
-            executable = scripts / name
-            if not executable.is_file() or not os.access(executable, os.X_OK):
-                raise RuntimeError(
-                    f"installed executable is missing or not executable: {executable}"
-                )
-            output = _run([str(executable), "--version"], env=env)
-            if version not in output:
-                raise RuntimeError(
-                    f"{name} version output {output.strip()!r} does not contain wheel version {version!r}"
-                )
-            _run([str(executable), "--help"], env=env)
+        def cli(*args, name="pvisor"):
+            return _run([str(scripts / name), *args], cwd=root, env=env)
 
-        _run([str(scripts / "pvisor"), "daemon", "start", "--help"], env=env)
-        _run([str(scripts / "pvisor"), "image", "registry", "--help"], env=env)
+        _, payloads, _ = _wheel_contents(wheel)
+        with zipfile.ZipFile(wheel) as archive:
+            for name, payload in payloads.items():
+                executable = scripts / name
+                if (
+                    executable.is_symlink()
+                    or not executable.is_file()
+                    or not os.access(executable, os.X_OK)
+                ):
+                    raise RuntimeError(f"expected installed executable: {executable}")
+                with executable.open("rb") as installed, archive.open(payload) as source:
+                    if (
+                        hashlib.file_digest(installed, "sha256").digest()
+                        != hashlib.file_digest(source, "sha256").digest()
+                    ):
+                        raise RuntimeError(f"{executable} does not match the wheel")
+                output = cli("--version", name=name).strip()
+                if output != f"{name} {version}":
+                    raise RuntimeError(f"{name}: expected version {version}, got {output!r}")
+                cli("--help", name=name)
 
-        _run([str(scripts / "pvisor"), "run", "--help"], env=env)
-        _run([str(scripts / "pvisor"), "spawn", "--help"], env=env)
-        for command in ("build", "pull", "push", "inspect"):
-            _run([str(scripts / "pvisor"), "image", command, "--help"], env=env)
-        for command in ("replay",):
-            _run([str(scripts / "pvisor"), command, "--help"], env=env)
+        cli("daemon", "start", "--help")
+        for command in ("registry", "build", "pull", "push", "inspect"):
+            cli("image", command, "--help")
+        for command in ("spawn", "replay", "rm"):
+            cli(command, "--help")
+        for command, required in {
+            "doctor": ("--json",),
+            "run": ("--name", "--network", "--result-file", "@host"),
+            "review": ("--diff", "--json", "--files"),
+            "apply": ("--interactive", "--path", "--reviewed", "--approved"),
+            "drop": ("--reviewed", "--interactive"),
+        }.items():
+            help_text = cli(command, "--help")
+            for option in required:
+                if option not in help_text.split():
+                    raise RuntimeError(f"installed pvisor {command} --help lacks {option}")
 
         if acceptance_log is not None:
             # Private runner state; do not consume the operator's Session defaults.
-            env["HOME"] = str(Path(temporary) / "home")
-            Path(env["HOME"]).mkdir()
-            env["PVISOR_RUN_HOME"] = str(Path(temporary) / "runs")
-            acceptance(
-                scripts / "pvisor", wheel, Path(temporary) / "acceptance", env, acceptance_log
-            )
+            env["PVISOR_RUN_HOME"] = str(root / "runs")
+            acceptance(scripts / "pvisor", wheel, root / "acceptance", env, acceptance_log)
 
     if report is not None:
         if hashlib.sha256(wheel.read_bytes()).hexdigest() != wheel_digest:
