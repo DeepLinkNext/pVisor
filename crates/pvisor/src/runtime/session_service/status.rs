@@ -24,6 +24,9 @@ pub struct LifecycleStatus {
     pub live: bool,
     /// This live owner can start additional processes in its existing sandbox.
     pub exec_supported: bool,
+    /// This owner has a channel to signal the running workload.
+    #[serde(default)]
+    pub signal_supported: bool,
     /// Bounded recorded command and workspace identity.
     pub run: StatusRun,
 }
@@ -375,6 +378,10 @@ impl SessionService {
             state,
             live: owner.is_some(),
             exec_supported,
+            signal_supported: exec_supported
+                || owner
+                    .as_ref()
+                    .is_some_and(|o| o.execution.guest_signal_supported()),
             run: status_record(record),
         };
         ensure!(

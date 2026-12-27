@@ -9,7 +9,7 @@ use crate::executor::sandbox::{SANDBOX_ARG0_ENV, SANDBOX_PLAN_ENV, SANDBOX_SETUP
 #[cfg(target_os = "linux")]
 use crate::executor::sandbox::{SandboxPlan, landlock_runtime_available};
 use crate::executor::{
-    Captured, ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End, stdio,
+    ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End, drain_output, stdio,
 };
 use async_trait::async_trait;
 use pvisor_core::{
@@ -24,7 +24,6 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Command as StdCommand, Stdio};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -381,37 +380,6 @@ impl Drop for SandboxResources {
             let _ = std::fs::remove_dir(path);
         }
     }
-}
-
-async fn read_limited<R: AsyncRead + Unpin>(
-    mut reader: R,
-    limit: usize,
-    stop: tokio_util::sync::CancellationToken,
-) -> std::io::Result<Captured> {
-    let mut retained = Vec::with_capacity(limit.min(8192));
-    let mut buf = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        let read = tokio::select! {
-            biased;
-            _ = stop.cancelled() => {
-                truncated = true;
-                break;
-            }
-            read = reader.read(&mut buf) => read?,
-        };
-        if read == 0 {
-            break;
-        }
-        let remaining = limit.saturating_sub(retained.len());
-        let keep = remaining.min(read);
-        retained.extend_from_slice(&buf[..keep]);
-        truncated |= keep < read;
-    }
-    Ok(Captured {
-        text: String::from_utf8_lossy(&retained).into_owned(),
-        truncated,
-    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1590,8 +1558,10 @@ impl RunExecutor for ProcessExecutor {
         startup.success(None);
         drop(startup);
         crate::util::startup_mark_run("process.spawn_begin", context.spec().run_id.as_str());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, [out_log, err_log]) = match super::logs::prepare(context)
+            .and_then(|logs| command.spawn().map(|child| (child, logs)))
+        {
+            Ok(started) => started,
             Err(error) => {
                 return ExecutorOutput {
                     executor_observations: Default::default(),
@@ -1654,12 +1624,12 @@ impl RunExecutor for ProcessExecutor {
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
             let stop = drain_stop.clone();
-            tokio::spawn(async move { read_limited(stdout, limit, stop).await })
+            tokio::spawn(drain_output(stdout, limit, Some(stop), out_log))
         });
         let stderr_task = child.stderr.take().map(|stderr| {
             let limit = spec.runtime.max_output_bytes;
             let stop = drain_stop.clone();
-            tokio::spawn(async move { read_limited(stderr, limit, stop).await })
+            tokio::spawn(drain_output(stderr, limit, Some(stop), err_log))
         });
 
         crate::util::startup_mark_run("process.spawn_ready", context.spec().run_id.as_str());
@@ -2147,7 +2117,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(64);
         let stop = tokio_util::sync::CancellationToken::new();
-        let capture = tokio::spawn(read_limited(reader, 64, stop.clone()));
+        let capture = tokio::spawn(drain_output(reader, 64, Some(stop.clone()), None));
         writer.write_all(b"partial").await.unwrap();
         tokio::task::yield_now().await;
         stop.cancel();

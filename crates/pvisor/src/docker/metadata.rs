@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn timestamp(ms: u64) -> String {
+pub(super) fn timestamp(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(ms.min(i64::MAX as u64) as i64)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default()
@@ -87,8 +87,17 @@ impl Store {
     /// a guest workload is not a host container process. No VM/control/pool
     /// authority is disclosed. Environment and health output can contain secrets.
     pub fn inspect_container(&self, selector: &str) -> anyhow::Result<Value> {
-        let instance = self.resolve(selector)?;
-        let health = self.health(&instance.id)?;
+        self.container_metadata(&self.resolve_container(selector)?)
+    }
+
+    /// Project a selected catalog entry without reinterpreting its name.
+    /// Image configuration may contain secrets; staged metadata excludes host environment.
+    pub fn container_metadata(&self, container: &Container) -> anyhow::Result<Value> {
+        let instance = match container {
+            Container::Image(instance) => instance,
+            Container::Staged(staged) => return Ok(staged.observe()?.inspect()),
+        };
+        let health = self.instance_health(instance)?;
         let mut state = json!({
             "Status": instance.state, "Running": matches!(instance.state.as_str(),"running"|"restarting"),
             "Restarting": instance.state == "restarting",
@@ -171,6 +180,7 @@ impl Store {
             },
             "Mounts": mounts, "NetworkSettings": {"Ports": ports, "Networks": networks},
             "Pvisor": {"Kind":"container","SessionId":instance.id,"ExecutionId":instance.generation,
+                "Executor":"vm", "Isolation":"virtual_machine",
                 "OwnerEpoch":instance.owner_epoch,"Generation": instance.generation, "Vcpus": instance.config.cpus}
         }))
     }

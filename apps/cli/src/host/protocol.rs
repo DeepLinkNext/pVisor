@@ -1,7 +1,7 @@
 //! Typed Session requests. CLI syntax is never reconstructed in the service.
 //! These DTOs bootstrap a self-executed owner, not a stable public
 //! Session API. The shared core envelopes and host framing are separate contracts.
-use crate::session::{args, checkpoint, fork, review, status};
+use crate::session::{args, checkpoint, fork, review, stage_source, status};
 use anyhow::Context;
 use pvisor::session_service::check_target;
 use pvisor_core::host_protocol::{
@@ -102,7 +102,6 @@ impl SessionCommand {
             Self::Checkpoint(_) => "checkpoint",
             Self::Inspect(_) => "inspect",
             Self::Review(_) => "review",
-
             Self::Drop(_) => "drop",
         }
     }
@@ -137,7 +136,6 @@ impl SessionCommand {
             Self::Inspect(a) => Some((a.selector.as_deref(), &a.output_dir)),
             Self::Review(a) => Some((a.selector.as_deref(), &a.output_dir)),
             Self::Kill(a) => Some((Some(&a.selector), &a.output_dir)),
-
             Self::Drop(a) => Some((Some(&a.selector), &a.output_dir)),
             Self::Fork(a) => {
                 let (selector, output) = a.selection();
@@ -171,7 +169,16 @@ impl SessionCommand {
         let Some((selector, output)) = self.selection() else {
             return Ok(None);
         };
-        let record = pvisor::resolve_run(selector, output)?;
+        let stage = |mount: Option<&Path>| {
+            let source = stage_source::resolve(selector, output, mount)?;
+            pvisor::resolve_run(source.as_deref(), output)
+        };
+        let record = match &*self {
+            Self::Review(a) => stage(a.mount.as_deref())?,
+            Self::Drop(a) => stage(a.mount.as_deref())?,
+            Self::Status(_) | Self::Inspect(_) => stage(None)?,
+            _ => pvisor::resolve_run(selector, output)?,
+        };
         let root = pvisor::Session::read(&record)?
             .map(|session| session.root().to_path_buf())
             .unwrap_or_else(|| record.stage_dir());
@@ -180,10 +187,15 @@ impl SessionCommand {
         match self {
             Self::Status(a) => a.selector = Some(root),
             Self::Inspect(a) => a.selector = Some(root),
-            Self::Review(a) => a.selector = Some(root),
+            Self::Review(a) => {
+                a.selector = Some(root);
+                a.mount = None;
+            }
             Self::Kill(a) => a.selector = root,
-
-            Self::Drop(a) => a.selector = root,
+            Self::Drop(a) => {
+                a.selector = root;
+                a.mount = None;
+            }
             Self::Fork(a) => a.pin_selection(root),
             Self::Suspend(a) => a.selection_mut().session = root,
             Self::Resume(a) => a.selection_mut().session = root,

@@ -298,7 +298,7 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
         "{text}"
     );
     assert!(!text.contains("pvisor export"), "{text}");
-    assert!(text.contains("pvisor inspect"), "{text}");
+    assert!(text.contains("pvisor inspect --files"), "{text}");
     assert!(text.contains("pvisor drop"), "{text}");
 }
 

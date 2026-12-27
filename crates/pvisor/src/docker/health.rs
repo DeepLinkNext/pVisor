@@ -186,7 +186,11 @@ impl Store {
     /// Missing/stale observations report Starting; corrupt records remain errors.
     /// This does not execute a new check or change the workload.
     pub fn health(&self, selector: &str) -> anyhow::Result<Option<Status>> {
-        let instance = self.resolve(selector)?;
+        self.instance_health(&self.resolve(selector)?)
+    }
+
+    pub(super) fn instance_health(&self, instance: &Instance) -> anyhow::Result<Option<Status>> {
+        ensure!(valid_container_id(&instance.id), "invalid container ID");
         if instance.state != "running" || instance.config.healthcheck.is_none() {
             return Ok(None);
         }
@@ -202,7 +206,7 @@ impl Store {
             Err(error) => return Err(error.into()),
         }
         Ok(Some(Status {
-            generation: instance.generation,
+            generation: instance.generation.clone(),
             state: State::Starting,
             failing_streak: 0,
             exit_code: None,
@@ -474,6 +478,51 @@ fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_reads_health_for_the_selected_generation_only() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("store")).unwrap();
+        let id = "a".repeat(64);
+        private_directory(&store.directory(&id)).unwrap();
+        let mut config = super::super::tests::request();
+        config.healthcheck = Some(Healthcheck {
+            command: vec!["true".into()],
+            interval_ms: 100,
+            timeout_ms: 100,
+            retries: 1,
+            start_period_ms: 0,
+            start_interval_ms: 50,
+        });
+        let selected: Instance = serde_json::from_value(json!({
+            "schema":1, "id":id, "name":"worker", "state":"running", "generation":"first",
+            "created_ms":1, "argv":["true"], "env":{}, "cwd":"/", "user":"",
+            "config":config,
+            "image":{"reference":"fixture", "id":"fixture", "digest":"fixture",
+                "platform":"linux/amd64", "cache":{"location":store.root.join("images"),"handle":"fixture"},
+                "env":{}, "entrypoint":[], "cmd":["true"], "cwd":"/", "user":"",
+                "stop_signal":15, "volumes":[], "created_ms":1}
+        })).unwrap();
+        let selected = Container::Image(Box::new(selected));
+        let path = store.directory(&id).join("health.json");
+        for (generation, expected) in [("first", "healthy"), ("successor", "starting")] {
+            crate::write_private_json(
+                &path,
+                &Status {
+                    generation: generation.into(),
+                    state: State::Healthy,
+                    failing_streak: 0,
+                    exit_code: Some(0),
+                    output: "ready".into(),
+                },
+            )
+            .unwrap();
+            let metadata = store.container_metadata(&selected).unwrap();
+            assert_eq!(metadata["State"]["Health"]["Status"], expected);
+            assert_eq!(metadata["Pvisor"]["ExecutionId"], "first");
+        }
+    }
 
     #[test]
     fn health_grace_threshold_recovery_and_output_are_bounded() {

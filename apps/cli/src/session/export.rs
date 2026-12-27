@@ -59,7 +59,11 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
         &Default::default(),
         ExportRequest {
             session: SessionSelection {
-                selector: args.selector,
+                selector: super::stage_source::resolve(
+                    args.selector.as_deref(),
+                    &args.storage,
+                    None,
+                )?,
                 storage: args.storage,
             },
             output: args

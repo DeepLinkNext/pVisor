@@ -450,6 +450,63 @@ fn native_fixture_for(mut fixture: Fixture) -> Fixture {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+#[ignore = "real Linux KVM host-root VM, /usr/bin/python3 and PVISOR_TEST_LIBRARY_DIR"]
+fn native_root_workload_signals_preserve_attached_stdin_and_exit_status() {
+    let fixture = native_fixture();
+    let launch = fixture.command();
+    let mut test = Command::new("/usr/bin/python3");
+    test.env_clear()
+        .envs(launch.get_envs().map(|(key, value)| (key, value.unwrap())))
+        .current_dir(fixture.path("workspace"))
+        .args([
+            "-c",
+            r#"
+import json, select, subprocess, sys
+binary = sys.argv[1]
+def cli(*args):
+    p = subprocess.run([binary, *args], capture_output=True, text=True, timeout=12)
+    assert p.returncode == 0, (args, p.stdout, p.stderr)
+    return p.stdout.strip()
+script = '''
+import signal, sys
+signal.signal(signal.SIGUSR1, lambda *_: print("signalled", flush=True))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(7))
+print("ready", flush=True)
+for line in sys.stdin:
+    print("input:" + line.strip(), flush=True)
+'''
+owner = subprocess.Popen([binary,'run','-i','--name','experiment','@root',
+    '/usr/bin/python3','-c',script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def expect(line):
+    assert select.select([owner.stdout], [], [], 20)[0], line
+    actual = owner.stdout.readline().strip()
+    assert actual == line, (actual, line)
+try:
+    expect(b'ready')
+    row = json.loads(cli('inspect','experiment'))[0]
+    assert row['Pvisor']['SignalSupported'] and not row['Pvisor']['ExecSupported'], row
+    assert cli('container','kill','-s','USR1',row['Id']) == row['Id']
+    expect(b'signalled')
+    owner.stdin.write(b'preserved\n')
+    owner.stdin.flush()
+    expect(b'input:preserved')
+    assert cli('stop','-t','5','experiment') == 'experiment'
+    assert owner.wait(timeout=10) == 7
+    assert cli('wait','experiment') == '7'
+    assert not json.loads(cli('inspect','experiment'))[0]['Pvisor']['SignalSupported']
+finally:
+    if owner.poll() is None:
+        owner.terminate()
+        try: owner.wait(timeout=5)
+        except subprocess.TimeoutExpired: owner.kill(); owner.wait()
+"#,
+        ])
+        .arg(&fixture.binary);
+    success(&fixture.run_with_timeout(&mut test, Duration::from_secs(90)));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 #[ignore = "real Linux KVM host-root VM; GNU builds need PVISOR_TEST_LIBRARY_DIR"]
 fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_project_files() {
     let fixture = native_fixture();
@@ -482,6 +539,21 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
     assert!(stage.join("run.json").is_file());
     assert!(!fixture.path("docker").exists());
     assert!(!fixture.path("images").exists());
+    let id =
+        serde_json::from_slice::<serde_json::Value>(&fs::read(stage.join("run.json")).unwrap())
+            .unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let inspect = fixture.run(fixture.command().args(["container", "inspect", &id[..12]]));
+    success(&inspect);
+    let rows: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(rows[0]["Id"], id);
+    assert_eq!(rows[0]["Config"]["Image"], "@root");
+    assert_eq!(rows[0]["State"]["ExitCode"], 7);
+    let wait = fixture.run(fixture.command().args(["wait", &id]));
+    success(&wait);
+    assert_eq!(wait.stdout, b"7\n");
     assert_eq!(fs::read(&project_file).unwrap(), b"host\n");
     assert!(!outside_file.exists());
     let outside_upper = stage

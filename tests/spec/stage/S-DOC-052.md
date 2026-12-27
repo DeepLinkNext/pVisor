@@ -24,7 +24,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-052 --timeout 180 <<'CASE'
 >   sleep 0.05
 > done
 > test -f "$CASE_ROOT/live-stage/upper/ready.txt" || exit 1
-> pvisor kill "$CASE_ROOT/live-stage"
+> pvisor kill --session "$CASE_ROOT/live-stage"
 > if wait "$session_pid"; then exit 1; fi
 > trap - EXIT
 > pvisor status --json "$CASE_ROOT/live-stage" > stopped.json

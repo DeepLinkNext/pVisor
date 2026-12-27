@@ -73,7 +73,8 @@ pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
 
-pub(crate) const RUN_COMMAND_ABOUT: &str = "Run an agent or command as a Session";
+pub(crate) const RUN_COMMAND_ABOUT: &str =
+    "Run an advanced Session; prefer run @host for staged Host commands";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 
@@ -91,9 +92,19 @@ const DENY_ALL_HELP: &str = "Deny all OverlayNet egress. VM `auto` enforces this
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const DENY_ALL_HELP: &str = "Deny all OverlayNet egress; direct sockets remain outside the cooperative host/container proxy rule";
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerLaunch {
+    pub name: Option<String>,
+    pub logs: bool,
+}
+
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunArgs {
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) container_launch: Option<ContainerLaunch>,
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stage_launch: Option<StageLaunch>,

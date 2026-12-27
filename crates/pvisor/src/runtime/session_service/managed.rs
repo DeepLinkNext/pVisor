@@ -141,6 +141,26 @@ impl SessionService {
 }
 
 impl PreparedSession<'_> {
+    /// Mirror captured stdout and stderr to the caller and retain bounded
+    /// private streams for this Execution only. Requires staged Host or VM
+    /// capture; the permission to write caller stdio is never serialized.
+    /// Stream setup can fail at startup, before the workload is invoked.
+    pub fn with_foreground_logs(mut self) -> anyhow::Result<Self> {
+        let pvisor_core::RunInvocation::Process(process) = &self.resolved.spec.invocation;
+        anyhow::ensure!(
+            self.config.overlayfs.is_some()
+                && matches!(
+                    self.config.run.executor,
+                    crate::RunExecutorKind::Host | crate::RunExecutorKind::Vm
+                )
+                && process.stdout == pvisor_core::StdioMode::Capture
+                && process.stderr == pvisor_core::StdioMode::Capture,
+            "foreground logs require a staged Host or VM with both streams captured"
+        );
+        self.resolved.preparation.foreground_logs = true;
+        Ok(self)
+    }
+
     /// The effective request admitted for execution and durable continuation.
     pub fn spec(&self) -> &RunSpec {
         &self.resolved.spec

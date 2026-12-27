@@ -150,7 +150,7 @@ fn check_batch_kill(selectors: &[&str], error: Option<&str>, expected: &[&str]) 
     let mut command = fixture.command(&fixture.workspace);
     command
         .env("PVISOR_DOCKER_HOME", fixture.root.path().join("docker"))
-        .args(["kill", "--json"])
+        .args(["kill", "--session", "--json"])
         .args(selectors.iter().map(|name| fixture.root.path().join(name)));
     let output = finish(command);
     drop(busy);
@@ -338,9 +338,9 @@ fn custom_live_session_is_discoverable_and_cancellable_through_last() {
         std::thread::sleep(Duration::from_millis(10));
     };
     let cancelled = if selected.status.success() {
-        fixture.run(&["kill", "-s", "TERM", "last"])
+        fixture.run(&["kill", "--session", "-s", "TERM", "last"])
     } else {
-        fixture.run(&["kill", "-s", "TERM", stage.to_str().unwrap()])
+        fixture.run(&["kill", "--session", "-s", "TERM", stage.to_str().unwrap()])
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner.try_wait().unwrap().is_none() {

@@ -392,6 +392,7 @@ pub(crate) struct PreparedRun {
     pub network: pvisor_core::NetworkConfig,
     pub workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
     pub output_observer: Option<ExecutorOutputObserver>,
+    pub foreground_logs: bool,
 }
 
 impl PreparedRun {
@@ -431,6 +432,7 @@ impl PreparedRun {
             live_control: None,
             workspace_base: None,
             output_observer: None,
+            foreground_logs: false,
         })
     }
 }

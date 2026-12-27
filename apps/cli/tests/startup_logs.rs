@@ -437,7 +437,7 @@ fn printed_stage_guidance_runs_unchanged_in_a_posix_shell() {
         let reviewed = output(command(binary).args(["review", stage.to_str().unwrap(), "--diff"]));
         assert!(reviewed.status.success(), "{:?}", reviewed.stderr);
         let text = String::from_utf8(reviewed.stdout).unwrap();
-        for prefix in ["pvisor inspect ", "pvisor drop "] {
+        for prefix in ["pvisor inspect --files ", "pvisor drop "] {
             let instruction = text
                 .lines()
                 .map(str::trim_start)

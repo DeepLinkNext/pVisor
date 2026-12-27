@@ -50,16 +50,15 @@ pub(crate) fn review(
     context: &pvisor::session_service::ServiceContext<'_>,
     args: ReviewArgs,
 ) -> anyhow::Result<()> {
-    let selector = crate::session::stage_source::resolve(
-        args.selector.as_deref(),
-        &args.output_dir,
-        args.mount.as_deref(),
-    )?;
+    anyhow::ensure!(
+        args.mount.is_none(),
+        "review source must be pinned before dispatch"
+    );
     let response = pvisor::session_service::SessionService::review(
         context,
         pvisor::session_service::ReviewRequest {
             session: pvisor::session_service::SessionSelection {
-                selector,
+                selector: args.selector,
                 storage: args.output_dir,
             },
             checkpoint: args.checkpoint,
@@ -351,7 +350,7 @@ pub(crate) fn review(
     if bundle.filesystem.is_some() {
         let stage_argument = crate::terminal::shell::quote_path(&record.stage_dir());
         println!("Next:");
-        println!("  pvisor inspect {stage_argument}");
+        println!("  pvisor inspect --files {stage_argument}");
         println!("  pvisor fork {stage_argument} -- <agent>");
         if handoff.non_root_export_available {
             println!(

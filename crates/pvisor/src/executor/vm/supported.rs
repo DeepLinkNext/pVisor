@@ -10,7 +10,7 @@ use crate::env::{
     },
 };
 use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End};
-use crate::executor::{join_capture, read_limited, stdio};
+use crate::executor::{drain_output, join_capture, stdio};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use pvisor_core::{
@@ -36,6 +36,7 @@ const RAM_CHILD_FD: RawFd = 200;
 const IDLE_CHILD_FD: RawFd = 202;
 const RAW_READY_CHILD_FD: RawFd = 203;
 const ROOT_GATE_CHILD_FD: RawFd = 204;
+const SIGNAL_CHILD_FD: RawFd = 205;
 
 pub(super) fn runner_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     // Keep every source descriptor above all fixed destinations, avoiding dup2
@@ -44,7 +45,7 @@ pub(super) fn runner_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
         libc::fcntl(
             fd,
             libc::F_DUPFD_CLOEXEC,
-            ROOT_GATE_CHILD_FD.max(crate::diagnostics::INHERITED_LOG_FD) + 1,
+            SIGNAL_CHILD_FD.max(crate::diagnostics::INHERITED_LOG_FD) + 1,
         )
     };
     if duplicate < 0 {
@@ -1459,7 +1460,7 @@ impl RunExecutor for VmExecutor {
             });
         }
         if let Some(options) = stage_stdio {
-            guest.process = Some(options.process_config());
+            options.configure(&mut guest, &root);
         } else if env_unset.iter().any(|name| name == "HOME") {
             // An explicit process contract preserves an absent HOME even when
             // callers request environment removal without stage attachment.
@@ -1797,6 +1798,20 @@ impl RunExecutor for VmExecutor {
             Ok(pair) => pair,
             Err(error) => return failed_to_start(format!("create VM control socket: {error}")),
         };
+        // A restore uses the captured port layout but never a previous host endpoint.
+        let signal_pair = if runner.guest.workload_signals {
+            match tokio::net::UnixStream::pair()
+                .and_then(|(host, guest)| Ok((host, runner_fd(guest.as_raw_fd())?)))
+            {
+                Ok(pair) => Some(pair),
+                Err(error) => {
+                    return failed_to_start(format!("create workload signal channel: {error}"));
+                }
+            }
+        } else {
+            None
+        };
+        let signal_source_fd = signal_pair.as_ref().map(|(_, fd)| fd.as_raw_fd());
         ipc_phase.success(None);
         drop(ipc_phase);
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.idle_network_fds");
@@ -1919,6 +1934,11 @@ impl RunExecutor for VmExecutor {
                 if libc::dup2(control_source_fd, CONTROL_CHILD_FD) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                if let Some(fd) = signal_source_fd
+                    && libc::dup2(fd, SIGNAL_CHILD_FD) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if let Some(fd) = ram_source_fd
                     && libc::dup2(fd, RAM_CHILD_FD) < 0
                 {
@@ -1962,6 +1982,10 @@ impl RunExecutor for VmExecutor {
         command_span.success(None);
         drop(command_span);
         crate::util::startup_mark_run("vm.spawn_begin", spec.run_id.as_str());
+        let [out_log, err_log] = match crate::executor::logs::prepare(context) {
+            Ok(logs) => logs,
+            Err(error) => return failed_to_start(format!("prepare container logs: {error}")),
+        };
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -1971,6 +1995,7 @@ impl RunExecutor for VmExecutor {
         crate::util::startup_mark_run("vm.spawn_returned", spec.run_id.as_str());
         drop(diagnostic_runner);
         drop(control_runner);
+        let signal_host = signal_pair.map(|(host, _)| host);
         drop(ram_runner);
         drop(network_runner);
         drop(root_gate);
@@ -2031,11 +2056,11 @@ impl RunExecutor for VmExecutor {
         };
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
-            tokio::spawn(async move { read_limited(stdout, limit).await })
+            tokio::spawn(drain_output(stdout, limit, None, out_log))
         });
         let stderr_task = child.stderr.take().map(|stderr| {
             let limit = spec.runtime.max_output_bytes;
-            tokio::spawn(async move { read_limited(stderr, limit).await })
+            tokio::spawn(drain_output(stderr, limit, None, err_log))
         });
         #[cfg(target_os = "linux")]
         if let Some(pid) = child.id() {
@@ -2049,7 +2074,12 @@ impl RunExecutor for VmExecutor {
             .set_automatic_offload_supported(ram_backing.is_some() && runner.restore.is_none());
         context
             .vm_control
-            .attach_with_checkpoint(control_host, ram_backing, runner.checkpoint.clone())
+            .attach_with_checkpoint(
+                control_host,
+                ram_backing,
+                runner.checkpoint.clone(),
+                signal_host,
+            )
             .await;
         if let Some((host, _)) = idle_pair {
             context
@@ -2859,6 +2889,15 @@ fn run_linked_krun(
     let mut vm = pvisor_vm::api::VmBuilder::new(spec.cpus, spec.memory_mib)?;
 
     configure_runner_firmware(&mut vm, spec.firmware_path.as_deref())?;
+    if guest.workload_signals {
+        // Only staged runners inherit this fixed descriptor from pre_exec.
+        if unsafe { libc::fcntl(SIGNAL_CHILD_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        vm.workload_signal_port(unsafe {
+            std::os::unix::net::UnixStream::from_raw_fd(SIGNAL_CHILD_FD)
+        })?;
+    }
     if std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native") {
         vm.task_stdio(0, 1, 2)?;
     }
@@ -3454,8 +3493,10 @@ fn receive_warm_assignment(
 use crate::VmStageStdio as StageStdio;
 
 impl StageStdio {
-    fn process_config(self) -> pvisor_guest::api::ProcessConfig {
-        pvisor_guest::api::ProcessConfig {
+    fn configure(self, guest: &mut pvisor_guest::api::GuestConfig, root: &Path) {
+        guest.workload_signals =
+            cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
+        guest.process = Some(pvisor_guest::api::ProcessConfig {
             attached: true,
             new_session: true,
             stdin: if self.interactive {
@@ -3465,7 +3506,7 @@ impl StageStdio {
             },
             tty: self.tty,
             ..Default::default()
-        }
+        });
     }
 }
 
@@ -3736,7 +3777,11 @@ mod tests {
                     "interactive": interactive, "tty": tty,
                 }))
                 .unwrap();
-                let process = options.process_config();
+                let mut guest = pvisor_guest::api::GuestConfig::default();
+                options.configure(&mut guest, Path::new("/"));
+                assert_eq!(guest.workload_signals, cfg!(target_os = "linux"));
+                assert!(!guest.control && !guest.serial_control);
+                let process = guest.process.unwrap();
                 assert!(process.attached && process.new_session);
                 assert_eq!(process.tty, tty);
                 assert_eq!(
@@ -3891,6 +3936,7 @@ mod tests {
             .map(|_| super::runner_fd(file.as_raw_fd()).unwrap())
             .collect::<Vec<_>>();
         for source in sources {
+            assert!(source.as_raw_fd() > super::SIGNAL_CHILD_FD);
             assert!(source.as_raw_fd() > super::IDLE_CHILD_FD);
             assert!(source.as_raw_fd() > crate::diagnostics::INHERITED_LOG_FD);
         }

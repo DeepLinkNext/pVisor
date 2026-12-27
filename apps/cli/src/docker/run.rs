@@ -1,6 +1,40 @@
 use super::*;
+use crate::host::{SessionCommand, frontend::Frontend};
 
-pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
+pub(super) fn start(args: Run) -> anyhow::Result<i32> {
+    match args.invocation[0].as_str() {
+        HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR => {
+            let container = crate::session::args::ContainerLaunch {
+                name: args.name.clone(),
+                logs: !args.interactive && !args.tty && args.invocation.len() > 1,
+            };
+            let mut run = if args.invocation[0] == HOST_PROCESS_SELECTOR {
+                args.into_host_run()?
+            } else {
+                args.into_root_stage()?.into_run()?
+            };
+            run.container_launch = Some(container);
+            Frontend::new()?.call(SessionCommand::Run(Box::new(run)))
+        }
+        _ => start_image(args),
+    }
+}
+
+fn start_image(args: Run) -> anyhow::Result<i32> {
+    let labels = query::labels(&args.labels)?;
+    let stop_signal = args
+        .stop_signal
+        .as_deref()
+        .map(pvisor_guest::api::GuestSignal::parse_signal)
+        .transpose()?;
+    ensure!(
+        args.stop_timeout.is_none_or(|timeout| timeout <= 86_400),
+        "stop timeout exceeds one day"
+    );
+    ensure!(
+        args.restart == docker::RestartPolicy::No || !args.rm,
+        "restart policies conflict with auto-removal"
+    );
     ensure!(
         !(args.tty && args.interactive && !args.detach) || unsafe { libc::isatty(0) } == 1,
         "the input device is not a TTY"
@@ -10,6 +44,7 @@ pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
         !network.starts_with("container:") && network != "host",
         "network mode is unsupported: {network}"
     );
+    let store = Store::discover()?;
     let selected_network = store.inspect_network(network)?;
     ensure!(
         !selected_network.builtin || args.ip.is_none(),
@@ -53,18 +88,10 @@ pub(super) fn start(store: Store, args: Run) -> anyhow::Result<i32> {
         network_name: Some(selected_network.name),
         ipv4_address: args.ip,
         peers: None,
-        labels: query::labels(&args.labels)?,
+        labels,
         restart: args.restart,
-        stop_signal: args
-            .stop_signal
-            .as_deref()
-            .map(pvisor_guest::api::GuestSignal::parse_signal)
-            .transpose()?,
-        stop_timeout_ms: args
-            .stop_timeout
-            .unwrap_or(10)
-            .checked_mul(1000)
-            .context("stop timeout overflow")?,
+        stop_signal,
+        stop_timeout_ms: args.stop_timeout.unwrap_or(10) * 1000,
         healthcheck: None,
         no_healthcheck: args.no_healthcheck,
         branchable: args.branchable,

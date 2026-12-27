@@ -44,7 +44,7 @@ pub(crate) enum Command {
     Feature(crate::features::FeatureArgs),
     #[command(about = args::RUN_COMMAND_ABOUT, long_about = args::RUN_COMMAND_LONG_ABOUT)]
     Spawn(Box<args::RunArgs>),
-    /// Stage changes to the host filesystem for review (Linux only).
+    /// Compatibility entry for run @root with --stage and bridge networking (Linux).
     #[command(long_about = stage::STAGE_LONG_ABOUT)]
     Stage(stage::StageArgs),
 

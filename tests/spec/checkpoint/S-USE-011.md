@@ -15,7 +15,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-011 --timeout 180 <<'CASE'
 > pvisor fork "$CASE_ROOT/source" --checkpoint "$checkpoint" --stage "$CASE_ROOT/branch-a" -- /bin/sh -c 'test "$(cat report.txt)" = seed; printf branch-a > report.txt'
 > pvisor fork "$CASE_ROOT/source" --checkpoint "$checkpoint" --stage "$CASE_ROOT/branch-b" -- /bin/sh -c 'test "$(cat report.txt)" = seed; printf branch-b > report.txt'
 > for branch in source branch-a branch-b; do
->   pvisor inspect "$CASE_ROOT/$branch" -- /bin/cat report.txt > "$CASE_ROOT/$branch.txt"
+>   pvisor inspect --files "$CASE_ROOT/$branch" -- /bin/cat report.txt > "$CASE_ROOT/$branch.txt"
 > done
 > assert_content "$CASE_ROOT/source.txt" seed
 > assert_content "$CASE_ROOT/branch-a.txt" branch-a

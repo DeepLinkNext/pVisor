@@ -482,7 +482,7 @@ fn main() {
                 raise RuntimeError(
                     "cold restore did not preserve Session and replace Execution identity"
                 )
-            run(["kill", stage, "--json"])
+            run(["kill", "--session", stage, "--json"])
             resumed.wait(timeout=60)
             review = json.loads(run(["status", stage, "--review", "--json"]))
             if review.get("schema_version") != RUN_BUNDLE_SCHEMA_VERSION:
@@ -501,7 +501,7 @@ fn main() {
             if any(process.poll() is None for process in processes):
                 try:
                     deadline = time.monotonic() + 15
-                    while run(["kill", stage, "--json"], busy_ok=True) is None:
+                    while run(["kill", "--session", stage, "--json"], busy_ok=True) is None:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Session stayed busy during acceptance cleanup")
                         time.sleep(0.1)

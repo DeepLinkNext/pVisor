@@ -1,6 +1,6 @@
 //! Prepare configured Session launches and report their results.
 use super::{
-    args::RunArgs,
+    args::{ContainerLaunch, RunArgs},
     config::{
         ValidatedExecutor, apply_run_options, load_run_config, normalize_filesystem_config,
         personal_config_root, reject_ask_config, resolve_default_vm_rootfs, resolve_policy_drivers,
@@ -36,9 +36,20 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     let explicit_grants = args.has_explicit_grants();
     let agent_defaults = !args.no_agent_defaults;
     let stage_launch = args.stage_launch.take();
+    let container = args.container_launch.take();
     let result_file = args.result_file.take();
     apply_run_options(&mut config, args)?;
     normalize_filesystem_config(&mut config)?;
+    // Legacy --name is a repeatable Agent label, not a container reservation.
+    let container = container.or_else(|| {
+        let staged_host = config.run.executor == RunExecutorKind::Host
+            && config.run.profile == pvisor_core::RunProfile::Safe
+            && config.overlayfs.is_some();
+        (stage_launch.is_some() || staged_host).then_some(ContainerLaunch {
+            name: None,
+            logs: false,
+        })
+    });
     if config.run.profile == pvisor_core::RunProfile::Safe {
         warn_safe_preset(&config, explicit_grants);
     }
@@ -49,22 +60,26 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     execute_config(
         config,
         run_id,
-        Launch::Fresh {
+        Launch::Fresh(LaunchOptions {
             stage: stage_launch,
+            container,
             result_file,
             agent_defaults,
-        },
+        }),
     )
     .await
 }
 
-// A workspace branch must use its parent's policy, never today's defaults.
+#[derive(Default)]
+pub(super) struct LaunchOptions {
+    stage: Option<StageLaunch>,
+    container: Option<ContainerLaunch>,
+    result_file: Option<PathBuf>,
+    agent_defaults: bool,
+}
+
 pub(super) enum Launch {
-    Fresh {
-        stage: Option<StageLaunch>,
-        result_file: Option<PathBuf>,
-        agent_defaults: bool,
-    },
+    Fresh(LaunchOptions),
     WorkspaceFork {
         lineage: RunLineage,
         parent_isolation: pvisor_core::IsolationKind,
@@ -76,33 +91,23 @@ pub(super) async fn execute_config(
     run_id: String,
     launch: Launch,
 ) -> anyhow::Result<i32> {
-    let (policy_source, lineage, stage_launch, result_file, agent_defaults) = match launch {
-        Launch::Fresh {
-            stage,
-            result_file,
-            agent_defaults,
-        } => (
-            PolicySource::CurrentDefaults,
-            None,
-            stage,
-            result_file,
-            agent_defaults,
-        ),
+    // A workspace branch must use its parent's policy, never today's defaults.
+    let (policy_source, lineage, options) = match launch {
+        Launch::Fresh(options) => (PolicySource::CurrentDefaults, None, options),
         Launch::WorkspaceFork {
             lineage,
             parent_isolation,
         } => (
             PolicySource::Inherited(parent_isolation),
             Some(lineage),
-            None,
-            None,
-            false,
+            LaunchOptions::default(),
         ),
     };
+    let whole_root = options.stage.is_some();
     let safe = config.run.profile == pvisor_core::RunProfile::Safe;
     // Resolve the same workspace used by the eventual executor before reading
     // policy defaults. Overlay bases can select a workspace different from cwd.
-    let workspace = resolve_execution_workspace(&config, stage_launch.is_some())?;
+    let workspace = resolve_execution_workspace(&config, whole_root)?;
     policy_source.load_defaults(&mut config, &workspace, personal_config_root().as_deref())?;
     reject_ask_config(&config)?;
     if config.run.executor == RunExecutorKind::Vm {
@@ -122,7 +127,7 @@ pub(super) async fn execute_config(
     pvisor::startup_mark_run("cli.rootfs_begin", &run_id);
     resolve_default_vm_rootfs(&mut config)?;
     let filesystem = LaunchFilesystem::prepare(&mut config).await?;
-    resolve_layout(&mut config, &workspace, stage_launch.is_some())?;
+    resolve_layout(&mut config, &workspace, whole_root)?;
     resolve_policy_drivers(&mut config);
     let executor = validate(&config)?;
     anyhow::ensure!(
@@ -173,9 +178,8 @@ pub(super) async fn execute_config(
         }
         crate::host::reject_guest_exposure(sources)?;
     }
-    let (storage, overlay) =
-        resolve_storage_layout(&config, &workspace, &run_id, stage_launch.is_some())?;
-    if let Some(path) = &result_file {
+    let (storage, overlay) = resolve_storage_layout(&config, &workspace, &run_id, whole_root)?;
+    if let Some(path) = &options.result_file {
         validate_result_file_destination(path, &storage)?;
     }
     let overlay_enabled = overlay.is_some();
@@ -183,7 +187,7 @@ pub(super) async fn execute_config(
         &config,
         &storage,
         overlay.unwrap_or_default(),
-        agent_defaults,
+        options.agent_defaults,
     )?;
 
     #[cfg(feature = "gateway")]
@@ -200,13 +204,18 @@ pub(super) async fn execute_config(
         None => false,
     };
 
+    let foreground_logs = options.container.as_ref().is_some_and(|launch| launch.logs)
+        && config.run.stdio == pvisor::RunStdio::Inherit;
+    if foreground_logs {
+        config.run.stdio = pvisor::RunStdio::Capture;
+    }
     let mut spec = SessionService::configured_spec(
         &config,
         ConfiguredLaunch {
             run_id: &run_id,
             workspace: &workspace,
             storage: &storage,
-            stage: stage_launch.as_ref(),
+            stage: options.stage.as_ref(),
             image: filesystem.image(),
             lineage: lineage.as_ref(),
         },
@@ -255,10 +264,23 @@ pub(super) async fn execute_config(
         landlock_only_boundary,
     );
     pvisor::startup_mark_run("cli.session_begin", &run_id);
-    let managed = SessionService::start_managed(&pvisor, spec, config).await?;
+    let admission = options
+        .container
+        .map(|launch| pvisor::docker::ContainerAdmission::reserve(&run_id, launch.name.as_deref()))
+        .transpose()?;
+    let mut prepared = SessionService::prepare_managed(&pvisor, spec, config)?;
+    if foreground_logs {
+        prepared = prepared.with_foreground_logs()?;
+    }
+    let managed = prepared.start().await?;
     drop(pvisor);
-    let registration = resolve_run(Some(&storage), &storage)
-        .and_then(|record| record.register_discovery(&default_run_home()));
+    let registration = resolve_run(Some(&storage), &storage).and_then(|record| {
+        record.register_discovery(&default_run_home())?;
+        if let Some(admission) = admission {
+            admission.publish(&record)?;
+        }
+        Ok(())
+    });
     if let Err(error) = registration {
         managed.cancel();
         let drained = match managed.wait().await {
@@ -277,11 +299,11 @@ pub(super) async fn execute_config(
     pvisor::startup_mark_run("cli.session_started", &run_id);
     let result = execution::wait(managed).await?;
     pvisor::startup_mark_run("cli.run_finished", &run_id);
-    if let Some(path) = result_file {
+    if let Some(path) = options.result_file {
         pvisor::write_private_json(&path, &result)
             .with_context(|| format!("write RunResult to {}", path.display()))?;
     }
-    report_result(&run_id, &storage, &result, stage_launch.is_some())
+    report_result(&run_id, &storage, &result, whole_root)
 }
 
 fn report_result(
@@ -544,11 +566,10 @@ mod tests {
         let error = execute_config(
             config.clone(),
             "workspace-policy-rejection".into(),
-            Launch::Fresh {
-                stage: None,
-                result_file: None,
+            Launch::Fresh(LaunchOptions {
                 agent_defaults: true,
-            },
+                ..Default::default()
+            }),
         )
         .await
         .unwrap_err();

@@ -1,6 +1,6 @@
 # S-USE-008：终止任务后再决定
 
-任务卡住时，先 `kill`，确认已经停止，再丢弃文件。不要对 live Session 做提交。
+任务卡住时，先 `kill --session`，确认已经停止，再丢弃文件。不要对 live Session 做提交。
 
 **语义**：live Session 拒绝 apply；kill 后状态为 cancelled 且 live 为 false，原件没有改动。
 
@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-008 --timeout 180 <<'CASE'
 > trap 'kill "$runner" 2>/dev/null || true; wait "$runner" 2>/dev/null || true' EXIT
 > journey_wait_file "$CASE_ROOT/live/upper/ready.txt" "$runner"
 > expect_refused pvisor apply "$CASE_ROOT/live" --all
-> pvisor kill "$CASE_ROOT/live"
+> pvisor kill --session "$CASE_ROOT/live"
 > expect_refused wait "$runner"
 > trap - EXIT
 > pvisor status "$CASE_ROOT/live" --json > "$CASE_ROOT/status.json"

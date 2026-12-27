@@ -492,6 +492,7 @@ async fn serve(
         matches!(
             request.command,
             super::host_transport::InstanceCommand::Capture { .. }
+                | super::host_transport::InstanceCommand::Signal { .. }
                 | super::host_transport::InstanceCommand::Terminate {}
         ),
         Ordering::Release,
@@ -541,6 +542,33 @@ async fn dispatch(
             })
     };
     let value = match request.command {
+        InstanceCommand::Signal { number } => {
+            if !(1..=64).contains(&number) || status.state != pvisor_core::RunState::Running {
+                return Err(AgentCtlHostError::new(
+                    AgentCtlHostErrorCode::InvalidRequest,
+                    "signal requires a running workload and a Linux signal in 1..=64",
+                ));
+            }
+            if controls.guest_signal_supported() {
+                controls.signal_guest(number).await.map_err(error)?;
+                return Ok(serde_json::json!({"signal":number}));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(broker) = {
+                let slot = owner.exec.lock().unwrap_or_else(|e| e.into_inner());
+                slot.clone()
+            } {
+                tokio::task::spawn_blocking(move || broker.signal(number))
+                    .await
+                    .map_err(|e| error(e.into()))?
+                    .map_err(error)?;
+                return Ok(serde_json::json!({"signal":number}));
+            }
+            return Err(AgentCtlHostError::new(
+                AgentCtlHostErrorCode::Unsupported,
+                "this execution has no workload signal channel",
+            ));
+        }
         InstanceCommand::Exec { .. } => {
             return Err(AgentCtlHostError::new(
                 AgentCtlHostErrorCode::Unsupported,

@@ -500,7 +500,7 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
     assert!(group.lines().all(|line| line.len() < 80), "{group}");
     assert!(!group.contains("\n\n\n"), "{group}");
     assert!(group.contains("pinned lazy image") && !group.contains("--feature"));
-    assert!(group.contains("pvisor image push alpine:3.20 --to file:///tmp/pv"));
+    assert!(group.contains("pvisor image publish alpine:3.20 --to file:///tmp/p"));
     assert!(group.contains("pvisor image pull alpine:lazy --from \"$SOURCE\""));
     for prefix in [vec![], vec!["image"]] {
         let pull = help(&[prefix.as_slice(), &["pull", "--help"]].concat());
@@ -515,6 +515,11 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
     assert!(inspect.contains("{{.Pvisor.Source}}"));
     assert!(inspect.contains("--images-dir") && !inspect.contains("--files"));
     assert!(help(&["inspect", "--help"]).contains("--files"));
+    assert!(!help(&["container", "inspect", "--help"]).contains("--files"));
+    assert!(!help(&["container", "kill", "--help"]).contains("--session"));
+    assert!(!help(&["container", "exec", "--help"]).contains("--session"));
+    assert!(help(&["kill", "--help"]).contains("--session"));
+    assert!(help(&["image", "publish", "--help"]).contains("<IMAGE> --to <URI>"));
 }
 
 #[test]
@@ -556,7 +561,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging pull push rm stats verify",
+            "build df help inspect ls prune prune-staging publish pull push rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
         ("volume", "create help inspect ls rm"),
