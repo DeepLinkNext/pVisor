@@ -456,19 +456,45 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
 
 #[test]
 fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
+    reviewed_batch(false);
+}
+
+#[test]
+fn reviewed_deletion_survives_guarded_discard_and_retry() {
+    reviewed_batch(true);
+}
+
+fn reviewed_batch(delete: bool) {
     let (fixture, workspace) = Fixture::workspace();
     let stage = fixture.record.stage_dir();
     let upper = stage.join("upper");
-    for name in ["keep", "discard"] {
-        fs::write(upper.join(name), name).unwrap();
+    if delete {
+        fs::write(workspace.join("keep"), "obsolete\n").unwrap();
+        fs::write(upper.join(".wh.keep"), b"").unwrap();
+    } else {
+        fs::write(upper.join("keep"), "keep\n").unwrap();
     }
+    fs::write(upper.join("discard"), "not approved\n").unwrap();
     fixture.save();
     let review = fixture.result("review", &[]);
     let id = review["review_context"]["review_id"].as_str().unwrap();
-    let preview = fixture.result("apply", &["--reviewed", id, "--path", "keep", "--dry-run"]);
+    let preview = fixture.result(
+        "apply",
+        &[
+            "--reviewed",
+            id,
+            "--path",
+            "keep",
+            "--dry-run",
+            "--json-diff",
+        ],
+    );
     assert_eq!(preview["plan"], id);
     assert_eq!(preview["selected"][0]["path"], "keep");
-    assert!(!workspace.join("keep").exists());
+    let diff = preview["diff"].as_str().unwrap();
+    assert!(diff.contains(if delete { "-obsolete" } else { "+keep" }));
+    assert!(!diff.contains("not approved"));
+    assert_eq!(workspace.join("keep").exists(), delete);
     let applied = fixture.result("apply", &["--reviewed", id, "--path", "keep"]);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["remaining"]["in_scope"], 1);
@@ -488,7 +514,11 @@ fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
     let terminal = fixture.result("review", &[]);
     assert_eq!(terminal["filesystem"]["state"], "discarded");
     assert!(terminal["review_context"]["review_id"].is_null());
-    assert_eq!(fs::read(workspace.join("keep")).unwrap(), b"keep");
+    if delete {
+        assert!(!workspace.join("keep").exists());
+    } else {
+        assert_eq!(fs::read(workspace.join("keep")).unwrap(), b"keep\n");
+    }
     assert!(!workspace.join("discard").exists());
 }
 
