@@ -194,7 +194,9 @@ def run_backend(backend, image, folder, record, cli, limit):
         text=True,
     )
     if leftover.stdout.strip():
-        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
     return dict(exit=code, seconds=round(time.monotonic() - start, 3))
 
 

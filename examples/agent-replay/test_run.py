@@ -75,11 +75,15 @@ class ReplayTests(unittest.TestCase):
         with patch("run.subprocess.run") as command:
             command.return_value.returncode = 0
             command.return_value.stdout = ""
-            run.run_backend("linux-fw", self.config["image"], self.record, self.record, "pvisor", 60)
+            run.run_backend(
+                "linux-fw", self.config["image"], self.record, self.record, "pvisor", 60
+            )
             args = command.call_args_list[0].args[0]
             self.assertEqual(args[args.index("--network") + 1], "none")
             self.assertEqual(args[args.index("-v") + 1], f"{self.record}:/inputs:ro")
-            self.assertEqual(command.call_args_list[0].kwargs["env"]["PVISOR_GUEST_KERNEL"], "linux")
+            self.assertEqual(
+                command.call_args_list[0].kwargs["env"]["PVISOR_GUEST_KERNEL"], "linux"
+            )
 
 
 if __name__ == "__main__":

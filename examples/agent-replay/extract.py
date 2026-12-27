@@ -45,7 +45,14 @@ def add_bash(actions, ident, command):
 def add_edit(actions, ident, path, old, new, replace_all=False):
     if path:
         actions.append(
-            dict(id=ident, kind="edit", path=path, old=old or "", new=new or "", replace_all=replace_all)
+            dict(
+                id=ident,
+                kind="edit",
+                path=path,
+                old=old or "",
+                new=new or "",
+                replace_all=replace_all,
+            )
         )
 
 
@@ -66,14 +73,21 @@ def from_openai_messages(messages):
             index += 1
             function = call.get("function") or {}
             name = (function.get("name") or call.get("name") or "").strip()
-            args = parse_args(function.get("arguments") if "arguments" in function else call.get("arguments"))
+            args = parse_args(
+                function.get("arguments") if "arguments" in function else call.get("arguments")
+            )
             ident = call.get("id") or f"call-{index}"
             lower = name.lower()
-            if lower in {"bash", "shell", "execute_bash"} or "command" in args and lower not in {
-                "str_replace_editor",
-                "edit",
-                "write",
-            }:
+            if (
+                lower in {"bash", "shell", "execute_bash"}
+                or "command" in args
+                and lower
+                not in {
+                    "str_replace_editor",
+                    "edit",
+                    "write",
+                }
+            ):
                 add_bash(actions, ident, args.get("command") or args.get("cmd"))
             elif lower in {"edit"}:
                 add_edit(
@@ -180,7 +194,7 @@ def from_codex_exec(path):
         item = event.get("item") or {}
         if event.get("type") != "item.completed":
             continue
-        ident = item.get("id") or f"item-{len(actions)+1}"
+        ident = item.get("id") or f"item-{len(actions) + 1}"
         if item.get("type") == "command_execution":
             add_bash(actions, ident, item.get("command"))
         elif item.get("type") == "file_change":
@@ -194,7 +208,7 @@ def from_pi_native(path):
         event = json.loads(line)
         if event.get("type") != "tool_execution_start":
             continue
-        ident = event.get("toolCallId") or f"pi-{len(actions)+1}"
+        ident = event.get("toolCallId") or f"pi-{len(actions) + 1}"
         name = (event.get("toolName") or "").lower()
         args = event.get("args") or {}
         if name == "bash":
