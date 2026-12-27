@@ -92,7 +92,7 @@ pub(super) async fn wait(child: &mut Option<RunningCache>) -> anyhow::Result<()>
     std::future::pending().await
 }
 
-fn worker_environment(
+pub(super) fn worker_environment(
     env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     const ALLOWED: &[&str] = &[

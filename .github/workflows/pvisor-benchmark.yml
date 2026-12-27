@@ -428,7 +428,7 @@ jobs:
             fi
             "$preflight" --user --map-root-user --mount --net /bin/true
           done
-          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor" daemon prepare-image \
+          "$RUNNER_TEMP/builds/benchmark-build-candidate/vm/pvisor" image prepare \
             --name ubuntu --images-dir "$RUNNER_TEMP/images" \
             --image mirror.gcr.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
           mise exec -- cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml --bin pvisor-benchmarks

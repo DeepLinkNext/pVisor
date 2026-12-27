@@ -1,12 +1,11 @@
 //! Command-line adapter for prepared-catalog registry configuration.
-use crate::daemon::DEFAULT_IMAGES;
-use crate::daemon::contracts::{PreparedCatalog, RegistryUpdate};
+use super::{DEFAULT_IMAGES, PreparedCatalog, catalog::RegistryUpdate};
 use clap::{Args, Subcommand};
 use pvisor::docker::ImageRegistry;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
-pub(super) struct Registry {
+pub(crate) struct Registry {
     /// Image directory owning the registry configuration.
     #[arg(long, global = true, default_value = DEFAULT_IMAGES)]
     images_dir: PathBuf,
@@ -38,7 +37,7 @@ enum Action {
 }
 
 impl Registry {
-    pub(super) fn run(self) -> anyhow::Result<()> {
+    pub(crate) fn run(self) -> anyhow::Result<()> {
         let catalog = PreparedCatalog::new(self.images_dir);
         let registries = match self.action.unwrap_or(Action::List) {
             Action::List => catalog.registries()?,

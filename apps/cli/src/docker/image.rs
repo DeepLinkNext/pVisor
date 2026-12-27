@@ -3,7 +3,7 @@ use super::{
     format::{Format, write_table},
     query::Filters,
 };
-use crate::daemon::contracts::PreparedCatalog;
+use crate::templates::PreparedCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 

@@ -1,14 +1,14 @@
-use super::policy::{Action, Policy};
-use crate::daemon::contracts::{
+use super::contracts::{
     PressureBinding as Binding, PressureConfig as Config, PressureEnvelope as Envelope,
     PressureRequest as Request, PressureSnapshot as Snapshot, PressureState as State,
     PressureTarget as Target,
 };
 #[cfg(test)]
-use crate::daemon::contracts::{
+use super::contracts::{
     PressureRecoveryBlocked as RecoveryBlocked,
     PressureResidentMemoryAccounting as ResidentMemoryAccounting,
 };
+use super::policy::{Action, Policy};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use pvisor::host_transport::{authorize_host_peer, read_host_frame, write_host_frame};
@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{UnixListener, UnixStream},
+    net::UnixListener,
     sync::{Mutex, Semaphore},
 };
 
@@ -42,6 +42,7 @@ struct Owner {
     bindings: BTreeMap<String, Bound>,
     directory: PathBuf,
     failed: bool,
+    stopping: bool,
     root_identity: (u64, u64),
     reclaim_retry: super::reclaim::Retry,
 }
@@ -148,6 +149,7 @@ impl Owner {
             !self.failed,
             "storage uncertain; no new transitions are permitted"
         );
+        ensure!(!self.stopping, "pressure scheduler is stopping");
         ensure!(
             envelope.instance.as_deref() == Some(&self.policy.snapshot.instance),
             "daemon instance changed"
@@ -489,16 +491,37 @@ where
     });
 }
 
-/// Serve one opt-in pressure scheduler in a fresh private directory on Linux.
-/// Same-UID clients enroll ordinary OCI executions through existing HostVm IPC.
-/// No image, backing, CPU quota, process or cgroup limit is created/modified here.
-/// Opt-in recovery reclaim writes only this scheduler's cgroup memory.reclaim.
-/// Refuses an undrained prior ledger after restart; accepted effects are never
-/// retried automatically. Stop only after all records are Released. On crash,
-/// preserve the ledger and externally audit/clean its resources before a new run.
-/// Serve a fresh private Linux state directory until shutdown. Refuses an
-/// undrained ledger; on failure retain resources for independent cleanup.
-pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
+pub(in crate::daemon) struct Server {
+    _lock: File,
+    listener: UnixListener,
+    owner: Arc<Mutex<Owner>>,
+    pub(in crate::daemon) socket: PathBuf,
+    pub(in crate::daemon) instance: String,
+}
+
+impl Server {
+    // Fence new admissions under the same mutex as reserve, before acknowledging stop.
+    pub(in crate::daemon) fn begin_stop(&self) -> Result<()> {
+        let mut owner = self
+            .owner
+            .try_lock()
+            .context("pressure scheduler busy; retry stop")?;
+        ensure!(
+            owner
+                .policy
+                .snapshot
+                .entries
+                .values()
+                .all(|entry| entry.state == State::Released),
+            "release all pressure reservations before stopping the daemon"
+        );
+        owner.stopping = true;
+        Ok(())
+    }
+}
+
+/// Refuse undrained ledgers; never retry effects after a restart.
+pub(in crate::daemon) fn open(directory: PathBuf, config: Config) -> Result<Server> {
     ensure!(
         cfg!(target_os = "linux"),
         "pressure accounting requires Linux cgroup v2"
@@ -583,15 +606,23 @@ pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
         bindings: BTreeMap::new(),
         directory,
         failed: false,
+        stopping: false,
         root_identity,
         reclaim_retry: Default::default(),
     };
     owner.save()?;
-    println!(
-        "{}",
-        serde_json::json!({"socket": socket, "instance": owner.policy.snapshot.instance})
-    );
-    let owner = Arc::new(Mutex::new(owner));
+    Ok(Server {
+        _lock: lock,
+        listener,
+        socket,
+        instance: owner.policy.snapshot.instance.clone(),
+        owner: Arc::new(Mutex::new(owner)),
+    })
+}
+
+pub(in crate::daemon) async fn run(server: &Server) -> Result<()> {
+    let listener = &server.listener;
+    let owner = server.owner.clone();
     let slots = Arc::new(Semaphore::new(32));
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     loop {
@@ -613,7 +644,7 @@ pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
             }
             _ = ticker.tick() => {
                 let mut state = owner.lock().await;
-                if state.failed { continue; }
+                if state.failed || state.stopping { continue; }
                 let actions = match state.plan() {
                     Ok(actions) => actions,
                     Err(error) => { state.policy.snapshot.error = Some(format!("{error:#}").chars().take(512).collect()); continue; }
@@ -647,12 +678,9 @@ pub(crate) async fn serve(directory: PathBuf, config: Config) -> Result<()> {
     }
 }
 
-/// One same-user, bounded request to a private scheduler. A response timeout is
-/// uncertainty, not cancellation; query Status using the pinned instance.
-/// Send one bounded request. Timeout leaves effects uncertain; query status
-/// with the pinned instance before attempting further mutations.
-pub(crate) async fn exchange(socket: &Path, envelope: &Envelope) -> Result<Snapshot> {
-    let mut stream = UnixStream::connect(socket).await?;
+#[cfg(test)]
+async fn exchange(socket: &Path, envelope: &Envelope) -> Result<Snapshot> {
+    let mut stream = tokio::net::UnixStream::connect(socket).await?;
     authorize_host_peer(&stream)?;
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -703,6 +731,7 @@ mod tests {
                 bindings: BTreeMap::new(),
                 directory,
                 failed: false,
+                stopping: false,
                 root_identity: (m.dev(), m.ino()),
                 reclaim_retry: Default::default(),
             },

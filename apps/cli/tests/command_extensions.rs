@@ -199,7 +199,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
     for args in [
         vec!["daemon", "--help"],
         vec!["help", "daemon"],
-        vec!["help", "daemon", "registry", "list"],
+        vec!["help", "image", "registry", "list"],
         vec!["help", "daemon", "stop"],
         vec![
             "daemon",
@@ -209,7 +209,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
             "space argument",
             "--help",
         ],
-        vec!["daemon", "protocol"],
+        vec!["image", "prepare", "--help"],
     ] {
         let output = Command::new(&kernel)
             .args(&args)
@@ -230,6 +230,92 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
         assert_ne!(output.status.code(), Some(42));
     }
     assert!(!marker.exists() && !state.exists());
+}
+
+#[test]
+fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    for args in [
+        &["daemon", "pressure-request", "--help"][..],
+        &["daemon", "pressure-serve", "--help"],
+        &["daemon", "serve", "--help"],
+        &["daemon", "protocol"],
+        &["daemon", "registry", "--help"],
+        &["daemon", "prepare-image", "--help"],
+        &["daemon", "start", "--cache"],
+        &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
+        &["image", "prepare", "--execd", "old", "--help"],
+        &["image", "prepare", "--envd", "old", "--help"],
+        &["image", "prepare", "--envd-version", "0.10.2", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("PVISOR_DAEMON_HOME", &state)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(
+                args[if args[1] == "start" || args[1] == "prepare" {
+                    2
+                } else {
+                    1
+                }]
+            ),
+            "{args:?}: {output:?}"
+        );
+        assert!(!state.exists());
+        assert!(!temp.path().join(".pvisor").exists());
+    }
+}
+
+#[test]
+fn daemon_help_lists_only_lifecycle_commands_and_selects_services_at_start() {
+    let help = |command: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .arg("daemon")
+            .args(command)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let overview = help(&[]);
+    assert_eq!(
+        command_names(&overview, "Available Commands"),
+        ["start", "status", "stop"]
+    );
+    for internal in [
+        "pressure-serve ",
+        "daemon serve",
+        "prepare-image",
+        "pressure-request",
+        "cache-worker",
+        "native-supervisor",
+        "resolve-memory-pool",
+        "user-service",
+    ] {
+        assert!(!overview.contains(internal), "{overview}");
+    }
+    let start = help(&["start"]);
+    for flag in [
+        "--cache-server",
+        "--pressure-server",
+        "--sandbox-server",
+        "--memory-pool",
+    ] {
+        assert!(start.contains(flag), "{start}");
+    }
+    assert!(!start.contains("--warm-pool"), "{start}");
+    for name in ["start", "status", "stop"] {
+        let text = help(&[name]);
+        assert!(text.contains("Absolute private manager directory"));
+        assert!(!text.contains("--state .pvisor"));
+    }
+    assert!(start.contains("--pressure-config pressure.json"));
 }
 
 fn pool_endpoint(root: &std::path::Path) -> std::os::unix::net::UnixListener {
@@ -576,7 +662,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging publish pull push rm stats verify",
+            "build df help inspect ls prepare prune prune-staging publish pull push registry rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
         ("volume", "create help inspect ls rm"),

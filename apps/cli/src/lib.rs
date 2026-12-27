@@ -25,6 +25,8 @@ mod host;
 mod replay;
 #[cfg(unix)]
 mod session;
+#[cfg(unix)]
+mod templates;
 mod terminal;
 #[cfg(unix)]
 mod vm_check;

@@ -27,8 +27,9 @@ def run(args):
     command = [
         args.daemon,
         "daemon",
-        "serve",
-        "--sandbox",
+        "start",
+        "--foreground",
+        "--sandbox-server",
         "--images-dir",
         args.images_dir,
         "--cgroup-root",

@@ -55,7 +55,7 @@ workload-aware-memory-offloading = true
 
 ## Daemon 配置 {#daemon}
 
-`pvisor daemon serve` 使用命令行设置，不读取这里的原生 `RunConfig` TOML 或已解析 `RunSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
+`pvisor daemon start --sandbox-server` 使用命令行设置，不读取这里的原生 `RunConfig` TOML 或已解析 `RunSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
 
 | 选项 | 默认值 / 含义 |
 | --- | --- |
@@ -73,7 +73,7 @@ workload-aware-memory-offloading = true
 
 旧 `[controller]`、`[[workers]]`、Worker profile 和 Cluster task JSON 不是 daemon 输入。Rust 缓存客户端保持独立；node 运行时协议没有 daemon acquire/release 适配器。NativeRuntime 仅支持 VM；checkpoint/fork、stage/apply、全局 DAG 与分布式 lease API 未实现。
 
-`serve` 使用必需的 `--images-dir` 与 `--cgroup-root` 构造 NativeRuntime。Cargo 链接 `pvisor`/`pvisor-core`，同步内部 VM 派发先于参数解析或 Tokio。隐藏 supervisor 命令已实现。Images/cgroup 路径会 canonicalize；相对 state 按启动工作目录解析，运行时状态会 canonicalize。部署使用短绝对路径，重启时保持不变。
+`start --sandbox-server` 要求通过 `--cgroup-root` 指定委派的 cgroup。镜像目录默认为 `.pvisor/images`。`--state` 使用简短的绝对路径，重启时保持各目录不变。
 
 所有运行时路径使用绝对路径，daemon 重启时保持不变。逐 sandbox 的 `control.sock` 必须短于 104 字节，vsock Unix socket 也有路径长度限制。`/run/user/1000/pvd` 是短状态路径示例，不保证跨注销／重启持久化。VM 不能跨宿主重启存活。
 

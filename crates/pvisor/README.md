@@ -125,7 +125,7 @@ owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
 bootstrap, terminal/rendering code and companion discovery.
 Cache storage, CacheClient and the optional node resource client remain runtime
-components. `pvisor daemon serve --cache` owns the server entry point.
+components. `pvisor daemon start --cache-server` owns the server entry point.
 Dockerfile builds have a separate, user-private RUN checkpoint cache under
 `PVISOR_DOCKER_HOME/build-cache-v1`. Its identity includes the native base digest,
 instruction prefix, in-scope arguments, selected COPY inputs, execution settings,
@@ -1225,9 +1225,9 @@ Restore retains its read-only backing and original leases. Local macOS restore
 already materializes RAM; eager startup reuses that file. Linux lazy and
 external node backings still require a full read for eager startup.
 
-`pvisor daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
-the daemon starts or reuses its detached `pvisor daemon memory-pool --directory DIR`
-component. Linux `--memory-pool-mode compressed` selects shared sealed compressed
+`pvisor daemon start --sandbox-server --memory-pool` starts or reuses the detached
+memory pool for sandbox deployments. For local runs, use `pvisor daemon start
+--memory-pool`. Linux `--memory-pool-mode compressed` selects shared sealed compressed
 objects instead of default physical-page sharing. Compressed clients retain
 validated handles and local recovery after pool loss, while new publication
 stops. Physical/legacy pool loss still fails dependent VMs. API restart does not
@@ -1270,7 +1270,7 @@ window. This exercises the physical pager's successful-file-READ hints through
 the normal rootfs path, with full payload and private-write validation.
 
 The Rust `pvisor::cache::CacheClient` exposes the cache protocol, and
-`pvisor daemon serve --cache` serves the cache. The optional `vm.node_socket`
+`pvisor daemon start --cache-server` serves the cache. The optional `vm.node_socket`
 connects to a caller-provided same-host resource service; the runtime retains its
 client protocol and connection pins for restored RAM. No node server, owner
 registry or bounded-warming service is bundled. The daemon has no node
@@ -1313,10 +1313,10 @@ recovery and production latency/density need separate validation.
 
 The daemon's VM-only `NativeRuntime` embeds this crate in detached supervisor
 subprocesses. Its CLI uses explicit flags.
-The daemon API has no stage/apply or checkpoint/fork implementation. The daemon
-is a separate executable linking `pvisor` and `pvisor-core`; synchronous internal
-VM dispatch runs before Tokio. The daemon supplies `prepare-image`, defaults new
-templates to the shared Rust guest engine and has native validation of pinned
+The daemon API has no stage/apply or checkpoint/fork implementation. The built-in
+daemon links `pvisor` and `pvisor-core`; synchronous internal VM dispatch runs
+before Tokio. `pvisor image prepare` uses the shared Rust guest engine for both
+SDK profiles. The daemon has native validation of pinned
 OpenSandbox/E2B core flows; see its README for exact coverage. Full SDK conformance
 and production density remain unvalidated.
 

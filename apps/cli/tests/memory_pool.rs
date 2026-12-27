@@ -1021,6 +1021,57 @@ fn compressed_pool() -> (
 }
 
 #[test]
+fn composite_cache_failure_does_not_announce_pool_readiness() {
+    let (state, mut pool, socket, _) = pool_service(PoolConfig::default());
+    // TCP cache startup requires authentication; the existing pool is healthy.
+    let ready = state.path().join("ready.json");
+    let log = state.path().join("startup.log");
+    let mut manager = OwnedChild(
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args([
+                "daemon",
+                "start",
+                "--foreground",
+                "--cache-server",
+                "--cache-listen",
+                "tcp://127.0.0.1:0",
+            ])
+            .args(["--memory-pool", "--state"])
+            .arg(state.path())
+            .arg("--cache-image-store")
+            .arg(state.path().join("images"))
+            .env_remove("PVISOR_CACHE_TOKEN")
+            .stderr(fs::File::create(&log).unwrap())
+            .stdout(fs::File::create(&ready).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = manager.0.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manager did not report cache failure"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fs::read(ready).unwrap().is_empty());
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .contains("PVISOR_CACHE_TOKEN")
+    );
+    assert!(pool.0.try_wait().unwrap().is_none());
+    PoolClient::new(UnixStream::connect(socket).unwrap(), Duration::from_secs(2))
+        .unwrap()
+        .stats()
+        .unwrap();
+}
+
+#[test]
 fn standalone_manager_reuses_pool_preserves_it_on_shutdown_and_reports_pool_loss() {
     standalone_manager_lifecycle(PoolConfig::default());
 }
@@ -1041,12 +1092,22 @@ fn standalone_manager_lifecycle(config: PoolConfig) {
         .to_owned();
     let (state, mut pool, socket, _) = pool_service(config.clone());
     let ready = state.path().join("manager.json");
-    let start = || {
+    let start = |explicit: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pvisor"));
+        command
+            .args([
+                "daemon",
+                "start",
+                "--foreground",
+                "--memory-pool",
+                "--state",
+            ])
+            .arg(state.path());
+        if explicit {
+            command.args(["--memory-pool-mode", &mode]);
+        }
         OwnedChild(
-            Command::new(env!("CARGO_BIN_EXE_pvisor"))
-                .args(["daemon", "serve", "--memory-pool", "--state"])
-                .arg(state.path())
-                .args(["--memory-pool-mode", &mode])
+            command
                 .env_remove("OPEN_SANDBOX_API_KEY")
                 .stdout(fs::File::create(&ready).unwrap())
                 .spawn()
@@ -1082,7 +1143,7 @@ fn standalone_manager_lifecycle(config: PoolConfig) {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    let mut manager = start();
+    let mut manager = start(true);
     wait_ready(&mut manager);
     assert_eq!(
         unsafe { libc::kill(manager.0.id() as i32, libc::SIGTERM) },
@@ -1099,7 +1160,7 @@ fn standalone_manager_lifecycle(config: PoolConfig) {
     )
     .unwrap();
     client.stats().unwrap();
-    let mut manager = start();
+    let mut manager = start(false);
     wait_ready(&mut manager);
     pool.0.kill().unwrap();
     pool.0.wait().unwrap();

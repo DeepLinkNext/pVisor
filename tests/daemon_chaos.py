@@ -172,8 +172,9 @@ def serve(config):
     argv = [
         cfg["binary"],
         "daemon",
-        "serve",
-        "--sandbox",
+        "start",
+        "--foreground",
+        "--sandbox-server",
         "--listen",
         cfg["domain"],
         "--images-dir",

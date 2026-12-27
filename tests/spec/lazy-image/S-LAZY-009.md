@@ -9,7 +9,7 @@ the CLI. Publishing creates no legacy visibility or CID records.
 
 **Prerequisites**: Executable `SUBJECT_BIN`,
 Python 3, Bash and loopback sockets. The prepared fixture uses an actual native
-FROM scratch build; it does not run prepare-image, a VM, execd or envd.
+FROM scratch build; it does not run `image prepare` or a VM.
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" use S-LAZY-009 --timeout 180 <<'CASE'
@@ -45,7 +45,7 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-009 --timeout 180 <<'CASE'
 > receiver="$CASE_ROOT/receiver"
 > source_uri=$(journey_json e2b.json /source)
 > pvisor pull e2b --images-dir "$receiver" --from "$LAZY_REPOSITORY/${source_uri##*/}"
-> "$SUBJECT_BIN" daemon registry --images-dir "$receiver" add origin "$LAZY_REPOSITORY"
+> "$SUBJECT_BIN" image registry --images-dir "$receiver" add origin "$LAZY_REPOSITORY"
 > pvisor image pull native.v1 --images-dir "$receiver"
 > pvisor image ls --images-dir "$receiver" --format '{{.Repository}}' > names
 > printf 'e2b\nnative.v1\n' > expected-names

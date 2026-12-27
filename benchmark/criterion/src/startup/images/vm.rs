@@ -359,7 +359,9 @@ fn services() -> Result<Value> {
             let service = exe.is_some_and(|s| s == "pvisor")
                 && (argv.contains(&b"--pvisor-internal-host".as_slice())
                     || argv.get(1) == Some(&b"daemon".as_slice())
-                        && argv.get(2) == Some(&b"serve".as_slice()));
+                        && (argv.get(2) == Some(&b"serve".as_slice())
+                            || argv.get(2) == Some(&b"start".as_slice())
+                                && argv.contains(&b"--foreground".as_slice())));
             if !service {
                 return Ok(None);
             }
@@ -799,8 +801,9 @@ pub(super) fn worker(output: &Path) -> Result<()> {
     let argv = strings(&[
         "/tmp/lazy-binaries/pvisor",
         "daemon",
-        "serve",
-        "--cache",
+        "start",
+        "--foreground",
+        "--cache-server",
         "--cache-listen",
         &format!("tcp://{address}"),
         "--cache-image-store",

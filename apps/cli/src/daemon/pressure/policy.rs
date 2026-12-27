@@ -1,4 +1,4 @@
-use crate::daemon::contracts::{
+use super::contracts::{
     PressureConfig as Config, PressureEntry as Entry, PressureRecoveryBlocked as RecoveryBlocked,
     PressureResidentMemoryAccounting as ResidentMemoryAccounting, PressureSnapshot as Snapshot,
     PressureState as State,

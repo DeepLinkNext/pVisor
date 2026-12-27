@@ -717,8 +717,9 @@ pub(super) fn worker(root: &Path) -> Result<()> {
     let argv = args(&[
         "/tmp/lazy-binaries/pvisor",
         "daemon",
-        "serve",
-        "--cache",
+        "start",
+        "--foreground",
+        "--cache-server",
         "--cache-listen",
         &format!("tcp://127.0.0.1:{port}"),
         "--cache-image-store",

@@ -148,7 +148,7 @@ A child can outlive its source but cannot cold-restart from these files.
 
 For ordinary Linux x86_64 OCI container VMs, `pvisor run --managed-memory`
 selects raw file-backed RAM with offload/resume controls. A cooperating owner
-can explicitly enroll the VM with `pvisor daemon pressure-serve` using a
+can explicitly enroll the VM with `pvisor daemon start --pressure-server --pressure-config FILE` using a
 delegated cgroup v2 subtree. The owner marks safe waits and obtains a ready
 permit before dispatching work. Keep direct exec and background guest work out
 of those waits. The service applies only to enrolled VMs and retains their

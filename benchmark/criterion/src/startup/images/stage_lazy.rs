@@ -313,8 +313,9 @@ impl Stage {
             .arg(batch.join("tools/pvisor"))
             .args([
                 "daemon",
-                "serve",
-                "--cache",
+                "start",
+                "--foreground",
+                "--cache-server",
                 "--cache-listen",
                 &upstream,
                 "--cache-image-store",

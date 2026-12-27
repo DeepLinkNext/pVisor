@@ -166,19 +166,35 @@ impl Daemon {
         let state = temp.join(name);
         let log = output.join(format!("{name}.log"));
         let mut command = Command::new(binary);
-        // The comparison cohort may predate the built-in daemon command.
-        if binary
+        // Baselines can predate either the built-in daemon or its unified start command.
+        let standalone = binary
             .file_name()
-            .is_none_or(|name| name != "pvisor-daemon")
-        {
+            .is_some_and(|name| name == "pvisor-daemon");
+        if !standalone {
             command.arg("daemon");
+        }
+        let unified = if standalone {
+            false
+        } else {
+            let help = Command::new(binary)
+                .env_clear()
+                .args(["daemon", "start", "--help"])
+                .output()?;
+            ensure!(
+                help.status.success(),
+                "cannot determine daemon startup interface"
+            );
+            String::from_utf8(help.stdout)?.contains("--sandbox-server")
+        };
+        if unified {
+            command.args(["start", "--foreground", "--sandbox-server"]);
+        } else {
+            command.args(["serve", "--sandbox"]);
         }
         command
             .env_clear()
             .env("OPEN_SANDBOX_API_KEY", &key)
             .args([
-                "serve",
-                "--sandbox",
                 "--listen",
                 "127.0.0.1:0",
                 "--max-sandboxes",

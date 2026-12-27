@@ -622,7 +622,7 @@ proptest::proptest! {
     fn pressure_admission_wire_preserves_owner_identity(
         id in "[a-z0-9]{1,32}", bytes in 1u64..u64::MAX,
     ) {
-        use crate::daemon::contracts::{PressureEnvelope, PressureRequest};
+        use crate::daemon::pressure::contracts::{PressureEnvelope, PressureRequest};
         let envelope = PressureEnvelope {
             instance: Some("pinned-instance".into()),
             request: PressureRequest::Reserve { id: id.clone(), memory_bytes: bytes },

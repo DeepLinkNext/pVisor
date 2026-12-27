@@ -80,19 +80,18 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 | Inspect, review and accept file changes | `inspect --files`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
-| Local sandbox lifecycle | `pvisor daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
-| Immutable image cache | Rust CacheClient; `pvisor daemon serve --cache` |
-| Optional daemon-owned shared pages | `pvisor daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
+| Local sandbox lifecycle | `pvisor image prepare` / `start --sandbox-server` and partial OpenSandbox/E2B APIs |
+| Immutable image cache | Rust CacheClient; `pvisor daemon start --cache-server` |
+| Optional daemon-owned shared pages | `pvisor daemon start --memory-pool` for local runs; `pvisor daemon start --sandbox-server --memory-pool` for sandbox deployments |
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
 Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` are rejected. To run a workload named `ctrl`, use `pvisor spawn -- ctrl`.
 
 ```bash
-pvisor daemon serve --help
-pvisor daemon protocol
+pvisor daemon --help
 pvisor image publish --help
-pvisor daemon memory-pool --help
+pvisor daemon start --help
 ```
 
 Use `pvisor daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.

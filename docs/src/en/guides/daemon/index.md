@@ -10,9 +10,9 @@ You need Linux x86_64, a usable `/dev/kvm`, trusted absolute paths, and a writab
 
 Preflight checks perform real controller writes and KVM API calls. There is no host, OCI-command or registry-pull fallback.
 
-Create requests use a local template key in `images_dir/<key>.json`; creation performs no registry pull or complete image extraction. First use `prepare-image` to prepare a trusted image and pin its revision; prefer digests in deployments. Private registries use Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The base must contain `/bin/sh`, `/bin/sleep` and the workload tools; E2B shell commands also require `/bin/bash`.
+Create requests use a local template key in `images_dir/<key>.json`; creation performs no registry pull or complete image extraction. First use `pvisor image prepare` to prepare a trusted image and pin its revision; prefer digests in deployments. Private registries use Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The base must contain `/bin/sh`, `/bin/sleep` and the workload tools; E2B shell commands also require `/bin/bash`.
 
-New templates use the Rust process/file engine in `pvisor-guest` by default. The host supervisor translates SDK protocols into host-only guest control requests; you do not need to write a vsock bootstrap. Explicit `--execd`/`--envd` selects upstream services. Every template requires a pinned V2 pool binding; standalone-rootfs manifests are rejected; see the [image contract](../../design/daemon/operations.md#image-contract).
+New templates use the Rust process/file engine in `pvisor-guest`. The host supervisor translates SDK protocols into host-only guest control requests; you do not need to write a vsock bootstrap. Rebuild old execd/envd templates with `pvisor image prepare` (add `--e2b` for E2B). Every template requires a pinned V2 pool binding; standalone-rootfs manifests are rejected; see the [image contract](../../design/daemon/operations.md#image-contract).
 
 ## Install and start {#install}
 
@@ -21,21 +21,21 @@ Linux x86_64 and macOS ARM64 wheels include `pvisor daemon` in `pvisor`. Cache s
 ```bash
 pip install pvisor-sandbox
 pvisor daemon --help
-pvisor daemon protocol
+pvisor daemon start --help
 ```
 
 Use the [nightly wheel installer](../../start/installation.md) for recent builds, or `mise run build -- performance product` from source. Pin the daemon revision, SDK version and image contents together. Prepare separate protocol templates:
 
 ```bash
-pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor image prepare --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
+pvisor image prepare --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
 ```
 
-`serve` constructs the `NativeRuntime` from the implemented and required `--images-dir` and `--cgroup-root`:
+Start the sandbox API in the background. Use the same `--state` for `status` and `stop`:
 
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor daemon serve --sandbox \
+pvisor daemon start --sandbox-server \
   --images-dir /srv/pvi \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
@@ -44,6 +44,7 @@ pvisor daemon serve --sandbox \
   --cpu-millis 4000 \
   --memory-bytes 8589934592 \
   --max-timeout-seconds 86400
+pvisor daemon status --state /run/user/1000/pvd
 ```
 
 Runtime paths are absolute and must stay unchanged across daemon restarts. Keep the state path short, for example `/run/user/1000/pvd`: each sandbox's `control.sock` must be shorter than 104 bytes, and vsock Unix sockets also have path-length limits. Retain the state; this `/run` example does not guarantee persistence across logout/reboot, and VMs do not survive a host reboot. `/sys/fs/cgroup/pvd` must be a real delegated hierarchy, not a plain directory.
@@ -71,7 +72,7 @@ Compatibility is pinned to OpenSandbox **1.1.0** (`release-1.1.0`). The unmodifi
 | Pause / resume | Confirmed live vCPU pause/resume on the same Execution, not a checkpoint |
 | Renew | A future RFC3339 time that extends an existing TTL |
 | Endpoints | Only daemon-routed execd 44772 and egress 18080 |
-| Commands, files, health, metrics | Native guest engine by default; service proxy for explicit upstream templates |
+| Commands, files, health, metrics | Native guest engine |
 | Snapshots, templates/pools, metadata modification, hooks | Unsupported |
 | Network policies, credential proxy, secure access, volumes, image auth | Unsupported create options are rejected |
 | Arbitrary app ports, signed endpoints, WebSocket, CONNECT | Unsupported |
@@ -152,13 +153,13 @@ Resolve execd through `GET /v1/sandboxes/{id}/endpoints/44772` and egress throug
 - The default mode provides a random, sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in the endpoint `headers`. Clients must preserve these headers; the token authorizes neither lifecycle operations nor other sandboxes.
 - Control credentials are removed before forwarding to the guest. A caller-provided guest execd access token is not replaced by the lifecycle key.
 
-OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. Explicit upstream backends retain their service quotas. See the [native engine contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
+OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. See the [native engine contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
 
 Non-loopback listeners are rejected by default. Prefer TLS termination at a trusted reverse proxy with the daemon backend on loopback, and set `--public-endpoint HOST:PORT` to the external authority. Explicit `--allow-insecure-listen` permits remote plaintext binding without installing TLS. Wildcard listeners require a public endpoint; loopback `127.0.0.1:0` publishes its actual allocated port.
 
 ## Optional cache and memory pool {#memory-pool}
 
-Add `--cache` for a separate cache endpoint, configured with `--cache-listen` and `--cache-image-store`, or run `pvisor daemon serve --cache` alone. The daemon supervises its worker; unexpected worker exit fails the daemon, and daemon shutdown/crash stops the worker. Failed in-flight requests require reconciliation. HTTP shutdown waits at most ten seconds.
+Add `--cache-server` to the start command for a separate cache endpoint, configured with `--cache-listen` and `--cache-image-store`, or use `pvisor daemon start --cache-server` alone. The daemon supervises its worker; unexpected worker exit fails the daemon, and daemon shutdown/crash stops the worker. Failed in-flight requests require reconciliation. HTTP shutdown waits at most ten seconds.
 
 ## Automatic image maintenance {#image-maintenance}
 
@@ -183,12 +184,12 @@ curl --fail-with-body \
 ```
 
 The JSON snapshot contains `pool` usage, `gc` run/reclaim/quota state, and
-`cache` worker counters when `--cache` is enabled. The lifecycle key
+`cache` worker counters when `--cache-server` is enabled. The lifecycle key
 authenticates the request; the snapshot contains no credentials. Cache-only
 serving has no sandbox HTTP listener; use `pvisor image stats --endpoint ...`
 for its counters.
 
-Add `--memory-pool` to the `serve` command to connect new sandboxes to the daemon-held physical shared-page pool; it is off by default. The runtime scans resident 4 KiB pages, preferring cross-instance duplicate content, and the daemon retains one physical page. VM reads stay shared; writes get private pages through kernel COW. This Linux path needs no userfaultfd and does not compress unique pages. Actual occupancy depends on duplication, scanning and writes; see the [memory benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle).
+Add `--memory-pool` to the `start --sandbox-server` command to connect new sandboxes to the daemon-held physical shared-page pool; it is off by default. The runtime scans resident 4 KiB pages, preferring cross-instance duplicate content, and the daemon retains one physical page. VM reads stay shared; writes get private pages through kernel COW. This Linux path needs no userfaultfd and does not compress unique pages. Actual occupancy depends on duplication, scanning and writes; see the [memory benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle).
 
 The pool component is independent of the API process and retains pages across API restarts. After a disconnect, mapping references are released only once a pidfd confirms the VM process exited. Losing the pool process fails dependent VMs and does not replace the live pool automatically. Default limits are 512 MiB of page data, 32,768 objects, 32 connections and 32,768 references per connection. The 4 KiB object cap bounds the default pool to 128 MiB of distinct pages and each VM to 128 MiB of references. Indexes, mappings, threads and the allocator add overhead; the pool sits outside per-sandbox cgroups and admission quotas, so reserve host headroom. When upgrading an old compressed pool, drain old VMs first and use a new state directory.
 
@@ -234,8 +235,8 @@ The Linux pressure service accepts explicit enrollment from owners of ordinary O
 | A v1 registry with records lacks the native `owner.json` | Retain old state/containers; use fresh native state, or clean all sandboxes through the old Podman daemon before switching |
 | A v2 header lacks the native `owner.json`, even with an empty map | Restore the original ownership state; do not delete `records/`, reservations or forge markers |
 | State directory busy | Another daemon holds the exclusive lock; do not delete locks or state to bypass |
-| Image unavailable | Prepare the image locally first; create-time automatic pull is unsupported. `prepare-image` reads private registry credentials from Docker config. |
-| SDK create never becomes ready | Check template backend, guest binding and entrypoint state; explicit upstream templates also require execd/envd initialization and bridges |
+| Image unavailable | Prepare the image locally first; create-time automatic pull is unsupported. `image prepare` reads private registry credentials from Docker config. |
+| SDK create never becomes ready | Check the native template, guest binding and entrypoint state |
 | External endpoint unreachable | TLS proxy routing, domain/protocol, `--public-endpoint` and the endpoint-provided headers |
 | Admission still full after failure/pause | Failed/uncertain/paused retain hard reservations; query and confirm deletion |
 | Expired sandbox still exists | Cleanup is best effort; check daemon uptime, the lifecycle lock and native cleanup errors |

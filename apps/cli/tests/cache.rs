@@ -17,7 +17,7 @@ impl Drop for Service {
 fn daemon() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pvisor"));
     command.arg("daemon");
-    command.args(["serve", "--cache"]);
+    command.args(["start", "--foreground", "--cache-server"]);
     // Cold error-backtrace symbolization must not consume lifecycle deadlines.
     command.env("RUST_LIB_BACKTRACE", "0");
     for key in [
@@ -149,7 +149,7 @@ fn failed_sandbox_start_does_not_leave_a_cache_service() {
     let socket = root.path().join("cache.sock");
     let output = daemon()
         .args([
-            "--sandbox",
+            "--sandbox-server",
             "--images-dir",
             "/nonexistent-pvisor-images",
             "--cgroup-root",
@@ -172,7 +172,7 @@ fn no_component_selection_fails_before_creating_state() {
     let root = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .arg("daemon")
-        .arg("serve")
+        .args(["start", "--foreground"])
         .current_dir(root.path())
         .output()
         .unwrap();

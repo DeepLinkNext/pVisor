@@ -1,5 +1,5 @@
 //! Automatic maintenance for the daemon's prepared image store.
-use crate::daemon::contracts::PreparedCatalog;
+use crate::templates::PreparedCatalog;
 use pvisor::docker::{PoolPruneOptions, PoolPruneReport, PoolUsage, Store};
 use serde_json::{Value, json};
 use std::{

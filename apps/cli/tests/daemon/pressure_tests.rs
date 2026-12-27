@@ -1,8 +1,8 @@
-use super::policy::{Action, Policy};
-use crate::daemon::contracts::{
+use super::contracts::{
     PressureConfig as Config, PressureResidentMemoryAccounting as ResidentMemoryAccounting,
     PressureState as State,
 };
+use super::policy::{Action, Policy};
 use std::collections::BTreeMap;
 
 fn id(n: u128) -> String {
@@ -334,9 +334,7 @@ async fn ordinary_files_cannot_impersonate_cgroup_accounting() {
     config.cgroup_root = root.path().canonicalize().unwrap();
     let state = root.path().join("state");
 
-    let error = crate::daemon::pressure::serve(state.clone(), config)
-        .await
-        .unwrap_err();
+    let error = super::service::open(state.clone(), config).err().unwrap();
     assert!(error.to_string().contains("not a cgroup v2 filesystem"));
     assert!(!state.exists(), "invalid accounting must not create state");
 }

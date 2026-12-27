@@ -88,19 +88,18 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 | 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
-| 本机 sandbox 生命周期 | `pvisor daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
-| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon serve --cache` |
-| 可选 daemon 自有共享页 | `pvisor daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
+| 本机 sandbox 生命周期 | `pvisor image prepare` / `start --sandbox-server` 与 OpenSandbox/E2B 部分协议 API |
+| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon start --cache-server` |
+| 可选 daemon 自有共享页 | 本地运行用 `pvisor daemon start --memory-pool`，沙箱部署用 `pvisor daemon start --sandbox-server --memory-pool` |
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
 原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。CLI 拒绝 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl`。要运行名为 `ctrl` 的工作负载，请使用 `pvisor spawn -- ctrl`。
 
 ```bash
-pvisor daemon serve --help
-pvisor daemon protocol
+pvisor daemon --help
 pvisor image publish --help
-pvisor daemon memory-pool --help
+pvisor daemon start --help
 ```
 
 Sandbox 生命周期及可选池所有权直接调用 `pvisor daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
