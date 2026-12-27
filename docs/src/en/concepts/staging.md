@@ -1,8 +1,8 @@
-# File-level oversight and isolation {#apply}
+# Stage and review file changes {#apply}
 
 <span id="staging-and-apply-semantics"></span>
 
-pVisor manages Agent access and modifications at file granularity: it constrains access by path, isolates workspace changes, and supports review and selective acceptance. Access rules and execution results correspond directly to files and directories, making it easier to inspect what an Agent can access and what it changed.
+An image container has its own kernel, but a `:rw` mount still lets an agent change your files immediately. On Linux, use a [`:stage` bind](../start/first-run.md#docker-stage) when the agent needs to edit and test files before you decide what reaches the project. Use `:ro` when it only needs to read.
 
 ## Constrain access and modification {#access-scope}
 
@@ -12,8 +12,9 @@ Staging isolates candidate changes; it does not replace access control. See [Fil
 
 ## From staging to accepting changes {#candidate-changes}
 
-File changes follow **Stage → Review → Apply / Drop**. Use `--safe` or `--stage`
-with `spawn` to stage workspace changes. On Linux, [`pvisor run @root`](../reference/cli.md#run-host-tools)
+File changes follow **Stage → Review → Apply / Drop**. Linux `run @host`
+stages workspace writes without a VM. Legacy `spawn` needs `--safe` or `--stage`
+for workspace staging. On Linux, [`pvisor run @root`](../reference/cli.md#run-host-tools)
 retains changes across the guest filesystem; ordinary `apply` still writes back
 only within the recorded project.
 

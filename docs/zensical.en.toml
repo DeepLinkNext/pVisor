@@ -1,7 +1,7 @@
 # Native Zensical configuration; no generated configuration or HTML post-processing.
 [project]
-site_name = "PolicyVisor"
-site_description = "A container runtime for agents with a Linux kernel per container, optional memory sharing across VMs, and lazy images that let tools start before a full download."
+site_name = "pVisor"
+site_description = "A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation."
 site_url = "https://deeplinknext.github.io/pVisor/"
 docs_dir = "src/en"
 watch = ["src/en/benchmarks"]
@@ -18,11 +18,11 @@ nav = [
   { "Quick start" = [
     { "Run your first container" = "start/container-quickstart.md" },
     { "Installation" = "start/installation.md" },
-    { "Run and review" = "start/first-run.md" },
-    { "Run tools in a VM" = "start/infrastructure.md" },
+    { "Manage containers and review edits" = "start/first-run.md" },
+    { "Run agent tools in a VM" = "start/infrastructure.md" },
   ] },
   { "User guide" = [
-    { "Local workflow overview" = "guides/index.md" },
+    { "Containers, agents and cloud workers" = "guides/index.md" },
     { "Connect your agent" = [
       { "Connect your agent" = "guides/agents/index.md" },
       { "Claude Code" = "guides/agents/claude-code.md" },
@@ -58,11 +58,11 @@ nav = [
       { "5. Replay trajectories and choose restoration tools" = "cases/05-tools-and-restoration.md" },
     ] },
     { "Deployment and integration" = [
-      { "Agent execution infrastructure" = "guides/infrastructure/index.md" },
+      { "Cloud workers for AI agents" = "guides/infrastructure/index.md" },
       { "Integration and capability matrix" = "guides/infrastructure/integration.md" },
       { "Manage VM lifecycle" = "guides/infrastructure/lifecycle.md" },
       { "Run the single-node daemon" = "guides/daemon/index.md" },
-      { "Shared image cache and storage backends" = "reference/shared-image-cache.md" },
+      { "Load images on demand" = "reference/shared-image-cache.md" },
     ] },
     { "Trajectories and RL rollouts" = [
       { "Capture agent trajectories" = "guides/capture.md" },
@@ -87,9 +87,9 @@ nav = [
     { "pVisor overview" = "why/index.md" },
     { "Containers and staged changes" = "concepts/sessions.md" },
     { "Core capabilities" = [
-      { "File-level supervision and isolation" = "concepts/staging.md" },
       { "Sandbox lifecycle management" = "concepts/lifecycle.md" },
-      { "Image and memory optimization" = "concepts/resource-optimization.md" },
+      { "On-demand images and memory sharing" = "concepts/resource-optimization.md" },
+      { "Stage and review file changes" = "concepts/staging.md" },
       { "State preservation and branch reuse" = "concepts/resource-reuse.md" },
     ] },
     { "Capabilities, evidence, and guarantees" = "concepts/capabilities-and-evidence.md" },
@@ -209,7 +209,7 @@ nav = [
       { "Staging, apply and drop specifications (unreviewed draft)" = "cases/06-stage-apply.md" },
     ] },
     { "Release and maintenance" = [
-      { "Release PolicyVisor" = "community/releasing.md" },
+      { "Release pVisor" = "community/releasing.md" },
       { "Roadmap" = "community/roadmap.md" },
       { "Release notes" = "community/changelog.md" },
       { "Governance" = "community/governance.md" },

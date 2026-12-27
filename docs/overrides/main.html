@@ -27,7 +27,7 @@
   <meta property="og:image" content="{{ og_image }}">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="PolicyVisor: run a coding agent in a staged workspace, review its changes, apply the paths you keep.">
+  <meta property="og:image:alt" content="{{ config.site_name }}">
   <meta property="og:locale" content="{% if config.theme.language == 'zh' %}zh_CN{% else %}en_US{% endif %}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="{{ page_title }}">
@@ -38,10 +38,10 @@
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
-    "name": "PolicyVisor",
-    "alternateName": "pVisor",
+    "name": {{ config.site_name | tojson }},
+    "alternateName": "PolicyVisor",
     "applicationCategory": "DeveloperApplication",
-    "applicationSubCategory": "Sandbox runtime for AI coding agents",
+    "applicationSubCategory": "Container runtime for AI agents and cloud workloads",
     "operatingSystem": "Linux x86_64, macOS ARM64",
     "url": {{ config.site_url | tojson }},
     "codeRepository": "https://github.com/DeepLinkNext/pVisor",

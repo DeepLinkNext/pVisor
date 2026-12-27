@@ -1,5 +1,9 @@
 # 在 CI 中运行 Agent
 
+一次性测试可[在独立 VM 中运行 OCI 镜像](../start/first-run.md#docker-run)。若任务还要提出代码修改，在 Linux 上用[暂存挂载](../start/first-run.md#docker-stage)并保留容器供审查。测试通过不等于允许合入。
+
+下方的回执与审批示例使用 Linux 节点上已有的工具，通过 `@host` 共用宿主内核，不需要 VM。
+
 ## 离线演练审批交接 {#approval}
 
 在源码仓库中准备好已构建的 CLI、Python 3.10+ 和 `diff`，执行：
@@ -36,7 +40,8 @@ printf 'Stage: %s\n' "$STAGE"
 在两个 Bash 步骤中设置相同的 `STAGE` 和 `EVIDENCE_DIR` 绝对路径。前者是保留的暂存区，
 后者是可信 runner 在工作区和暂存区之外为本次审批新建的私有空目录，禁止 Agent 写入。
 以下示例使用 `jq`，只接受能完整展示文本差异、无额外依赖的 `result.txt`。
-空预览可能返回 `no_changes` 且退出 0，不能只看退出码：
+先确认 `pvisor apply --help` 列出了 `--require-changes`。该选项让空选集以退出码 3
+停止本步骤，而不是默认的成功空预览。仍需核对实际选中的路径、依赖和差异：
 
 ```bash
 set -euC
@@ -44,7 +49,7 @@ umask 077
 dir=${EVIDENCE_DIR:?}
 pvisor review "${STAGE:?}" --json > "$dir/review.json" 2> "$dir/review.stderr"
 id=$(jq -er '.review_context.review_id | strings | select(length > 0)' "$dir/review.json")
-pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff \
+pvisor apply "$STAGE" --reviewed "$id" --path result.txt --require-changes --dry-run --json --json-diff \
   > "$dir/preview.json" 2> "$dir/preview.stderr"
 jq '{status,source,scope,selected,required,remaining,diff_summary,diff}' "$dir/preview.json"
 jq -e '.status == "ready" and .blockers == [] and .diff_summary.complete == true and

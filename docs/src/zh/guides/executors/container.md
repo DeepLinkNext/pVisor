@@ -1,6 +1,6 @@
 # 原生 OCI 容器
 
-container 执行器在 Linux 宿主内核上运行 OCI 镜像的用户空间。它直接调用 `runc` 或 `crun`，不需要 Docker 或 Podman。
+需要 VM 隔离时，使用 [`pvisor run IMAGE`](../../start/first-run.md#docker-style)。本页介绍另一条路径：原生 `spawn --executor container` 直接调用 `runc` 或 `crun`，在 Linux **宿主内核**上运行 OCI 镜像的用户空间，不需要 Docker 或 Podman。
 
 ```bash
 pvisor spawn --executor container \

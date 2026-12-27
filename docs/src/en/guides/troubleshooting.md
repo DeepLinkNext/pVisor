@@ -1,6 +1,16 @@
 # Troubleshoot a Run
 
-If a task behaves unexpectedly, inspect its Run Bundle to check requested boundaries, installed mechanisms and warnings before deciding whether to change options and retry.
+For an image container, check whether it started and what the main process reported. Replace `worker` with the container name or ID:
+
+```bash
+pvisor ps -a
+pvisor logs worker
+pvisor inspect worker
+```
+
+If no container was created, check [VM support](../start/installation.md#docker-prerequisites) and image access first. `--rm` removes a container after exit; omit it when you need to investigate. For [staged mounts](../reference/cli.md#container-staged-binds), use `pvisor review worker --files` after exit. A successful container exit does not mean the files were written back.
+
+For a native task, inspect its Run Bundle to check requested boundaries, installed mechanisms and warnings before deciding whether to change options and retry.
 
 ## Do three read-only checks first
 
@@ -22,11 +32,11 @@ First check whether the launch command used staging:
 pvisor spawn --stage ../stage-task-001 -- AGENT_COMMAND
 ```
 
-Without staging, the host executor produces no staged filesystem Effect that you can review and apply selectively, and it also preserves the host filesystem view by default. Use `--filesystem sandbox` when you need filesystem access restrictions, and add `--stage` when you need to review changes. If you did intend to stage, inspect the recorded stage path and executor warning, then run again.
+By default, the host executor sees the host filesystem. Without `--stage`, edits go straight into the project. You can't pick which files to apply afterward. Use `--filesystem sandbox` to restrict file access and `--stage` to review edits before writing them back. If staging was already on, check the recorded stage path and executor warnings before you retry.
 
 ## A requested capability was not enforced
 
-Treat request options as intent, not evidence. Open the Run Bundle and look at the actual capability records and their mechanisms; for how to read evidence, see [Capabilities and evidence](../concepts/capabilities-and-evidence.md). Support varies by executor: a cooperative network proxy cannot guarantee that every ambient connection is blocked.
+Command-line options tell you what you requested. Check the [capability records](../concepts/capabilities-and-evidence.md) in the Run Bundle to see which controls the executor installed. For example, a program can bypass a cooperative network proxy by opening a direct connection.
 
 ## The stage is empty or has the wrong files
 
@@ -41,7 +51,7 @@ The agent modifies the Run-owned view. Writes outside that view may be recorded 
 
 ## Capture output is missing
 
-Execution review and model traffic capture are two independent decisions. First confirm the Run has finished and the Bundle is readable, then check the capture configuration and the target path passed to `--record-destination`.
+A run can have a complete execution record without any model traffic logs. Check that the task finished and you can read the Run Bundle. Then check whether you enabled capture and where `--record-destination` points.
 
 If the target directory is empty, check proxy or base-URL configuration using the [model traffic capture steps](capture.md), then start a new task. Use the Run Bundle to inspect execution results; with capture enabled, model requests and responses are recorded in the Gateway Journal in the capture directory.
 

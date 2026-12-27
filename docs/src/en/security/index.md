@@ -2,7 +2,9 @@
 
 <span id="security-overview"></span>
 
-pVisor aims for **bounded, reversible, and checkable** execution. A separate kernel isolates container processes from host processes; mounts and network settings determine what data the container can reach. With staging enabled, you can discard edits before they reach the project, but you cannot recall a request that has already been sent. Check the task's own records to see which controls took effect.
+`pvisor run IMAGE` runs container processes under a dedicated guest kernel. `run @host` and the native `spawn --executor container` path share the host kernel. Check the [executor boundary](executor-boundaries.md) before choosing a mode.
+
+VM isolation does not make a writable bind read-only or keep a mounted secret private. Limit mounts, credentials and network access separately. Staging lets you discard pending edits, not recall a request already sent. Check the records for the controls actually installed.
 
 ## At a glance
 

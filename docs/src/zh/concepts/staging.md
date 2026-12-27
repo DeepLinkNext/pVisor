@@ -1,8 +1,8 @@
-# 文件级监管与隔离 {#apply}
+# 暂存与审查文件改动 {#apply}
 
 <span id="staging-and-apply-semantics"></span>
 
-pVisor 以文件为粒度管理 Agent 的访问与修改：按路径限定可访问的内容，将工作区改动隔离保存，并支持审查和选择性接受。访问规则和执行结果直接对应文件与目录，便于检查 Agent 能访问什么、修改了什么。
+镜像容器有独立内核，但使用 `:rw` 挂载时，Agent 仍能直接修改你的文件。在 Linux 上，若需要 Agent 先编辑和测试，再由你决定是否写回，请使用 [`:stage` 挂载](../start/first-run.md#docker-stage)。只需读取时用 `:ro`。
 
 ## 限定访问与修改范围 {#access-scope}
 
@@ -12,8 +12,8 @@ OverlayCore 提供受管理的文件视图，文件策略定义只读输入、�
 
 ## 从暂存到接受改动 {#candidate-changes}
 
-文件改动按 **Stage → Review → Apply／Drop** 的流程处理。用 `spawn` 的 `--safe` 或
-`--stage` 暂存工作区改动。在 Linux 上，[`pvisor run @root`](../reference/cli.md#run-host-tools)
+文件改动按 **Stage → Review → Apply／Drop** 的流程处理。Linux 上的 `run @host` 不启动 VM，自动暂存工作区写入。
+旧入口 `spawn` 需用 `--safe` 或 `--stage` 开启工作区暂存。在 Linux 上，[`pvisor run @root`](../reference/cli.md#run-host-tools)
 保留整个 guest 文件系统的改动，普通 `apply` 仍只写回记录的项目范围。
 
 | 操作 | 作用 |

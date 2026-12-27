@@ -974,6 +974,43 @@ fn removed_target_and_storage_aliases_are_rejected_as_json_argument_errors() {
 }
 
 #[test]
+fn require_changes_blocks_empty_previews_and_execution_without_mutating() {
+    let f = Fixture::new();
+    for selection in [
+        &["--path", "absent"][..],
+        &["--include", "*.missing"],
+        &["--all", "--exclude", "*.txt"],
+    ] {
+        for mode in [&["--dry-run", "--json-diff"][..], &["--dry-run"], &[]] {
+            let flags = [selection, mode, &["--json"]].concat();
+            let normal = object(&f.run(&flags), 0);
+            assert!(normal["selected"].as_array().unwrap().is_empty());
+            let strict = object(
+                &f.run(&[flags.as_slice(), &["--require-changes"]].concat()),
+                3,
+            );
+            assert_eq!(strict["status"], "blocked");
+            assert!(strict["approval_id"].is_null());
+            assert!(
+                strict["blockers"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("--require-changes")
+            );
+            f.unchanged();
+        }
+    }
+    assert_eq!(f.run(&["--require-changes"]).status.code(), Some(2));
+    let args = ["--path", "keep.txt", "--require-changes", "--json"];
+    let preview = object(&f.run(&[&args[..], &["--dry-run"]].concat()), 0);
+    let id = preview["approval_id"].as_str().unwrap();
+    let result = object(&f.run(&[&args[..], &["--approved", id]].concat()), 0);
+    assert_eq!(result["status"], "applied");
+    assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
+    assert!(!f.target.join("skip.txt").exists());
+}
+
+#[test]
 fn stage_source_paths_includes_and_no_changes() {
     let f = Fixture::new();
     let preview = object(&f.run(&["--path", "keep.txt", "--dry-run", "--json"]), 0);

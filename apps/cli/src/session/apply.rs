@@ -58,6 +58,10 @@ pub(crate) struct ApplyArgs {
     /// Select every change in scope; exclusions remain effective.
     #[arg(long, conflicts_with_all = ["paths", "include"], help_heading = "Selection")]
     pub all: bool,
+    /// Exit 3 (blocked) if the explicit selection matches no changes. Does not require every path to match.
+    #[arg(long, conflicts_with = "interactive", help_heading = "Selection")]
+    #[serde(default)]
+    pub require_changes: bool,
     /// Choose paths with a terminal picker. Press d to preview, then y to apply or q to quit.
     #[arg(long, short = 'i', conflicts_with_all = ["dry_run", "json"], help_heading = "Selection")]
     #[serde(default)]
@@ -116,6 +120,8 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         Some("--approved requires a preview approval_id and the same explicit selection")
     } else if invalid_selection {
         Some("apply selection must be relative without '..'")
+    } else if args.require_changes && !positive {
+        Some("--require-changes requires --path, --include or --all")
     } else if args.json && !positive {
         Some("--json requires --all, --path or --include")
     } else if picker && !tty {
@@ -148,7 +154,7 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
             let response = if args.diff || args.json_diff {
                 preview_diff(&args, None)?
             } else {
-                let response = request(&args, args.dry_run, None)?;
+                let response = check_selection(&args, request(&args, args.dry_run, None)?);
                 render(&response, &args)?;
                 response
             };
@@ -216,6 +222,20 @@ fn apply_request(
     }
 }
 
+// The service returns before any write on empty selections. Apply the CLI
+// policy to that same observation rather than racing a second inventory read.
+fn check_selection(args: &ApplyArgs, mut response: ApplyCommandResponse) -> ApplyCommandResponse {
+    if args.require_changes
+        && matches!(response.status.as_str(), "ready" | "no_changes")
+        && response.selected.is_empty()
+        && response.required.is_empty()
+    {
+        response.status = "blocked".into();
+        response.blockers.push("--require-changes: no matching staged changes; check the project-relative selection and generator output".into());
+    }
+    response
+}
+
 const DIFF_DISPLAY_LIMIT: usize = 512 * 1024;
 const DIFF_DISPLAY_NOTICE: &str = "diff and notices truncated at the display limit\n";
 
@@ -237,6 +257,7 @@ fn preview_diff(
         apply_request(args, true, expected_plan),
         |record, preview| collect_diff(record, preview, &mut text, &mut summary),
     )?;
+    let response = check_selection(args, response);
     if args.json_diff && matches!(response.status.as_str(), "ready" | "no_changes") {
         #[derive(serde::Serialize)]
         struct Preview<'a> {
@@ -284,6 +305,9 @@ fn print_approved_command(response: &ApplyCommandResponse, args: &ApplyArgs) {
         return;
     }
     let mut command = format!("pvisor apply {} --approved {id}", quote_path(stage));
+    if args.require_changes {
+        command.push_str(" --require-changes");
+    }
     if args.rootfs {
         command.push_str(" --rootfs");
     }

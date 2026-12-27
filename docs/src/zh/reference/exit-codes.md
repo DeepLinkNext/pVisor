@@ -17,6 +17,7 @@
 | 其他参数解析错误 | 通常返回 2。Unix 上的 `run` 和 `container run` 返回 125 |
 | `status` / `apply` / `drop` / `kill --session` 成功 | 返回 0 |
 | apply 在预检或计划校验中返回 `blocked` | 返回 3；重试前检查阻断原因 |
+| `apply --require-changes` 没有匹配改动 | 返回 3，包括 `--dry-run`；不写回 |
 | 退出交互式 apply 选择器 | 返回 130 |
 | 上述命令发生运行或服务错误 | 返回 1；检查 stderr 和保留的恢复证据 |
 | `inspect --files` 中的命令结束 | 返回该检查命令的退出码 |

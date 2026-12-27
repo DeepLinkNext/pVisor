@@ -1,7 +1,7 @@
 # Security Policy
 
-PolicyVisor (pVisor) is an execution layer whose value depends on its
-boundaries. We treat reports about those boundaries as a priority.
+pVisor runs image containers in separate VMs. We prioritize reports about
+isolation boundaries, including file, network and resource access.
 
 ## Reporting a vulnerability
 

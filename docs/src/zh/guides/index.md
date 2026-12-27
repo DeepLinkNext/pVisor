@@ -1,88 +1,53 @@
-# Agent 任务：从实验到成果接收
+---
+description: 为编程 Agent、CI 构建和并行评测的云端执行节点选择容器工作流。
+---
 
-让 Agent 修复一个失败的测试时，可以先把源码、测试和实验笔记都留在暂存区。任务退出后，再决定哪些文件写回项目，并在原项目里重跑测试。
+# 容器、Agent 与云端执行节点
 
-<div class="pv-guide-steps" markdown="1">
+如果测试依赖刚启动的服务，用 `exec` 在同一个容器里跑测试。如果想同时试两种修复方案，就分别启动两个镜像容器，每个容器都有自己的虚拟机。刚装好 pVisor？先[运行 Alpine](../start/container-quickstart.md)，不需要模型账号。
 
-1. ### 准备一个可检查的任务 {#prepare}
+| 我想做什么 | 从这里开始 |
+| --- | --- |
+| 运行 OCI 镜像里的工具 | [容器命令演练](../start/first-run.md#docker-style)与 [Docker 命令支持范围](../reference/cli.md#container-commands) |
+| 只保留 Agent 有用的改动 | [Linux 暂存挂载](../start/first-run.md#docker-stage)与[审查和写回](review-apply.md) |
+| 使用宿主上已有的工具 | 开放宿主文件前先[比较 `@root` 和 `@host`](executors/index.md) |
+| 在新节点上反复使用同一个镜像 | [发布一次，按需加载](../reference/shared-image-cache.md#publish-a-local-image) |
+| 在同一台机器上并行运行多个 Agent | [内存页共享](../concepts/resource-optimization.md)与[独立工作区](parallel-agents.md) |
+| 接入评测器、训练器或在线服务 | [选择接入方式](infrastructure/integration.md#entry-points) |
 
-    先完成[安装与平台准备](../start/installation.md)，再用[第一次运行](../start/first-run.md)中的离线任务验证暂存和审查。演示不需要模型账号，可以直接比较宿主工作区与任务中的候选文件。
+## 让编程 Agent 修复一个测试 {#prepare}
 
-    以下步骤用 `pvisor spawn` 启动原生任务。如果工具已经装在容器镜像里，在 Linux 上也可以用 `pvisor run` [暂存项目挂载](../reference/cli.md#container-staged-binds)。容器退出后按挂载来源接收文件，不会把整个容器写回宿主。
+先选一个已经装好测试工具的镜像。确定 Agent 需要读取哪些输入、可以向哪里写入，以及是否需要访问模型 API。
 
-1. ### 选择执行边界 {#boundaries}
+### 选择挂载和网络权限 {#boundaries}
 
-    根据工具需要选择[执行器](executors/index.md)，分别配置[文件访问](policies/files.md)、[网络出口](policies/network.md)与[凭据](policies/credentials.md)。查看实际安装的控制，不能由“有暂存文件”推断网络或读取已经隔离。
+镜像容器默认不挂载项目。输入只读用 `:ro`，直接写入用 `:rw`。在 Linux 上，需要先审查再写回时用 `:stage`。暂存不会隐藏挂载目录里的凭据。离线测试用 `--network none`，远程调用则单独配置[网络访问](policies/network.md)和[凭据](policies/credentials.md)。
 
-    需要事后接受文件改动时，显式选择暂存：`--safe` 请求预设控制并暂存工作区，`--stage PATH` 指定暂存位置。普通 host 执行默认直写。各位置的写入与清理规则见[CLI 暂存与存储](../reference/cli.md#暂存与存储)。
+### 给工具一个可验证的目标 {#run-task}
 
-    使用自定义 stage 时，为每次任务选项目外的新目录。后续命令通过该路径或明确的任务 ID 定位结果；`last` 的查找范围见[容器与任务的查找和存储](../reference/sessions.md)。
+用 `git status --short` 记录已有改动。让 Agent 只修改相关代码和测试，运行原先失败的测试并报告退出码。运行整个 CLI Agent 和只委派一条工具命令的区别见 [Agent 接入](agents/index.md)。任务失败时，先[检查日志与状态](troubleshooting.md)，再决定是否重试。
 
-1. ### 运行一个有明确验收条件的任务 {#run-task}
+### 决定哪些改动进入项目 {#review}
 
-    在目标项目根目录打开终端，先记录已有改动：
+假设容器名是 `edit`，已经停止，且只有一个暂存挂载：
 
-    ```bash title="Shell"
-    git status --short
-    ```
+```bash
+pvisor review edit --files
+pvisor review edit --diff
+```
 
-    审查时要区分这些已有改动和 Agent 新写的文件。按 [Agent 接入](agents/index.md)确认工具安装位置、凭据和网络配置，再启动 Agent：
+先看 Agent 删了哪些文件，有没有替换整个目录。再检查源码改动是否依赖新的测试或配置文件。如果项目里的目标文件也被改过，先[处理冲突](review-apply.md)再重试。
 
-    ```bash title="Shell"
-    pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
-    ```
+### 验证结果再清理 {#handoff}
 
-    给 Agent 一个可检查的任务，例如“修复指定失败测试，运行对应测试，只修改相关源码和测试”。等待任务完成并退出 Agent 后，再执行 review。模型认证失败、工具退出非零或用户取消时，先查看 `pvisor status last` 与 `pvisor review last --diff`。记录不完整，不能据此判断没有改动；请按[故障排查](troubleshooting.md)处理。
+停止其他写入进程。用 `pvisor apply edit --interactive` 选择文件，按 `d` 预览。核对目标、选区及必要路径后才按 `y`，然后在目标项目重跑测试。只需要副本时，[导出到项目外](../reference/cli.md#export)，确认 `files/` 和 `manifest.json` 正确后再考虑丢弃。
 
-1. ### 执行完成后怎样决定 {#review}
+确认剩下的改动都不需要了，再用 `pvisor drop -i edit` 丢弃。处理完所有挂载后，用 `pvisor rm edit` 删除容器。还想沿用这些改动试另一种方案？[工作区分叉](fork-checkpoint.md)能保留文件改动，但不会保留运行中的进程。
 
-    任务结束后，先核对执行结果、退出码和实际控制，再检查净文件改动。命令成功不代表修改满足任务要求；非零退出也可能留下有用的候选。
+## 扩展到 CI 与云端执行节点 {#automation}
 
-    | 看到的结果 | 下一步 | 需要保留什么 |
-    | --- | --- | --- |
-    | 修改符合要求 | 选择路径合入；处理尚未接受的部分 | 运行证据与最终接受结果 |
-    | 部分修改有用 | 分批接受，或在清理前保存文件分支 | 未合入候选与冲突基线 |
-    | 执行失败或改动不合适 | 先定位失败，再决定丢弃候选或重新运行 | 失败诊断和必要的复现输入 |
-    | 宿主文件已被其他操作修改 | 检查冲突并明确解决 | 当前宿主文件与原 stage |
+给每个任务独立的名称和可写工作区。[CI 审批](ci.md)需要区分命令执行成功与允许写回。[云端执行节点](infrastructure/index.md)则要分别测量冷启动传输量、热缓存执行时间和[固定预算下完成的任务数](../benchmarks/density.md)。由你的调度系统选择节点和重试策略。
 
-    具体命令、只读检查和冲突恢复见[审查并应用改动](review-apply.md)。`drop` 处理未接受的文件候选；外部调用和已合入批次的范围见[暂存语义](../concepts/staging.md)。
+## 记录和回放 Agent 交互 {#trajectories}
 
-    想保留文件方案再试一种做法时，先检查[工作区分叉](fork-checkpoint.md)的前提。需要继续 CPU、RAM 和设备状态时，选择[执行检查点入口](infrastructure/integration.md#capabilities)。
-
-1. ### 验证并交接成果 {#handoff}
-
-    先检查文件差异，再从只读任务视图查看需要的文件：
-
-    ```bash title="Shell"
-    pvisor review last --diff
-    pvisor inspect --files last -- git diff --check
-    ```
-
-    上面的 Git 检查适用于 Git 项目，只检查格式问题，不能代替功能测试。`inspect --files` 视图只读；需要写缓存或产物的测试应在任务执行期间运行，并在接收后到目标环境再次验证。
-
-    检查哪些改动应进入项目、哪些只是实验残留，以及源码、测试和配置之间是否存在依赖。review 展示文件变化，分类由你判断，也不会认证文件是否安全。按项目中实际存在的路径接收，例如源码与测试都需要时：
-
-    ```bash title="Shell"
-    pvisor apply last --path src --path tests
-    git diff --stat
-    ```
-
-    随后在原项目运行自己的测试命令。部分接收可能遗漏依赖或配置；目标环境验证失败时，先检查尚未接收的变化，保留 stage 再决定。合入不是 Git 提交，已有工作区改动也需要一并审查。
-
-    确认剩余候选均不需要后才执行 `pvisor drop last`；如果已接受全部变化，暂存流程已结束，无需再 drop。drop 不撤销已接受的文件。需要重试时，为新任务准备独立 stage；想保留文件方案再分叉，按[分叉前提](fork-checkpoint.md)操作。工作区分叉不等于恢复 VM 执行状态。
-
-</div>
-
-## 轨迹记录与回放 {#trajectories}
-
-本地任务需要追踪模型交互时使用[轨迹捕获](capture.md)，需要重建受支持的 Agent 历史并继续执行时使用[回放](replay.md)。同一套指南也用于推理与评测中的[上下文保留](infrastructure/index.md#inference)；需要将执行结果交付训练流程时，再参考 [RL rollout](rl-rollouts.md)。
-
-## 扩展到并行任务与 CI {#automation}
-
-并行任务分别使用独立工作区、stage 和任务 ID。按[并行 Agent 流程](parallel-agents.md#batch)收集各任务结果，再协调合入同一个目标树；任务数增加后，接受条件仍由你或评审流程确定。
-
-[CI 工作流](ci.md)把运行结果、产物上传和接受改动分开处理。保留失败与超时的证据，使评审步骤能判断是否重跑、修复或丢弃。
-
-失败可按[排查一次 Run](troubleshooting.md)定位。
-
-当任务由推理服务、评测器或训练器发起，使用[Agent 执行基础设施](infrastructure/index.md)确定状态和资源由谁管理；两条流程共享相同的执行器与能力说明。
+用[捕获](capture.md)和[回放](replay.md)保留受支持的模型对话。恢复运行中的机器需要[执行状态](infrastructure/integration.md#capabilities)，只有对话记录不够。将结果交给训练循环见 [RL rollout](rl-rollouts.md)。

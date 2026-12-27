@@ -1,6 +1,8 @@
 # Run many agents on one host and review them in batches
 
-Give every parallel agent its own workspace and stage. Each result then has a separate baseline, log, and change set, making it easy to review without mixing outputs from different agents.
+Give each agent its own writable workspace. Separate [image containers](../start/first-run.md#docker-style) isolate kernels, but two `:rw` mounts of the same project still share writes. With Linux `:stage` binds, review each container's changes separately. For large batches, [measure page sharing and readback cost](../benchmarks/vm-memory/index.md) with your tools.
+
+The native task example below uses separate Git worktrees and stages so each attempt has its own baseline, logs and results.
 
 Prepare two workspaces from the Git repository root:
 

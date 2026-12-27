@@ -1,11 +1,11 @@
 # `pvisor` 命令参考
 
-用 `pvisor run` 启动容器，之后用容器名或 ID 查看结果、审查暂存改动。Unix 旧入口 [`spawn` 计划退役](#spawn-migration)。
+用 `pvisor run IMAGE` 在独立 VM 中运行 OCI 镜像。通过 `exec` 在该容器里继续执行命令，退出后用 `ps -a` 查找它。参见 [Docker 风格的命令子集](#container-commands)或[原生 `spawn` 迁移指南](#spawn-migration)。
 
 | 你想做什么 | 启动方式 | 文件改动写到哪里 |
 | --- | --- | --- |
-| 用 Linux 本机工具，先审查再写回 | [`pvisor run @host COMMAND`](#run-host-process) | 工作区改动自动暂存。无法启用必要控制时拒绝启动。 |
 | 在独立 Linux VM 中运行镜像 | `pvisor run IMAGE [COMMAND]` | 默认不挂载项目。Linux 上要审查挂载目录的改动，请用 [`:stage`](#container-staged-binds)；`:rw` 直接写入宿主目录。 |
+| 用宿主内核运行 Linux 本机工具，先审查再写回 | [`pvisor run @host COMMAND`](#run-host-process) | 工作区改动自动暂存。无法启用必要控制时拒绝启动。 |
 | 在 VM 中使用宿主工具（Linux x86_64/KVM） | [`pvisor run @root COMMAND`](#run-host-tools) | 暂存改动，默认只写回项目范围。VM 可以读取宿主上可读的文件，包括凭据。 |
 | 自定义任务 | `pvisor spawn [OPTIONS] -- COMMAND` | 默认在 Host 上直接写入工作区。Linux Host 可用 [`--safe` 或 `--stage PATH`](#暂存与存储) 启用暂存。 |
 
@@ -636,7 +636,11 @@ Source 标识固定的任务、stage、Execution 和 generation；scope 标识�
 | `1` | 执行或服务错误。 |
 | `130` | 交互取消。 |
 
-执行时没有匹配改动会打印 `No matching staged changes` 并成功退出，不扩大选择。
+CI 可用 `--require-changes`：预览或执行时空选集返回 `blocked`（退出 3），不写回也不签发批准 ID。
+配合 `--path`、`--include` 或 `--all` 使用，不用于交互选择器。它只要求整个选集至少有一项改动，
+不保证每个路径都匹配，也不校验产物内容。
+
+默认执行时没有匹配改动会打印 `No matching staged changes` 并成功退出，不扩大选择。
 `--path` 预览未匹配时返回 `no_changes`（退出 0），其他空预览仍返回 `ready`。两者都不签发批准 ID。
 文本差异被跳过或截断时 `diff_summary.complete` 为 false，即使计划可以批准也要另行审查。
 若 `review_context.file_view` 为 `target_unavailable`，表示无法验证原比较目录，不提供当前文件清单和审查 ID；
@@ -1215,13 +1219,15 @@ pvisor doctor --json
 验证暂存行为。
 
 退出 0 表示报告生成成功，**不表示所有检查通过**。schema 1 的 `operation` 为 `doctor`。
-查看 `checks.owner_executable`、`checks.fuse`、`checks.filesystem_namespaces` 和
+查看 `checks.owner_executable`、`checks.sandbox_scratch`、`checks.fuse`、`checks.filesystem_namespaces` 和
 `checks.network_namespaces`。每项给出 `status`（`available`、`unavailable`、`unknown`
 或 `unsupported`）和 `reason`。`unknown` 不是通过；`unsupported` 也可能仅表示该平台未实现
 此项探测。FUSE 检查只打开设备，不挂载。`vm` 包含 [VM 报告](#vm-check)；
 `next_steps` 分别给出 `host`、`root`、`image` 和 `staged_bind` 的下一步建议。
-`cli_version` 表示当前构建的版本。只有四项 Host 检查都是 `available` 时，
+`cli_version` 表示当前构建的版本。只有五项 Host 检查都是 `available` 时，
 `host_checks_passed` 才为 true，不受 VM 可用性的影响。
+`sandbox_scratch` 检查能否在暂存的状态目录外创建私有启动文件。如果失败，
+请将 `TMPDIR` 指向 `HOME` 和 XDG 状态目录之外的可写目录。
 
 ### VM 可用性预检 {#vm-check}
 

@@ -1,6 +1,6 @@
-# PolicyVisor（pVisor）：让自主 Agent 的执行可以规模化
+# pVisor：验证 Agent 工具的访问与写入边界
 
-**问题：pVisor 的事务工作区、changeset、显式网络代理和 Gateway 能否用 `run.sh` 定量复现？可复现结论：四个场景分别断言 lower/upper、review/apply/drop、cooperative proxy 边界，以及 Gateway 捕获计数。**
+用 `pvisor run IMAGE` 启动的镜像容器在独立 VM 内执行。先试[镜像容器与暂存挂载](../../docs/src/zh/start/first-run.md)，或从[云端执行节点指南](../../docs/src/zh/guides/infrastructure/index.md)了解并行工作负载。下面四个实验只验证各自的机制，不代表 VM 隔离或容量测试。
 
 这组示例依次展示 pVisor 的事务工作区、changeset、显式网络代理和 Gateway。每个
 `run.sh` 只保留场景准备、pVisor 命令和产物展示；`mise run examples` 中的场景配方

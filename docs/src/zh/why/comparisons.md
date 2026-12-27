@@ -2,10 +2,12 @@
 
 <span id="pvisor"></span>
 
-pVisor 适合需要本地受控执行、可审查改动，或希望用现有 SDK 管理本机 VM 沙箱的场景。先按需要的接口选择：
+如果工具已打包为 OCI 镜像，而且每个任务都需要独立内核，可以评估 pVisor。先看现有工具如何调用 Docker，以及运行时间主要花在哪里：
 
-- **工作区改动要审查后合入**：用原生任务的暂存、冲突检查和按路径 apply。
-- **脚本已有 Docker 命令**：核对实验性 CLI 子集和逐容器 VM 的差异。
+- **Docker 脚本**：核对 [CLI 支持范围](../reference/cli.md#container-commands)。依赖 Docker socket 的流程不能只替换可执行文件。
+- **新节点上的短任务**：比较[冷、热启动](../benchmarks/lazy-image-startup.md)。按需加载需要已发布的 Image Pack；已有缓存时，Docker 可能更快。
+- **并行任务**：用代表性数据测量[内存页共享](../benchmarks/vm-memory/index.md)，对比固定资源预算下的吞吐量。
+- **编程 Agent**：用 [Linux 暂存挂载](../start/first-run.md#docker-stage)审查项目改动，再决定是否接受。
 - **应用已有 OpenSandbox/E2B SDK**：核对 daemon 已测试的核心协议、Linux/KVM 前提与不支持的 API。
 - **需要托管云服务或敌对多租户保证**：服务运营、安全审计与隔离要求需要单独评估；当前本地接口不提供这些保证。
 

@@ -103,13 +103,28 @@ fn host_checks(_: bool) -> [Check; 3] {
 
 pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     let owner = owner();
+    #[cfg(target_os = "linux")]
+    let scratch = match pvisor::check_host_scratch() {
+        Ok(()) => check(
+            "available",
+            "Private launcher scratch outside projected state",
+        ),
+        Err(error) => check(
+            "unavailable",
+            format!("{error}; check TMPDIR permissions and location"),
+        ),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let scratch = check("unsupported", "Linux Host staging only");
     let [fuse, filesystem, network] = host_checks(owner.status == "available");
     let vm = vm_check::report();
-    let host_checks_passed = [&owner, &fuse, &filesystem, &network]
+    let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
         .iter()
         .all(|c| c.status == "available");
     let host = if !cfg!(target_os = "linux") {
         "run @host requires Linux; use a Linux host for staged local edits."
+    } else if scratch.status != "available" {
+        "Set TMPDIR to a writable directory outside HOME and XDG state directories, then rerun pvisor doctor."
     } else if host_checks_passed {
         "Host checks passed. Try the @host demo from an empty project; VM firmware is not required. Start in the common parent of all files you want staged."
     } else {
@@ -139,6 +154,7 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     };
     let checks = [
         ("owner_executable", owner),
+        ("sandbox_scratch", scratch),
         ("fuse", fuse),
         ("filesystem_namespaces", filesystem),
         ("network_namespaces", network),

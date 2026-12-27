@@ -1,5 +1,9 @@
 # Run agents in CI
 
+For a disposable test job, [run an OCI image in a dedicated VM](../start/first-run.md#docker-run). If the job proposes code changes, use a [staged bind on Linux](../start/first-run.md#docker-stage) and keep the container for review. A successful test run is not permission to merge.
+
+The receipt and approval examples below use `@host` on a Linux runner with local tools. They share the host kernel and do not require a VM.
+
 ## Rehearse the approval handoff offline {#approval}
 
 From a source checkout with a built CLI, Python 3.10+ and `diff`, run:
@@ -40,8 +44,9 @@ workspace. Stop other writers. Set the same absolute `STAGE` and `EVIDENCE_DIR`
 paths in both Bash steps. Use the retained stage and a fresh, private, empty
 directory created by the trusted runner outside the workspace and stage, not
 writable by the agent. This `jq` example accepts only a complete text diff
-for `result.txt` with no extra dependencies. An empty preview can exit 0 with
-`no_changes`. Check the selection, not just the exit code:
+for `result.txt` with no extra dependencies. Use a build with `--require-changes`
+in `pvisor apply --help`: no match now stops this step with exit 3 instead of
+the default successful empty preview. Still verify the exact selection and diff:
 
 ```bash
 set -euC
@@ -49,7 +54,7 @@ umask 077
 dir=${EVIDENCE_DIR:?}
 pvisor review "${STAGE:?}" --json > "$dir/review.json" 2> "$dir/review.stderr"
 id=$(jq -er '.review_context.review_id | strings | select(length > 0)' "$dir/review.json")
-pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff \
+pvisor apply "$STAGE" --reviewed "$id" --path result.txt --require-changes --dry-run --json --json-diff \
   > "$dir/preview.json" 2> "$dir/preview.stderr"
 jq '{status,source,scope,selected,required,remaining,diff_summary,diff}' "$dir/preview.json"
 jq -e '.status == "ready" and .blockers == [] and .diff_summary.complete == true and

@@ -1,6 +1,6 @@
-# PolicyVisor Examples
+# pVisor Examples
 
-**按产品问题组织的可复现 CLI 示例。**
+第一次使用？先[用 OCI 镜像启动独立 VM](../docs/src/zh/start/container-quickstart.md)，再试[在 VM 中执行 Agent 工具](../docs/src/zh/start/infrastructure.md)。以下示例分别验证文件、网络和模型调用行为，不要求先运行完整的 Agent。
 
 每个 `run.sh` 管理自己的 `.work/`、运行产品命令、直接打印生成的文件与报告。
 运行后可继续检查 `.work/`。这里不拥有产品实现；pVisor 的行为以文档站和对应 crate 为准。

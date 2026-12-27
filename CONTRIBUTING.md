@@ -1,4 +1,4 @@
-# Contributing to PolicyVisor
+# Contributing to pVisor
 
 Thanks for helping. This page is the short version; the full guide is
 [community/contributing](https://deeplinknext.github.io/pVisor/community/contributing/).

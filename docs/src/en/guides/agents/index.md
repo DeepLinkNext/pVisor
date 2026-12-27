@@ -1,10 +1,12 @@
 ---
-description: Run Claude Code, Codex CLI, or any script as a pVisor task with workspace staging, network policy, and a recorded Run Bundle.
+description: Choose a VM for agent tools, delegate individual commands or run a local CLI agent with explicit credentials and network access.
 ---
 
 # Connect your agent
 
-Choose which process pVisor should run:
+An agent can stay in your IDE while its tests run in a separate VM. Decide which process needs isolation before passing credentials to it:
+
+- **Tools in an OCI image:** [run the test command inside a container](../../start/first-run.md#docker-style). Mount only its inputs. On Linux, [use `:stage`](../../start/first-run.md#docker-stage) when a tool should edit files without writing directly to the project. For parallel jobs, [give each attempt its own workspace](../parallel-agents.md).
 
 - **Local script, strictly offline:** use [Linux `run @host`](../../start/first-run.md#agent-style) or keep `--overlaynet-deny-all` in the [native script example](custom-scripts.md). `--safe` alone can grant network access even to a shell.
 - **Existing IDE or agent conversation:** delegate individual commands to pVisor, or use the [Pi, DSH and Codex task plugins](plugins.md). Only delegated tasks run under pVisor; the IDE and built-in tools keep their own permissions.

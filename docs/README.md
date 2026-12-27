@@ -1,9 +1,15 @@
-# PolicyVisor Documentation
+# pVisor documentation
 
-Use **PolicyVisor** for the product name, **pVisor** for its short name, and
-`pvisor` for the CLI. Lead the homepage and README with **PolicyVisor** and
-**A container runtime optimized for agent workloads** (Chinese: **面向 Agent 工作负载优化的容器运行时**).
-Lead with three short points, each pairing a mechanism with its benefit: a guest kernel per container for isolation, shared pages to avoid duplicate RAM across VMs, and lazy images so tools can start before a full download. Use CLI examples for container management and agent file review.
+Use **pVisor** in product copy and `pvisor` for the CLI. Keep PolicyVisor as
+an alternate name in metadata. The homepage and README share this introduction:
+**A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation.**
+Chinese: **面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。**
+
+Start with a familiar OCI command and a verifiable result in a dedicated VM.
+Explain how published Image Packs reduce cold transfers and how opt-in page
+sharing can reduce duplicate memory. Distinguish cold and warm runs, report
+costs alongside benefits, and link to measured configurations. Introduce
+Linux `:stage` as an optional bind mode for agent edits, not a prerequisite.
 Compatibility is at the command line, not the Docker Engine API or full Compose specification.
 Use sandbox / 沙箱 for execution isolation and stage / 暂存区 for candidate file changes.
 Lead user workflows with containers and staged changes. Use a container name or
@@ -208,8 +214,8 @@ gradient, grid, brand contrast and homepage layout. Use native Markdown fences,
 The homepage includes `home-mechanisms.html` for six illustrated mechanisms and
 four supporting capabilities, and `home-demo.html` for the staged task walkthrough.
 Both templates carry paired locale text. `home-showcase.css` and `home-demo.js`
-load only on the homepage. Lead the mechanism cards with environment reuse,
-staging, and conflict checks; state reuse and resource management follow.
+load only on the homepage. Lead with the VM boundary, image delivery and
+memory sharing, then show how agents can stage, review and reuse work.
 The walkthrough is a deterministic browser simulation, not an executor connection.
 `home-scenario.js` owns the order-service story and the file state model: first
 observations, private proposals, stop/fork, conflict checks, selected apply, and
@@ -288,8 +294,8 @@ tab, keep the sidebar to two levels: topic group → article.
 The canonical Chinese documentation uses these sections:
 
 - `why/`: product scope, the two workflows, independent supervision and scale axes, and fit checks with comparisons.
-- `start/`: installation and the first reproducible Session, ending with where to go next.
-- `guides/`: the local workflow overview and task guides; `infrastructure/` owns the platform overview and integration matrix, with shared policies and executors linked from both routes.
+- `start/`: installation, the first image container and optional staged edits.
+- `guides/`: container, agent and cloud workflows; `infrastructure/` owns the platform overview and integration matrix, with shared policies and executors linked from both routes.
 - `concepts/`: the user mental model — containers, staging, evidence and policy layering.
 - `benchmarks/`: reproducible measurements and dated comparisons.
 - `security/`: what is protected, what is not, and how to report issues.
@@ -330,8 +336,9 @@ Readers and entry points:
 Keep one canonical article per subject and link to it instead of repeating its
 contract. Start task guides with prerequisites and executable examples. Separate
 implemented behavior from design goals; describe a guarantee only with its
-executor and scope. Review/apply examples must enable staging with `--safe`
-or `--stage`. If a path is specified, put it outside the project.
+executor and scope. Review/apply examples must use a staged source: an image
+`:stage` bind, `@host`, `@root`, or native `spawn --safe` / `--stage`.
+Keep explicit stage storage outside the project.
 
 The integration matrix distinguishes native CLI Sessions, embedded Rust Runtime,
 daemon Sandbox API and containerd shim identities and exposed capabilities.

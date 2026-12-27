@@ -1,18 +1,20 @@
 ---
-description: Install pVisor on Apple Silicon and run an Alpine container that prints hello.
+description: Install pVisor on Linux or Apple Silicon macOS and run an Alpine container in its own VM.
 ---
 
 # Run your first container {#container-quickstart}
 
-Install pVisor and run an Alpine container that prints `hello`. You don't need
-a Docker daemon, a model account, or an API key.
+Start Alpine with `run --rm`. The container prints `hello` from its own VM,
+then pVisor removes it on exit. You don't need a Docker daemon, a model account or an API key.
 
 ## Before you start {#prerequisites}
 
-- **Apple Silicon Mac:** `uname -sm` prints `Darwin arm64`, and
-  `sysctl -n kern.hv_support` prints `1`. For Linux x86_64, use the
-  [container walkthrough](first-run.md#docker-style) instead.
-- **Download tools:** `command -v curl tar shasum` lists all three. See
+- **Linux x86_64:** `uname -sm` prints `Linux x86_64`. Check access with
+  `test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'`.
+  On a cloud VM, [check nested virtualization](installation.md#docker-prerequisites) if this prints nothing.
+- **Apple Silicon Mac:** `uname -sm` prints `Darwin arm64` and
+  `sysctl -n kern.hv_support` prints `1`.
+- **Download tools:** `curl`, `tar` and either `sha256sum` or `shasum`. See
   [other installation methods](installation.md#installation-options) if one is missing.
 - **Network access:** The installer downloads from GitHub, and the first run
   pulls `alpine:3.20` from Docker Hub. Allow room for the image cache.
@@ -38,8 +40,8 @@ No installation message? Check access to GitHub or see the
 "$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
 ```
 
-Look for `vm.can_create_vm` set to `true` and `vm.firmware` set to `embedded`. The check creates
-an empty VM; it doesn't boot the container yet.
+Look for `vm.can_create_vm` set to `true` and `vm.firmware` set to `embedded`
+or `bundled_unloaded`. The check creates an empty VM without booting a guest.
 
 If either value differs, check the [VM prerequisites](installation.md#docker-prerequisites).
 
@@ -64,6 +66,8 @@ but the VM fails to start, see [VM troubleshooting](../guides/executors/vm.md).
 
 ## Next steps {#next-steps}
 
-- [Keep a container running and run more commands](first-run.md#docker-exec).
-- [Add `pvisor` to `PATH`](installation.md#shell-installer).
-- [Ask for help](https://github.com/DeepLinkNext/pVisor/discussions).
+Add the [installed CLI to `PATH`](installation.md#shell-installer) before using the shorter commands below.
+
+- [Keep the VM running between commands](first-run.md#docker-exec).
+- [Review agent edits with a staged mount on Linux](first-run.md#docker-stage).
+- [Choose an image and memory strategy for parallel workers](../concepts/resource-optimization.md).

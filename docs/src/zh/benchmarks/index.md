@@ -6,9 +6,9 @@ description: pVisor 与 Docker、Firecracker、QEMU、Podman 的启动、审查�
 
 ## Motivation {#motivation}
 
-大工作区中的稀疏改动适合评估 stage，小工作区或只关心工具运行时可保留原生流程。先按隔离需求确定可用的执行器，再比较完成同样结果的总成本；需要独立 guest 内核时，为 VM 的启动和工具执行分别留出预算。容量取决于任务成功率与同口径的资源占用，不能只看空闲环境数。
+在新云节点上运行短任务，如果工具只读取部分镜像，适合评估按需加载。已有缓存时，分开比较 VM 启动和工具执行时间。并行运行 Agent 时，同时测量内存占用和完成的任务数。如果任务还要修改项目，把审查和写回也计入总成本。
 
-10,000 个文件中修改 20 个、保留 10 个，stage 为 141 ms，Git worktree 为 248 ms，btrfs reflink 为 343 ms；小工作区上原生流程更快。启动、工具执行、合入和资源占用回答不同问题，不能相互替代。
+从空缓存到 Python 镜像中的 Shell 首次输出，pVisor Linux 按需加载预发布的 Image Pack 用时 253 ms，Docker 完整拉取用时 1,437 ms。另一组本地 Alpine 试测中，pVisor Linux 和 Docker 的首次输出中位数分别为 124 ms 和 94 ms。
 
 <!-- measurement-status:start -->
 
@@ -43,6 +43,8 @@ Image Pack 实验的对照使用独立的 rootless Docker 和 overlay2。Firecra
 | [网络](network.md) | 八线程小请求：原生 0.69 ms；host proxy 10.09 ms；VM 2.10 ms |
 | [活跃容量](density.md) | 2 GiB：stage/Podman 32 路、VM 16 路通过全部五轮 |
 | [惰性加载](lazy-image-startup.md) | Python 镜像跑 Shell，首次启动中位数：Docker 完整拉取 1437 ms，pVisor Linux 按需加载 253 ms，RNGK 按需加载 171 ms |
+
+重复运行相似负载时，先比较[页共享与读回耗时](vm-memory/index.md)，再估算活跃任务容量。大项目里只改少量文件时，另行比较[暂存与 Git 工作树](supervision-cost.md)。
 
 网络为 510 个有效批次；容量扫描保留全部 320 个批次，包括 57 个失败。两个实验分别统计，不能合并成一种容量或速度排名。daemon 吞吐、密度与历史成本均未测。
 
