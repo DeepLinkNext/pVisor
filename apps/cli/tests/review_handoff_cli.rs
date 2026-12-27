@@ -59,7 +59,13 @@ impl Fixture {
 
     fn query(&self, command: &str, args: &[&str]) -> String {
         self.save();
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        let output = self.invoke(command, args);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn invoke(&self, command: &str, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .arg(command)
             .arg(self.record.stage_dir())
             .args(args)
@@ -67,13 +73,28 @@ impl Fixture {
             .env("HOME", self.root.path())
             .current_dir(self.root.path())
             .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+            .unwrap()
     }
 
     fn json(&self) -> Value {
         serde_json::from_str(&self.review(&["--json"])).unwrap()
+    }
+
+    fn workspace() -> (Self, std::path::PathBuf) {
+        let mut fixture = Self::new(None, Path::new("/unused"));
+        let workspace = fixture.root.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fixture.record.workspace = Some(workspace.clone());
+        fixture.bundle["filesystem"]["target"] = json!(workspace);
+        fixture.enable_overlay();
+        (fixture, workspace)
+    }
+
+    // Unlike query(), do not republish the original record between decisions.
+    fn result(&self, command: &str, flags: &[&str]) -> Value {
+        let output = self.invoke(command, &[&["--json"][..], flags].concat());
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     fn changes(&mut self, paths: &[&str]) {
@@ -337,6 +358,66 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
 }
 
 #[test]
+fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
+    let mut fixture = Fixture::new(None, Path::new("/unused"));
+    let workspace = fixture.root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fixture.record.workspace = Some(workspace.clone());
+    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    fs::write(upper.join("chosen"), "chosen line\n".repeat(30_000)).unwrap();
+    fs::write(upper.join("another"), "UNSELECTED\n").unwrap();
+    fixture.enable_overlay();
+    let review = fixture.json();
+    let args = ["--path=chosen", "--dry-run", "--json"];
+    let plain: Value = serde_json::from_str(&fixture.query("apply", &args)).unwrap();
+    assert!(plain.get("diff").is_none());
+    assert_eq!(plain["status"], "ready");
+    assert_eq!(plain["plan"], review["review_context"]["review_id"]);
+    let plan = plain["plan"].as_str().unwrap();
+    let mut combined: Value = serde_json::from_str(&fixture.query(
+        "apply",
+        &["--path=chosen", "--dry-run", "--json", "--json-diff"],
+    ))
+    .unwrap();
+    let diff = combined.as_object_mut().unwrap().remove("diff").unwrap();
+    assert_eq!(combined, plain);
+    assert_eq!(plain["selected"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["selected"][0]["path"], "chosen");
+    assert_eq!(plain["remaining"]["in_scope"], 1);
+    let text = diff.as_str().unwrap();
+    assert!(text.contains("+chosen line"));
+    assert!(text.ends_with("diff truncated at 262144 bytes\n"));
+    assert!(text.len() <= 512 * 1024);
+    assert!(!text.contains("UNSELECTED"));
+
+    let help = fixture.invoke("apply", &["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--json-diff"));
+    for flags in [
+        vec!["--path=chosen", "--json", "--json-diff"],
+        vec!["--path=chosen", "--dry-run", "--json-diff"],
+        vec!["--path=chosen", "--dry-run", "--json", "--diff"],
+    ] {
+        assert_eq!(fixture.invoke("apply", &flags).status.code(), Some(2));
+    }
+    fs::write(upper.join("another"), "CHANGED\n").unwrap();
+    for preview in [true, false] {
+        let mut flags = vec!["--path=chosen", "--json", "--reviewed", plan];
+        if preview {
+            flags.extend(["--dry-run", "--json-diff"]);
+        }
+        let stale = fixture.invoke("apply", &flags);
+        assert_eq!(stale.status.code(), Some(3), "{stale:?}");
+        let blocked: Value = serde_json::from_slice(&stale.stdout).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert!(blocked.get("diff").is_none());
+    }
+    assert!(!workspace.join("chosen").exists());
+    assert!(!stage.join("apply-ledger.json").exists());
+}
+
+#[test]
 fn ordinary_workspace_keeps_all_changes_and_project_diff() {
     let mut fixture = Fixture::new(None, Path::new("/unused"));
     let workspace = fixture.root.path().join("workspace");
@@ -375,60 +456,36 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
 
 #[test]
 fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
-    let mut fixture = Fixture::new(None, Path::new("/unused"));
-    let workspace = fixture.root.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
-    fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
-    fixture.enable_overlay();
+    let (fixture, workspace) = Fixture::workspace();
     let stage = fixture.record.stage_dir();
     let upper = stage.join("upper");
     for name in ["keep", "discard"] {
         fs::write(upper.join(name), name).unwrap();
     }
     fixture.save();
-    let call = |command: &str, flags: &[&str], success: bool| {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .arg(command)
-            .arg(&stage)
-            .arg("--json")
-            .args(flags)
-            .env("HOME", fixture.root.path())
-            .current_dir(fixture.root.path())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), success, "{output:?}");
-        if !success {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("drop plan changed"));
-            return Value::Null;
-        }
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let review = call("review", &[], true);
+    let review = fixture.result("review", &[]);
     let id = review["review_context"]["review_id"].as_str().unwrap();
-    let preview = call(
-        "apply",
-        &["--reviewed", id, "--path", "keep", "--dry-run"],
-        true,
-    );
+    let preview = fixture.result("apply", &["--reviewed", id, "--path", "keep", "--dry-run"]);
     assert_eq!(preview["plan"], id);
     assert_eq!(preview["selected"][0]["path"], "keep");
     assert!(!workspace.join("keep").exists());
-    let applied = call("apply", &["--reviewed", id, "--path", "keep"], true);
+    let applied = fixture.result("apply", &["--reviewed", id, "--path", "keep"]);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["remaining"]["in_scope"], 1);
     assert_eq!(applied["execution"]["ledger_confirmed"], true);
-    call("drop", &["--reviewed", id], false);
-    let next = call("review", &[], true);
+    let stale = fixture.invoke("drop", &["--reviewed", id]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    let next = fixture.result("review", &[]);
     assert_eq!(next["filesystem"]["changes"][0]["path"], "discard");
     let remaining = next["review_context"]["review_id"].as_str().unwrap();
     assert_ne!(id, remaining);
     for status in ["dropped", "already_dropped"] {
-        let receipt = call("drop", &["--reviewed", remaining], true);
+        let receipt = fixture.result("drop", &["--reviewed", remaining]);
         assert_eq!(receipt["status"], status);
         assert_eq!(receipt["session_id"], next["review_context"]["session_id"]);
     }
-    let terminal = call("review", &[], true);
+    let terminal = fixture.result("review", &[]);
     assert_eq!(terminal["filesystem"]["state"], "discarded");
     assert!(terminal["review_context"]["review_id"].is_null());
     assert_eq!(fs::read(workspace.join("keep")).unwrap(), b"keep");
@@ -437,28 +494,14 @@ fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
 
 #[test]
 fn fresh_review_can_discard_the_remainder_and_retry_without_reapplying() {
-    let mut fixture = Fixture::new(None, Path::new("/unused"));
-    let workspace = fixture.root.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
+    let (fixture, workspace) = Fixture::workspace();
     fs::write(workspace.join("accepted"), "preserve").unwrap();
-    fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
-    fixture.enable_overlay();
     let stage = fixture.record.stage_dir();
     fs::write(stage.join("upper/unused"), "discard").unwrap();
     let reviewed = fixture.json();
     let id = reviewed["review_context"]["review_id"].as_str().unwrap();
     for expected in ["dropped", "already_dropped"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .arg("drop")
-            .arg(&stage)
-            .args(["--reviewed", id, "--json"])
-            .env("HOME", fixture.root.path())
-            .current_dir(fixture.root.path())
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let receipt = fixture.result("drop", &["--reviewed", id]);
         assert_eq!(
             receipt,
             json!({"operation":"drop","schema_version":1,"session_id":"review-fixture","status":expected})
@@ -471,12 +514,7 @@ fn fresh_review_can_discard_the_remainder_and_retry_without_reapplying() {
 
 #[test]
 fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
-    let mut fixture = Fixture::new(None, Path::new("/unused"));
-    let workspace = fixture.root.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
-    fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
-    fixture.enable_overlay();
+    let (fixture, _) = Fixture::workspace();
     let stage = fixture.record.stage_dir();
     let upper = stage.join("upper");
     fs::write(upper.join("a"), "first").unwrap();
@@ -490,14 +528,7 @@ fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
     );
 
     fs::write(upper.join("b"), "later").unwrap();
-    let refused = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .arg("drop")
-        .arg(&stage)
-        .args(["--reviewed", id, "--json"])
-        .env("HOME", fixture.root.path())
-        .current_dir(fixture.root.path())
-        .output()
-        .unwrap();
+    let refused = fixture.invoke("drop", &["--reviewed", id, "--json"]);
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
     assert!(
@@ -507,7 +538,10 @@ fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
     assert_eq!(fs::read(upper.join("a")).unwrap(), b"first");
     assert_eq!(fs::read(upper.join("b")).unwrap(), b"later");
     assert!(!stage.join("apply-ledger.json").exists());
-    assert_ne!(fixture.json()["review_context"]["review_id"], id);
+    assert_ne!(
+        fixture.result("review", &[])["review_context"]["review_id"],
+        id
+    );
 }
 
 #[test]

@@ -68,6 +68,10 @@ pub(crate) struct ApplyArgs {
     )]
     #[serde(default)]
     pub diff: bool,
+    /// Include bounded selected-file diff text in the same locked JSON preview.
+    #[arg(long, requires_all = ["dry_run", "json"], help_heading = "Preview")]
+    #[serde(default)]
+    pub json_diff: bool,
     /// Emit one JSON object; requires --all, --path or --include.
     #[arg(long, conflicts_with = "interactive", help_heading = "Output")]
     #[serde(default)]
@@ -124,7 +128,7 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         if picker {
             interactive(&mut args)
         } else {
-            let response = if args.diff {
+            let response = if args.diff || args.json_diff {
                 preview_diff(&args, None)?
             } else {
                 let response = request(&args, args.dry_run, None)?;
@@ -193,6 +197,9 @@ fn apply_request(
     }
 }
 
+const DIFF_DISPLAY_LIMIT: usize = 512 * 1024;
+const DIFF_DISPLAY_NOTICE: &str = "diff and notices truncated at the display limit\n";
+
 fn preview_diff(
     args: &ApplyArgs,
     expected_plan: Option<String>,
@@ -203,9 +210,28 @@ fn preview_diff(
         apply_request(args, true, expected_plan),
         |record, preview| collect_diff(record, preview, &mut text),
     )?;
-    render(&response, false)?;
-    if exit_code(&response) == 0 {
-        print!("{text}");
+    if args.json_diff && response.status == "ready" {
+        #[derive(serde::Serialize)]
+        struct Preview<'a> {
+            #[serde(flatten)]
+            response: &'a ApplyCommandResponse,
+            diff: String,
+        }
+        if text.len() > DIFF_DISPLAY_LIMIT {
+            let limit = DIFF_DISPLAY_LIMIT - DIFF_DISPLAY_NOTICE.len();
+            text.truncate(crate::terminal::diff::bounded_text_prefix(text.as_bytes(), limit).len());
+            text.push_str(DIFF_DISPLAY_NOTICE);
+        }
+        let preview = Preview {
+            response: &response,
+            diff: text,
+        };
+        println!("{}", serde_json::to_string(&preview)?);
+    } else {
+        render(&response, args.json_diff)?;
+        if !args.json_diff && exit_code(&response) == 0 {
+            print!("{text}");
+        }
     }
     Ok(response)
 }
@@ -314,7 +340,7 @@ fn outcome(response: &ApplyCommandResponse) -> String {
         "--json"
     };
     format!(
-        "{result}\nRemaining staged: {counts}.\nReview before another selection: pvisor review {stage} {view}\nUse a fresh review ID for the next project apply. Drop discards all remaining changes in this stage, including changes outside project scope."
+        "{result}\nRemaining staged: {counts}.\nReview before another selection: pvisor review {stage} {view}\nUse a fresh review ID for the next project apply or drop --reviewed. Drop discards all remaining changes in this stage, including changes outside project scope."
     )
 }
 
@@ -612,8 +638,8 @@ fn collect_diff(
     };
     let mut remaining = 256 * 1024;
     for change in &response.selected {
-        if text.len() >= 512 * 1024 {
-            text.push_str("diff and notices truncated at the display limit\n");
+        if text.len() >= DIFF_DISPLAY_LIMIT {
+            text.push_str(DIFF_DISPLAY_NOTICE);
             break;
         }
         if remaining == 0 {

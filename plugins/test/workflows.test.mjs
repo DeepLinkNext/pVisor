@@ -26,7 +26,8 @@ import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "no
 const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
 if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
- (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":""));process.exit(0);}
+ (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+
+ (config.json_diff?"--json-diff ":""));process.exit(0);}
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
 appendFileSync(log,JSON.stringify({args,env:{HOME:process.env.HOME,CARGO_HOME:process.env.CARGO_HOME}})+"\\n");
 if(args[0]==="--version"){console.log("pvisor fixture");process.exit(0);}
@@ -95,10 +96,13 @@ if(args[0]==="status"&&args.includes("--review")){
   const countFile=stage+"/preview-count";
   const count=existsSync(countFile)?Number(readFileSync(countFile,"utf8"))+1:1;
   writeFileSync(countFile,String(count));
+  if(config.invalid_json){console.log("{");process.exit(0);}
+  if(config.preview_failure)process.exitCode=1;
   console.log(JSON.stringify({schema_version:1,operation:"apply",mode:"preview",status:"ready",
    source:{stage},scope:{kind:"project",target:process.cwd()},
    selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
+   diff:args.includes("--json-diff")&&!config.omit_diff?"+inline "+candidate:undefined,...config.preview,
    plan:config.missing_plan?undefined:config.plan_change&&count%2===0?"plan-changed":plan}));
  }else{
   if(config.detail_failure){console.error("diff failed");process.exit(1);}
@@ -402,9 +406,10 @@ async function hostApply(kind, f, input, approve) {
 }
 
 for (const kind of ["pi", "dsh"]) {
-  for (const changed of [false, true]) {
-    test(`${kind} binds selection and plan through approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
+  for (const jsonDiff of [false, true]) for (const changed of [false, true]) {
+    test(`${kind} binds selection and plan through ${jsonDiff ? "combined" : "legacy"} approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
       const f = await fixture(t);
+      await f.configure({ json_diff: jsonDiff });
       const { selector } = await f.backend.run({ argv: ["true"] });
       const input = { selector, paths: ["chosen.txt", "-a b"], summary: "Accept selected edits." };
       let prompts = 0;
@@ -427,12 +432,39 @@ for (const kind of ["pi", "dsh"]) {
       const calls = (await f.calls()).map(({ args }) => args).filter(([command]) => command === "apply");
       const paths = ["--path=chosen.txt", "--path=-a b"];
       const preview = ["apply", selector, "--json", "--dry-run", ...paths];
-      assert.deepEqual(calls, [
+      const previews = jsonDiff ? [["apply", selector, "--json", "--dry-run", "--json-diff", ...paths]] : [
         preview, ["apply", selector, "--dry-run", "--diff", "--reviewed", "plan-new", ...paths],
-        preview, ["apply", selector, "--json", "--reviewed", "plan-new", ...paths],
-      ]);
+        preview,
+      ];
+      assert.deepEqual(calls, [...previews, ["apply", selector, "--json", "--reviewed", "plan-new", ...paths]]);
     });
   }
+
+  test(`${kind} rejects malformed combined evidence without fallback or approval`, async (t) => {
+    const f = await fixture(t);
+    const { selector } = await f.backend.run({ argv: ["true"] });
+    const request = { selector, paths: ["chosen.txt"] };
+    await f.configure({ json_diff: true });
+    const shown = await f.backend.operate("preview", request);
+    assert.equal(shown.diff, "+inline new");
+    assert.match(shown.summary, /\+inline new/);
+    const faults = [
+      { invalid_json: true }, { preview_failure: true }, { omit_diff: true },
+      { preview: { diff: null } }, { preview: { diff: {} } },
+      { preview: { diff: "界".repeat(175_000) } }, { missing_plan: true },
+      { preview: { candidates: null } }, { preview: { source: { stage: "/foreign" } } },
+    ];
+    let prompts = 0;
+    for (const fault of faults) {
+      await f.configure({ json_diff: true, ...fault });
+      await assert.rejects(hostApply(kind, f, { ...request, summary: "Accept chosen edit." }, () => prompts++),
+        /UNAVAILABLE/);
+    }
+    assert.equal(prompts, 0);
+    const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
+    assert.equal(calls.length, faults.length + 1);
+    assert.ok(calls.every(({ args }) => args.includes("--json-diff") && args.includes("--dry-run")));
+  });
 
   test(`${kind} refuses injected authority, missing identity and unsupported apply without prompting`, async (t) => {
     const f = await fixture(t);
@@ -445,7 +477,7 @@ for (const kind of ["pi", "dsh"]) {
     }
     await f.configure({ missing_plan: true });
     await assert.rejects(hostApply(kind, f, input, approve), /plan identity is missing/);
-    await f.configure({ legacy: true });
+    await f.configure({ legacy: true, json_diff: true });
     await assert.rejects(hostApply(kind, f, input, approve), /lacks --reviewed/);
     assert.equal((await f.backend.operate("status", { selector })).exit_code, 0);
     assert.equal(prompts, 0);

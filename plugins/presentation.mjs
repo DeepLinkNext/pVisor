@@ -31,8 +31,8 @@ export function validPlanIdentity(value) {
   return typeof value === "string" && value.length > 0 && !/[\s\0]/.test(value);
 }
 
-/** Present a native JSON plan and separately collected scoped text preview. */
-export function presentApplyPreview(result, input, diff = "") {
+/** Present a native JSON plan and its scoped text preview. */
+export function presentApplyPreview(result, input, { diff = "", jsonDiff = false } = {}) {
   const lines = [
     "Apply preview — this request wrote no project files.",
     `Project: ${quote(result.project)}`,
@@ -43,6 +43,12 @@ export function presentApplyPreview(result, input, diff = "") {
   let plan;
   try {
     plan = JSON.parse(result.stdout);
+    if (jsonDiff && ["ready", "preview"].includes(plan.status)) {
+      if (typeof plan.diff !== "string" || Buffer.byteLength(plan.diff) > 512 * 1024) {
+        throw new Error("Missing or invalid native apply diff");
+      }
+      diff = plan.diff;
+    }
     if (plan.schema_version !== 1 || plan.operation !== "apply" || plan.mode !== "preview" ||
         !["ready", "preview", "blocked", "error", "no_changes"].includes(plan.status) ||
         !validChanges(plan.selected) || !validChanges(plan.required) || !validChanges(plan.candidates) ||

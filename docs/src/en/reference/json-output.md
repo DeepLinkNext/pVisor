@@ -132,6 +132,15 @@ After partial acceptance, obtain a new ID from the remaining inventory. A succes
 existing discard decision, not a new approval. On failure check the nonzero exit
 and stderr; never retry without the ID.
 
+When `apply --help` lists `--json-diff`, use `apply SOURCE --path PATH --dry-run --json --json-diff`
+to collect the plan and selected diff under the same locks. A `ready` preview
+adds a `diff` string to the schema-1 result. Diff bodies share 256 KiB;
+the string including skip and truncation notices is limited to 512 KiB.
+An empty string does not prove the files are unchanged. Ordinary `--json`
+and blocked or failed previews omit `diff`. Locks end before approval.
+After approval, repeat the exact source and selection with `--reviewed` and
+the preview's `plan`. If revalidation fails, start a new review.
+
 All checkpoint success envelopes include `schema_version = 1`, `operation`, and `session_id`:
 
 | Operation | Additional fields |

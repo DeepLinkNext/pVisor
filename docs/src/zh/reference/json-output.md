@@ -128,6 +128,14 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 `already_dropped`）。后者表示已有丢弃决定，不是新的批准。失败时检查非零退出码和
 标准错误，不要去掉 ID 重试。
 
+如果 `apply --help` 列出 `--json-diff`，可用 `apply SOURCE --path PATH --dry-run --json --json-diff`
+在同一次持锁期间获取计划和选中路径的差异。状态为 `ready` 的预览会在版本 1 的响应中
+增加 `diff` 字符串。差异正文共用 256 KiB 配额；算上跳过和截断提示，
+整个字符串最多 512 KiB。空字符串不代表文件没有变化。普通 `--json` 响应、
+受阻或失败的预览均不含 `diff`。预览在审批前释放锁。
+批准后，使用完全相同的来源和路径选择，将预览的 `plan` 传给 `--reviewed`。
+如果复核失败，请重新审查。
+
 checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`session_id`：
 
 | Operation | 额外字段 |

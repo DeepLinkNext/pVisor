@@ -456,8 +456,11 @@ Conflicts appear as readable blockers, not a JSON dump; blocked/invalid previews
 never ask for approval. Native JSON stays in `stdout`, with `summary`, `diff`,
 `preview_state` and `approval_ready` available separately.
 In this checkout, apply previews and Pi/DSH acceptance require a runtime with
-`apply --reviewed`. Other tools do not require this flag. The adapter binds
-the text dry run to the JSON plan, then rechecks the plan before prompting.
+`apply --reviewed`. Other tools do not require this flag. When `apply --help`
+lists `--json-diff`, a single dry run returns the plan and bounded selected
+diff under the same locks. A failed or malformed response stops approval
+without retrying. Older runtimes with `--reviewed` use a JSON preview, a
+plan-checked text dry run and a second JSON plan check before prompting.
 After confirmation it submits that same plan, stage and path selection once.
 If the stage changes while you decide, review it again and start a new request.
 The plugin never refreshes the plan under an existing approval.
