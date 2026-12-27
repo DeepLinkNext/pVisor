@@ -40,10 +40,18 @@ not measure the complete process-entry or argument-parsing overhead.
 ## Container commands {#container-commands}
 
 `run`, `exec`, `ps`, `start`, `stop`, `restart`, `wait`, `cp`, `rm`, `logs`,
-`build`, `pull`, `push`, `images`, `rmi`, `network`, `volume` and `builder`
-use a Docker-style option subset with one VM per container and no central daemon.
+`build`, `pull`, `inspect`, `kill`, `images`, `rmi`, `network`, `volume` and `builder`
+use a Docker-style option subset with one VM per image container and no central daemon.
 Use `pvisor COMMAND --help` for supported options. Session options such
 as `--safe`, `--stage` and `--executor` belong to `spawn`, not container `run`.
+
+`inspect [--] NAME...` queries only container and image metadata. `--` ends
+options; it never starts a command. `kill` and `container kill` signal only
+containers. Missing Docker resources never select a task, even for `last`
+or an existing stage path. For native tasks use `status SESSION`,
+`inspect --files SESSION [-- COMMAND...]`, `exec --session SESSION COMMAND`
+or `kill --session SESSION`. These task modes are not available under `container`
+or `image`. `--checkpoint` on `inspect` requires `--files`.
 
 ```bash
 pvisor pull alpine:3.20
@@ -71,8 +79,38 @@ Without `--username`, static `auths` entries from `$DOCKER_CONFIG/config.json`
 or `~/.docker/config.json` are used when present. Credential helpers and the
 Docker Engine API are unsupported.
 
-Unix containers and task Sessions use schema 4 records with separate stores
-and command capabilities. Container review/apply/drop select staged binds.
+`run IMAGE`, `run @host` and `run @root` share `ps`, `inspect` and `wait`.
+Select by name, Session ID or unique ID prefix. Use `ps -a` after exit.
+Keep `PVISOR_RUN_HOME` and `PVISOR_DOCKER_HOME` stable: names must be unique
+across the selected stores. New foreground targets default to their ID.
+Legacy `stage` and staged safe Host launches through `spawn` also register by
+ID. Their `--name` remains a repeatable Agent label. Ordinary direct Host runs
+and historical Sessions are not promoted.
+
+`status`, `inspect --files`, `review`, `apply`, `drop` and project export use
+the same stage selector. For `@host` and `@root`, pass a container name or ID.
+Existing paths and `last` retain their workspace meaning; use a full ID to
+avoid a colliding local path. For image containers select a staged bind.
+
+* `kill -s SIGNAL` targets the main process on `@host` and the main guest
+  process group on `@root`. `stop` sends TERM by default and escalates to
+  KILL after ten seconds (`-t -1` disables escalation). Check
+  `pvisor inspect --format '{{.Pvisor.SignalSupported}}' NAME` for the live
+  channel. Without one, neither command falls back to cancellation. Use
+  `kill --session ID` for explicit cooperative cancellation.
+* `@root` keeps interactive stdin and the existing snapshot eligibility rules.
+  The signal channel does not enable `exec` or guest networking. If delivery
+  is uncertain, pVisor does not retry and disables further signals and execution
+  snapshots for that Execution to prevent replay. `@host` supports `exec` with
+  a live Linux PID-namespace broker.
+* Non-interactive `run @host COMMAND` and `run @root COMMAND` mirror stdout
+  and stderr and retain up to 1 MiB per stream by default for `logs` and
+  `logs -f`. Logs can contain secrets. Interactive streams are not recorded.
+* `rm` releases a stopped foreground container's name but retains the stage
+  directory, checkpoints and evidence accessible by Session ID. Resolve pending
+  changes first. `rm -f` can stop the workload but cannot bypass review.
+  `drop` discards changes without removing the container. Foreground targets
+  do not support `start` or `restart`.
 
 If container removal reports pending cleanup, run `pvisor rm --retired FULL_ID`
 with the full ID from the error. The command refuses active container records.
@@ -89,11 +127,11 @@ pvisor apply last --path hello.txt
 `pvisor run [OPTIONS] @host COMMAND [ARG...]` and `pvisor container run`
 use the Linux `spawn --safe --executor host` preset, not a VM. A command is
 required. All arguments after the target belong to the workload. This is a
-foreground Session, absent from container `ps`. Linux FUSE, user namespaces
+foreground container. Linux FUSE, user namespaces
 and the required sandbox controls must be available. Failure never retries
 with direct workspace writes.
 
-`--name` sets the Session label. `-i` and `-t` request inherited stdio; `-t`
+`--name` sets the container name. `-i` and `-t` request inherited stdio; `-t`
 requires an existing terminal. The default uses Agent network presets and
 personal Agent configuration, including Gateway routes. Selective proxy
 rules do not prevent direct sockets. `--network none` denies egress and turns
@@ -124,8 +162,8 @@ still stages edits to an existing bind source. Ordinary `apply` accepts changes
 only under the project recorded when `@root` was launched.
 
 Guest networking is off unless you pass `--network bridge`. Readable host files,
-including credentials, are still visible. `@root` is a foreground Session: it
-does not appear in container `ps` and rejects `-d`, `--rm`, port forwarding and
+including credentials, are still visible. `@root` runs in the foreground
+and rejects `-d`, `--rm`, port forwarding and
 additional mounts. macOS and Windows do not support it. The legacy `pvisor stage`
 command still accepts `--stage PATH` and keeps its `bridge` default.
 
@@ -231,7 +269,7 @@ host files. Before `start` can restart an instance, every staged bind must have
 its changes resolved by apply/drop (or have no changes). Restart creates a new
 generation and fresh bind stages; old stages cannot authorize operations on it.
 
-Pending apply ledgers or unknown completion/recovery state block cleanup,
+Unaccepted staged changes, pending apply ledgers or unknown completion/recovery state block cleanup,
 including `rm -f`; force removal is not a recovery bypass. Preserve the stage,
 ledger and completion evidence for explicit reconciliation. Missing evidence is
 not proof that no changes occurred. Apply does not run tests automatically or
@@ -296,14 +334,17 @@ acceptance coverage; Linux/KVM needs separate runtime acceptance.
 
 ### Publish lazy images {#image-publication}
 
-Publish a local image with `pvisor push IMAGE --to URI` or `pvisor image push`.
+Publish a local image with `pvisor image publish IMAGE --to URI`.
+`pvisor push IMAGE --to URI` and `pvisor image push IMAGE --to URI` retain
+this explicit extension. Without `--to`, both request an OCI registry push,
+which is unsupported. No destination is inferred from cache settings.
 Destinations can be an absolute `file:///` directory, S3 or GCS. Import with
 `pvisor pull IMAGE --from SOURCE` or `pvisor image pull`. Imports also support
 HTTP(S). This example uses `jq` to read the pinned source URL from the receipt.
 
 ```bash
 pvisor image pull alpine:3.20
-SOURCE=$(pvisor image push alpine:3.20 --to file:///tmp/pv | jq -r .source)
+SOURCE=$(pvisor image publish alpine:3.20 --to file:///tmp/pv | jq -r .source)
 pvisor image pull alpine:lazy --from "$SOURCE"
 pvisor image inspect --format '{{.Pvisor.Source}}' alpine:lazy
 ```
@@ -397,8 +438,8 @@ execution.
 ## Find the command you need
 
 - **Run a command:** start with [`pvisor spawn`](../start/first-run.md), then use
-  `status --review`, `inspect` and `apply` to decide which changes reach the project.
-- **Understand the execution boundary:** use `status` and `inspect`, then read the
+  `status --review`, `inspect --files` and `apply` to decide which changes reach the project.
+- **Understand the execution boundary:** use `status` and `inspect --files`, then read the
   [executor guides](../guides/executors/index.md).
 - **Continue a trajectory:** use `replay` only when you already have a supported
   trajectory, after reading the [replay guide](../guides/replay.md).
@@ -520,7 +561,7 @@ matching quiesced state, snapshots the raw upper, then publishes `continue`.
 Logical checkpoints preserve filesystem and cooperative client safe-point
 boundaries, not process memory.
 
-To stop a running Session, use `pvisor kill SESSION_ID`. It requests graceful termination
+To stop a running Session, use `pvisor kill --session SESSION_ID`. It requests graceful termination
 from the Session supervisor; check `pvisor status SESSION_ID` for the final state. A
 stopped Session can still be reviewed and applied or dropped.
 
@@ -662,7 +703,7 @@ pvisor checkpoint create ./stage/task --request-id before-refactor --json
 pvisor checkpoint list ./stage/task --json
 pvisor checkpoint show ./stage/task CHECKPOINT_ID --json
 pvisor review ./stage/task --checkpoint CHECKPOINT_ID --diff
-pvisor inspect ./stage/task --checkpoint CHECKPOINT_ID -- ls
+pvisor inspect --files ./stage/task --checkpoint CHECKPOINT_ID -- ls
 pvisor fork ./stage/task --state workspace --checkpoint CHECKPOINT_ID --stage ./stage/branch -- codex
 pvisor checkpoint delete ./stage/task CHECKPOINT_ID --json
 pvisor checkpoint gc ./stage/task --json
@@ -705,7 +746,7 @@ The current native profile supports Linux x86_64 and macOS ARM64 with no network
 
 When the stage is inside the workspace, capture storage is placed outside guest backing roots and recorded as Session-owned. When necessary, restored file copies also use an independent directory, with their paths retained in the Execution record for review/apply. Capture retains the guest-visible projection, excluding stage management directories already hidden from the guest. Visible content, metadata and hard-link audits remain complete.
 
-Suspended Sessions refuse apply/drop and workspace capture. `kill SESSION` withdraws continuation rights while retaining checkpoint history, allowing subsequent workspace decisions. Execution checkpoints share list/show/delete entries with workspace checkpoints; deletion checks the suspended head, branch references and storage leases. Branch references are retained conservatively; Session deletion/archiving has no release interface yet. GC collects unpublished transactions, tombstones and unreferenced RAM content in this Session's stores, never published checkpoints. It is not cross-Session store-wide collection and does not clean daemon sandbox state.
+Suspended Sessions refuse apply/drop and workspace capture. `kill --session SESSION` withdraws continuation rights while retaining checkpoint history, allowing subsequent workspace decisions. Execution checkpoints share list/show/delete entries with workspace checkpoints; deletion checks the suspended head, branch references and storage leases. Branch references are retained conservatively; Session deletion/archiving has no release interface yet. GC collects unpublished transactions, tombstones and unreferenced RAM content in this Session's stores, never published checkpoints. It is not cross-Session store-wide collection and does not clean daemon sandbox state.
 
 Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --vm --rootfs`. See [Session checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
 
@@ -1429,7 +1470,7 @@ project/                         # reusable workspace / default base
     └── events.trace.jsonl       # when --record-destination is set
 ```
 
-Shared lifecycle selectors used by `status` and `inspect` accept a Run id,
+Shared lifecycle selectors used by `status` and `inspect --files` accept a Run id,
 Run directory, project workspace, `run.json`, upper, or merged path. `apply`
 accepts only a Session ID, stage directory or workspace selector (including `last`),
 not upper or internal stage paths. A project workspace selects its latest Run;
@@ -1438,7 +1479,7 @@ override. `--store` selects lookup storage, not the writeback destination:
 
 ```bash
 pvisor status /path/to/project
-pvisor inspect /path/to/project -- rg TODO .
+pvisor inspect --files /path/to/project -- rg TODO .
 pvisor apply /path/to/project --all
 pvisor apply /path/to/project --path src --path tests/unit
 pvisor apply /path/to/project --include 'docs/**' --exclude 'docs/generated/**'
@@ -1446,7 +1487,7 @@ pvisor apply /path/to/project --store /path/to/run-store --all --exclude 'build/
 pvisor drop /path/to/project
 ```
 
-`inspect` creates a separate kernel-read-only view. `apply` and `drop` refuse
+`inspect --files` creates a separate kernel-read-only view. `apply` and `drop` refuse
 to mutate a live Run. A filtered apply is dependency-closed and repeatable:
 unselected paths remain staged, while opaque directories and hard-link groups
 remain atomic. Each successful batch is persisted in `apply-ledger.json`.
@@ -1466,7 +1507,7 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 `pvisor/cache.sock` in the user cache directory by default. Use
 `--cache-image-store DIR` for an existing OCI store. The Rust cache client uses
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
-images with `pvisor push --to`.
+images with `pvisor image publish IMAGE --to URI`.
 
 Sandbox serving automatically reclaims its prepared image store at startup and
 every six hours. `--images-max-bytes N` sets a soft target; prepared templates

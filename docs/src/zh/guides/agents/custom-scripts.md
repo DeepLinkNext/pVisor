@@ -28,7 +28,7 @@
     ```bash title="Shell"
     pvisor spawn --safe --overlaynet-deny-all -- ./agent.sh
     pvisor status --review last
-    pvisor inspect last -- cat output/report.txt
+    pvisor inspect --files last -- cat output/report.txt
     ```
 
     最后一条命令应输出 `Report generated`。审查记录应列出 `output/report.txt` 和 `scratch.txt`；原目录此时尚无报告或笔记。命令失败也可能留下候选文件，先检查记录再决定。

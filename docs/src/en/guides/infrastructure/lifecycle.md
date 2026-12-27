@@ -105,7 +105,7 @@ Run in the second terminal:
 
 ```bash
 pvisor status --review --json ../stage > ../result.bundle.json
-pvisor inspect ../stage -- cat result.json > ../result.json
+pvisor inspect --files ../stage -- cat result.json > ../result.json
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -130,7 +130,7 @@ The VM exits when the task finishes. Retain the records and results you need, th
 pvisor drop ../stage
 ```
 
-The explicitly selected `guest.ram` is a caller-owned backing file; remove it once the VM has exited and it is no longer needed. To stop early, use `pvisor kill ../stage`. The five-minute task timeout continues during pauses.
+The explicitly selected `guest.ram` is a caller-owned backing file; remove it once the VM has exited and it is no longer needed. To stop early, use `pvisor kill --session ../stage`. The five-minute task timeout continues during pauses.
 
 This workflow was verified on 2026-10-24 with Linux x86_64/KVM and CLI `0.3.0+g35.b318715`: the counter stopped after pause/offload, continued after resume, retained its Execution identity, passed memory checks, and exited with code 0. This verifies single-VM functionality, not concurrency density or automatic model-wait management.
 

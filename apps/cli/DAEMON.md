@@ -509,9 +509,10 @@ origin's name index is queried in that configuration.
 
 ## S3 and HTTP/HTTPS lazy image repositories
 
-Use `pvisor image push/pull` with an explicit prepared-template catalog for an
-S3-compatible bucket/prefix or a static mirror. Root `pvisor push` is equivalent
-to `pvisor image push`. Catalog commands use `PreparedCatalog` in the caller without starting a service:
+Use `pvisor image publish` and `pvisor image pull` with an explicit prepared-template
+catalog for an S3-compatible bucket/prefix or a static mirror. `push --to` and
+`image push --to` retain the explicit publication mode. Without `--to`, OCI push is
+unsupported. Catalog commands use `PreparedCatalog` in the caller without starting a service:
 
 ```sh
 # Publisher: host AWS credentials and region come from its environment.

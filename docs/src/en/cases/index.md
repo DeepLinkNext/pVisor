@@ -5,7 +5,7 @@ Start with a trusted script, then stage files, inspect execution evidence, save 
 | Order | Your question | Commands | Executable cases |
 |---|---|---|---|
 | [1. First Session](01-first-session.md) | How do I record scripts, failures, and deadlines? | `run`, `status`, `--config` | S-USE-001–004 |
-| [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect`, `apply`, `drop`, `kill` | S-USE-005–008 |
+| [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect --files`, `apply`, `drop`, `kill --session` | S-USE-005–008 |
 | [3. Save and branch](03-checkpoint-and-fork.md) | How do I retain a proposal and compare independent executions? | `checkpoint create/list/show`, `fork` | S-USE-009–011 |
 | [4. Set boundaries](04-boundaries.md) | How do I restrict file access and network connections? | `--safe`, `--access`, `--overlaynet-deny-all` | S-USE-012–014 |
 | [5. History and restoration](05-tools-and-restoration.md) | Should I restore files, Agent history, or the whole VM? | `replay`, capability inspection | S-USE-015–016 |
@@ -22,7 +22,7 @@ mkdir "$sandbox/workspace"
 cd "$sandbox/workspace"
 pvisor spawn --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
 pvisor review "$sandbox/draft" --diff
-pvisor inspect "$sandbox/draft" -- /bin/cat report.txt
+pvisor inspect --files "$sandbox/draft" -- /bin/cat report.txt
 pvisor apply "$sandbox/draft" --path report.txt
 cat report.txt
 ```

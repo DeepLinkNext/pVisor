@@ -115,8 +115,9 @@ mount tree. A still-running sibling sandbox must not pin another Session's
 FUSE mount and prevent independent stop/drop. Failure to establish this root
 boundary aborts setup rather than falling back to chroot.
 
-`SessionService::lifecycle_status` reports identity, execution phase and
-`exec_supported` without traversing upper files, checkpoints or apply ledgers.
+`SessionService::lifecycle_status` reports identity, execution phase,
+`exec_supported` and `signal_supported` without traversing upper files,
+checkpoints or apply ledgers. A signal-only Guest port does not imply exec.
 It omits inventory counts rather than inventing zero. Offline completion still
 reads and validates the recorded Bundle; this is not an O(1) history index.
 `pvisor-core` defines Operations, Events and cross-component contracts. This crate
@@ -1316,6 +1317,38 @@ and production density remain unvalidated.
 
 ## Independent container VM lifecycle
 
+`docker::Store::discover()` presents image VMs and explicitly registered
+`run @host` / `run @root` Sessions through `containers` and `find_container`.
+`Store::open` remains isolated. The Run home's `.pvisor/containers` index binds
+a name and the existing Session ID to its root; it owns no lifecycle state.
+`ContainerAdmission` reserves the identity before launch and publishes it
+after Session registration. Image admission, Compose replacement and live fork
+check the same names under the catalog and staged directory locks, in that order.
+Exact identities precede prefixes; ambiguity is an error. Ordinary `spawn`
+labels, workspace aliases and paths are not container identities.
+
+Within `src/docker/`, `containers.rs` owns discovery and staged observations,
+`metadata.rs` projects selected records, `lifecycle.rs` coordinates control and
+completion, and `logs.rs` reads live and retained streams. CLI rendering does
+not resolve a selected name again to fetch health from a later generation.
+
+`inspect_container` and `wait_each` cover both profiles. `instances` and
+`resolve` remain image-specific. Staged liveness comes from the owner, completion
+from the selected Execution's validated receipt. A missing exit code is not
+success. Signal and removal requests never become cancellation or stage discard.
+The Linux Host owner signals its unreaped main child via the PID-namespace
+broker. Staged host-root VMs use a dedicated virtio-console signal stream to
+guest PID 1, separate from stdio and VM management. The Execution transition
+lock excludes concurrent pause, offload and capture. A missing or invalid
+acknowledgement retires the stream and disables further execution snapshots
+for that Execution; a queued signal must not replay on restore. Explicit
+guest rejection keeps the stream and checkpoint binding. Restore recreates
+the captured port layout with fresh descriptors. There is no signal fallback
+for a VM without a guest channel. Staged removal checks the Session and Execution leases,
+completion and pending changes, then unlinks only the catalog binding.
+Non-interactive foreground runs mirror live output and retain bounded private
+streams in the Execution stage. Logs and completion evidence may contain secrets.
+
 `docker::Create.managed_memory` is an explicit Linux x86-64 opt-in for a
 cooperative pressure scheduler. It preserves ordinary OCI image resolution,
 V2 caches, overlays, guest exec and the existing per-container owner. It adds a
@@ -1972,7 +2005,7 @@ Apparently disjoint writable paths do not establish source independence;
 disjoint read-only mounts are permitted. Host `/` and aliases with its filesystem
 identity cannot be staged sources. `stop` neither applies nor drops changes.
 Restart requires every staged bind's changes resolved and starts a new generation.
-Pending apply or unknown completion/recovery evidence blocks cleanup, including
+Unaccepted changes, pending apply or unknown completion/recovery evidence block cleanup, including
 force removal; retain records for explicit reconciliation rather than deleting
 them. Partial apply keeps remaining candidates; drop does not undo applied files.
 

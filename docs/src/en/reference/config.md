@@ -31,7 +31,7 @@ policy = "deny"
 ```bash
 pvisor spawn --config run.toml
 pvisor status --review ../stage-config-001
-pvisor inspect ../stage-config-001 -- cat result.txt
+pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```
 
 Proxy deny applies to traffic reaching the proxy; this example does not establish mandatory offline execution. Add `--overlaynet-deny-all` to block ordinary egress through a mandatory boundary. Staging and filesystem sandboxing are independent.

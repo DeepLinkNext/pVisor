@@ -1,10 +1,10 @@
 # 2. Review and accept file changes
 
-For an Agent that edits code, add `--stage`, review with `review` and `inspect`, then choose `apply` or `drop`. Staging covers workspace changes; host paths remain accessible. Use chapter 4 for the `--safe` access boundary.
+For an Agent that edits code, add `--stage`, review with `review` and `inspect --files`, then choose `apply` or `drop`. Staging covers workspace changes; host paths remain accessible. Use chapter 4 for the `--safe` access boundary.
 
 ### S-USE-005: Read the Agent file view
 
-Before accepting an edited report, compare staged content with the original. `inspect` opens a read-only view.
+Before accepting an edited report, compare staged content with the original. `inspect --files` opens a read-only view.
 
 **Contract**: The original remains original, inspect reads proposed, and review lists the report change.
 
@@ -34,7 +34,7 @@ Execution and assertions: [Scrut S-USE-007](https://github.com/DeepLinkNext/pVis
 
 ### S-USE-008: Stop a Session before deciding
 
-For a stuck task, kill it, confirm it has stopped, then discard files. Do not apply a live Session.
+For a stuck task, use `kill --session`, confirm it has stopped, then discard files. Do not apply a live Session.
 
 **Contract**: A live Session refuses apply; after kill it is cancelled and no longer live, with no workspace edit.
 

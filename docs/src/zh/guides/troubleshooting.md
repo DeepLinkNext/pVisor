@@ -8,11 +8,11 @@ Session 没有按预期工作时，先查看它的 Run Bundle，核对请求的�
 
 ```bash
 pvisor status last
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- git status --short
 pvisor status --review last
 ```
 
-`status` 告诉你 Run 仍在运行还是已经停止；`inspect` 在 Run view 中执行只读命令，
+`status` 告诉你 Run 仍在运行还是已经停止；`inspect --files` 在只读 Run view 中执行命令，
 可以区分 staged 修改与真实项目中的修改；`status --review` 展示持久化 Run Bundle 和 Evidence，
 帮助你在 apply 或 drop 之前做决定。
 
@@ -40,8 +40,8 @@ ambient connection 都被阻断。
 先检查命令工作目录和 stage 路径：
 
 ```bash
-pvisor inspect last -- pwd
-pvisor inspect last -- git status --short
+pvisor inspect --files last -- pwd
+pvisor inspect --files last -- git status --short
 ```
 
 Agent 修改的是 Run-owned view。写入该 view 之外的路径可能被记录为 external Effect，也可能

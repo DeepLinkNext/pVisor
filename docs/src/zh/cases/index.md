@@ -5,7 +5,7 @@
 | 顺序 | 你遇到的问题 | 使用的命令 | 可执行场景 |
 |---|---|---|---|
 | [1. 首次运行](01-first-session.md) | 如何记录脚本、处理失败和超时？ | `run`、`status`、`--config` | S-USE-001–004 |
-| [2. 审查与决定](02-review-and-decide.md) | Agent 改了哪些文件，哪些可以接受？ | `review`、`inspect`、`apply`、`drop`、`kill` | S-USE-005–008 |
+| [2. 审查与决定](02-review-and-decide.md) | Agent 改了哪些文件，哪些可以接受？ | `review`、`inspect --files`、`apply`、`drop`、`kill --session` | S-USE-005–008 |
 | [3. 保存与分支](03-checkpoint-and-fork.md) | 如何保留方案，比较两个独立尝试？ | `checkpoint create/list/show`、`fork` | S-USE-009–011 |
 | [4. 声明边界](04-boundaries.md) | 如何限制文件访问和网络连接？ | `--safe`、`--access`、`--overlaynet-deny-all` | S-USE-012–014 |
 | [5. 轨迹与恢复](05-tools-and-restoration.md) | 该恢复文件、Agent 历史还是整个 VM？ | `replay`、capability 查询 | S-USE-015–016 |
@@ -22,7 +22,7 @@ mkdir "$sandbox/workspace"
 cd "$sandbox/workspace"
 pvisor spawn --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
 pvisor review "$sandbox/draft" --diff
-pvisor inspect "$sandbox/draft" -- /bin/cat report.txt
+pvisor inspect --files "$sandbox/draft" -- /bin/cat report.txt
 pvisor apply "$sandbox/draft" --path report.txt
 cat report.txt
 ```

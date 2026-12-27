@@ -2,7 +2,7 @@
 
 Start with a simple Session, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
 
-`run` creates a Session; `status`, `inspect`, `apply`, `drop`, `fork` and `kill` operate on it directly. `replay` creates a Session from a trajectory. Labels such as A01 identify regressions and reports.
+`spawn` creates a Session; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a Session from a trajectory. Labels such as A01 identify regressions and reports.
 
 ## Choose by need
 
@@ -782,7 +782,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Semantics**: Review lists one file; the read-only view reads staged, rejects writes and leaves the original workspace unchanged.
 
-**Rationale**: Use status --review then inspect staged content and verify inspect cannot write.
+**Rationale**: Use `status --review` then `inspect --files` to read staged content and verify the view refuses writes.
 
 **Violation example**: Allow inspect writes or put note.txt in the original workspace.
 

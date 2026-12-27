@@ -31,7 +31,7 @@ policy = "deny"
 ```bash
 pvisor spawn --config run.toml
 pvisor status --review ../stage-config-001
-pvisor inspect ../stage-config-001 -- cat result.txt
+pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```
 
 `proxy` 的 deny 策略只约束经过代理的流量；这个例子不等价于强制离线。需要普通出口不可绕过地被阻止时，加上 `--overlaynet-deny-all`。暂存与文件 sandbox 也相互独立。

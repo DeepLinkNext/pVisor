@@ -60,8 +60,8 @@ printf 'A=%s B=%s\n' "$code_a" "$code_b"
 
 pvisor status --review ../stage-batch-a
 pvisor status --review ../stage-batch-b
-pvisor inspect ../stage-batch-a -- cat result-a.txt
-pvisor inspect ../stage-batch-b -- cat result-b.txt
+pvisor inspect --files ../stage-batch-a -- cat result-a.txt
+pvisor inspect --files ../stage-batch-b -- cat result-b.txt
 ```
 
 Expect two zero exit codes, staged files containing A and B, and no new files in either worktree yet. After review, accept A and discard B:

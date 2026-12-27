@@ -94,7 +94,7 @@ stopped source and its Execution lease.
 
 The built-in [`pvisor daemon`](DAEMON.md) command manages shared services in separate processes.
 Run `mise run setup` before building on Unix to install the guest adapter's Linux musl target.
-Use `pvisor push` to publish images and the Rust cache client to query files.
+Use `pvisor image publish IMAGE --to URI` for lazy images and the Rust cache client to query files.
 `pvisor daemon serve --cache` serves the shared pool. Replay is the only
 companion. Use `pvisor -- COMMAND`
 for explicit workload execution.
@@ -190,7 +190,7 @@ combine with `--path` or `--include`. Exclusions alone require `--interactive`.
 See the [apply reference](../../docs/src/en/reference/cli.md#apply) for the complete
 argument, JSON and exit-code contracts.
 
-`inspect` owns its read-only view until command cleanup finishes, including when
+`inspect --files` owns its read-only view until command cleanup finishes, including when
 the command cannot be launched. Early errors attempt to release the view while
 preserving the original command error and the Session's proposal and completion
 records. Local cleanup removes only the empty invocation directory; failed
@@ -320,11 +320,11 @@ pvisor apply last --path hello.txt
 ```
 
 `run @host COMMAND ...` and `container run @host COMMAND ...` select a foreground
-Host process, not a VM or a Docker-store container. Both reuse `spawn --safe
+Host process, not a VM. Both reuse `spawn --safe
 --executor host`: Linux FUSE staging, required sandbox controls and personal
 Agent defaults, including Gateway. Selective proxy policies remain cooperative.
 `--network none` denies ordinary egress and turns off Gateway capture; incompatible
-configured routes or profiles are errors. `--name` labels the Session; `-i` and
+configured routes or profiles are errors. `--name` names the container; `-i` and
 `-t` request inherited stdio (`-t` requires an existing terminal). Other container
 options, including bind mounts, detached operation and guest limits, are rejected.
 Use `spawn` for advanced options. No VM failure selects `@host`.
@@ -360,8 +360,8 @@ are unsupported. This differs from an image run's `-v HOST:GUEST:stage`, where
 Supported launch options include `-i/--interactive`, `-t/--tty`, repeated
 `-e/--env` and `--env-file`, `-w/--workdir`, `--name`, `--cpus` (1–8),
 `-m/--memory`, and `--network bridge|none`. Tokens after `@root` belong to the
-workload. `--name` is the Session label; select results by the printed stage
-path, Session ID, or `last` in the launching workspace.
+workload. Use the container name or ID for review. The printed stage path
+and `last` in the launching workspace remain valid Session selectors.
 
 Defaults are 2 vCPUs, 512 MiB RAM, the current working directory and no guest
 network. Explicit `--network bridge` enables controlled IPv4 TCP/DNS egress using
@@ -370,7 +370,7 @@ is closed unless `-i` is supplied; no COMMAND selects a shell with stdin attache
 and uses a PTY when launched from a terminal. `-t` requires a host terminal and
 allocates a guest PTY, combining stdout/stderr; without `-i`, stdin remains
 `/dev/null` even with `-t`. Without `-t`, explicit commands use separate non-TTY
-streams. The Session does not appear in container `ps` and does not accept
+streams. This foreground container appears in `ps` but does not accept
 container lifecycle options such as `-d`, `--rm` or `--restart=always`.
 Personal Agent defaults are not loaded. Existing workspace/network policy defaults
 still apply. `PVISOR_STAGE=1` identifies the environment to scripts.
@@ -529,16 +529,35 @@ preserves ordinary main startup. This backing is uncompressed, not the historica
 compressed replay runtime. See the runtime's independent-container contract.
 
 
-`pvisor run IMAGE` creates a container, optionally with Linux staged binds as
-described below. [`pvisor run @root`](#staged-system-experiments-linux-preview)
-uses the separate host-root Session lifecycle; `spawn` is unchanged.
+`pvisor run IMAGE`, `run @host` and `run @root` share `ps`, `inspect` and
+`wait`. Each container ID is its Session ID. Use `ps -a` after exit.
+Foreground targets register their names in `PVISOR_RUN_HOME`; image containers
+live in `PVISOR_DOCKER_HOME`. Keep both settings stable. A name must be unique
+across the selected homes. Without `--name`, a foreground target uses its ID.
+Staged safe Host `spawn` and legacy `stage` share ID-based admission. Their
+`--name` values remain repeatable labels. Direct Host tasks are not promoted.
+
+`exec NAME COMMAND` requires a running image VM or a Host owner with an exec
+broker. `kill` and `stop` target the main Host workload through the Linux
+PID-namespace broker, or the main guest process group through PID 1 on
+`@root`. The guest signal channel does not provide `exec` or take over stdin.
+Check `Pvisor.SignalSupported` separately from `Pvisor.ExecSupported`.
+`kill --session ID` explicitly requests cooperative cancellation.
+Non-interactive `run @host` and `run @root` commands mirror both output streams
+and retain their bounded prefixes (default 1 MiB each) for `logs [-f]`.
+Captured output may contain secrets. Interactive terminals are not recorded.
+`status`, `inspect --files`, `review`, `apply`, `drop` and project export share
+stage selection. `rm` releases the name after confirmed exit and resolution of
+pending changes, preserving the stage and evidence by Session ID. `rm -f`
+cannot bypass review. Neither foreground profile supports `start` or `restart`.
+
 Unknown command names fail closed. Native tasks use explicit `spawn` or
 `pvisor [SESSION_OPTIONS] -- COMMAND`; options-only file-backed `--config` /
 `--spec` invocations remain supported. Leading options are parsed using spawn's
 declarations, but never reinterpret positional commands such as
 `pvisor --config ./docker images` as host workloads.
 This makes a literal `alias docker=pvisor` safe from accidental host-command fallback.
-Each container is a `Session<ContainerProfile>` with its own Linux VM and supervisor,
+Each image container is a `Session<ContainerProfile>` with its own Linux VM and supervisor,
 started as the current host user. No
 central Docker daemon, privileged helper or shared Linux VM is required.
 Guest root is independent of host root; the image's `User` is respected.
@@ -653,11 +672,13 @@ without falling back to Session execution.
 
 `run --help` (or `help run`) displays help. `run -h` is not a help alias:
 Docker reserves it for hostname, which is currently unsupported. Root `inspect`
-now reports Session/container/image metadata; `--type container|image` restricts lookup.
-Use `--files`, `--checkpoint`, or a trailing `-- COMMAND` for a native task's
-read-only filesystem view. Plain inspect never opens an implicit shell.
-Root `kill [-s SIGNAL]` signals the current execution; native task cancellation
-supports KILL/TERM and explicitly rejects other process signals. Multiple selectors
+queries containers and images only; `--type container|image` restricts lookup.
+`--` ends options, even when an operand matches an existing stage. Use `status`
+for Session metadata and `inspect --files [SESSION] [--checkpoint ID] [-- COMMAND]`
+for a native task's read-only view. Only `--files` enables a shell or command.
+`kill [-s SIGNAL]` and `container kill` signal containers only. Native task
+cancellation requires `kill --session` and supports KILL/TERM only.
+Grouped `container inspect/kill/exec` reject task options. Multiple selectors
 are processed in order. Each Session gets its own identity check and lock lifetime.
 An ordinary lookup or admission failure does not skip later selectors; the batch
 exits with status 1 if any selector failed. `--json` emits one object per success.
@@ -682,7 +703,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh`, `--images-dir` |
-| `push`, `image push` | Local image, explicit `--to` with `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir` |
+| `image publish` | Lazy image publication requires `--to` with `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir`. `push` and `image push` require explicit `--to` for this extension; ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--images-dir` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
@@ -705,7 +726,7 @@ Publish a local build or pulled image directly. This example uses `jq` to read t
 
 ```sh
 pvisor build -t app:local .
-SOURCE=$(pvisor push app:local --to s3://bucket/releases | jq -r .source)
+SOURCE=$(pvisor image publish app:local --to s3://bucket/releases | jq -r .source)
 pvisor image pull app:lazy --from "$SOURCE"
 pvisor image inspect --format '{{.Pvisor.Source}}' app:lazy
 ```
@@ -1217,7 +1238,7 @@ identity, is rejected. `--rm` conflicts with staged binds.
 Live instances refuse review/apply/drop. `stop` retains stages without accepting
 or discarding them. Before `start` can create a new generation, resolve all
 remaining changes on every staged bind by apply/drop. Removal is explicit;
-pending apply ledgers or unknown completion/recovery evidence block cleanup,
+unaccepted changes, pending apply ledgers or unknown completion/recovery evidence block cleanup,
 including force removal. Preserve evidence and reconcile failures first.
 Partial apply leaves the unselected changes staged; drop never undoes accepted
 host writes. There is no automatic test run, atomic multi-file writeback or
@@ -1384,11 +1405,15 @@ semantics. These interface changes do not establish a performance result.
     executes prepared JSON without applying presets or current policy defaults.
   - `layout.rs` resolves workspace, lower layers, storage and result destinations.
   - `execution.rs` connects runtime drivers, Owner notifications and cancellation.
-    `exec.rs` handles a separate command: `pvisor exec --session`.
+    `exec.rs` attaches to the selected live Host sandbox for both `exec`
+    and explicit `exec --session`. It does not retry a failed lookup.
 - `src/docker/`: Docker-compatible commands, image transfers, Compose and
-  table formatting. `src/container_args.rs` is shared with Windows.
+  table formatting. `run.rs` selects the launch target, `container.rs` handles
+  container operations, and `query.rs` handles listing, inspection and filters.
+  `src/container_args.rs` is shared with Windows.
 - `src/host/`: frontend and owner processes, bootstrap protocol, executable
   identity, signals, process cleanup and daemon discovery for memory pools.
+  `protocol.rs` pins workspace and container selectors before owner dispatch.
 - `src/terminal/`: platform terminal control, shell quoting and bounded diffs.
 - `src/features.rs`: runtime feature listing frontend; registry/settings
   remain in `pvisor::features`.

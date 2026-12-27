@@ -2,7 +2,7 @@
 
 从最简单的 Session 开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
 每个 case 先说明用途、准备和预期结果，再给出可执行命令；编号便于单独回归。
-`run` 创建 Session；`status`、`inspect`、`apply`、`drop`、`fork`、`kill` 直接操作 Session。`replay` 从轨迹启动 Session。编号（如 A01）只用于回归报告和问题定位。
+`spawn` 创建 Session；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作 Session。`replay` 从轨迹启动 Session。编号（如 A01）只用于回归报告和问题定位。
 
 
 
@@ -800,7 +800,7 @@ Session 是面向用户的核心对象。以下命令都直接使用 Session 的
 
 **语义**：审查结果列出一个文件；只读视图能读到 `staged`，写入被拒绝，原 workspace 不变。
 
-**理由**：运行后通过 `status --review` 查看变更，再用 `inspect` 读取暂存视图，并确认 inspect 无法写入。
+**理由**：运行后通过 `status --review` 查看变更，再用 `inspect --files` 读取暂存视图，并确认 inspect 无法写入。
 
 **违反示例**：inspect 可以写暂存视图，或原工作区出现 note.txt。
 

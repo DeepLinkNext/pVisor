@@ -76,7 +76,7 @@ description: "在 pVisor 下运行 Claude Code：--safe 放行哪些网络目标
     ```bash title="Shell"
     pvisor status last
     pvisor review last --diff
-    pvisor inspect last -- python3 -B -m unittest -v
+    pvisor inspect --files last -- python3 -B -m unittest -v
     ```
 
     预期为 4 个测试通过。这里 `-B` 禁止生成字节码缓存，测试仅使用标准库并读取文件，可以在只读 inspect 视图运行；不能把这一方式套用于需要写缓存或产物的任意测试。

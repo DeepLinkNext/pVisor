@@ -7,7 +7,7 @@ pvisor spawn --safe --stage ../stage-001 -- codex
 pvisor status --review ../stage-001
 ```
 
-`pvisor spawn` 创建 Session；`status`、`kill`、`inspect`、`fork`、`apply`、`drop` 都直接操作它，没有 `session` 子命令。磁盘上的目录与 Run Bundle 沿用 `run-*` 名称。
+`pvisor spawn` 创建 Session；`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 都直接操作它，没有 `session` 子命令。磁盘上的目录与 Run Bundle 沿用 `run-*` 名称。
 
 ## 之后怎么再找到它 {#selectors}
 

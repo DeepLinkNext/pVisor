@@ -7,7 +7,7 @@ pvisor spawn --safe --stage ../stage-001 -- codex
 pvisor status --review ../stage-001
 ```
 
-`pvisor spawn` creates a Session; `status`, `kill`, `inspect`, `fork`, `apply`, and `drop` operate on it directly, with no `session` subcommand. On disk, the directory and Run Bundle use the `run-*` name.
+`pvisor spawn` creates a Session; `status`, `kill --session`, `inspect --files`, `fork`, `apply`, and `drop` operate on it directly, with no `session` subcommand. On disk, the directory and Run Bundle use the `run-*` name.
 
 ## Finding it again later {#selectors}
 

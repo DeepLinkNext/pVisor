@@ -1,10 +1,10 @@
 # 2. 先审查，再接受文件改动
 
-Agent 会修改代码时，先加 `--stage`，再用 `review` 和 `inspect` 看结果，最后 `apply` 或 `drop`。stage 只暂存工作区改动，host 仍可访问其他路径；需要访问边界时使用第四章的 `--safe`。
+Agent 会修改代码时，先加 `--stage`，再用 `review` 和 `inspect --files` 看结果，最后 `apply` 或 `drop`。stage 只暂存工作区改动，host 仍可访问其他路径；需要访问边界时使用第四章的 `--safe`。
 
 ### S-USE-005：查看 Agent 看到的文件
 
-准备让 Agent 修改一份报告，先检查暂存内容与原件的区别。`inspect` 提供只读视图。
+准备让 Agent 修改一份报告，先检查暂存内容与原件的区别。`inspect --files` 提供只读视图。
 
 **语义**：原件保持 original，inspect 读到 proposed，review 列出报告改动。
 
@@ -34,7 +34,7 @@ Agent 同时修改正文和实验文件时，可以只接受正文，再丢弃�
 
 ### S-USE-008：终止任务后再决定
 
-任务卡住时，先 `kill`，确认已经停止，再丢弃文件。不要对 live Session 做提交。
+任务卡住时，先 `kill --session`，确认已经停止，再丢弃文件。不要对 live Session 做提交。
 
 **语义**：live Session 拒绝 apply；kill 后状态为 cancelled 且 live 为 false，原件没有改动。
 

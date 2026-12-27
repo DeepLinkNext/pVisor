@@ -8,7 +8,7 @@ First validate result collection with an offline task:
 pvisor spawn --safe --overlaynet-deny-all --stdio capture \
   --stage ../rollout-001 -- /bin/sh -c 'printf "candidate\n" > answer.txt'
 pvisor status --review --json ../rollout-001 > rollout-001.bundle.json
-pvisor inspect ../rollout-001 -- cat answer.txt
+pvisor inspect --files ../rollout-001 -- cat answer.txt
 ```
 
 Expect a completed task, exit code zero, and a staged `answer.txt`. Have the evaluator read the candidate in the Stage, then run `pvisor drop ../rollout-001` after scoring. Training candidates do not need to be applied to the baseline.
@@ -38,7 +38,7 @@ Run the evaluator in a shell with `jq`. It stops if the execution result or cand
 set -e
 jq -e '.schema_version == 6 and .run.state == "completed" and .run.exit_code == 0' \
   rollout-001.bundle.json
-pvisor inspect ../rollout-001 -- cat answer.txt > rollout-001.answer.txt
+pvisor inspect --files ../rollout-001 -- cat answer.txt > rollout-001.answer.txt
 reward=0
 if [ "$(cat rollout-001.answer.txt)" = candidate ]; then
   reward=1

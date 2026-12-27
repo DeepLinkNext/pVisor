@@ -149,7 +149,7 @@ pvisor review last --diff
 You can also read a file in the task's read-only view:
 
 ```bash
-pvisor inspect last -- cat hello.txt
+pvisor inspect --files last -- cat hello.txt
 ```
 
 Expect `Hello from pVisor`. You can read the file inside the Session. In the original directory, `cat hello.txt` should still report a missing file.

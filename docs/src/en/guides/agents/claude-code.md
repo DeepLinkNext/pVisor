@@ -76,7 +76,7 @@ Use Claude Code to fix a Python function that mishandles whitespace. After testi
     ```bash title="Shell"
     pvisor status last
     pvisor review last --diff
-    pvisor inspect last -- python3 -B -m unittest -v
+    pvisor inspect --files last -- python3 -B -m unittest -v
     ```
 
     Expect 4 passing tests. `-B` prevents bytecode-cache writes, and these tests only read files using the standard library, allowing them to run in the read-only inspect view. Do not generalize this to tests that write caches or artifacts.

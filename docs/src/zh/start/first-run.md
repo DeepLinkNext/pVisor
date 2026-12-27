@@ -149,7 +149,7 @@ pvisor review last --diff
 还可以在只读的任务视图中查看文件：
 
 ```bash
-pvisor inspect last -- cat hello.txt
+pvisor inspect --files last -- cat hello.txt
 ```
 
 预期输出 `Hello from pVisor`。你可以在 Session 内读取这个文件；直接在原目录执行 `cat hello.txt` 仍应提示文件不存在。

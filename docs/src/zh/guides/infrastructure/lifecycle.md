@@ -105,7 +105,7 @@ touch finish
 
 ```bash
 pvisor status --review --json ../stage > ../result.bundle.json
-pvisor inspect ../stage -- cat result.json > ../result.json
+pvisor inspect --files ../stage -- cat result.json > ../result.json
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -130,7 +130,7 @@ PY
 pvisor drop ../stage
 ```
 
-显式指定的 `guest.ram` 是调用方保存的 backing 文件，确认 VM 已退出且不再需要后自行清理。中途终止用 `pvisor kill ../stage`；5 分钟任务超时在暂停期间仍计时。
+显式指定的 `guest.ram` 是调用方保存的 backing 文件，确认 VM 已退出且不再需要后自行清理。中途终止用 `pvisor kill --session ../stage`；5 分钟任务超时在暂停期间仍计时。
 
 此流程于 2026-10-24 在 Linux x86_64/KVM、CLI `0.3.0+g35.b318715` 上验证：pause／offload 后计数停止，恢复后继续，Execution 不变，内存校验通过且退出码为 0。这是单 VM 功能验证，不是并发密度或自动模型等待管理测试。
 

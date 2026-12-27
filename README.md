@@ -65,11 +65,12 @@ The experimental command subset includes image-based
 it does not implement the Docker Engine API or the full Compose specification.
 
 For the supported Unix command profile, `alias docker=pvisor` uses the same
-Session runtime: root `inspect` reports metadata, `kill` signals the current
-execution, and `export` writes a stopped container rootfs tar. Unknown commands
+Session runtime: `inspect` queries container or image metadata, `kill` signals
+containers, and `export` writes a stopped container rootfs tar. Unknown commands
 fail rather than executing a host workload. Native tasks use explicit `spawn`
 or `pvisor [SESSION_OPTIONS] -- COMMAND`; options-only `--config` / `--spec`
-invocations remain supported. `inspect --files` selects a task filesystem view.
+invocations remain supported. Use `inspect --files` for a task filesystem view
+and `kill --session` to stop a task. Docker lookups never fall back to tasks.
 A shell alias does not redirect SDK Docker sockets or subprocess executable lookup.
 
 #### Review local changes on Linux

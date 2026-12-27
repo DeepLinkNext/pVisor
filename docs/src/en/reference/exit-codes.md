@@ -15,11 +15,11 @@ A workload can return `1`, `2`, or `125` itself, so a number alone is insufficie
 | Internal host sandbox setup fails | Launcher uses 125; outer errors may return 1, so inspect diagnostics |
 | Unknown CLI option | 125, including options on `daemon` and `replay` |
 | Other argument parsing errors | Usually 2. On Unix, `run` and `container run` return 125 |
-| Successful `status`/`apply`/`drop`/`kill` | 0 |
+| Successful `status`/`apply`/`drop`/`kill --session` | 0 |
 | Apply returns `blocked` during preflight or plan validation | 3; inspect blockers before retrying |
 | Quit the interactive apply picker | 130 |
 | Runtime/service error in those commands | 1; inspect stderr and retained recovery evidence |
-| Command under `inspect` | Returns the inspected command's exit code |
+| Command under `inspect --files` | Returns the inspected command's exit code |
 | Companion command | Dispatch preserves its code; also inspect replay result phase/quality |
 
 Apply distinguishes a blocked plan (3) from an execution/service error (1). Missing Sessions and UnsupportedPolicy still share exit 1 with other errors. Workloads may themselves return any of these numbers; distinguish command context and diagnostics before deciding whether to retry.
