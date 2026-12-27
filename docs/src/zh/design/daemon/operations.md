@@ -8,12 +8,12 @@
 
 将 `OPEN_SANDBOX_API_KEY` 设置为至少 32 字节的受保护随机秘密，不放入 argv。
 
-`start --sandbox-server` 使用 `--images-dir` 与 `--cgroup-root` 构造 `NativeRuntime`。它在独立 supervisor 中启动运行时；内部 VM 派发在 Tokio 之前完成。先按[操作指南](../../guides/daemon/index.md#install)准备镜像和 API key，再启动服务：
+`start --sandbox-server` 使用 `--sandbox-image` 与 `--cgroup-root` 构造 `NativeRuntime`。它在独立 supervisor 中启动运行时；内部 VM 派发在 Tokio 之前完成。先按[操作指南](../../guides/daemon/index.md#install)准备镜像和 API key，再启动服务：
 
 ```sh
 pvisor daemon --help
 pvisor daemon start --sandbox-server \
-  --images-dir /srv/pvi \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -30,11 +30,13 @@ pvisor daemon start --sandbox-server \
 
 ## 预制镜像合同 {#image-contract}
 
-`image prepare` 将 registry 镜像准备到共享压缩池，固定 revision 后原子发布本机模板 manifest。私有 registry 凭据来自 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。Create 只打开该 revision 的 lazy projection，保留其 owner 到 VM 清理完成；完整解压和 registry pull 不在创建路径上。模板 key、准备命令与 SDK 示例见[操作指南](../../guides/daemon/index.md#install)。
+`--sandbox-image [NAME=]IMAGE` 在启动时选择本地标签或 ID，可重复指定。沙箱请求只能使用授权的名称，不能指定宿主路径或触发拉取。标签更新后需停止再启动服务，已有 VM 保留原始版本。
 
-模板必须设置 `native_guest: true`：`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
+本地镜像直接使用普通镜像池。服务持有授权版本的租约，每个 VM 还会持久化独立引用，直到确认销毁才释放。惰性镜像保留远程来源。两种 SDK 共享同一版本，OpenSandbox 提供启动命令，E2B 使用 `/bin/sleep infinity`，资源由 `--e2b-cpu-millis` 和 `--e2b-memory-mib` 指定（默认 1000 和 512）。见[操作指南](../../guides/daemon/index.md#install)。
 
-只有原生 guest 模板可以启动或导入。请用原始基础镜像重新准备旧模板，不要直接改写引擎标记。每份 manifest 都必须包含 `pooled_image`，使用 Docker API 的固定 V2 binding；`rootfs` 表示其私有 Docker 存储。独立 rootfs manifest 会被拒绝，请用 `image prepare` 重新准备，不提供迁移或兼容读取器。当前格式见[crate 合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images)。
+仅旧版清单需要设置 `native_guest: true`：`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
+
+兼容部署必须显式指定 `--images-dir DIR`，不能与 `--sandbox-image` 混用。不支持旧 execd/envd 后端或独立 rootfs 目录。见[运行时合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images)。
 
 模板与宿主侧代码都属于可信输入；ELF/摘要检查不证明第三方程序来源安全。准备发布失败时保留旧 manifest；若 rename 或目录同步结果不确定，先检查已发布状态再重试。
 
@@ -57,7 +59,7 @@ OpenSandbox 基线：**1.1.0**、`release-1.1.0`、commit `b1a29cf93a823a95913f7
 
 不支持 snapshot、template/pool、metadata 修改、hook、network policy、credential proxy、secure access、volumes、image auth、任意端口、signed endpoint、WebSocket 和 CONNECT。运行时已接入原生 VM 执行；stage/apply、checkpoint/fork 与 offload API 未实现。
 
-同一服务还支持 E2B Python SDK **2.59.0** 的本机部分 profile，使用独立的 `/sandboxes`、`/v2/sandboxes` 与 `/e2b/*` 路由。协议与认证配置见[E2B 接入](../../guides/daemon/index.md#e2b)。本机 `image prepare` 模板准备和 SDK 模板构建 API 是不同接口。
+同一服务还支持 E2B Python SDK **2.59.0** 的本机部分 profile，使用独立的 `/sandboxes`、`/v2/sandboxes` 与 `/e2b/*` 路由。协议与认证配置见[E2B 接入](../../guides/daemon/index.md#e2b)。不支持 SDK 模板构建。
 
 ## 信任边界 {#security}
 

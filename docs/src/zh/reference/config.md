@@ -59,8 +59,9 @@ workload-aware-memory-offloading = true
 
 | 选项 | 默认值 / 含义 |
 | --- | --- |
-| `--images-dir PATH` | 必需：存放本机 `<key>.json` manifest 的可信绝对路径目录 |
-| `--images-max-bytes N` | 可选：prepared 镜像存储的软目标；自动 GC 回收未引用数据，绝不删除被引用模板 |
+| `--sandbox-image [NAME=]IMAGE` | 可重复指定，向两种 SDK 授权本地镜像。仅兼容旧清单时改用 `--images-dir PATH`。 |
+| `--e2b-cpu-millis` / `--e2b-memory-mib` | 单实例默认 1000 毫核、512 MiB |
+| `--images-max-bytes N` | 开启共享镜像池定期回收，按字节设置软目标 |
 | `--cgroup-root PATH` | 必需：可写且已委派的 cgroup v2，启用 CPU/memory/PID 与 `cgroup.kill` |
 | `--listen ADDRESS` | `127.0.0.1:8080` |
 | `--public-endpoint HOST:PORT` | 外部路由 authority，不带 scheme/path；反向代理、通配/零端口监听时必需 |

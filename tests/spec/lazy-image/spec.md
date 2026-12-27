@@ -102,9 +102,9 @@ full OCI metadata queries then fail explicitly. Ordinary import requires it.
 
 Prepared templates preserve engine/profile flags, entrypoint, cmd, environment,
 E2B resource/version settings and the pinned image. Reject invalid launch
-profiles before updating the record. Rebind only host-local paths. `pvisor image prepare`
-and `pvisor image registry` operate on the prepared catalog in-process.
-`pvisor daemon start --sandbox-server` consumes the same prepared records.
+profiles before updating the record. Rebind only host-local paths. The older
+catalog remains readable for deployment and transfer. New services authorize
+existing local images with `pvisor daemon start --sandbox-server --sandbox-image`.
 No arbitrary template DTO or new top-level template/cache manager is needed.
 
 ## Publication and failure invariants
@@ -152,8 +152,8 @@ These rows refer to `pvisor daemon image`.
 
 Daemon help omits `image`. Invoking `pvisor daemon image` fails with a
 `pvisor image` migration diagnostic before creating state or starting a
-service. `image prepare`, `image registry` and `daemon start/status/stop`
-are the supported paths.
+service. `image prepare` is retired; `image registry` and `daemon start/status/stop`
+remain available.
 
 CID import, visibility policy and pin changes leave with the old command.
 The daemon no longer accepts `serve --ipfs`. The cache rejects the old
@@ -179,8 +179,7 @@ Push and pull ignore old per-image policy records and create none.
 Missing executables, OpenSSL or loopback service readiness fail the cases.
 Native fixtures use owned resources and real CLI processes without a VM or
 public service.
-S-LAZY-005 additionally requires an amd64 host because `image prepare`
-fixes its build platform to linux/amd64, including no-RUN builds.
+S-LAZY-005 additionally requires an amd64 host for its native OCI fixture.
 An arm64 host reports that prerequisite failure.
 
 Retain `pvisor-cli/tests/cache_backends.rs` and

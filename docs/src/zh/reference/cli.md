@@ -24,7 +24,7 @@
 用 `pvisor container --help` 查看容器子命令和别名。
 用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
 每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
-例如 `pvisor help image registry list`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
+例如 `pvisor help image pull`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
 pvisor help run
@@ -403,10 +403,10 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 
 ## Daemon 与缓存命令 {#service}
 
-`run` 和 `spawn` 无需沙箱守护进程。直接调用 `pvisor daemon` 准备模板并运行部分 OpenSandbox/E2B profile，或单独启用缓存/池组件。
+`run` 和 `spawn` 无需沙箱守护进程。直接调用 `pvisor daemon` 运行部分 OpenSandbox/E2B profile，或单独启用缓存/池组件。
 
 ```bash
-pvisor image prepare --help
+pvisor pull --help
 pvisor daemon start --help
 pvisor daemon start --cache-server --memory-pool
 pvisor daemon status
@@ -415,7 +415,7 @@ pvisor daemon stop
 
 `start` 在后台启动。可在启动时组合 `--cache-server`、`--memory-pool`、`--sandbox-server --cgroup-root DIR` 和 `--pressure-server --pressure-config FILE`。不带服务参数时只启用控制端点。重复执行 `start` 会复用配置兼容的实例；更改服务组合需要先停止再启动。
 
-自定义实例时，三个命令都使用同一绝对路径 `--state DIR`。`status` 显示启用的端点。执行 `stop` 前先释放压力调度预留；独立内存池与运行中的沙箱 VM 会保留。部署前提见 [daemon 指南](../guides/daemon/index.md)。模板管理使用 `pvisor image prepare` 和 `pvisor image registry`。
+自定义实例时，三个命令都使用同一绝对路径 `--state DIR`。`status` 显示启用的端点。执行 `stop` 前先释放压力调度预留；独立内存池与运行中的沙箱 VM 会保留。部署前提见 [daemon 指南](../guides/daemon/index.md)。本地镜像使用 `--sandbox-image agent:v1` 或 `--sandbox-image agent=team/agent:v1` 授权。
 
 未知子命令不会启动同名宿主程序。已移除的 `ctrl` 和 `service` 命令会给出迁移提示。要明确运行名为 `ctrl` 的程序，请使用 `pvisor spawn -- ctrl`。
 
@@ -1363,8 +1363,10 @@ staging 数据，但保留紧凑的 Run/Overlay 元数据、apply ledger 和 cap
 Rust 缓存客户端可通过 `PVISOR_CACHE_SERVER` 连接，并对分段读取进行 SHA-256 校验。
 可移植镜像通过 `pvisor image publish IMAGE --to URI` 发布。
 
-sandbox 服务在启动时和之后每六小时自动回收 prepared 镜像存储。`--images-max-bytes N`
-设置软目标；prepared 模板始终是根。controller 可带生命周期 API key 请求
+设置 `--images-max-bytes N` 可启用定期回收，清除共享池中未被引用的镜像数据。
+沙箱引用的保留期限见[镜像维护](../guides/daemon/index.md#image-maintenance)。
+
+controller 可带生命周期 API key 请求
 `GET /v1/image-metrics`，获取池、GC 和可选 cache worker 计数。
 
 VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像作为只读 lower 直接接入 virtio-fs 文件服务，不创建中间宿主 FUSE 挂载，

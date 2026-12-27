@@ -2,7 +2,7 @@
 use super::format::{Format, write_table};
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
-use crate::templates::PreparedCatalog;
+use crate::legacy_images::LegacyCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -182,7 +182,7 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
         "--images-dir selects images, not containers"
     );
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let catalog = args.images_dir.map(PreparedCatalog::new);
+    let catalog = args.images_dir.map(LegacyCatalog::new);
     let store = if catalog.is_none() {
         Some(Store::discover()?)
     } else {

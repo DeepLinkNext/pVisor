@@ -22,11 +22,13 @@ mod help;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
+mod legacy_images;
+#[cfg(unix)]
 mod replay;
 #[cfg(unix)]
-mod session;
+mod sandbox_validation;
 #[cfg(unix)]
-mod templates;
+mod session;
 mod terminal;
 #[cfg(unix)]
 mod vm_check;

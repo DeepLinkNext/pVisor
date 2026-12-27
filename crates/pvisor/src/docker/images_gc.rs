@@ -43,7 +43,7 @@ impl Store {
         Ok(())
     }
 
-    /// Report local pool bytes and the number of catalog/container roots.
+    /// Report local pool bytes and distinct catalog, container and sandbox roots.
     ///
     /// The snapshot excludes remote-only images and never contacts a registry.
     pub fn pool_usage(&self) -> anyhow::Result<PoolUsage> {
@@ -52,14 +52,16 @@ impl Store {
         let catalog = self.catalog()?;
         let instances = self.all()?;
         let roots = self.local_pool_roots(&catalog, &instances)?;
-        let mut usage = self.images.pool_usage(roots.len())?;
+        let mut usage = self
+            .images
+            .pool_usage(self.images.pinned_roots(roots)?.len())?;
         (usage.projection_files, usage.projection_bytes) = self.images.projection_usage()?;
         Ok(usage)
     }
 
     /// Reclaim unreferenced local pool revisions and content objects.
     ///
-    /// Catalog tags and containers pin their immutable revisions. Interrupted
+    /// Catalog tags, containers and sandbox leases pin their revisions. Interrupted
     /// import staging and unreferenced cold imports are also reclaimed.
     /// `options.all` requires that no pull, build or import is writing the
     /// pool; the default grace period protects an in-flight publication.
@@ -89,7 +91,7 @@ impl Store {
         self.prune_pool_roots(roots, options)
     }
 
-    /// Reclaim the pool using exactly `roots`; catalog tags and container
+    /// Reclaim the pool using `roots` plus mandatory leases; catalog tags and container
     /// instances are not added implicitly. An owner with a separate durable
     /// catalog uses this so build/intermediate entries cannot pin old revisions.
     /// Handles without a local revision are ignored.
@@ -137,7 +139,7 @@ impl Store {
         Ok(report)
     }
 
-    /// Verify every reachable content object for catalog and container images.
+    /// Verify content reachable from the catalog, containers and sandbox pins.
     ///
     /// Remote-only images without local objects are skipped; a local root with a
     /// missing revision or corrupt object fails the operation.
@@ -147,7 +149,7 @@ impl Store {
         let catalog = self.catalog()?;
         let instances = self.all()?;
         let roots = self.local_pool_roots(&catalog, &instances)?;
-        self.images.verify_pool(&roots)
+        self.images.verify_pool(&self.images.pinned_roots(roots)?)
     }
 }
 
@@ -230,6 +232,48 @@ mod tests {
         assert_eq!(store.pool_usage().unwrap().revisions, 1);
         assert_eq!(store.pool_usage().unwrap().roots, 1);
         store.verify_images().unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn shared_leases_and_detached_generations_are_mandatory_gc_roots() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::open(temporary.path().join("docker")).unwrap();
+        let source = ImageStore::new(Some(temporary.path().join("source"))).unwrap();
+        let image = publish(&store, &source, "example:agent", b'a', b"agent");
+        store
+            .save_catalog(&BTreeMap::from([(
+                image_reference_key(&image.reference).unwrap(),
+                image.clone(),
+            )]))
+            .unwrap();
+        let (bound, first) = store.pin_local_image(&image.reference).unwrap();
+        let (_, second) = store.pin_local_image(&image.id).unwrap();
+        assert_eq!(bound.cache.location, image.cache.location);
+        assert_eq!(bound.cache.handle, image.cache.handle);
+        store.rmi(&image.reference, true).unwrap();
+        let prune = || {
+            store
+                .prune_images_with_exact_roots(
+                    &[],
+                    &PoolPruneOptions {
+                        all: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .removed_revisions
+        };
+        drop(first);
+        assert_eq!(prune(), 0);
+        let generation = uuid::Uuid::new_v4();
+        image.pin_generation(generation).unwrap();
+        drop(second);
+        assert_eq!(prune(), 0);
+        assert_eq!(store.pool_usage().unwrap().roots, 1);
+        store.verify_images().unwrap();
+        image.release_generation(generation).unwrap();
+        assert_eq!(prune(), 1);
     }
 
     #[test]

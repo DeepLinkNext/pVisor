@@ -636,9 +636,6 @@ impl Runtime for FakeRuntime {
     async fn preflight(&self) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn e2b_template(&self, _: &str) -> anyhow::Result<crate::daemon::contracts::E2bTemplate> {
-        anyhow::bail!("E2B prepared templates are not supported by this runtime")
-    }
     async fn create(&self, spec: &RuntimeSpec) -> anyhow::Result<()> {
         let gate = self.create_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -747,6 +744,7 @@ fn config(directory: &TempDir) -> Config {
         cpu_millis: 2000,
         memory_bytes: 256 * MIB,
         max_timeout_seconds: 86400,
+        e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
     }
 }
 
@@ -2212,7 +2210,7 @@ async fn invalid_runtime_spec_is_rejected_before_admission_and_runtime_calls() {
     ] {
         let mut payload = request_json();
         payload["image"]["uri"] = json!(image);
-        invalid.push((payload, "image must be a local prepared-image key"));
+        invalid.push((payload, "image must be an authorized name or name:tag"));
     }
     for key in ["1INVALID", "PVISOR_KRUN_RUNNER_SPEC", "AGENTCTL_CONTROL"] {
         let mut payload = request_json();
@@ -2252,7 +2250,7 @@ async fn invalid_runtime_spec_is_rejected_before_admission_and_runtime_calls() {
             env: validated.env,
             cpu_millis: validated.cpu_millis,
             memory_bytes: validated.memory_bytes,
-            e2b: None,
+            protocol: Default::default(),
         };
         let validation_error = crate::daemon::runtime::validate_spec(&spec).unwrap_err();
         assert!(
@@ -2801,7 +2799,7 @@ async fn native_factory_rejects_occupied_v1_before_daemon_migration() {
             state_dir: directory.path().to_path_buf(),
             owner,
             cgroup_root: directory.path().join("unused-cgroup"),
-            images_dir: directory.path().join("unused-images"),
+            legacy_dir: Some(directory.path().join("unused-images")),
             executable: directory.path().join("unused-executable"),
         })?;
         Ok(Arc::new(runtime) as Arc<dyn Runtime>)

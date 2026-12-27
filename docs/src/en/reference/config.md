@@ -59,8 +59,9 @@ workload-aware-memory-offloading = true
 
 | Option | Default / meaning |
 | --- | --- |
-| `--images-dir PATH` | Required: trusted directory of local `<key>.json` manifests |
-| `--images-max-bytes N` | Optional soft target for the prepared image store; automatic GC reclaims unreferenced data and never deletes referenced templates |
+| `--sandbox-image [NAME=]IMAGE` | Repeat to authorize local images for both SDKs. For existing manifests only, use `--images-dir PATH` instead. |
+| `--e2b-cpu-millis` / `--e2b-memory-mib` | Per-instance defaults: 1000 millicores and 512 MiB |
+| `--images-max-bytes N` | Opt into periodic shared pool pruning with a soft byte target |
 | `--cgroup-root PATH` | Required: writable delegated cgroup v2 with CPU/memory/PID enabled and `cgroup.kill` |
 | `--listen ADDRESS` | `127.0.0.1:8080` |
 | `--public-endpoint HOST:PORT` | Externally routed authority without scheme/path; required behind a proxy and for wildcard/port-zero listeners |

@@ -359,11 +359,11 @@ pub(super) fn start(options: StartOptions) -> Result<ServiceStatus> {
         services.cache_image_store = config.image_store.map(std::path::absolute).transpose()?;
     }
     if services.sandbox {
-        services.images_dir = Some(std::path::absolute(
-            services
-                .images_dir
-                .unwrap_or_else(|| crate::templates::DEFAULT_IMAGES.into()),
-        )?);
+        ensure!(
+            !services.sandbox_image.is_empty() || services.images_dir.is_some(),
+            "select at least one local image with --sandbox-image"
+        );
+        services.images_dir = services.images_dir.map(std::path::absolute).transpose()?;
         services.cgroup_root = services.cgroup_root.map(std::path::absolute).transpose()?;
     }
     let pressure = options
@@ -428,6 +428,11 @@ pub(super) fn start(options: StartOptions) -> Result<ServiceStatus> {
     }
     if launch.services.sandbox {
         command.envs(runtime::supervisor_environment(std::env::vars_os()));
+        for key in ["PVISOR_DOCKER_HOME", "PVISOR_IMAGE_STORE", "XDG_DATA_HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         for key in ["OPEN_SANDBOX_API_KEY", "E2B_API_KEY"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);

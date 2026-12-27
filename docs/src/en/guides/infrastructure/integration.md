@@ -29,7 +29,7 @@ Conditional support requires checking the executor, profile, and configuration. 
 
 Native execution checkpoints currently require supported VM profiles with no networking and private RAM. Restoration requires the same host boot, binary, and firmware; shared pools and other configurations have separate restrictions. See the [CLI reference](../../reference/cli.md#full-vm-execution-checkpoints) for complete conditions and capability queries.
 
-The daemon implements partial OpenSandbox 1.1.0 and E2B Python SDK 2.59.0 profiles. `image prepare` uses the shared native guest engine. Official SDK core lifecycle, command and file flows have been validated on Linux x86_64/KVM with delegated cgroup v2. Full SDK conformance and daemon density remain unestablished. Underlying VM/memory-pool tests do not replace those validations. The [daemon guide](../daemon/index.md#profile) owns interface and delivery requirements.
+The daemon implements partial OpenSandbox 1.1.0 and E2B Python SDK 2.59.0 profiles. Both SDKs use the shared native guest engine. Official SDK core lifecycle, command and file flows have been validated on Linux x86_64/KVM with delegated cgroup v2. Full SDK conformance and daemon density remain unestablished. Underlying VM/memory-pool tests do not replace those validations. The [daemon guide](../daemon/index.md#profile) owns interface and delivery requirements.
 
 ## Native tasks and embedded applications {#native}
 

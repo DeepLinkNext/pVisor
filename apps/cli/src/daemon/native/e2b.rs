@@ -337,7 +337,7 @@ pub(super) async fn handle(service: Service, request: Request) -> Result<Respons
     let mut response = response;
     response.headers_mut().insert(
         "x-envd-version",
-        axum::http::HeaderValue::from_static("0.10.2"),
+        axum::http::HeaderValue::from_static(super::ENVD_VERSION),
     );
     response.headers_mut().insert(
         "x-pvisor-backend",

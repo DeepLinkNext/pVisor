@@ -18,7 +18,7 @@ use axum::serve::ListenerExt;
 use clap::Subcommand;
 use std::{net::SocketAddr, path::PathBuf};
 
-use crate::{cli::COMMAND_HELP, templates};
+use crate::cli::COMMAND_HELP;
 
 #[derive(Debug, clap::Args)]
 #[command(
@@ -111,11 +111,30 @@ struct Services {
     /// Externally reachable host:port, without scheme/path. Required behind a proxy.
     #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     public_endpoint: Option<String>,
-    /// Image repository; defaults to .pvisor/images, as in image prepare.
-    #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
+    /// Required for new sandbox deployments. Repeat for more images. Use NAME=IMAGE
+    /// for registry paths or aliases. No registry pull or implicit host access.
+    #[arg(
+        long,
+        requires = "sandbox",
+        value_name = "[NAME=]IMAGE",
+        help_heading = "Sandbox server"
+    )]
+    sandbox_image: Vec<String>,
+    /// Per-sandbox E2B CPU quota for allowed images (default 1000 millicores).
+    #[arg(long, requires = "sandbox_image", help_heading = "Sandbox server")]
+    e2b_cpu_millis: Option<u64>,
+    /// Per-sandbox E2B memory for allowed images (default 512 MiB).
+    #[arg(long, requires = "sandbox_image", help_heading = "Sandbox server")]
+    e2b_memory_mib: Option<u64>,
+    /// Read existing native manifests only, never an implicit host catalog.
+    #[arg(
+        long,
+        hide = true,
+        requires = "sandbox",
+        conflicts_with = "sandbox_image"
+    )]
     images_dir: Option<PathBuf>,
-    /// Soft target for the prepared image store; unreferenced data is
-    /// reclaimed automatically and referenced data is never removed.
+    /// Opt in to periodic shared image pruning with this soft storage target.
     #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     images_max_bytes: Option<u64>,
     /// Existing delegated cgroup v2 subtree for per-sandbox process-tree limits.
@@ -221,6 +240,9 @@ async fn serve(
         listen,
         allow_insecure_listen,
         public_endpoint,
+        sandbox_image,
+        e2b_cpu_millis,
+        e2b_memory_mib,
         images_dir,
         images_max_bytes,
         cgroup_root,
@@ -257,10 +279,15 @@ async fn serve(
             !listen.ip().is_unspecified() || public_endpoint.is_some(),
             "wildcard listen requires an explicit public endpoint"
         );
-        let images_dir = images_dir
-            .unwrap_or_else(|| templates::DEFAULT_IMAGES.into())
-            .canonicalize()?;
-        image_maintenance_images = Some(images_dir.clone());
+        let images_dir = if sandbox_image.is_empty() {
+            Some(
+                images_dir
+                    .context("select at least one local image with --sandbox-image")?
+                    .canonicalize()?,
+            )
+        } else {
+            None
+        };
         let cgroup_root = cgroup_root
             .ok_or_else(|| anyhow::anyhow!("sandbox requires --cgroup-root"))?
             .canonicalize()?;
@@ -275,6 +302,20 @@ async fn serve(
         // authority and a bind failure never starts detached services.
         let listener = tokio::net::TcpListener::bind(listen).await?;
         let config = Config {
+            e2b: if let Some(dir) = &images_dir {
+                sandbox::E2bAdmission::Legacy(dir.clone())
+            } else {
+                let cpu_millis = e2b_cpu_millis.unwrap_or(1000);
+                let memory_bytes = e2b_memory_mib
+                    .unwrap_or(512)
+                    .checked_mul(1024 * 1024)
+                    .context("E2B memory overflow")?;
+                crate::sandbox_validation::validate_resources(cpu_millis, memory_bytes)?;
+                sandbox::E2bAdmission::Local {
+                    cpu_millis,
+                    memory_bytes,
+                }
+            },
             state_dir: state.clone(),
             api_key: std::env::var("OPEN_SANDBOX_API_KEY")
                 .ok()
@@ -291,13 +332,21 @@ async fn serve(
             max_timeout_seconds,
         };
         let daemon = Daemon::open_native(config, warm_pool, |owner| {
-            let runtime = NativeRuntime::new(NativeRuntimeConfig {
+            let mut runtime = NativeRuntime::new(NativeRuntimeConfig {
                 state_dir: runtime_state.canonicalize()?,
                 owner,
                 cgroup_root,
-                images_dir,
+                legacy_dir: images_dir.clone(),
                 executable: executable.clone(),
             })?;
+            if !sandbox_image.is_empty() {
+                let store = pvisor::docker::Store::discover()?;
+                runtime.allow_images(&store, &sandbox_image)?;
+                image_maintenance_images = Some((store, None));
+            } else if let Some(dir) = images_dir {
+                image_maintenance_images =
+                    Some((pvisor::docker::Store::open(dir.join("store"))?, Some(dir)));
+            }
             if memory_pool {
                 let (config, socket) = contracts::PoolConfig::ensure_mode(
                     &runtime_state.canonicalize()?,
@@ -349,10 +398,10 @@ async fn serve(
             .transpose()?;
     }
     let cache_endpoint = cache.as_ref().map(|cache| cache.endpoint().to_owned());
-    let image_maintenance = if let (Some((daemon, _)), Some(images_dir)) =
+    let image_maintenance = if let (Some((daemon, _)), Some((store, legacy_dir))) =
         (sandbox_service.as_ref(), image_maintenance_images)
     {
-        Some(daemon.start_image_maintenance(images_dir, images_max_bytes, cache_endpoint)?)
+        Some(daemon.start_image_maintenance(store, legacy_dir, images_max_bytes, cache_endpoint)?)
     } else {
         None
     };
@@ -824,6 +873,33 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn local_sandbox_images_require_explicit_service_selection() {
+        for option in ["--sandbox-image", "--e2b-cpu-millis", "--e2b-memory-mib"] {
+            assert!(Args::try_parse_from(["pvisor daemon", "start", option, "512"]).is_err());
+        }
+        let services = Args::try_parse_from([
+            "pvisor daemon",
+            "start",
+            "--sandbox-server",
+            "--cgroup-root",
+            "/group",
+            "--sandbox-image",
+            "agent:v1",
+            "--sandbox-image",
+            "python=team/python:3",
+            "--e2b-cpu-millis",
+            "1500",
+            "--e2b-memory-mib",
+            "768",
+        ])
+        .unwrap()
+        .services();
+        assert_eq!(services.sandbox_image, ["agent:v1", "python=team/python:3"]);
+        assert_eq!(services.e2b_cpu_millis, Some(1500));
+        assert_eq!(services.e2b_memory_mib, Some(768));
     }
 
     #[test]

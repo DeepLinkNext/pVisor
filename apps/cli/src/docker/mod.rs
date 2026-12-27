@@ -155,15 +155,14 @@ pub(super) enum ContainerCommand {
     help_template = crate::cli::COMMAND_HELP
 )]
 pub(super) enum ImageCommand {
-    /// Prepare a local VM template for the sandbox server.
-    Prepare(crate::templates::PrepareImage),
-    /// Manage ordered sources for prepared images.
-    Registry(crate::templates::Registry),
+    /// Manage sources only for explicit legacy catalog transfers.
+    #[command(hide = true)]
+    Registry(crate::legacy_images::Registry),
     Build(Box<build::Build>),
     Pull(transfer::Pull),
     Push(transfer::Push),
     /// Publish a lazy image to a directory, S3 or GCS.
-    Publish(transfer::Push),
+    Publish(transfer::Publish),
     #[command(visible_alias = "list")]
     Ls(ListImages),
     #[command(visible_alias = "remove")]
@@ -211,11 +210,11 @@ impl DockerCommand {
             Self::Image { command } => match command {
                 ImageCommand::Build(args) => Self::Build(*args),
                 ImageCommand::Pull(args) => Self::Pull(args),
-                ImageCommand::Push(args) | ImageCommand::Publish(args) => Self::Push(args),
+                ImageCommand::Push(args) => Self::Push(args),
+                ImageCommand::Publish(args) => Self::Push(args.into()),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
-                | ImageCommand::Prepare(_)
                 | ImageCommand::Registry(_)
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
@@ -546,10 +545,10 @@ pub(super) struct List {
     format: Option<String>,
 }
 
-/// List local images or prepared templates.
+/// List local images.
 #[derive(Debug, Args)]
 pub(super) struct ListImages {
-    /// Query the prepared-template catalog instead of ordinary images.
+    /// Compatibility: query a legacy catalog instead of ordinary images.
     #[arg(long)]
     images_dir: Option<PathBuf>,
     /// Print only image IDs.
@@ -577,7 +576,7 @@ pub(super) struct Logs {
 }
 #[derive(Debug, Args)]
 pub(super) struct Inspect {
-    /// Query a prepared template without resolving or downloading it.
+    /// Compatibility: inspect a legacy record without downloading it.
     #[arg(long, conflicts_with = "files")]
     images_dir: Option<PathBuf>,
     /// Format each result as json or with a template.
@@ -783,9 +782,6 @@ pub(super) fn run(
         } => Store::discover()?
             .set_branch_offloaded(&child, false)
             .map(|()| 0),
-        DockerCommand::Image {
-            command: ImageCommand::Prepare(args),
-        } => args.run().map(|()| 0),
         DockerCommand::Image {
             command: ImageCommand::Registry(args),
         } => args.run().map(|()| 0),
