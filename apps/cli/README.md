@@ -188,15 +188,19 @@ from `review --json` at `review_context.review_id`. If unavailable, do not
 fall back to an unguarded apply. Checkpoints and stages with a pending or
 unreadable apply ledger do not provide this handoff.
 
-`apply SOURCE --reviewed ID --path src` rechecks the same plan as the
-interactive picker. It binds the execution, workspace generation, most
+`apply SOURCE --reviewed ID --path src` rechecks the inventory, not the path
+selection. It binds the execution, workspace generation, most
 recent committed batch, writeback scope and the entire staged inventory.
 Regular files are streamed in full, including binary files and files omitted
 from the bounded diff. A changed symlink, unselected edit or partial apply
 also requires a fresh review. A mismatch blocks preview and execution (exit 3).
 The ID is not an approval, a snapshot or a reservation: keep external writers
 out of the stage throughout review and apply. Target conflict checks still
-apply. Without `--reviewed`, commands resolve their source independently.
+apply. For an approval handoff, pass the nonempty preview's `approval_id`
+back with `--approved` and exactly the same source, scope and selection.
+This binds the selected entries and required dependencies, not just the
+inventory. The picker uses the same binding. These IDs detect drift; they
+do not authenticate the approver. See the [offline exercise](../../examples/pvisor/02-changeset-management/README.md).
 
 After partial acceptance, review the remaining inventory again. Use the new
 `drop SOURCE --reviewed ID` suggestion only to discard **all** of it, including
@@ -288,7 +292,7 @@ imply running. Live pause is `paused`, cancellation teardown is `cancelling`, an
 confirmed native suspension is `hibernated`. The selected Execution and applied
 history position come from one atomic `Execution::snapshot()` observation.
 
-Status JSON uses `schema_version: 2`: `run` is a display summary, with an explicit
+Status JSON uses `schema_version: 3`: `run` is a display summary, with an explicit
 `stage` and a possibly shortened `command` (`command_truncated`). Historical
 `checkpoints` and `apply_history` arrays are replaced by
 `workspace_checkpoint_count` and `apply_batch_count`; `execution` contains counts
@@ -296,6 +300,10 @@ rather than capture/resume/fork receipt maps. Observations contain aggregate
 counters, their live/durable source and at most five bounded denied samples.
 Full Run records and per-path tables are not returned. Live owners also provide
 `execution_progress` (applied position, queued/in-flight counts and uncertainty).
+`apply_batch_count` includes pending attempts; `apply_summary` distinguishes
+committed and pending records. `review SOURCE --history [--json]` lists
+batch IDs, phases and paths without recovering or retrying writes. A missing
+`review_id` blocks approval; check `review_context.unavailable_reason`.
 Use checkpoint list/review and the retained owning records for details. Live
 protocol 2 reports an incompatible old owner instead of guessing its schema;
 drain old Sessions through their owning executable before replacing an installation.

@@ -114,7 +114,8 @@ The schema number belongs to the output format, not the CLI as a whole. `status 
 | `workspace_checkpoint_count` | Number of workspace checkpoints |
 | `execution` | Durable Session state, suspended head, active Execution and checkpoint/capture/resume/fork request counts; null without native handoff |
 | `workspace_generation` | Integer, or null without an overlay |
-| `apply_batch_count` | Number of previous apply batches |
+| `apply_batch_count` | All recorded batches, including incomplete ones |
+| `apply_summary` | `committed`, `pending`, `batch_id`, `phase`. The last two describe the latest pending batch, otherwise the latest commit. Missing summary from an older owner means unknown. |
 | `observations.filesystem/network` | Aggregate counters with `source` (`live` or `durable`), overflow counts and at most five bounded denied samples; null when unavailable |
 | `filesystem` | `changed_files`, `whiteouts`, `sample_paths`, `samples_truncated`; null without staging |
 
@@ -138,8 +139,15 @@ adds a `diff` string to the schema-1 result. Diff bodies share 256 KiB;
 the string including skip and truncation notices is limited to 512 KiB.
 An empty string does not prove the files are unchanged. Ordinary `--json`
 and blocked or failed previews omit `diff`. Locks end before approval.
-After approval, repeat the exact source and selection with `--reviewed` and
-the preview's `plan`. If revalidation fails, start a new review.
+`plan` identifies the inventory, not the selection. A nonempty ready preview
+also returns `approval_id`. After approval repeat the same source and selection
+with `--approved` and that ID. If revalidation fails, start a new review.
+
+If `review_context.review_id` is absent, stop. Check `unavailable_reason`
+and `apply_summary` inside that context. `pending_apply` or `ledger_unreadable`
+means preserve the original stage and target. `review SOURCE --history --json`
+returns history schema 1 with `summary` and `batches` (ID, generation, phase,
+changes relative to `target`). An unreadable ledger is an error, not zero batches.
 
 All checkpoint success envelopes include `schema_version = 1`, `operation`, and `session_id`:
 

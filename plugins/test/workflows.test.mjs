@@ -27,7 +27,7 @@ const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
 if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
  (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+
- (config.json_diff?"--json-diff ":""));process.exit(0);}
+ (config.json_diff?"--json-diff ":"")+(config.approved?"--approved ":""));process.exit(0);}
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
 appendFileSync(log,JSON.stringify({args,env:{HOME:process.env.HOME,CARGO_HOME:process.env.CARGO_HOME}})+"\\n");
 if(args[0]==="--version"){console.log("pvisor fixture");process.exit(0);}
@@ -49,6 +49,10 @@ if(args[0]==="spawn"||args[0]==="fork"){
 const code=Number(readFileSync(stage+"/result","utf8"));
 const candidate=config.candidate??"new";
 const plan="plan-"+candidate;
+const approval="selection-v1:"+(candidate==="new"?"a":"b").repeat(64);
+if(args.includes("--approved")&&args[args.indexOf("--approved")+1]!==approval){
+ console.error("apply plan changed; review again");process.exit(3);
+}
 if(args[0]==="apply"&&args.includes("--reviewed")&&args[args.indexOf("--reviewed")+1]!==plan){
  console.error("apply plan changed; review again");process.exit(3);
 }
@@ -102,6 +106,7 @@ if(args[0]==="status"&&args.includes("--review")){
    source:{stage},scope:{kind:"project",target:process.cwd()},
    selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
+   approval_id:config.approved?approval:undefined,
    diff:args.includes("--json-diff")&&!config.omit_diff?"+inline "+candidate:undefined,...config.preview,
    plan:config.missing_plan?undefined:config.plan_change&&count%2===0?"plan-changed":plan}));
  }else{
@@ -406,6 +411,29 @@ async function hostApply(kind, f, input, approve) {
 }
 
 for (const kind of ["pi", "dsh"]) {
+  test(`${kind} requires the original selection approval and never downgrades`, async (t) => {
+    const f = await fixture(t);
+    const { selector } = await f.backend.run({ argv: ["true"] });
+    const request = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
+    const current = { approved: true, json_diff: true };
+    for (const approval_id of [null, "plan-new"]) {
+      await f.configure({ ...current, preview: { approval_id } });
+      await assert.rejects(hostApply(kind, f, request, () => assert.fail("unexpected prompt")), /UNAVAILABLE/);
+    }
+    await f.configure(current);
+    await assert.rejects(hostApply(kind, f, request, () => f.configure({ json_diff: true })), /capability changed/);
+    await f.configure(current);
+    await assert.rejects(hostApply(kind, f, request, () => f.configure({ ...current, candidate: "changed" })), /plan changed/);
+    await assert.rejects(readFile(path.join(f.project, "published")), { code: "ENOENT" });
+    await f.configure(current);
+    await hostApply(kind, f, request, () => {});
+    const writes = (await f.calls()).filter(({args}) => args[0] === "apply" && !args.includes("--dry-run"));
+    assert.equal(writes.length, 2);
+    for (const {args} of writes) {
+      assert.deepEqual(args, ["apply", selector, "--json", "--approved", `selection-v1:${"a".repeat(64)}`, "--path=chosen.txt"]);
+    }
+  });
+
   for (const jsonDiff of [false, true]) for (const changed of [false, true]) {
     test(`${kind} binds selection and plan through ${jsonDiff ? "combined" : "legacy"} approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
       const f = await fixture(t);

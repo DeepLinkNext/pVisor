@@ -32,7 +32,7 @@ export function validPlanIdentity(value) {
 }
 
 /** Present a native JSON plan and its scoped text preview. */
-export function presentApplyPreview(result, input, { diff = "", jsonDiff = false } = {}) {
+export function presentApplyPreview(result, input, { diff = "", jsonDiff = false, approvedSelection = false } = {}) {
   const lines = [
     "Apply preview — this request wrote no project files.",
     `Project: ${quote(result.project)}`,
@@ -64,6 +64,11 @@ export function presentApplyPreview(result, input, { diff = "", jsonDiff = false
     plan.scope.target === result.project;
   const transportReady = result.exit_code === 0 && !result.interrupted && !result.signal && !result.truncated;
   const hasChanges = plan.selected.length + plan.required.length > 0;
+  if (approvedSelection && hasChanges && ["ready", "preview"].includes(plan.status) &&
+      (typeof plan.approval_id !== "string" || !/^selection-v1:[0-9a-f]{64}$/.test(plan.approval_id))) {
+    return { ...result, summary: "UNAVAILABLE — missing selection approval ID; obtain a fresh preview.",
+      approval_ready: false, preview_state: "unavailable", diff: "" };
+  }
   const ready = scopeMatches && transportReady && ["ready", "preview"].includes(plan.status) &&
     plan.blockers.length === 0 && hasChanges && validPlanIdentity(plan.plan);
   lines.push(`Status: ${plan.status}`);

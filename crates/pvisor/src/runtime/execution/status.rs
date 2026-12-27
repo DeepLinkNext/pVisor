@@ -130,6 +130,7 @@ mod tests {
             execution_blocker: None,
             workspace_checkpoint_count: 0,
             apply_batch_count: 0,
+            apply_summary: None,
             filesystem: None,
             filesystem_observation: None,
             network_observation: None,

@@ -199,7 +199,9 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
                 Some("container") => store.inspect_container(selector)?,
                 _ => match store.find_container(selector)? {
                     Some(container) => store.container_metadata(&container)?,
-                    None => store.inspect_image(selector)?,
+                    None => store
+                        .find_image_metadata(selector)?
+                        .with_context(|| format!("No such container or image: {selector}"))?,
                 },
             }
         };

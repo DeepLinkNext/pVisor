@@ -266,6 +266,18 @@ impl Project {
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
         expand_value(&mut value, &variables)?;
+        if let Some(services) = value
+            .get("services")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (name, service) in services {
+                ensure!(
+                    service.get("networks").is_none(),
+                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
+                    name.as_str().unwrap_or_default()
+                );
+            }
+        }
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
         let name = name

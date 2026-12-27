@@ -461,7 +461,10 @@ lists `--json-diff`, a single dry run returns the plan and bounded selected
 diff under the same locks. A failed or malformed response stops approval
 without retrying. Older runtimes with `--reviewed` use a JSON preview, a
 plan-checked text dry run and a second JSON plan check before prompting.
-After confirmation it submits that same plan, stage and path selection once.
+If `--approved` is advertised, the adapter requires a selection-bound
+`approval_id` from the preview and submits it with the original paths once.
+Missing proof or a capability change stops the operation. Older CLIs use
+`--reviewed` with the retained inventory ID and the same frozen selection.
 If the stage changes while you decide, review it again and start a new request.
 The plugin never refreshes the plan under an existing approval.
 The summary does not certify tests or provide a transaction across files.

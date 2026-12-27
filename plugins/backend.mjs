@@ -75,20 +75,20 @@ export function selection(paths) {
   return [...new Set(paths)];
 }
 
-/** The native plan binds the inventory, not the caller's path selection. */
+/** Retain the original selection even on older inventory-only runtimes. */
 export async function applyWithApproval(client, input, confirm, signal) {
   fields(input, ["selector", "paths"]);
   const request = { selector: input.selector, paths: selection(input.paths) };
   const preview = await client.operate("preview", request, signal);
   if (preview.preview_state === "no_changes" && !failed(preview)) return preview;
   if (failed(preview) || !preview.approval_ready) throw new Error(preview.summary);
-  const { plan, source } = JSON.parse(preview.stdout);
+  const { plan, approval_id, source } = JSON.parse(preview.stdout);
   if (!validPlanIdentity(plan) || source?.stage !== request.selector) {
     throw new Error("Missing or mismatched native apply plan identity");
   }
   if (await confirm(preview) !== true) return;
   signal?.throwIfAborted();
-  return client.operate("apply", request, signal, plan);
+  return client.operate("apply", request, signal, approval_id ?? plan);
 }
 
 /** Shared validation also lets fanout reject every malformed task before starting any. */
@@ -728,14 +728,18 @@ export class Backend {
         diff_status: detail.exit_code !== 0 || detail.interrupted ? "unavailable" :
           detail.truncated ? "truncated" : "separate_observation" };
     }
-    const { binary, jsonDiff } = await resolveRuntimeInfo(this.binary, { reviewedApply: selecting });
+    const { binary, jsonDiff, approvedSelection } = await resolveRuntimeInfo(this.binary, { reviewedApply: selecting });
     let args;
     if (selecting) {
       args = ["apply", task.stage, "--json"];
       if (action === "preview") {
         args.push("--dry-run");
         if (jsonDiff) args.push("--json-diff");
-      } else args.push("--reviewed", reviewedPlan);
+      } else {
+        const bound = reviewedPlan.startsWith("selection-v1:");
+        if (bound !== approvedSelection) throw new Error("Approval capability changed; obtain a fresh preview");
+        args.push(bound ? "--approved" : "--reviewed", reviewedPlan);
+      }
       args.push(...pathArgs);
     } else {
       args = [action, task.stage];
@@ -764,7 +768,7 @@ export class Backend {
       signal?.throwIfAborted();
     }
     if (action !== "preview") return result;
-    const initial = presentApplyPreview(result, input, { jsonDiff });
+    const initial = presentApplyPreview(result, input, { jsonDiff, approvedSelection });
     if (jsonDiff || !initial.approval_ready) return initial;
     // JSON and diff require separate reads; bind the display to a revalidated native plan.
     const plan = JSON.parse(initial.stdout).plan;
@@ -779,7 +783,7 @@ export class Backend {
         summary: `${initial.summary}\nThe reviewed text preview failed. No approval requested; obtain a fresh preview.` };
     }
     const fresh = { ...task, ...await execute(binary, args, { cwd: task.project, signal, outputLimit: REVIEW_LIMIT }) };
-    const shown = presentApplyPreview(fresh, input, { diff: detail.stdout });
+    const shown = presentApplyPreview(fresh, input, { diff: detail.stdout, approvedSelection });
     if (!shown.approval_ready) return shown;
     if (plan !== JSON.parse(shown.stdout).plan) {
       return { ...shown, approval_ready: false, preview_state: "unavailable", diff: "",

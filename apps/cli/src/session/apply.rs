@@ -23,10 +23,14 @@ pub(crate) struct ApplyArgs {
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
-    /// Require the source and staged contents from review --json (review_context.review_id).
+    /// Check the entire reviewed inventory, not the path selection.
     #[arg(long, value_name = "ID")]
     #[serde(default)]
     pub reviewed: Option<String>,
+    /// Require the exact nonempty selection and dependencies from a dry run's approval_id.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["reviewed", "interactive"])]
+    #[serde(default)]
+    pub approved: Option<String>,
     /// Apply recorded system-root changes as root instead of the project scope.
     /// Requires a root-created stage in root-controlled storage; sudo apply of
     /// another user's stage is unsupported by same-UID task locks. This is not an
@@ -100,7 +104,14 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
                     )
                 })
         });
-    let invalid = if invalid_selection {
+    let invalid = if args
+        .approved
+        .as_deref()
+        .is_some_and(|id| !id.starts_with("selection-v1:"))
+        || args.approved.is_some() && !positive
+    {
+        Some("--approved requires a preview approval_id and the same explicit selection")
+    } else if invalid_selection {
         Some("apply selection must be relative without '..'")
     } else if args.json && !positive {
         Some("--json requires --all, --path or --include")
@@ -193,7 +204,9 @@ fn apply_request(
         },
         all: args.all,
         dry_run,
-        expected_plan: args.reviewed.clone().or(expected_plan),
+        expected_plan: expected_plan
+            .or_else(|| args.approved.clone())
+            .or_else(|| args.reviewed.clone()),
     }
 }
 
@@ -258,6 +271,11 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
     if let Some(target) = &response.scope.target {
         println!("{} target: {}", response.scope.kind, target.display());
     }
+    if let Some(id) = &response.approval_id {
+        println!(
+            "Selection ID: {id} (repeat the same selection with --approved instead of --reviewed)"
+        );
+    }
     for (name, changes) in [
         ("selected", &response.selected),
         ("required", &response.required),
@@ -296,14 +314,16 @@ fn outcome(response: &ApplyCommandResponse) -> String {
     let stage = crate::terminal::shell::quote_path(&response.source.stage);
     let execution = response.execution.as_ref();
     if execution.is_some_and(|e| e.recovery_required) {
-        return "Recovery required: some target changes may have been written. Preserve the stage, apply-ledger.json and recovery evidence. Compare the target with the ledger and reconcile before retrying or dropping.".into();
+        return format!(
+            "Recovery required: some target changes may have been written. Preserve the stage, apply-ledger.json and target. Do not retry or drop.\nInspect recorded paths: pvisor review {stage} --history"
+        );
     }
     if response.status == "error" || execution.is_some_and(|e| e.error.is_some()) {
         return "Apply failed. Some target changes may have been written. Preserve the stage and check the target and ledger before retrying or dropping.".into();
     }
     if response.status == "blocked" {
         return format!(
-            "No target changes were made (blocked during preflight).\nResolve the blocker first. For a pending or unreadable ledger, preserve the stage and reconcile before retrying or dropping.\nReview again: pvisor review {stage} --diff"
+            "No target changes were made (blocked during preflight).\nResolve the blocker first. For a pending or unreadable ledger, preserve the stage and inspect: pvisor review {stage} --history\nReview again: pvisor review {stage} --diff"
         );
     }
     let ApplyCommandRemaining {
@@ -595,8 +615,8 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
                             b'd' if exit_code(&preview) == 0 && preview.plan.is_some() => {
                                 preview = preview_diff(args, preview.plan.clone())?;
                             }
-                            b'a' if exit_code(&preview) == 0 && preview.plan.is_some() => {
-                                let execution = request(args, false, preview.plan.clone())?;
+                            b'a' if exit_code(&preview) == 0 && preview.approval_id.is_some() => {
+                                let execution = request(args, false, preview.approval_id.clone())?;
                                 render(&execution, false)?;
                                 if execution.status == "blocked" {
                                     // Reconcile exact checks before previewing a changed tree.
@@ -782,6 +802,7 @@ mod tests {
             }),
             candidates: vec![],
             plan: None,
+            approval_id: None,
             picker: None,
         }
     }
@@ -833,7 +854,8 @@ mod tests {
         response.execution.as_mut().unwrap().recovery_required = true;
         let text = outcome(&response);
         assert!(text.contains("Recovery required") && text.contains("apply-ledger.json"));
-        assert!(!text.contains("Apply succeeded") && !text.contains("pvisor review"));
+        assert!(!text.contains("Apply succeeded") && !text.contains("--diff"));
+        assert!(text.contains("pvisor review '/stage with spaces' --history"));
     }
 
     #[derive(Debug, clap::Parser)]

@@ -35,10 +35,13 @@ read -r -p 'Review ID: ' REVIEW_ID
 pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --dry-run --diff
 ```
 
-Only after checking the target, selected changes and required dependencies, execute the **same selection** with the **same ID**:
+Check the target, selected changes and required dependencies. Copy the preview's
+**Selection ID** (not the inventory ID). If missing, stop. After approval,
+execute the same selection with that ID:
 
 ```bash
-pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --json
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit --approved "${APPROVAL_ID:?}" --path src --json
 ```
 
 Check the exit code, `status`, `execution` and `remaining`. A partial apply invalidates the old ID. For another batch, review again. A stale plan is a refusal, not permission to retry unguarded.
@@ -52,6 +55,32 @@ Stop other writers during apply: these checks cannot make a multi-file update at
 `apply-ledger.json` persists batch progress so an interrupted apply can recover. Recovery accepts already-applied content only when it matches the expected result; any other target change is still an error. Inspect conflicts and keep external edits before retrying.
 
 When `apply --json` reports `execution.recovery_required`, preserve the stage and ledger. Use `apply_id` to correlate the attempt. A missing applied count or an unconfirmed ledger means the response lacks a verified record of the effect. Reconcile the original batch before retrying or dropping the stage.
+
+## Taking over an interrupted batch {#handoff}
+
+Stop writers and retain the target, stage and original response. Check:
+
+```bash
+pvisor status edit --json
+pvisor review edit --history
+pvisor review edit --json
+```
+
+`completed` refers to the workload. Match `execution.apply_id` from the
+receipt to the batch and compare its listed paths with the original baseline,
+the proposed results and the current target. Paths are relative to the
+reported overlay target. The ledger alone cannot prove today's file contents.
+
+| Phase | What the next operator can conclude |
+| --- | --- |
+| `prepared` | Intent recorded. Any subset may have reached the target. Do not assume zero writes. |
+| `target_applied` | Target writes recorded; cleanup or finalization remains pending. Do not replay. |
+| `committed` | The batch committed. Check current files and any separate cleanup warning before continuing. |
+
+If a batch is pending, the ledger is unreadable or `recovery_required` was true,
+do not edit the ledger, retry, discard or remove. Escalate with the batch ID,
+history, original response and protected copies of the evidence. This inspection
+does not authorize automatic repair. For approval handoffs, see [CI](ci.md#approval).
 
 ## Discard remaining changes
 

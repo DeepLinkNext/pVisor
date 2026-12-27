@@ -57,7 +57,7 @@ impl Format {
                     && field
                         .chars()
                         .all(|c| c == '.' || c == '_' || c.is_ascii_alphanumeric()),
-                "unsupported format expression; use .Field, json .Field, or index .Field \"key\""
+                "unsupported format expression; use .Field, json .Field, or index .Field \"key\". Go template loops are not supported; for mounts use --format '{{{{json .Mounts}}}}'"
             );
             let mut path: Vec<_> = field
                 .trim_start_matches('.')

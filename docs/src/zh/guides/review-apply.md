@@ -35,10 +35,12 @@ read -r -p 'Review ID: ' REVIEW_ID
 pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --dry-run --diff
 ```
 
-核对写回目标、选中改动和必要依赖后，使用**同一个 ID、同一组选择条件**执行：
+核对写回目标、选中改动和必要依赖。复制预览中的 **Selection ID**（不是清单 ID）。
+若缺失则停止。批准后，使用该 ID 和相同选择条件执行：
 
 ```bash
-pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --json
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit --approved "${APPROVAL_ID:?}" --path src --json
 ```
 
 检查退出码、`status`、`execution` 和 `remaining`。部分接受后旧 ID 失效。下一批操作需要重新审查。计划过期时不要去掉校验重试。
@@ -52,6 +54,29 @@ pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --json
 `apply-ledger.json` 持久记录批次进度，用于中断后的恢复。恢复只接受与预期结果一致的已应用内容；目标出现其他变化时仍然报错。重试前先检查冲突并保留外部改动。
 
 `apply --json` 返回 `execution.recovery_required` 时，保留暂存区与 ledger，用 `apply_id` 关联该次操作。已应用数量缺失或 ledger 未确认，表示响应中缺少经验证的写入结果。重试或丢弃暂存区前先核对原批次。
+
+## 接手中断的批次 {#handoff}
+
+先停止其他写入进程，保留目标、暂存区和原始响应，再检查：
+
+```bash
+pvisor status edit --json
+pvisor review edit --history
+pvisor review edit --json
+```
+
+`completed` 指工作负载结束。用回执的 `execution.apply_id` 找到批次，按路径核对原始基线、
+提案与当前目标。路径相对输出中的 overlay 目标目录。账本不能证明文件当前内容。
+
+| 阶段 | 接班人可以确认什么 |
+| --- | --- |
+| `prepared` | 意图已记录，可能有部分路径已写入，不能推断为零。 |
+| `target_applied` | 目标写入已记录，清理或收尾尚未完成，不要重复执行。 |
+| `committed` | 该批次已提交。继续前核对实际文件和单独的清理警告。 |
+
+如有未完成的批次、账本不可读或此前返回 `recovery_required=true`，不要手改账本、重试、
+丢弃或删除。将批次 ID、历史、原始响应和妥善保护的证据副本移交维护者。
+核对不代表可以自动修复。审批交接见 [CI 指南](ci.md#approval)。
 
 ## 丢弃剩余改动
 

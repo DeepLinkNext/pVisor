@@ -287,14 +287,45 @@ impl Store {
             .enumerate()
             .filter(|(_, m)| m.staged)
             .collect();
-        let (index, selected) = if let Some(target) = mount {
-            staged.iter().copied().find(|(_, m)| m.target == target).context("--mount must exactly name a staged bind guest target; ordinary mounts cannot be reviewed/applied/dropped")?
-        } else {
-            ensure!(
-                staged.len() == 1,
-                "container requires exactly one staged bind to omit --mount; select an exact guest target"
-            );
-            staged[0]
+        let available = || {
+            if staged.is_empty() {
+                return "no staged binds configured; only :stage binds support review/apply/drop"
+                    .to_owned();
+            }
+            let targets = staged
+                .iter()
+                .map(|(_, m)| format!("{:?}", m.target))
+                .collect::<Vec<_>>();
+            let mut message = format!("available guest targets: {}", targets.join(", "));
+            if let Some(path) = staged
+                .iter()
+                .filter_map(|(_, m)| m.target.to_str())
+                .find(|path| !path.chars().any(char::is_control))
+            {
+                let quoted = path.replace('\'', "'\\''");
+                message.push_str(&format!(
+                    ". Example: pvisor review {} --mount '{quoted}' --diff",
+                    instance.id
+                ));
+            }
+            message
+        };
+        let (index, selected) = match mount {
+            Some(target) => staged
+                .iter()
+                .copied()
+                .find(|(_, m)| m.target == target)
+                .with_context(|| {
+                    format!(
+                        "--mount must exactly name a staged bind guest target; {}",
+                        available()
+                    )
+                })?,
+            None if staged.len() == 1 => staged[0],
+            None => bail!(
+                "container requires exactly one staged bind to omit --mount; {}",
+                available()
+            ),
         };
         ensure!(
             !instance.generation.is_empty(),

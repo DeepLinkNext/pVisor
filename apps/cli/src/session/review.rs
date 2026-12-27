@@ -32,7 +32,11 @@ pub(crate) struct ReviewArgs {
     /// Review the staged files saved in this workspace checkpoint.
     #[arg(long)]
     pub checkpoint: Option<String>,
-    /// Emit the complete versioned Run Bundle.
+    /// Inspect recorded writeback batches and affected paths without retrying a write.
+    #[arg(long, conflicts_with_all = ["checkpoint", "diff"])]
+    #[serde(default)]
+    pub history: bool,
+    /// Emit the versioned Run Bundle, or the writeback report with --history.
     #[arg(long)]
     pub json: bool,
     /// Show bounded project-only unified diffs; --json retains all environment changes.
@@ -54,13 +58,50 @@ pub(crate) fn review(
         args.mount.is_none(),
         "review source must be pinned before dispatch"
     );
+    let session = pvisor::session_service::SessionSelection {
+        selector: args.selector,
+        storage: args.output_dir,
+    };
+    if args.history {
+        use pvisor_core::overlay::ApplyRecordState;
+        let history = pvisor::session_service::SessionService::apply_history(context, &session)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&history)?);
+            return Ok(());
+        }
+        println!(
+            "Writeback history for {} (paths relative to {:?})",
+            history.session_id, history.target
+        );
+        println!(
+            "Stage: {:?}; {} committed, {} pending",
+            history.stage_state, history.summary.committed, history.summary.pending
+        );
+        for batch in history.batches {
+            let meaning = match batch.phase {
+                ApplyRecordState::Prepared => "unconfirmed: some files may have been written",
+                ApplyRecordState::TargetApplied => "target writes recorded; finalization pending",
+                ApplyRecordState::Committed => "committed; verify current files separately",
+            };
+            println!(
+                "Batch {:?} (generation {}): {meaning}",
+                batch.apply_id, batch.generation
+            );
+            for change in batch.changes {
+                println!("  {:?} {:?}", change.kind, change.relative_path());
+            }
+        }
+        if history.summary.pending > 0 {
+            println!(
+                "RECOVERY REQUIRED: stop writers. Preserve the stage, ledger and target. Compare the listed paths with the original baseline and proposed results; escalate with the batch ID. Do not edit the ledger, retry, drop or remove."
+            );
+        }
+        return Ok(());
+    }
     let response = pvisor::session_service::SessionService::review(
         context,
         pvisor::session_service::ReviewRequest {
-            session: pvisor::session_service::SessionSelection {
-                selector: args.selector,
-                storage: args.output_dir,
-            },
+            session,
             checkpoint: args.checkpoint,
         },
     );
@@ -114,9 +155,30 @@ pub(crate) fn review(
     }
 
     println!("pVisor review — {}", bundle.run.run_id);
+    if matches!(
+        context.unavailable_reason,
+        Some("pending_apply" | "ledger_unreadable")
+    ) {
+        println!(
+            "WRITEBACK BLOCKED: {}. This inventory is not approval to apply or discard. Preserve the stage, ledger and target.",
+            if context.unavailable_reason == Some("pending_apply") {
+                "pending apply"
+            } else {
+                "unreadable ledger"
+            }
+        );
+        println!(
+            "Check history: pvisor review {} --history",
+            crate::terminal::shell::quote_path(&record.stage_dir())
+        );
+    }
     println!(
-        "outcome: {:?} (exit {:?})",
-        bundle.run.state, bundle.run.exit_code
+        "outcome: {:?} (exit {})",
+        bundle.run.state,
+        bundle
+            .run
+            .exit_code
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
     );
     if handoff.partial_results {
         println!(
@@ -411,13 +473,24 @@ pub(crate) fn review(
             return Ok(());
         }
         println!("  pvisor inspect --files {stage_argument}");
-        if handoff.non_root_export_available {
+        let example = handoff.project_changes.iter().find_map(|change| {
+            let path = change.relative_path();
+            let path = path.strip_prefix(handoff.project_prefix.as_deref()?).ok()?;
+            let text = path.to_str()?;
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some(crate::terminal::shell::quote_path(path))
+        });
+        if handoff.non_root_export_available
+            && let Some(path) = &example
+        {
             println!(
-                "  pvisor export {} --output NEWDIR --path src",
+                "  pvisor export {} --output NEWDIR --path={path}",
                 stage_argument
             );
             println!(
-                "  Choose NEWDIR outside the project and stage; replace src with a project path. Export copies artifacts without accepting changes or consuming the stage. Check manifest.json for deletions; export revalidates eligibility."
+                "  Choose NEWDIR outside the project and stage. Export copies artifacts without accepting changes or consuming the stage. Check manifest.json for deletions; export revalidates eligibility."
             );
         } else {
             println!("  Project handoff unavailable via export; see the limitations above.");
@@ -428,9 +501,11 @@ pub(crate) fn review(
                     && filesystem.target == Path::new("/")
                     && record.project_apply_scope.is_some()))
         {
-            println!(
-                "  pvisor apply {stage_argument} --reviewed {id} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept"
-            );
+            if let Some(path) = example {
+                println!(
+                    "  pvisor apply {stage_argument} --reviewed {id} --path={path} --dry-run --diff  # example preview; verify selected and required paths"
+                );
+            }
             println!(
                 "  pvisor apply {stage_argument} --reviewed {id}  # interactive project picker"
             );

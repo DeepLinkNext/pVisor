@@ -1,5 +1,41 @@
 # 在 CI 中运行 Agent
 
+## 离线演练审批交接 {#approval}
+
+在源码仓库中准备好已构建的 CLI、Python 3.10+ 和 `diff`，执行：
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+```
+
+该示例在临时目录中使用已停止任务的测试记录，不启动沙箱。它预览一个删除操作，验证改成 `--all`
+会被拒绝。加 `--execute` 后，可在临时项目中确认删除，检查已提交的批次。演练不需要模型、FUSE 或 KVM。
+
+真实审批应使用同一台可信 runner、同一个 CLI、暂存区和原工作区。停止其他写入进程，
+在工作负载之外保管批准记录。用 Bash 将 `STAGE` 设为保留的绝对路径，使用 `jq`：
+
+```bash
+set -eu
+review=$(pvisor review "$STAGE" --json)
+id=$(jq -er '.review_context.review_id | strings | select(length > 0)' <<<"$review")
+preview=$(pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff)
+jq '{source,scope,selected,required,remaining,diff}' <<<"$preview"
+approval=$(jq -er 'select(.status == "ready" and (.selected | length) > 0) | .approval_id | strings | select(length > 0)' <<<"$preview")
+```
+
+将这一份预览提交人工确认。缺少 ID、被阻塞或空选集均不表示已批准。
+仅在确认后，使用可信审批步骤保留的 ID 和路径，不要在执行 job 中重新生成。
+
+```bash
+set -eu
+receipt=$(pvisor apply "$STAGE" --approved "${approval:?}" --path result.txt --json)
+jq -e '.status == "applied" and .execution.ledger_confirmed and (.execution.recovery_required == false)' <<<"$receipt"
+pvisor review "$STAGE" --history --json
+```
+
+在宿主验证 `result.txt`。失败时保留标准输出、标准错误和真实退出码，不要降级重试。
+新 runner 下载产物后仍不是原工作区；跨机时请改用单独审查的补丁。
+
 在 CI 中让 Agent 完成任务，把改动作为产物交给评审者。任务结束后上传 Stage 和运行证据；合入工作区由评审步骤决定。
 
 先准备一个能运行 `pvisor spawn --safe` 的 Linux 自托管 runner，并安装 pVisor。下面先用不需要模型凭据的脚本验证整条流程，再把命令换成你的 Agent。所需宿主能力见[平台支持](../reference/platforms.md)。

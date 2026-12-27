@@ -164,6 +164,9 @@ File staging controls acceptance of file changes. `drop` does not undo accepted 
 
 | Symptom | Check and next action |
 | --- | --- |
+| `frontend foreground process group` | Run the picker in a foreground terminal. A PTY alone is insufficient. For a CI command needing no input, omit `-it` and redirect stdin from `/dev/null`. |
+| `unsafe owner executable ancestor` | Check the executable path, owner UID and mode in the error. Check UID mappings in managed runners or use a trusted installation directory. Do not relax shared directory permissions. No new workload or logs exist at this point. |
+| `recovery_required` or missing review ID | Stop writes, keep the stage and target, and use `pvisor review edit-demo --history`. A successful preview is not a guarantee of write permissions. |
 | `pvisor: command not found` | Activate the installation environment or put the native package's `bin` on `PATH`; see [installation checks](installation.md#verify-installation). |
 | FUSE or mount failure | Check the Linux device and mount helper under [platform setup](installation.md#local-prerequisites). |
 | `setgroups`, `uid_map`, or user namespace permission error | Check system user namespace and AppArmor policies; see the [Host executor](../guides/executors/host.md). |
@@ -175,7 +178,7 @@ File staging controls acceptance of file changes. `drop` does not undo accepted 
 ### Optional: automate a reviewed selection {#automation}
 
 For a **new run**, replace step 4 with these Bash commands only if
-`pvisor apply --help` lists `--reviewed`. After verifying the full diff in
+`pvisor apply --help` lists `--reviewed` and `--approved`. After verifying the full diff in
 step 3, supply the ID following `--reviewed` in its `apply` suggestion as `REVIEW_ID`.
 Stop if the ID is missing. Preview without writing:
 
@@ -184,13 +187,14 @@ pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --
 ```
 
 Only after a successful preview matching the project, path and greeting
-above, execute with the **same** ID and selection:
+above, copy its **Selection ID** and execute the same selection:
 
 ```bash
-pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit-demo --approved "${APPROVAL_ID:?}" --path hello.txt
 ```
 
-On rejection or failure, stop and preserve the stage. Never remove `--reviewed`
+On rejection or failure, stop and preserve the stage. Never remove `--approved`
 or refresh the ID automatically. [Resolve any recovery warning](../reference/cli.md#apply-results)
 and review again before retrying. On success, verify the project as in
 [step 4](#apply-changes), then [review the remainder](#discard-changes) separately.

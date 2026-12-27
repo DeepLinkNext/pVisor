@@ -22,9 +22,16 @@ fn owner_requires_non_writable_installation_ancestors() {
         fs::set_permissions(&cellar, fs::Permissions::from_mode(mode)).unwrap();
         let output = run();
         assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unsafe owner executable ancestor")
-        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        for hint in [
+            "unsafe owner executable ancestor",
+            "no new workload",
+            "owner uid",
+            "mode",
+            "UID mapping",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
         assert!(
             !sessions.exists(),
             "untrusted installation admitted a Session"

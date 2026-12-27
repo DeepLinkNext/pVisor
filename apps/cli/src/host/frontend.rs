@@ -99,12 +99,21 @@ fn launch(
     target: Option<AgentCtlTarget>,
 ) -> anyhow::Result<i32> {
     let interactive = command.inherits_terminal_input()?;
-    if interactive {
-        TerminalOwner::check_interactive()?;
-    }
-    pvisor::startup_mark("cli.owner_image_begin");
-    let executable = current_executable()?;
-    validate_executable(&executable)?;
+    let executable = (|| -> anyhow::Result<_> {
+        if interactive {
+            TerminalOwner::check_interactive()?;
+        }
+        pvisor::startup_mark("cli.owner_image_begin");
+        let executable = current_executable()?;
+        validate_executable(&executable)?;
+        Ok(executable)
+    })()
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "{} preflight failed before owner startup; no new workload, container record or logs were created: {error:#}",
+            command.operation()
+        )
+    })?;
     pvisor::startup_mark("cli.owner_image_ready");
     let (mut channel, owner_channel) = UnixStream::pair()?;
     pvisor::startup_mark("cli.owner_spawn_begin");

@@ -287,7 +287,7 @@ fn root_stage_diff_contains_only_project_content_and_handoff_matches_platform() 
     assert!(!text.contains("ENVIRONMENT_MARKER"));
     let export_available = cfg!(target_os = "linux");
     assert_eq!(
-        text.contains("--output NEWDIR --path src"),
+        text.contains("--output NEWDIR --path=src"),
         export_available,
         "{text}"
     );
@@ -339,7 +339,7 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
     let apply_available = cfg!(target_os = "linux");
     assert_eq!(text.contains("pvisor apply"), apply_available, "{text}");
     assert_eq!(
-        text.contains("--path <project-relative-path> --dry-run"),
+        text.contains("--path=result --dry-run --diff"),
         apply_available,
         "{text}"
     );
@@ -455,6 +455,107 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
 }
 
 #[test]
+fn approval_binds_selection_while_review_covers_the_inventory() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    for name in ["a", "b"] {
+        fs::write(stage.join("upper").join(name), name).unwrap();
+    }
+    let review = fixture.json();
+    let inventory = review["review_context"]["review_id"].as_str().unwrap();
+    let preview = |path| {
+        fixture.result(
+            "apply",
+            &["--reviewed", inventory, "--path", path, "--dry-run"],
+        )
+    };
+    let first = preview("a");
+    let second = preview("b");
+    assert_eq!(first["plan"], second["plan"]);
+    assert_ne!(first["approval_id"], second["approval_id"]);
+    let approval = first["approval_id"].as_str().unwrap();
+    assert!(preview("missing").get("approval_id").is_none());
+    for selection in [
+        &["--path", "b"][..],
+        &["--path", "missing"],
+        &["--all"],
+        &["--include", "a"],
+    ] {
+        let flags = [&["--approved", approval, "--json"][..], selection].concat();
+        let output = fixture.invoke("apply", &flags);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let blocked: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert!(blocked.get("approval_id").is_none());
+    }
+    assert!(
+        !fixture
+            .invoke("apply", &["--approved", inventory, "--path", "a"])
+            .status
+            .success()
+    );
+    fs::write(stage.join("upper/b"), "changed").unwrap();
+    assert_eq!(
+        fixture
+            .invoke("apply", &["--approved", approval, "--path", "a"])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert!(!stage.join("apply-ledger.json").exists());
+    assert_eq!(fs::read_dir(workspace).unwrap().count(), 0);
+}
+
+#[test]
+fn operator_can_distinguish_pending_committed_and_unreadable_evidence() {
+    let (fixture, workspace) = Fixture::workspace();
+    let stage = fixture.record.stage_dir();
+    fs::write(stage.join("upper/other"), "pending").unwrap();
+    fixture.json();
+    let ledger = stage.join("apply-ledger.json");
+    for phase in ["prepared", "target_applied", "committed"] {
+        let bytes = serde_json::to_vec(&json!({"schema_version":2,"records":[{
+            "schema_version":2,"apply_id":"attempt-1","created_at_unix_ms":1,
+            "overlay_id":"review-fixture","overlay_generation":1,"target":workspace,
+            "selection":{},"changes":[{"path":"keep","kind":"added"}],
+            "state":phase,"remaining_changes":1
+        }]}))
+        .unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+        let status = fixture.result("status", &[]);
+        assert_eq!(status["schema_version"], 3);
+        assert_eq!(status["state"], "completed");
+        let summary = &status["apply_summary"];
+        assert_eq!(summary["phase"], phase);
+        assert_eq!(summary["pending"], usize::from(phase != "committed"));
+        let detail = fixture.result("review", &["--history"]);
+        assert_eq!(detail["summary"], *summary);
+        assert_eq!(detail["batches"][0]["changes"][0]["path"], "keep");
+        let review = fixture.result("review", &[]);
+        let context = &review["review_context"];
+        assert_eq!(context["apply_summary"], *summary);
+        if phase != "committed" {
+            assert_eq!(context["unavailable_reason"], "pending_apply");
+            assert!(context["review_id"].is_null());
+            assert!(
+                String::from_utf8_lossy(&fixture.invoke("review", &["--history"]).stdout)
+                    .contains("RECOVERY REQUIRED")
+            );
+        }
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+    }
+    fs::write(&ledger, b"[").unwrap();
+    let review = fixture.result("review", &[]);
+    assert_eq!(
+        review["review_context"]["unavailable_reason"],
+        "ledger_unreadable"
+    );
+    assert!(review["review_context"]["review_id"].is_null());
+    assert!(!fixture.invoke("review", &["--history"]).status.success());
+    assert_eq!(fs::read(ledger).unwrap(), b"[");
+}
+
+#[test]
 fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
     reviewed_batch(false);
 }
@@ -495,10 +596,17 @@ fn reviewed_batch(delete: bool) {
     assert!(diff.contains(if delete { "-obsolete" } else { "+keep" }));
     assert!(!diff.contains("not approved"));
     assert_eq!(workspace.join("keep").exists(), delete);
-    let applied = fixture.result("apply", &["--reviewed", id, "--path", "keep"]);
+    let approved = preview["approval_id"].as_str().unwrap();
+    let applied = fixture.result("apply", &["--approved", approved, "--path", "keep"]);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["remaining"]["in_scope"], 1);
     assert_eq!(applied["execution"]["ledger_confirmed"], true);
+    let history = fixture.result("review", &["--history"]);
+    assert_eq!(
+        history["batches"][0]["apply_id"],
+        applied["execution"]["apply_id"]
+    );
+    assert_eq!(history["batches"][0]["phase"], "committed");
     let stale = fixture.invoke("drop", &["--reviewed", id]);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));

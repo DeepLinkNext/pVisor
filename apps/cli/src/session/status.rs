@@ -100,6 +100,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
                 max_diff_file_bytes: args.max_diff_file_bytes,
                 checkpoint: None,
                 mount: None,
+                history: false,
             },
         );
     }
@@ -175,6 +176,18 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
     }
     if response.apply_batch_count > 0 {
         println!("apply batches: {}", response.apply_batch_count);
+        if let Some(summary) = &response.apply_summary {
+            println!(
+                "writeback: {} committed, {} pending",
+                summary.committed, summary.pending
+            );
+            if summary.pending > 0 {
+                println!(
+                    "RECOVERY REQUIRED: do not retry, drop or remove. Inspect: pvisor review {} --history",
+                    crate::terminal::shell::quote_path(&record.stage)
+                );
+            }
+        }
     }
     println!("net: {}", record.network);
     println!(
@@ -255,6 +268,7 @@ fn status_json(response: &pvisor::session_service::StatusResponse) -> serde_json
         "execution": response.execution, "workspace_checkpoint_count": response.workspace_checkpoint_count,
         "workspace_generation": record.overlay.as_ref().map(|o| o.generation),
         "apply_batch_count": response.apply_batch_count,
+        "apply_summary": response.apply_summary,
         "observations": {"filesystem": response.filesystem_observation, "network": response.network_observation},
         "filesystem": response.filesystem,
     })

@@ -304,7 +304,8 @@ fn examples(path: &str) -> &'static [&'static str] {
         "wait" | "container wait" => &["web", "web db"],
         "apply" => &[
             "edit --interactive",
-            "edit --reviewed REVIEW_ID --path src --dry-run --diff",
+            "edit --reviewed REVIEW_ID --path src --dry-run --json --json-diff",
+            "edit --approved APPROVAL_ID --path src --json",
         ],
         "checkpoint" => &["list last", "create last --kind workspace"],
         "checkpoint create" => &["last --kind workspace", "last --kind execution"],
@@ -318,7 +319,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
-        "review" => &["edit --diff", "../stage-review --json"],
+        "review" => &["edit --diff", "edit --history", "../stage-review --json"],
         #[cfg(target_os = "macos")]
         "spawn" => &[
             "-- echo hello",

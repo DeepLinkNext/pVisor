@@ -529,10 +529,11 @@ checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发�
 pvisor apply SOURCE [OPTIONS]
 pvisor review edit --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
-pvisor apply edit --reviewed "$REVIEW_ID" --path src
+pvisor apply edit --approved "${APPROVAL_ID:?}" --path src
 pvisor review edit --diff
 ```
 
+将已批准预览中的 Selection ID 赋给 `APPROVAL_ID`，不要用 `REVIEW_ID` 替代。
 将本次审查输出的 `apply` 建议命令中的标识赋给 `REVIEW_ID`。自动化程序应从已审查的
 同一份 `review --json` 结果中读取 `review_context.review_id`；若该字段缺失，应停止，
 不要去掉校验后重试。标识覆盖来源、写回范围和**全部暂存改动**，包括二进制文件、
@@ -556,12 +557,14 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 | --- | --- |
 | `--path RELATIVE_PATH` | 选择该路径及其后代；可重复。 |
 | `--reviewed ID` | 预览或执行时要求与已审查计划一致。省略时，命令独立解析当前来源。 |
+| `--approved ID` | 使用预览的 `approval_id` 和相同显式选择，包括各重复选项列表的顺序。与清单 ID 不同，它还绑定选中路径和必要依赖。与 `--reviewed`、`--interactive` 互斥。 |
 | `--include GLOB` | 使用 git 风格 glob 选择路径；可重复。用引号防止 shell 展开。 |
 | `--exclude GLOB` | 排除匹配路径；可重复。排除优先；单独使用时必须加 `--interactive`。 |
 | `--all` | 选择当前范围内的全部改动。允许配合 `--exclude`；与 `--path`、`--include` 冲突。 |
 | `-i`、`--interactive` | 打开终端选择器；已有显式正向选择会预选匹配路径。与 `--dry-run`、`--json` 冲突。 |
 | `--dry-run` | 只读预检：展示所选改动、必要依赖、阻塞原因和剩余数量；不消费暂存改动。 |
 | `--diff` | 展示有大小限制的文本 diff，跳过二进制内容。要求 `--dry-run`；与 `--json` 冲突。 |
+| `--json-diff` | 配合 `--dry-run --json`，在同一次持锁期间收集所选文件的文本差异。 |
 | `--json` | stdout 只输出一个 schema 版本 1 的结果对象；要求 `--path`、`--include` 或 `--all`，绝不打开选择器。诊断写入 stderr。 |
 | `--store DIR` | 任务查找存储，默认 `.pvisor/capture`。 |
 | `--mount GUEST` | 使用容器名称/ID 时，选择精确的暂存 bind guest 目标；一个暂存 bind 时可省略，多个时必填。 |

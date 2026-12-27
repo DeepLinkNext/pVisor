@@ -628,11 +628,12 @@ to reconcile available receipts. Preserve the stage if evidence is missing.
 pvisor apply SOURCE [OPTIONS]
 pvisor review edit --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
-pvisor apply edit --reviewed "$REVIEW_ID" --path src
+pvisor apply edit --approved "${APPROVAL_ID:?}" --path src
 pvisor review edit --diff
 ```
 
 Use the ID printed in the `apply` suggestion from that review as `REVIEW_ID`.
+Set `APPROVAL_ID` to the Selection ID from the approved dry run, not `REVIEW_ID`.
 For automation, read `review_context.review_id` from the same `review --json`
 result you inspected. If absent, stop rather than retrying without the check.
 The ID covers the source, scope and **all staged changes**, including binary
@@ -658,12 +659,14 @@ Writeback cannot be redirected to an arbitrary directory. `apply` rejects
 | --- | --- |
 | `--path RELATIVE_PATH` | Select this path and descendants; repeatable. |
 | `--reviewed ID` | Require the reviewed plan for preview or execution. Without it, the command resolves the current source independently. |
+| `--approved ID` | Require the preview's `approval_id` and exactly the same explicit selection, including option order within each repeatable list. Unlike the inventory ID, it binds selected paths and dependencies. Incompatible with `--reviewed` and `--interactive`. |
 | `--include GLOB` | Select paths using git-style globs; repeatable. Quote globs against shell expansion. |
 | `--exclude GLOB` | Exclude matching paths; repeatable. Exclusions take precedence. Alone, requires `--interactive`. |
 | `--all` | Select every change in the current scope. Allows `--exclude`; conflicts with `--path` and `--include`. |
 | `-i`, `--interactive` | Open the terminal picker; explicit positive selections preselect matching paths. Conflicts with `--dry-run` and `--json`. |
 | `--dry-run` | Read-only preflight: selected changes, required dependencies, blockers and remaining counts. Does not consume staged changes. |
 | `--diff` | Bounded text diffs, skipping binary content. Requires `--dry-run`; conflicts with `--json`. |
+| `--json-diff` | Collect the selected text diff in `--dry-run --json` under the same observation locks. |
 | `--json` | One schema-version-1 result object on stdout; requires `--path`, `--include` or `--all`, and never opens a picker. Diagnostics go to stderr. |
 | `--store DIR` | task lookup storage, default `.pvisor/capture`. |
 | `--mount GUEST` | Select the exact staged-bind guest target for a container name/ID; optional for one staged bind, required for multiple. |

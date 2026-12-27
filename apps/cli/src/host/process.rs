@@ -698,7 +698,7 @@ impl TerminalOwner {
         }
         ensure!(
             original == unsafe { libc::getpgrp() },
-            "interactive Session requires the frontend foreground process group; bring it to the foreground first"
+            "interactive Session requires the frontend foreground process group; run pvisor in the foreground of a normal terminal. For unattended commands that need no input, omit -it and redirect stdin from /dev/null"
         );
         Ok(Some(original))
     }

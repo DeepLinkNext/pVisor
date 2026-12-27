@@ -74,6 +74,25 @@ fn bind(root: &Path, id: &str) {
 }
 
 #[test]
+fn inspect_miss_and_unsupported_compose_network_have_actionable_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(root.path(), &["inspect", "gone"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No such container or image: gone"));
+    fs::write(
+        root.path().join("compose.yaml"),
+        "services:\n  web:\n    image: local\n    networks: [buildnet]\n",
+    )
+    .unwrap();
+    let output = run(root.path(), &["compose", "config"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("project default network"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn every_stage_command_rejects_a_name_collision_before_opening_either_stage() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -296,6 +315,14 @@ fn image_collision_is_distinct_from_mount_selection_and_admission() {
     let changes = &metadata[0]["Pvisor"]["Changes"];
     assert_eq!(changes["StageCount"], 2);
     assert_eq!(changes["State"], "unknown");
+    let error = run(&root, &["review", "edit"]);
+    assert!(!error.status.success());
+    let message = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        message.contains("--mount '/project' --diff") && message.contains("/notes"),
+        "{message}"
+    );
+    assert!(!message.contains(root.to_str().unwrap()));
     assert_eq!(
         changes["Mounts"],
         json!([

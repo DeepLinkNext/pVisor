@@ -111,7 +111,8 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 | `workspace_checkpoint_count` | workspace checkpoint 数量 |
 | `execution` | 持久化 Session 状态、suspended head、当前 Execution，以及 checkpoint/capture/resume/fork 请求计数；没有原生交接时为 null |
 | `workspace_generation` | 整数；没有 overlay 时为 null |
-| `apply_batch_count` | 之前的 apply 批次数量 |
+| `apply_batch_count` | 全部已记录批次，包括未完成的批次 |
+| `apply_summary` | `committed`、`pending`、`batch_id` 和 `phase`。后两项优先显示最近的未完成批次，否则显示最近提交。旧 owner 缺少该摘要表示未知。 |
 | `observations.filesystem/network` | 汇总计数、`source`（`live` 或 `durable`）、溢出计数与最多五条有界拒绝样本；不可用时为 null |
 | `filesystem` | `changed_files`、`whiteouts`、`sample_paths`、`samples_truncated`；没有暂存时为 null |
 
@@ -133,8 +134,13 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 增加 `diff` 字符串。差异正文共用 256 KiB 配额；算上跳过和截断提示，
 整个字符串最多 512 KiB。空字符串不代表文件没有变化。普通 `--json` 响应、
 受阻或失败的预览均不含 `diff`。预览在审批前释放锁。
-批准后，使用完全相同的来源和路径选择，将预览的 `plan` 传给 `--reviewed`。
-如果复核失败，请重新审查。
+`plan` 标识清单，不绑定选集。非空且就绪的预览还返回 `approval_id`。
+批准后，使用相同来源和路径选择，将该 ID 传给 `--approved`。如果复核失败，请重新审查。
+
+若缺少 `review_context.review_id`，停止操作并检查同一对象中的 `unavailable_reason`
+和 `apply_summary`。若为 `pending_apply` 或 `ledger_unreadable`，保留原暂存区和目标。
+`review SOURCE --history --json` 返回历史格式版本 1，含 `summary` 和 `batches`
+（ID、代次、阶段及相对 `target` 的改动）。账本不可读是错误，不代表批次数量为零。
 
 checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`session_id`：
 

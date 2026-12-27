@@ -157,6 +157,9 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 
 | 现象 | 检查与下一步 |
 | --- | --- |
+| `frontend foreground process group` | 在前台终端运行选择器，仅有 PTY 还不够。无需输入的 CI 命令可去掉 `-it` 并从 `/dev/null` 重定向标准输入。 |
+| `unsafe owner executable ancestor` | 核对报错中的程序路径、所有者 UID 和权限。检查受管 runner 的 UID 映射或改用可信安装目录。不要放宽共享目录权限。此时还没有启动新任务或生成日志。 |
+| `recovery_required` 或缺少审查 ID | 停止写入，保留暂存区和目标，运行 `pvisor review edit-demo --history`。预览成功不保证实际写入权限。 |
 | `pvisor: command not found` | 激活安装环境，或检查原生包的 `bin` 是否在 `PATH`；见[安装检查](installation.md#verify-installation)。 |
 | FUSE 或挂载失败 | 按[平台准备](installation.md#local-prerequisites)检查 Linux 设备与挂载工具。 |
 | `setgroups`、`uid_map` 或 user namespace 权限错误 | 检查系统的 user namespace 与 AppArmor 策略；见 [Host 执行器](../guides/executors/host.md)。 |
@@ -167,7 +170,7 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 
 ### 可选：自动写回已审查的文件 {#automation}
 
-**另起一次演示**，仅当 `pvisor apply --help` 列出 `--reviewed` 时才可用以下 Bash
+**另起一次演示**，仅当 `pvisor apply --help` 列出 `--reviewed` 和 `--approved` 时才可用以下 Bash
 命令替代第 4 步的交互写回。核对第 3 步的完整差异后，将 `apply` 建议命令中 `--reviewed` 后的 ID
 赋给 `REVIEW_ID`。没有 ID 就停止。先预览，不写回：
 
@@ -175,13 +178,14 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
 ```
 
-仅当预览成功且项目、路径和问候内容都与上文一致时，使用**同一 ID 和相同选择**执行：
+仅当预览成功且项目、路径和问候内容都与上文一致时，复制预览中的 **Selection ID**，使用相同选择执行：
 
 ```bash
-pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit-demo --approved "${APPROVAL_ID:?}" --path hello.txt
 ```
 
-若被拒绝或执行失败，立即停止并保留暂存区。不要去掉 `--reviewed` 或自动刷新 ID。
+若被拒绝或执行失败，立即停止并保留暂存区。不要去掉 `--approved` 或自动刷新 ID。
 先[处理恢复提示](../reference/cli.md#apply-results)，重新审查后再决定是否重试。
 成功后按[第 4 步](#apply-changes)检查项目，再单独[审查剩余改动](#discard-changes)。
 

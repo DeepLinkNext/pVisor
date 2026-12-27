@@ -407,10 +407,18 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
   A typed apply failure retains its attempt ID and requires stage reconciliation
   even after Committed when backup cleanup remains. `ledger_confirmed` requires
   reading the matching record, never just the error's last-confirmed phase;
-- `plan: Option<String>` is a confirmation token bound to source, generation,
-  target identity, candidate inventory and upper contents. Preview a candidate
-  universe, then submit explicit picker paths with its token. A changed plan
-  returns blocked with the new preview rather than expanding the selection.
+- `plan` binds the inventory, not the chosen subset. Nonempty ready previews
+  also return `approval_id`, a selection-bound token. Pass it as `expected_plan`
+  with the same scope and selection after approval. Changed paths, exclusions,
+  required dependencies or inventory block the operation. Neither token
+  authenticates the approver.
+
+`SessionService::apply_history` reads a stopped stage's batches under the
+execution lease. History is ledger evidence, not a current target verification.
+Status schema 3 includes bounded `apply_summary` counts; an older owner may
+omit them. Unreadable evidence blocks history and yields no review ID.
+`Store::find_image_metadata` distinguishes a local catalog miss from a lookup
+error so mixed container/image queries do not mask errors.
 
 `SessionService::drop_reviewed` verifies the current complete `review_id`
 under the execution lease before discarding the remainder. Review again after

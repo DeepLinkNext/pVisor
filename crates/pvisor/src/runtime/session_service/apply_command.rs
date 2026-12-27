@@ -147,7 +147,8 @@ pub struct ApplyCommandRequest {
     pub all: bool,
     /// Plan without recovery, ledger publication or stage consumption.
     pub dry_run: bool,
-    /// Confirmation token from preview. A changed source/scope returns blocked.
+    /// Inventory `plan` or selection-bound `approval_id` from preview.
+    /// A mismatch blocks execution; callers must retain the approved value.
     pub expected_plan: Option<String>,
 }
 /// Pinned source identity; stage is never re-resolved from `last` during execution.
@@ -211,7 +212,12 @@ pub struct ApplyCommandResponse {
     pub remaining: ApplyCommandRemaining,
     pub execution: Option<ApplyCommandExecution>,
     pub candidates: Vec<ChangeEntry>,
+    /// Inventory identity shared with review, independent of path selection.
     pub plan: Option<String>,
+    /// Binds this inventory, scope, exact request, selected entries and dependencies.
+    /// Only emitted for nonempty ready previews. Not proof of human approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     /// Present after inventory admission, even if the selected set conflicts.
     /// Absent when admission fails, including pending apply or discarded stage.
     /// Existing JSON fields retain their schema 1 meanings.
@@ -275,9 +281,11 @@ impl SessionService {
             execution: None,
             candidates: vec![],
             plan: None,
+            approval_id: None,
             picker: None,
         };
         if let Err(error) = command(context, &selected, &request, &mut response, observe) {
+            response.approval_id = None;
             let error = format!("{error:#}");
             response.blockers.push(error.clone());
             if let Some(execution) = &mut response.execution {
@@ -381,10 +389,20 @@ fn command(
         .collect();
     let selection = &request.selection;
     let scope_selection = CompiledApplySelection::compile(selection)?;
-    response.plan = Some(plan_token(&record, &overlay, changes, boundary.as_ref())?);
-    if let Some(expected) = &request.expected_plan {
+    response.plan = Some(plan_token(
+        &record,
+        &overlay,
+        changes,
+        boundary.as_ref(),
+        &core::load_apply_records(&overlay.stage_dir)?,
+    )?);
+    let (approval, review) = match request.expected_plan.as_deref() {
+        Some(id) if id.starts_with("selection-v1:") => (Some(id), None),
+        id => (None, id),
+    };
+    if let Some(expected) = review {
         ensure!(
-            Some(expected) == response.plan.as_ref(),
+            Some(expected) == response.plan.as_deref(),
             "apply plan changed (reviewed source changed); review again before applying"
         );
     }
@@ -419,6 +437,10 @@ fn command(
             .iter()
             .any(|change| scope_selection.matches(&change.relative_path()))
     {
+        ensure!(
+            approval.is_none(),
+            "apply plan changed (approved selection no longer matches); preview again"
+        );
         set_remaining(response, changes, prefix);
         response.status = if request.dry_run {
             "ready"
@@ -462,6 +484,26 @@ fn command(
         .iter()
         .map(|c| relative_change(c, prefix))
         .collect();
+    if approval.is_some()
+        || request.dry_run && (!response.selected.is_empty() || !response.required.is_empty())
+    {
+        let binding = serde_json::to_vec(&(
+            &response.plan,
+            &response.scope,
+            request.all,
+            &request.selection,
+            &response.selected,
+            &response.required,
+        ))?;
+        let id = format!("selection-v1:{}", blake3::hash(&binding).to_hex());
+        ensure!(
+            approval.is_none_or(|expected| expected == id),
+            "apply plan changed (approved selection or inventory changed); preview again before applying"
+        );
+        if request.dry_run {
+            response.approval_id = Some(id);
+        }
+    }
     if request.dry_run {
         response.status = "ready".into();
         if !response.selected.is_empty() || !response.required.is_empty() {
@@ -717,6 +759,20 @@ pub(super) fn review_plan(
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
 ) -> anyhow::Result<String> {
+    review_plan_with_ledger(
+        record,
+        overlay,
+        changes,
+        &core::load_apply_records(&overlay.stage_dir)?,
+    )
+}
+
+pub(super) fn review_plan_with_ledger(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+    changes: &[ChangeEntry],
+    ledger: &[core::ApplyRecord],
+) -> anyhow::Result<String> {
     let boundary = if overlay.target == Path::new("/") {
         record
             .project_apply_scope
@@ -726,7 +782,7 @@ pub(super) fn review_plan(
     } else {
         None
     };
-    plan_token(record, overlay, changes, boundary.as_ref())
+    plan_token(record, overlay, changes, boundary.as_ref(), ledger)
 }
 
 fn plan_token(
@@ -734,9 +790,9 @@ fn plan_token(
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
     boundary: Option<&core::ProjectApplyBoundary>,
+    ledger: &[core::ApplyRecord],
 ) -> anyhow::Result<String> {
     // A partial apply can commit before run.json publishes its new generation.
-    let ledger = core::load_apply_records(&overlay.stage_dir)?;
     ensure!(
         ledger
             .iter()

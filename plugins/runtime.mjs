@@ -22,6 +22,7 @@ export async function checkRuntimeContract(binary, { reviewedApply = false } = {
 async function probeRuntime(binary, reviewedApply) {
   const run = promisify(execFile);
   let jsonDiff = false;
+  let approvedSelection = false;
   try {
     for (const [command, flags] of [
       ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
@@ -29,7 +30,10 @@ async function probeRuntime(binary, reviewedApply) {
     ]) {
       const { stdout } = await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 });
       const advertised = new Set(stdout.split(/\s+/));
-      if (command === "apply") jsonDiff = advertised.has("--json-diff");
+      if (command === "apply") {
+        jsonDiff = advertised.has("--json-diff");
+        approvedSelection = advertised.has("--approved");
+      }
       for (const flag of flags) {
         if (!advertised.has(flag)) {
           throw new Error(`${command} lacks ${flag}`);
@@ -39,7 +43,7 @@ async function probeRuntime(binary, reviewedApply) {
   } catch (error) {
     throw new Error(`Incompatible pVisor at ${binary}: ${error.message}. ${installation} No downgraded execution is allowed.`);
   }
-  return { binary, jsonDiff };
+  return { binary, jsonDiff, approvedSelection };
 }
 
 /** Optional read-only capability; a failed probe is not permission to guess. */

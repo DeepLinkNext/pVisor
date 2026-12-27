@@ -1,5 +1,46 @@
 # Run agents in CI
 
+## Rehearse the approval handoff offline {#approval}
+
+From a source checkout with a built CLI, Python 3.10+ and `diff`, run:
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+```
+
+This uses a disposable stopped-task fixture, not a sandbox launch. It previews
+one deletion and checks that changing the selection to `--all` is refused.
+Add `--execute` to confirm the deletion in the temporary project and inspect
+the committed batch. No model, FUSE or KVM is needed for this exercise.
+
+For real approvals keep the same trusted runner, CLI, stage and original
+workspace. Stop other writers. Keep approval data outside the workload.
+In Bash, set `STAGE` to the retained absolute path. With `jq`:
+
+```bash
+set -eu
+review=$(pvisor review "$STAGE" --json)
+id=$(jq -er '.review_context.review_id | strings | select(length > 0)' <<<"$review")
+preview=$(pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff)
+jq '{source,scope,selected,required,remaining,diff}' <<<"$preview"
+approval=$(jq -er 'select(.status == "ready" and (.selected | length) > 0) | .approval_id | strings | select(length > 0)' <<<"$preview")
+```
+
+Present that exact preview to a human. A missing ID, blocked or empty selection
+is not an approval. Only after confirmation, pass the retained ID and paths
+from the trusted approval step. Do not recalculate them in the execution job.
+
+```bash
+set -eu
+receipt=$(pvisor apply "$STAGE" --approved "${approval:?}" --path result.txt --json)
+jq -e '.status == "applied" and .execution.ledger_confirmed and (.execution.recovery_required == false)' <<<"$receipt"
+pvisor review "$STAGE" --history --json
+```
+
+Verify `result.txt` on the host. Keep stdout, stderr and the actual exit code
+on failure. Do not retry with weaker flags. A fresh runner with a downloaded
+artifact is not the original workspace: use a separately reviewed patch instead.
+
 Let an agent complete a CI task and hand its changes to a reviewer as an artifact. Upload the Stage and execution evidence after the task; the review step decides whether to apply the changes.
 
 Prepare a Linux self-hosted runner that can run `pvisor spawn --safe`, with pVisor installed. First verify the workflow with a script that needs no model credentials, then replace it with your agent. See [Platform support](../reference/platforms.md) for host prerequisites.
