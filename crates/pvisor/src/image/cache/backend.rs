@@ -97,6 +97,7 @@ pub(super) struct RemoteFs {
     pub(super) digest: String,
     pub(super) cache: PathBuf,
     pub(super) metadata_cache: Option<PathBuf>,
+    pub(super) guest_index: Option<String>,
     pub(super) metadata_pages: bool,
     metadata_reader: Option<super::portable::MetadataReader>,
     // Looked-up nodes remain addressable by inode: the backend has no forget
@@ -176,6 +177,7 @@ impl RemoteFs {
             metadata_cache,
             metadata_pages,
             metadata_reader,
+            guest_index: None,
             nodes: HashMap::new(),
             paths: HashMap::new(),
             objects: HashMap::new(),

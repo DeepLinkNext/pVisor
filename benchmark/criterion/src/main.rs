@@ -6,6 +6,9 @@ mod command;
 mod estimates;
 mod filesystem;
 mod harness;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "storage/pack.rs"]
+mod image_pack;
 mod memory;
 mod network;
 mod process;
@@ -329,6 +332,16 @@ fn run() -> Result<()> {
         return Ok(());
     }
     args.prepare(entry, family)?;
+    if entry == "storage/image-pack.md" {
+        ensure!(
+            args.criterion_args.is_empty() && args.criterion_output.is_none(),
+            "Image Pack uses fixed rounds, not Criterion baselines"
+        );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return image_pack::measure();
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        bail!("Image Pack requires Linux x86_64/KVM");
+    }
     match family {
         "filesystem" => filesystem
             .context("missing filesystem plan")?

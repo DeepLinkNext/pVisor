@@ -72,6 +72,8 @@ pvisor image pull alpine:published --from "$SOURCE"
 
 Use `--to file:///ABSOLUTE/PATH` to write an offline bundle. On a host that can access the directory, pass the returned `file:///` URL directly to `image pull --from`; no HTTP server is needed. The same bundle can be served by a static HTTP(S) mirror. Import reads the descriptor, OCI configuration and root metadata; file contents are read on demand. After importing a `file:///` publication, keep the directory available and immutable.
 
+For ordinary images, `image push` precomputes the RNGK index for supported Image Pack V1 directory trees. When importing from the pinned address in the receipt, `image pull` saves only the index descriptor. The first RNGK open downloads and verifies `guest-index-v1.zst`. Later launches reuse the local index. Linux firmware never downloads it. RNGK still builds the index locally for older publications. Upgrade older clients before importing a publication with the new index.
+
 S3 uses SigV4 over HTTPS. Publishers need `s3:GetObject` and `s3:PutObject`; readers need `s3:GetObject`. Host environment credentials or workload roles supply authentication. For an S3-compatible service, set `AWS_ENDPOINT` and the region.
 
 Use `--to gs://BUCKET/PREFIX` to publish to an existing GCS bucket. OpenDAL uses host Google Application Default Credentials; set `GOOGLE_APPLICATION_CREDENTIALS` when using an explicit credential file. GCS conditions creates and updates on object generations. Keep credentials out of URLs, image descriptors and receipts.

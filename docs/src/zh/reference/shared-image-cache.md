@@ -68,6 +68,8 @@ pvisor image pull alpine:published --from "$SOURCE"
 
 将 `--to` 换为 `file:///ABSOLUTE/PATH` 可写入离线目录，然后在可访问该目录的主机直接用回执的 `file:///` URL 执行 `image pull --from`；不需要启动 HTTP 服务。也可以把同一发布包交给静态 HTTP(S) 镜像站。导入只读取描述符、OCI 配置和根元数据，文件内容按需读取。使用 `file:///` 导入后，目录必须保留，且不应原地修改。
 
+普通镜像的 `image push` 会为支持的 Image Pack V1 目录树预生成 RNGK 索引。使用回执中的固定地址导入时，`image pull` 只保存索引描述。首次用 RNGK 打开镜像时，客户端才下载并校验 `guest-index-v1.zst`，后续启动复用本地索引。Linux 固件不下载该文件。旧发布包仍可使用，RNGK 会在本地构建索引。导入带新索引的发布包前，请先升级旧版客户端。
+
 S3 默认通过 HTTPS 使用 SigV4。发布需要 `s3:GetObject` 和 `s3:PutObject`，读取只需 `s3:GetObject`。认证由宿主环境凭据或工作负载角色提供。使用 S3 兼容服务时，配置 `AWS_ENDPOINT` 和区域。
 
 将 `--to` 换为 `gs://BUCKET/PREFIX` 可发布到已有 GCS bucket。OpenDAL 使用宿主 Google Application Default Credentials；需要显式凭据文件时设置 `GOOGLE_APPLICATION_CREDENTIALS`。GCS 用对象 generation 执行条件创建与更新，不把它当成 S3 ETag。URL、镜像描述符和导入回执不放凭据。

@@ -51,7 +51,7 @@
     },
     {
       "locale": "zh",
-      "page": "benchmarks/guest-kernels.md",
+      "page": "lab-notes/guest-kernels.md",
       "benchmark_ids": [
         "B-GUEST-KERNEL"
       ],
@@ -144,10 +144,23 @@
       "locale": "zh",
       "page": "benchmarks/startup.md",
       "benchmark_ids": [
-        "B-STARTUP",
-        "B-MACOS"
+        "B-STARTUP"
       ],
       "role": "user-facing",
+      "tables": [],
+      "source_csv": []
+    },
+    {
+      "locale": "zh",
+      "page": "lab-notes/vm-startup-performance-analysis.md",
+      "benchmark_ids": [
+        "B-DAEMON-WARM-POOL",
+        "B-STARTUP",
+        "B-STARTUP-ENG",
+        "B-KERNEL-ENG",
+        "B-STARTUP-DIAG"
+      ],
+      "role": "engineering evidence",
       "tables": [
         {
           "json": "benchmarks/startup-timing.ready.render.json",
@@ -187,18 +200,6 @@
         "B-VM-MEMORY"
       ],
       "role": "user-facing",
-      "tables": [],
-      "source_csv": []
-    },
-    {
-      "locale": "zh",
-      "page": "lab-notes/vm-startup-performance-analysis.md",
-      "benchmark_ids": [
-        "B-STARTUP-ENG",
-        "B-KERNEL-ENG",
-        "B-STARTUP-DIAG"
-      ],
-      "role": "engineering evidence",
       "tables": [],
       "source_csv": []
     },
@@ -327,7 +328,7 @@
     },
     {
       "locale": "en",
-      "page": "benchmarks/guest-kernels.md",
+      "page": "lab-notes/guest-kernels.md",
       "benchmark_ids": [
         "B-GUEST-KERNEL"
       ],
@@ -420,10 +421,23 @@
       "locale": "en",
       "page": "benchmarks/startup.md",
       "benchmark_ids": [
-        "B-STARTUP",
-        "B-MACOS"
+        "B-STARTUP"
       ],
       "role": "user-facing",
+      "tables": [],
+      "source_csv": []
+    },
+    {
+      "locale": "en",
+      "page": "lab-notes/vm-startup-performance-analysis.md",
+      "benchmark_ids": [
+        "B-DAEMON-WARM-POOL",
+        "B-STARTUP",
+        "B-STARTUP-ENG",
+        "B-KERNEL-ENG",
+        "B-STARTUP-DIAG"
+      ],
+      "role": "engineering evidence",
       "tables": [
         {
           "json": "benchmarks/startup-timing.ready.render.json",
@@ -463,18 +477,6 @@
         "B-VM-MEMORY"
       ],
       "role": "user-facing",
-      "tables": [],
-      "source_csv": []
-    },
-    {
-      "locale": "en",
-      "page": "lab-notes/vm-startup-performance-analysis.md",
-      "benchmark_ids": [
-        "B-STARTUP-ENG",
-        "B-KERNEL-ENG",
-        "B-STARTUP-DIAG"
-      ],
-      "role": "engineering evidence",
       "tables": [],
       "source_csv": []
     },
@@ -557,11 +559,27 @@
     },
     {
       "locale": "zh",
+      "page": "lab-notes/lazy-image-v2-results.md",
+      "benchmark_ids": ["B-LAZY-STARTUP"],
+      "role": "engineering evidence",
+      "tables": [],
+      "source_csv": []
+    },
+    {
+      "locale": "zh",
       "page": "lab-notes/image-format-performance-analysis.md",
       "benchmark_ids": [
         "B-IMAGE-STORAGE-ENG",
         "B-NATIVE-DOCKER-ENG"
       ],
+      "role": "engineering evidence",
+      "tables": [],
+      "source_csv": []
+    },
+    {
+      "locale": "en",
+      "page": "lab-notes/lazy-image-v2-results.md",
+      "benchmark_ids": ["B-LAZY-STARTUP"],
       "role": "engineering evidence",
       "tables": [],
       "source_csv": []

@@ -41,7 +41,7 @@ class CriterionRegistrationContracts(unittest.TestCase):
                 "question",
             ],
         )
-        self.assertEqual(len(rows), 63)
+        self.assertEqual(len(rows), 64)
         self.assertEqual(len({row["entry"] for row in rows}), len(rows))
         requirements = (ROOT / "REGISTRY.md").read_text()
         expected_ids = {
@@ -50,7 +50,7 @@ class CriterionRegistrationContracts(unittest.TestCase):
             if line.startswith("### B-")
         } - {"B-OVERVIEW / B-METHOD", "B-COMPARE", "B-CLUSTER"}
         self.assertEqual({row["benchmark_id"] for row in rows}, expected_ids)
-        self.assertEqual(sum(row["status"] == "criterion-rust" for row in rows), 30)
+        self.assertEqual(sum(row["status"] == "criterion-rust" for row in rows), 31)
         self.assertEqual(
             sum(row["status"] == "requires-single-condition-command" for row in rows), 33
         )

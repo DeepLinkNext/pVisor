@@ -25,7 +25,7 @@
   },
   "[lazy-image-startup](lazy-image-startup.md)": {
     "Data status": "Partially rerun",
-    "Measured scope": "Current V2 vs native Docker: four-image storage N3; prepared startup N30/memory N5; shell, Python and library mmap cold/warm N30 each; WAN/concurrency unmeasured"
+    "Measured scope": "Image Pack V1 vs full OCI pulls: two images, three tasks, 30 cold and warm rounds each"
   },
   "[network](network.md)": {
     "Data status": "Historical data",
@@ -37,7 +37,7 @@
   },
   "[startup](startup.md)": {
     "Data status": "Partially rerun",
-    "Measured scope": "Launch to first checked output; exit time is not reported"
+    "Measured scope": "First output from fresh instances; same-image Docker and pVisor VM comparison is exploratory"
   },
   "[supervision-cost](supervision-cost.md)": {
     "Data status": "Historical data",

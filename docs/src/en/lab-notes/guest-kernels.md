@@ -75,4 +75,4 @@ Then compare a real task against the default Linux firmware with the same image,
 
 [Build and selection requirements](https://github.com/DeepLinkNext/pVisor/blob/main/pvisor-kernel/README.md#experimental-selection) · [Benchmark reproduction and source receipts](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/guest-kernels.md) · [Shared workspace and batch publication engineering follow-up](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/vm/shared-paths.md)
 
-See [startup](startup.md) and [filesystem](filesystem.md) for broader configurations such as Docker and QEMU. Their experiments use different timing boundaries and cannot be combined with this table into a single ranking.
+See [startup](../benchmarks/startup.md) and [filesystem](../benchmarks/filesystem.md) for broader configurations such as Docker and QEMU. Their experiments use different timing boundaries and cannot be combined with this table into a single ranking.

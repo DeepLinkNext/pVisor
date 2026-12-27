@@ -25,7 +25,7 @@
   },
   "[lazy-image-startup](lazy-image-startup.md)": {
     "数据状态": "部分复测",
-    "实测范围": "当前 V2 对原生 Docker：四镜像库存 N3；预准备启动 N30／内存 N5；shell、Python、标准库 mmap 冷热各 N30；WAN／并发未测"
+    "实测范围": "Image Pack V1 与完整 OCI 拉取：两种镜像、三项任务，冷、热各 30 轮"
   },
   "[network](network.md)": {
     "数据状态": "历史数据",
@@ -37,7 +37,7 @@
   },
   "[startup](startup.md)": {
     "数据状态": "部分复测",
-    "实测范围": "启动到首条校验输出；不报告退出时间"
+    "实测范围": "新实例首条输出；同镜像 Docker 与 pVisor VM 对照为探索性试测"
   },
   "[supervision-cost](supervision-cost.md)": {
     "数据状态": "历史数据",

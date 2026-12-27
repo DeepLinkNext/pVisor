@@ -12,7 +12,7 @@ Changing twenty of 10,000 files and retaining ten takes 141 ms in stage, 248 ms 
 
 <!-- measurement-status:start -->
 
-Filesystem covers nine configurations and 19 layered workloads, with three independent environments per cell and three resident rounds; see its [coverage note](filesystem.md). [Lazy images](lazy-image-startup.md) use independent current-V2/native-Docker inventory, cold/warm startup, mmap and memory reruns. Historical cohorts do not fill gaps in new experiments.
+Filesystem covers nine configurations and 19 layered workloads, with three independent environments per cell and three resident rounds; see its [coverage note](filesystem.md). [Lazy loading](lazy-image-startup.md) compares startup time and transfer for full Docker pulls and on-demand Image Pack reads under both pVisor kernels.
 
 <!-- measurement-status:end -->
 
@@ -20,28 +20,29 @@ Filesystem covers nine configurations and 19 layered workloads, with three indep
 
 Measure the startup, tool execution, apply and resource occupancy that produce one accepted result as the cost of that result. That cost decides which execution mode fits a workload; lower cost for the same verified result means the workload runs more cheaply.
 
-The numbers come from separately registered experiments. Startup and repair use 60 samples per backend with three warmups; filesystem covers nine configurations and 19 workloads with three fresh environments per cell and three rounds each; review uses 30 samples and three warmups; network uses 30 independent batches with 256-request medians; capacity uses five rounds per concurrency under a shared two-core, 2 GiB, zero-swap budget. Image inventories use three fresh stores, clients/local reads 30 pairs, and whole-group memory five pairs. CPU, budgets and cache states belong to each topic; different topics do not form a matched-configuration ranking.
+Comparisons of the two pVisor VM kernels hold the workload and resource settings fixed and report the default Linux firmware and experimental Rust native guest kernel (RNGK) separately. The [startup experiment](startup.md) uses the same local image for Docker, Linux firmware and RNGK in 30 rounds after one warmup round. Native and the reference VMs run separately, with three warmups and 60 samples each.
+
+Repair uses 60 samples per backend with three warmups; filesystem covers nine configurations and 19 workloads with three fresh environments per cell and three rounds each; review uses 30 samples and three warmups; network uses 30 independent batches with 256-request medians; capacity uses five rounds per concurrency under a shared two-core, 2 GiB, zero-swap budget. Image loading uses 30 rounds per workload, each starting with an empty cache and then reusing the cache for a fresh instance. CPU, budgets and cache states belong to each topic; different topics do not form a matched-configuration ranking.
 
 Valid timings pass correctness checks; failures and skipped observations stay explicit, with no speed-based exclusions. Cohorts are not pooled. P95 is descriptive and omitted below 30 samples, public P99 is omitted, and separated clusters are reported with counts and per-cluster medians.
 
 ### Isolation and resources {#reference-resources}
 
-Docker storage drivers are recorded by topic: historical tool environments differ from the current image experiment's rootless containerd overlayfs. Firecracker and QEMU use private ext4; pVisor VM uses virtio-fs and different kernels. These are complete-configuration costs, not a pure VMM or security ranking. Engineering A/B work stays in lab notes, with complete data retained locally.
+The Image Pack experiment uses a private rootless Docker daemon with overlay2. Firecracker and QEMU use private ext4; pVisor VM uses virtio-fs and different kernels. These are complete-configuration costs, not a pure VMM or security ranking. Engineering A/B work stays in lab notes, with complete data retained locally.
 
 ## Data and analysis {#results}
 
-Lazy images and layered filesystem tasks use independent retests from 2026-10-25, based on main `92a4ce4e`. Other topics retain the cohorts and scopes stated on their pages. Experiments are summarized separately without pooling samples; filesystem N=3 is exploratory and does not establish reliable tails.
+Layered filesystem tasks use retests from 2026-10-25, based on main `92a4ce4e`. Other topics retain the cohorts and scopes stated on their pages. Experiments are summarized separately without pooling samples; filesystem N=3 is exploratory and does not establish reliable tails.
 
 | Question | Measured level (sampling scope on each topic page) |
 |---|---|
-| [Startup](startup.md) | 2026-10-11 retest: VM 130.71 ms; Firecracker MMIO 287.13 ms; QEMU microvm 260.10 ms; QEMU 663.25 ms |
-| [Rust native guest kernel](guest-kernels.md) | Why pVisor builds a second kernel, current trial limits, and same-host performance versus Linux firmware and Firecracker |
+| [Startup latency](startup.md) | Local Alpine pilot, median first output: pVisor RNGK 88 ms, Docker 94 ms, pVisor Linux firmware 124 ms |
 | [Repair completion](agent-tasks.md) | staged 0.64 s; Docker 0.81 s; VM 3.25 s; QEMU microvm 1.40 s |
 | [Layered filesystem tasks](filesystem.md#complete-task) | 2026-10-25, N=3, three publication rounds: pVisor VM 11.675 s; pVisor VM + writeback 6.171 s; Docker 1.637 s; Firecracker (stock kernel) 5.074 s; QEMU q35 3.170 s; QEMU microvm 3.433 s |
 | [Review workflow](supervision-cost.md) | 10,000 files: stage 141 ms; Git 248 ms; reflink 343 ms |
 | [Network](network.md) | Eight-thread small requests: native 0.69 ms; host proxy 10.09 ms; VM 2.10 ms |
 | [Active capacity](density.md) | 2 GiB: stage/Podman pass all five rounds at 32; VM at 16 |
-| [Image delivery](lazy-image-startup.md) | Four-image shared inventory saves 74%; cold shell responses 2.86 MiB versus native Docker 28.39 MiB; warm clients and complete library scans are slower |
+| [Lazy loading](lazy-image-startup.md) | Median cold start for a shell in the Python image: 1437 ms for Docker with a full pull, 253 ms for pVisor Linux and 171 ms for RNGK on demand |
 
 Network has 510 valid batches. Capacity retains all 320 batches, including 57 failures. These experiments remain separate and do not form one capacity or speed ranking. Daemon throughput, density and history costs are unmeasured.
 
@@ -83,10 +84,10 @@ This table separates new measurements from historical evidence. Data is updated 
 | [filesystem](filesystem.md) | Partially rerun | Nine modes including Docker, Firecracker, QEMU q35/microvm; 12 mechanisms, four resource anchors, three tasks; Ready excludes exit; N3 fresh environments with three resident rounds |
 | Overview | Historical data | Original metrics and sources retained; no matching new measurements |
 | [isolation-tests](isolation-tests.md) | Historical data | Original metrics and sources retained; no matching new measurements |
-| [lazy-image-startup](lazy-image-startup.md) | Partially rerun | Current V2 vs native Docker: four-image storage N3; prepared startup N30/memory N5; shell, Python and library mmap cold/warm N30 each; WAN/concurrency unmeasured |
+| [lazy-image-startup](lazy-image-startup.md) | Partially rerun | Image Pack V1 vs full OCI pulls: two images, three tasks, 30 cold and warm rounds each |
 | [network](network.md) | Historical data | Original metrics and sources retained; no matching new measurements |
 | [replay-fidelity](replay-fidelity.md) | Partially rerun | Whole CLI time for fixed task 0; historical 20-task distributions are separate |
-| [startup](startup.md) | Partially rerun | Launch to first checked output; exit time is not reported |
+| [startup](startup.md) | Partially rerun | First output from fresh instances; same-image Docker and pVisor VM comparison is exploratory |
 | [supervision-cost](supervision-cost.md) | Historical data | Original metrics and sources retained; no matching new measurements |
 | [vm-memory](vm-memory/index.md) | Historical data | Original metrics and sources retained; no matching new measurements |
 

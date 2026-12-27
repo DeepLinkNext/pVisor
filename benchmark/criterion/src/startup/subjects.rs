@@ -88,6 +88,14 @@ pub(super) fn argv(backend: Backend, input: &Inputs, trial: &Path) -> Result<Vec
                 "--rm",
                 "--pull",
                 "never",
+                "--cpus",
+                "2",
+                "--cpuset-cpus",
+                &input.cpus,
+                "--memory",
+                "128m",
+                "--memory-swap",
+                "128m",
                 "--network",
                 "none",
                 "--name",
@@ -227,6 +235,16 @@ mod tests {
             if backend.pvisor() {
                 assert!(args.iter().any(|arg| arg == "inherit"));
                 assert!(args.iter().any(|arg| arg == PAYLOAD));
+            }
+            if backend == Backend::Docker {
+                for pair in [
+                    ["--cpus", "2"],
+                    ["--cpuset-cpus", "0,1"],
+                    ["--memory", "128m"],
+                    ["--memory-swap", "128m"],
+                ] {
+                    assert!(args.windows(2).any(|args| args == pair));
+                }
             }
             if backend == Backend::QemuMicrovm {
                 assert!(args.iter().any(|arg| arg.contains("pci=off")));

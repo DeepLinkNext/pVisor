@@ -9,11 +9,13 @@
 | 页面 | 内容 |
 | --- | --- |
 | [VM 启动性能分析](vm-startup-performance-analysis.md) | 启动路径的分解、回归与验收记录 |
+| [VM 内核对照实验](guest-kernels.md) | Linux 固件、RNGK 和 Firecracker 的首命令、计算、内存与文件访问实测 |
 | [端到端任务性能分析](agent-task-performance-analysis.md) | 真实 Agent 任务在各执行器下的端到端测量 |
 | [VM 内存性能分析](vm-memory-performance-analysis.md) | 去重、共享库与池化的静态曲线与读回代价 |
 | [同宿主双 VM：共享 ring 与 Firecracker 网络](native-peer-firecracker.md) | 256 B RPC、持续吞吐与双 VMM CPU 的同机对照 |
 | [OpenSandbox 对比：启动、磁盘与内存](opensandbox-performance-analysis.md) | 原生 guest 的创建等待、压缩镜像库存与完整服务组内存 |
 | [V2 与原生 Docker：存储、启动与内存](image-format-performance-analysis.md) | 同 digest 原生 Docker 镜像库存、CLI 就绪与完整部署内存对照 |
+| [Lazy Image V2：镜像供给与读取](lazy-image-v2-results.md) | V2 缓存服务的历史冷、热启动和本地读取数据 |
 | [文件系统性能分析](filesystem-performance-analysis.md) | OverlayFS 各配置的负载测量与复测记录 |
 | [缓存与异步写入性能曲线](filesystem-io-performance-analysis.md) | 请求粒度、并发、同步与写合并的工程曲线 |
 | [Benchmark 方法与证据](benchmark-methodology-evidence.md) | 历史批次的测量口径与证据清单 |

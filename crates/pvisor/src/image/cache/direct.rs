@@ -31,7 +31,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-mod guest_image;
+pub(crate) mod guest_image;
 
 const DESCRIPTOR: &str = "backend.json";
 const PREFIX: &str = ".pvisor-direct-image-";
@@ -55,6 +55,8 @@ struct Binding {
     metadata_cache: Option<PathBuf>,
     #[serde(default)]
     metadata_pages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_index: Option<String>,
 }
 
 struct Projection {
@@ -560,6 +562,7 @@ impl DirectImage {
             cache: source.cache.clone(),
             metadata_cache: source.metadata_cache.clone(),
             metadata_pages: source.metadata_pages,
+            guest_index: source.guest_index.clone(),
         };
         let descriptor = directory.path().join(DESCRIPTOR);
         Persistence::atomic_write(&descriptor, &serde_json::to_vec(&binding)?, 0o600)?;
@@ -760,13 +763,14 @@ fn attach_lowers<'a>(
             fs::create_dir_all(&objects)?;
             owners.read_write.push(objects);
         }
-        let source = RemoteFs::new(
+        let mut source = RemoteFs::new(
             client,
             binding.handle,
             binding.cache,
             binding.metadata_cache,
             binding.metadata_pages,
         )?;
+        source.guest_index = binding.guest_index;
         let (attachment, snapshot_owner) = attach(&root, source)?;
         owners._attachments.push(attachment);
         owners.snapshot_owners.push(snapshot_owner);

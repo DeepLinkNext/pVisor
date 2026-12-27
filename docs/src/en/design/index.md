@@ -122,7 +122,7 @@ Agent execution environments often use similar tools and dependencies, while an 
 
 The file service uses pinned-version metadata to locate content. Cache hits are read directly; misses fetch and verify content from a local or remote backend before returning the requested range. See [Shared image cache](lazy-image-v2.md) for indexes, content blocks and version publication rules.
 
-Docker-style local storage also uses the V2 compressed pool, but retains all encoded content after pull rather than fetching only a remote working set. See [Image V2 design](lazy-image-v2.md) and [Lazy image benchmarks](../benchmarks/lazy-image-startup.md) for the two paths' disk, read and memory costs.
+A full pull retains all encoded image content locally. With a published [Image Pack](experimental/image-pack/index.md), clients can instead fetch data as the application accesses it. See [on-demand container startup](../benchmarks/lazy-image-startup.md).
 
 Demand-loaded images supply base content for the file view, while task modifications enter a private upper. A first ordinary file modification may need to fetch original contents before copy-up; complete export or snapshot can also read previously untouched content. See [Shared filesystem service](overlayfs.md#filesystem-service) for VM integration and metadata projection.
 

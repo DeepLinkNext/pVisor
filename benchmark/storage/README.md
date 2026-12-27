@@ -4,7 +4,11 @@ Question: for the same authenticated OCI input, what are the complete storage,
 prepared execution/read, memory and remote-supply costs of V2 versus Docker?
 Read [the registry](../REGISTRY.md) and [shared entry guide](../README.md).
 
-All seven entries use [Rust/Criterion](../criterion/src/storage/mod.rs).
+For cold starts from a published Image Pack V1, use the
+[five-path `run --rm` comparison](image-pack.md). It has its own fixed rounds
+and does not use the cache daemon or the `spawn` protocol below.
+
+The seven entries below use [Rust/Criterion](../criterion/src/storage/mod.rs).
 Build the shared crate's `storage-worker` before execution. Private HTTPS
 fixtures use the default `storage-tls` feature; static guest workers use
 `--no-default-features`.

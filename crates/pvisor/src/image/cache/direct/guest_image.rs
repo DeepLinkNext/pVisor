@@ -24,6 +24,8 @@ use crate::image::cache::{
     protocol::hash,
 };
 
+pub(crate) mod publication;
+
 // The guest reader is in fs/fs_impls/virtiofs/image_index.rs.
 const MAGIC: &[u8; 8] = b"PVIMETA1";
 const RECORD_BYTES: usize = 64;
@@ -92,6 +94,9 @@ struct BuiltIndex {
 pub(super) fn open(source: &mut RemoteFs) -> anyhow::Result<Option<MappedImage>> {
     if !source.digest.starts_with("pvisor-image-pack:v1:") {
         return Ok(None);
+    }
+    if let Some(digest) = &source.guest_index {
+        return publication::open(source, digest).map(Some);
     }
 
     // Local pools share the cache directory across all pack revisions.
@@ -207,7 +212,9 @@ fn mapped(
         objects: Arc::new(Objects {
             reader: source.reader.clone(),
             entries,
-            cache: local.is_none().then(|| source.cache.clone()),
+            cache: local
+                .is_none()
+                .then(|| source.cache.join(&hash(source.digest.as_bytes())[7..])),
             local,
         }),
     }

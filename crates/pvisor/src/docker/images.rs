@@ -30,6 +30,8 @@ impl Store {
     /// Never pulls OCI or changes the source catalog. Uses the recorded platform;
     /// later tag changes cannot change this publication. See
     /// [`Self::publish_image_repository`] for destination and failure semantics.
+    /// Representable Image Pack V1 trees include an authenticated compressed
+    /// guest directory index. This does not change the local image handle.
     /// Returns JSON containing `source`, `image_handle`, `digest` and `platform`.
     pub fn push_image(
         &self,
@@ -42,8 +44,11 @@ impl Store {
         portable.cache.location = Self::portable_image_pool_location(&image.cache.handle);
         portable.cache.repository = None;
         portable.cache.mirrors.clear();
-        let source =
-            self.publish_image_repository(&image, destination, &serde_json::to_vec(&portable)?)?;
+        let staging = tempfile::tempdir()?;
+        let pool = staging.path().join("pool");
+        self.export_image_pool(&image, &pool)?;
+        let template = cache::publication::encode(portable, &pool)?;
+        let source = cache::publish_repository(&pool, destination, &template)?;
         Ok(serde_json::json!({
             "source": source, "image_handle": image.cache.handle,
             "digest": image.digest, "platform": image.platform,
@@ -57,6 +62,8 @@ impl Store {
     /// the catalog unchanged, though verified metadata may remain cached.
     /// The publisher is trusted for launch defaults. No mutable name resolution,
     /// OCI fallback, image data download or remote writes occur.
+    /// The optional RNGK index is fetched only when opening the imported
+    /// image for the Rust guest. Older descriptors remain readable.
     pub fn pull_image_repository(
         &self,
         reference: &str,
@@ -73,7 +80,8 @@ impl Store {
                 "image already exists; use --refresh"
             );
         }
-        let mut image: Image = serde_json::from_slice(&Self::read_image_repository(source)?)
+        let template = Self::read_image_repository(source)?;
+        let mut image = cache::publication::decode(&template, &self.images.projections())
             .context("publication is not an ordinary image")?;
         if pinned {
             let (_, expected) = key.rsplit_once('@').context("missing manifest digest")?;
@@ -91,7 +99,7 @@ impl Store {
             self.import_image_config(&image)?,
             "publication has no OCI configuration"
         );
-        drop(self.open_image(&image)?);
+        drop(self.open_cached(&image.cache, &image.digest, &image.platform)?);
         let _guard = self.lock()?;
         let mut images = self.catalog()?;
         ensure!(
@@ -242,12 +250,19 @@ impl Store {
     /// fail rather than falling back to an unverified directory or mutable tag.
     /// Keep the returned owner until OverlayCore and VM consumers have stopped.
     /// Foreign images may be inspected; VM admission still requires native CPU.
+    /// For a hash-pinned publication with an RNGK index, selecting `rust-native`
+    /// verifies the cached index or downloads it. Verification failures abort open.
     pub fn open_image(&self, image: &Image) -> anyhow::Result<ImageRoot> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if image.cache.handle.starts_with(super::early_image::PREFIX) {
             return super::early_image::open(self, image);
         }
-        self.open_cached(&image.cache, &image.digest, &image.platform)
+        let index = if std::env::var_os("PVISOR_GUEST_KERNEL").is_some_and(|v| v == "rust-native") {
+            cache::publication::prepare(&image.cache, &self.images.projections())?
+        } else {
+            None
+        };
+        self.open_with_index(&image.cache, &image.digest, &image.platform, index)
     }
 
     /// Open a pinned image for a runner already confined to this store's
@@ -285,18 +300,26 @@ impl Store {
         digest: &str,
         platform: &str,
     ) -> anyhow::Result<ImageRoot> {
+        self.open_with_index(cached, digest, platform, None)
+    }
+
+    fn open_with_index(
+        &self,
+        cached: &CachedImage,
+        digest: &str,
+        platform: &str,
+        index: Option<String>,
+    ) -> anyhow::Result<ImageRoot> {
         let scratch = self.images.projections();
         private_directory(&scratch)?;
         let owner = cache::open_local_image(
-            &cached.location,
-            cached.repository.as_deref(),
-            &cached.mirrors,
-            &cached.handle,
+            cached,
             canonical_platform(platform)?
                 .strip_prefix("linux/")
                 .unwrap(),
             digest,
             &scratch,
+            index,
         )?;
         Ok(ImageRoot {
             _import_lease: None,
@@ -398,6 +421,60 @@ mod tests {
             output: None,
         }
     }
+
+    #[rstest::rstest]
+    fn published_guest_index_is_lazy_pinned_and_reusable() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = dir.path().join("context");
+        fs::create_dir(&context)?;
+        fs::write(context.join("payload"), b"hello guest")?;
+        fs::write(
+            context.join("Dockerfile"),
+            "FROM scratch\nCOPY payload /dir/value\n",
+        )?;
+        let writer = Store::open(dir.path().join("writer"))?;
+        let original = build(&writer, &options(&context, "app:test"))?;
+        let destination = format!("file://{}", dir.path().join("published").display());
+        let receipt = writer.push_image("app:test", &destination)?;
+        assert_eq!(writer.push_image("app:test", &destination)?, receipt);
+        let location = receipt["source"].as_str().unwrap();
+        let index = Path::new(location.strip_prefix("file://").unwrap()).join("guest-index-v1.zst");
+        let encoded = fs::read(&index)?;
+        fs::write(&index, b"bad")?;
+        let reader = Store::open(dir.path().join("reader"))?;
+        let image = reader.pull_image_repository("app:remote", location, false)?;
+        let scratch = reader.images.projections();
+        assert_eq!(image.cache.handle, original.cache.handle);
+        assert!(cache::publication::prepare(&image.cache, &scratch).is_err());
+        fs::write(&index, encoded)?;
+        let pin = cache::publication::prepare(&image.cache, &scratch)?.unwrap();
+        fs::remove_file(&index)?;
+        assert_eq!(
+            cache::publication::prepare(&image.cache, &scratch)?.as_ref(),
+            Some(&pin)
+        );
+        let mut wrong = image.cache.clone();
+        wrong.handle.push('0');
+        assert!(cache::publication::prepare(&wrong, &scratch).is_err());
+        let root =
+            reader.open_with_index(&image.cache, &image.digest, &image.platform, Some(pin))?;
+        let lease = backend::stable_namespace(root.rootfs())?.unwrap();
+        let mapped = lease.mapped_image()?.unwrap();
+        let mut value = Vec::new();
+        assert_eq!(mapped.objects.read(3, 1, 4, &mut value)?, 4);
+        assert_eq!(value, b"ello");
+        assert!(mapped.objects.read(2, 0, 4, &mut value).is_err());
+
+        let legacy = writer.publish_image_repository(
+            &original,
+            &destination,
+            &serde_json::to_vec(&original)?,
+        )?;
+        let old = reader.pull_image_repository("app:old", &legacy, false)?;
+        assert!(cache::publication::prepare(&old.cache, &scratch)?.is_none());
+        Ok(())
+    }
+
     fn files(path: &Path) -> Vec<PathBuf> {
         fs::read_dir(path)
             .unwrap()

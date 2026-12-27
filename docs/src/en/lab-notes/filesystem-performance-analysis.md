@@ -187,7 +187,7 @@ and prepared V2 pool are copied into private inventories without downloading,
 modifying historical stores, or copying old instances/projections.
 
 The standard-library checks and two-pass mmap/hash scripts match the
-[user workload](../benchmarks/lazy-image-startup.md#local-access).
+[V2 user workload](lazy-image-v2-results.md#local-access).
 Every scan authenticates 1262 files, 25,557,453 bytes and the OCI-derived aggregate
 SHA-256. Each pass includes traversal, mmap and hashing. Host page caches remain;
 the repeated pass reuses same-VM pages, not cold disk or decompression throughput.
