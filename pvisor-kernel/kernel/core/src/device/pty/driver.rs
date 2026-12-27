@@ -161,7 +161,12 @@ impl TtyDriver for PtyDriver {
         self.pollee.notify(IoEvents::OUT);
     }
 
-    fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios) {
+    fn on_termios_change(
+        &self,
+        old_termios: &CTermios,
+        new_termios: &CTermios,
+        input_flushed: bool,
+    ) {
         // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/tty/pty.c#L246>.
         let extproc = old_termios.local_flags().contains(CLocalFlags::EXTPROC)
             || new_termios.local_flags().contains(CLocalFlags::EXTPROC);
@@ -172,11 +177,14 @@ impl TtyDriver for PtyDriver {
             && new_termios.special_char(CCtrlCharId::VSTOP) == 0o23
             && new_termios.special_char(CCtrlCharId::VSTART) == 0o21;
 
-        if (old_flow == new_flow) && !extproc {
+        if old_flow == new_flow && !extproc && !input_flushed {
             return;
         }
 
         let has_set = self.packet_ctrl.set_status(|packet_status| {
+            if input_flushed {
+                *packet_status |= PacketStatus::FLUSHREAD;
+            }
             if old_flow != new_flow {
                 *packet_status &= !(PacketStatus::DOSTOP | PacketStatus::NOSTOP);
                 if new_flow {

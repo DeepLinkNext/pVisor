@@ -74,9 +74,17 @@ fn read_cpu_set_from(
 
     let mut ret_set = CpuSet::new_empty();
 
-    let nr_parts_to_read = cmp::min(cpuset_size / SIZE_OF_PART, num_cpus.div_ceil(CPUS_IN_PART));
+    // Unlike getaffinity, setaffinity accepts a partial final word, zero-padded.
+    let nr_parts_to_read = cmp::min(
+        cpuset_size.div_ceil(SIZE_OF_PART),
+        num_cpus.div_ceil(CPUS_IN_PART),
+    );
     for part_id in 0..nr_parts_to_read {
-        let user_part: Part = user_space.read_val(cpu_set_ptr + part_id * SIZE_OF_PART)?;
+        let offset = part_id * SIZE_OF_PART;
+        let len = cmp::min(cpuset_size - offset, SIZE_OF_PART);
+        let mut bytes = [0; SIZE_OF_PART];
+        user_space.read_bytes(cpu_set_ptr + offset, &mut bytes[..len])?;
+        let user_part = Part::from_ne_bytes(bytes);
         for bit_id in 0..CPUS_IN_PART {
             if user_part & (1 << bit_id) != 0 {
                 // If the CPU ID is invalid, just ignore it.

@@ -52,8 +52,6 @@ impl TtyDriver for SerialDriver {
     }
 
     fn notify_input(&self) {}
-
-    fn on_termios_change(&self, _old_termios: &CTermios, _new_termios: &CTermios) {}
 }
 
 static SERIAL0: Once<Arc<Tty<SerialDriver>>> = Once::new();
