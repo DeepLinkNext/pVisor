@@ -3,11 +3,12 @@ mod files;
 mod network;
 
 use pvisor::{FilesystemMode, OverlayNetMode, RunConfig, RunExecutorKind};
+use pvisor_core::network::NetworkAccessRule;
 
-pub(super) fn apply_defaults(config: &mut RunConfig, agent_defaults: bool) {
+pub(super) fn apply_defaults(config: &mut RunConfig, grants: Vec<NetworkAccessRule>) {
     config.run.pass_env.clear();
     files::apply(config);
-    network::apply(config, agent_defaults);
+    network::apply(config, grants);
 }
 
 pub(super) fn validate(config: &RunConfig) -> anyhow::Result<()> {

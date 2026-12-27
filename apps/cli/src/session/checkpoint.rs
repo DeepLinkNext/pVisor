@@ -8,7 +8,27 @@ use pvisor::session_execution::{self};
 use pvisor::session_service::{ServiceContext, check_selected_record, lock_selected_session};
 use pvisor_core::operation::SnapshotRamStorage;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Resolve once before pinning the durable root or addressing the live owner.
+/// An image's staged bind is a file review target, not its execution state.
+pub(crate) fn resolve_source(selector: &Path, storage: &Path) -> anyhow::Result<RunRecord> {
+    use pvisor::docker::{Container, Store};
+
+    if let Some(path) = super::stage_source::session_source(selector, storage)? {
+        return pvisor::resolve_run(Some(&path), storage);
+    }
+    let name = selector
+        .to_str()
+        .context("container selector must be UTF-8")?;
+    match Store::find_existing_container(name)? {
+        Some(Container::Staged(container)) => container.record(),
+        Some(Container::Image(_)) => anyhow::bail!(
+            "CAPABILITY_UNSUPPORTED: checkpoint, fork, suspend and resume do not accept image containers: {name}"
+        ),
+        None => anyhow::bail!("pVisor Run not found: {name}"),
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize,
@@ -37,7 +57,7 @@ impl From<RamStorage> for SnapshotRamStorage {
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
-    /// Explicit task ID, stage path, run.json or last.
+    /// Foreground container name or ID, task ID, stage path, run.json or last.
     pub session: PathBuf,
     #[arg(long, short = 'o', default_value = super::DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -56,6 +76,9 @@ pub(crate) struct CheckpointArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    after_help = "By default, save execution state and stop a supported VM. Live pause and RAM offload keep the owner running and create no checkpoint."
+)]
 pub(crate) struct SuspendCommandArgs {
     #[command(flatten)]
     pub args: SuspendArgs,
@@ -64,6 +87,9 @@ pub(crate) struct SuspendCommandArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Continue the same task: unpause a live VM or restore its suspended execution. Use fork to start an independent branch."
+)]
 pub(crate) struct ResumeCommandArgs {
     #[command(flatten)]
     pub args: ResumeArgs,
@@ -209,6 +235,7 @@ enum CheckpointCommand {
     Create {
         #[command(flatten)]
         selection: Selection,
+        /// Save a stopped workspace's staged files, or capture CPU and RAM on a supported live VM.
         #[arg(long, value_enum, default_value = "workspace")]
         kind: Kind,
         /// RAM encoding for execution capture only.

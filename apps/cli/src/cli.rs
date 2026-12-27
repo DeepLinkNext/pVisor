@@ -55,6 +55,9 @@ pub(crate) enum Command {
     )]
     Apply(apply::ApplyArgs),
     /// Discard pending changes without removing the container.
+    #[command(
+        long_about = "Discard all remaining changes in the selected stage, including environment changes outside the project. Use --mount for a specific staged bind. Review first: drop cannot restore discarded files, undo accepted writes or reverse external effects. It does not remove the container."
+    )]
     Drop(status::SelectArgs),
     /// Show task status and execution evidence.
     Status(status::StatusCommandArgs),
@@ -93,33 +96,37 @@ const ROOT_EXAMPLES: &str = "Examples:
 Use pvisor help COMMAND for command details.";
 
 fn root_command_groups(command: &clap::Command) -> String {
-    let mut commands: Vec<_> = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
-        .collect();
-    commands.sort_unstable_by_key(|sub| sub.get_name());
-    let width = commands
-        .iter()
-        .map(|sub| sub.get_name().len())
-        .max()
-        .unwrap_or(0);
-    let mut docker = String::from("Docker-compatible Commands:");
-    let mut agent = String::from("Agent Commands:");
-    for sub in commands {
-        let name = sub.get_name();
-        let group =
-            if docker::DockerCommand::has_subcommand(name) || matches!(name, "export" | "help") {
-                &mut docker
-            } else {
-                &mut agent
-            };
-        let about = if name == "help" {
-            "Show help for a command".to_owned()
-        } else {
-            sub.get_about().map(ToString::to_string).unwrap_or_default()
+    let mut docker = Vec::new();
+    let mut changes = Vec::new();
+    let mut state = Vec::new();
+    let mut integrations = Vec::new();
+    let mut infrastructure = Vec::new();
+    let mut legacy = Vec::new();
+    for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let group = match sub.get_name() {
+            "apply" | "drop" | "review" => &mut changes,
+            "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
+            "daemon" | "feature" | "vm-check" => &mut infrastructure,
+            "spawn" => &mut legacy,
+            "export" | "help" => &mut docker,
+            name if docker::DockerCommand::has_subcommand(name) => &mut docker,
+            _ => &mut integrations,
         };
-        group.push_str(&format!("\n  {name:width$}  {about}"));
+        group.push(sub);
     }
+    let groups = [
+        ("Docker-compatible Commands", docker),
+        ("Core changes", changes),
+        ("State management", state),
+        ("Optional integrations", integrations),
+        ("Infrastructure", infrastructure),
+        ("Legacy entry points", legacy),
+    ]
+    .into_iter()
+    .filter(|(_, commands)| !commands.is_empty())
+    .map(|(heading, commands)| crate::help::command_list(heading, commands))
+    .collect::<Vec<_>>()
+    .join("\n\n");
     let launch = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "Use run IMAGE for a VM, or run @host to stage edits without a VM.\n\
          pvisor -- COMMAND runs as pvisor run @root COMMAND (KVM, network off).\n\
@@ -130,7 +137,7 @@ fn root_command_groups(command: &clap::Command) -> String {
         "Use run IMAGE to start a container in a VM."
     };
     format!(
-        "{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{docker}\n\n{agent}"
+        "{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
     )
 }
 

@@ -84,7 +84,8 @@ For the previous direct-write behavior, use `pvisor spawn -- COMMAND` explicitly
 On Linux x86_64, `pvisor run @host` uses installed tools and stages workspace
 writes without a VM. It requires FUSE and user namespaces. On Apple Silicon
 macOS, use a [VM workspace](docs/src/en/guides/executors/vm.md) for staging.
-With a build from `main`, choose an unused container name (`edit-demo` here):
+With a build from `main`, choose a new directory and an unused container name (`edit-demo` here).
+Run each block separately in the same terminal. Stop if a command fails.
 
 ```bash
 mkdir pvisor-demo
@@ -94,13 +95,30 @@ pvisor run --name edit-demo --network none @host sh -c '
   echo "Temporary notes" > scratch.txt
 '
 pvisor review edit-demo --diff
-pvisor apply edit-demo --path hello.txt
-pvisor drop edit-demo
-pvisor rm edit-demo
-cat hello.txt
 ```
 
-Expect `Hello from pVisor`. The greeting is now in your project; the notes were discarded.
+Check both additions. Stop other writers, then open the picker with only `hello.txt`
+checked. Press `d` to preview the diff. **In the preview**, press `a` to accept
+only the greeting, or `q` to cancel.
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+After a successful apply, verify the greeting and review what remains:
+
+```bash
+cat hello.txt
+pvisor review edit-demo --diff
+```
+
+Expect `Hello from pVisor`. Only if `scratch.txt` is the sole remaining change
+and you do not need it, discard it and release the name:
+
+```bash
+pvisor drop edit-demo && pvisor rm edit-demo
+```
+
 Use `pvisor ps -a` to find stopped containers. `drop` discards pending changes;
 `rm` releases the container name. The
 [staged task walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style)
@@ -128,16 +146,26 @@ writes, charges, or previously applied files. See
 
 ## Review changes from a container (Linux preview)
 
-Mount the project with `:stage` to review changes before writing them back:
+Use a fresh directory and an unused container name. Mount the project with `:stage`:
 
 ```bash
 mkdir project
 pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
   sh -c 'echo "Hello from a VM" > /workspace/hello.txt'
 pvisor review edit --diff
-pvisor apply edit --path hello.txt --dry-run --diff
-pvisor apply edit --path hello.txt
-pvisor rm edit
+```
+
+If the run and review succeeded and only `hello.txt` was added, open the picker:
+
+```bash
+pvisor apply edit --interactive --path hello.txt
+```
+
+Press `d` to preview the selected file. In the preview, press `a` only if
+the target and diff match your review. After success, verify the file before cleanup:
+
+```bash
+cat project/hello.txt && pvisor rm edit
 ```
 
 `:stage` is a pVisor extension; ordinary `:ro` and `:rw` mounts keep their existing

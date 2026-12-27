@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Backend } from "./backend.mjs";
+import { Backend, applyWithApproval } from "./backend.mjs";
 import { documentationCases } from "./test/documentation.mjs";
 
 const root = await mkdtemp(path.join(tmpdir(), "pvisor-plugin-smoke-"));
@@ -18,10 +18,11 @@ try {
   assert.equal(review.exit_code, 0, JSON.stringify(review));
   assert.match(review.stdout, /accepted\.txt/);
   const input = { selector: run.selector, paths: ["accepted.txt"] };
-  const preview = await backend.operate("preview", input);
-  assert.equal(preview.exit_code, 0, JSON.stringify(preview));
-  await assert.rejects(stat(path.join(project, "accepted.txt")), { code: "ENOENT" });
-  const apply = await backend.operate("apply", input);
+  const apply = await applyWithApproval(backend, input, async (preview) => {
+    assert.equal(preview.exit_code, 0, JSON.stringify(preview));
+    await assert.rejects(stat(path.join(project, "accepted.txt")), { code: "ENOENT" });
+    return true;
+  });
   assert.equal(apply.exit_code, 0, JSON.stringify(apply));
   assert.equal(await readFile(path.join(project, "accepted.txt"), "utf8"), "candidate\n");
   const drop = await backend.operate("drop", { selector: run.selector });

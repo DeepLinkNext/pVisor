@@ -599,6 +599,10 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.recursive(true).mode(0o700).create(path)?;
     }
+    check_private_directory(path)
+}
+
+fn check_private_directory(path: &Path) -> anyhow::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
@@ -626,6 +630,15 @@ const RETIRED_IMAGES: &str = "image-removal.json";
 struct RetiredImages {
     collect_cold_imports: bool,
     projections: Vec<live_fork::ProjectionRemoval>,
+}
+
+fn check_new_container_name(name: &str) -> anyhow::Result<()> {
+    ensure!(valid_name(name), "invalid container name");
+    ensure!(
+        name != "last",
+        "container name 'last' is reserved for workspace tasks"
+    );
+    Ok(())
 }
 
 fn valid_container_id(id: &str) -> bool {
@@ -771,7 +784,10 @@ impl Store {
         Ok(selected.cloned())
     }
     fn directory(&self, id: &str) -> PathBuf {
-        self.root.join("instances").join(id)
+        Self::directory_at(&self.root, id)
+    }
+    fn directory_at(root: &Path, id: &str) -> PathBuf {
+        root.join("instances").join(id)
     }
     fn retired_root(&self) -> PathBuf {
         self.root.join("instances/.retired")
@@ -785,8 +801,15 @@ impl Store {
         self.save_session(instance)
     }
     fn all(&self) -> anyhow::Result<Vec<Instance>> {
+        Self::scan_instances(&self.root, |id| self.observe_instance_by_id(id))
+    }
+
+    fn scan_instances(
+        root: &Path,
+        read: impl Fn(&str) -> anyhow::Result<Option<Instance>>,
+    ) -> anyhow::Result<Vec<Instance>> {
         let mut instances = Vec::new();
-        for entry in fs::read_dir(self.root.join("instances"))? {
+        for entry in fs::read_dir(root.join("instances"))? {
             let entry = entry?;
             let id = entry
                 .file_name()
@@ -801,7 +824,7 @@ impl Store {
                 .path()
                 .join(crate::runtime::session_execution::STATE)
                 .is_file()
-                && let Some(instance) = self.observe_instance_by_id(&id)?
+                && let Some(instance) = read(&id)?
             {
                 instances.push(instance);
             }
@@ -1203,7 +1226,7 @@ impl Store {
             config.shared_kernel_base = Some(path.canonicalize()?);
         }
         if let Some(name) = &config.name {
-            ensure!(valid_name(name), "invalid container name");
+            check_new_container_name(name)?;
         }
         if let Some(selector) = &config.network_name {
             ensure!(config.peers.is_none(), "conflicting network settings");

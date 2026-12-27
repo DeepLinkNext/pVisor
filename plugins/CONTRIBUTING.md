@@ -220,8 +220,10 @@ broaden policy for unsupported backends. Native manifests are returned as-is.
 
 `presentation.mjs` formats native apply plans; it never invents changes or test
 results. Preview reads JSON and scoped text through separate dry runs, then
-compares native plan identities before presenting confirmation. This is not a
-reservation across the human decision or an atomic apply guarantee. Keep native
+compares native plan identities before presenting confirmation. Pass the JSON
+`plan` as `--reviewed` on both the text dry run and confirmed apply. The plan
+binds the inventory, not the selection; retain the exact selector and paths
+outside Agent control. This is not a reservation or atomic apply guarantee. Keep native
 JSON available to callers, bound display excerpts, fail closed on malformed or
 changed plans, and keep Agent explanation separate from verified facts. DSH
 requires a short intent summary; compact approval text must remain readable when

@@ -55,6 +55,7 @@ test("malformed, foreign, interrupted or truncated previews cannot authorize app
     preview(base, { stdout: "not json" }),
     preview(base, { interrupted: true }),
     preview(base, { truncated: true }),
+    ...[undefined, null, "", " ", "bad\0token", 1].map((plan) => preview({ ...base, plan })),
     preview({ ...base, schema_version: 2 }),
     preview({ ...base, scope: { kind: "rootfs", target: "/" } }),
     preview({ ...base, source: { ...base.source, stage: "/foreign/stage" } }),

@@ -8,7 +8,13 @@ Use `pvisor ps -a --no-trunc` to find names and full IDs, including containers t
 | Review, accept or discard staged changes | Pass the same container name or full ID to `review`, `apply` and `drop`. For multiple staged binds on an image container, [select the guest path with `--mount`](cli.md#container-staged-binds) |
 | Remove a stopped container | Resolve pending changes first, then pass the name or ID to `rm` |
 
-Review commands give existing paths and `last` precedence over names. Use the full container ID if the name collides with either.
+`review`, `apply`, `drop`, `status`, `inspect --files` and project export (`export --path` or `--all`) use the same stage selectors. If `edit` matches both a local path and a container name or ID prefix, the command stops. Use `./edit` for the local path or the full container ID from `pvisor ps -a --no-trunc` for the container. If the full ID also names a local path, run the command from another directory.
+
+If an exact native task ID also matches a different container by name, full ID or ID prefix, the command stops. Pass the task's stage path or the container's full ID. If the full ID itself conflicts, use a unique container ID prefix. A foreground task and its own container share an ID and stage, so that ID still works.
+
+Each command looks up names again. After `rm`, a new container can reuse the name. Keep the full ID to target the same container across commands. New containers cannot be named `last`. If an older container has that name, bare `last` fails: pass the workspace task's stage path or the container ID.
+
+`--mount` bypasses path and task lookup and selects an image container and an exact guest path. Commands without this option cannot choose between multiple staged binds by container name or ID.
 
 ## Finding a native task {#selectors}
 

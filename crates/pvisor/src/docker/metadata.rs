@@ -180,6 +180,7 @@ impl Store {
             },
             "Mounts": mounts, "NetworkSettings": {"Ports": ports, "Networks": networks},
             "Pvisor": {"Kind":"container","SessionId":instance.id,"ExecutionId":instance.generation,
+                "Changes": staging::Changes::image(self, instance),
                 "Executor":"vm", "Isolation":"virtual_machine",
                 "OwnerEpoch":instance.owner_epoch,"Generation": instance.generation, "Vcpus": instance.config.cpus}
         }))

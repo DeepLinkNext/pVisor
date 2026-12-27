@@ -32,7 +32,7 @@ fn bindings(dir: &Path) -> anyhow::Result<Vec<StagedContainer>> {
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
-    private_directory(dir)?;
+    check_private_directory(dir)?;
     let mut entries = vec![];
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -90,8 +90,9 @@ impl ContainerAdmission {
         name: Option<&str>,
     ) -> anyhow::Result<Self> {
         let name = name.unwrap_or(id);
+        check_new_container_name(name)?;
         ensure!(
-            valid_run_id(id) && valid_name(name) && name != "last" && !valid_container_id(name),
+            valid_run_id(id) && !valid_container_id(name),
             "invalid container name or ID"
         );
         let dir = directory(home);
@@ -175,12 +176,18 @@ impl Store {
     /// Snapshot identities from the selected stores, including stopped containers.
     /// `Store::open` is isolated from environment-selected Run homes.
     pub fn containers(&self) -> anyhow::Result<Vec<Container>> {
-        let mut entries: Vec<_> = self
-            .all()?
+        Self::container_entries(self.all()?, self.run_home.as_deref())
+    }
+
+    fn container_entries(
+        images: Vec<Instance>,
+        home: Option<&Path>,
+    ) -> anyhow::Result<Vec<Container>> {
+        let mut entries: Vec<_> = images
             .into_iter()
             .map(|i| Container::Image(Box::new(i)))
             .collect();
-        if let Some(home) = &self.run_home {
+        if let Some(home) = home {
             entries.extend(
                 bindings(&directory(home))?
                     .into_iter()
@@ -194,6 +201,28 @@ impl Store {
     /// Only absence returns `None`; ties at the winning priority are errors.
     pub fn find_container(&self, selector: &str) -> anyhow::Result<Option<Container>> {
         Ok(Container::select(&self.containers()?, selector)?.cloned())
+    }
+
+    /// Look up a full ID, name or unique ID prefix in existing default catalogs
+    /// without creating stores or probing liveness. Only absence returns `None`;
+    /// ambiguous or unreadable identities are errors. This unlocked snapshot
+    /// does not reserve the name or authorize operations on its stage.
+    pub fn find_existing_container(selector: &str) -> anyhow::Result<Option<Container>> {
+        let root = Self::default_root()?;
+        let instances = root.join("instances");
+        let images = if instances.try_exists()? {
+            check_private_directory(&root)?;
+            check_private_directory(&instances)?;
+            let root = root.canonicalize()?;
+            Self::scan_instances(&root, |id| {
+                ensure!(valid_container_id(id), "invalid container ID");
+                Self::load_instance_at(&root, id)
+            })?
+        } else {
+            Vec::new()
+        };
+        let entries = Self::container_entries(images, Some(&crate::default_run_home()))?;
+        Ok(Container::select(&entries, selector)?.cloned())
     }
 
     /// Select exactly one container by name, ID or unique prefix. A miss is
@@ -365,11 +394,7 @@ impl StagedContainer {
             None
         };
         Ok(StagedStatus {
-            id: record.run_id,
-            execution_id: record.execution_id,
             name: self.name.clone(),
-            command: record.command,
-            started_ms: record.started_at_unix_ms,
             image,
             backend,
             state,
@@ -378,17 +403,15 @@ impl StagedContainer {
             signal_supported,
             isolation: executor.isolation,
             exit_code: code,
+            record: Box::new(record),
         })
     }
 }
 
 /// A single observation shared by `ps`, filters and `inspect`.
 pub struct StagedStatus {
-    id: String,
-    execution_id: Option<String>,
+    record: Box<RunRecord>,
     name: String,
-    command: Vec<String>,
-    started_ms: u64,
     backend: &'static str,
     isolation: pvisor_core::IsolationKind,
     phase: StatusState,
@@ -405,12 +428,12 @@ pub struct StagedStatus {
 impl StagedStatus {
     /// Recorded workload arguments, including the executable.
     pub fn command(&self) -> &[String] {
-        &self.command
+        &self.record.command
     }
 
     /// Start time of this Execution in milliseconds since the Unix epoch.
     pub fn started_ms(&self) -> u64 {
-        self.started_ms
+        self.record.started_at_unix_ms
     }
 
     /// True only for active execution phases confirmed by the owner.
@@ -421,13 +444,15 @@ impl StagedStatus {
     /// Docker metadata without control endpoints, stage paths or host environment.
     pub fn inspect(&self) -> Value {
         let started = super::metadata::timestamp(self.started_ms());
+        let record = &self.record;
         json!({
-            "Id": self.id, "Name": format!("/{}", self.name), "Created": started,
-            "Path": self.command.first(), "Args": self.command.get(1..).unwrap_or_default(),
-            "Config": {"Image": self.image, "Cmd": self.command, "Labels": {}},
+            "Id": record.run_id, "Name": format!("/{}", self.name), "Created": started,
+            "Path": record.command.first(), "Args": record.command.get(1..).unwrap_or_default(),
+            "Config": {"Image": self.image, "Cmd": record.command, "Labels": {}},
             "State": {"Status": self.state, "Running": self.running(),
                 "ExitCode": self.exit_code, "StartedAt": started},
-            "Pvisor": {"Kind": "container", "SessionId": self.id, "ExecutionId": self.execution_id,
+            "Pvisor": {"Kind": "container", "SessionId": record.run_id, "ExecutionId": record.execution_id,
+                "Changes": staging::Changes::foreground(record),
                 "Executor": self.backend, "Isolation": self.isolation, "Phase": self.phase,
                 "ExecSupported": self.exec_supported, "SignalSupported": self.signal_supported, "Filesystem": "staged"}
         })
@@ -501,6 +526,10 @@ mod tests {
             assert_eq!(row["Config"]["Image"], target);
             assert_eq!(row["State"]["Status"], "exited");
             assert_eq!(row["State"]["ExitCode"], 7);
+            assert_eq!(
+                row["Pvisor"]["Changes"],
+                json!({"State":"unknown","StageCount":1})
+            );
             assert_eq!(row["Pvisor"]["Isolation"], isolation);
             assert!(!row.to_string().contains(stage.to_str().unwrap()));
             assert_eq!(store.wait(selector).unwrap(), 7);
@@ -533,6 +562,51 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::commit("committed", "partial")]
+    #[case::intent("prepared", "recovery_required")]
+    #[case::pruning("target_applied", "recovery_required")]
+    fn staged_inspect_reads_only_matching_commits_and_never_recovers(
+        #[case] intent: &str,
+        #[case] expected: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let container = StagedContainer {
+            id: id(),
+            name: "worker".into(),
+            root: root.clone(),
+        };
+        let mut record = completed(&root, &container.id, "process", "rootless_process");
+        let overlay = record.overlay.as_mut().unwrap();
+        overlay.state = crate::runtime::OverlayState::Staged;
+        overlay.generation = 1;
+        let mut ledger = json!({"schema_version":2,"records":[{
+            "schema_version":2,"apply_id":"private","created_at_unix_ms":1,
+            "overlay_id":overlay.id,"overlay_generation":0,"target":overlay.target,
+            "selection":{},"changes":[{"path":"private","kind":"added"}],
+            "state":intent,"remaining_changes":1
+        }]});
+        record.write().unwrap();
+        record.initialize_apply_observation_locks().unwrap();
+        let lease = crate::runtime::StagedRunLease::acquire(&root).unwrap();
+        let path = root.join("apply-ledger.json");
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let changes = || container.observe().unwrap().inspect()["Pvisor"]["Changes"].clone();
+        assert_eq!(changes()["State"], "unknown");
+        drop(lease);
+        assert_eq!(changes(), json!({"State":expected,"StageCount":1}));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        if intent == "committed" {
+            ledger["records"][0]["overlay_id"] = json!("foreign");
+            fs::write(&path, ledger.to_string()).unwrap();
+            assert_eq!(changes()["State"], "unknown");
+        }
+        fs::write(path, b"invalid").unwrap();
+        assert_eq!(changes()["State"], "unknown");
+    }
+
+    #[rstest::rstest]
     #[case::pending(true)]
     #[case::empty(false)]
     fn staged_removal_protects_pending_changes_and_releases_only_resolved_names(
@@ -550,12 +624,22 @@ mod tests {
         let mut record = completed(&stage, &run, "process", "rootless_process");
         record.overlay.as_mut().unwrap().state = crate::runtime::OverlayState::Staged;
         record.write().unwrap();
+        record.initialize_apply_observation_locks().unwrap();
+        drop(crate::runtime::StagedRunLease::acquire(&stage).unwrap());
         record.register_discovery(&home).unwrap();
         admission.publish(&record).unwrap();
         let mut store = Store::open(docker.clone()).unwrap();
         store.run_home = Some(home.clone());
         if pending {
             fs::write(stage.join("upper/pending"), b"keep").unwrap();
+        }
+        let row = store.inspect_container("worker").unwrap();
+        assert_eq!(row["State"]["ExitCode"], 7);
+        assert_eq!(
+            row["Pvisor"]["Changes"],
+            json!({"State":"staged","StageCount":1})
+        );
+        if pending {
             let error = store.remove("worker", false).unwrap_err();
             assert!(error.to_string().contains("unaccepted"), "{error:#}");
             assert!(store.force_remove("worker", false).is_err());

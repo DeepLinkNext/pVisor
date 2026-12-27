@@ -1,5 +1,6 @@
 import { createBackend, callTool, failed, textContent, tools } from "./tools.mjs";
 import { applyApprovalText, applyRequest } from "./presentation.mjs";
+import { applyWithApproval } from "./backend.mjs";
 import { registerMonitor } from "./dsh-monitor.mjs";
 
 export const name = "pvisor-agent-tools";
@@ -80,21 +81,18 @@ export function registerDsh(ctx, defineTool, makeBackend = createBackend) {
         }
         if (tool.name === "pvisor_apply") {
           const { request, explanation } = applyRequest(args, { requireSummary: true });
-          const preview = await client.operate("preview", request, exec.signal);
-          const description = applyApprovalText(preview, explanation);
-          if (preview.preview_state === "no_changes" && !failed(preview)) return preview;
-          if (failed(preview) || !preview.approval_ready) throw new Error(description);
-          if (typeof ctx.approval?.request !== "function") throw new Error("pVisor apply requires host approval");
-          const answer = await ctx.approval.request({
-            agent: exec.agent,
-            toolName: tool.name,
-            callId: exec.callId,
-            reason: description,
-            signal: exec.signal,
-          });
-          if (answer !== "allowed-once") throw new Error(`pVisor apply not approved: ${answer}`);
-          exec.signal.throwIfAborted();
-          const result = await client.operate("apply", request, exec.signal);
+          const result = await applyWithApproval(client, request, async (preview) => {
+            if (typeof ctx.approval?.request !== "function") throw new Error("pVisor apply requires host approval");
+            const answer = await ctx.approval.request({
+              agent: exec.agent,
+              toolName: tool.name,
+              callId: exec.callId,
+              reason: applyApprovalText(preview, explanation),
+              signal: exec.signal,
+            });
+            if (answer !== "allowed-once") throw new Error(`pVisor apply not approved: ${answer}`);
+            return true;
+          }, exec.signal);
           if (failed(result)) throw new Error(JSON.stringify(result));
           return result;
         }

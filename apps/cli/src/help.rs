@@ -61,17 +61,20 @@ pub(crate) fn prepare(mut command: Command) -> Command {
     decorate(command)
 }
 
-fn command_list(command: &Command) -> String {
-    let mut rows: Vec<_> = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
+pub(crate) fn command_list(heading: &str, commands: Vec<&Command>) -> String {
+    let mut rows: Vec<_> = commands
+        .into_iter()
         .map(|sub| {
             let mut label = sub.get_name().to_owned();
             let aliases = sub.get_visible_aliases().collect::<Vec<_>>();
             if !aliases.is_empty() {
                 label.push_str(&format!(" ({})", aliases.join(", ")));
             }
-            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            let about = if sub.get_name() == "help" {
+                "Show help for a command".to_owned()
+            } else {
+                sub.get_about().map(ToString::to_string).unwrap_or_default()
+            };
             (label, about)
         })
         .collect();
@@ -81,7 +84,7 @@ fn command_list(command: &Command) -> String {
         .map(|(name, _)| name.len())
         .max()
         .unwrap_or_default();
-    let mut list = String::from("Available Commands:");
+    let mut list = format!("{heading}:");
     for (name, about) in rows {
         list.push_str(&format!("\n  {name:width$}  {about}"));
     }
@@ -188,7 +191,13 @@ fn decorate(command: Command) -> Command {
             .get_arguments()
             .all(|arg| arg.is_hide_set() || arg.get_long() == Some("help"))
     {
-        let list = command_list(&command);
+        let list = command_list(
+            "Available Commands",
+            command
+                .get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .collect(),
+        );
         command
             .after_help(format!("{list}\n\n{extra}"))
             .help_template("{about-with-newline}\n{usage-heading}\n  {usage}{after-help}")

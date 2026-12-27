@@ -152,20 +152,35 @@ pvisor inspect --files edit-demo -- cat hello.txt
 
 预期输出 `Hello from pVisor`。直接在原目录执行 `cat hello.txt` 仍应提示文件不存在。
 
-写入原目录前，先预览所选路径：
+停止其他写入进程。在 Bash 中执行下一行，从刚才核对过的 diff 输出中找到
+`apply` 建议命令，**只粘贴 `--reviewed` 后面的 ID**。若没有 ID，先停下来
+[检查暂存区](../reference/cli.md#apply-results)。
 
 ```bash
-pvisor apply edit-demo --path hello.txt --dry-run --diff
+read -r -p 'Review ID: ' REVIEW_ID
 ```
 
-预览应只包含 `hello.txt`，两个文件仍留在暂存区。
+使用同一个 ID 预览所选路径：
+
+```bash
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
+```
+
+预览应只包含 `hello.txt`，两个文件仍留在暂存区。如果 ID 校验失败，请重新审查并核对新的差异。
+不要去掉 `--reviewed`，也不要在未核对改动时直接换用新 ID。
 
 ### 4. 只合入一个文件 {#apply-changes}
 
-假设你想保留问候文件，但不要临时笔记。只接受 `hello.txt`：
+仅在预览成功后，核对写回目标目录并接收问候文件：
 
 ```bash
-pvisor apply edit-demo --path hello.txt
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt
+```
+
+写回失败时保留暂存区。若有冲突或恢复提示，请先按[失败处理](../reference/cli.md#apply-results)
+核对，再决定是否重试或丢弃。写回成功后，检查原目录：
+
+```bash
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
@@ -177,15 +192,20 @@ Hello from pVisor
 scratch.txt: absent
 ```
 
-现在 `hello.txt` 已进入原目录，`scratch.txt` 仍是未接受的候选改动。合入前停止其他可能修改相同文件的进程；若原文件存在冲突，`apply` 会拒绝覆盖，请按[冲突处理](../guides/review-apply.md)检查，保留 stage 后再决定。
+现在 `hello.txt` 已进入原目录，`scratch.txt` 仍留在暂存区。本次写回后，首次审查的 ID 已失效。
 
 ### 5. 丢弃剩余改动 {#discard-changes}
 
-确认不需要临时笔记后，丢弃剩余候选：
+重新审查剩余改动：
 
 ```bash
-pvisor drop edit-demo
-pvisor rm edit-demo
+pvisor review edit-demo --diff
+```
+
+`drop` 会丢弃这个暂存区内的**所有**剩余改动。仅当只剩 `scratch.txt` 且确定不需要它时再继续：
+
+```bash
+pvisor drop edit-demo && pvisor rm edit-demo
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```

@@ -247,7 +247,7 @@ impl Project {
     fn load_config(
         file: Option<&Path>,
         name: Option<&str>,
-        resolve_service_env_files: bool,
+        for_admission: bool,
     ) -> anyhow::Result<Self> {
         let file = match file {
             Some(file) => file.canonicalize().context("read Compose file")?,
@@ -320,6 +320,9 @@ impl Project {
                 dns_name(container),
                 "container name must be a DNS label of at most 63 bytes"
             );
+            if for_admission {
+                check_new_container_name(container)?;
+            }
             ensure!(
                 names.insert(container.to_ascii_lowercase()),
                 "duplicate container name"
@@ -370,7 +373,7 @@ impl Project {
                 Some(Files::Many(files)) => files,
                 None => vec![],
             };
-            for file in files.into_iter().filter(|_| resolve_service_env_files) {
+            for file in files.into_iter().filter(|_| for_admission) {
                 let mut values = BTreeMap::new();
                 read_environment(
                     &fs::read_to_string(base.join(file))?,
@@ -441,7 +444,7 @@ impl Project {
         let project = Self {
             name,
             document,
-            service_env_files_resolved: resolve_service_env_files,
+            service_env_files_resolved: for_admission,
         };
         project.order(&[], true)?;
         Ok(project)

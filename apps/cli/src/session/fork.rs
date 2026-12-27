@@ -4,6 +4,7 @@ use super::{
     layout::{default_storage, paths_overlap, resolve_workspace},
     spawn::{Launch, execute_config},
 };
+use pvisor::docker::{Container, ContainerAdmission, Store};
 use pvisor::session_service::paths::fork_stage_candidate;
 use pvisor::session_service::{ServiceContext, check_selected_record, lock_selected_session};
 use pvisor::{OverlayFsCommit, OverlayFsSettings};
@@ -21,18 +22,18 @@ use std::{
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ForkArgs {
-    /// Source task ID, workspace, run.json or path inside the source stage.
+    /// Foreground container name or ID, task ID, workspace, run.json, stage path or last.
     source: PathBuf,
-    /// Workspace starts a new command; execution continues saved CPU/RAM state.
+    /// Branch into a new task: run a command on staged files or restore supported VM execution state.
     #[arg(long, value_enum, default_value = "workspace")]
     state: crate::session::checkpoint::Kind,
-    /// Existing logical checkpoint ID; when omitted, snapshot the stopped source task now.
+    /// Reuse a checkpoint of the selected kind instead of capturing one now.
     #[arg(long, value_name = "ID")]
     checkpoint: Option<String>,
     /// Empty or new directory for the child task's independent stage.
     #[arg(long)]
     stage: Option<PathBuf>,
-    /// Human-readable child task name.
+    /// Unique child container name for a named workspace parent; otherwise a task label.
     #[arg(long)]
     name: Option<String>,
     /// Encoding for a newly captured execution checkpoint only.
@@ -123,6 +124,8 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("workspace fork lacks parent executor boundary evidence"))?
         .isolation;
+    let run_id = format!("run-{}", uuid::Uuid::new_v4());
+    let (admission, label) = reserve_workspace_child(&source, &run_id, args.name)?;
     let checkpoint = match selected_checkpoint {
         Some(checkpoint) => checkpoint,
         None => pvisor::checkpoint::create_stopped_checkpoint_locked(&source, None)?,
@@ -139,14 +142,9 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
         .clone()
         .unwrap_or_else(|| checkpoint.target.clone());
     let fork_workspace = resolve_workspace(&fork_workspace)?;
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
-
     config.run.workspace = Some(fork_workspace.clone());
     let (agent, command) = fork_command(&source.agent, &source.command, args.command);
-    config.run.agent = agent;
-    if let Some(name) = args.name {
-        config.run.agent = name;
-    }
+    config.run.agent = label.unwrap_or(agent);
     config.run.command = command;
     config.overlayfs = Some(OverlayFsSettings {
         durability: pvisor_overlay_core::stage::policy(&checkpoint.preimages_snapshot)?,
@@ -216,6 +214,7 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
         config,
         run_id,
         Launch::WorkspaceFork {
+            admission,
             lineage: RunLineage {
                 parent_run_id: source.run_id,
                 checkpoint_id: checkpoint.checkpoint_id,
@@ -224,6 +223,32 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
         },
     )
     .await
+}
+
+fn reserve_workspace_child(
+    source: &RunRecord,
+    child_id: &str,
+    name: Option<String>,
+) -> anyhow::Result<(Option<ContainerAdmission>, Option<String>)> {
+    // The owner holds the source directory lock. Never resolve a reusable parent name again.
+    let parent =
+        Store::find_existing_container(&source.run_id)?.filter(|entry| entry.id() == source.run_id);
+    let Some(parent @ Container::Staged(staged)) = parent.as_ref() else {
+        return Ok((None, name));
+    };
+    let bound = staged.record()?;
+    check_selected_record(source, &bound)?;
+    anyhow::ensure!(
+        source.stage_dir() == bound.stage_dir(),
+        "workspace fork source does not match its registered container stage"
+    );
+    // ID-only registration also covers native safe tasks with repeatable Agent labels.
+    if parent.name() == parent.id() {
+        Ok((Some(ContainerAdmission::reserve(child_id, None)?), name))
+    } else {
+        let admission = ContainerAdmission::reserve(child_id, name.as_deref())?;
+        Ok((Some(admission), None))
+    }
 }
 
 fn fork_command(
@@ -366,6 +391,72 @@ mod tests {
         ForkOptions, ForkRequest, ResumeRequest, SESSION_SCHEMA_VERSION,
     };
     use pvisor::{RunConfig, RunExecutorKind, Session, SessionState};
+
+    #[test]
+    fn workspace_child_registration_follows_the_bound_parent_not_its_label() {
+        const TEST: &str = "session::fork::tests::workspace_child_registration_follows_the_bound_parent_not_its_label";
+        if std::env::var("PVISOR_FORK_FIXTURE").as_deref() != Ok(TEST) {
+            let root = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env("PVISOR_FORK_FIXTURE", TEST)
+                .env("PVISOR_RUN_HOME", root.path().join("runs"))
+                .env("PVISOR_DOCKER_HOME", root.path().join("docker"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let make_record = || {
+            let id = format!("run-{}", uuid::Uuid::new_v4());
+            let stage = temp.path().canonicalize().unwrap().join(&id);
+            std::fs::create_dir_all(stage.join("upper")).unwrap();
+            let record: RunRecord = serde_json::from_value(serde_json::json!({
+                "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
+                "execution_id":"execution-test","agent":"label","command":["true"],
+                "executor":{"name":"test","kind":"process","isolation":"rootless_process"},
+                "pid":0,"state":"running","started_at_unix_ms":1,"storage":stage,
+                "network":{},"gateway_listen":null,
+                "overlay":{"id":id,"generation":0,"target":temp.path(),
+                    "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
+                    "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
+            })).unwrap();
+            record.write().unwrap();
+            record
+        };
+        let parent = make_record();
+        let child = make_record();
+        let reserve =
+            |name: &str| reserve_workspace_child(&parent, &child.run_id, Some(name.into()));
+        let (native, label) = reserve("legacy label").unwrap();
+        assert!(native.is_none());
+        assert_eq!(label.as_deref(), Some("legacy label"));
+        ContainerAdmission::reserve(&parent.run_id, Some("coding"))
+            .unwrap()
+            .publish(&parent)
+            .unwrap();
+        assert!(reserve("coding").is_err());
+        let (admission, label) = reserve("branch").unwrap();
+        assert!(label.is_none());
+        admission.unwrap().publish(&child).unwrap();
+        let lookup = |name| Store::find_existing_container(name).unwrap().unwrap();
+        assert_eq!(lookup("coding").id(), parent.run_id);
+        assert_eq!(lookup("branch").id(), child.run_id);
+        assert_eq!(lookup(&child.run_id).name(), "branch");
+
+        let unnamed = make_record();
+        let (admission, _) = reserve_workspace_child(&parent, &unnamed.run_id, None).unwrap();
+        admission.unwrap().publish(&unnamed).unwrap();
+        let next = make_record();
+        let (admission, label) =
+            reserve_workspace_child(&unnamed, &next.run_id, Some("branch".into())).unwrap();
+        assert_eq!(label.as_deref(), Some("branch"));
+        admission.unwrap().publish(&next).unwrap();
+        assert_eq!(lookup(&next.run_id).name(), next.run_id);
+        assert_eq!(lookup("branch").id(), child.run_id);
+    }
+
     #[test]
     fn fork_inherits_or_reidentifies_the_agent_with_its_command() {
         let source = vec!["/bin/sh".into(), "-c".into(), "work".into()];

@@ -5,7 +5,7 @@ use anyhow::Context;
 use clap::Args;
 use pvisor::RunRecord;
 use pvisor::{ChangeEntryType, ChangeKind, RunBundle};
-use pvisor_core::overlay::ChangeEntry;
+use pvisor_core::overlay::{ChangeEntry, OverlayState};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,8 @@ pub(crate) fn review(
                 println!("reason: {}", unknown.reason);
                 println!("stage retained: {}", unknown.stage.display());
                 println!(
-                    "recovery: run `pvisor status <selector> --json` with this stage or task ID to reconcile available receipts"
+                    "recovery: run `pvisor status {} --json` to reconcile available receipts",
+                    crate::terminal::shell::quote_path(&unknown.stage)
                 );
                 println!(
                     "A missing receipt cannot establish success. Workspace mutation remains blocked."
@@ -103,12 +104,11 @@ pub(crate) fn review(
     };
     let (record, bundle, context) = response.view();
     let reviewed = context.review_id.as_deref();
-    let context = serde_json::to_value(context)?;
     let handoff = Handoff::new(record, bundle);
     if args.json {
         let mut result = serde_json::to_value(bundle)?;
         result["handoff"] = serde_json::to_value(&handoff)?;
-        result["review_context"] = context;
+        result["review_context"] = serde_json::to_value(context)?;
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
@@ -123,7 +123,21 @@ pub(crate) fn review(
             "warning: partial results may remain; failure/cancellation does not establish task completion."
         );
     }
-    println!("file view: {}", context);
+    if let Some(checkpoint) = &context.checkpoint_id {
+        println!("file view: checkpoint {checkpoint} (not the current stage)");
+    } else if let Some(overlay) = &record.overlay {
+        println!(
+            "file view: {:?}, generation {}",
+            overlay.state, overlay.generation
+        );
+        if overlay.state == OverlayState::Staged {
+            println!(
+                "Pending changes below reflect the current stage, not the original execution."
+            );
+        }
+    } else {
+        println!("file view: historical execution evidence only");
+    }
     println!("agent: {}", bundle.run.agent);
     println!("duration: {} ms", bundle.run.duration_ms);
     if bundle.run.parent_run_id.is_some() || bundle.run.task_id.is_some() {
@@ -348,47 +362,89 @@ pub(crate) fn review(
         "\nBundle: {}",
         RunBundle::path(&record.stage_dir()).display()
     );
-    if bundle.filesystem.is_some() {
+    if let Some(filesystem) = &bundle.filesystem {
         let stage_argument = crate::terminal::shell::quote_path(&record.stage_dir());
         println!("Next:");
+        if context.checkpoint_id.is_some() {
+            println!(
+                "  Review the current stage separately: pvisor review {stage_argument} --diff"
+            );
+            return Ok(());
+        }
+        let Some(overlay) = &record.overlay else {
+            println!("  Historical evidence only. No retained stage for acceptance or discard.");
+            return Ok(());
+        };
+        match overlay.state {
+            OverlayState::Applied => {
+                println!(
+                    "  Already applied. Validate the target; drop cannot undo accepted changes."
+                );
+                return Ok(());
+            }
+            OverlayState::Discarded => {
+                println!(
+                    "  Remaining changes already dropped. Previously accepted files are unchanged."
+                );
+                return Ok(());
+            }
+            OverlayState::Active => {
+                println!("  Wait for confirmed completion before deciding what to keep.");
+                return Ok(());
+            }
+            OverlayState::Staged => {}
+        }
+        let Some(id) = reviewed else {
+            println!(
+                "  Review ID unavailable. Do not apply without the check or discard the stage."
+            );
+            println!(
+                "  Preserve the stage and apply-ledger.json. Check for pending or unreadable evidence and reconcile before retrying."
+            );
+            return Ok(());
+        };
+        if filesystem.changes.is_empty()
+            && filesystem.changed_files == 0
+            && filesystem.whiteouts == 0
+        {
+            println!("  No pending changes in this stage.");
+            return Ok(());
+        }
         println!("  pvisor inspect --files {stage_argument}");
-        println!("  pvisor fork {stage_argument} -- <agent>");
         if handoff.non_root_export_available {
             println!(
                 "  pvisor export {} --output NEWDIR --path src",
                 stage_argument
             );
             println!(
-                "  Review the export manifest before accepting artifacts; deletions are informational, not applied. Export revalidates eligibility and may refuse unsupported selections."
+                "  Choose NEWDIR outside the project and stage; replace src with a project path. Export copies artifacts without accepting changes or consuming the stage. Check manifest.json for deletions; export revalidates eligibility."
             );
         } else {
+            println!("  Project handoff unavailable via export; see the limitations above.");
+        }
+        if handoff.counts.project != Some(0)
+            && (handoff.project_prefix.as_deref() == Some(Path::new(""))
+                || (cfg!(target_os = "linux")
+                    && filesystem.target == Path::new("/")
+                    && record.project_apply_scope.is_some()))
+        {
             println!(
-                "  Project handoff unavailable; inspect the retained evidence and limitations before selecting a next step."
+                "  pvisor apply {stage_argument} --reviewed {id} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept"
+            );
+            println!(
+                "  pvisor apply {stage_argument} --reviewed {id}  # interactive project picker"
+            );
+            println!(
+                "  Stop concurrent writers. Unselected paths and environment changes stay staged. Review again after each batch for a fresh ID."
             );
         }
-        if handoff.project_prefix.as_deref() == Some(Path::new(""))
-            || (cfg!(target_os = "linux")
-                && bundle
-                    .filesystem
-                    .as_ref()
-                    .is_some_and(|filesystem| filesystem.target == Path::new("/"))
-                && record.project_apply_scope.is_some())
-        {
-            if let Some(id) = reviewed {
-                println!(
-                    "  pvisor apply {stage_argument} --reviewed {id} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept"
-                );
-                println!(
-                    "  pvisor apply {stage_argument} --reviewed {id}  # interactive project picker; unselected environment changes stay staged"
-                );
-            } else if record.overlay.is_none() {
-                println!(
-                    "  Historical evidence only. Both pvisor apply SOURCE --path <project-relative-path> --dry-run and the interactive project picker require a retained stage."
-                );
-            }
+        if !handoff.environment_changes.is_empty() || !handoff.unclassified_changes.is_empty() {
+            println!(
+                "  Check paths omitted from the project diff: pvisor review {stage_argument} --json"
+            );
         }
         println!(
-            "  Selection does not include dependency closure; stop concurrent writers before accepting changes. Rootfs system publication is a separate advanced operation."
+            "  Only to discard ALL remaining changes in this stage, including environment changes (accepted files stay on the host):"
         );
         println!("  pvisor drop {stage_argument}");
     }
@@ -530,7 +586,7 @@ impl<'a> Handoff<'a> {
             result.counts.unsupported_project = Some(result.unsupported_project_changes.len());
             result.non_root_export_available = cfg!(target_os = "linux")
                 && !result.project_changes.is_empty()
-                && filesystem.state == pvisor_core::overlay::OverlayState::Staged
+                && filesystem.state == OverlayState::Staged
                 && record.overlay.is_some()
                 && !opaque_ancestor;
         }
