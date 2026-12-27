@@ -4,7 +4,7 @@ import json
 import os
 import stat
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from tests import stage_chaos as chaos
@@ -232,6 +232,37 @@ class SafetyTests(unittest.TestCase):
                 self.assertIn(
                     '"event": "budget_complete"', (driver.root / "evidence.jsonl").read_text()
                 )
+
+    def test_interrupted_batch_is_distinct_from_prior_acceptance(self):
+        prior = [dict(apply_id="a", state="committed")]
+        gate = dict(confirmed=dict(apply_id="b"))
+        batch = dict(
+            apply_id="b",
+            state="prepared",
+            changes=[dict(path="project/file")],
+            planned_paths=["project/file"],
+        )
+
+        def check(records):
+            return chaos.interrupted_batch(
+                records, prior, gate, PurePosixPath("/project"), ["file"]
+            )
+
+        for state in ("prepared", "target_applied", "committed"):
+            self.assertEqual(check([*prior, dict(batch, state=state)]), state)
+        for records in (
+            prior,
+            [batch],
+            [*prior, batch, batch],
+            [dict(prior[0], state="prepared"), batch],
+            [*prior, dict(batch, apply_id="a")],
+            [*prior, dict(batch, apply_id="c")],
+            [*prior, dict(batch, changes=[dict(path="outside/file")])],
+            [*prior, dict(batch, planned_paths=["project/file", "project/accepted.txt"])],
+            [*prior, dict(batch, state="unknown")],
+        ):
+            with self.subTest(records=records), self.assertRaises(AssertionError):
+                check(records)
 
     def test_completion_unknown_is_not_cancelled(self):
         run = dict(state="cancelled", run_id="r", execution_id="a", finished_at_unix_ms=1)
