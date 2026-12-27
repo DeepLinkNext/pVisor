@@ -44,6 +44,7 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
     assert!(report["vm"]["firmware"].is_string());
     for name in [
         "owner_executable",
+        "sandbox_scratch",
         "fuse",
         "filesystem_namespaces",
         "network_namespaces",
@@ -75,6 +76,32 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
         assert!(text.contains(label), "{text}");
     }
     assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn doctor_refuses_when_all_scratch_locations_are_projected() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .args(["doctor", "--json"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", "/tmp")
+        .env("TMPDIR", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"]["sandbox_scratch"]["status"], "unavailable");
+    assert_eq!(report["host_checks_passed"], false);
+    assert!(
+        report["next_steps"]["host"]
+            .as_str()
+            .unwrap()
+            .contains("TMPDIR")
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]

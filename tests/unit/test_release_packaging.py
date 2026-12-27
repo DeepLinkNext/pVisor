@@ -53,8 +53,9 @@ def _smoke_output(command, **kwargs):
         "doctor": "--json",
         "run": "--name --network --result-file @host",
         "review": "--diff --json --files",
-        "apply": "--path --interactive --reviewed --approved",
+        "apply": "--path --interactive --reviewed --approved --require-changes",
         "drop": "--reviewed --interactive",
+        "rm": "--interactive",
     }.get(command[1], "")
 
 
@@ -1333,6 +1334,8 @@ class ReleasePackagingTests(unittest.TestCase):
             ("bytes", "does not match the wheel"),
             ("version", "expected version"),
             ("guard", "drop --help lacks --reviewed"),
+            ("strict", "apply --help lacks --require-changes"),
+            ("cleanup", "rm --help lacks --interactive"),
         ]:
             with self.subTest(fault=fault), workspace() as (root, resources):
                 wheel = root / "pvisor_sandbox-1.2.3-py3-none-manylinux_2_28_x86_64.whl"
@@ -1344,6 +1347,10 @@ class ReleasePackagingTests(unittest.TestCase):
                         (Path(command[0]).parent / "pvisor").write_bytes(b"wrong")
                     if fault == "guard" and command[1] == "drop":
                         return "--reviewed-old"
+                    if fault == "strict" and command[1] == "apply":
+                        return _smoke_output(command).replace("--require-changes", "")
+                    if fault == "cleanup" and command[1] == "rm":
+                        return "--force"
                     if fault == "version" and command[1] == "--version":
                         return "pvisor 1.2.30"
                     return _smoke_output(command)

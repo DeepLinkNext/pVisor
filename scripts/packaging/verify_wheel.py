@@ -230,7 +230,7 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
         "XDG_RUNTIME_DIR": str(runtime),
     }
 
-    def run(*args):
+    def run(*args, expected=0):
         result = subprocess.run(
             [str(executable), *args],
             cwd=workspace,
@@ -240,7 +240,10 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
             timeout=60,
         )
         record(f"host-staging-{args[0]}", result.returncode, result.stdout + result.stderr)
-        result.check_returncode()
+        if result.returncode != expected:
+            raise RuntimeError(
+                f"{args[0]} exited {result.returncode}, expected {expected}: {result.stderr}"
+            )
         return result.stdout
 
     hello = workspace / "hello.txt"
@@ -277,6 +280,24 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
     )
     if any(workspace.iterdir()):
         raise RuntimeError("safe Host Session wrote directly into the original workspace")
+    missing = json.loads(
+        run(
+            "apply",
+            "edit-demo",
+            "--path",
+            "missing.txt",
+            "--dry-run",
+            "--require-changes",
+            "--json",
+            expected=3,
+        )
+    )
+    if (
+        missing.get("status") != "blocked"
+        or missing.get("selected") != []
+        or missing.get("approval_id") is not None
+    ):
+        raise RuntimeError("empty strict preview must block without approval")
 
     def review(expected):
         diff = run("review", "edit-demo", "--diff")
@@ -715,14 +736,15 @@ def install_smoke(
         cli("daemon", "start", "--help")
         for command in ("publish", "build", "pull", "push", "inspect"):
             cli("image", command, "--help")
-        for command in ("spawn", "replay", "rm"):
+        for command in ("spawn", "replay"):
             cli(command, "--help")
         for command, required in {
             "doctor": ("--json",),
             "run": ("--name", "--network", "--result-file", "@host"),
             "review": ("--diff", "--json", "--files"),
-            "apply": ("--interactive", "--path", "--reviewed", "--approved"),
+            "apply": ("--interactive", "--path", "--reviewed", "--approved", "--require-changes"),
             "drop": ("--reviewed", "--interactive"),
+            "rm": ("--interactive",),
         }.items():
             help_text = cli(command, "--help")
             for option in required:
