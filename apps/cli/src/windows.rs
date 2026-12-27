@@ -192,9 +192,9 @@ struct Run {
     #[arg(long)]
     entrypoint: Option<String>,
     /// Whole vCPUs, not fractional CPU quotas.
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
+    #[arg(long, visible_alias = "cpu", default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
     cpus: u8,
-    /// Guest RAM; Docker byte/k/m/g syntax, minimum 128 MiB on Windows.
+    /// Guest RAM; Docker byte/k/m/g or KiB/MiB/GiB syntax, minimum 128 MiB on Windows.
     #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
     memory: u32,
     /// Default userspace bridge, or an explicitly offline guest.

@@ -1,6 +1,8 @@
-use pvisor::{FilesystemAccessLevel, FilesystemAccessRule};
+use pvisor::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMode, RunConfig};
 
-pub(super) fn append(rules: &mut Vec<FilesystemAccessRule>) {
+pub(super) fn apply(config: &mut RunConfig) {
+    config.filesystem = FilesystemMode::Sandbox;
+    let rules = &mut config.overlayfs.get_or_insert_default().access;
     for pattern in [
         "**/.ssh",
         "**/.gnupg",

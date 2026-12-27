@@ -159,7 +159,7 @@ and RL post-training. Resource sharing and idle-memory reclamation help manage
 machine capacity; execution records and staged changes help you review results.
 Capabilities depend on the interface, executor, and platform.
 
-- Custom tasks: `pvisor spawn` provides advanced Host and VM options. `--executor container` forwards native OCI execution to `runc` or `crun`.
+- Existing experiments: `pvisor spawn` is **planned for retirement**, with no removal date set. Existing scripts can keep using it. Prefer `pvisor run` for new workloads; check [option compatibility](docs/src/en/reference/cli.md#spawn-migration) before migrating.
 - Agent plugins: [Pi, DSH and Codex task adapters](plugins/README.md) use native `spawn → review → apply/drop`; built-in Agent tools remain separate.
 - Embedded runtime: integrate the [Rust runtime](crates/pvisor/README.md).
 - Platform APIs: use the [local daemon](apps/cli/DAEMON.md) for partial OpenSandbox/E2B SDK profiles on Linux/KVM, or the [containerd shim](apps/shim/README.md).

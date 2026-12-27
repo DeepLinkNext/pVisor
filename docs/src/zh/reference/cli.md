@@ -1,6 +1,6 @@
 # `pvisor` 命令参考
 
-用 `pvisor run` 启动容器，之后用容器名或 ID 查看结果、审查暂存改动。Unix 上需要自定义执行策略的任务还可以使用高级入口 `spawn`。
+用 `pvisor run` 启动容器，之后用容器名或 ID 查看结果、审查暂存改动。Unix 旧入口 [`spawn` 计划退役](#spawn-migration)。
 
 | 你想做什么 | 启动方式 | 文件改动写到哪里 |
 | --- | --- | --- |
@@ -35,6 +35,28 @@ pvisor help apply
 帮助、版本和 feature 查询不输出 startup 日志。执行命令仅在命令解析完成后
 打出 `process.entry` 和 `cli.parsed`；这些标记不测量完整的进程入口或参数
 解析开销。
+
+## 从 `spawn` 迁移实验 {#spawn-migration}
+
+已有实验、插件和回放可以继续使用 `spawn`，尚未设定移除日期。退役提示只出现在帮助中，不向实验输出添加警告。新工作负载优先用 `run` 或 `container run`，选项放在**目标之前**。
+
+| 选项 | 支持的目标 | 行为 |
+| --- | --- | --- |
+| `--cpu N` | 镜像、`@root` | `--cpus N` 的别名。两种写法选一种，指定整数个 vCPU。 |
+| `--memory SIZE` | 镜像、`@root` | 在 Docker 单位之外还接受 `KiB`、`MiB`、`GiB`。迁移时推荐 `MiB` 或 `GiB`：`run` 按二进制解释 `MB`、`GB`，`spawn` 按十进制解释。 |
+| `--timeout DURATION` | `@host`、`@root` | 工作负载执行时限，区别于停止宽限期 `--stop-timeout`。可用 `ms`、`s`、`m`、`h`，纯数字表示毫秒。 |
+| `--result-file FILE` | `@host`、`@root` | 将最终 `RunResult` JSON 直接写到宿主上的任务存储目录之外，工作负载非零退出也会写入。该结果文件不经过暂存。 |
+| `--no-agent-defaults` | `@host`、`@root` | 跳过个人 Agent 配置和预设。`@root` 已默认启用。需要明确禁止出站连接时用 `--network none`。 |
+
+在 Linux x86_64/KVM 上用断网 VM 运行本机工具时，选择未占用的容器名和结果文件路径：
+
+```bash
+pvisor run --name trial --cpu 2 --memory 512MiB --timeout 30s \
+  --result-file ../trial-result.json @root /bin/pwd
+pvisor review trial --diff
+```
+
+不要直接把脚本中的 `spawn` 替换成 `run`。`@root` 能读取宿主上可读的文件，保留的改动也包括工作区外的写入。`@host` 会暂存工作区改动，普通宿主 `spawn` 默认直写。依赖预制根文件系统、`--config`、`--spec`、自定义策略或捕获配置且 `run` 无法等价表达的实验，请继续使用 `spawn`。镜像目标在查找镜像前就会拒绝上表后三项前台专用选项。
 
 ## 容器命令 {#container-commands}
 
@@ -115,8 +137,9 @@ pvisor rm edit-demo
 启动失败不会改用宿主直写重试。
 
 `--name` 设置容器名称。`-i` 和 `-t` 请求继承标准输入输出，`-t` 要求已有终端。
-默认使用 Agent 网络预设和个人 Agent 配置，包括 Gateway 路由。选择性代理规则不能阻止直接建立 socket。
-`--network none` 拒绝出站网络并关闭 Gateway 捕获，若与已有 profile 或路由冲突则拒绝启动。
+`@host` 现在默认且仅支持 `--network none`，通过私有网络命名空间阻止外部 IP 连接。
+程序名不再授予网络权限。Gateway 捕获关闭；已配置 Gateway 路由或分层网络策略时拒绝启动。
+依赖原有 Agent 预设的实验可用 `pvisor spawn --safe --executor host -- COMMAND`，其选择性代理不能阻止直接建立 socket。
 不支持 guest 资源、挂载、环境覆盖、`-d` 和 `--rm`。高级配置请用 `spawn`；普通 `spawn` 在 Host 上仍默认直写。
 
 ### 用 `@root` 运行宿主已安装的工具 {#run-host-tools}
@@ -245,7 +268,15 @@ drop 丢弃剩余候选，但不撤销已应用的宿主文件。`start` 重启�
 
 ### 同机容器网络 {#container-networks}
 
-`network create/ls/inspect/rm` 管理当前 `PVISOR_DOCKER_HOME` 中的逻辑网络。默认 `bridge` 支持按 IP 互通；用户自定义网络另提供容器名 DNS。`--network none` 不创建网卡，`--ip` 仅用于自定义网络。
+`run --network`（别名 `--net`）选择 pVisor 自己的网络，不依赖 Docker daemon。
+
+| 目标 | 默认网络 | 其他选择 |
+| --- | --- | --- |
+| 镜像 | `bridge`：按 IP 互通，通过 OverlayNet 出站 | `none` 不创建网卡；自定义网络另提供容器名 DNS |
+| `@root` | `none`：无 guest 网卡 | `bridge` 通过 OverlayNet 开启 IPv4 TCP/DNS 出站，不加入镜像容器网桥 |
+| `@host` | `none`：私有网络命名空间 | 无 |
+
+`network create/ls/inspect/rm` 管理当前 `PVISOR_DOCKER_HOME` 中的镜像容器网络。`--ip` 仅用于自定义网络。
 
 ```bash
 pvisor network create --subnet 172.20.0.0/24 dev
@@ -639,7 +670,11 @@ execution fork 不接受替换命令。指定历史检查点时可以保持父�
 
 不可变基底管理可通过 `checkpoint import-base SESSION ROOTFS --json`、`checkpoint verify-base SESSION BASE_ID --json` 使用；导入结果给出独立 rootfs 路径，后续普通 `spawn --vm --rootfs` 可以使用该路径。实现与验收见[任务检查点设计](../design/session-checkpoint-cli.md#10-当前实现与验收边界)。
 
-## `--safe` 参数预设 {#safe-参数预设}
+## `--safe` 控制什么 {#safe-参数预设}
+
+`run @host` 请求 `--safe` 预设，并独立选择 `--network none`。单独启用预设不代表断网。`run @root` 默认在断网 VM 中暂存写入，但仍可读取宿主上可读的凭据。镜像容器的 `:stage` 挂载只控制改动写回。
+
+已有 `spawn` 实验可用 `--safe` 或 TOML `[run] profile = "safe"` 请求同一预设。两者都不会选择 VM。已准备好的 JSON `--spec` 不接受 `--safe`。
 
 ```bash
 pvisor spawn --safe -- claude
@@ -647,14 +682,14 @@ pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
 pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 ```
 
-`--safe` 生成一组命令行参数补丁，经过同一个 CLI 解析器后应用，再应用用户显式参数。
-预设按可执行文件名匹配 Agent，自动放行对应 API 的 HTTPS 目标。`--safe` 要求所选执行器落实隔离，不选择 executor。
-优先级是 **显式 CLI > safe 预设 > 配置文件 > 普通默认值**。
-支持普通命令和 TOML `--config`；已准备好的 JSON `--spec` 不接受该预设。
+| 控制项 | 默认行为或强制要求 |
+| --- | --- |
+| 必需隔离 | 无法安装所需沙箱控制时拒绝启动。与 `--filesystem host`、`--overlaynet off` 和原生 OCI 不兼容。 |
+| 工作区与文件访问 | 请求暂存并应用[文件规则](policy.md#presets)。对 `.env` 等路径发出警告不会阻止读取。 |
+| 环境变量 | 清空配置中的 `run.pass_env`，可用 `--pass-env NAME` 显式传入单个变量。 |
+| 网络 | 根据程序名设置默认放行目标。`--no-agent-defaults` 取消这些授权，仍保留隔离要求。 |
 
-`--safe` 要求沙箱通过准入，拒绝回退到普通无沙箱 Host 进程。Linux Host 的选择性出口可以使用协作式代理，见下文。
-不引入额外的 sandbox 命令行参数或配置项。`--strict` 仍是对全部请求能力的校验，
-含资源限制等，和该隔离要求不同。
+默认值的优先级是 **显式 CLI > 预设 > 配置文件 > 普通默认值**。覆盖后的配置仍须满足强制隔离要求。`--strict` 另行校验所有请求的能力，包括资源限制。
 
 - macOS host：Seatbelt 安装所请求的文件系统控制，将 socket 限制在指定代理和获准的本地 IPC。
   Agent 使用私有 HOME。核对实际读、写和网络观察，并验证任务需要保护的路径。
@@ -697,7 +732,7 @@ Linux 沙箱不会自动共享可执行文件同目录下的其他文件。工�
 已有容器挂载和文件系统底层仍保留；项目 base、rootfs、executor 不变。
 需要向 Agent 交付凭据时显式使用 `--pass-env`；使用已配置的 Gateway 可由可信侧持有上游 Key。
 
-启动时会打印实际策略及覆盖提醒：
+启动提示描述请求的配置。请在[执行证据](../security/executor-boundaries.md)中核对实际安装的控制，并注意以下限制：
 
 - 不使用 `--safe` 时，host/container 选择性代理仍可绕过。
 - 域名规则无法区分同域名下的推理、遥测与上传 API，也无法阻止内容被夹带在模型请求中。

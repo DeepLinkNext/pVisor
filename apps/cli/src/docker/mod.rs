@@ -71,7 +71,7 @@ pub(super) enum DockerCommand {
         #[command(subcommand)]
         command: ImageCommand,
     },
-    /// Manage container networks.
+    /// Manage pVisor image networks (bridge, none, and user-defined bridges).
     Network(network::NetworkArgs),
     /// Manage local volumes.
     Volume(volume::VolumeArgs),
@@ -225,8 +225,8 @@ impl DockerCommand {
 /// Run an image in a VM, or use @root (VM) or @host (staged Host process) on Linux.
 ///
 /// @host requires a command and uses the Host sandbox with staged writes, not a VM.
-/// It accepts --name, -i, -t (existing terminal), and --network none.
-/// Without --network none, Agent network defaults and configured Gateway routes apply.
+/// It accepts --name, -i, -t (existing terminal), and only --network none (default).
+/// No Agent network grants or Gateway capture. Use a VM for bridge networking.
 ///
 /// @root uses a Linux x86_64/KVM VM with a live host root and staged writes.
 /// Readable host files, including HOME, .env and credentials, remain visible.
@@ -242,6 +242,8 @@ impl DockerCommand {
 /// Both appear in ps and support inspect and wait by container name or ID.
 #[derive(Debug, Args)]
 pub(super) struct Run {
+    #[command(flatten)]
+    foreground: crate::session::args::ForegroundOptions,
     /// Print help; -h is reserved for Docker's currently unsupported hostname option.
     #[arg(long = "help", action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -285,10 +287,10 @@ pub(super) struct Run {
     #[arg(short = 'p', long = "publish")]
     ports: Vec<String>,
     /// Native vCPU count (default 2); fractional Docker CPU quotas are unsupported.
-    #[arg(long)]
+    #[arg(long, visible_alias = "cpu")]
     cpus: Option<u8>,
-    /// Set total guest RAM (default 512m).
-    #[arg(short = 'm', long, value_parser = memory)]
+    /// Set total guest RAM (default 512m); also accepts KiB, MiB and GiB.
+    #[arg(short = 'm', long, value_parser = crate::container_args::memory)]
     memory: Option<u32>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
     #[arg(long, value_name = "auto|SOCKET")]
@@ -302,8 +304,8 @@ pub(super) struct Run {
     /// Share boot-kernel RAM through a private directory (Apple Silicon; experimental).
     #[arg(long, value_name = "DIR")]
     shared_kernel_base: Option<PathBuf>,
-    /// Network: bridge (image default), none (@root default), or a user-defined network (image only).
-    #[arg(long, visible_alias = "net")]
+    /// pVisor network: bridge (image default), none (@root and @host default), or NAME (image only).
+    #[arg(long, visible_alias = "net", value_name = "NETWORK")]
     network: Option<String>,
     /// Static IPv4 in a user-defined network's configured subnet.
     #[arg(long)]
@@ -387,18 +389,18 @@ impl Run {
         );
         ensure!(
             matches!(self.network.as_deref(), None | Some("none")),
-            "@host only supports --network none or the default Agent policy"
+            "@host only supports --network none; use an image or @root for --network bridge"
         );
         ensure!(
             !self.tty || crate::terminal::unix::available(),
             "@host -t requires an interactive terminal"
         );
-        Ok(crate::session::args::RunArgs::safe_host(
+        let run = crate::session::args::RunArgs::safe_host(
             self.invocation.split_off(1),
             self.name,
-            self.network.is_some(),
             self.interactive || self.tty,
-        ))
+        );
+        Ok(self.foreground.apply(run))
     }
 
     fn into_root_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
@@ -444,7 +446,7 @@ impl Run {
         } else {
             self.invocation.split_off(1)
         };
-        Ok(crate::session::args::RunArgs::host_root(
+        let run = crate::session::args::RunArgs::host_root(
             pvisor::session_service::StageLaunch {
                 cwd,
                 interactive: self.interactive || shell,
@@ -458,7 +460,8 @@ impl Run {
             cpus,
             memory,
             network,
-        ))
+        );
+        Ok(self.foreground.apply(run))
     }
 }
 
@@ -834,9 +837,18 @@ mod tests {
         for (options, spawn_options) in [
             (vec![], vec![]),
             (
-                vec!["--net=none"],
-                vec!["--overlaynet-deny-all", "--gateway-mode", "off"],
+                vec![
+                    "--timeout=30s",
+                    "--result-file=out.json",
+                    "--no-agent-defaults",
+                ],
+                vec![
+                    "--timeout=30s",
+                    "--result-file=out.json",
+                    "--no-agent-defaults",
+                ],
             ),
+            (vec!["--net=none"], vec![]),
             (
                 vec!["-i", "--name", "test"],
                 vec!["--stdio", "inherit", "--name", "test"],
@@ -861,6 +873,7 @@ mod tests {
                 let crate::cli::Command::Spawn(expected) = crate::cli::Cli::try_parse_from(
                     ["pvisor", "spawn", "--safe", "--executor", "host"]
                         .into_iter()
+                        .chain(["--overlaynet-deny-all", "--gateway-mode", "off"])
                         .chain(spawn_options.clone())
                         .chain(["--"])
                         .chain(command),
@@ -888,6 +901,35 @@ mod tests {
         };
         assert_eq!(run.vm_resources(), (2, 512));
         assert_eq!(run.invocation, ["alpine", "@host"]);
+    }
+
+    #[test]
+    fn image_run_accepts_experiment_resource_spelling_without_changing_the_target() {
+        for size in ["1GiB", "1024mib", "1048576KiB", "1g", "1024MB"] {
+            let DockerCommand::Run(args) = Cli::try_parse_from([
+                "pvisor",
+                "run",
+                "--cpu",
+                "3",
+                "--memory",
+                size,
+                "alpine",
+                "echo",
+                "--timeout",
+                "3s",
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!()
+            };
+            assert_eq!(args.vm_resources(), (3, 1024));
+            assert_eq!(args.invocation, ["alpine", "echo", "--timeout", "3s"]);
+            args.foreground.reject_for_image().unwrap();
+        }
+        assert!(
+            Cli::try_parse_from(["pvisor", "run", "--cpu", "2", "--cpus", "3", "alpine"]).is_err()
+        );
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -920,6 +962,8 @@ mod tests {
                     "--workdir=/work",
                     "--cpus=8",
                     "--memory=1g",
+                    "--timeout=2m",
+                    "--result-file=out.json",
                     "--volume=../my changes:/:stage",
                     "@root",
                     "/bin/echo",
@@ -950,6 +994,8 @@ mod tests {
             assert_eq!(value["stage_launch"]["env"]["B"], "second");
             assert_eq!(value["stage_launch"]["cwd"], "/work");
             assert_eq!(value["run"]["name"], "trial");
+            assert_eq!(value["run"]["timeout"], 120_000);
+            assert_eq!(value["result_file"], "out.json");
             assert_eq!(value["run"]["cpu"], 8);
             assert_eq!(value["run"]["memory"], 1 << 30);
             assert_eq!(value["run"]["executor"], "vm");

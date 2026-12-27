@@ -74,7 +74,7 @@ pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start a task with explicit execution settings. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and task-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the task to fail before Agent execution.";
 
 pub(crate) const RUN_COMMAND_ABOUT: &str =
-    "Start a task with custom executor, staging or access rules";
+    "Legacy task launcher (planned for retirement); prefer run for new workloads";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 
@@ -97,6 +97,39 @@ const DENY_ALL_HELP: &str = "Deny all OverlayNet egress; direct sockets remain o
 pub(crate) struct ContainerLaunch {
     pub name: Option<String>,
     pub logs: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ForegroundOptions {
+    /// Workload deadline for @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
+    #[arg(long, value_name = "DURATION")]
+    timeout: Option<DurationMs>,
+    /// Write the final RunResult JSON outside task storage (@host or @root only).
+    #[arg(long, value_name = "FILE")]
+    result_file: Option<PathBuf>,
+    /// Skip personal Agent files and presets on @host. Already the default on @root.
+    #[arg(long)]
+    no_agent_defaults: bool,
+}
+
+impl ForegroundOptions {
+    pub(crate) fn apply(self, mut run: RunArgs) -> RunArgs {
+        run.run.timeout = self.timeout;
+        run.result_file = self.result_file;
+        run.no_agent_defaults |= self.no_agent_defaults;
+        run
+    }
+
+    pub(crate) fn reject_for_image(&self) -> anyhow::Result<()> {
+        for (flag, given) in [
+            ("--timeout", self.timeout.is_some()),
+            ("--result-file", self.result_file.is_some()),
+            ("--no-agent-defaults", self.no_agent_defaults),
+        ] {
+            anyhow::ensure!(!given, "{flag} requires @host or @root");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
@@ -185,12 +218,7 @@ impl RunArgs {
         }
     }
 
-    pub(crate) fn safe_host(
-        command: Vec<String>,
-        name: Option<String>,
-        offline: bool,
-        interactive: bool,
-    ) -> Self {
+    pub(crate) fn safe_host(command: Vec<String>, name: Option<String>, interactive: bool) -> Self {
         Self {
             command,
             run: RunOverrides {
@@ -201,11 +229,11 @@ impl RunArgs {
                 ..Default::default()
             },
             overlaynet: OverlayNetOverrides {
-                overlaynet_deny_all: offline,
+                overlaynet_deny_all: true,
                 ..Default::default()
             },
             gateway: GatewayOverrides {
-                gateway_mode: offline.then_some(GatewayMode::Off),
+                gateway_mode: Some(GatewayMode::Off),
                 ..Default::default()
             },
             ..Default::default()

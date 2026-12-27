@@ -83,7 +83,6 @@ pub(crate) fn ps_row(
     writeln!(output, "{}", row.cells(no_trunc).join("\t"))
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn memory(value: &str) -> Result<u32, String> {
     let split = value
         .find(|c: char| !c.is_ascii_digit())
@@ -91,9 +90,9 @@ pub(crate) fn memory(value: &str) -> Result<u32, String> {
     let number: u64 = value[..split].parse().map_err(|_| "invalid memory size")?;
     let scale = match value[split..].to_ascii_lowercase().as_str() {
         "" | "b" => 1,
-        "k" | "kb" => 1024,
-        "m" | "mb" => 1024 * 1024,
-        "g" | "gb" => 1024 * 1024 * 1024,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
         _ => return Err("unsupported memory suffix".into()),
     };
     let bytes = number.checked_mul(scale).ok_or("memory size overflow")?;
