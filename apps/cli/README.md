@@ -138,10 +138,25 @@ values retain their command-specific exit codes. Options following the
 workload boundary are passed to the workload.
 
 ```bash
-pvisor spawn --safe -- claude
-pvisor review last
-pvisor apply last --path src
+pvisor run --name coding --network none @host sh -c 'echo hello > hello.txt'
+pvisor review coding --diff
 ```
+
+Use the `apply` command printed by `review` with your chosen relative path.
+It pins the stage and includes `--reviewed ID`. Scripts can take the same ID
+from `review --json` at `review_context.review_id`. If unavailable, do not
+fall back to an unguarded apply. Checkpoints and stages with a pending or
+unreadable apply ledger do not provide this handoff.
+
+`apply SOURCE --reviewed ID --path src` rechecks the same plan as the
+interactive picker. It binds the execution, workspace generation, most
+recent committed batch, writeback scope and the entire staged inventory.
+Regular files are streamed in full, including binary files and files omitted
+from the bounded diff. A changed symlink, unselected edit or partial apply
+also requires a fresh review. A mismatch blocks preview and execution (exit 3).
+The ID is not an approval, a snapshot or a reservation: keep external writers
+out of the stage throughout review and apply. Target conflict checks still
+apply. Without `--reviewed`, commands resolve their source independently.
 
 `spawn` is planned for retirement, with no removal date set. Keep it available
 for experiments, replay and plugin capability probes. The notice appears in

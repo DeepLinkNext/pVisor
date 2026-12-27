@@ -341,11 +341,7 @@ fn command(
                     .is_none_or(|p| p == &overlay.target || p.starts_with(&base))),
         "composed read-only layers cannot be applied"
     );
-    let lowers = if record.overlay_lowers.is_empty() {
-        vec![overlay.target.clone()]
-    } else {
-        record.overlay_lowers.clone()
-    };
+    let lowers = inventory_lowers(&record, &overlay).to_vec();
 
     let prefix = boundary.as_ref().map(|b| b.overlay_prefix.as_path());
     response.scope.target = Some(
@@ -362,17 +358,13 @@ fn command(
         .collect();
     let selection = &request.selection;
     let scope_selection = CompiledApplySelection::compile(selection)?;
-    response.plan = Some(plan_token(
-        &record,
-        &overlay,
-        changes,
-        response.scope.target.as_deref(),
-        &boundary,
-    )?);
-    ensure!(
-        !core::has_pending_applies(&overlay)?,
-        "pending apply requires explicit reconciliation; preview never recovers or consumes intent"
-    );
+    response.plan = Some(plan_token(&record, &overlay, changes, boundary.as_ref())?);
+    if let Some(expected) = &request.expected_plan {
+        ensure!(
+            Some(expected) == response.plan.as_ref(),
+            "apply plan changed (reviewed source changed); review again before applying"
+        );
+    }
     ensure!(
         overlay.state != OverlayState::Discarded,
         "stage was dropped; changes cannot be recovered"
@@ -394,12 +386,6 @@ fn command(
             })
             .collect(),
     });
-    if let Some(expected) = &request.expected_plan {
-        ensure!(
-            Some(expected) == response.plan.as_ref(),
-            "apply plan changed; inspect the new preview and confirm again"
-        );
-    }
     // An empty picker requests inventory, not Core's implicit selection of all.
     let inventory_only =
         !request.all && selection.paths.is_empty() && selection.includes.is_empty();
@@ -688,31 +674,70 @@ fn map_selection(
         excludes,
     })
 }
+
+pub(super) fn inventory_lowers<'a>(
+    record: &'a RunRecord,
+    overlay: &'a pvisor_core::overlay::OverlayRecord,
+) -> &'a [PathBuf] {
+    if record.overlay_lowers.is_empty() {
+        std::slice::from_ref(&overlay.target)
+    } else {
+        &record.overlay_lowers
+    }
+}
+
+pub(super) fn review_plan(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+    changes: &[ChangeEntry],
+) -> anyhow::Result<String> {
+    let boundary = if overlay.target == Path::new("/") {
+        record
+            .project_apply_scope
+            .as_ref()
+            .map(ProjectApplyScope::boundary)
+            .transpose()?
+    } else {
+        None
+    };
+    plan_token(record, overlay, changes, boundary.as_ref())
+}
+
 fn plan_token(
     record: &RunRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
-    target: Option<&Path>,
-    boundary: &Option<core::ProjectApplyBoundary>,
+    boundary: Option<&core::ProjectApplyBoundary>,
 ) -> anyhow::Result<String> {
+    // A partial apply can commit before run.json publishes its new generation.
+    let ledger = core::load_apply_records(&overlay.stage_dir)?;
+    ensure!(
+        ledger
+            .iter()
+            .all(|entry| entry.state == core::ApplyRecordState::Committed),
+        "pending apply requires explicit reconciliation; preview never recovers or consumes intent"
+    );
+    let target = boundary.map_or(&overlay.target, |b| &b.target);
     let mut hash = blake3::Hasher::new();
     hash.update(&serde_json::to_vec(&(
-        record.run_id.clone(),
-        record.execution_id.clone(),
+        &record.session_id,
+        &record.run_id,
+        &record.execution_id,
         record.stage_dir(),
         overlay,
+        &record.overlay_lowers,
+        &record.project_apply_scope,
+        ledger.last().map(|entry| &entry.apply_id),
         target,
         boundary,
         changes,
     ))?);
-    if let Some(target) = target {
-        let metadata = std::fs::symlink_metadata(target)?;
-        hash.update(&serde_json::to_vec(&(
-            metadata.dev(),
-            metadata.ino(),
-            metadata.mode(),
-        ))?);
-    }
+    let metadata = std::fs::symlink_metadata(target)?;
+    hash.update(&serde_json::to_vec(&(
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mode(),
+    ))?);
     for change in changes {
         let path = overlay.upper.path().join(change.relative_path());
         match std::fs::symlink_metadata(&path) {
@@ -733,10 +758,30 @@ fn plan_token(
                         .read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                         .open(&path)?;
-                    std::io::copy(&mut file, &mut hash)?;
+                    let opened = file.metadata()?;
+                    ensure!(
+                        opened.is_file()
+                            && opened.dev() == metadata.dev()
+                            && opened.ino() == metadata.ino(),
+                        "staged file replaced while reading the apply plan"
+                    );
+                    use std::io::Read;
+                    let copied = std::io::copy(&mut (&mut file).take(metadata.len()), &mut hash)?;
+                    let after = file.metadata()?;
+                    ensure!(
+                        copied == metadata.len()
+                            && after.len() == copied
+                            && (after.ctime(), after.ctime_nsec())
+                                == (metadata.ctime(), metadata.ctime_nsec()),
+                        "staged file changed while reading the apply plan"
+                    );
+                } else if metadata.is_symlink() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let link = std::fs::read_link(path)?;
+                    hash.update(&serde_json::to_vec(link.as_os_str().as_bytes())?);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && change.new_type.is_none() => {}
             Err(e) => return Err(e.into()),
         }
     }

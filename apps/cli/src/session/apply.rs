@@ -20,6 +20,10 @@ pub(crate) struct ApplyArgs {
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
+    /// Require the source and staged contents from review --json (review_context.review_id).
+    #[arg(long, value_name = "ID")]
+    #[serde(default)]
+    pub reviewed: Option<String>,
     /// Apply recorded system-root changes as root instead of the project scope.
     /// Requires a root-created stage in root-controlled storage; sudo apply of
     /// another user's stage is unsupported by same-UID task locks. This is not an
@@ -172,7 +176,7 @@ fn request(
             },
             all: args.all,
             dry_run,
-            expected_plan,
+            expected_plan: args.reviewed.clone().or(expected_plan),
         },
     )
 }

@@ -510,12 +510,16 @@ checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发�
 
 ```bash
 pvisor apply SOURCE [OPTIONS]
-pvisor apply last
-pvisor apply last --path src --dry-run --diff
-pvisor apply last --path src
-pvisor apply last --all --exclude 'build/**'
-pvisor apply last --include 'src/**' --dry-run --json
+pvisor review edit --diff
+pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
+pvisor apply edit --reviewed "$REVIEW_ID" --path src
 ```
+
+将本次审查输出的 `apply` 建议命令中的标识赋给 `REVIEW_ID`。自动化程序应从已审查的
+同一份 `review --json` 结果中读取 `review_context.review_id`；若该字段缺失，应停止，
+不要去掉校验后重试。标识覆盖来源、写回范围和**全部暂存改动**，包括二进制文件、
+未选路径和因 diff 限制而省略的内容。不匹配时拒绝操作（退出码 3）。部分接受后需要
+重新审查。标识不会跨命令锁定暂存区，请勿让外部进程同时写入暂存区。
 
 `SOURCE` 必填，接受任务 ID、stage 目录、`last` 等工作区选择器，或
 [暂存 bind 的实例名称/ID](#container-staged-binds)（需要时指定 `--mount`）。
@@ -533,6 +537,7 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 | 参数 | 契约 |
 | --- | --- |
 | `--path RELATIVE_PATH` | 选择该路径及其后代；可重复。 |
+| `--reviewed ID` | 预览或执行时要求与已审查计划一致。省略时，命令独立解析当前来源。 |
 | `--include GLOB` | 使用 git 风格 glob 选择路径；可重复。用引号防止 shell 展开。 |
 | `--exclude GLOB` | 排除匹配路径；可重复。排除优先；单独使用时必须加 `--interactive`。 |
 | `--all` | 选择当前范围内的全部改动。允许配合 `--exclude`；与 `--path`、`--include` 冲突。 |

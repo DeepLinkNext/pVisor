@@ -14,6 +14,10 @@ pub struct ReviewContext {
     pub execution_id: Option<String>,
     pub checkpoint_id: Option<String>,
     pub workspace_generation: Option<u64>,
+    /// Content-bound apply plan for this stopped workspace, absent for
+    /// checkpoints, terminal stages or an inventory that cannot be confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
     pub file_view: &'static str,
     pub execution_evidence: &'static str,
 }
@@ -79,6 +83,7 @@ impl SessionService {
             )
         })?;
         // Refresh files after apply/drop while retaining the Bundle's execution evidence.
+        let mut review_id = None;
         if let Some(overlay) = &record.overlay {
             let status = crate::runtime::overlay_status(overlay)?;
             let filesystem = bundle
@@ -91,9 +96,16 @@ impl SessionService {
             filesystem.changed_files = status.changed_files;
             filesystem.whiteouts = status.whiteouts;
             filesystem.sample_paths = status.sample_paths;
-            filesystem.changes = crate::runtime::overlay_changes(overlay, &record.overlay_lowers)?;
+            let lowers = super::apply_command::inventory_lowers(&record, overlay);
+            filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            if checkpoint_id.is_none() && overlay.state == crate::runtime::OverlayState::Staged {
+                // Historical evidence remains readable even when confirmation is unavailable.
+                review_id =
+                    super::apply_command::review_plan(&record, overlay, &filesystem.changes).ok();
+            }
         }
         let review_context = ReviewContext {
+            review_id,
             session_id: record.run_id.clone(),
             execution_id: record.execution_id.clone(),
             checkpoint_id,

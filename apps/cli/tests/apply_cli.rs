@@ -465,6 +465,128 @@ fn picker_inventory_is_unavailable_after_admission_failure() {
 }
 
 #[test]
+fn reviewed_source_rejects_stage_replacement_and_partial_apply_invalidates_it() {
+    let f = Fixture::new();
+    f.write_review_bundle();
+    let review = object(&f.invoke("review", &["--json"]), 0);
+    let id = review["review_context"]["review_id"].as_str().unwrap();
+    let text = String::from_utf8(f.invoke("review", &[]).stdout).unwrap();
+    assert!(text.contains(&format!("--reviewed {id}")));
+    let original = pvisor::RunRecord::read(&f.stage).unwrap();
+    let mut replacement = original.clone();
+    replacement.execution_id = Some("replacement".into());
+    replacement.write().unwrap();
+    for options in [
+        vec!["--reviewed", id, "--all", "--json"],
+        vec!["--reviewed", id, "--all", "--json", "--dry-run"],
+    ] {
+        let blocked = object(&f.run(&options), 3);
+        assert!(
+            blocked["blockers"][0]
+                .as_str()
+                .unwrap()
+                .contains("reviewed source changed")
+        );
+        f.unchanged();
+    }
+    original.write().unwrap();
+    let applied = object(
+        &f.run(&["--reviewed", id, "--path", "keep.txt", "--json"]),
+        0,
+    );
+    assert_eq!(applied["status"], "applied");
+    // Simulate a crash between the ledger commit and run.json publication.
+    original.write().unwrap();
+    let stale = object(&f.run(&["--reviewed", id, "--all", "--json"]), 3);
+    assert_eq!(stale["status"], "blocked");
+    assert!(
+        stale["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("reviewed source changed")
+    );
+    let fresh = object(&f.invoke("review", &["--json"]), 0);
+    let fresh_id = fresh["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, fresh_id);
+    assert_eq!(
+        object(
+            &f.run(&["--reviewed", fresh_id, "--all", "--dry-run", "--json"]),
+            0
+        )["status"],
+        "ready"
+    );
+    assert!(!f.target.join("skip.txt").exists());
+    assert_eq!(
+        fs::read(f.stage.join("upper/skip.txt")).unwrap(),
+        b"skipped\n"
+    );
+    assert_eq!(
+        pvisor_overlay_core::apply::load_apply_records(&f.stage)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn review_binds_the_full_staged_inventory_not_just_generation_or_diff_output() {
+    use std::os::unix::fs::symlink;
+
+    for change in [
+        "same-length",
+        "binary",
+        "link",
+        "added",
+        "removed",
+        "unselected",
+    ] {
+        let f = Fixture::new();
+        let upper = f.stage.join("upper");
+        let file = upper.join("keep.txt");
+        if change == "link" {
+            fs::remove_file(&file).unwrap();
+            symlink("first", &file).unwrap();
+        } else if change == "binary" {
+            fs::write(&file, [0, 1, 2]).unwrap();
+        }
+        f.write_review_bundle();
+        let review = object(&f.invoke("review", &["--json"]), 0);
+        let id = review["review_context"]["review_id"].as_str().unwrap();
+        let preview = object(&f.run(&["--all", "--dry-run", "--json"]), 0);
+        assert_eq!(preview["plan"], id, "{change}");
+        let run = fs::read(f.stage.join("run.json")).unwrap();
+        match change {
+            "same-length" => fs::write(&file, b"edit\n").unwrap(),
+            "binary" => fs::write(&file, [0, 2, 1]).unwrap(),
+            "link" => {
+                fs::remove_file(&file).unwrap();
+                symlink("other", &file).unwrap();
+            }
+            "added" => fs::write(upper.join("extra"), b"new").unwrap(),
+            "removed" => fs::remove_file(&file).unwrap(),
+            "unselected" => fs::write(upper.join("skip.txt"), b"edited\n").unwrap(),
+            _ => unreachable!(),
+        }
+        let before = tree_snapshot(&upper);
+        for dry in [true, false] {
+            let mut args = vec!["--reviewed", id, "--path", "keep.txt", "--json"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let blocked = object(&f.run(&args), 3);
+            assert_eq!(blocked["status"], "blocked", "{change}");
+            assert!(blocked["execution"].is_null() && blocked["picker"].is_null());
+            assert_eq!(tree_snapshot(&upper), before);
+            assert_eq!(fs::read(f.stage.join("run.json")).unwrap(), run);
+            assert!(!f.stage.join("apply-ledger.json").exists());
+            assert_eq!(fs::read_dir(&f.target).unwrap().count(), 0);
+        }
+        let fresh = object(&f.invoke("review", &["--json"]), 0);
+        assert_ne!(fresh["review_context"]["review_id"].as_str().unwrap(), id);
+    }
+}
+
+#[test]
 fn review_partial_apply_conflict_and_drop_preserve_accepted_and_host_changes() {
     let f = Fixture::new();
     // A sealed, stopped stage exercises the CLI handoff without FUSE, KVM or a model.
@@ -684,9 +806,10 @@ fn truncated_committed_ledger_blocks_mutation_and_preserves_accepted_files() {
         let upper_before = tree_snapshot(&f.stage.join("upper"));
         let run_before = fs::read(f.stage.join("run.json")).unwrap();
 
-        // Review inspects the upper and historical bundle, not ledger validity.
+        // Review can inspect the upper and historical bundle without a usable ledger.
         // A readable inventory is not admission to write or discard anything.
         let review = object(&f.invoke("review", &["--json"]), 0);
+        assert!(review["review_context"]["review_id"].is_null());
         assert_eq!(review["filesystem"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(review["filesystem"]["changes"][0]["path"], "skip.txt");
         for dry_run in [true, false, false] {
