@@ -129,7 +129,7 @@ fn view(record: &Record) -> ClaimView {
 pub(super) enum QueuedCreate {
     E2b {
         e2b_request: super::e2b::Create,
-        profile: crate::daemon::contracts::E2bTemplate,
+        profile: crate::legacy_images::LegacyE2b,
     },
     Open(CreateRequest),
 }
@@ -141,7 +141,16 @@ impl QueuedCreate {
             Self::E2b {
                 e2b_request,
                 profile,
-            } => e2b_request.translate(profile, maximum).map_err(|e| e.0),
+            } => e2b_request
+                .translate(
+                    (
+                        profile.cpu_millis,
+                        profile.memory_bytes,
+                        crate::daemon::contracts::Protocol::LegacyE2b(profile),
+                    ),
+                    maximum,
+                )
+                .map_err(|e| e.0),
         }
     }
 }
@@ -174,19 +183,13 @@ impl Daemon {
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             let validated = request.validate(this.config.max_timeout_seconds)?;
-            if let Some(expected) = &validated.e2b {
-                let actual = this
-                    .runtime
-                    .e2b_template(&validated.image.uri)
-                    .await
-                    .map_err(|_| {
-                        ApiError::new(
-                            404,
-                            "TEMPLATE_NOT_FOUND",
-                            "Prepared E2B template is unavailable",
-                        )
-                    })?;
-                if &actual != expected {
+            if let crate::daemon::contracts::Protocol::LegacyE2b(expected) = &validated.protocol {
+                let (cpu, memory, protocol) =
+                    super::e2b::admission(&this, &validated.image.uri).map_err(|e| e.0)?;
+                if expected.cpu_millis != cpu
+                    || expected.memory_bytes != memory
+                    || expected.envd_version != super::e2b::version(&protocol)
+                {
                     return Err(ApiError::new(
                         409,
                         "TEMPLATE_MISMATCH",
@@ -279,7 +282,7 @@ impl Daemon {
                 env: record.env.clone(),
                 cpu_millis: record.cpu_millis,
                 memory_bytes: record.memory_bytes,
-                e2b: record.e2b.clone(),
+                protocol: record.protocol.clone(),
             };
             this.update(&id, |_| Ok((Some(record.clone()), ()))).await?;
             match this.runtime.create(&spec).await {

@@ -88,7 +88,7 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 | 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
-| 本机 sandbox 生命周期 | `pvisor image prepare` / `start --sandbox-server` 与 OpenSandbox/E2B 部分协议 API |
+| 本机 sandbox 生命周期 | `pvisor pull` / `daemon start --sandbox-server --sandbox-image` 与 OpenSandbox/E2B 部分协议 API |
 | 不可变镜像缓存 | Rust CacheClient; `pvisor daemon start --cache-server` |
 | 可选 daemon 自有共享页 | 本地运行用 `pvisor daemon start --memory-pool`，沙箱部署用 `pvisor daemon start --sandbox-server --memory-pool` |
 

@@ -97,8 +97,9 @@ does not require a central manager. Use `-M` for same-user memory sharing,
 or `daemon start --cache-server` for an image cache. Combine `--memory-pool`,
 `--cache-server`, `--sandbox-server` and `--pressure-server` at startup.
 `daemon status` and `daemon stop` address the selected same-user instance.
-`pvisor image prepare` uses the shared native guest engine for both SDK profiles.
-Rebuild older execd/envd templates from their base images before launching new sandboxes.
+Use `pvisor pull` or `pvisor build`, then authorize local images with repeatable
+`daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR`.
+Both SDKs share the native guest engine. No separate image preparation is needed.
 Use `pvisor image publish IMAGE --to URI` for lazy images and the Rust cache client to query files.
 `pvisor daemon start --cache-server` serves image data, not VM memory. Replay is the only
 companion. `pvisor -- COMMAND` selects `run @root COMMAND` on Linux x86_64/KVM:
@@ -780,7 +781,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh`, `--images-dir` |
-| `image publish` | Lazy image publication requires `--to` with `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir`. `push` and `image push` require explicit `--to` for this extension; ordinary OCI push is unsupported. |
+| `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Only `push` and `image push` accept `--images-dir` for legacy transfers. Ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--images-dir` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
@@ -821,7 +822,7 @@ existing names require `--refresh`, and a failed refresh leaves the prior
 catalog record intact. Inspect retains its Docker array and adds
 `Pvisor.Source/ImageHandle/Digest/Platform` for remote bindings.
 
-`--images-dir DIR` explicitly selects the daemon's prepared-template catalog.
+`--images-dir DIR` explicitly selects a legacy catalog, not the ordinary image store.
 Push, pull, ls and inspect access that catalog from the `pvisor` process.
 Pull without `--from` resolves the catalog's configured image registries; ordinary
 pulls use OCI. Queries never resolve missing names. For file-level diagnostics
@@ -1498,7 +1499,8 @@ semantics. These interface changes do not establish a performance result.
 - `src/features.rs`: runtime feature listing frontend; registry/settings
   remain in `pvisor::features`.
 - `src/companions.rs`: trusted same-installation companion discovery/dispatch.
-- `src/daemon/`: service commands, prepared image catalog, sandbox lifecycle,
+- `src/legacy_images/`: historical native manifests and explicit compatibility transfers.
+- `src/daemon/`: service commands, sandbox lifecycle,
   cache workers, pressure scheduling and detached memory pools.
 - `src/api.rs`: uniform process-entry contracts; implementations live in
   `src/application.rs`.

@@ -1,14 +1,14 @@
 //! Command-line adapter for prepared-catalog registry configuration.
-use super::{DEFAULT_IMAGES, PreparedCatalog, catalog::RegistryUpdate};
+use super::{LegacyCatalog, catalog::RegistryUpdate};
 use clap::{Args, Subcommand};
 use pvisor::docker::ImageRegistry;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 pub(crate) struct Registry {
-    /// Image directory owning the registry configuration.
-    #[arg(long, global = true, default_value = DEFAULT_IMAGES)]
-    images_dir: PathBuf,
+    /// Explicit legacy catalog to migrate; ordinary images do not use this configuration.
+    #[arg(long, global = true)]
+    images_dir: Option<PathBuf>,
     #[command(subcommand)]
     action: Option<Action>,
 }
@@ -38,7 +38,9 @@ enum Action {
 
 impl Registry {
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        let catalog = PreparedCatalog::new(self.images_dir);
+        let catalog = LegacyCatalog::new(self.images_dir.ok_or_else(|| anyhow::anyhow!(
+            "image registry is only for legacy transfers; specify --images-dir DIR or use pvisor image pull IMAGE --from SOURCE"
+        ))?);
         let registries = match self.action.unwrap_or(Action::List) {
             Action::List => catalog.registries()?,
             Action::Add {

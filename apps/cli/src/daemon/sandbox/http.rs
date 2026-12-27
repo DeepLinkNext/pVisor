@@ -786,12 +786,6 @@ mod tests {
         async fn preflight(&self) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn e2b_template(
-            &self,
-            _: &str,
-        ) -> anyhow::Result<crate::daemon::contracts::E2bTemplate> {
-            anyhow::bail!("E2B prepared templates are not supported by this runtime")
-        }
         async fn create(&self, spec: &RuntimeSpec) -> anyhow::Result<()> {
             let mut sandboxes = self.sandboxes.lock().unwrap();
             anyhow::ensure!(!sandboxes.contains_key(&spec.id), "duplicate sandbox");
@@ -869,6 +863,7 @@ mod tests {
                     cpu_millis: 8000,
                     memory_bytes: 512 * 1024 * 1024,
                     max_timeout_seconds: 86400,
+                    e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
                 },
                 move |_owner| Ok(factory_runtime as Arc<dyn Runtime>),
             )

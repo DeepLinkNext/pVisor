@@ -1,6 +1,6 @@
 use crate::daemon::contracts::{
-    Config, CreateError, Daemon, E2bTemplate, NativeRuntime, NativeRuntimeConfig, PoolConfig,
-    PoolMode, Runtime, RuntimeSpec, RuntimeState,
+    Config, CreateError, Daemon, NativeRuntime, NativeRuntimeConfig, PoolConfig, PoolMode,
+    Protocol, Runtime, RuntimeSpec, RuntimeState,
 };
 use anyhow::{Result, bail};
 use axum::{
@@ -31,7 +31,7 @@ fn spec() -> RuntimeSpec {
         env: BTreeMap::new(),
         cpu_millis: 1000,
         memory_bytes: 64 * MIB,
-        e2b: None,
+        protocol: Default::default(),
     }
 }
 fn config(dir: &TempDir) -> Config {
@@ -43,6 +43,7 @@ fn config(dir: &TempDir) -> Config {
         cpu_millis: 1000,
         memory_bytes: 64 * MIB,
         max_timeout_seconds: 86400,
+        e2b: crate::daemon::sandbox::E2bAdmission::Disabled,
     }
 }
 fn create() -> Value {
@@ -120,9 +121,6 @@ impl Runtime for Backend {
     }
     async fn endpoint(&self, _: &str, _: u16) -> Result<String> {
         bail!("unsupported endpoint")
-    }
-    async fn e2b_template(&self, _: &str) -> Result<E2bTemplate> {
-        bail!("E2B prepared templates are not supported by this runtime")
     }
 }
 async fn open(dir: &TempDir, backend: &Arc<Backend>) -> Arc<Daemon> {
@@ -236,7 +234,7 @@ fn launch_inputs_are_bounded_without_mutation() {
 }
 #[test]
 fn e2b_validation_checks_version_and_admitted_resources() {
-    let template = E2bTemplate {
+    let template = crate::legacy_images::LegacyE2b {
         cpu_millis: 1000,
         memory_bytes: 64 * MIB,
         envd_version: "0.10.2".into(),
@@ -255,11 +253,11 @@ fn e2b_validation_checks_version_and_admitted_resources() {
         assert!(t.validate().is_err(), "{version}");
     }
     let mut s = spec();
-    s.e2b = Some(template);
+    s.protocol = Protocol::LegacyE2b(template);
     assert!(s.validate().is_err());
     s.env.insert("PVISOR_ENVD_ACCESS_TOKEN".into(), KEY.into());
     assert!(s.validate().is_ok());
-    s.e2b.as_mut().unwrap().memory_bytes += MIB;
+    s.memory_bytes += MIB;
     assert!(s.validate().is_err());
 }
 #[test]
@@ -541,7 +539,7 @@ async fn native_entrypoints_fail_explicitly_without_usable_platform_state() {
         state_dir: "relative".into(),
         owner: "invalid".into(),
         cgroup_root: "relative".into(),
-        images_dir: "relative".into(),
+        legacy_dir: Some("relative".into()),
         executable: "relative".into(),
     };
     assert!(NativeRuntime::new(cfg).is_err());

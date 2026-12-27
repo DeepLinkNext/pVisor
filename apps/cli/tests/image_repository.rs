@@ -8,10 +8,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-#[path = "../src/templates/catalog.rs"]
+#[path = "../src/legacy_images/catalog.rs"]
 #[allow(dead_code)]
 mod catalog;
-use catalog::{PreparedCatalog, PreparedImage};
+#[path = "../src/sandbox_validation.rs"]
+#[allow(dead_code)]
+mod sandbox_validation;
+use catalog::{LegacyCatalog, LegacyImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,7 +39,7 @@ fn catalog_child() -> anyhow::Result<()> {
     let images = std::env::var_os("PVISOR_TEST_CATALOG").expect("fixture catalog");
     let output = std::env::var_os("PVISOR_TEST_CATALOG_OUTPUT").expect("fixture output");
     let operation = serde_json::from_str(&std::env::var("PVISOR_TEST_CATALOG_OPERATION")?)?;
-    let catalog = PreparedCatalog::new(images.into());
+    let catalog = LegacyCatalog::new(images.into());
     let value = match operation {
         CatalogOperation::Push(name, destination) => catalog.push(&name, &destination)?,
         CatalogOperation::Pull(name, source, refresh) => {
@@ -93,7 +96,7 @@ impl Fixture {
             },
         )
         .unwrap();
-        let image = PreparedImage {
+        let image = LegacyImage {
             rootfs: store_root,
             entrypoint: vec![],
             cmd: vec![],
@@ -105,14 +108,11 @@ impl Fixture {
             native_e2b: false,
             native_guest: true,
         };
-        PreparedCatalog::new(images.clone())
-            .prepare("tiny", |store| {
-                Ok(PreparedImage {
-                    rootfs: store,
-                    ..image
-                })
-            })
-            .unwrap();
+        std::fs::write(
+            images.join("tiny.json"),
+            serde_json::to_vec(&image).unwrap(),
+        )
+        .unwrap();
         Self {
             _root: root,
             images,
@@ -479,7 +479,7 @@ fn success(output: Output) -> serde_json::Value {
 fn repository_reader_child() {
     let path =
         std::env::var_os("PVISOR_TEST_IMAGE_RECORD").expect("internal helper requires a fixture");
-    let image: PreparedImage = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let image: LegacyImage = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let location = image.pooled_image.cache.repository.unwrap();
     let mut repositories = vec![location];
     repositories.extend(image.pooled_image.cache.mirrors);
@@ -513,7 +513,7 @@ fn s3_publication_http_mirror_and_signed_lazy_reads() {
     for (name, repository) in [("s3-reader", source), ("http-reader", http.as_str())] {
         let images = fixture._root.path().join(name);
         success(fixture.pull(&server, &images, Some(repository), false));
-        let installed: PreparedImage =
+        let installed: LegacyImage =
             serde_json::from_slice(&std::fs::read(images.join("tiny.json")).unwrap()).unwrap();
         assert_eq!(
             installed.pooled_image.cache.repository.as_deref(),
@@ -592,13 +592,95 @@ fn s3_publication_http_mirror_and_signed_lazy_reads() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn sandbox_pin_survives_ordinary_image_removal_without_rebuilding_or_retagging() {
+    use pvisor::docker::Store;
+    let root = tempfile::tempdir().unwrap();
+    let docker = root.path().join("docker");
+    let context = root.path().join("context");
+    std::fs::create_dir(&context).unwrap();
+    std::fs::write(context.join("payload"), b"local-only").unwrap();
+    std::fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY payload /payload\nENV EXAMPLE=value\nENTRYPOINT [\"/original\"]\nCMD [\"original-arg\"]\n",
+    ).unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pvisor"));
+        cmd.current_dir(root.path())
+            .env("PVISOR_DOCKER_HOME", &docker)
+            .env_remove("PVISOR_IMAGE_STORE")
+            .env("PVISOR_DAEMON_HOME", root.path().join("daemon"))
+            .env("HOME", root.path());
+        cmd
+    };
+    let tag = "127.0.0.1:1/local:offline";
+    let built = cli()
+        .args(["build", "-t", tag])
+        .arg(&context)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let catalog = docker.join("images.json");
+    let original = std::fs::read(&catalog).unwrap();
+    let records: Vec<pvisor::docker::Image> = serde_json::from_slice(&original).unwrap();
+    let source = records.iter().find(|image| image.reference == tag).unwrap();
+    let local = Store::open(docker.clone()).unwrap();
+    assert!(
+        local
+            .pin_local_image("127.0.0.1:1/missing:offline")
+            .is_err()
+    );
+    let (image, lease) = local.pin_local_image(tag).unwrap();
+    for image in [&image, &local.pin_local_image(tag).unwrap().0] {
+        assert_eq!(image.id, source.id);
+        assert_eq!(image.digest, source.digest);
+        assert_eq!(image.cache.handle, source.cache.handle);
+        assert_eq!(image.cache.location, source.cache.location);
+        assert_eq!(image.entrypoint, ["/original"]);
+        assert_eq!(image.cmd, ["original-arg"]);
+        assert_eq!(image.env["EXAMPLE"], "value");
+    }
+    assert_eq!(std::fs::read(catalog).unwrap(), original);
+    assert!(!root.path().join("daemon").exists());
+    assert_eq!(local.pool_usage().unwrap().revisions, 1);
+    let removed = cli().args(["image", "rm", tag]).output().unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    let pruned = cli()
+        .args(["image", "prune", "--all", "--force"])
+        .output()
+        .unwrap();
+    assert!(pruned.status.success(), "{pruned:?}");
+    let destination = root.path().join("export");
+    local.export_image_pool(&image, &destination).unwrap();
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    image.pin_generation(first).unwrap();
+    image.pin_generation(second).unwrap();
+    drop(lease);
+    let prune = || {
+        local
+            .prune_images(&pvisor::docker::PoolPruneOptions {
+                all: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .removed_revisions
+    };
+    assert_eq!(prune(), 0);
+    image.release_generation(first).unwrap();
+    image.release_generation(first).unwrap();
+    assert_eq!(prune(), 0);
+    image.release_generation(second).unwrap();
+    assert_eq!(prune(), 1);
+}
+
+#[test]
 fn prepared_image_commands_retain_template_metadata_and_ignore_retired_policy() {
     let fixture = Fixture::new();
     let server = Server::new();
     let path = fixture.images.join("tiny.json");
-    let mut original: PreparedImage =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    original.e2b = Some(catalog::E2bTemplate {
+    let mut original: LegacyImage = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    original.e2b = Some(catalog::LegacyE2b {
         cpu_millis: 1500,
         memory_bytes: 768 * 1024 * 1024,
         envd_version: "0.10.2".into(),
@@ -607,12 +689,8 @@ fn prepared_image_commands_retain_template_metadata_and_ignore_retired_policy() 
     original.cmd = vec!["/bin/sleep".into(), "infinity".into()];
     std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
     let before = std::fs::read(&path).unwrap();
-    let catalog = PreparedCatalog::new(fixture.images.clone());
-    assert!(
-        catalog
-            .prepare("tiny", |_| anyhow::bail!("fixture build failed"))
-            .is_err()
-    );
+    let catalog = LegacyCatalog::new(fixture.images.clone());
+    assert!(catalog.pull("tiny", Some("invalid-source"), true).is_err());
     assert_eq!(before, std::fs::read(&path).unwrap());
     let published = success(fixture.catalog(
         &server,
@@ -630,7 +708,7 @@ fn prepared_image_commands_retain_template_metadata_and_ignore_retired_policy() 
     ));
     let imported_path = receiver.join("copy.json");
     let installed = std::fs::read(&imported_path).unwrap();
-    let imported: PreparedImage = serde_json::from_slice(&installed).unwrap();
+    let imported: LegacyImage = serde_json::from_slice(&installed).unwrap();
     let mut expected = original;
     expected.rootfs = receiver.join("store");
     expected.pooled_image.cache.location = receiver.join("store/images/image-pack-v1");
@@ -720,8 +798,7 @@ fn invalid_template_refresh_leaves_the_installed_record_unchanged() {
     let before = std::fs::read(&installed).unwrap();
 
     let path = fixture.images.join("tiny.json");
-    let mut template: PreparedImage =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut template: LegacyImage = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(template.native_guest);
     for (native, execd, envd) in [
         (true, true, false),
@@ -1133,7 +1210,7 @@ fn slower_publisher_cannot_overwrite_a_concurrent_reference_winner() {
     let prior = success(initial.publish(&origin));
     for (fixture, command) in [(&first, "first"), (&second, "second")] {
         let path = fixture.images.join("tiny.json");
-        let mut image: PreparedImage =
+        let mut image: LegacyImage =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         image.cmd = vec![command.into()];
         std::fs::write(path, serde_json::to_vec(&image).unwrap()).unwrap();

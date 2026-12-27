@@ -29,7 +29,7 @@
 
 原生 execution checkpoint 当前限定于支持的无网络、私有 RAM VM profile，恢复要求相同宿主启动、二进制与固件；共享池等配置有独立限制。完整条件及能力查询见[CLI 参考](../../reference/cli.md#full-vm-execution-checkpoints)。
 
-daemon 实现部分 OpenSandbox 1.1.0 和 E2B Python SDK 2.59.0 profile。`image prepare` 使用共享原生 guest 引擎。官方 SDK 的核心生命周期、命令和文件流程已在 Linux x86_64/KVM 与委派 cgroup v2 环境验证；完整 SDK 兼容性和 daemon 密度仍缺少完整证据。已有底层 VM/内存池测试不替代这些验证。接口与交付要求以[daemon 指南](../daemon/index.md#profile)为准。
+daemon 实现部分 OpenSandbox 1.1.0 和 E2B Python SDK 2.59.0 profile。两种 SDK 使用共享原生 guest 引擎。官方 SDK 的核心生命周期、命令和文件流程已在 Linux x86_64/KVM 与委派 cgroup v2 环境验证；完整 SDK 兼容性和 daemon 密度仍缺少完整证据。已有底层 VM/内存池测试不替代这些验证。接口与交付要求以[daemon 指南](../daemon/index.md#profile)为准。
 
 ## 原生任务与嵌入式应用 {#native}
 

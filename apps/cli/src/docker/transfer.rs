@@ -1,6 +1,25 @@
-//! Image transfers for ordinary images and prepared templates.
+//! Ordinary image distribution and explicit compatibility transfers.
 use super::*;
-use crate::templates::PreparedCatalog;
+use crate::legacy_images::LegacyCatalog;
+
+#[derive(Debug, Args)]
+pub(crate) struct Publish {
+    /// Local image name or ID.
+    image: String,
+    /// Required destination (file:///, s3:// or gs://).
+    #[arg(long, value_name = "URI")]
+    to: String,
+}
+
+impl From<Publish> for Push {
+    fn from(value: Publish) -> Self {
+        Self {
+            image: value.image,
+            to: Some(value.to),
+            images_dir: None,
+        }
+    }
+}
 
 /// OCI push unsupported; --to opts into lazy image publication.
 #[derive(Debug, Args)]
@@ -13,7 +32,7 @@ pub(crate) struct Push {
     /// Required destination (file:///, s3:// or gs://).
     #[arg(long, value_name = "URI")]
     to: Option<String>,
-    /// Select an existing prepared template instead of an ordinary local image.
+    /// Compatibility: export an existing legacy record rather than an ordinary image.
     #[arg(long)]
     images_dir: Option<PathBuf>,
 }
@@ -44,7 +63,7 @@ pub(crate) struct Pull {
     /// Replace an existing name when using --from or --images-dir.
     #[arg(long)]
     refresh: bool,
-    /// Import into the prepared-template catalog; without --from use its registries.
+    /// Compatibility: import a legacy record; without --from use its configured sources.
     #[arg(long)]
     images_dir: Option<PathBuf>,
 }
@@ -55,7 +74,7 @@ pub(super) fn publish(args: Push) -> anyhow::Result<i32> {
         .context("OCI registry push is not implemented; lazy images require pvisor image publish IMAGE --to URI")?;
     Store::validate_image_destination(&destination)?;
     let receipt = if let Some(images) = args.images_dir {
-        PreparedCatalog::new(images).push(&args.image, &destination)?
+        LegacyCatalog::new(images).push(&args.image, &destination)?
     } else {
         Store::discover()?.push_image(&args.image, &destination)?
     };
@@ -73,7 +92,7 @@ pub(super) fn pull(args: Pull) -> anyhow::Result<i32> {
     }
     if let Some(images) = args.images_dir {
         let image =
-            PreparedCatalog::new(images).pull(&args.image, args.from.as_deref(), args.refresh)?;
+            LegacyCatalog::new(images).pull(&args.image, args.from.as_deref(), args.refresh)?;
         println!(
             "{}",
             serde_json::json!({

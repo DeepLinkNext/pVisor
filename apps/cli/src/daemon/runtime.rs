@@ -5,7 +5,7 @@
 //! the hidden `native-supervisor --sandbox-dir ABSOLUTE_PATH` command to
 //! `NativeRuntime::run_supervisor`. Normal daemon shutdown leaves supervisors running.
 //!
-//! Prepared templates run workloads directly through the shared guest engine.
+//! Authorized images run workloads directly through the shared guest engine.
 //! Host protocol adapters authenticate OpenSandbox and E2B requests.
 //!
 //! Private state and same-UID socket authentication fence ownership, not hostile
@@ -27,8 +27,7 @@
 //! observation.json caches are neither written nor used as liveness proof.
 
 use crate::daemon::contracts::{
-    CreateError, E2bTemplate, NativeRuntimeConfig, PreparedImage, Runtime, RuntimeSpec,
-    RuntimeState,
+    CreateError, NativeRuntimeConfig, Protocol, Runtime, RuntimeSpec, RuntimeState,
 };
 
 use std::{
@@ -71,8 +70,10 @@ pub(crate) mod warm;
 pub(crate) const EXECD_PORT: u16 = 44772;
 const EGRESS_PORT: u16 = 18080;
 pub(crate) const ENVD_PORT: u16 = 49983;
-pub(crate) use crate::templates::ENVD_TOKEN_ENV;
-use crate::templates::{cpu_quota, validate_argv_env, validate_image_profile, validate_resources};
+use crate::legacy_images::{LegacyImage, validate_image_profile};
+pub(crate) use crate::sandbox_validation::ENVD_TOKEN_ENV;
+use crate::sandbox_validation::{cpu_quota, validate_argv_env, validate_resources};
+use pvisor::docker::Image;
 const IPC_LIMIT: usize = AGENTCTL_HOST_MAX_FRAME_BYTES;
 const HEALTH_LIMIT: usize = 16 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,6 +98,48 @@ impl fmt::Display for CreateError {
 impl std::error::Error for CreateError {}
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ImageBinding {
+    Local(Box<Image>),
+    Legacy(Box<LegacyImage>),
+}
+impl ImageBinding {
+    fn image(&self) -> &Image {
+        match self {
+            Self::Local(image) => image,
+            Self::Legacy(old) => &old.pooled_image,
+        }
+    }
+    fn env(&self) -> &BTreeMap<String, String> {
+        match self {
+            Self::Local(image) => &image.env,
+            Self::Legacy(old) => &old.env,
+        }
+    }
+    fn firmware(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(_) => None,
+            Self::Legacy(old) => old.library_dir.clone(),
+        }
+    }
+    fn matches(&self, protocol: &Protocol) -> bool {
+        match (self, protocol) {
+            (Self::Local(_), Protocol::OpenSandbox | Protocol::E2b) => true,
+            (Self::Legacy(old), Protocol::OpenSandbox) => old.e2b.is_none(),
+            (Self::Legacy(old), Protocol::LegacyE2b(profile)) => old.e2b.as_ref() == Some(profile),
+            _ => false,
+        }
+    }
+    #[cfg(test)]
+    fn legacy_mut(&mut self) -> &mut LegacyImage {
+        let Self::Legacy(old) = self else {
+            panic!("legacy fixture expected")
+        };
+        old
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     version: u32,
@@ -104,7 +147,7 @@ struct Identity {
     token: String,
     generation: String,
     spec: RuntimeSpec,
-    image: PreparedImage,
+    image: ImageBinding,
     cgroup: PathBuf,
     cgroup_device: u64,
     cgroup_inode: u64,
@@ -216,6 +259,7 @@ fn validate_reply(identity: &Identity, request: &Request, response: Response) ->
 /// Opaque owner of native sandbox identity, controls and resource enforcement.
 pub(crate) struct NativeRuntime {
     memory_pool: Option<PathBuf>,
+    local_images: BTreeMap<String, (Image, Option<File>)>,
     config: NativeRuntimeConfig,
     operations: SandboxLocks,
 }
@@ -378,6 +422,23 @@ impl NativeRuntime {
         // Caller holds owner.lock. Persisted empty-group proof makes retry after
         // rmdir safe, without treating unexpected live missing groups as absent.
         reclaim_cgroup(tombstone)?;
+        // Do not drop the last durable image root until absence is proven.
+        for name in ["identity.json", "preparing.json"] {
+            let path = directory.join(name);
+            if path.try_exists()? {
+                let identity: Identity = read_json(&path)?;
+                validate_identity(&identity, directory)?;
+                ensure!(
+                    identity.generation == tombstone.generation
+                        && identity.owner == tombstone.owner,
+                    "image pin owner mismatch"
+                );
+                if let ImageBinding::Local(image) = identity.image {
+                    image.release_generation(uuid::Uuid::parse_str(&identity.generation)?)?;
+                }
+                break;
+            }
+        }
         mark(directory, "deleting")?;
         mark(directory, "deleted")?;
         for entry in fs::read_dir(directory)? {
@@ -542,27 +603,13 @@ impl NativeRuntime {
 
 #[async_trait::async_trait]
 impl Runtime for NativeRuntime {
-    async fn e2b_template(&self, image: &str) -> Result<E2bTemplate> {
-        // Reuse the native key validation before constructing a filesystem path.
-        let mut spec = RuntimeSpec {
-            id: "sb-12345678-1234-4234-8234-123456789abc".into(),
-            image: image.into(),
-            entrypoint: Vec::new(),
-            env: BTreeMap::new(),
-            cpu_millis: 1000,
-            memory_bytes: 64 * MIB,
-            e2b: None,
-        };
-        validate_spec(&spec)?;
-        let image: PreparedImage =
-            read_json(&self.config.images_dir.join(format!("{image}.json")))?;
-        validate_image(&image, &self.config.state_dir)?;
-        let template = image.e2b.context("image has no E2B envd profile")?;
-        template.validate()?;
-        spec.cpu_millis = template.cpu_millis;
-        spec.memory_bytes = template.memory_bytes;
-        validate_spec(&spec)?;
-        Ok(template)
+    fn allows_image(&self, name: &str) -> bool {
+        if self.local_images.is_empty() {
+            self.config.legacy_dir.is_some()
+                && pvisor::docker::Store::validate_image_key(name).is_ok()
+        } else {
+            self.local_images.contains_key(name)
+        }
     }
 
     async fn preflight(&self) -> Result<()> {
@@ -622,18 +669,9 @@ impl Runtime for NativeRuntime {
             Err(error) => return Err(error.into()),
         }
         // The ID is unused under its lock; template errors cannot leave a VM behind.
-        let image: PreparedImage =
-            read_json(&self.config.images_dir.join(format!("{}.json", spec.image)))
-                .map_err(|_| CreateError::new("cannot read prepared image manifest", false))?;
-        validate_image(&image, &self.config.state_dir).map_err(|_| {
-            CreateError::new(
-                "invalid or retired template; rebuild with pvisor image prepare",
-                false,
-            )
-        })?;
-        if image.e2b != spec.e2b {
-            return Err(CreateError::new("prepared image service profile changed", false).into());
-        }
+        let image = self
+            .resolve_image(&spec.image, &spec.protocol)
+            .map_err(|_| CreateError::new("invalid or unavailable sandbox image", false))?;
         let generation = uuid::Uuid::new_v4().to_string();
         let group_path = self
             .config
@@ -661,6 +699,7 @@ impl Runtime for NativeRuntime {
             };
             make_run_spec(&identity)?;
             publish_new(&directory.join("preparing.json"), &identity)?;
+            identity.pin_image()?;
             fs::create_dir(&group_path)?;
             group_created = true;
             install_limits(&group_path, spec.cpu_millis, spec.memory_bytes)?;
@@ -806,12 +845,7 @@ impl NativeRuntime {
             "native daemon requires Linux x86-64 and delegated cgroup v2"
         );
         validate_owner(&config.owner)?;
-        for path in [
-            &config.state_dir,
-            &config.cgroup_root,
-            &config.images_dir,
-            &config.executable,
-        ] {
+        for path in [&config.state_dir, &config.cgroup_root, &config.executable] {
             ensure!(path.is_absolute(), "native runtime paths must be absolute");
         }
         private_directory(&config.state_dir)?;
@@ -819,7 +853,9 @@ impl NativeRuntime {
         if !marker.try_exists()? {
             reject_occupied_unclaimed_registry(&config.state_dir, &config.owner)?;
         }
-        trusted_directory(&config.images_dir)?;
+        if let Some(dir) = &config.legacy_dir {
+            trusted_directory(dir)?;
+        }
         trusted_file(&config.executable, false)?;
         ensure!(
             config.executable.metadata()?.mode() & 0o111 != 0,
@@ -836,10 +872,63 @@ impl NativeRuntime {
         }
         Ok(Self {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config,
             operations: SandboxLocks::default(),
         })
     }
+
+    /// Resolve the allowlist once. The leases outlive every pending checkout.
+    pub(super) fn allow_images(
+        &mut self,
+        source: &pvisor::docker::Store,
+        entries: &[String],
+    ) -> Result<()> {
+        ensure!(!entries.is_empty(), "sandbox image list cannot be empty");
+        let mut allowed = BTreeMap::new();
+        for entry in entries {
+            let (name, selector) = entry.split_once('=').unwrap_or((entry, entry));
+            validate_sdk_name(name)?;
+            ensure!(
+                !selector.is_empty() && !allowed.contains_key(name),
+                "empty or duplicate sandbox image mapping: {name}"
+            );
+            let (image, lease) = source
+                .pin_local_image(selector)
+                .with_context(|| format!("pin sandbox image {name}"))?;
+            validate_local_image(&image, &self.config.state_dir)?;
+            drop(
+                source
+                    .open_image(&image)
+                    .with_context(|| format!("verify sandbox image {name}"))?,
+            );
+            allowed.insert(name.to_owned(), (image, lease));
+        }
+        self.local_images = allowed;
+        Ok(())
+    }
+
+    fn resolve_image(&self, name: &str, protocol: &Protocol) -> Result<ImageBinding> {
+        let binding = if self.local_images.is_empty() {
+            ImageBinding::Legacy(Box::new(legacy_image(
+                self.config
+                    .legacy_dir
+                    .as_deref()
+                    .context("image not authorized")?,
+                name,
+                &self.config.state_dir,
+            )?))
+        } else {
+            let (image, _) = self
+                .local_images
+                .get(name)
+                .context("image not authorized")?;
+            ImageBinding::Local(Box::new(image.clone()))
+        };
+        ensure!(binding.matches(protocol), "image protocol changed");
+        Ok(binding)
+    }
+
     /// Consume configuration before handing the owner to the daemon. The optional
     /// socket selects a live, same-user pool; no reconnection or RAM recovery is implied.
     pub(super) fn with_memory_pool(mut self, socket: Option<PathBuf>) -> Self {
@@ -910,7 +999,7 @@ impl NativeRuntime {
         let mut vsock_ports = BTreeMap::new();
         let ports_dir = sandbox_dir.join("ports");
         private_directory(&ports_dir)?;
-        let ports = if identity.spec.e2b.is_some() {
+        let ports = if !identity.spec.protocol.is_open() {
             vec![ENVD_PORT]
         } else {
             vec![EXECD_PORT, EGRESS_PORT]
@@ -938,7 +1027,7 @@ impl NativeRuntime {
                     service_health_client("x-execd-access-token", Some(token))?,
                 ));
             } else {
-                let mut env = identity.image.env.clone();
+                let mut env = identity.image.env().clone();
                 env.extend(identity.spec.env.clone());
                 env.retain(|key, _| {
                     !key.starts_with("PVISOR_")
@@ -946,10 +1035,10 @@ impl NativeRuntime {
                         && !key.starts_with("LIBKRUN_")
                         && key != "EXECD_ACCESS_TOKEN"
                 });
-                if identity.spec.e2b.is_some() {
+                if !identity.spec.protocol.is_open() {
                     env.insert("E2B_SANDBOX_ID".into(), identity.spec.id.clone());
                 }
-                let token_key = if identity.spec.e2b.is_some() {
+                let token_key = if !identity.spec.protocol.is_open() {
                     ENVD_TOKEN_ENV
                 } else {
                     "PVISOR_EXECD_ACCESS_TOKEN"
@@ -968,7 +1057,7 @@ impl NativeRuntime {
                         identity.generation.clone(),
                         execd_generation(&identity)?,
                         env,
-                        identity.spec.e2b.is_some(),
+                        !identity.spec.protocol.is_open(),
                     ),
                 ));
             }
@@ -981,14 +1070,14 @@ impl NativeRuntime {
             let run_dir = sandbox_dir.join("run");
             private_directory(&run_dir)?;
             let pooled_root = pvisor::docker::Store::open(run_dir.join("image"))?
-                .open_image(&identity.image.pooled_image)?;
+                .open_image(identity.image.image())?;
             startup.insert("image_opened_us", startup_clock.elapsed().as_micros());
             let settings = vm_settings(
                 &run_dir,
                 &identity.spec,
                 &identity.memory_pool,
                 pooled_root.rootfs(),
-                identity.image.library_dir.clone(),
+                identity.image.firmware(),
             )?;
             let mut executor = pvisor::VmExecutor::new(settings)?.with_vsock_ports(vsock_ports)?;
             if let Some(ready) = &cold_ready {
@@ -1009,7 +1098,7 @@ impl NativeRuntime {
             }
             startup.insert("controls_verified_us", startup_clock.elapsed().as_micros());
         }
-        let client = if identity.spec.e2b.is_none() {
+        let client = if identity.spec.protocol.is_open() {
             service_health_client(
                 "x-execd-access-token",
                 identity
@@ -1377,11 +1466,14 @@ fn native_status(status: pvisor_core::RunStatus) -> Result<RuntimeState> {
 fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
     let image = &identity.image;
     let mut argv = if identity.spec.entrypoint.is_empty() {
-        image.cmd.clone()
+        match image {
+            ImageBinding::Local(_) => vec!["/bin/sleep".into(), "infinity".into()],
+            ImageBinding::Legacy(old) => old.cmd.clone(),
+        }
     } else {
         identity.spec.entrypoint.clone()
     };
-    let mut env = image.env.clone();
+    let mut env = image.env().clone();
     env.extend(identity.spec.env.clone());
     validate_argv_env(&argv, &env)?;
     env.retain(|key, _| !key.starts_with("PVISOR_") && key != "EXECD_ACCESS_TOKEN");
@@ -1390,13 +1482,13 @@ fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
         "PVISOR_NATIVE_GENERATION".into(),
         identity.generation.clone(),
     );
-    if identity.spec.e2b.is_some() {
+    if !identity.spec.protocol.is_open() {
         env.insert("E2B_SANDBOX_ID".into(), identity.spec.id.clone());
     }
     ensure!(!argv.is_empty(), "guest workload is missing");
     let mut run = pvisor_core::RunSpec::process(
         format!("run-{}", identity.generation),
-        if identity.spec.e2b.is_some() {
+        if !identity.spec.protocol.is_open() {
             "e2b"
         } else {
             "opensandbox"
@@ -1816,26 +1908,27 @@ fn parse_populated(source: &str) -> Result<bool> {
     }
 }
 
+pub(super) fn validate_sdk_name(name: &str) -> Result<()> {
+    let (base, tag) = name
+        .split_once(':')
+        .map_or((name, None), |(base, tag)| (base, Some(tag)));
+    ensure!(
+        name.len() <= 128
+            && pvisor::docker::Store::validate_image_key(base).is_ok()
+            && tag.is_none_or(|tag| pvisor::docker::Store::validate_image_key(tag).is_ok()),
+        "image must be an authorized name or name:tag; use NAME=IMAGE for registry paths"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_spec(spec: &RuntimeSpec) -> Result<()> {
     validate_id(&spec.id)?;
-    ensure!(
-        !spec.image.is_empty()
-            && spec.image.len() <= 128
-            && spec
-                .image
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && !spec.image.starts_with('.'),
-        "image must be a local prepared-image key"
-    );
+    validate_sdk_name(&spec.image)?;
     validate_resources(spec.cpu_millis, spec.memory_bytes)?;
     validate_argv_env(&spec.entrypoint, &spec.env)?;
-    if let Some(template) = &spec.e2b {
-        template.validate()?;
-        ensure!(
-            template.cpu_millis == spec.cpu_millis && template.memory_bytes == spec.memory_bytes,
-            "E2B template resources do not match admission"
-        );
+    if !spec.protocol.is_open() {
+        spec.protocol
+            .check_limits(spec.cpu_millis, spec.memory_bytes)?;
         ensure!(
             spec.env
                 .get(ENVD_TOKEN_ENV)
@@ -1864,7 +1957,41 @@ fn validate_owner(owner: &str) -> Result<()> {
     );
     Ok(())
 }
-fn validate_image_shape(image: &PreparedImage, state: &Path) -> Result<()> {
+pub(super) fn legacy_image(dir: &Path, name: &str, state: &Path) -> Result<LegacyImage> {
+    pvisor::docker::Store::validate_image_key(name)?;
+    let image = read_json(&dir.join(format!("{name}.json")))?;
+    validate_image(&image, state)?;
+    Ok(image)
+}
+
+impl Identity {
+    fn pin_image(&self) -> Result<()> {
+        if let ImageBinding::Local(image) = &self.image {
+            image.pin_generation(uuid::Uuid::parse_str(&self.generation)?)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_local_image(image: &Image, state: &Path) -> Result<()> {
+    ensure!(
+        image.platform == "linux/amd64",
+        "unsupported sandbox image platform"
+    );
+    let root = image
+        .cache
+        .location
+        .parent()
+        .context("missing image pool")?;
+    trusted_private_directory(root)?;
+    ensure!(
+        root != Path::new("/") && !state.starts_with(root) && !root.starts_with(state),
+        "image pool must be independent of runtime state"
+    );
+    validate_argv_env(&[], &image.env)
+}
+
+fn validate_image_shape(image: &LegacyImage, state: &Path) -> Result<()> {
     validate_image_profile(image)?;
     let pooled = &image.pooled_image;
     let cache = &pooled.cache;
@@ -1894,7 +2021,7 @@ fn validate_image_shape(image: &PreparedImage, state: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn validate_image(image: &PreparedImage, state: &Path) -> Result<()> {
+fn validate_image(image: &LegacyImage, state: &Path) -> Result<()> {
     validate_image_shape(image, state)?;
     ensure!(
         image.rootfs.is_absolute(),
@@ -1980,10 +2107,15 @@ fn validate_tombstone(tombstone: &Tombstone, directory: &Path) -> Result<()> {
 }
 fn validate_launch_resources(identity: &Identity, directory: &Path) -> Result<()> {
     validate_spec(&identity.spec)?;
-    validate_image(
-        &identity.image,
-        directory.parent().context("runtime root missing")?,
-    )
+    ensure!(
+        identity.image.matches(&identity.spec.protocol),
+        "image protocol mismatch"
+    );
+    let root = directory.parent().context("runtime root missing")?;
+    match &identity.image {
+        ImageBinding::Local(image) => validate_local_image(image, root),
+        ImageBinding::Legacy(old) => validate_image(old, root),
+    }
 }
 fn validate_port(port: u16) -> Result<()> {
     ensure!(
@@ -2171,7 +2303,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 #[derive(Deserialize)]
 struct StoredImagePin {
-    image: PreparedImage,
+    image: ImageBinding,
 }
 
 /// Immutable image handles pinned by durable sandbox preparation or identity.
@@ -2199,7 +2331,7 @@ pub(crate) fn active_image_handles(directory: &Path) -> Result<Vec<String>> {
             match fs::symlink_metadata(&record) {
                 Ok(metadata) if metadata.is_file() => {
                     let pin: StoredImagePin = read_json(&record)?;
-                    handles.insert(pin.image.pooled_image.cache.handle);
+                    handles.insert(pin.image.image().cache.handle.clone());
                 }
                 Ok(_) => bail!("sandbox image record is not a regular file"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2453,7 +2585,7 @@ mod tests {
             env: BTreeMap::new(),
             cpu_millis: 500,
             memory_bytes: 64 * MIB,
-            e2b: None,
+            protocol: Default::default(),
         }
     }
     fn identity_fixture(temp: &Path) -> (Identity, PathBuf) {
@@ -2471,7 +2603,7 @@ mod tests {
             token: "a".repeat(64),
             generation: generation.clone(),
             spec: spec(),
-            image: PreparedImage {
+            image: ImageBinding::Legacy(Box::new(LegacyImage {
                 rootfs: rootfs.clone(),
                 entrypoint: vec![],
                 cmd: vec!["/guest/default".into()],
@@ -2505,7 +2637,7 @@ mod tests {
                 native_opensandbox: false,
                 native_e2b: false,
                 native_guest: true,
-            },
+            })),
             cgroup: temp
                 .join("groups")
                 .join(format!("pvisor-{ID}-{generation}")),
@@ -2520,11 +2652,12 @@ mod tests {
     fn runtime_fixture(identity: &Identity, directory: &Path) -> NativeRuntime {
         NativeRuntime {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config: NativeRuntimeConfig {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                images_dir: directory.parent().unwrap().to_owned(),
+                legacy_dir: Some(directory.parent().unwrap().to_owned()),
                 executable: directory.join("unused"),
             },
             operations: SandboxLocks::default(),
@@ -2532,11 +2665,68 @@ mod tests {
     }
 
     #[test]
+    fn explicit_allowlist_is_exclusive_and_both_sdks_use_the_same_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, directory) = identity_fixture(temp.path());
+        let mut runtime = runtime_fixture(&identity, &directory);
+        let binding = identity.image.image().clone();
+        publish_new(
+            &runtime
+                .config
+                .legacy_dir
+                .as_ref()
+                .unwrap()
+                .join("private.json"),
+            &identity.image,
+        )
+        .unwrap();
+        runtime
+            .local_images
+            .insert("agent:v1".into(), (binding, None));
+        assert!(runtime.allows_image("agent:v1"));
+        assert!(!runtime.allows_image("private"));
+        assert!(
+            runtime
+                .resolve_image("private", &Protocol::OpenSandbox)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .resolve_image("../private", &Protocol::OpenSandbox)
+                .is_err()
+        );
+        let open = runtime
+            .resolve_image("agent:v1", &Protocol::OpenSandbox)
+            .unwrap();
+        let e2b = runtime.resolve_image("agent:v1", &Protocol::E2b).unwrap();
+        assert!(matches!(open, ImageBinding::Local(_)));
+        assert!(matches!(e2b, ImageBinding::Local(_)));
+        assert_eq!(open.image().cache.handle, e2b.image().cache.handle);
+        let mut local = identity;
+        local.image = e2b;
+        local.spec.protocol = Protocol::E2b;
+        local.spec.entrypoint.clear();
+        let value = serde_json::to_value(&local).unwrap();
+        assert!(value["image"].get("pooled_image").is_none());
+        assert!(value["spec"].get("e2b").is_none());
+        assert_eq!(value["spec"]["protocol"], "e2b");
+        let persisted: Identity = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            persisted.image.image().cache.handle,
+            open.image().cache.handle
+        );
+        let pvisor_core::RunInvocation::Process(process) =
+            make_run_spec(&persisted).unwrap().invocation;
+        assert_eq!(process.program, "/bin/sleep");
+        assert_eq!(process.args, ["infinity"]);
+    }
+
+    #[test]
     fn active_image_handles_read_preparation_and_identity_but_skip_tombstones() {
         let temp = tempfile::tempdir().unwrap();
         let (identity, directory) = identity_fixture(temp.path());
         let state = directory.parent().unwrap();
-        let handle = identity.image.pooled_image.cache.handle.clone();
+        let handle = identity.image.image().cache.handle.clone();
 
         publish_new(&directory.join("preparing.json"), &identity).unwrap();
         publish_new(&directory.join("identity.json"), &identity).unwrap();
@@ -2709,12 +2899,12 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("pooled_image");
-        assert!(serde_json::from_value::<PreparedImage>(directory_record).is_err());
+        assert!(serde_json::from_value::<LegacyImage>(directory_record).is_err());
         for (opensandbox, e2b) in [(false, false), (true, false), (false, true), (true, true)] {
-            identity.image.native_guest = false;
-            identity.image.native_opensandbox = opensandbox;
-            identity.image.native_e2b = e2b;
-            let legacy: PreparedImage =
+            identity.image.legacy_mut().native_guest = false;
+            identity.image.legacy_mut().native_opensandbox = opensandbox;
+            identity.image.legacy_mut().native_e2b = e2b;
+            let legacy: LegacyImage =
                 serde_json::from_value(serde_json::to_value(&identity.image).unwrap()).unwrap();
             assert!(validate_image_shape(&legacy, &temp.path().join("state")).is_err());
             assert!(validate_identity(&identity, &temp.path().join(&identity.spec.id)).is_ok());
@@ -2730,7 +2920,9 @@ mod tests {
             .spec
             .env
             .insert("PVISOR_EXECD_ACCESS_TOKEN".into(), "secret".into());
-        assert!(validate_image_shape(&identity.image, &temp.path().join("state")).is_ok());
+        assert!(
+            validate_image_shape(identity.image.legacy_mut(), &temp.path().join("state")).is_ok()
+        );
         let run = make_run_spec(&identity).unwrap();
         let pvisor_core::RunInvocation::Process(process) = run.invocation;
         assert_eq!(process.program, "/bin/sleep");
@@ -2738,8 +2930,10 @@ mod tests {
         assert!(!process.env.contains_key("PVISOR_EXECD_ACCESS_TOKEN"));
         assert_eq!(process.env["PVISOR_NATIVE_SANDBOX_ID"], identity.spec.id);
         assert_eq!(process.env["PVISOR_NATIVE_GENERATION"], identity.generation);
-        identity.image.native_opensandbox = true;
-        assert!(validate_image_shape(&identity.image, &temp.path().join("state")).is_err());
+        identity.image.legacy_mut().native_opensandbox = true;
+        assert!(
+            validate_image_shape(identity.image.legacy_mut(), &temp.path().join("state")).is_err()
+        );
     }
 
     #[test]
@@ -2752,6 +2946,7 @@ mod tests {
             .insert("PVISOR_EXECD_ACCESS_TOKEN".into(), "a".repeat(64));
         identity
             .image
+            .legacy_mut()
             .env
             .insert("EXECD_ACCESS_TOKEN".into(), "template-secret".into());
         let run = make_run_spec(&identity).unwrap();
@@ -2781,7 +2976,7 @@ mod tests {
             state_dir: state,
             owner: "22345678-1234-4234-8234-123456789abc".into(),
             cgroup_root: temp.join("groups"),
-            images_dir: images,
+            legacy_dir: Some(images),
             executable,
         }
     }
@@ -2909,10 +3104,10 @@ mod tests {
         let (mut identity, directory) = identity_fixture(temp.path());
         let firmware = temp.path().canonicalize().unwrap().join("firmware");
         private_directory(&firmware).unwrap();
-        identity.image.library_dir = Some(firmware.clone());
+        identity.image.legacy_mut().library_dir = Some(firmware.clone());
         publish_new(&directory.join("identity.json"), &identity).unwrap();
         assert!(validate_launch_resources(&identity, &directory).is_ok());
-        fs::remove_dir_all(&identity.image.rootfs).unwrap();
+        fs::remove_dir_all(&identity.image.legacy_mut().rootfs).unwrap();
         fs::remove_dir_all(&firmware).unwrap();
         assert!(validate_launch_resources(&identity, &directory).is_err());
         assert!(validate_identity(&identity, &directory).is_ok());
@@ -3110,7 +3305,7 @@ mod tests {
             &Tombstone::from_identity(&identity),
         )
         .unwrap();
-        fs::remove_dir_all(&identity.image.rootfs).unwrap();
+        fs::remove_dir_all(&identity.image.legacy_mut().rootfs).unwrap();
         let external = temp.path().join("must-survive");
         private_directory(&external).unwrap();
         fs::write(external.join("keep"), b"outside sandbox").unwrap();
@@ -3124,7 +3319,12 @@ mod tests {
         assert!(!directory.join("ports").exists());
         assert!(external.join("keep").is_file());
         let proof = fs::read_to_string(directory.join("tombstone.json")).unwrap();
-        let rootfs_path = identity.image.rootfs.to_string_lossy().into_owned();
+        let rootfs_path = identity
+            .image
+            .legacy_mut()
+            .rootfs
+            .to_string_lossy()
+            .into_owned();
         for secret in [&identity.token, &identity.spec.entrypoint[1], &rootfs_path] {
             assert!(!proof.contains(secret));
         }
@@ -3158,9 +3358,9 @@ mod tests {
         identity.cgroup_inode = metadata.ino();
         let firmware = temp.path().canonicalize().unwrap().join("firmware");
         private_directory(&firmware).unwrap();
-        identity.image.library_dir = Some(firmware.clone());
+        identity.image.legacy_mut().library_dir = Some(firmware.clone());
         publish_new(&directory.join("identity.json"), &identity).unwrap();
-        fs::remove_dir_all(&identity.image.rootfs).unwrap();
+        fs::remove_dir_all(&identity.image.legacy_mut().rootfs).unwrap();
         fs::remove_dir_all(&firmware).unwrap();
         let runtime = runtime_fixture(&identity, &directory);
         runtime.cleanup(&identity).await.unwrap();
@@ -3299,7 +3499,7 @@ mod tests {
         identity.cgroup_inode = 0;
         assert!(validate_identity(&identity, &directory).is_err());
         identity.cgroup_inode = 1;
-        identity.image.rootfs = PathBuf::from("/");
+        identity.image.legacy_mut().rootfs = PathBuf::from("/");
         assert!(validate_launch_resources(&identity, &directory).is_err());
         assert!(validate_identity(&identity, &directory).is_ok());
     }
@@ -3343,21 +3543,22 @@ mod tests {
         let (mut identity, directory) = identity_fixture(temp.path());
         let firmware = temp.path().join("firmware");
         private_directory(&firmware).unwrap();
-        identity.image.library_dir = Some(firmware.clone());
+        identity.image.legacy_mut().library_dir = Some(firmware.clone());
         assert_ne!(identity.boot_id, current_boot_id().unwrap());
         publish_new(&directory.join("identity.json"), &identity).unwrap();
         mark(&directory, "started").unwrap();
-        fs::remove_dir_all(&identity.image.rootfs).unwrap();
+        fs::remove_dir_all(&identity.image.legacy_mut().rootfs).unwrap();
         fs::remove_dir_all(&firmware).unwrap();
         let config = NativeRuntimeConfig {
             state_dir: directory.parent().unwrap().to_owned(),
             owner: identity.owner.clone(),
             cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-            images_dir: temp.path().to_owned(),
+            legacy_dir: Some(temp.path().to_owned()),
             executable: temp.path().join("unused"),
         };
         let runtime = NativeRuntime {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config: config.clone(),
             operations: SandboxLocks::default(),
         };
@@ -3365,6 +3566,7 @@ mod tests {
         assert_eq!(runtime.inspect(ID).await.unwrap(), RuntimeState::Missing);
         let recovered = NativeRuntime {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config,
             operations: SandboxLocks::default(),
         };
@@ -3385,11 +3587,12 @@ mod tests {
         publish_new(&directory.join("preparing.json"), &identity).unwrap();
         let runtime = NativeRuntime {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config: NativeRuntimeConfig {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                images_dir: temp.path().to_owned(),
+                legacy_dir: Some(temp.path().to_owned()),
                 executable: temp.path().join("unused"),
             },
             operations: SandboxLocks::default(),
@@ -3417,11 +3620,12 @@ mod tests {
         .unwrap();
         let runtime = NativeRuntime {
             memory_pool: None,
+            local_images: BTreeMap::new(),
             config: NativeRuntimeConfig {
                 state_dir: directory.parent().unwrap().to_owned(),
                 owner: identity.owner.clone(),
                 cgroup_root: identity.cgroup.parent().unwrap().to_owned(),
-                images_dir: temp.path().to_owned(),
+                legacy_dir: Some(temp.path().to_owned()),
                 executable: temp.path().join("unused"),
             },
             operations: SandboxLocks::default(),

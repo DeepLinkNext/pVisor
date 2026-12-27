@@ -5,8 +5,8 @@
 **Contract**: Retired daemon image commands fail with a
 `pvisor image` migration diagnostic before creating state.
 Daemon help omits image and the IPFS service flag. The hidden image-management
-entry point also refuses. Template preparation,
-registry configuration and cache serving remain available.
+entry point also refuses. Local image authorization, registry configuration
+and cache serving remain available.
 
 **Prerequisites**: Executable `SUBJECT_BIN`,
 Python 3 and Bash. No workload or network service is started.
@@ -41,7 +41,8 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-006 --timeout 30 <<'CASE'
 > test ! -s old.stdout
 > grep -F -- '--ipfs' old.stderr
 > assert_absent "$CASE_ROOT/cache.sock"
-> "$SUBJECT_BIN" image prepare --help
+> expect_refused "$SUBJECT_BIN" image prepare --help
+> grep -F -- '--sandbox-image' service-help
 > "$SUBJECT_BIN" image registry --help
 > for old in prepare-image registry serve protocol pressure-serve pressure-request; do
 >   expect_refused "$SUBJECT_BIN" daemon "$old" --help

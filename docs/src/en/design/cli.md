@@ -80,7 +80,7 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 | Inspect, review and accept file changes | `inspect --files`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
-| Local sandbox lifecycle | `pvisor image prepare` / `start --sandbox-server` and partial OpenSandbox/E2B APIs |
+| Local sandbox lifecycle | `pvisor pull` / `daemon start --sandbox-server --sandbox-image` and partial OpenSandbox/E2B APIs |
 | Immutable image cache | Rust CacheClient; `pvisor daemon start --cache-server` |
 | Optional daemon-owned shared pages | `pvisor daemon start --memory-pool` for local runs; `pvisor daemon start --sandbox-server --memory-pool` for sandbox deployments |
 

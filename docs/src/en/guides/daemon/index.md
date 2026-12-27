@@ -10,9 +10,9 @@ You need Linux x86_64, a usable `/dev/kvm`, trusted absolute paths, and a writab
 
 Preflight checks perform real controller writes and KVM API calls. There is no host, OCI-command or registry-pull fallback.
 
-Create requests use a local template key in `images_dir/<key>.json`; creation performs no registry pull or complete image extraction. First use `pvisor image prepare` to prepare a trusted image and pin its revision; prefer digests in deployments. Private registries use Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The base must contain `/bin/sh`, `/bin/sleep` and the workload tools; E2B shell commands also require `/bin/bash`.
+Pull or build a trusted linux/amd64 image locally. Authorize it with `--sandbox-image [NAME=]IMAGE`. Both SDKs use the same image. Use a short alias for a fully qualified reference. The server never pulls a missing image. Include `/bin/sh`, `/bin/sleep` and workload tools; E2B shell commands also require `/bin/bash`.
 
-New templates use the Rust process/file engine in `pvisor-guest`. The host supervisor translates SDK protocols into host-only guest control requests; you do not need to write a vsock bootstrap. Rebuild old execd/envd templates with `pvisor image prepare` (add `--e2b` for E2B). Every template requires a pinned V2 pool binding; standalone-rootfs manifests are rejected; see the [image contract](../../design/daemon/operations.md#image-contract).
+Repeat the option to authorize more names. When present, the list is exclusive. Without it the server reads only existing native manifests under `--images-dir`, not the host catalog. See the [image contract](../../design/daemon/operations.md#image-contract).
 
 ## Install and start {#install}
 
@@ -24,11 +24,10 @@ pvisor daemon --help
 pvisor daemon start --help
 ```
 
-Use the [nightly wheel installer](../../start/installation.md) for recent builds, or `mise run build -- performance product` from source. Pin the daemon revision, SDK version and image contents together. Prepare separate protocol templates:
+Use the [nightly wheel installer](../../start/installation.md) for recent builds, or `mise run build -- performance product` from source. Pin the daemon revision, SDK version and image contents together. Pull the image once:
 
 ```bash
-pvisor image prepare --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor image prepare --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor pull ubuntu:24.04
 ```
 
 Start the sandbox API in the background. Use the same `--state` for `status` and `stop`:
@@ -36,7 +35,7 @@ Start the sandbox API in the background. Use the same `--state` for `status` and
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
 pvisor daemon start --sandbox-server \
-  --images-dir /srv/pvi \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -163,17 +162,9 @@ Add `--cache-server` to the start command for a separate cache endpoint, configu
 
 ## Automatic image maintenance {#image-maintenance}
 
-Sandbox serving reclaims its prepared image store immediately after startup and
-every six hours. Prepared `<images-dir>/<name>.json` templates and the pinned
-image handles in durable sandbox records are GC roots. Replacing or refreshing
-a template therefore does not reclaim a revision still used by a running or
-recovering sandbox; only unreferenced revisions, content objects, abandoned
-imports and stale projections are reclaimed. A malformed manifest or sandbox
-record pauses that sweep without deleting anything.
+Containers and sandboxes share the ordinary image pool. `image prune --all --force` protects active allowlists and durable VM pins even after tag removal. Stopping the API releases the allowlist, not VM pins. Keep the original state directory and image store until all VMs have been deleted.
 
-`--images-max-bytes N` sets a soft target for the prepared store. Reclamation
-stops at the target when possible, never deletes referenced data, and reports
-`over_quota` when referenced data alone exceeds it.
+`--images-max-bytes N` opts into shared pruning at startup and every six hours. The target is soft; protected data can leave the pool `over_quota`. Without a target the daemon only reports shared usage.
 
 Controllers can poll the authenticated host endpoint:
 
@@ -235,7 +226,7 @@ The Linux pressure service accepts explicit enrollment from owners of ordinary O
 | A v1 registry with records lacks the native `owner.json` | Retain old state/containers; use fresh native state, or clean all sandboxes through the old Podman daemon before switching |
 | A v2 header lacks the native `owner.json`, even with an empty map | Restore the original ownership state; do not delete `records/`, reservations or forge markers |
 | State directory busy | Another daemon holds the exclusive lock; do not delete locks or state to bypass |
-| Image unavailable | Prepare the image locally first; create-time automatic pull is unsupported. `image prepare` reads private registry credentials from Docker config. |
+| Image unavailable | Check the local tag and the `--sandbox-image` list. Pull before starting the server. |
 | SDK create never becomes ready | Check the native template, guest binding and entrypoint state |
 | External endpoint unreachable | TLS proxy routing, domain/protocol, `--public-endpoint` and the endpoint-provided headers |
 | Admission still full after failure/pause | Failed/uncertain/paused retain hard reservations; query and confirm deletion |

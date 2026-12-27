@@ -169,8 +169,7 @@ executable-adjacent Linux firmware; do not pass a template firmware override.
 Prepare the inputs and compile the harness before starting the delegated scope:
 
 ```sh
-/prepared/pvisor image prepare --name ubuntu --image ubuntu:24.04 \
-  --images-dir /prepared/images
+python3 benchmark/startup/ubuntu_fixture.py /prepared/pvisor /prepared/images
 cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml \
   --bin pvisor-benchmarks
 systemd-run --user --scope --unit="pvisor-warm-$$" --quiet \

@@ -3,7 +3,7 @@ use super::{
     format::{Format, write_table},
     query::Filters,
 };
-use crate::templates::PreparedCatalog;
+use crate::legacy_images::LegacyCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -18,7 +18,7 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
     let filters = Filters::parse(&args.filters, true)?;
     let format = args.format.as_deref().map(Format::parse).transpose()?;
     let images: Vec<(String, docker::Image)> = if let Some(directory) = args.images_dir {
-        PreparedCatalog::new(directory).list()?
+        LegacyCatalog::new(directory).list()?
     } else {
         Store::discover()?
             .images()?

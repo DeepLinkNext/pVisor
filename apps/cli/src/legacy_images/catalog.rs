@@ -1,4 +1,4 @@
-//! Prepared templates and S3/static publication.
+//! Compatibility reader and transfer operations for existing native manifests.
 use anyhow::Result;
 use anyhow::{Context, ensure};
 use fs2::FileExt;
@@ -31,7 +31,7 @@ pub(crate) enum RegistryUpdate {
 /// These are not client-selected resources or a template build service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct E2bTemplate {
+pub(crate) struct LegacyE2b {
     /// Aggregate supervisor/VM CPU quota in millicores, from 10 through 8000.
     pub cpu_millis: u64,
     /// Hard supervisor/VM memory limit in bytes, including host overhead.
@@ -45,7 +45,7 @@ pub(crate) struct E2bTemplate {
 /// Only native guest templates can be launched. Legacy identities remain readable for cleanup.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PreparedImage {
+pub(crate) struct LegacyImage {
     /// Private Docker image-store directory owning the pinned V2 pool.
     pub rootfs: PathBuf,
     /// Historical bootstrap argv; native workloads use the request or `cmd`.
@@ -61,7 +61,7 @@ pub(crate) struct PreparedImage {
     pub library_dir: Option<PathBuf>,
     /// E2B resource profile. Omission selects OpenSandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub e2b: Option<E2bTemplate>,
+    pub e2b: Option<LegacyE2b>,
     /// Pinned shared-pool image. Its projection owner lives until VM teardown;
     /// mutable registry tags are never resolved during sandbox creation.
     pub pooled_image: pvisor::docker::Image,
@@ -77,9 +77,8 @@ pub(crate) struct PreparedImage {
     pub native_guest: bool,
 }
 
-pub(crate) const ENVD_TOKEN_ENV: &str = "PVISOR_ENVD_ACCESS_TOKEN";
-const MIB: u64 = 1024 * 1024;
-impl E2bTemplate {
+use crate::sandbox_validation::{validate_argv_env, validate_resources};
+impl LegacyE2b {
     pub(crate) fn validate(&self) -> Result<()> {
         let version: Vec<_> = self.envd_version.split('.').collect();
         ensure!(
@@ -100,45 +99,10 @@ impl E2bTemplate {
     }
 }
 
-pub(crate) fn validate_argv_env(argv: &[String], env: &BTreeMap<String, String>) -> Result<()> {
-    ensure!(
-        argv.first().is_none_or(|s| !s.is_empty()),
-        "empty guest executable"
-    );
-    let mut size = 0usize;
-    for arg in argv {
-        ensure!(!arg.contains('\0'), "guest argv contains NUL");
-        size = size
-            .checked_add(arg.len() + 1)
-            .context("argv size overflow")?;
-    }
-    for (key, value) in env {
-        ensure!(
-            !key.is_empty()
-                && key.bytes().enumerate().all(|(i, b)| b == b'_'
-                    || b.is_ascii_alphabetic()
-                    || (i > 0 && b.is_ascii_digit())),
-            "invalid guest environment key"
-        );
-        ensure!(
-            (!key.starts_with("PVISOR_")
-                || matches!(key.as_str(), "PVISOR_EXECD_ACCESS_TOKEN" | ENVD_TOKEN_ENV))
-                && !key.starts_with("AGENTCTL_"),
-            "reserved native control environment key"
-        );
-        ensure!(!value.contains('\0'), "guest environment contains NUL");
-        size = size
-            .checked_add(key.len() + value.len() + 2)
-            .context("environment size overflow")?;
-    }
-    ensure!(size <= 64 * 1024, "guest argv/environment exceeds 64 KiB");
-    Ok(())
-}
-
-pub(crate) fn validate_image_profile(image: &PreparedImage) -> Result<()> {
+pub(crate) fn validate_image_profile(image: &LegacyImage) -> Result<()> {
     ensure!(
         image.native_guest && !image.native_opensandbox && !image.native_e2b,
-        "native guest requires an exclusive pooled engine profile; rebuild legacy templates with pvisor image prepare"
+        "native guest requires an exclusive pooled engine profile; authorize a native image with --sandbox-image"
     );
     ensure!(
         image.entrypoint.is_empty() || image.entrypoint[0].starts_with('/'),
@@ -152,34 +116,10 @@ pub(crate) fn validate_image_profile(image: &PreparedImage) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cpu_quota(millis: u64) -> Result<u64> {
-    ensure!(millis > 0, "CPU quota must be positive");
-    millis.checked_mul(100).context("CPU quota overflow")
-}
-
-pub(crate) fn validate_resources(cpu_millis: u64, memory_bytes: u64) -> Result<()> {
-    cpu_quota(cpu_millis)?;
-    ensure!(
-        cpu_millis >= 10,
-        "native CPU quota must be at least 10 millicores (kernel minimum)"
-    );
-    ensure!(
-        cpu_millis <= 8000,
-        "native profile supports at most eight CPU quotas"
-    );
-    ensure!(
-        memory_bytes >= 6 * MIB
-            && memory_bytes / MIB <= u64::from(u32::MAX)
-            && memory_bytes <= i64::MAX as u64,
-        "native memory limit is not representable"
-    );
-    Ok(())
-}
-
 const REGISTRY_CONFIG: &str = ".distribution/config/registries.json";
 
 /// A directory of prepared sandbox templates and its registry configuration.
-pub(crate) struct PreparedCatalog {
+pub(crate) struct LegacyCatalog {
     images: PathBuf,
 }
 
@@ -190,7 +130,7 @@ struct RegistryConfig {
     registries: Vec<ImageRegistry>,
 }
 
-impl PreparedCatalog {
+impl LegacyCatalog {
     pub(crate) fn new(images: PathBuf) -> Self {
         Self { images }
     }
@@ -210,7 +150,7 @@ impl PreparedCatalog {
                     .and_then(|name| name.to_str())
                     .context("invalid image name")?;
                 validate_name(name)?;
-                let image: PreparedImage = read_json(&path)?;
+                let image: LegacyImage = read_json(&path)?;
                 images.push((name.to_owned(), image.pooled_image));
             }
         }
@@ -220,7 +160,7 @@ impl PreparedCatalog {
 
     pub(crate) fn inspect(&self, name: &str) -> anyhow::Result<serde_json::Value> {
         validate_name(name)?;
-        let image: PreparedImage = read_json(&self.images.join(format!("{name}.json")))?;
+        let image: LegacyImage = read_json(&self.images.join(format!("{name}.json")))?;
         let mut metadata = image.pooled_image.inspect()?;
         metadata["RepoTags"] = serde_json::json!([name]);
         Ok(metadata)
@@ -229,7 +169,7 @@ impl PreparedCatalog {
     pub(crate) fn push(&self, name: &str, destination: &str) -> anyhow::Result<serde_json::Value> {
         Store::validate_image_destination(destination)?;
         let _lock = image_lock(&self.images, name)?;
-        let image: PreparedImage = read_json(&self.images.join(format!("{name}.json")))?;
+        let image: LegacyImage = read_json(&self.images.join(format!("{name}.json")))?;
         let portable = serde_json::to_vec(&portable_template(&image))?;
         let source = Store::open(image.rootfs)?.publish_registry_image(
             &image.pooled_image,
@@ -263,7 +203,7 @@ impl PreparedCatalog {
             let repository = source.trim_end_matches('/').to_owned();
             (Store::read_image_repository(&repository)?, vec![repository])
         } else {
-            let registries = PreparedCatalog::new(images.clone()).registries()?;
+            let registries = LegacyCatalog::new(images.clone()).registries()?;
             ensure!(
                 !registries.is_empty(),
                 "image absent locally; configure registries or use --from"
@@ -271,7 +211,7 @@ impl PreparedCatalog {
             let resolved = Store::resolve_image_repository(name, &registries)?;
             (resolved.template, resolved.repositories)
         };
-        let mut image: PreparedImage = serde_json::from_slice(&bytes)?;
+        let mut image: LegacyImage = serde_json::from_slice(&bytes)?;
         validate_image_profile(&image)?;
         image.rootfs = images.join("store");
         let store = Store::open(image.rootfs.clone())?;
@@ -283,24 +223,6 @@ impl PreparedCatalog {
         drop(store.open_image(&image.pooled_image)?);
         write_json(&manifest, &image, refresh)?;
         Ok(image.pooled_image)
-    }
-
-    pub(crate) fn prepare(
-        &self,
-        name: &str,
-        build: impl FnOnce(PathBuf) -> anyhow::Result<PreparedImage>,
-    ) -> anyhow::Result<()> {
-        validate_name(name)?;
-        fs::create_dir_all(&self.images)?;
-        let images = self.images.canonicalize()?;
-        let _lock = image_lock(&images, name)?;
-        let root = images.join("store");
-        let manifest = build(root.clone())?;
-        ensure!(
-            manifest.rootfs == root,
-            "prepared template belongs to a different store"
-        );
-        write_json(&images.join(format!("{name}.json")), &manifest, true)
     }
 
     pub(crate) fn registries(&self) -> anyhow::Result<Vec<ImageRegistry>> {
@@ -401,7 +323,7 @@ fn lock(path: &Path) -> anyhow::Result<File> {
     Ok(file)
 }
 
-/// Preparation, publication and import serialize on the same image key.
+/// Publication and import serialize on the same image key.
 fn image_lock(images: &Path, name: &str) -> anyhow::Result<File> {
     validate_name(name)?;
     private_directory(&images.join(".distribution"))?;
@@ -437,7 +359,7 @@ fn write_json(path: &Path, value: &impl Serialize, replace: bool) -> anyhow::Res
     Ok(())
 }
 
-fn portable_template(image: &PreparedImage) -> PreparedImage {
+fn portable_template(image: &LegacyImage) -> LegacyImage {
     let mut portable = image.clone();
     portable.rootfs = "/pvisor/store".into();
     portable.pooled_image.cache.location =
@@ -496,7 +418,7 @@ mod tests {
     #[test]
     fn configuration_never_shadows_a_valid_image_named_registries() {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = PreparedCatalog::new(temp.path().into());
+        let catalog = LegacyCatalog::new(temp.path().into());
         let image = temp.path().join("registries.json");
         std::fs::write(&image, b"local prepared image").unwrap();
         private_directory(&temp.path().join(".distribution")).unwrap();
@@ -518,7 +440,7 @@ mod tests {
     #[test]
     fn configuration_is_versioned_bounded_and_strict_without_network_io() {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = PreparedCatalog::new(temp.path().into());
+        let catalog = LegacyCatalog::new(temp.path().into());
         private_directory(&temp.path().join(".distribution/config")).unwrap();
         write_json(
             &temp.path().join(REGISTRY_CONFIG),

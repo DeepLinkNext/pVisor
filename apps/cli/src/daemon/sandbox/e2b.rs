@@ -1,10 +1,10 @@
-//! E2B 2.59.0 lifecycle adapter. The data plane is the real, pinned envd.
+//! E2B 2.59.0 lifecycle adapter. The data plane uses the shared guest engine.
 //! Local SDKs set api_url to this daemon and sandbox_url to its /e2b path.
 use super::{
     ApiError, Daemon,
     models::{self, Record, Validated},
 };
-use crate::daemon::contracts::RuntimeSpec;
+use crate::daemon::contracts::Protocol;
 use crate::daemon::runtime::ENVD_PORT;
 use axum::{
     Extension, Json, Router,
@@ -22,6 +22,51 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+pub(crate) enum E2bAdmission {
+    Local {
+        cpu_millis: u64,
+        memory_bytes: u64,
+    },
+    Legacy(std::path::PathBuf),
+    #[cfg(test)]
+    Disabled,
+}
+
+pub(super) fn version(protocol: &Protocol) -> &str {
+    match protocol {
+        Protocol::LegacyE2b(old) => &old.envd_version,
+        _ => crate::daemon::native::ENVD_VERSION,
+    }
+}
+
+pub(super) fn admission(daemon: &Daemon, name: &str) -> Result<(u64, u64, Protocol)> {
+    let unavailable = || {
+        Error(ApiError::new(
+            404,
+            "TEMPLATE_NOT_FOUND",
+            "E2B image is unavailable",
+        ))
+    };
+    if !daemon.runtime.allows_image(name) {
+        return Err(unavailable());
+    }
+    match &daemon.config.e2b {
+        E2bAdmission::Local {
+            cpu_millis,
+            memory_bytes,
+        } => Ok((*cpu_millis, *memory_bytes, Protocol::E2b)),
+        E2bAdmission::Legacy(dir) => {
+            let old = crate::daemon::runtime::legacy_image(dir, name, &daemon.config.state_dir)
+                .map_err(|_| unavailable())?
+                .e2b
+                .ok_or_else(unavailable)?;
+            Ok((old.cpu_millis, old.memory_bytes, Protocol::LegacyE2b(old)))
+        }
+        #[cfg(test)]
+        E2bAdmission::Disabled => Err(unavailable()),
+    }
+}
 
 pub(super) fn router(daemon: Arc<Daemon>) -> Router {
     Router::new()
@@ -165,17 +210,7 @@ async fn create(
     request: std::result::Result<Json<Create>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
     let request = body(request)?.validate(daemon.config.max_timeout_seconds)?;
-    let profile = daemon
-        .runtime
-        .e2b_template(&request.template)
-        .await
-        .map_err(|_| {
-            Error(ApiError::new(
-                404,
-                "TEMPLATE_NOT_FOUND",
-                "Prepared E2B template is unavailable",
-            ))
-        })?;
+    let profile = admission(&daemon, &request.template)?;
     let validated = request.translate(profile, daemon.config.max_timeout_seconds)?;
     // Accepted native creation persists even when the HTTP client disconnects.
     let created = tokio::spawn(async move {
@@ -210,29 +245,22 @@ impl Create {
         }
         models::validate_map(&request.env, true)?;
         models::validate_map(&request.metadata, false)?;
-        // Validate the local key before any manifest path construction or runtime call.
-        crate::daemon::runtime::validate_spec(&RuntimeSpec {
-            id: "sb-12345678-1234-4234-8234-123456789abc".into(),
-            image: request.template.clone(),
-            entrypoint: vec![],
-            env: request.env.clone(),
-            cpu_millis: 1000,
-            memory_bytes: 64 * 1024 * 1024,
-            e2b: None,
-        })
-        .map_err(|_| bad("Invalid template key or environment"))?;
+        crate::daemon::runtime::validate_sdk_name(&request.template)
+            .and_then(|()| crate::sandbox_validation::validate_argv_env(&[], &request.env))
+            .map_err(|_| bad("Invalid template key or environment"))?;
         Ok(request)
     }
     pub(super) fn translate(
         self,
-        profile: crate::daemon::contracts::E2bTemplate,
+        resources: (u64, u64, Protocol),
         maximum: u64,
     ) -> Result<Validated> {
         let request = self.validate(maximum)?;
         let seconds = request.timeout.unwrap_or(300);
-        profile
-            .validate()
-            .map_err(|_| bad("Invalid prepared E2B profile"))?;
+        let (cpu_millis, memory_bytes, protocol) = resources;
+        crate::sandbox_validation::validate_resources(cpu_millis, memory_bytes)
+            .and_then(|()| protocol.check_limits(cpu_millis, memory_bytes))
+            .map_err(|_| bad("invalid E2B resources"))?;
         let validated = Validated {
             image: models::Image {
                 uri: request.template,
@@ -242,21 +270,21 @@ impl Create {
             timeout: Some(seconds),
             env: request.env,
             metadata: request.metadata,
-            cpu_millis: profile.cpu_millis,
-            memory_bytes: profile.memory_bytes,
-            e2b: Some(profile),
+            cpu_millis,
+            memory_bytes,
+            protocol,
         };
         Ok(validated)
     }
 }
 fn wire(record: &Record, credentials: bool) -> Result<Value> {
-    let template = record.e2b.as_ref().ok_or_else(|| {
-        Error(ApiError::new(
+    if record.protocol.is_open() {
+        return Err(Error(ApiError::new(
             404,
             "SANDBOX_NOT_FOUND",
             "E2B sandbox does not exist",
-        ))
-    })?;
+        )));
+    }
     let sandbox = &record.sandbox;
     let state = match sandbox.status.state.as_str() {
         "Running" => "running",
@@ -272,8 +300,8 @@ fn wire(record: &Record, credentials: bool) -> Result<Value> {
     };
     let mut value = json!({
         "sandboxID": sandbox.id, "templateID": sandbox.image.uri, "clientID": "pvisor-local",
-        "envdVersion": template.envd_version, "startedAt": sandbox.created_at, "endAt": sandbox.expires_at,
-        "cpuCount": template.cpu_millis.div_ceil(1000), "memoryMB": template.memory_bytes / (1024 * 1024),
+        "envdVersion": version(&record.protocol), "startedAt": sandbox.created_at, "endAt": sandbox.expires_at,
+        "cpuCount": record.cpu_millis.div_ceil(1000), "memoryMB": record.memory_bytes / (1024 * 1024),
         // No fixed-size block disk or disk quota is allocated by the shared pool.
         "diskSizeMB": 0, "state": state, "metadata": sandbox.metadata,
         "lifecycle": {"onTimeout": "kill", "autoResume": false},
@@ -286,7 +314,7 @@ fn wire(record: &Record, credentials: bool) -> Result<Value> {
 async fn record(daemon: &Daemon, id: &str) -> Result<Record> {
     let record = daemon.record(id).await?;
     super::claims::require_visible(&record)?;
-    if record.e2b.is_none() {
+    if record.protocol.is_open() {
         return Err(ApiError::new(404, "SANDBOX_NOT_FOUND", "E2B sandbox does not exist").into());
     }
     Ok(record)
@@ -463,7 +491,7 @@ async fn list(State(daemon): State<Arc<Daemon>>, RawQuery(raw): RawQuery) -> Res
         .sandboxes
         .values()
         .filter(|r| {
-            r.e2b.is_some()
+            !r.protocol.is_open()
                 && states.contains(if r.sandbox.status.state == "Running" {
                     "running"
                 } else if r.sandbox.status.state == "Paused" {
@@ -560,7 +588,8 @@ fn decode_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::contracts::{E2bTemplate, Runtime, RuntimeState};
+    use crate::daemon::contracts::{Runtime, RuntimeSpec, RuntimeState};
+    use crate::legacy_images::LegacyE2b;
     use axum::body::to_bytes;
     use std::sync::{
         Mutex,
@@ -581,14 +610,9 @@ mod tests {
         async fn preflight(&self) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn e2b_template(&self, image: &str) -> anyhow::Result<E2bTemplate> {
+        fn allows_image(&self, image: &str) -> bool {
             self.lookups.fetch_add(1, Ordering::SeqCst);
-            anyhow::ensure!(image == "base", "unknown");
-            Ok(E2bTemplate {
-                cpu_millis: 1000,
-                memory_bytes: 512 * 1024 * 1024,
-                envd_version: "0.10.2".into(),
-            })
+            image == "base"
         }
         async fn create(&self, spec: &RuntimeSpec) -> anyhow::Result<()> {
             self.specs.lock().unwrap().push(spec.clone());
@@ -640,6 +664,10 @@ mod tests {
                 cpu_millis: 4000,
                 memory_bytes: 4 * 512 * 1024 * 1024,
                 max_timeout_seconds: 86400,
+                e2b: E2bAdmission::Local {
+                    cpu_millis: 1000,
+                    memory_bytes: 512 * 1024 * 1024,
+                },
             },
             |_| Ok(runtime.clone()),
         )
@@ -692,7 +720,7 @@ mod tests {
         let payload = || QueuedCreate::E2b {
             e2b_request: serde_json::from_value(json!({"templateID":"base", "timeout":30}))
                 .unwrap(),
-            profile: E2bTemplate {
+            profile: LegacyE2b {
                 cpu_millis: 1000,
                 memory_bytes: 512 * 1024 * 1024,
                 envd_version: "0.10.2".into(),
