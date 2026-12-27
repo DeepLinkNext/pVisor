@@ -12,7 +12,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-007 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor -- /bin/sh -c 'printf direct > direct.txt'
+> pvisor spawn -- /bin/sh -c 'printf direct > direct.txt'
 > CASE_COMMAND
 >
 > test "$(cat direct.txt)" = direct
