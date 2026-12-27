@@ -10,6 +10,7 @@ import run
 
 class ReplayTests(unittest.TestCase):
     def test_inventory(self):
+        self.assertNotIn(b"\r", (run.HERE / "catalog.csv").read_bytes())
         total = 0
         for number, row in run.ROWS.items():
             task = run.HERE / "tasks" / str(number)
