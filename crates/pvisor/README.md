@@ -1324,8 +1324,9 @@ a name and the existing Session ID to its root; it owns no lifecycle state.
 `ContainerAdmission` reserves the identity before launch and publishes it
 after Session registration. Image admission, Compose replacement and live fork
 check the same names under the catalog and staged directory locks, in that order.
-Exact identities precede prefixes; ambiguity is an error. Ordinary `spawn`
-labels, workspace aliases and paths are not container identities.
+Full IDs take precedence over names, then ID prefixes. Multiple matches at
+the same winning priority are an error. Ordinary `spawn` labels, workspace
+aliases and paths are not container identities.
 
 Within `src/docker/`, `containers.rs` owns discovery and staged observations,
 `metadata.rs` projects selected records, `lifecycle.rs` coordinates control and

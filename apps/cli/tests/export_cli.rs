@@ -136,8 +136,8 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes both explicit targets and their distinct defaults.
-            "fd5db10a94398c33d6da57850f6901fb2c765050f2080d0a2dc538b881e47aff",
+            // Includes target defaults and discovery via ps, inspect and wait.
+            "3564cbed3628fcb9c28541016325aaefc3d03d50a1758d5dad0a95e2e1c800d3",
         ),
         (
             "spawn",

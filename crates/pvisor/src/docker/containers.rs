@@ -190,8 +190,8 @@ impl Store {
         Ok(entries)
     }
 
-    /// Resolve across both profiles. Only absence returns `None`; conflicting
-    /// exact identities or ambiguous prefixes fail without probing another backend.
+    /// Resolve across both profiles by full ID, then name, then ID prefix.
+    /// Only absence returns `None`; ties at the winning priority are errors.
     pub fn find_container(&self, selector: &str) -> anyhow::Result<Option<Container>> {
         Ok(Container::select(&self.containers()?, selector)?.cloned())
     }
@@ -225,13 +225,12 @@ impl Container {
         entries: &'a [Self],
         selector: &str,
     ) -> anyhow::Result<Option<&'a Self>> {
-        let mut exact = entries
-            .iter()
-            .filter(|i| i.id() == selector || i.name() == selector);
-        let first = exact.next();
-        ensure!(exact.next().is_none(), "ambiguous container: {selector}");
-        if first.is_some() {
-            return Ok(first);
+        for key in [Self::id, Self::name] {
+            let mut exact = entries.iter().filter(|entry| key(entry) == selector);
+            if let Some(first) = exact.next() {
+                ensure!(exact.next().is_none(), "ambiguous container: {selector}");
+                return Ok(Some(first));
+            }
         }
         let mut matches = entries
             .iter()
@@ -629,5 +628,17 @@ mod tests {
             entries[2].id()
         );
         assert!(Container::select(&entries, "").unwrap().is_none());
+        let target = entry("target");
+        let decoy = entry(target.id());
+        let entries = [decoy, target.clone()];
+        assert_eq!(
+            Container::select(&entries, target.id())
+                .unwrap()
+                .unwrap()
+                .name(),
+            "target"
+        );
+        let duplicates = [target.clone(), target];
+        assert!(Container::select(&duplicates, duplicates[0].id()).is_err());
     }
 }
