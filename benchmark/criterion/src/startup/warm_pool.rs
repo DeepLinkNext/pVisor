@@ -15,7 +15,10 @@ use std::{
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::DirBuilderExt, process::CommandExt},
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -203,13 +206,7 @@ impl Daemon {
             let (alias, record) = local_image(images)?;
             let dir = temp.join(format!("{name}-baseline"));
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
-            save(
-                dir.join(format!("{alias}.json")),
-                &json!({
-                    "rootfs": images.join("store"), "entrypoint": [], "cmd":["/bin/sleep","infinity"],
-                    "env":record["env"], "pooled_image":record, "native_guest":true
-                }),
-            )?;
+            write_baseline_manifest(&dir.join(format!("{alias}.json")), images, &record)?;
             command.arg("--images-dir").arg(dir);
         }
         command
@@ -499,9 +496,45 @@ fn observe_entry_file(path: &Path, expected: &[u8], timeout: Duration) -> Result
     }
 }
 
+fn write_baseline_manifest(path: &Path, images: &Path, record: &Value) -> Result<()> {
+    // The legacy daemon accepts only owner-private prepared image records.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serde_json::to_writer(
+        file,
+        &json!({
+            "rootfs": images.join("store"), "entrypoint": [], "cmd":["/bin/sleep","infinity"],
+            "env":record["env"], "pooled_image":record, "native_guest":true
+        }),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
-mod entry_marker_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_manifest_is_private_and_pins_the_frozen_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ubuntu.json");
+        let record = json!({"id":"fixture", "env":{"PATH":"/bin"}});
+        write_baseline_manifest(&path, root.path(), &record).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let manifest = read(&path).unwrap();
+        assert_eq!(manifest["rootfs"], json!(root.path().join("store")));
+        assert_eq!(manifest["pooled_image"], record);
+        assert_eq!(manifest["env"], record["env"]);
+        assert_eq!(manifest["native_guest"], true);
+    }
 
     #[test]
     fn only_the_complete_marker_for_this_request_counts() {

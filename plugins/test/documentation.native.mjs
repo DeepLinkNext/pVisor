@@ -447,17 +447,21 @@ test("DOC-PLUGINS-11: a project and default persistent state under HOME support 
     import assert from "node:assert/strict";
     import {readFile,stat} from "node:fs/promises";
     import {pathToFileURL} from "node:url";
-    const {Backend}=await import(pathToFileURL(process.argv[1]));
+    const {Backend,applyWithApproval}=await import(pathToFileURL(process.argv[1]));
     const b=new Backend(process.argv[2],{binary:process.argv[3],execution:"host"});
     const r=await b.run(JSON.parse(process.argv[4]));
     assert.equal(r.exit_code,0,JSON.stringify(r));
     assert.ok(r.selector.startsWith(process.env.HOME+"/.local/state/pvisor/agent-plugins/v1/"));
     await assert.rejects(stat(process.argv[2]+"/accepted.txt"),{code:"ENOENT"});
     const selected={selector:r.selector,paths:["accepted.txt"]};
-    for(const [action,input] of [["preview",selected],["apply",selected],["drop",{selector:r.selector}]]) {
-      const result=await b.operate(action,input);
-      assert.equal(result.exit_code,0,JSON.stringify(result));
-    }
+    const applied=await applyWithApproval(b,selected,(preview)=>{
+      assert.equal(preview.exit_code,0,JSON.stringify(preview));
+      assert.deepEqual(JSON.parse(preview.stdout).selected.map(entry=>entry.path),selected.paths);
+      return true;
+    });
+    assert.equal(applied.exit_code,0,JSON.stringify(applied));
+    const dropped=await b.operate("drop",{selector:r.selector});
+    assert.equal(dropped.exit_code,0,JSON.stringify(dropped));
     assert.equal(await readFile(process.argv[2]+"/accepted.txt","utf8"),"candidate\\n");
     await assert.rejects(stat(process.argv[2]+"/discarded.txt"),{code:"ENOENT"});
   `;
