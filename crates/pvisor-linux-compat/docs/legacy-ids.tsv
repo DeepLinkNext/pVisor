@@ -1,0 +1,121 @@
+rule	topic	scope	case_ids
+DEV-001	Character device identity and readiness	Portable	devfs/null/device-number devfs/zero/device-number devfs/full/device-number devfs/random/device-number devfs/urandom/device-number devfs/null/poll devfs/zero/poll devfs/full/poll devfs/random/poll devfs/urandom/poll
+DEV-002	Reads, writes and mapping refusal	Portable	devfs/null/read-16 devfs/zero/read-16 devfs/full/read-16 devfs/null/write-3 devfs/zero/write-3 devfs/full/write-3 devfs/null/mmap-readonly-fd devfs/zero/mmap-readonly-fd devfs/full/mmap-readonly-fd devfs/random/mmap-readonly-fd devfs/urandom/mmap-readonly-fd
+DEV-003	Zero mappings across fork	Portable	devfs/zero/fork-cow-and-shared
+DEV-004	Shared memory for unprivileged callers	Portable	devfs/shm/mode devfs/shm/nonroot-create
+DEV-005	Seeking and reuse after I/O	Portable	devfs/null/seek-and-reuse devfs/zero/seek-and-reuse devfs/full/seek-and-reuse
+PTY-001	Allocation and peer lifetime	Portable	devfs/pts/limit-one devfs/pts/limit-zero devfs/ptmx/nonroot-peer
+PTY-002	Canonical editing and echo	Portable	devfs/ptmx/utf8-tab-nul devfs/ptmx/erase-kill devfs/ptmx/word-literal devfs/ptmx/utf8-erase-eol devfs/ptmx/empty-eof
+PTY-003	Flags and queued input	Portable	devfs/ptmx/canonical-flags devfs/ptmx/queued-eol-change devfs/ptmx/mode-transition devfs/ptmx/flush-drain devfs/ptmx/canonical-readv devfs/ptmx/canonical-count
+PTY-004	Raw data, readiness and timers	Portable	devfs/ptmx/raw-binary devfs/ptmx/short-buffer-nonblocking devfs/ptmx/read-min0-time0 devfs/ptmx/read-min0-time1 devfs/ptmx/read-min2-time1 devfs/ptmx/interbyte-restart devfs/ptmx/readv-min1-time0 devfs/ptmx/readv-min4-time1
+PTY-005	Controlling terminal signals	Portable	devfs/ptmx/interrupt-flush devfs/ptmx/winsize-signal devfs/ptmx/background-job
+PTY-006	Last master close	Portable	devfs/ptmx/hangup-last-close devfs/ptmx/hangup-detach-before-resume devfs/ptmx/hangup-blocked-read
+PTY-007	Slave lock and independent opens	Portable	devfs/ptmx/peer-lock
+PTY-008	Last slave close and reopen	Portable	devfs/ptmx/slave-reopen
+PTY-009	Packet status, framing and reset	Portable	devfs/ptmx/packet-flush devfs/ptmx/packet-toggle
+PTY-010	Foreground signal routing	Portable	devfs/ptmx/foreground-interrupt devfs/ptmx/foreground-suspend devfs/ptmx/foreground-resize
+IO-001	Descriptor allocation and limits	Portable	syscall/dup2/sparse-limit syscall/setrlimit/nofile-rollback
+IO-002	Descriptor copyout rollback	Portable	syscall/pipe2/copyout-rollback syscall/socketpair/copyout-rollback syscall/clone3/copyout-rollback
+IO-003	Shared positions and available bytes	Portable	syscall/ioctl/fionread-path-fd syscall/ioctl/fionread-pipe syscall/ioctl/fionread-dup-truncate syscall/ftruncate/append-through-dup
+IO-004	Nonblocking pipe capacity and atomicity	Portable	syscall/pipe2/nonblock-capacity syscall/writev/pipe-resize-atomic
+IO-005	Append offsets and concurrency	Portable	syscall/pwritev2/shm-offsets syscall/pwritev2/tmp-offsets syscall/pwritev2/shm-concurrent syscall/pwritev2/tmp-concurrent
+IO-006	Per-call vector flags and links	Portable	syscall/pwritev2/shm-flags-links syscall/pwritev2/tmp-flags-links
+IO-007	File size limit	Portable	syscall/writev/shm-fsize-signal syscall/writev/tmp-fsize-signal
+IO-008	Range copy	Portable	syscall/copy_file_range/shm-offsets-and-links syscall/copy_file_range/tmp-offsets-and-links syscall/copy_file_range/cross-fs
+IO-009	Sparse extents	Portable	syscall/lseek/sparse-extents syscall/lseek/truncate-extents syscall/fallocate/memfd-punch
+IO-010	Memory visibility and seals	Portable	syscall/mincore/anonymous-hole syscall/memfd_create/nonroot-seal-write
+IO-011	Event counter reads	Portable	syscall/readv/eventfd-split
+IO-012	Descriptor replacement and independence	Portable	syscall/dup2/preserve-target syscall/dup3/shared-description
+IO-013	Pipe EOF follows the final writer	Portable	syscall/pipe2/last-writer
+IO-014	Independent range-copy positions	Portable	syscall/copy_file_range/shm-mixed-offsets syscall/copy_file_range/tmp-mixed-offsets
+IO-015	Short vectored reads and EOF	Portable	syscall/preadv2/shm-short-read syscall/preadv2/tmp-short-read
+PATH-001	openat2 request validation	Portable	syscall/openat2/short-how syscall/openat2/null-how syscall/openat2/zero-tail syscall/openat2/nonzero-tail syscall/openat2/unknown-flag syscall/openat2/unknown-resolve syscall/openat2/mode-without-create syscall/openat2/path-rdwr
+PATH-002	Resolution beneath a directory	Portable	syscall/openat2/inside syscall/openat2/missing syscall/openat2/not-dir syscall/openat2/escape-sub syscall/openat2/escape-root syscall/openat2/absolute syscall/openat2/absolute-link syscall/openat2/magic-link syscall/openat2/escape-create syscall/openat2/escape-truncate syscall/openat2/nofollow-absolute syscall/openat2/unrestricted
+PATH-003	Refusing symlink traversal	Portable	syscall/openat2/strict-file syscall/openat2/strict-link syscall/openat2/strict-truncate syscall/openat2/strict-magic syscall/openat2/strict-nofollow syscall/openat2/strict-slash syscall/openat2/strict-escape
+PATH-004	Metadata and mount errors	Portable	syscall/fchown/unchanged syscall/fchown/bad-fd syscall/fchown/path-fd syscall/fchownat/empty-path syscall/fchownat/unlinked syscall/fchmodat2/nofollow-symlink syscall/umount2/invalid-flags
+PATH-005	Working directory identity	Portable	syscall/getcwd/deleted-directory syscall/getcwd/rename-cross-false syscall/getcwd/rename-cross-true
+VFS-001	FIFO name reuse	Portable	vfs/fifo/unlink-and-reuse
+VFS-002	Extended attributes follow inode identity	Portable	vfs/xattr/alias-replacement vfs/xattr/dangling-link
+VFS-003	Root and share identity	GuestPair	virtiofs/root/distinct-device
+VFS-004	First unprivileged write	Staged	virtiofs/root/nonroot-first-write
+VFS-005	Page eviction and reread	Staged	virtiofs/mincore/evict-and-read
+VFS-006	Open file and hard-link lifetime	Portable	vfs/rename/open-alias
+VFS-007	Directory descriptor survives a move	Portable	vfs/rename/moved-dirfd
+VFS-008	Refused rename leaves both entries intact	Portable	vfs/rename/file-over-dir vfs/rename/dir-over-file vfs/rename/nonempty
+VFS-009	Cached reads after truncation and sparse extension	Portable	vfs/truncate/open-reader
+VFS-010	Copy-up preserves the lower and logical metadata	Staged	virtiofs/root/copy-up-file
+TASK-001	Dispatch and clone flags	Portable	syscall/dispatch/unknown syscall/clone/detached syscall/clone/detached-pidfd syscall/clone3/sigchld syscall/clone3/detached syscall/clone3/unknown
+TASK-002	clone3 structure size	Portable	syscall/clone3/size-64 syscall/clone3/size-72 syscall/clone3/size-80 syscall/clone3/size-88 syscall/clone3/size-96 syscall/clone3/short syscall/clone3/oversize syscall/clone3/extra syscall/clone3/guard
+TASK-003	Native guest exclusions	Rngk	syscall/rseq/unsupported syscall/clone3/set-tid syscall/clone3/into-cgroup
+TASK-004	Clear-on-exit address	Portable	syscall/set_tid_address/register syscall/set_tid_address/replace syscall/set_tid_address/cancel
+TASK-005	Wait event selection and consumption	Portable	syscall/waitid/live-and-zombie syscall/waitid/nowait-preserves-exit
+TASK-006	Fork shares open descriptions but not process-local changes	Portable	syscall/fork/fd-table syscall/fork/fs-context
+TASK-007	Wait selection by process group	Portable	syscall/wait4/process-group
+EXEC-001	Argument and environment vectors	Portable	syscall/execve/1-aligned syscall/execve/1-unaligned syscall/execve/1-cross-page syscall/execve/15-aligned syscall/execve/15-unaligned syscall/execve/15-cross-page syscall/execve/16-aligned syscall/execve/16-unaligned syscall/execve/16-cross-page syscall/execve/17-aligned syscall/execve/17-unaligned syscall/execve/17-cross-page syscall/execve/33-aligned syscall/execve/33-unaligned syscall/execve/33-cross-page syscall/execve/musl-argv-scan
+EXEC-002	Invocation identity and stack placement	Portable	syscall/execve/execfn-relative syscall/execve/execfn-shebang syscall/execveat/execfn-empty-path syscall/execveat/execfn-dirfd syscall/execve/stack-randomization
+EXEC-003	Empty, unreadable and oversized vectors	Portable	syscall/execve/null-and-fault syscall/execve/stack-budget
+EXEC-004	State across successful image replacement	Portable	syscall/execve/inherited-state
+EXEC-005	Rejected image replacement	Portable	syscall/execve/refused-missing syscall/execve/refused-nonexec syscall/execve/refused-format
+CRED-001	Groups and dumpability	Portable	syscall/setgroups/rollback syscall/prctl/dumpable-lifecycle
+NS-001	Current and pending time namespaces	Portable	syscall/unshare/time-and-files syscall/setns/time-inheritance
+LIMIT-001	Per-user process slots	Portable	syscall/setrlimit/nproc-zombie syscall/setrlimit/nproc-thread-exec
+LIMIT-002	cgroup v2 PID controller	Portable	cgroupfs/pids/thread-migration
+PROC-001	Numeric lookup and live tasks	Portable	procfs/pid/leading-zero procfs/pid/plus procfs/task/leading-zero procfs/task/plus procfs/fd/leading-zero procfs/fd/plus procfs/fdinfo/leading-zero procfs/fdinfo/plus procfs/task/live-thread-links
+PROC-002	Symlink identity and navigation	Portable	procfs/self/link-size procfs/exe/link-size procfs/cwd/link-size procfs/root/link-size procfs/fd/link-size procfs/mounts/link-size procfs/net/link-size procfs/mounts/target procfs/net/target procfs/net/tcp-alias procfs/cwd/follow-root-and-cwd
+PROC-003	Random identifiers	Portable	procfs/boot_id/stable-after-rewind procfs/uuid/stable-after-rewind
+PROC-004	Accounting and concurrent map reads	Portable	procfs/stat/idle-ticks procfs/self/cpu-and-vmsize procfs/thread-self/cpu-and-vmsize procfs/maps/concurrent-copyout
+SYSFS-001	Attribute size versus payload	Portable	sysfs/mem.null.dev/stat sysfs/mem.null.dev/seek-end sysfs/mem.null.dev/pread
+CPU-001	Affinity mask width	Portable	syscall/sched_getaffinity/size-0 syscall/sched_getaffinity/size-1 syscall/sched_getaffinity/size-7 syscall/sched_getaffinity/size-9 syscall/sched_getaffinity/size-15 syscall/sched_getaffinity/size-128 syscall/sched_getaffinity/guest-mask-width
+CPU-002	Affinity inheritance and migration	Portable	syscall/sched_setaffinity/inherit-fork syscall/sched_setaffinity/inherit-thread syscall/sched_setaffinity/remote syscall/sched_setaffinity/exec
+CPU-003	Idle peer placement	Rngk	syscall/sched_setaffinity/idle-peer
+CPU-004	Voluntary progress	Rngk	syscall/sched_yield/peer-progress
+CPU-005	Cross-CPU discard and fork isolation	Portable	syscall/madvise/remote-discard syscall/fork/concurrent-cow
+CPU-006	Short affinity input and rollback	Portable	syscall/sched_setaffinity/short-mask-1 syscall/sched_setaffinity/short-mask-7
+SCHED-001	Nice values and I/O priority	Portable	syscall/setpriority/thread-and-fork syscall/ioprio_set/group-and-clone
+SCHED-002	Real-time priorities and inheritance	Portable	syscall/sched_setparam/fifo-boundaries syscall/sched_setparam/rr-boundaries syscall/sched_setscheduler/fifo-reset-false syscall/sched_setscheduler/fifo-reset-true syscall/sched_setscheduler/rr-reset-false syscall/sched_setscheduler/rr-reset-true
+SCHED-003	Runnable ordering and preemption	Portable	syscall/sched_yield/order-fifo syscall/sched_yield/order-rr syscall/sched_setparam/requeue syscall/sched_setscheduler/preemption-normal syscall/sched_setscheduler/preemption-rr
+SCHED-004	Rejected policy transitions	Portable	syscall/sched_setscheduler/failed-transition
+FUTEX-001	Private requeue and cleanup	Portable	syscall/futex/requeue-negative syscall/futex/requeue-timeout syscall/futex/requeue-signal syscall/futex/requeue-wake syscall/futex/requeue-mixed syscall/futex/requeue-wake-op syscall/futex/requeue-repeat
+FUTEX-002	Vector validation and deadlines	Portable	syscall/futex_waitv/invalid-and-expired
+FUTEX-003	Requeue interoperability and shared wake	Portable	syscall/futex_requeue/mask syscall/futex_requeue/vector-legacy-wake syscall/futex_wait/shared-fork
+FUTEX-004	Selective wake and compare-requeue accounting	Portable	syscall/futex/bitset-selection syscall/futex/compare-requeue
+FUTEX-005	Competing wait outcomes	Portable	syscall/futex/compare-and-block syscall/futex/wake-deadline
+SIG-001	Signal descriptor state	Portable	syscall/signalfd/update-dup-plain syscall/signalfd/update-dup-nonblock-cloexec syscall/signalfd/child-exit syscall/signalfd/child-kill
+SIG-002	Temporary masks and interrupted reads	Portable	syscall/ppoll/restore-mask syscall/ppoll/interrupt-restart syscall/read/eintr syscall/read/restart syscall/kill/concurrent-delivery
+SIG-003	Stopped children and pending signals	Portable	syscall/kill/stopped-continue syscall/kill/stopped-ignore-continue syscall/kill/stopped-kill syscall/kill/masked-continue syscall/tgkill/masked-continue syscall/waitid/continued-once
+SIG-004	Group termination during fork	Rngk	syscall/kill/fork-group-race
+SIG-005	Signal state across fork and exec	Portable	syscall/fork/signal-state syscall/execve/signal-state
+SIG-006	Coalescing and queued payloads	Portable	syscall/sigqueue/standard syscall/sigqueue/realtime
+SIG-007	Process-group delivery	Portable	syscall/kill/group-members
+SIG-008	Broken pipe disposition	Portable	syscall/write/sigpipe-default syscall/write/sigpipe-ignored syscall/write/sigpipe-blocked
+TRACE-001	Child stop, exec and resume	Portable	syscall/ptrace/child-resume syscall/ptrace/unprivileged-exec syscall/ptrace/syscall-stops
+NET-001	Creation and validation	Portable	syscall/socket/bad-family syscall/socket/bad-flags syscall/socketpair/inet syscall/socketpair/bad-flags syscall/connect/bad-fd syscall/getsockopt/unix-stream syscall/getsockopt/unix-dgram syscall/getsockopt/unix-seqpacket
+NET-002	IPv4 address ownership	Portable	syscall/bind/tcp-wildcard-first syscall/bind/tcp-loopback-first syscall/bind/udp-wildcard-first syscall/bind/udp-loopback-first syscall/bind/nonlocal syscall/bind/nonroot-tcp syscall/bind/nonroot-udp syscall/bind/udp-reuse-exact
+NET-003	Listening and reuse	Portable	syscall/listen/implicit-bind syscall/listen/wildcard syscall/listen/conflict-loopback syscall/listen/conflict-wildcard syscall/accept/inherit-reuse-true syscall/accept/inherit-reuse-false syscall/bind/reuse-after-close
+NET-004	IPv4-mapped TCP	Ipv6	syscall/connect/mapped-loopback syscall/connect/mapped-wildcard syscall/connect/refused-loopback syscall/connect/refused-wildcard syscall/connect/mapped-preserve-source syscall/bind/reuse-mapped-after-close
+NET-005	Empty TCP output	Portable	syscall/write/tcp-empty
+NET-006	UDP peer errors	Portable	syscall/sendto/udp-self syscall/recv/udp-peer-error syscall/recv/udp-refused
+NET-007	Per-call readiness	Portable	syscall/recv/dontwait-stream syscall/recv/dontwait-dgram syscall/recv/dontwait-seqpacket syscall/recv/dontwait-udp syscall/recv/dontwait-netlink syscall/poll/duplicate-true syscall/poll/duplicate-false
+NET-008	Queue length and record boundaries	Portable	syscall/socketpair/stream-fionread syscall/socketpair/datagram-fionread syscall/socketpair/seqpacket-fionread syscall/readv/udp-records syscall/readv/unix-dgram-records syscall/readv/unix-seqpacket-records
+NET-009	Batched Unix datagrams	Portable	syscall/recvmmsg/batch-timeout-truncate
+NET-010	Descriptor transfer and limits	Portable	syscall/recvmsg/handoff-stream syscall/recvmsg/handoff-seqpacket syscall/recvmsg/rights-2-slots-0-plain syscall/recvmsg/rights-2-slots-1-cloexec syscall/recvmsg/rights-2-slots-2-plain syscall/recvmsg/rights-2-slots-2-cloexec syscall/recvmsg/rights-253-slots-127-cloexec syscall/recvmsg/rights-253-slots-253-plain
+NET-011	Queued rights cycles	Rngk	syscall/sendmsg/rights-cycle-stream syscall/sendmsg/rights-cycle-seqpacket
+NET-012	Half-close versus final close	Portable	syscall/shutdown/tcp-read syscall/shutdown/tcp-write syscall/shutdown/unix-read syscall/shutdown/unix-write syscall/close/tcp-last-alias syscall/close/unix-last-alias
+NET-013	Empty UDP datagram	Portable	syscall/recv/udp-empty
+NET-014	Truncated reports and record consumption	Portable	syscall/recvmsg/udp-truncate syscall/recvmsg/unix-dgram-truncate syscall/recvmsg/unix-seqpacket-truncate
+NET-015	One-shot readiness and rearming	Portable	syscall/epoll_ctl/oneshot-rearm
+NET-016	Peeking at transferred rights	Portable	syscall/recvmsg/rights-peek-stream syscall/recvmsg/rights-peek-seqpacket
+TMPFS-001	Mount options	Portable	tmpfs/mount/invalid-octal tmpfs/mount/invalid-uid tmpfs/mount/owner-mode
+TMPFS-002	Sticky directory ownership	Portable	tmpfs/sticky/foreign-entries
+TMPFS-003	Pathname boundaries	Portable	tmpfs/lookup/guard-1 tmpfs/lookup/guard-7 tmpfs/lookup/guard-127 tmpfs/lookup/guard-128 tmpfs/lookup/guard-129 tmpfs/lookup/guard-255 tmpfs/lookup/guard-4096
+TMPFS-004	Visibility after a failed lookup	Portable	tmpfs/lookup/negative-cache
+TMPFS-005	Positional I/O and alignment	Portable	tmpfs/copy/alignment-0 tmpfs/copy/alignment-1 tmpfs/copy/alignment-7 tmpfs/copy/alignment-8 tmpfs/copy/alignment-9 tmpfs/copy/alignment-63 tmpfs/copy/alignment-64 tmpfs/copy/alignment-4095 tmpfs/copy/alignment-4096 tmpfs/copy/alignment-4097
+TMPFS-006	Partial copies at a protection boundary	Portable	tmpfs/copy/valid-prefix-0 tmpfs/copy/valid-prefix-1 tmpfs/copy/valid-prefix-7 tmpfs/copy/valid-prefix-8 tmpfs/copy/valid-prefix-9 tmpfs/copy/valid-prefix-31 tmpfs/copy/valid-prefix-64
+TMPFS-007	Partial extension and failed write into a hole	Portable	tmpfs/copy/valid-prefix-4096
+TMPFS-008	Preserve the hole on failure	GuestPair	tmpfs/copy/failed-write-preserves-hole
+TMPFS-009	Sparse allocation and reclamation	Portable	tmpfs/fallocate/sparse
+TMPFS-010	Exhausted mount	Portable	tmpfs/fallocate/enospc
+TMPFS-011	Directory iteration and rewind	Rngk	tmpfs/getdents64/cursor
+TMPFS-012	Directory batches and shared position	Rngk	tmpfs/getdents64/batch-fault
+TMPFS-013	Truncation must not expose discarded bytes	Portable	tmpfs/truncate/regrow-before-page tmpfs/truncate/regrow-at-page tmpfs/truncate/regrow-after-page
+TMPFS-014	Replacing an open file	Portable	tmpfs/lookup/replace-open
