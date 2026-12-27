@@ -124,13 +124,13 @@ pub(super) async fn execute_config(
     let filesystem = LaunchFilesystem::prepare(&mut config).await?;
     resolve_layout(&mut config, &workspace, stage_launch.is_some())?;
     resolve_policy_drivers(&mut config);
+    let executor = validate(&config)?;
     anyhow::ensure!(
         cfg!(target_os = "linux")
             || config.run.executor == RunExecutorKind::Vm
             || config.overlayfs.is_none(),
         "Host staging requires Linux FUSE; use --executor vm with a Linux image or prepared rootfs"
     );
-    let executor = validate(&config)?;
 
     #[cfg(target_os = "linux")]
     let filesystem_isolated = config.filesystem == FilesystemMode::Sandbox;

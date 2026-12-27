@@ -1297,7 +1297,6 @@ cpus = 4
         assert_eq!(decoded.vm, config.vm);
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn live_file_compression_requires_linux_regardless_of_host_mounts() {
         let settings = VmSettings {
@@ -1315,6 +1314,24 @@ cpus = 4
         }
     }
 
+    #[test]
+    fn cold_ram_compression_requires_linux_x86_64() {
+        let result = VmSettings {
+            cold_ram_compression: true,
+            ..Default::default()
+        }
+        .validate_ram_dedup();
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "vm.cold_ram_compression requires Linux x86_64 kernel-fault userfaultfd support"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn cold_ram_compression_rejects_conflicting_strategies() {
         for conflict in [
@@ -1345,14 +1362,6 @@ cpus = 4
             };
             assert!(settings.validate_ram_dedup().is_err());
         }
-        assert!(
-            VmSettings {
-                cold_ram_compression: true,
-                ..Default::default()
-            }
-            .validate_ram_dedup()
-            .is_ok()
-        );
     }
 
     #[test]
