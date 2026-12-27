@@ -27,6 +27,10 @@ function changes(lines, title, items) {
   if (items.length > 20) lines.push(`  … ${items.length - 20} more changes; inspect the full native plan.`);
 }
 
+export function validPlanIdentity(value) {
+  return typeof value === "string" && value.length > 0 && !/[\s\0]/.test(value);
+}
+
 /** Present a native JSON plan and separately collected scoped text preview. */
 export function presentApplyPreview(result, input, diff = "") {
   const lines = [
@@ -55,7 +59,7 @@ export function presentApplyPreview(result, input, diff = "") {
   const transportReady = result.exit_code === 0 && !result.interrupted && !result.signal && !result.truncated;
   const hasChanges = plan.selected.length + plan.required.length > 0;
   const ready = scopeMatches && transportReady && ["ready", "preview"].includes(plan.status) &&
-    plan.blockers.length === 0 && hasChanges && typeof plan.plan === "string" && plan.plan.length > 0;
+    plan.blockers.length === 0 && hasChanges && validPlanIdentity(plan.plan);
   lines.push(`Status: ${plan.status}`);
   changes(lines, "Selected native changes", plan.selected);
   changes(lines, "Required dependencies (not an extra grant)", plan.required);
@@ -71,7 +75,7 @@ export function presentApplyPreview(result, input, diff = "") {
     if (plan.blockers.length > 10) lines.push(`  … ${plan.blockers.length - 10} more blockers.`);
   }
   if (!scopeMatches) lines.push("UNAVAILABLE — native source/project does not match this request.");
-  if (hasChanges && (typeof plan.plan !== "string" || !plan.plan)) lines.push("UNAVAILABLE — native plan identity is missing.");
+  if (hasChanges && !validPlanIdentity(plan.plan)) lines.push("UNAVAILABLE — native plan identity is missing or invalid.");
   if (!transportReady && !["blocked", "error"].includes(plan.status)) {
     lines.push("UNAVAILABLE — preview transport failed, was interrupted or was truncated.");
     if (result.stderr) lines.push(clean(clip(result.stderr, 2048)));

@@ -103,8 +103,10 @@ helper 或 Docker Engine API。
 任务不会自动注册。
 
 `status`、`inspect --files`、`review`、`apply`、`drop` 和项目结果导出共用暂存区选择规则。
-对 `@host` 和 `@root`，可用容器名或 ID；已有路径和 `last` 保留工作区语义，
-遇到同名本地路径请用完整 ID。对镜像容器，选择暂存绑定挂载。
+对 `@host` 和 `@root`，可用容器名或 ID。不加 `--mount` 时，`last` 仍按工作区查找。
+如果 `edit` 同时匹配本地路径和容器，命令会报错。用 `./edit` 指定本地路径，或用完整容器 ID 指定容器。
+在 `review`、`apply` 和 `drop` 中，`--mount` 跳过本地路径和任务查找，按容器内的完整路径
+选择镜像容器的暂存绑定挂载。有多个暂存绑定挂载时，必须指定 `--mount`。
 
 * `kill -s SIGNAL` 在 `@host` 上向主进程发信号，在 `@root` 上向 Guest 主进程组发信号。
   `stop` 默认发送 TERM，十秒后仍未结束则发送 KILL（`-t -1` 禁用升级）。
@@ -506,6 +508,17 @@ checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发�
 要结束正在运行的任务，使用 `pvisor kill --session SESSION_ID`。它向任务的监督进程请求正常
 终止；用 `pvisor status SESSION_ID` 查看最终状态。已停止的任务仍可审查并选择应用或丢弃。
 
+## 审查待处理的改动 {#review}
+
+工作负载停止后运行 `pvisor review edit --diff`。执行结果描述原始任务，
+当前暂存区显示仍待处理的改动。任务失败也可能留下有用但不完整的结果。
+仅凭检查点或历史记录不能授权写回。
+
+有大小限制的 diff 只展示项目路径。使用 `@root` 时，即使项目 diff 为空，
+也要用 `pvisor review edit --json` 检查环境改动。`handoff.counts` 分别统计项目、
+环境和未分类条目，未知不代表零。完整清单见 `filesystem.changes`。
+若完成状态为 `UNKNOWN`，按提示运行 status 命令核对已有回执；证据缺失时保留暂存区。
+
 ## 应用暂存的项目改动 {#apply}
 
 ```bash
@@ -513,6 +526,7 @@ pvisor apply SOURCE [OPTIONS]
 pvisor review edit --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src
+pvisor review edit --diff
 ```
 
 将本次审查输出的 `apply` 建议命令中的标识赋给 `REVIEW_ID`。自动化程序应从已审查的
@@ -602,7 +616,9 @@ JSON 结果包含 `schema_version: 1`、`operation: "apply"`、`mode`
 `blockers`、`remaining`、`execution`、`candidates` 和 `plan`。
 Source 标识固定的任务、stage、Execution 和 generation；scope 标识项目或 rootfs 及目标。
 `plan` 是不透明的确认 token，不是 CLI 选项。
-`remaining.in_scope`、`remaining.outside_scope` 未知时为 null，不伪造为零。
+`remaining.in_scope`、`remaining.outside_scope` 在预览就绪时表示写回所选路径和
+必需路径后预计剩余的改动数，执行成功后表示实际剩余的改动数。两者均为零才表示
+暂存区已空；null 表示未知。
 执行证据包含 `apply_id`、`applied`、`ledger_confirmed`、`recovery_required` 和 `error`；
 只有确认 intent 已提交后才报告 `applied` 数量。来源解析前的错误可将
 `source`、`scope`、`execution` 置为 null。参数解析器报错使用 CLI 诊断。
@@ -620,8 +636,28 @@ Source 标识固定的任务、stage、Execution 和 generation；scope 标识�
 空 dry-run 返回 `ready`，所选改动为空。预检阻塞不写目标。
 Pending apply 只会阻塞，不隐式恢复：保留 stage、已有 `apply-ledger.json` 和 recovery 证据，
 供检视和显式协调处理。当前没有新的 recovery CLI，也不承诺重试会自动修复。
-执行错误可能已写入部分目标；重试或 drop 前应检视执行证据并完成协调处理。
+执行错误可能已写入部分目标。若 `recovery_required` 为 true，即使账本确认了批次也应停止操作。
+将目标文件与批次记录逐一核对，处理完不一致后再重试或丢弃。
 Apply 成功不会自动运行测试，项目结果须单独验证。
+
+## 导出项目文件或 rootfs 归档 {#export}
+
+| 命令 | 结果 |
+| --- | --- |
+| `pvisor export edit --path src --output ../edit-files` | 在 Linux 上复制暂存的项目结果。可重复指定 `--path`，或改用 `--all` 导出所有项目改动。 |
+| `pvisor export box -o box.tar` | 将已停止的镜像容器的合并 rootfs 打包，排除挂载卷的内容。省略 `-o` 时将 tar 写到标准输出。运行中或带暂存挂载的容器不能导出 rootfs。 |
+
+导出项目时，在项目和暂存区之外选择一个新目录，父目录必须已存在。
+在 `files/` 中检查普通文件，在 `manifest.json` 中核对逻辑权限、目录和删除记录。
+删除记录仅供参考。空选择、符号链接、特殊文件、类型替换和 opaque 依赖会被拒绝。
+两种导出都不会接受文件或消耗待处理的改动。导出结果可能缺少依赖，写回前请重新审查。
+
+## 丢弃剩余改动 {#drop}
+
+仅在确定要丢弃暂存区内**所有**剩余改动（包括项目外的环境改动）时运行
+`pvisor drop edit`。有多个暂存 bind 时，按[挂载示例](#container-staged-binds)
+用 `--mount` 选择其中一个。丢弃不能撤销已接受的主机写入或外部副作用，也不会删除容器。
+处理完所有暂存区后，可另行执行 `pvisor rm edit`。
 
 <span id="session"></span>
 

@@ -26,10 +26,10 @@ pub(crate) struct VmOptions {
 pub(crate) struct SuspendVmOptions {
     #[command(flatten)]
     pub identity: VmOptions,
-    /// Pause vCPUs rather than creating an execution checkpoint (suspend only).
+    /// Pause vCPUs without offloading RAM or creating a checkpoint.
     #[arg(long, conflicts_with = "vm_offload")]
     pub vm_pause: bool,
-    /// Quiesce and offload live VM RAM (suspend only).
+    /// Pause the VM and offload RAM without creating a durable checkpoint.
     #[arg(long)]
     pub vm_offload: bool,
     /// Write offloaded RAM to this host file (requires --vm-offload).
@@ -42,7 +42,7 @@ pub(crate) struct SuspendVmOptions {
 pub(crate) struct ResumeVmOptions {
     #[command(flatten)]
     pub identity: VmOptions,
-    /// Reload/unpause the same live Execution, not snapshot restoration (resume only).
+    /// Reload offloaded RAM or unpause the same live VM without restoring a checkpoint.
     #[arg(long)]
     pub vm_load: bool,
 }
@@ -175,7 +175,7 @@ fn recorded_vm(
     selector: &Path,
     storage: &Path,
 ) -> anyhow::Result<Option<VmRequest>> {
-    let record = pvisor::resolve_run(Some(selector), storage)?;
+    let record = super::checkpoint::resolve_source(selector, storage)?;
     request_for_record(command, &record).map(Some)
 }
 

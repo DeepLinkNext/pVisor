@@ -168,6 +168,9 @@ fn root_stage_partitions_by_components_and_preserves_every_bundle_field() {
     );
     assert!(text.contains("not a safety certification"));
     assert!(!text.contains("sudo"));
+    assert!(text.contains("Historical evidence only"));
+    assert!(!text.contains("pvisor drop"));
+    assert!(!text.contains("pvisor apply"));
 }
 
 #[test]
@@ -301,6 +304,13 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
         serde_json::to_value(&fixture.record.project_apply_scope).unwrap();
     let relative = workspace.strip_prefix("/").unwrap().join("result");
     fixture.changes(&[relative.to_str().unwrap()]);
+    let history = fixture.review(&[]);
+    assert!(!history.contains("pvisor export"), "{history}");
+    assert!(!history.contains("pvisor apply"), "{history}");
+    fixture.enable_overlay();
+    let file = fixture.record.stage_dir().join("upper").join(relative);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "pending").unwrap();
 
     // This tests advisory guidance, not authorization: apply still revalidates
     // the launch contract, completion binding and source before writeback.
@@ -317,7 +327,11 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
         apply_available,
         "{text}"
     );
-    assert!(!text.contains("pvisor export"), "{text}");
+    assert_eq!(
+        text.contains("pvisor export"),
+        cfg!(target_os = "linux"),
+        "{text}"
+    );
     assert!(text.contains("pvisor inspect --files"), "{text}");
     assert!(text.contains("pvisor drop"), "{text}");
 }
@@ -337,7 +351,56 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
     assert_eq!(reviewed["handoff"]["counts"]["environment"], 0);
     let text = fixture.review(&["--diff"]);
     assert!(text.contains("+ORDINARY_PROJECT"));
-    assert!(text.contains("pvisor apply"));
+    let id = reviewed["review_context"]["review_id"].as_str().unwrap();
+    assert!(text.contains(&format!("--reviewed {id}")));
+    assert!(text.contains("discard ALL remaining changes"));
+    assert!(text.contains("Review again after each batch"));
+
+    let preview = fixture.query(
+        "apply",
+        &["--reviewed", id, "--path", "result", "--dry-run", "--diff"],
+    );
+    assert!(preview.contains("+ORDINARY_PROJECT"), "{preview}");
+    assert!(!workspace.join("result").exists());
+
+    fs::write(fixture.record.stage_dir().join("apply-ledger.json"), b"[").unwrap();
+    assert!(fixture.json()["review_context"]["review_id"].is_null());
+    let text = fixture.review(&[]);
+    assert!(text.contains("Review ID unavailable"));
+    assert!(text.contains("apply-ledger.json"));
+    for command in ["pvisor apply", "pvisor export", "pvisor drop"] {
+        assert!(!text.contains(command), "{text}");
+    }
+}
+
+#[test]
+fn empty_and_terminal_stages_do_not_offer_mutations() {
+    for (state, message) in [
+        ("staged", "No pending changes"),
+        ("applied", "Already applied"),
+        ("discarded", "already dropped"),
+    ] {
+        let mut fixture = Fixture::new(Some(Path::new("/project")), Path::new("/"));
+        fixture.enable_overlay();
+        fixture.record.overlay.as_mut().unwrap().state =
+            serde_json::from_value(json!(state)).unwrap();
+        let text = fixture.review(&[]);
+        assert!(text.contains(message), "{text}");
+        assert!(!text.contains("pvisor apply") && !text.contains("pvisor drop"));
+    }
+}
+
+#[test]
+fn environment_only_changes_are_pending_but_not_a_project_selection() {
+    let mut fixture = Fixture::new(Some(Path::new("/project")), Path::new("/"));
+    fixture.enable_overlay();
+    fs::write(fixture.record.stage_dir().join("upper/other"), "pending").unwrap();
+    let text = fixture.review(&[]);
+    assert!(text.contains("0 project changes"), "{text}");
+    assert!(text.contains("including environment changes"), "{text}");
+    assert!(text.contains("pvisor review") && text.contains("--json"));
+    assert!(text.contains("pvisor drop"));
+    assert!(!text.contains("pvisor apply") && !text.contains("pvisor export"));
 }
 
 #[test]

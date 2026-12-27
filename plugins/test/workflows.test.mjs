@@ -25,7 +25,8 @@ async function fixture(t) {
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
-if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+(config.lifecycle?"--lifecycle --session ":""));process.exit(0);}
+if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
+ (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":""));process.exit(0);}
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
 appendFileSync(log,JSON.stringify({args,env:{HOME:process.env.HOME,CARGO_HOME:process.env.CARGO_HOME}})+"\\n");
 if(args[0]==="--version"){console.log("pvisor fixture");process.exit(0);}
@@ -45,6 +46,11 @@ if(args[0]==="spawn"||args[0]==="fork"){
  process.exit(args.includes("false")?7:0);
 }
 const code=Number(readFileSync(stage+"/result","utf8"));
+const candidate=config.candidate??"new";
+const plan="plan-"+candidate;
+if(args[0]==="apply"&&args.includes("--reviewed")&&args[args.indexOf("--reviewed")+1]!==plan){
+ console.error("apply plan changed; review again");process.exit(3);
+}
 if(args[0]==="status"&&!args.includes("--review")&&config.slow_status===stage){
  await new Promise(resolve=>setTimeout(resolve,3000));
 }
@@ -93,11 +99,14 @@ if(args[0]==="status"&&args.includes("--review")){
    source:{stage},scope:{kind:"project",target:process.cwd()},
    selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
-   plan:config.plan_change?String(count):"stable-plan"}));
+   plan:config.missing_plan?undefined:config.plan_change&&count%2===0?"plan-changed":plan}));
  }else{
   if(config.detail_failure){console.error("diff failed");process.exit(1);}
-  console.log("--- chosen.txt\\n+++ chosen.txt\\n@@ -1 +1 @@\\n-old\\n+new");
+  console.log("--- chosen.txt\\n+++ chosen.txt\\n@@ -1 +1 @@\\n-old\\n+"+candidate);
  }
+}else if(args[0]==="apply"){
+ writeFileSync("published",candidate);
+ console.log("{}");
 }else console.log("{}");
 `, { mode: 0o700 });
   const backend = new Backend(project, { binary, stateDir: path.join(root, "state"), exportDir, execution: "host" });
@@ -360,12 +369,98 @@ test("preview, diff and apply pass leading hyphens as literal path values", asyn
   const preview = await f.backend.operate("preview", input);
   assert.equal(preview.approval_ready, true);
   assert.match(preview.summary, /MODIFY "-draft.txt"/);
-  await f.backend.operate("apply", input);
+  await assert.rejects(f.backend.operate("apply", input), /reviewed native plan/);
+  await f.backend.operate("apply", input, undefined, JSON.parse(preview.stdout).plan);
   const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
   assert.equal(calls.length, 4);
   for (const { args } of calls) {
     assert.deepEqual(args.slice(-2), ["--path=-draft.txt", "--path=a b"]);
   }
+});
+
+async function hostApply(kind, f, input, approve) {
+  if (kind === "dsh") {
+    const definitions = new Map();
+    registerDsh({
+      tools: { register: (tool) => definitions.set(tool.name, tool) },
+      approval: { request: async () => { await approve(); return "allowed-once"; } },
+    }, (tool) => tool, () => f.backend);
+    return definitions.get("pvisor_apply").execute(input, {
+      agent: { session: { header: { cwd: f.project } } }, signal: new AbortController().signal,
+    });
+  }
+  let command, error;
+  registerPi({ registerTool() {}, registerCommand: (_, value) => { command = value; }, on() {} },
+    { createBackend: () => f.backend });
+  await command.handler(`apply ${JSON.stringify(input)}`, {
+    cwd: f.project, hasUI: true, ui: {
+      confirm: async () => { await approve(); return true; },
+      notify: (message, level) => { if (level === "error") error = message; },
+    },
+  });
+  if (error) throw new Error(error);
+}
+
+for (const kind of ["pi", "dsh"]) {
+  for (const changed of [false, true]) {
+    test(`${kind} binds selection and plan through approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
+      const f = await fixture(t);
+      const { selector } = await f.backend.run({ argv: ["true"] });
+      const input = { selector, paths: ["chosen.txt", "-a b"], summary: "Accept selected edits." };
+      let prompts = 0;
+      const decision = hostApply(kind, f, input, async () => {
+        prompts++;
+        input.selector = "/other";
+        input.paths.splice(0, 2, "not-approved");
+        input.reviewed = "plan-replaced";
+        if (changed) await f.configure({ candidate: "replaced" });
+      });
+      const published = () => readFile(path.join(f.project, "published"), "utf8");
+      if (changed) {
+        await assert.rejects(decision, /apply plan changed/);
+        await assert.rejects(published(), { code: "ENOENT" });
+      } else {
+        await decision;
+        assert.equal(await published(), "new");
+      }
+      assert.equal(prompts, 1);
+      const calls = (await f.calls()).map(({ args }) => args).filter(([command]) => command === "apply");
+      const paths = ["--path=chosen.txt", "--path=-a b"];
+      const preview = ["apply", selector, "--json", "--dry-run", ...paths];
+      assert.deepEqual(calls, [
+        preview, ["apply", selector, "--dry-run", "--diff", "--reviewed", "plan-new", ...paths],
+        preview, ["apply", selector, "--json", "--reviewed", "plan-new", ...paths],
+      ]);
+    });
+  }
+
+  test(`${kind} refuses injected authority, missing identity and unsupported apply without prompting`, async (t) => {
+    const f = await fixture(t);
+    const { selector } = await f.backend.run({ argv: ["true"] });
+    const input = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
+    let prompts = 0;
+    const approve = () => prompts++;
+    for (const key of ["plan", "reviewed"]) {
+      await assert.rejects(hostApply(kind, f, { ...input, [key]: "plan-new" }, approve), /only: selector, paths/);
+    }
+    await f.configure({ missing_plan: true });
+    await assert.rejects(hostApply(kind, f, input, approve), /plan identity is missing/);
+    await f.configure({ legacy: true });
+    await assert.rejects(hostApply(kind, f, input, approve), /lacks --reviewed/);
+    assert.equal((await f.backend.operate("status", { selector })).exit_code, 0);
+    assert.equal(prompts, 0);
+    assert.equal((await f.calls()).filter(({ args }) => args[0] === "apply" && !args.includes("--dry-run")).length, 0);
+  });
+}
+
+test("a runtime downgraded during approval cannot receive a publishing command", async (t) => {
+  const f = await fixture(t);
+  const { selector } = await f.backend.run({ argv: ["true"] });
+  const input = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
+  await assert.rejects(hostApply("dsh", f, input, () => f.configure({ legacy: true })), /lacks --reviewed/);
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(({ args }) => args.includes("--dry-run")));
 });
 
 test("output cannot select foreign tasks, record files, or relative paths", async (t) => {

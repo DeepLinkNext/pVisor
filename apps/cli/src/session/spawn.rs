@@ -117,6 +117,7 @@ pub(super) struct LaunchOptions {
 pub(super) enum Launch {
     Fresh(LaunchOptions),
     WorkspaceFork {
+        admission: Option<pvisor::docker::ContainerAdmission>,
         lineage: RunLineage,
         parent_isolation: pvisor_core::IsolationKind,
     },
@@ -128,15 +129,17 @@ pub(super) async fn execute_config(
     launch: Launch,
 ) -> anyhow::Result<i32> {
     // A workspace branch must use its parent's policy, never today's defaults.
-    let (policy_source, lineage, options) = match launch {
-        Launch::Fresh(options) => (PolicySource::CurrentDefaults, None, options),
+    let (policy_source, lineage, options, child_admission) = match launch {
+        Launch::Fresh(options) => (PolicySource::CurrentDefaults, None, options, None),
         Launch::WorkspaceFork {
+            admission,
             lineage,
             parent_isolation,
         } => (
             PolicySource::Inherited(parent_isolation),
             Some(lineage),
             LaunchOptions::default(),
+            admission,
         ),
     };
     let whole_root = options.stage.is_some();
@@ -314,7 +317,8 @@ pub(super) async fn execute_config(
     let admission = options
         .container
         .map(|launch| pvisor::docker::ContainerAdmission::reserve(&run_id, launch.name.as_deref()))
-        .transpose()?;
+        .transpose()?
+        .or(child_admission);
     let mut prepared = SessionService::prepare_managed(&pvisor, spec, config)?;
     if foreground_logs {
         prepared = prepared.with_foreground_logs()?;

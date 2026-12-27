@@ -121,13 +121,48 @@ roots, grant the required path explicitly with `--safe --mount PATH:read`.
 Recording callers import `Journal` and `JournalStore` from `pvisor_journal::api`;
 durable stage preparation uses its `Persistence` and `DurableFiles` contracts.
 
+## Agent presets, Gateway and replay
+
+Staging and reviewing files do not require a model client, Gateway, replay
+or a running daemon. These features serve different purposes:
+
+- **Policy** controls the current execution. The safe profile replaces positive
+  network grants with the Agent preset or denies by default. Legacy
+  `spawn --safe` grants port 443 on `api.openai.com`, `chatgpt.com` and `ab.chatgpt.com`
+  for `codex`, `bash`, `sh`, `zsh` and `fish`; `claude` gets `api.anthropic.com`
+  and `gemini` gets `generativelanguage.googleapis.com`. Selection uses the
+  executable basename, not `--name`. Other commands get no preset hosts.
+  `--no-agent-defaults` skips these grants, not isolation or workspace policy.
+  `--overlaynet-allow HOST:PORT` replaces the preset list. The Host selective
+  proxy is cooperative: direct sockets can bypass it. `run @host` stays offline.
+  `--strict` on `spawn` requires enforcement evidence for requested capabilities;
+  recording traffic does not satisfy that requirement.
+- **Gateway** optionally captures model traffic in builds with `gateway`.
+  `--gateway-mode capture` with configured routes suppresses direct Agent
+  grants. A route selects an upstream, not a general workload allowlist.
+  Run and Gateway events share a journal; `--record-destination` selects a
+  local trace destination.
+- **Evidence** describes what happened. `status` and `review` summarize execution
+  and staged changes. The Run Bundle and completion receipt support completion
+  checks; a trace is not a substitute for them or approval to apply files.
+- **Replay** consumes a supported agent-native trajectory, not a Run Bundle
+  or an arbitrary Gateway trace. Managed replay launches a new outer Run via
+  `spawn --config` with its own policy and safe settings. It does not restore
+  a checkpoint or undo earlier network calls.
+
 ## Command help and live VM controls
 
-On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two groups,
-each sorted alphabetically. **Docker-compatible Commands** covers
-the container CLI, including `inspect`, `kill` and `export`. **Agent Commands**
-covers Session workflows and pVisor tools, including `feature`, `vm-check` and
-the built-in `daemon` command and installed `replay` companion.
+On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` list commands
+alphabetically within each group:
+
+| Group | Commands |
+| --- | --- |
+| Docker-compatible Commands | Container and image operations, including `run`, `inspect`, `kill` and `export`, plus `help` |
+| Core changes | `apply`, `drop`, `review` |
+| State management | `checkpoint`, `fork`, `resume`, `status`, `suspend` |
+| Optional integrations | `replay` when the trusted companion is installed; otherwise this group is omitted |
+| Infrastructure | Built-in `daemon`, `feature`, `vm-check` |
+| Legacy entry points | `spawn` |
 
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show the
@@ -452,6 +487,10 @@ Use ↑/↓ to move, Space to toggle, `a` for all eligible paths, `n` for none,
 `b` to go back, `d` for a diff, and `q` to quit. Explicit selection with
 `--interactive` preselects matching paths. Execution checks the preview's
 expected-plan token; a changed plan requires a fresh preview and confirmation.
+`--dry-run --diff` collects the text under the preview's observation locks.
+Requesting a diff from an existing picker preview rechecks that plan first.
+No lock is held while waiting for confirmation. Stop external writers to the
+stage and target before review; these locks coordinate pVisor operations only.
 
 The runtime supplies candidate exclusions in one inventory response; the picker
 does not probe each path with a separate plan or interpret blocker text.
@@ -1251,10 +1290,14 @@ pvisor drop edits --mount /notes
 pvisor rm edits
 ```
 
-Without `--mount`, paths and `last` retain Session semantics. Bare IDs fall back to
-container selection only after runtime discovery confirms that no Session matches.
+Without `--mount`, use `./edit` for a local path and the full ID for a container.
+A bare selector matching both fails, as does an exact native task ID matching
+a different container by name, full ID or prefix. Use the task's stage path
+or an unambiguous container selector. `last` is reserved for workspace lookup;
+if a legacy container has that name, pass the stage path or container ID.
 Corrupt records/indexes, duplicate Session IDs and discovery errors refuse fallback;
-explicit `--mount` selects the container namespace without that Session lookup.
+explicit `--mount` bypasses path and Session lookup and selects an image
+container's staged bind by its exact guest target.
 
 Apply paths/globs are relative to the selected host source: `--path src` means
 `HOST/src`, not `/workspace/src`. Authority is bound to that source and launch
@@ -1473,7 +1516,9 @@ network restrictions. Sharing field assembly
 does not grant additional restore or checkpoint capabilities.
 
 For configurable runs, `session/config.rs` resolves the command, executor and
-Gateway routes before `session/safe/` applies defaults directly to `RunConfig`.
+Gateway routes before selecting grants from the internal `session/agent.rs`
+adapter. `session/safe/` applies the supplied rules and isolation defaults
+directly to `RunConfig` without matching client names.
 Explicit environment, filesystem and network options take precedence over the
 preset. File rules append unless `--clear-access` clears earlier rules.
 Validation reads `run.profile` directly. Workspace forks preserve the parent's

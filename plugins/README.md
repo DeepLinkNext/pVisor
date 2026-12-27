@@ -455,8 +455,12 @@ and bounded text diff stay in the preview result.
 Conflicts appear as readable blockers, not a JSON dump; blocked/invalid previews
 never ask for approval. Native JSON stays in `stdout`, with `summary`, `diff`,
 `preview_state` and `approval_ready` available separately.
-`0.3.2` requires separate JSON/text dry runs. The adapter rechecks the native plan
-after collecting text and refuses changed plans or failed detail collection.
+In this checkout, apply previews and Pi/DSH acceptance require a runtime with
+`apply --reviewed`. Other tools do not require this flag. The adapter binds
+the text dry run to the JSON plan, then rechecks the plan before prompting.
+After confirmation it submits that same plan, stage and path selection once.
+If the stage changes while you decide, review it again and start a new request.
+The plugin never refreshes the plan under an existing approval.
 The summary does not certify tests or provide a transaction across files.
 DSH apply requires `summary` (1–512 bytes) explaining what changes and why based
 on review, in the user's language. Pi operator commands may omit it. The text is

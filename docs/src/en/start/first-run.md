@@ -152,20 +152,37 @@ pvisor inspect --files edit-demo -- cat hello.txt
 
 Expect `Hello from pVisor`. In the original directory, `cat hello.txt` should still report a missing file.
 
-Preview the selection before writing to the original directory:
+Stop other writers. In Bash, run the next line and paste **only the ID**
+following `--reviewed` in the `apply` suggestion from the diff you just checked.
+If there is no ID, stop and [check the stage](../reference/cli.md#apply-results).
 
 ```bash
-pvisor apply edit-demo --path hello.txt --dry-run --diff
+read -r -p 'Review ID: ' REVIEW_ID
+```
+
+Preview the selection with that same ID:
+
+```bash
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
 ```
 
 The preview should contain only `hello.txt` and leave both files staged.
+If the ID is rejected, review again and check the new diff. Do not remove
+`--reviewed` or fetch a new ID without inspecting the changes.
 
 ### 4. Apply one file {#apply-changes}
 
-Keep the greeting and leave the temporary notes out. Accept only `hello.txt`:
+Only after a successful preview, check the target directory and accept the greeting:
 
 ```bash
-pvisor apply edit-demo --path hello.txt
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt
+```
+
+If apply fails, preserve the stage. For conflicts or a recovery warning, follow
+[failure handling](../reference/cli.md#apply-results) before retrying or dropping.
+After success, verify the original directory:
+
+```bash
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
@@ -177,15 +194,22 @@ Hello from pVisor
 scratch.txt: absent
 ```
 
-`hello.txt` is now in the original directory; `scratch.txt` remains an unaccepted candidate. Stop other processes that might write the same files before applying. If an original file conflicts, `apply` refuses to overwrite it. Keep the stage and follow [conflict handling](../guides/review-apply.md) before deciding what to do.
+`hello.txt` is now in the original directory; `scratch.txt` remains staged.
+This batch invalidates the first review ID.
 
 ### 5. Discard the remaining change {#discard-changes}
 
-Once you are sure you do not need the temporary notes, discard the remaining candidate:
+Review the remaining changes:
 
 ```bash
-pvisor drop edit-demo
-pvisor rm edit-demo
+pvisor review edit-demo --diff
+```
+
+`drop` discards **all** remaining changes in this stage. Continue only if
+`scratch.txt` is the only change left and you do not want it:
+
+```bash
+pvisor drop edit-demo && pvisor rm edit-demo
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```

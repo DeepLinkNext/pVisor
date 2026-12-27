@@ -50,10 +50,11 @@ fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["--help"]);
     let (_, commands) = text.split_once("Docker-compatible Commands:\n").unwrap();
-    let (docker, agent) = commands.split_once("Agent Commands:\n").unwrap();
+    let (docker, rest) = commands.split_once("Core changes:\n").unwrap();
     assert!(docker.contains("\n  export "));
-    assert!(!agent.contains("\n  export "));
-    assert!(agent.contains("\n  review ") && agent.starts_with("  apply "));
+    assert!(!rest.contains("\n  export "));
+    let (changes, _) = rest.split_once("\n\n").unwrap();
+    assert!(changes.contains("\n  review ") && changes.starts_with("  apply "));
     let direct = help(root.path(), &["export", "--help"]);
     assert_eq!(direct, help(root.path(), &["help", "export"]));
     for text in [
@@ -272,6 +273,8 @@ mod linux {
                 "not a complete patch",
                 "Nothing was automatically applied",
                 "environment changes were not accepted",
+                "Exported paths remain staged",
+                "rootfs archive",
             ] {
                 assert!(text.contains(expected), "{text}");
             }

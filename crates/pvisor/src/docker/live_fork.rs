@@ -784,9 +784,11 @@ impl Store {
         placements: &[File],
         pool: Option<&Path>,
     ) -> anyhow::Result<Vec<Instance>> {
+        for name in names {
+            check_new_container_name(name)?;
+        }
         ensure!(
             !names.is_empty()
-                && names.iter().all(|n| valid_name(n))
                 && names
                     .iter()
                     .collect::<std::collections::BTreeSet<_>>()

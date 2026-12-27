@@ -1,5 +1,5 @@
 //! Load, merge and validate Session configuration before execution.
-use super::{args::*, safe};
+use super::{agent, args::*, safe};
 use anyhow::{Context, bail};
 pub(super) use pvisor::session_service::validate_prepared_workspace_request;
 use pvisor::{
@@ -312,10 +312,12 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
         config.run.profile = pvisor_core::RunProfile::Safe;
     }
     if config.run.profile == pvisor_core::RunProfile::Safe {
-        safe::apply_defaults(
-            config,
-            !args.no_agent_defaults && !args.overlaynet.overlaynet_deny_all,
-        );
+        let grants = if args.no_agent_defaults || args.overlaynet.overlaynet_deny_all {
+            Vec::new()
+        } else {
+            agent::network_grants(config)
+        };
+        safe::apply_defaults(config, grants);
     }
     if args.run.clear_pass_env {
         config.run.pass_env.clear();
@@ -1625,7 +1627,9 @@ mod tests {
                     .overlaynet
                     .rules
                     .iter()
-                    .all(|rule| rule.ports == [443])
+                    .all(|rule| rule.ports == [443]
+                        && rule.transports.is_empty()
+                        && !rule.allow_private_ips)
             );
             assert_eq!(config.filesystem, FilesystemMode::Sandbox);
             apply_run_options(
@@ -1647,6 +1651,29 @@ mod tests {
                     .any(|rule| rule.host == "api.example.com" && rule.ports == [443])
             );
         }
+    }
+
+    #[test]
+    fn safe_routed_capture_suppresses_direct_client_grants() {
+        let mut config = RunConfig::default();
+        apply_run_options(
+            &mut config,
+            preset_args(&[
+                "--safe",
+                "--gateway-mode",
+                "capture",
+                "--gateway-route",
+                r#"name="*", upstream="https://model.example/v1""#,
+                "--",
+                "/opt/bin/claude",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(config.gateway.mode, GatewayMode::Capture);
+        assert_eq!(config.gateway.routes.len(), 1);
+        assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+        assert!(config.overlaynet.allow.is_empty());
+        assert!(config.overlaynet.rules.is_empty());
     }
 
     #[test]

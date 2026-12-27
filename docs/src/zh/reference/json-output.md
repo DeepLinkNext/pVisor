@@ -16,6 +16,35 @@
 
 `--review --json` 与 `--diff` 互斥。机器处理时不要解析人读审查文本。
 
+## 容器变更 {#container-changes}
+
+分别检查进程结果和暂存文件。以已有容器 `edit` 为例：
+
+```bash
+pvisor inspect edit | jq '.[0] | {status: .State.Status, exit: .State.ExitCode, changes: .Pvisor.Changes}'
+pvisor ps -a --format '{{.Names}} {{.Status}} {{.Changes}}'
+```
+
+实验性对象 `Pvisor.Changes` 包含 `State` 和 `StageCount`。
+`StageCount` 统计配置的暂存区数量：`@host` 或 `@root` 各有一个，镜像容器的每个
+`:stage` 绑定挂载各有一个。`ps --format` 的 `Changes` 字段提供状态字符串，默认列不变。
+命令失败也可能留下编辑，成功退出也不会自动接受变更。
+
+| `State` | 含义 |
+| --- | --- |
+| `not_staged` | 没有暂存绑定挂载。直接写入和镜像 rootfs 变更不在摘要范围内。 |
+| `staged` | 暂存区已保留，可能为空。用 `review` 列出变更。 |
+| `partial` | 最近一次已提交的 apply 记录了剩余变更。 |
+| `applied` | 暂存区记录显示已完成应用。 |
+| `dropped` | 已丢弃剩余暂存内容，先前应用的写入仍然保留。 |
+| `mixed` | 各暂存绑定挂载的已知状态不同。用 `review --mount` 指定完整的客户机目标路径。 |
+| `unknown` | 暂存区状态无法确认，例如尚未启动、正在运行或缺少证据。 |
+| `recovery_required` | 存在未完成的 apply 意图。保留暂存区，核对并处理后再重试。 |
+
+摘要仅读取元数据，不扫描文件树，也不尝试恢复。汇总多个挂载时，`recovery_required`
+优先于 `unknown`，其次是 `mixed`。单独操作时参见[暂存绑定挂载选择](cli.md#container-staged-binds)。
+完整的 inspect 输出可能包含环境变量值和命令参数，避免将其写入日志。
+
 ## 常用查询
 
 ```bash

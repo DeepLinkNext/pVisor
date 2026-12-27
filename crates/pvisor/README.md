@@ -381,6 +381,11 @@ sources either. This admission check runs after resolution to form a structured
 blocked response, but before mutation locks or target writes. The shared resolver
 retains its wider compatibility for other commands.
 
+`SessionService::observe_apply_preview` collects selected-file evidence under
+the same observation locks as the plan. Its callback is read-only and cannot
+span user confirmation. External writers are not excluded by these locks.
+Always pass the preview plan back as `expected_plan` for confirmed writes.
+
 The schema-1 `ApplyCommandResponse` is serializable JSON:
 
 - `operation = "apply"`, `mode = "preview" | "execute"`, and

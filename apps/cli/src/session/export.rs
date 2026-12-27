@@ -8,10 +8,10 @@ pub(crate) const EXPORT_LONG_ABOUT: &str = "Export a stopped container's merged 
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").args(["paths", "all"])))]
 pub(crate) struct ExportArgs {
-    /// Container name/ID for rootfs export; task ID or stage path for project results (default: last).
+    /// Container name/ID for rootfs tar; with --path or --all, a staged source (default: last).
     #[arg(value_name = "SOURCE", required_unless_present = "selection")]
     selector: Option<PathBuf>,
-    /// New destination directory (absolute or relative); never replaced.
+    /// New tar file, or a new project export directory with --path or --all.
     #[arg(long, short = 'o', value_name = "PATH")]
     output: Option<PathBuf>,
     /// Task lookup storage, independent of the export destination.
@@ -87,7 +87,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
                 "Warning: partial results may remain from a failed, cancelled or nonzero-exit task. Export success does not mean task success."
             );
         }
-        println!("export: {}", response.destination.display());
+        println!("project export: {}", response.destination.display());
         println!("project: {}", response.project_root.display());
         println!(
             "inventory: {} entries, {} deletions (manifest only)",
@@ -95,10 +95,10 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             response.deletions.len()
         );
         println!(
-            "Next: inspect manifest.json, files/ and the deletions before manually accepting results."
+            "Nothing was automatically applied. Exported paths remain staged; environment changes were not accepted. This is not a complete patch or a rootfs archive."
         );
         println!(
-            "Nothing was automatically applied; the stage is retained. Unexported files and experimental environment changes were not accepted. This is not a complete patch or dependency closure."
+            "Next: inspect manifest.json, files/ and the deletions. Review the stage again before accepting any paths with apply."
         );
     }
     Ok(())

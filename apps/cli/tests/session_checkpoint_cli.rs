@@ -128,6 +128,37 @@ fn registered_container_uses_only_confirmed_execution_state() {
     let status = parsed(cli(&["status", "coding", "--lifecycle", "--json"]));
     assert_eq!(status["run"]["run_id"], id);
     assert_eq!(status["state"], "unknown");
+    let list = parsed(cli(&["checkpoint", "list", "coding", "--json"]));
+    assert_eq!(list["session_id"], id);
+    assert!(list["checkpoints"].as_array().unwrap().is_empty());
+    for args in [
+        &["suspend", "coding"][..],
+        &["resume", "coding"],
+        &["checkpoint", "create", "coding", "--kind", "execution"],
+        &["fork", "coding", "--state", "execution"],
+    ] {
+        let output = cli(args);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("CAPABILITY_UNSUPPORTED") && error.contains(&id),
+            "{error}"
+        );
+    }
+    for args in [
+        ["suspend", "coding", "--vm-pause"],
+        ["suspend", "coding", "--vm-offload"],
+        ["resume", "coding", "--vm-load"],
+    ] {
+        let output = cli(&args);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("no valid recorded owner"),
+            "{output:?}"
+        );
+    }
+    assert!(!cli(&["checkpoint", "create", "coding"]).status.success());
+    assert!(!record.stage_dir().join("checkpoints").exists());
     assert!(cli(&["ps", "-q"]).stdout.is_empty());
     let listed = cli(&[
         "container",
@@ -368,6 +399,75 @@ fn session_commands_are_builtins_and_mutations_need_explicit_selection() {
             .code(),
         Some(2)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_checkpoint_and_fork_keep_the_registered_parent_identity() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let record = managed_fixture(&root);
+    let home = root.join("runs");
+    let dir = home.join(".pvisor/containers");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    pvisor::write_private_json(
+        &dir.join(format!("{}.json", record.run_id)),
+        &serde_json::json!({"name":"coding","id":record.run_id,"root":record.stage_dir()}),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root.join("target"))
+            .env("HOME", &root)
+            .env("PVISOR_RUN_HOME", &home)
+            .env("PVISOR_DOCKER_HOME", root.join("docker"))
+            .env("PVISOR_IMAGE_STORE", root.join("images"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let saved = parsed(cli(&["checkpoint", "create", "coding", "--json"]));
+    assert_eq!(saved["session_id"], record.run_id);
+    assert_eq!(saved["kind"], "workspace");
+    let id = saved["checkpoint_id"].as_str().unwrap();
+    let conflict = cli(&["fork", "coding", "--name", "coding", "--stage", "../child"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("container name already in use"));
+    assert!(!root.join("child").exists());
+    let branch = cli(&[
+        "fork",
+        "coding",
+        "--name",
+        "branch",
+        "--checkpoint",
+        id,
+        "--stage",
+        "../child",
+        "--",
+        "/bin/true",
+    ]);
+    assert!(branch.status.success(), "{branch:?}");
+    let child = pvisor::RunRecord::read(&root.join("child")).unwrap();
+    assert_ne!(child.run_id, record.run_id);
+    assert_eq!(child.lineage.unwrap().parent_run_id, record.run_id);
+    let listed = cli(&["ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}}"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let rows = String::from_utf8(listed.stdout).unwrap();
+    for (name, id) in [("coding", &record.run_id), ("branch", &child.run_id)] {
+        assert!(
+            rows.lines().any(|line| line == format!("{id} {name}")),
+            "{rows}"
+        );
+        assert_eq!(parsed(cli(&["inspect", name]))[0]["Id"], *id);
+        assert_eq!(
+            parsed(cli(&["review", name, "--json"]))["run"]["run_id"],
+            *id
+        );
+    }
+    let shown = parsed(cli(&["checkpoint", "show", "coding", id, "--json"]));
+    assert_eq!(shown["branch_references"], 1);
 }
 
 #[test]

@@ -3,7 +3,8 @@ use super::DEFAULT_STORAGE;
 use anyhow::Context;
 use clap::Args;
 use pvisor::session_service::{
-    ApplyCommandRequest, ApplyCommandResponse, SessionSelection, SessionService,
+    ApplyCommandRemaining, ApplyCommandRequest, ApplyCommandResponse, SessionSelection,
+    SessionService,
 };
 use pvisor::{ApplySelection, RunRecord};
 use pvisor_core::overlay::{ChangeEntry, ChangeEntryType};
@@ -121,13 +122,14 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         if picker {
             interactive(&mut args)
         } else {
-            request(&args, args.dry_run, None).and_then(|response| {
+            let response = if args.diff {
+                preview_diff(&args, None)?
+            } else {
+                let response = request(&args, args.dry_run, None)?;
                 render(&response, args.json)?;
-                if args.diff && exit_code(&response) == 0 {
-                    print_diff(&response)?;
-                }
-                Ok(exit_code(&response))
-            })
+                response
+            };
+            Ok(exit_code(&response))
         }
     })();
     match result {
@@ -162,23 +164,48 @@ fn request(
 ) -> anyhow::Result<ApplyCommandResponse> {
     SessionService::apply_command(
         &Default::default(),
-        ApplyCommandRequest {
-            session: SessionSelection {
-                selector: Some(args.selector.clone()),
-                storage: args.store.clone(),
-            },
-
-            rootfs: args.rootfs,
-            selection: ApplySelection {
-                paths: args.paths.clone(),
-                includes: args.include.clone(),
-                excludes: args.exclude.clone(),
-            },
-            all: args.all,
-            dry_run,
-            expected_plan: args.reviewed.clone().or(expected_plan),
-        },
+        apply_request(args, dry_run, expected_plan),
     )
+}
+
+fn apply_request(
+    args: &ApplyArgs,
+    dry_run: bool,
+    expected_plan: Option<String>,
+) -> ApplyCommandRequest {
+    ApplyCommandRequest {
+        session: SessionSelection {
+            selector: Some(args.selector.clone()),
+            storage: args.store.clone(),
+        },
+
+        rootfs: args.rootfs,
+        selection: ApplySelection {
+            paths: args.paths.clone(),
+            includes: args.include.clone(),
+            excludes: args.exclude.clone(),
+        },
+        all: args.all,
+        dry_run,
+        expected_plan: args.reviewed.clone().or(expected_plan),
+    }
+}
+
+fn preview_diff(
+    args: &ApplyArgs,
+    expected_plan: Option<String>,
+) -> anyhow::Result<ApplyCommandResponse> {
+    let mut text = String::new();
+    let response = SessionService::observe_apply_preview(
+        &Default::default(),
+        apply_request(args, true, expected_plan),
+        |record, preview| collect_diff(record, preview, &mut text),
+    )?;
+    render(&response, false)?;
+    if exit_code(&response) == 0 {
+        print!("{text}");
+    }
+    Ok(response)
 }
 
 fn exit_code(response: &ApplyCommandResponse) -> i32 {
@@ -212,10 +239,6 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
             println!("  {:?} {:?}", change.kind, change.path);
         }
     }
-    println!(
-        "remaining: in_scope={:?}, outside_scope={:?}",
-        response.remaining.in_scope, response.remaining.outside_scope
-    );
     for blocker in &response.blockers {
         eprintln!("blocker: {blocker}");
     }
@@ -224,37 +247,73 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
             println!("Apply ID: {apply_id}");
         }
         println!(
-            "execution: applied={:?}, ledger_confirmed={}, recovery_required={}",
-            execution.applied, execution.ledger_confirmed, execution.recovery_required
+            "execution: applied={}, ledger_confirmed={}, recovery_required={}",
+            count(execution.applied),
+            execution.ledger_confirmed,
+            execution.recovery_required
         );
         if let Some(error) = &execution.error {
             eprintln!("{error}");
         }
     }
-    if response.execution.is_some()
-        && (response.status == "error"
-            || response
-                .execution
-                .as_ref()
-                .is_some_and(|execution| execution.error.is_some() || execution.recovery_required))
-    {
-        println!(
-            "Some target changes may have been written. Stage and recovery evidence are retained; inspect and reconcile before retrying."
-        );
-    } else if response.status == "blocked" && response.execution.is_none() {
-        println!("No target changes were made (blocked during preflight).");
-    } else if response.status == "no_changes"
-        || (matches!(response.status.as_str(), "ready" | "preview")
-            && response.selected.is_empty()
-            && response.required.is_empty())
-    {
-        println!("No matching staged changes");
-    } else if response.status == "applied" {
-        println!(
-            "Apply succeeded. Tests were not run automatically. Apply is not a transaction across files; validate the result separately."
+    println!("{}", outcome(response));
+    Ok(())
+}
+
+fn count(value: Option<usize>) -> String {
+    value.map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+fn outcome(response: &ApplyCommandResponse) -> String {
+    let stage = crate::terminal::shell::quote_path(&response.source.stage);
+    let execution = response.execution.as_ref();
+    if execution.is_some_and(|e| e.recovery_required) {
+        return "Recovery required: some target changes may have been written. Preserve the stage, apply-ledger.json and recovery evidence. Compare the target with the ledger and reconcile before retrying or dropping.".into();
+    }
+    if response.status == "error" || execution.is_some_and(|e| e.error.is_some()) {
+        return "Apply failed. Some target changes may have been written. Preserve the stage and check the target and ledger before retrying or dropping.".into();
+    }
+    if response.status == "blocked" {
+        return format!(
+            "No target changes were made (blocked during preflight).\nResolve the blocker first. For a pending or unreadable ledger, preserve the stage and reconcile before retrying or dropping.\nReview again: pvisor review {stage} --diff"
         );
     }
-    Ok(())
+    let ApplyCommandRemaining {
+        in_scope,
+        outside_scope,
+    } = response.remaining;
+    let scope = &response.scope.kind;
+    let counts = format!(
+        "{} in {scope} scope, {} outside {scope} scope",
+        count(in_scope),
+        count(outside_scope)
+    );
+    if response.mode == "preview" {
+        let summary = if response.selected.is_empty() && response.required.is_empty() {
+            "No matching staged changes.\nRemaining staged"
+        } else {
+            "Would remain staged"
+        };
+        return format!("Preview only; nothing was applied.\n{summary}: {counts}.");
+    }
+    let result = match response.status.as_str() {
+        "no_changes" => "No matching staged changes",
+        "applied" => {
+            "Apply succeeded. Tests were not run automatically. Apply is not a transaction across files; validate the result separately."
+        }
+        _ => return "Apply outcome unknown. Check the stage and target before retrying.".into(),
+    };
+    if (in_scope, outside_scope) == (Some(0), Some(0)) {
+        return format!("{result}\nNo pending changes in this stage.");
+    }
+    let view = if scope == "project" && outside_scope == Some(0) {
+        "--diff"
+    } else {
+        "--json"
+    };
+    format!(
+        "{result}\nRemaining staged: {counts}.\nReview before another selection: pvisor review {stage} {view}\nUse a fresh review ID for the next project apply. Drop discards all remaining changes in this stage, including changes outside project scope."
+    )
 }
 
 struct Terminal(libc::termios);
@@ -343,6 +402,13 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
             render(&inventory, false)?;
             return Ok(3);
         };
+        if inventory.candidates.is_empty() {
+            render(&inventory, false)?;
+            return Ok(exit_code(&inventory));
+        }
+        if let Some(target) = &inventory.scope.target {
+            println!("{} target: {}", inventory.scope.kind, target.display());
+        }
         for blocker in &inventory.blockers {
             println!("inventory blocker: {blocker}");
         }
@@ -410,11 +476,13 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
                         println!("Select at least one path.");
                         continue;
                     }
-                    let mut preview = request(args, true, None)?;
-                    render(&preview, false)?;
-                    if input == b'd' {
-                        print_diff(&preview)?;
-                    }
+                    let mut preview = if input == b'd' {
+                        preview_diff(args, None)?
+                    } else {
+                        let preview = request(args, true, None)?;
+                        render(&preview, false)?;
+                        preview
+                    };
                     loop {
                         println!(
                             "[a] apply  [b] back  [d] diff  [q] quit{}",
@@ -427,7 +495,9 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
                         match key()? {
                             b'q' | 3 | 4 => return Ok(130),
                             b'b' => continue 'refresh,
-                            b'd' => print_diff(&preview)?,
+                            b'd' if exit_code(&preview) == 0 && preview.plan.is_some() => {
+                                preview = preview_diff(args, preview.plan.clone())?;
+                            }
                             b'a' if exit_code(&preview) == 0 && preview.plan.is_some() => {
                                 let execution = request(args, false, preview.plan.clone())?;
                                 render(&execution, false)?;
@@ -461,8 +531,12 @@ fn key_selection(args: &mut ApplyArgs, candidates: &[ChangeEntry], selected: &[b
     !args.paths.is_empty()
 }
 
-fn print_diff(response: &ApplyCommandResponse) -> anyhow::Result<()> {
-    let record = RunRecord::read(&response.source.stage)?;
+fn collect_diff(
+    record: &RunRecord,
+    response: &ApplyCommandResponse,
+    text: &mut String,
+) -> anyhow::Result<()> {
+    use std::fmt::Write;
     let overlay = record
         .overlay
         .as_ref()
@@ -479,8 +553,12 @@ fn print_diff(response: &ApplyCommandResponse) -> anyhow::Result<()> {
     };
     let mut remaining = 256 * 1024;
     for change in &response.selected {
+        if text.len() >= 512 * 1024 {
+            text.push_str("diff and notices truncated at the display limit\n");
+            break;
+        }
         if remaining == 0 {
-            println!("diff truncated at 262144 bytes");
+            text.push_str("diff truncated at 262144 bytes\n");
             break;
         }
         let relative = change.relative_path();
@@ -505,26 +583,31 @@ fn print_diff(response: &ApplyCommandResponse) -> anyhow::Result<()> {
             Ok(vec![])
         };
         let (Ok(old), Ok(new)) = (old, new) else {
-            println!(
+            writeln!(
+                text,
                 "{:?}: content diff skipped (unsafe, unreadable, special or large file)",
                 change.path
-            );
+            )?;
             continue;
         };
         if !crate::terminal::diff::is_text(&old) || !crate::terminal::diff::is_text(&new) {
-            println!("{:?}: binary (text diff unavailable)", change.path);
+            writeln!(text, "{:?}: binary (text diff unavailable)", change.path)?;
             continue;
         }
         if old.is_empty() && new.is_empty() {
-            println!(
+            writeln!(
+                text,
                 "{:?}: metadata/symlink/directory change (no text diff)",
                 change.path
-            );
+            )?;
             continue;
         }
         let output = crate::terminal::diff::unified(&old, &new, &change.path)?;
-        if crate::terminal::diff::print_bounded_diff(&output, &mut remaining) {
-            println!("diff truncated at 262144 bytes");
+        let prefix = crate::terminal::diff::bounded_text_prefix(&output, remaining);
+        text.push_str(prefix);
+        remaining -= prefix.len();
+        if prefix.len() < output.len() {
+            text.push_str("diff truncated at 262144 bytes\n");
             break;
         }
     }
@@ -534,6 +617,99 @@ fn print_diff(response: &ApplyCommandResponse) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pvisor::session_service::{ApplyCommandExecution, ApplyCommandScope, ApplyCommandSource};
+
+    fn partial_apply() -> ApplyCommandResponse {
+        ApplyCommandResponse {
+            schema_version: 1,
+            operation: "apply".into(),
+            mode: "execute".into(),
+            status: "applied".into(),
+            source: ApplyCommandSource {
+                session_id: "edit".into(),
+                stage: "/stage with spaces".into(),
+                execution_id: None,
+                generation: Some(1),
+            },
+            scope: ApplyCommandScope {
+                kind: "project".into(),
+                target: Some("/project".into()),
+            },
+            selected: vec![
+                serde_json::from_str(
+                    r#"{"path":"kept","kind":"added","new_type":"file","mode":420}"#,
+                )
+                .unwrap(),
+            ],
+            required: vec![],
+            blockers: vec![],
+            remaining: ApplyCommandRemaining {
+                in_scope: Some(0),
+                outside_scope: Some(1),
+            },
+            execution: Some(ApplyCommandExecution {
+                apply_id: Some("batch".into()),
+                applied: Some(1),
+                recovery_required: false,
+                ledger_confirmed: true,
+                error: None,
+            }),
+            candidates: vec![],
+            plan: None,
+            picker: None,
+        }
+    }
+
+    #[test]
+    fn preview_projects_remaining_changes_without_claiming_acceptance() {
+        let mut response = partial_apply();
+        response.mode = "preview".into();
+        response.status = "ready".into();
+        response.execution = None;
+        let text = outcome(&response);
+        assert!(text.contains("Preview only; nothing was applied"));
+        assert!(text.contains("Would remain staged: 0 in project scope, 1 outside project scope"));
+        assert!(!text.contains("Apply succeeded"));
+    }
+
+    #[test]
+    fn partial_apply_requires_fresh_review_until_both_counts_are_known_empty() {
+        let mut response = partial_apply();
+        let text = outcome(&response);
+        assert!(text.contains("pvisor review '/stage with spaces' --json"));
+        assert!(text.contains("fresh review ID"));
+        response.remaining.outside_scope = None;
+        assert!(outcome(&response).contains("unknown outside project scope"));
+        response.remaining.outside_scope = Some(0);
+        assert!(outcome(&response).contains("No pending changes"));
+        response.remaining.in_scope = Some(1);
+        assert!(outcome(&response).contains("pvisor review '/stage with spaces' --diff"));
+    }
+
+    #[test]
+    fn no_match_and_blocked_preflight_never_claim_acceptance() {
+        let mut response = partial_apply();
+        response.execution = None;
+        response.selected.clear();
+        response.status = "no_changes".into();
+        let text = outcome(&response);
+        assert!(text.contains("No matching staged changes"));
+        assert!(text.contains("1 outside project scope"));
+        response.status = "blocked".into();
+        let text = outcome(&response);
+        assert!(text.contains("blocked during preflight"));
+        assert!(!text.contains("No matching") && !text.contains("Apply succeeded"));
+    }
+
+    #[test]
+    fn recovery_takes_priority_even_with_a_confirmed_commit() {
+        let mut response = partial_apply();
+        response.execution.as_mut().unwrap().recovery_required = true;
+        let text = outcome(&response);
+        assert!(text.contains("Recovery required") && text.contains("apply-ledger.json"));
+        assert!(!text.contains("Apply succeeded") && !text.contains("pvisor review"));
+    }
+
     #[derive(Debug, clap::Parser)]
     struct ApplyParser {
         #[command(flatten)]

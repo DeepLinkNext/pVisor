@@ -150,10 +150,9 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
         String::from_utf8_lossy(&list.stderr)
     );
     let help = String::from_utf8_lossy(&list.stdout);
-    assert!(
-        command_names(&help, "Agent Commands").contains(&"replay"),
-        "{help}"
-    );
+    assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
+    assert!(help.find("State management:").unwrap() < help.find("Optional integrations:").unwrap());
+    assert!(help.find("Optional integrations:").unwrap() < help.find("Infrastructure:").unwrap());
     assert!(!help.contains("\n  extensions "), "{help}");
     assert!(!marker.exists(), "discovery executed the extension");
     let invalid = Command::new(&kernel)
@@ -191,9 +190,10 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
     fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
     let help = Command::new(&kernel).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(
-        command_names(&String::from_utf8_lossy(&help.stdout), "Agent Commands").contains(&"daemon")
-    );
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(command_names(&text, "Infrastructure").contains(&"daemon"));
+    assert!(!text.contains("Optional integrations:"));
+    assert!(!text.contains("\n  replay "));
     assert!(!marker.exists());
     let state = temporary.path().join("space argument");
     for args in [
@@ -621,19 +621,32 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     assert!(output.stderr.is_empty());
     assert!(!help.contains("--vm-"), "{help}");
     let docker = command_names(&help, "Docker-compatible Commands");
-    let agent = command_names(&help, "Agent Commands");
     assert_eq!(
         docker.join(" "),
         "build builder compose container cp exec export help image images inspect kill logs network ps pull push restart rm rmi run start stop volume wait"
     );
-    let core: Vec<_> = agent.into_iter().filter(|name| *name != "replay").collect();
     assert_eq!(
-        core.join(" "),
-        "apply checkpoint daemon drop feature fork resume review spawn status suspend vm-check"
+        command_names(&help, "Core changes"),
+        ["apply", "drop", "review"]
     );
+    assert_eq!(
+        command_names(&help, "State management"),
+        ["checkpoint", "fork", "resume", "status", "suspend"]
+    );
+    if help.contains("Optional integrations:") {
+        assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
+    }
+    assert_eq!(
+        command_names(&help, "Infrastructure"),
+        ["daemon", "feature", "vm-check"]
+    );
+    assert_eq!(command_names(&help, "Legacy entry points"), ["spawn"]);
     let positions = [
         "Docker-compatible Commands:",
-        "Agent Commands:",
+        "Core changes:",
+        "State management:",
+        "Infrastructure:",
+        "Legacy entry points:",
         "Options:",
         "Examples:",
     ]

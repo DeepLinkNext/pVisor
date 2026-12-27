@@ -16,6 +16,37 @@ Use JSON to connect tasks to scripts: check the outcome, inspect the actual boun
 
 `--review --json` and `--diff` are mutually exclusive. Do not parse human review text.
 
+## Container changes {#container-changes}
+
+Check the process result and staged files separately. For an existing container named `edit`:
+
+```bash
+pvisor inspect edit | jq '.[0] | {status: .State.Status, exit: .State.ExitCode, changes: .Pvisor.Changes}'
+pvisor ps -a --format '{{.Names}} {{.Status}} {{.Changes}}'
+```
+
+The experimental `Pvisor.Changes` object contains `State` and `StageCount`.
+`StageCount` counts configured stages: one for `@host` or `@root`, and one per
+`:stage` bind for image containers. `ps --format` exposes the state string as
+`Changes`; the default columns stay the same. A failed command can leave edits,
+and a successful exit does not accept them.
+
+| `State` | Meaning |
+| --- | --- |
+| `not_staged` | No staged binds. Direct writes and image rootfs changes are outside this summary. |
+| `staged` | The stage is retained. It may be empty; use `review` to list changes. |
+| `partial` | The latest committed apply recorded remaining changes. |
+| `applied` | The stage records a completed apply. |
+| `dropped` | The remaining stage was discarded. Previously applied writes persist. |
+| `mixed` | Staged binds have different known states. Use `review --mount` with an exact guest target. |
+| `unknown` | A stage cannot be confirmed, for example before launch, during execution or with missing evidence. |
+| `recovery_required` | An unresolved apply intent exists. Preserve the stage and reconcile it before retrying. |
+
+The summary reads metadata without scanning file trees or attempting recovery.
+Across binds, `recovery_required` takes priority over `unknown`, then `mixed`.
+Use [staged bind selection](cli.md#container-staged-binds) for individual operations.
+Full inspect output can contain environment values and command arguments; avoid logging it.
+
 ## Useful queries
 
 ```bash

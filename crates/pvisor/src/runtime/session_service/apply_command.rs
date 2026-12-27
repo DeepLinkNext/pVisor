@@ -225,6 +225,28 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
     ) -> anyhow::Result<ApplyCommandResponse> {
+        Self::apply_with_observer(context, request, |_, _| Ok(()))
+    }
+
+    /// Collect additional preview evidence while the selected stage is locked.
+    /// Rejects execution requests. Calls `observe` once for a ready, nonempty
+    /// selection, never for a blocked plan. The callback must not mutate the
+    /// stage, acquire leases or wait for input. Its failure blocks the preview.
+    /// Locks are released before returning; execution must revalidate the plan.
+    pub fn observe_apply_preview(
+        context: &ServiceContext<'_>,
+        request: ApplyCommandRequest,
+        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<ApplyCommandResponse> {
+        ensure!(request.dry_run, "preview observation requires a dry run");
+        Self::apply_with_observer(context, request, observe)
+    }
+
+    fn apply_with_observer(
+        context: &ServiceContext<'_>,
+        request: ApplyCommandRequest,
+        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<ApplyCommandResponse> {
         let selected = Self::resolve(&ServiceContext::default(), &request.session)?;
         let mut response = ApplyCommandResponse {
             schema_version: 1,
@@ -255,7 +277,7 @@ impl SessionService {
             plan: None,
             picker: None,
         };
-        if let Err(error) = command(context, &selected, &request, &mut response) {
+        if let Err(error) = command(context, &selected, &request, &mut response, observe) {
             let error = format!("{error:#}");
             response.blockers.push(error.clone());
             if let Some(execution) = &mut response.execution {
@@ -273,6 +295,7 @@ fn command(
     selected: &RunRecord,
     request: &ApplyCommandRequest,
     response: &mut ApplyCommandResponse,
+    observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     validate_apply_source(selected, &request.session)?;
     context.check(selected)?;
@@ -441,6 +464,9 @@ fn command(
         .collect();
     if request.dry_run {
         response.status = "ready".into();
+        if !response.selected.is_empty() || !response.required.is_empty() {
+            observe(&record, response)?;
+        }
         return Ok(());
     }
     if preview.selected.is_empty() && preview.required.is_empty() {
@@ -1632,6 +1658,56 @@ mod tests {
     }
 
     #[test]
+    fn preview_observation_holds_the_stage_and_refuses_stale_or_effectful_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let record = ordinary_workspace(root.path());
+        fs::write(record.stage_dir().join("upper/proposal"), b"new").unwrap();
+        let context = ServiceContext::default();
+        let mut observed = None;
+        let preview = SessionService::observe_apply_preview(
+            &context,
+            request(&record, true),
+            |current, response| {
+                assert_eq!(current.execution_id, record.execution_id);
+                assert_eq!(response.selected[0].relative_path(), Path::new("proposal"));
+                assert!(
+                    crate::runtime::SessionDirectoryLock::acquire(current, "contender").is_err()
+                );
+                observed = response.plan.clone();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(observed.is_some());
+        assert_eq!(observed, preview.plan);
+        assert!(crate::runtime::SessionDirectoryLock::observe_existing(&record).is_ok());
+        let mut stale = request(&record, true);
+        stale.expected_plan = Some("stale".into());
+        let blocked = SessionService::observe_apply_preview(&context, stale, |_, _| {
+            panic!("stale plan observed")
+        })
+        .unwrap();
+        assert_eq!(blocked.status, "blocked");
+        assert!(
+            SessionService::observe_apply_preview(
+                &context,
+                request(&record, false),
+                |_, _| panic!("mutation observed")
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("target/proposal").exists());
+        let failed =
+            SessionService::observe_apply_preview(&context, request(&record, true), |_, _| {
+                anyhow::bail!("could not collect preview")
+            })
+            .unwrap();
+        assert_eq!(failed.status, "blocked");
+        assert!(failed.execution.is_none());
+        assert!(!record.stage_dir().join("apply-ledger.json").exists());
+    }
+
+    #[test]
     fn changed_plan_requires_confirmation_and_invalid_selections_do_not_execute() {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
@@ -1730,11 +1806,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordinary_workspace_preview_and_execute_use_recorded_target_contract() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("target");
-        let stage = root.path().join("stage");
+    fn ordinary_workspace(root: &Path) -> RunRecord {
+        let target = root.join("target");
+        let stage = root.join("stage");
         for path in [
             &target,
             &stage,
@@ -1754,6 +1828,20 @@ mod tests {
                 "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
                 "stage_dir":stage,"merged_dir":stage.join("merged"),"state":"staged","auto_apply":false}
         })).unwrap();
+        record.write().unwrap();
+        // Legacy fixture predates launch-time observer initialization. Seed locks
+        // through its real mutating APIs before taking the read-only snapshot.
+        drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
+        drop(crate::runtime::registry::RunLease::acquire(&stage).unwrap());
+        record
+    }
+
+    #[test]
+    fn ordinary_workspace_preview_and_execute_use_recorded_target_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let record = ordinary_workspace(root.path());
+        let target = root.path().join("target");
+        let stage = record.stage_dir();
         let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
             vec![target.clone()],
             stage.join("upper"),
@@ -1764,11 +1852,6 @@ mod tests {
         .unwrap();
         fs::write(core.copy_up(Path::new("a")).unwrap(), b"new").unwrap();
         drop(core);
-        record.write().unwrap();
-        // Legacy fixture predates launch-time observer initialization. Seed locks
-        // through its real mutating APIs before taking the read-only snapshot.
-        drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
-        drop(crate::runtime::registry::RunLease::acquire(&stage).unwrap());
         // The request contract has no target override; both phases use this owning target.
         let declaration = include_str!("apply_command.rs")
             .split("pub struct ApplyCommandRequest {")

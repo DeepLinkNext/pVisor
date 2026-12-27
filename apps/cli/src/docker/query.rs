@@ -229,7 +229,7 @@ fn formatted_row(
     row: &PsRow<'_>,
     no_trunc: bool,
     config: Option<&docker::Create>,
-    created: &Value,
+    metadata: &Value,
 ) -> Value {
     let labels = config
         .into_iter()
@@ -248,7 +248,8 @@ fn formatted_row(
         "State": row.state, "Status": row.state, "Names": row.name, "Ports": row.ports,
         "Labels": labels, "Mounts": mounts,
         "Networks": config.and_then(|c| c.network_name.as_deref()).unwrap_or_default(),
-        "CreatedAt": created
+        "CreatedAt": metadata["Created"],
+        "Changes": metadata["Pvisor"]["Changes"]["State"]
     })
 }
 
@@ -380,7 +381,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         if args.quiet {
             println!("{}", row.display_id(args.no_trunc));
         } else if let Some(format) = &format {
-            let data = formatted_row(&row, args.no_trunc, config, &metadata["Created"]);
+            let data = formatted_row(&row, args.no_trunc, config, &metadata);
             println!("{}", format.render(&data)?);
         } else if let Some(table) = &mut table {
             table.push(terminal_row(
@@ -416,7 +417,11 @@ mod tests {
             name: "worker",
         };
         let table = terminal_row(&row, false, 61_000, 1_000, 1_000);
-        let template = formatted_row(&row, false, None, &json!("when"));
+        let metadata =
+            json!({"Created":"when","Pvisor":{"Changes":{"State":"partial","StageCount":1}}});
+        let template = formatted_row(&row, false, None, &metadata);
+        let format = Format::parse("{{.Status}} {{.Changes}}").unwrap();
+        assert_eq!(format.render(&template).unwrap(), "exited partial");
         assert_eq!(table[0], "run-12345678");
         assert_eq!(template["ID"], table[0]);
         assert_eq!(template["Image"], table[1]);

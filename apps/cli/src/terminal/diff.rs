@@ -66,7 +66,7 @@ pub(crate) fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
-fn bounded_text_prefix(bytes: &[u8], limit: usize) -> &str {
+pub(crate) fn bounded_text_prefix(bytes: &[u8], limit: usize) -> &str {
     let prefix = &bytes[..limit.min(bytes.len())];
     match std::str::from_utf8(prefix) {
         Ok(text) => text,

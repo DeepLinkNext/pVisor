@@ -112,8 +112,11 @@ and historical tasks are not promoted.
 
 `status`, `inspect --files`, `review`, `apply`, `drop` and project export use
 the same stage selector. For `@host` and `@root`, pass a container name or ID.
-Existing paths and `last` retain their workspace meaning; use a full ID to
-avoid a colliding local path. For image containers select a staged bind.
+Without `--mount`, `last` keeps its workspace meaning. If `edit` matches both
+a local path and a container, the command fails. Use `./edit` for the path or
+the full container ID for the container. On `review`, `apply` and `drop`,
+`--mount` bypasses local path and task lookup to select an image container's
+staged bind by its exact guest path. Multiple staged binds require `--mount`.
 
 * `kill -s SIGNAL` targets the main process on `@host` and the main guest
   process group on `@root`. `stop` sends TERM by default and escalates to
@@ -601,6 +604,20 @@ To stop a running task, use `pvisor kill --session SESSION_ID`. It requests grac
 from the task supervisor; check `pvisor status SESSION_ID` for the final state. A
 stopped task can still be reviewed and applied or dropped.
 
+## Review pending changes {#review}
+
+After the workload stops, run `pvisor review edit --diff`. The outcome describes
+the original execution; the current stage shows what still needs a decision.
+A failed task can leave useful but incomplete results. A checkpoint or historical
+record alone cannot authorize writeback.
+
+The bounded diff covers project paths only. For `@root`, check
+`pvisor review edit --json` for environment changes even if the project diff
+is empty. `handoff.counts` separates project, environment and unclassified
+entries; unknown counts do not mean zero. Use `filesystem.changes` for the
+full inventory. If completion is `UNKNOWN`, follow the printed status command
+to reconcile available receipts. Preserve the stage if evidence is missing.
+
 ## Apply staged project changes {#apply}
 
 ```bash
@@ -608,6 +625,7 @@ pvisor apply SOURCE [OPTIONS]
 pvisor review edit --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src
+pvisor review edit --diff
 ```
 
 Use the ID printed in the `apply` suggestion from that review as `REVIEW_ID`.
@@ -712,8 +730,10 @@ The JSON result has `schema_version: 1`, `operation: "apply"`, `mode`
 `blockers`, `remaining`, `execution`, `candidates` and `plan`. Source identifies
 the pinned task/stage/Execution/generation; scope identifies project or rootfs and
 the target. `plan` is an opaque confirmation token, not a CLI option.
-`remaining.in_scope` and `remaining.outside_scope` are null when unknown, never
-invented zeroes. Execution evidence reports `apply_id`, `applied`,
+`remaining.in_scope` and `remaining.outside_scope` predict what would remain
+after a ready preview's selected and required paths, or report what remains
+after successful execution. Both must be zero for the stage to be empty;
+null means unknown. Execution evidence reports `apply_id`, `applied`,
 `ledger_confirmed`, `recovery_required` and `error`; `applied` is known only from
 confirmed committed intent. Errors before source resolution may have null
 `source`, `scope` and `execution`. Parser-level argument errors use CLI diagnostics.
@@ -733,9 +753,32 @@ with no selected changes. A blocked preflight makes no target changes. A pending
 apply is blocked without implicit recovery: preserve the stage, its existing
 `apply-ledger.json` and recovery evidence for inspection and explicit
 reconciliation. No new recovery CLI or automatic repair on retry is provided.
-An execution error may leave partial target writes; inspect the execution
-evidence and reconcile before retrying or dropping the stage. Successful apply
+An execution error may leave partial target writes. If `recovery_required`
+is true, stop even if the ledger confirms a batch. Compare the target files
+with the recorded batch and reconcile before retrying or dropping. Successful apply
 does not run tests automatically; validate your project separately.
+
+## Export project files or a rootfs archive {#export}
+
+| Command | Result |
+| --- | --- |
+| `pvisor export edit --path src --output ../edit-files` | Copy retained project results on Linux. Repeat `--path` or use `--all` for all project changes. |
+| `pvisor export box -o box.tar` | Archive a stopped image container's merged rootfs, excluding attached volume contents. Omit `-o` to stream tar to stdout. Live or staged rootfs export is refused. |
+
+For project export, choose a new directory outside the project and stage
+under an existing parent. Inspect regular files in `files/` and logical modes,
+directories and deletions in `manifest.json`. Deletions are informational.
+Empty selections, symlinks, special files, type replacements and opaque
+dependencies are refused. Neither export accepts files or consumes pending
+changes. Review again before applying; the export may omit dependencies.
+
+## Discard the remainder {#drop}
+
+Use `pvisor drop edit` only when you want to discard **all** remaining changes
+in the stage, including environment changes outside the project. For multiple
+staged binds, select one with `--mount` as in the [bind examples](#container-staged-binds).
+Drop cannot undo accepted host writes or external effects. It leaves the
+container in place; use `pvisor rm edit` separately after resolving all stages.
 
 <span id="session-checkpoint-management"></span>
 

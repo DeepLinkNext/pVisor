@@ -24,7 +24,7 @@ async function fixture(t) {
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--help")) {
-  console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ");
+  console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json --reviewed ");
   process.exit(0);
 }
 if (args[0] === "status" && args.includes("--review")) {
@@ -178,7 +178,7 @@ function hostBackend(log) {
     operate: async (action, input) => {
       log.push({ action, input });
       return action === "preview" ? { ...success, summary: "preview", approval_ready: true,
-        stdout: JSON.stringify({ schema_version: 1, mode: "preview", source: { stage: input.selector },
+        stdout: JSON.stringify({ schema_version: 1, mode: "preview", plan: "native-plan", source: { stage: input.selector },
           scope: { target: "/project" }, selected: input.paths.map((path) => ({ path, kind: "modified" })),
           required: [], remaining: { in_scope: 0 } }) } : success;
     },

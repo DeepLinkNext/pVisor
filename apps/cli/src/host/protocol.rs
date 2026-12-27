@@ -177,6 +177,9 @@ impl SessionCommand {
             Self::Review(a) => stage(a.mount.as_deref())?,
             Self::Drop(a) => stage(a.mount.as_deref())?,
             Self::Status(_) | Self::Inspect(_) => stage(None)?,
+            Self::Checkpoint(_) | Self::Fork(_) | Self::Suspend(_) | Self::Resume(_) => {
+                checkpoint::resolve_source(selector.context("missing state source")?, output)?
+            }
             _ => pvisor::resolve_run(selector, output)?,
         };
         let root = pvisor::Session::read(&record)?

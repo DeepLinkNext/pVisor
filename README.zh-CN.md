@@ -79,7 +79,8 @@ Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查�
 
 Linux x86_64 上，`pvisor run @host` 使用本机工具并暂存工作区写入，不经过 VM，
 需要 FUSE 和 user namespace。Apple Silicon macOS 上请用 [VM 工作区](docs/src/zh/guides/executors/vm.md)暂存。
-使用 `main` 构建的 CLI，选择一个未占用的容器名（这里用 `edit-demo`）：
+使用 `main` 构建的 CLI，选择一个新目录和未占用的容器名（这里用 `edit-demo`）。
+在同一终端分段执行，任一命令失败就停下来。
 
 ```bash
 mkdir pvisor-demo
@@ -89,13 +90,29 @@ pvisor run --name edit-demo --network none @host sh -c '
   echo "Temporary notes" > scratch.txt
 '
 pvisor review edit-demo --diff
-pvisor apply edit-demo --path hello.txt
-pvisor drop edit-demo
-pvisor rm edit-demo
-cat hello.txt
 ```
 
-预期输出 `Hello from pVisor`。问候文件已进入项目，临时笔记已丢弃。
+核对两项新增改动。停止其他写入进程，再打开只预选了 `hello.txt` 的选择器。
+按 `d` 预览差异。**进入预览后**，按 `a` 只接收问候文件，或按 `q` 取消。
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+写回成功后，验证问候文件并审查剩余改动：
+
+```bash
+cat hello.txt
+pvisor review edit-demo --diff
+```
+
+预期输出 `Hello from pVisor`。仅当剩余改动只有 `scratch.txt` 且确定不需要它时，
+再丢弃笔记并释放容器名：
+
+```bash
+pvisor drop edit-demo && pvisor rm edit-demo
+```
+
 用 `pvisor ps -a` 可以找到已退出的容器。`drop` 丢弃待处理改动，`rm` 释放容器名。
 [文件暂存教程](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style)
 会逐步检查原目录、暂存视图和最终文件状态。这个 Host 示例不需要模型账号或 VM 镜像。
@@ -117,16 +134,26 @@ cat hello.txt
 
 ## 审查容器中的文件改动（Linux 预览）
 
-用 `:stage` 挂载项目，审查后再写回：
+选择一个新目录和未占用的容器名，用 `:stage` 挂载项目：
 
 ```bash
 mkdir project
 pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
   sh -c 'echo "Hello from a VM" > /workspace/hello.txt'
 pvisor review edit --diff
-pvisor apply edit --path hello.txt --dry-run --diff
-pvisor apply edit --path hello.txt
-pvisor rm edit
+```
+
+运行和审查均成功，且只新增了 `hello.txt` 时，打开选择器：
+
+```bash
+pvisor apply edit --interactive --path hello.txt
+```
+
+按 `d` 预览所选文件。进入预览后，仅在写回目标和差异与审查结果一致时按 `a`。
+写回成功后先验证文件，再清理容器：
+
+```bash
+cat project/hello.txt && pvisor rm edit
 ```
 
 `:stage` 是 pVisor 扩展；普通 `:ro` 和 `:rw` 挂载行为保持不变。只有暂存挂载可以向
