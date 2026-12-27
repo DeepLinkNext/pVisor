@@ -11,26 +11,68 @@ python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
 该示例在临时目录中使用已停止任务的测试记录，不启动沙箱。它预览一个删除操作，验证改成 `--all`
 会被拒绝。加 `--execute` 后，可在临时项目中确认删除，检查已提交的批次。演练不需要模型、FUSE 或 KVM。
 
-真实审批应使用同一台可信 runner、同一个 CLI、暂存区和原工作区。停止其他写入进程，
-在工作负载之外保管批准记录。用 Bash 将 `STAGE` 设为保留的绝对路径，使用 `jq`：
+## 无终端输入地运行任务 {#unattended}
+
+在 Linux 上，将 `RECEIPTS` 设为项目和任务存储之外已有的私有目录绝对路径。
+每次新建一个**目录**，不要预建空回执文件。示例暂存 `result.txt`，保留退出码和生成的回执；
+启动前失败可能没有回执。
 
 ```bash
 set -eu
-review=$(pvisor review "$STAGE" --json)
-id=$(jq -er '.review_context.review_id | strings | select(length > 0)' <<<"$review")
-preview=$(pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff)
-jq '{source,scope,selected,required,remaining,diff}' <<<"$preview"
-approval=$(jq -er 'select(.status == "ready" and (.selected | length) > 0) | .approval_id | strings | select(length > 0)' <<<"$preview")
+attempt=$(mktemp -d "${RECEIPTS:?}/attempt.XXXXXXXX")
+printf 'Evidence: %s\n' "$attempt"
+rc=0
+pvisor run --network none --no-agent-defaults --result-file "$attempt/run.json" \
+  @host sh -c 'echo generated > result.txt' </dev/null || rc=$?
+if (( rc != 0 )); then exit "$rc"; fi
+run_id=$(jq -er '.run_id | strings | select(length > 0)' "$attempt/run.json")
+STAGE=$(pvisor status "$run_id" --json | jq -er '.run.stage | strings | select(startswith("/"))')
+printf 'Stage: %s\n' "$STAGE"
 ```
 
-将这一份预览提交人工确认。缺少 ID、被阻塞或空选集均不表示已批准。
-仅在确认后，使用可信审批步骤保留的 ID 和路径，不要在执行 job 中重新生成。
+## 精确审批一份结果 {#approve-result}
+
+真实审批应使用同一台可信 runner、同一个 CLI、暂存区和原工作区。停止其他写入进程，
+在两个 Bash 步骤中设置相同的 `STAGE` 和 `EVIDENCE_DIR` 绝对路径。前者是保留的暂存区，
+后者是可信 runner 在工作区和暂存区之外为本次审批新建的私有空目录，禁止 Agent 写入。
+以下示例使用 `jq`，只接受能完整展示文本差异、无额外依赖的 `result.txt`。
+空预览可能返回 `no_changes` 且退出 0，不能只看退出码：
 
 ```bash
-set -eu
-receipt=$(pvisor apply "$STAGE" --approved "${approval:?}" --path result.txt --json)
-jq -e '.status == "applied" and .execution.ledger_confirmed and (.execution.recovery_required == false)' <<<"$receipt"
-pvisor review "$STAGE" --history --json
+set -euC
+umask 077
+dir=${EVIDENCE_DIR:?}
+pvisor review "${STAGE:?}" --json > "$dir/review.json" 2> "$dir/review.stderr"
+id=$(jq -er '.review_context.review_id | strings | select(length > 0)' "$dir/review.json")
+pvisor apply "$STAGE" --reviewed "$id" --path result.txt --dry-run --json --json-diff \
+  > "$dir/preview.json" 2> "$dir/preview.stderr"
+jq '{status,source,scope,selected,required,remaining,diff_summary,diff}' "$dir/preview.json"
+jq -e '.status == "ready" and .blockers == [] and .diff_summary.complete == true and
+  [.selected[].path] == ["result.txt"] and .required == [] and
+  (.approval_id | type == "string" and length > 0)' "$dir/preview.json"
+```
+
+**在这里暂停。** 预览文件不是授权。让审批人核对这份预览的目标、操作类型和内容；
+由 CI 人工审批关卡仅在通过后放行下面的独立步骤。保护原文件不被替换，不要重新生成 ID。
+预览失败、空选集、跳过或截断内容时停止，另行审查。`set -C` 防止重跑覆盖回执。
+
+```bash
+set -euC
+umask 077
+dir=${EVIDENCE_DIR:?}
+approval=$(jq -er '.approval_id | strings | select(length > 0)' "$dir/preview.json")
+rc=0
+pvisor apply "${STAGE:?}" --approved "$approval" --path result.txt --json \
+  > "$dir/apply.json" 2> "$dir/apply.stderr" || rc=$?
+evidence_rc=0
+printf '%s\n' "$rc" > "$dir/apply.exit" || evidence_rc=$?
+pvisor review "$STAGE" --history --json \
+  > "$dir/history.json" 2> "$dir/history.stderr" || evidence_rc=$?
+if (( rc != 0 )); then exit "$rc"; fi
+if (( evidence_rc != 0 )); then exit "$evidence_rc"; fi
+jq -e '.status == "applied" and .execution.ledger_confirmed and
+  (.execution.recovery_required == false)' "$dir/apply.json"
+jq -e '.summary.pending == 0' "$dir/history.json"
 ```
 
 在宿主验证 `result.txt`。失败时保留标准输出、标准错误和真实退出码，不要降级重试。

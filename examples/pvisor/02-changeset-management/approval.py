@@ -99,7 +99,9 @@ def exercise(binary, root, execute):
         or not preview.get("approval_id")
     ):
         raise RuntimeError("Missing or unexpected approval evidence")
-    print(json.dumps(preview, indent=2))
+    print("Offline demo: temporary project, no workload launched.")
+    print("Selected: delete obsolete.txt. Leave notes.txt staged.")
+    print(preview["diff"])
     approved = preview["approval_id"]
     changed = call("apply", "--approved", approved, "--all", "--dry-run", expected=3)
     if changed["status"] != "blocked":
@@ -130,8 +132,8 @@ def exercise(binary, root, execute):
         or [entry["path"] for entry in changes] != ["notes.txt"]
     ):
         raise RuntimeError("Batch or remaining inventory differs from the approved outcome")
-    print(json.dumps(history, indent=2))
-    print("Remaining candidates:", changes)
+    print("Confirmed: obsolete.txt deleted. Remaining candidate: notes.txt.")
+    print("The temporary project will now be removed.")
 
 
 if __name__ == "__main__":

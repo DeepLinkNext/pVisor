@@ -118,25 +118,31 @@ Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging i
 
 ## 3. Check the installation {#verify-installation}
 
-In the terminal with your installation environment activated, run:
+With your installation environment activated, start with `pvisor doctor`.
+`Host checks passed` means you can [try the local demo](first-run.md#agent-style)
+without VM firmware. If `doctor` is missing or you suspect a different build, check:
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
+pvisor review --help
 pvisor apply --help
 pvisor drop --help
 ```
 
-Check the path first. Release and development binaries can print the same
-version. For the image example, check that `run` accepts an image. For the
-Linux staged demo, look for `@host` in `run`, `--interactive` in `apply`,
-and `--reviewed` in `drop` for guarded cleanup. The optional automation
-also needs `--reviewed` in `apply`.
+Check the path first. For the pip commands above, expect
+`$HOME/.venvs/pvisor/bin/pvisor`. If another CLI appears, reactivate the
+environment or put the intended `bin` directory first in `PATH` and recheck.
+Release and development binaries can print the same version.
 
-For example, `main` at `672f6884` supports `@host` and the picker but lacks
-`apply --reviewed`. `devel` at `509cbe62` has that guard but lacks
-`drop --reviewed`. If a required option is missing, [build a revision that
+For the image example, check that `run` accepts an image. For the Linux
+staged demo, look for `@host`, `--name` and `--network` in `run`, `--diff`
+and `--files` in `review`, `--interactive` and `--path` in `apply`, and `--interactive` and `--reviewed` in
+`drop` for guarded cleanup. The [optional automation](first-run.md#automation)
+also needs `--reviewed` and `--approved` in `apply`.
+
+Check every channel, including nightly. If a required option is missing, [build a revision that
 includes it](#nightly-source) and recheck, or use the image example.
 Do not substitute bare `pvisor -- COMMAND`: older builds can write directly
 on the host, while newer builds may start a VM.

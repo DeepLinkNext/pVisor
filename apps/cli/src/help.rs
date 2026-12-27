@@ -254,7 +254,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
-        "image df" | "image verify" | "vm-check" => &["", "--json"],
+        "doctor" | "image df" | "image verify" | "vm-check" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
         "image inspect" => &[
             "alpine:3.20",
@@ -286,7 +286,7 @@ fn examples(path: &str) -> &'static [&'static str] {
             "base --images-dir ./templates --to gs://my-bucket/templates",
         ],
         "restart" | "container restart" => &["web", "-t 30 web db"],
-        "rm" | "container rm" => &["web", "web db"],
+        "rm" | "container rm" => &["web", "web db", "-i build"],
         "rmi" | "image rm" => &["myapp:dev"],
         #[cfg(target_os = "linux")]
         "run" | "container run" => &[
@@ -314,12 +314,21 @@ fn examples(path: &str) -> &'static [&'static str] {
         "checkpoint import-base" => &["last ./rootfs"],
         "checkpoint list" => &["last", "last --kind execution --json"],
         "checkpoint verify-base" => &["last BASE_ID"],
-        "drop" => &["edit --reviewed REMAINING_REVIEW_ID --json"],
+        "drop" => &[
+            "edit --interactive",
+            "edit --reviewed REMAINING_REVIEW_ID --json",
+        ],
         "feature" => &["list", "--json"],
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
-        "review" => &["edit --diff", "edit --history", "../stage-review --json"],
+        "review" => &[
+            "edit --diff",
+            "edit --files",
+            "edit --details",
+            "edit --history",
+            "../stage-review --json",
+        ],
         #[cfg(target_os = "macos")]
         "spawn" => &[
             "-- echo hello",

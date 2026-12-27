@@ -141,13 +141,13 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes per-target network defaults, host visibility and writeback boundaries.
-            "a64e1ebe36ad7b8fdf5f032195b0d0d12f806bdd2e3c888b2835676afed9c8f9",
+            // Includes staged cleanup restrictions and non-overwriting result files.
+            "8cc989359a272803d09633a56f770b89b9c22507401cabe322106c7e5c04bf5d",
         ),
         (
             "spawn",
             // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "3cffe17623cd47946c4b9cf71d972687478f50d64a3fa9a7c10a146a5572d9d3",
+            "7ad291d8018626d34212642fe1f2f6c777834ec2ca311340fc78f7f9964e15b0",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);
@@ -279,6 +279,28 @@ mod linux {
                 assert!(text.contains(expected), "{text}");
             }
             assert!(destination.join("files/unselected").exists());
+            let retry = cli(
+                root.path(),
+                &[
+                    "export",
+                    stage.to_str().unwrap(),
+                    "--all",
+                    "--output",
+                    destination.to_str().unwrap(),
+                ],
+            );
+            assert!(!retry.status.success());
+            let error = String::from_utf8_lossy(&retry.stderr);
+            assert!(
+                error.contains("second")
+                    && error.contains("new directory")
+                    && error.contains("--output"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read(destination.join("files/src/result")).unwrap(),
+                b"artifact"
+            );
             assert_eq!(before, fs::read(stage.join("run.json")).unwrap());
             assert!(upper.join("src/result").exists());
             assert!(

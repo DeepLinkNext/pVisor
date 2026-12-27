@@ -20,6 +20,9 @@ pub struct LifecycleStatus {
     pub detail: String,
     /// Effective execution phase, independent of file inventory.
     pub state: crate::StatusState,
+    /// Always false for this projection; use full status to check apply batches.
+    #[serde(default)]
+    pub writeback_checked: bool,
     /// A current owner confirms this Execution.
     pub live: bool,
     /// This live owner can start additional processes in its existing sandbox.
@@ -409,6 +412,7 @@ impl SessionService {
         let response = LifecycleStatus {
             schema_version: 1,
             detail: "lifecycle".into(),
+            writeback_checked: false,
             state,
             live: owner.is_some(),
             exec_supported,

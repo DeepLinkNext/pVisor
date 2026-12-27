@@ -215,6 +215,13 @@ fn single_bind_auto_selects_for_review_apply_and_drop() {
 #[test]
 fn multiple_binds_require_exact_guest_selector_and_mutate_only_selected_stage() {
     let f = Fixture::new(2);
+    let refused = f.named("rm", &[]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("pvisor review") && error.contains("--mount '/workspace-0' --diff"),
+        "{error}"
+    );
     for operation in ["review", "apply", "drop"] {
         let options = if operation == "apply" {
             vec!["--all", "--json"]
@@ -473,8 +480,8 @@ try:
         # Enter, rather than treating the header as a complete screen.
         picker(checked=True)
         os.write(master, b'\r')
-        read_until(b'[a] apply  [b] back  [d] diff  [q] quit\r\n')
-        os.write(master, b'b' if execution == 0 else b'a')
+        read_until(b'[y] apply  [b] back  [d] diff  [q] quit\r\n')
+        os.write(master, b'b' if execution == 0 else b'y')
     while read_chunk(): pass
     _, status = os.waitpid(pid, 0)
     reaped = True

@@ -104,7 +104,7 @@ pub(crate) struct ForegroundOptions {
     /// Workload deadline for @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
     #[arg(long, value_name = "DURATION")]
     timeout: Option<DurationMs>,
-    /// Write the final RunResult JSON outside task storage (@host or @root only).
+    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten (@host or @root only).
     #[arg(long, value_name = "FILE")]
     result_file: Option<PathBuf>,
     /// Skip personal Agent files and presets on @host. Already the default on @root.
@@ -156,7 +156,7 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(super) no_agent_defaults: bool,
 
-    /// Atomically write the finalized RunResult outside task storage; required with --spec.
+    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten. Required with --spec.
     #[arg(long, value_name = "FILE")]
     pub(super) result_file: Option<PathBuf>,
 
@@ -238,6 +238,19 @@ impl RunArgs {
             },
             ..Default::default()
         }
+    }
+
+    pub(crate) fn check_result_file(&self) -> anyhow::Result<()> {
+        if let Some(path) = &self.result_file {
+            super::layout::check_new_result_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn noninteractive_host(&self) -> bool {
+        self.stage_launch.is_none()
+            && self.container_launch.is_some()
+            && self.run.stdio != Some(RunStdio::Inherit)
     }
 
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {

@@ -15,11 +15,9 @@
 
 用 `pvisor ps -a` [查找已退出的容器](sessions.md)。原生任务还可以用暂存目录定位。执行环境的限制见[执行指南](../guides/executors/index.md)，Windows 见[平台支持](platforms.md)。
 
-在 Unix 上运行 `pvisor`、`pvisor --help`、`pvisor -h` 或 `pvisor help`，
-可查看两组命令，每组按字母排序。**Docker-compatible Commands** 列出 `run`、`inspect`
-等容器和镜像命令。**Agent Commands** 列出 `spawn`、`review` 等任务操作，
-以及 `vm-check` 等 pVisor 工具和内置的 `daemon` 命令和已安装的 `replay` 伴随程序。
-选项后的示例展示了如何运行容器和审查暂存改动。
+在 Unix 上，`pvisor --help` 按任务分组。**Infrastructure** 列出
+[`doctor`](#doctor) 和 [`vm-check`](#vm-check)，**Core changes** 列出
+`review`、`apply` 和 `drop`，旧入口 `spawn` 位于 **Legacy entry points**。
 
 用 `pvisor container --help` 查看容器子命令和别名。
 用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
@@ -45,8 +43,12 @@ pvisor help apply
 | `--cpu N` | 镜像、`@root` | `--cpus N` 的别名。两种写法选一种，指定整数个 vCPU。 |
 | `--memory SIZE` | 镜像、`@root` | 在 Docker 单位之外还接受 `KiB`、`MiB`、`GiB`。迁移时推荐 `MiB` 或 `GiB`：`run` 按二进制解释 `MB`、`GB`，`spawn` 按十进制解释。 |
 | `--timeout DURATION` | `@host`、`@root` | 工作负载执行时限，区别于停止宽限期 `--stop-timeout`。可用 `ms`、`s`、`m`、`h`，纯数字表示毫秒。 |
-| `--result-file FILE` | `@host`、`@root` | 将最终 `RunResult` JSON 直接写到宿主上的任务存储目录之外，工作负载非零退出也会写入。该结果文件不经过暂存。 |
+| `--result-file FILE` | `@host`、`@root` | 在宿主的任务存储目录之外新建私有文件（`0600`），写入最终 `RunResult` JSON，工作负载非零退出也会写入。该结果文件不经过暂存。 |
 | `--no-agent-defaults` | `@host`、`@root` | 跳过个人 Agent 配置和预设。`@root` 已默认启用。需要明确禁止出站连接时用 `--network none`。 |
+
+使用 `run`、`spawn` 或 `--spec` 时，每次都为 `--result-file` 选择新路径。
+如果路径已存在，即使是悬空符号链接，pVisor 也会拒绝启动工作负载。
+如果路径在执行期间被占用，CLI 会报告导出错误，不会覆盖该路径。重试前请先检查工作负载已产生的影响。
 
 在 Linux x86_64/KVM 上用断网 VM 运行本机工具时，选择未占用的容器名和结果文件路径：
 
@@ -138,7 +140,8 @@ pvisor rm edit-demo
 它是前台容器。需要 Linux FUSE、user namespace 和必需的沙箱控制；
 启动失败不会改用宿主直写重试。
 
-`--name` 设置容器名称。`-i` 和 `-t` 请求继承标准输入输出，`-t` 要求已有终端。
+`--name` 设置容器名称。没有 `-i` 或 `-t` 时，`@host` 不读取终端输入，但保留管道和文件重定向。
+需要终端输入时用 `-i`；`-t` 要求已有终端。
 `@host` 现在默认且仅支持 `--network none`，通过私有网络命名空间阻止外部 IP 连接。
 程序名不再授予网络权限。Gateway 捕获关闭；已配置 Gateway 路由或分层网络策略时拒绝启动。
 依赖原有 Agent 预设的实验可用 `pvisor spawn --safe --executor host -- COMMAND`，其选择性代理不能阻止直接建立 socket。
@@ -371,6 +374,8 @@ AgentCtl token。响应丢失、超时和取消之后，副作用仍可能已经
 `pvisor exec --session -it SELECTOR /bin/sh` 连接 shell。shell 继承现有沙箱，
 主任务退出时随之结束。暂停的任务和仅启用 Landlock 的 Host 路径拒绝连接。
 用 `pvisor status SELECTOR --lifecycle --json` 轻量轮询生命周期。
+`writeback_checked: false` 表示 `completed` 仅指执行结束。用完整 status 或
+`review --history --json` 检查未完成写回。
 
 控制协议所有权见 [Host 与 Guest AgentCtl](../design/architecture.md#host-agentctl)，
 持久状态见[记录矩阵](../design/records-and-versions.md)。
@@ -514,6 +519,13 @@ checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发�
 
 ## 审查待处理的改动 {#review}
 
+`pvisor review edit` 分别统计项目、环境和未分类改动，提示所有范围内的删除、类型变更和
+不透明目录。默认最多显示八条项目路径，优先列出这些风险。路径有省略时，先用
+`pvisor review edit --files` 按范围查看全部路径，不显示文件内容、执行日志或操作建议。
+需要执行证据和带校验的操作命令时用 `--details`。
+`--details --diff` 同时显示项目差异。
+`status edit --review` 保留详细视图。`--json` 和 `--history` 不与 `--details` 混用。
+
 工作负载停止后运行 `pvisor review edit --diff`。执行结果描述原始任务，
 当前暂存区显示仍待处理的改动。任务失败也可能留下有用但不完整的结果。
 仅凭检查点或历史记录不能授权写回。
@@ -527,13 +539,16 @@ checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发�
 
 ```bash
 pvisor apply SOURCE [OPTIONS]
-pvisor review edit --diff
+pvisor review edit --details --diff
 pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
 pvisor apply edit --approved "${APPROVAL_ID:?}" --path src
 pvisor review edit --diff
 ```
 
 将已批准预览中的 Selection ID 赋给 `APPROVAL_ID`，不要用 `REVIEW_ID` 替代。
+文本预览成功时，核对选区和差异后可复制建议的 `pvisor apply ... --approved ...` 命令，
+它会保留原路径和筛选条件。仅去掉 `--dry-run` 不会绑定本次预览。
+差异有跳过或截断时，请另行核对文件后再决定。
 将本次审查输出的 `apply` 建议命令中的标识赋给 `REVIEW_ID`。自动化程序应从已审查的
 同一份 `review --json` 结果中读取 `review_context.review_id`；若该字段缺失，应停止，
 不要去掉校验后重试。标识覆盖来源、写回范围和**全部暂存改动**，包括二进制文件、
@@ -555,7 +570,7 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 
 | 参数 | 契约 |
 | --- | --- |
-| `--path RELATIVE_PATH` | 选择该路径及其后代；可重复。 |
+| `--path RELATIVE_PATH` | 相对项目根目录（`--rootfs` 时为 `/`），不相对当前目录。包括后代；可重复。 |
 | `--reviewed ID` | 预览或执行时要求与已审查计划一致。省略时，命令独立解析当前来源。 |
 | `--approved ID` | 使用预览的 `approval_id` 和相同显式选择，包括各重复选项列表的顺序。与清单 ID 不同，它还绑定选中路径和必要依赖。与 `--reviewed`、`--interactive` 互斥。 |
 | `--include GLOB` | 使用 git 风格 glob 选择路径；可重复。用引号防止 shell 展开。 |
@@ -564,7 +579,7 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 | `-i`、`--interactive` | 打开终端选择器；已有显式正向选择会预选匹配路径。与 `--dry-run`、`--json` 冲突。 |
 | `--dry-run` | 只读预检：展示所选改动、必要依赖、阻塞原因和剩余数量；不消费暂存改动。 |
 | `--diff` | 展示有大小限制的文本 diff，跳过二进制内容。要求 `--dry-run`；与 `--json` 冲突。 |
-| `--json-diff` | 配合 `--dry-run --json`，在同一次持锁期间收集所选文件的文本差异。 |
+| `--json-diff` | 在预览持锁期间收集所选文件的文本差异。`diff_summary` 返回 `complete`、`skipped_files` 和 `truncated`。另行核对 `required`。 |
 | `--json` | stdout 只输出一个 schema 版本 1 的结果对象；要求 `--path`、`--include` 或 `--all`，绝不打开选择器。诊断写入 stderr。 |
 | `--store DIR` | 任务查找存储，默认 `.pvisor/capture`。 |
 | `--mount GUEST` | 使用容器名称/ID 时，选择精确的暂存 bind guest 目标；一个暂存 bind 时可省略，多个时必填。 |
@@ -585,7 +600,7 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 ### 终端审查与只读预览 {#apply-preview}
 
 选择器中，↑/↓ 移动，空格切换勾选，`a` 全选可选路径，`n` 清空，`d` 查看 diff，
-Enter 进入预览，`q` 取消。被排除的路径不能勾选。预览中，`a` 应用，`b` 返回选择器，
+Enter 进入预览，`q` 取消。被排除的路径不能勾选。预览中，只有 `y` 会写回，`b` 返回选择器，
 `d` 查看 diff，`q` 退出。执行会固定来源，并校验预览的 expected-plan token；
 计划发生变化时会展示新预览，必须再次确认。
 
@@ -643,7 +658,13 @@ Source 标识固定的任务、stage、Execution 和 generation；scope 标识�
 | `130` | 交互取消。 |
 
 执行时没有匹配改动会打印 `No matching staged changes` 并成功退出，不扩大选择。
-空 dry-run 返回 `ready`，所选改动为空。预检阻塞不写目标。
+`--path` 预览未匹配时返回 `no_changes`（退出 0），其他空预览仍返回 `ready`。两者都不签发批准 ID。
+文本差异被跳过或截断时 `diff_summary.complete` 为 false，即使计划可以批准也要另行审查。
+若 `review_context.file_view` 为 `target_unavailable`，表示无法验证原比较目录，不提供当前文件清单和审查 ID；
+保留暂存区并用 `review --history` 查询历史。预检阻塞不写目标。
+
+若相对项目根和当前目录两种解释均匹配暂存路径，直接写回项目会被阻止。用 `--interactive`，
+或先预览相对项目根的选择，再用 `--approved` 确认同一选择。仅传 `--reviewed` 不确认选择。
 Pending apply 只会阻塞，不隐式恢复：保留 stage、已有 `apply-ledger.json` 和 recovery 证据，
 供检视和显式协调处理。当前没有新的 recovery CLI，也不承诺重试会自动修复。
 执行错误可能已写入部分目标。若 `recovery_required` 为 true，即使账本确认了批次也应停止操作。
@@ -664,13 +685,26 @@ Apply 成功不会自动运行测试，项目结果须单独验证。
 
 ## 丢弃剩余改动 {#drop}
 
-部分接受后，重新执行 `pvisor review edit --diff`。仅在确定要丢弃暂存区内**所有**剩余改动
-（包括项目外的环境改动）时，用新 ID 执行 `pvisor drop edit --reviewed ID`。
-`--reviewed` 在新的丢弃决定前校验完整剩余清单；不带该选项的 `drop` 不做这项比对。
+部分接受后，重新执行 `pvisor review edit --diff`。丢弃会影响暂存区内**所有**剩余改动，
+包括项目外的环境改动。
+
+- **终端**：`pvisor drop -i edit` 列出当前全部路径，不展示内容差异。只有输入 `y` 再回车才确认，
+  直接回车取消（退出 130）。校验绑定本次提示对应的清单和内容，不是更早的审查；
+  等待确认时若有变化，拒绝丢弃。要求输入、输出均为终端，不能与 `--reviewed` 或 `--json` 并用。
+- **脚本**：`pvisor drop edit --reviewed ID` 校验已批准的那次审查清单。从该次审查的 JSON
+  读取 `review_context.review_id`。
+
+标准输入为终端时，`drop edit` 默认询问，并要求输出也连接终端。
+需要强制交互时保留 `-i`。不带 `--reviewed` 或 `-i` 时，重定向输入或指定 `--json` 会直接丢弃。
 `--json` 成功时返回 `dropped` 或 `already_dropped`。计划变化时重新审查；若写回未完成，先核对并处理。
 参见[分批处置](../guides/review-apply.md)。有多个暂存 bind 时，按[挂载示例](#container-staged-binds)
 用 `--mount` 选择其中一个。丢弃不能撤销已接受的主机写入或外部副作用，也不会删除容器。
 处理完所有暂存区后，可另行执行 `pvisor rm edit`。
+
+针对单个已停止、仍有待处理改动的 `@host` 或 `@root` 任务，可用 `pvisor rm -i edit`。
+核对清单后只需确认一次，即可丢弃所有剩余提案并释放名称。直接回车取消两项操作。
+已导出和已写回的文件不受影响。若丢弃成功但名称释放失败，先用 `pvisor ps -a --no-trunc`
+核对，再按 ID 重试普通 `rm`。此快捷方式不删除镜像容器。
 
 <span id="session"></span>
 
@@ -967,7 +1001,8 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 `--config` 读取显式声明的 TOML `RunConfig`。pVisor 不会自动发现隐藏的项目配置文件。
 
 `--spec` 在宿主机上执行已准备好的 JSON `RunSpec`，必须指定 `--result-file`，
-另可指定 `--stage` 和 `--executor host`。超时、资源限制和策略请写入 JSON。
+另可指定 `--stage` 和 `--executor host`。与普通 `spawn` 一样，结果文件必须使用任务存储目录之外的新路径。
+输出 JSON 的 `result` 字段包含 `RunResult`，另有同级的 `agentctl` 字段。超时、资源限制和策略请写入 JSON。
 其他选项和替换命令会在执行前被拒绝。
 
 ```bash
@@ -1185,6 +1220,29 @@ guest 在短暂捕获/复核窗口之间持续运行，无需应用参与；这�
 Linux 新 VM 在启用去重且未指定 `vm.ram_backing` 时使用私有匿名 RAM，能够接受 KSM 建议；此路径不支持整 VM offload。显式指定的可写 RAM backing 仍使用共享映射，会跳过去重建议。
 
 runner 显式调用 `handle.advise_ram_dedup()`，将尽力而为的建议安装报告写入 stderr；建议失败不阻止执行。Linux 建议覆盖普通私有匿名 RAM 与恢复的私有 COW 映射。live `MAP_SHARED` RAM 被跳过，不转换映射；macOS 对其他条件合格的映射报告不支持。`accepted_bytes` 表示这些区间的建议被接受，不是已合并字节、节省或 KSM scanner 已启用。不修改宿主全局 KSM 参数，不需要新服务。资格检查、快照所有权和验证范围见[当前接入与验证基础](../design/memory-optimization/deduplication.md#direction)。
+
+### 检查本地运行条件 {#doctor}
+
+```bash
+pvisor doctor
+pvisor doctor --json
+```
+
+请在实际启动任务的终端或 runner 中检查。外层沙箱可能改变进程看到的目录所有者、可用设备和
+命名空间。所有权检查失败时，核对可执行文件路径和 UID 映射，不要放宽系统目录权限。
+
+按目标模式查看结果。缺少 VM 固件不代表 `@host` 不可用，KVM 检查成功也不能说明 Host 暂存可用。
+预检不运行工作负载、不启动客户机，也不能证明隔离生效。用[首次运行练习](../start/first-run.md#agent-style)
+验证暂存行为。
+
+退出 0 表示报告生成成功，**不表示所有检查通过**。schema 1 的 `operation` 为 `doctor`。
+查看 `checks.owner_executable`、`checks.fuse`、`checks.filesystem_namespaces` 和
+`checks.network_namespaces`。每项给出 `status`（`available`、`unavailable`、`unknown`
+或 `unsupported`）和 `reason`。`unknown` 不是通过；`unsupported` 也可能仅表示该平台未实现
+此项探测。FUSE 检查只打开设备，不挂载。`vm` 包含 [VM 报告](#vm-check)；
+`next_steps` 分别给出 `host`、`root`、`image` 和 `staged_bind` 的下一步建议。
+`cli_version` 表示当前构建的版本。只有四项 Host 检查都是 `available` 时，
+`host_checks_passed` 才为 true，不受 VM 可用性的影响。
 
 ### VM 可用性预检 {#vm-check}
 

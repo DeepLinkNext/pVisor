@@ -111,17 +111,19 @@ fn verified_digest(
     );
     Ok(digest)
 }
-pub(super) fn current_executable() -> anyhow::Result<Executable> {
+pub(super) fn verified_executable() -> anyhow::Result<Executable> {
     let path = fs::canonicalize(std::env::current_exe()?)?;
     let m = fs::symlink_metadata(&path)?;
-    Ok(Executable {
+    let executable = Executable {
         path,
         device: m.dev(),
         inode: m.ino(),
         digest: running_digest()?,
-    })
+    };
+    validate_executable(&executable)?;
+    Ok(executable)
 }
-pub(super) fn validate_executable(executable: &Executable) -> anyhow::Result<()> {
+fn validate_executable(executable: &Executable) -> anyhow::Result<()> {
     for parent in executable.path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent)?;
         #[cfg(target_os = "linux")]

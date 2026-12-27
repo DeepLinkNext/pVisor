@@ -331,15 +331,8 @@ fn command(
         .clone()
         .context("this Session has no OverlayFS workspace")?;
     let rootstage = overlay.target == Path::new("/");
-    if let Some(scope) = &record.project_apply_scope
-        && rootstage
-    {
-        scope.validate()?;
-    }
+    check_comparison_roots(&record, &overlay)?;
     let target_scope = record.project_apply_scope.as_ref().filter(|_| !rootstage);
-    if let Some(scope) = target_scope {
-        scope.validate_target(&overlay.target)?;
-    }
     let boundary = if rootstage && !request.rootfs {
         ensure!(
             record.completion_protocol.is_some(),
@@ -442,7 +435,7 @@ fn command(
             "apply plan changed (approved selection no longer matches); preview again"
         );
         set_remaining(response, changes, prefix);
-        response.status = if request.dry_run {
+        response.status = if request.dry_run && selection.paths.is_empty() {
             "ready"
         } else {
             "no_changes"
@@ -515,6 +508,9 @@ fn command(
         response.status = "no_changes".into();
         return Ok(());
     }
+    if approval.is_none() && !request.rootfs && !selection.paths.is_empty() {
+        check_path_ambiguity(response, &selection.paths, &std::env::current_dir()?)?;
+    }
     context.check(&record)?;
     if let Some(scope) = &record.project_apply_scope {
         scope.validate()?;
@@ -561,6 +557,46 @@ fn command(
     response.status = "applied".into();
     Ok(())
 }
+// An inventory ID alone does not confirm which of two same-named paths was intended.
+fn check_path_ambiguity(
+    response: &ApplyCommandResponse,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> anyhow::Result<()> {
+    let target = response
+        .scope
+        .target
+        .as_deref()
+        .context("missing project target")?;
+    let Ok(subdir) = cwd.strip_prefix(target.canonicalize()?) else {
+        return Ok(());
+    };
+    if subdir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let relative: PathBuf = path
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        let local = subdir.join(&relative);
+        if response
+            .selected
+            .iter()
+            .any(|c| c.relative_path().starts_with(&relative))
+            && response
+                .candidates
+                .iter()
+                .any(|c| c.relative_path().starts_with(&local))
+        {
+            anyhow::bail!(
+                "ambiguous --path {path:?}: paths are relative to project root {target:?}, not the current directory. Both {relative:?} and {local:?} match staged changes. Preview the intended project-relative path with --dry-run --diff and confirm with --approved, or use --interactive"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn apply_execution_evidence(
     before: &[core::ApplyRecord],
     ledger: Option<&[core::ApplyRecord]>,
@@ -741,6 +777,24 @@ fn map_selection(
         includes: selection.includes.iter().map(scoped).collect(),
         excludes,
     })
+}
+
+pub(super) fn check_comparison_roots(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+) -> anyhow::Result<()> {
+    if let Some(scope) = &record.project_apply_scope {
+        if overlay.target == Path::new("/") {
+            scope.validate()?;
+        } else {
+            scope.validate_target(&overlay.target)?;
+        }
+    }
+    for root in std::iter::once(&overlay.target).chain(&record.overlay_lowers) {
+        std::fs::read_dir(root)
+            .with_context(|| format!("comparison target unavailable: {root:?}; preserve the stage and check the original workspace"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn inventory_lowers<'a>(
@@ -1978,7 +2032,7 @@ mod tests {
         unmatched.all = false;
         unmatched.selection.paths = vec!["not-staged".into()];
         let response = run(unmatched);
-        assert_eq!(response.status, "ready", "{:?}", response.blockers);
+        assert_eq!(response.status, "no_changes", "{:?}", response.blockers);
         assert!(response.selected.is_empty() && response.required.is_empty());
         assert_eq!(response.remaining.in_scope, Some(2));
         assert!(

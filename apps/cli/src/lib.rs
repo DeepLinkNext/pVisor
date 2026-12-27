@@ -16,6 +16,7 @@ mod container_args;
 mod daemon;
 #[cfg(unix)]
 mod docker;
+mod doctor;
 #[cfg(unix)]
 mod features;
 mod help;
@@ -28,7 +29,6 @@ mod session;
 #[cfg(unix)]
 mod templates;
 mod terminal;
-#[cfg(unix)]
 mod vm_check;
 // Parse the actual Windows frontend on Unix test hosts as well. This does not
 // run WHP or substitute a fake container store for hardware acceptance.

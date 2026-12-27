@@ -19,6 +19,37 @@ The replay frontend imports only `pvisor_replay::api` and its declared traits;
 one `ReplayRequest` trait owns JSON loading and execution. Error classification
 uses `ReplayErrorKind`; message and locations are read from the error record.
 
+## Check local prerequisites
+
+Run `pvisor doctor` in the same environment as the intended command. It
+does not launch a workload, pull an image, contact an external service or
+create a Session, container or daemon. It can start short-lived sandbox probes
+and create an empty VM. It does not change installation or device permissions.
+
+`pvisor doctor --json` writes one schema-1 object (`operation: "doctor"`,
+`cli_version`, `platform`, `architecture`, `scope`, `checks`, `host_checks_passed`,
+`vm`, `next_steps`). `host_checks_passed` requires all four local checks to be
+available; it is independent of VM firmware and does not certify a launch. Exit `0`
+means the report was written, not that a launch will succeed. Output errors
+return `1`, invalid operands `2` and unknown options `125`.
+
+- `checks` maps `owner_executable`, `fuse`, `filesystem_namespaces` and
+  `network_namespaces` to `status` and `reason`. `available` applies only to
+  the stated check; `unavailable` records a failed prerequisite, `unknown`
+  an inconclusive or skipped probe, and `unsupported` a platform mismatch.
+- Unix uses the Session owner's executable trust and identity checks. Linux
+  opens `/dev/fuse` read/write without mounting it. After owner verification,
+  separate temporary launcher probes test user/mount/PID namespaces with a
+  synthetic root and user/mount/network namespaces with private loopback.
+  Failure does not identify which step failed. Neither probe tests the
+  combined `@host` workflow, FUSE helpers or writeback.
+- `vm` uses the `vm-check` report below. On Windows the empty VM probe is
+  unsupported; this leaves WHP access unknown. Firmware discovery does not
+  verify guest boot.
+- `next_steps` gives guidance for `host` (`@host`), `root` (`@root`),
+  `image` (`run IMAGE`) and `staged_bind` (`:stage`). No check authorizes
+  bypassing launch-time controls.
+
 ## Inspect VM availability
 
 `pvisor vm-check --json` is a separate current-process VM preflight. It opens
@@ -166,7 +197,7 @@ alphabetically within each group:
 | Core changes | `apply`, `drop`, `review` |
 | State management | `checkpoint`, `fork`, `resume`, `status`, `suspend` |
 | Optional integrations | `replay` when the trusted companion is installed; otherwise this group is omitted |
-| Infrastructure | Built-in `daemon`, `feature`, `vm-check` |
+| Infrastructure | Built-in `daemon`, `doctor`, `feature`, `vm-check` |
 | Legacy entry points | `spawn` |
 
 Use `pvisor container --help` to list commands and aliases. Both
@@ -182,7 +213,9 @@ pvisor run --name coding --network none @host sh -c 'echo hello > hello.txt'
 pvisor review coding --diff
 ```
 
-Use the `apply` command printed by `review` with your chosen relative path.
+Interactive review suggests the named picker. Check its current target and
+selection before confirming. For a separate approval, check `pvisor review coding --details --diff`
+and use its `apply` suggestion with your chosen relative path.
 It pins the stage and includes `--reviewed ID`. Scripts can take the same ID
 from `review --json` at `review_context.review_id`. If unavailable, do not
 fall back to an unguarded apply. Checkpoints and stages with a pending or
@@ -202,11 +235,26 @@ This binds the selected entries and required dependencies, not just the
 inventory. The picker uses the same binding. These IDs detect drift; they
 do not authenticate the approver. See the [offline exercise](../../examples/pvisor/02-changeset-management/README.md).
 
-After partial acceptance, review the remaining inventory again. Use the new
+Text dry runs print a copyable `--approved` command for a ready selection
+with shell-safe arguments. A skipped or truncated `--diff` suppresses the
+command. Running without `--approved` starts a new decision.
+
+After partial acceptance, review the remaining inventory again. With terminal
+input, plain `drop SOURCE` prompts by default and requires terminal output.
+Use `drop -i SOURCE` to require both terminals explicitly. Without `--reviewed`,
+redirected input or `--json` retains immediate discard unless `-i` is required.
+The prompt shows every remaining path. Enter cancels (130); `y` then
+Enter discards only if the inventory still matches the prompt. No stage locks
+are held while waiting for input. In scripts, use the new
 `drop SOURCE --reviewed ID` suggestion only to discard **all** of it, including
 changes outside project scope. `drop --json` reports `dropped` or
 `already_dropped` on success. A pending apply blocks discard. Retrying an
 already committed discard can finish cleanup; it never undoes accepted writes.
+
+`rm -i NAME` confirms discard and name release for one stopped `@host` or
+`@root` task with pending changes. The two operations are not atomic. If name
+release fails after discard, check `ps -a --no-trunc` before retrying plain `rm`.
+Image containers, multiple names, force and volume removal are not supported by `-i`.
 
 `spawn` is planned for retirement, with no removal date set. Keep it available
 for experiments, replay and plugin capability probes. The notice appears in
@@ -222,7 +270,12 @@ admin listeners default to `127.0.0.1:0`; fixed ports are used as supplied.
 changeset, not peak disk usage. An over-limit successful command produces a
 failed Session and a nonzero CLI status; its staged changes remain reviewable.
 
-`spawn --result-file FILE` atomically publishes the finalized Core `RunResult`
+Choose a new `--result-file` path for each run, preferably outside the project.
+This host output is not staged; `drop` cannot remove it. Existing files,
+directories and symlinks are refused before launch. A destination created
+during execution is never replaced; inspect the task before retrying.
+
+`spawn --result-file FILE` publishes the finalized Core `RunResult`
 as plain JSON, including failed workloads and nonzero exit codes. Relative paths
 use the launch directory; missing parent directories are created, and the result
 file is owner-only (`0600`). Publication follows Execution completion and preserves
@@ -258,6 +311,11 @@ stdin and stdout are terminals; explicit `--path`, `--include` or `--all`
 executes without prompting unless
 `--interactive` is requested. `--all --exclude GLOB` is allowed; `--all` cannot
 combine with `--path` or `--include`. Exclusions alone require `--interactive`.
+Paths start at the project root, not the shell directory. If both spellings
+match, preview and use `--approved` or choose interactively. A zero-match
+`--path` preview returns `no_changes` without an approval ID. With `--json-diff`,
+check `diff_summary.complete` before relying on the selected text diff;
+skipped entries and truncation make it false. Inspect dependencies separately.
 See the [apply reference](../../docs/src/en/reference/cli.md#apply) for the complete
 argument, JSON and exit-code contracts.
 
@@ -304,9 +362,19 @@ Full Run records and per-path tables are not returned. Live owners also provide
 committed and pending records. `review SOURCE --history [--json]` lists
 batch IDs, phases and paths without recovering or retrying writes. A missing
 `review_id` blocks approval; check `review_context.unavailable_reason`.
+`review_context.file_view: target_unavailable` withholds the current inventory
+when the comparison root is unavailable. History remains independent of it.
+Lifecycle-only status reports `writeback_checked: false`, even after completion.
 Use checkpoint list/review and the retained owning records for details. Live
 protocol 2 reports an incompatible old owner instead of guessing its schema;
 drain old Sessions through their owning executable before replacing an installation.
+
+`review` counts project, environment and unclassified paths and prioritizes
+deletions, type changes and opaque directories in its eight-path project summary.
+`review --files` lists the complete path inventory without contents or logs.
+Use `review --details` or `status --review` for the execution evidence and
+guarded discard command. `review --json`
+retains the full manifest. `--details` can accompany `--diff`, not `--history` or `--json`.
 
 `review --diff` and apply preview read regular files through component-wise
 no-follow descriptors, including ancestors of the recorded roots. Symlinks,
@@ -402,7 +470,8 @@ command-derived grants and no Gateway capture. Scoped network policies and
 configured Gateway routes conflict with this mode. Existing experiments needing
 the cooperative proxy can still use `spawn --safe --executor host`.
 `--name` names the container; `-i` and
-`-t` request inherited stdio (`-t` requires an existing terminal). Other container
+`-t` request inherited stdio (`-t` requires an existing terminal). Otherwise
+`@host` detaches terminal stdin without changing redirected files or pipes. Other container
 options, including bind mounts, detached operation and guest limits, are rejected.
 Both `@host` and `@root` accept `--timeout`, `--result-file` and
 `--no-agent-defaults` through the native task launch path. Image targets
@@ -503,10 +572,12 @@ pvisor apply ./experiment --path src --dry-run --json
 The picker starts with nothing checked when no positive selection was supplied.
 Use ↑/↓ to move, Space to toggle the eligible subtree (`[~]` indicates a
 partial selection), `a` for all eligible paths, `n` for none,
-`d` for a diff, Enter for preview, and `q` to cancel. Preview offers `a` to apply,
+`d` for a diff, Enter for preview, and `q` to cancel. Preview offers `y` to apply,
 `b` to go back, `d` for a diff, and `q` to quit. Explicit selection with
 `--interactive` preselects matching paths. Execution checks the preview's
 expected-plan token; a changed plan requires a fresh preview and confirmation.
+The picker verifies the selection ID internally. Noninteractive previews and
+JSON retain approval IDs for handoff. A recovery warning still shows the batch ID.
 `--dry-run --diff` collects the text under the preview's observation locks.
 Requesting a diff from an existing picker preview rechecks that plan first.
 No lock is held while waiting for confirmation. Stop external writers to the
@@ -621,6 +692,12 @@ compressed replay runtime. See the runtime's independent-container contract.
 
 `pvisor run IMAGE`, `run @host` and `run @root` share `ps`, `inspect` and
 `wait`. Each container ID is its Session ID. Use `ps -a` after exit.
+In a terminal, `ps -a` adds `CHANGES` when the listed containers include a
+staged profile or bind. It uses the aggregate inspect state, not a tree scan:
+`staged` does not guarantee a nonempty inventory. Redirected tables, `-q`
+and `--format` retain their existing shapes. Use `review NAME --files` for
+actual paths. For staged output use `export NAME --path FILE -o NEW_DIR`
+instead of `cp`; export does not clear pending changes.
 Foreground targets register their names in `PVISOR_RUN_HOME`; image containers
 live in `PVISOR_DOCKER_HOME`. Keep both settings stable. A name must be unique
 across the selected homes. Without `--name`, a foreground target uses its ID.
@@ -1289,7 +1366,7 @@ pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
 pvisor review edit --diff
 pvisor apply edit --path src --dry-run --diff
 pvisor apply edit --path src
-pvisor drop edit
+pvisor drop -i edit
 pvisor rm edit
 ```
 

@@ -115,22 +115,28 @@ unshare --user --map-root-user true
 
 ## 3. 检查安装 {#verify-installation}
 
-在已激活安装环境的终端运行：
+先在已激活安装环境的终端运行 `pvisor doctor`。看到 `Host checks passed` 即可
+[尝试本机脚本](first-run.md#agent-style)，不要求 VM 固件。若找不到 `doctor` 或要排查版本混用，再核对：
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
+pvisor review --help
 pvisor apply --help
 pvisor drop --help
 ```
 
-先核对 CLI 路径。发行版和开发版可能显示相同的版本号。镜像示例要求 `run` 能接收镜像参数。
-Linux 暂存演示要求 `run` 帮助中有 `@host`、`apply` 中有 `--interactive`，
-并且 `drop` 中有 `--reviewed` 以便按审查结果清理。可选的自动化还需要 `apply` 支持 `--reviewed`。
+先核对 CLI 路径。按上面的 pip 命令安装后，路径应为 `$HOME/.venvs/pvisor/bin/pvisor`。
+若指向其他 CLI，请重新激活虚拟环境，或将目标 `bin` 目录放到 `PATH` 最前面再检查。
+发行版和开发版可能显示相同的版本号。
 
-例如，`main` 的 `672f6884` 支持 `@host` 和选择器，但没有 `apply --reviewed`。
-`devel` 的 `509cbe62` 有该选项，但没有 `drop --reviewed`。若有所需选项缺失，
+镜像示例要求 `run` 能接收镜像参数。Linux 暂存演示要求 `run` 帮助中有 `@host`、
+`--name` 和 `--network`，`review` 中有 `--diff` 和 `--files`，`apply` 中有 `--interactive`
+和 `--path`，`drop` 中有 `--interactive` 和 `--reviewed` 以便按审查结果清理。
+[可选的自动化](first-run.md#automation)还需要 `apply` 支持 `--reviewed` 和 `--approved`。
+
+所有安装渠道（包括 Nightly）都要检查。若有所需选项缺失，
 请[构建包含该选项的版本](#nightly-source)并重新检查，或改用镜像示例。
 不要用 `pvisor -- COMMAND` 替代：旧构建可能直接写入宿主，新构建可能启动 VM。
 

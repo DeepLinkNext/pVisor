@@ -167,6 +167,7 @@ impl SessionService {
         let mut review_id = None;
         let mut unavailable_reason = Some("no_retained_stage");
         let mut apply_summary = None;
+        let mut file_view = "staged_upper_with_external_lowers";
         if let Some(overlay) = &record.overlay {
             let status = crate::runtime::overlay_status(overlay)?;
             let filesystem = bundle
@@ -180,7 +181,12 @@ impl SessionService {
             filesystem.whiteouts = status.whiteouts;
             filesystem.sample_paths = status.sample_paths;
             let lowers = super::apply_command::inventory_lowers(&record, overlay);
-            filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            // Without the baseline, an existing modification can look like a new file.
+            let unavailable = overlay.state == OverlayState::Staged
+                && super::apply_command::check_comparison_roots(&record, overlay).is_err();
+            if !unavailable {
+                filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            }
             unavailable_reason = if checkpoint_id.is_some() {
                 Some("checkpoint")
             } else {
@@ -192,6 +198,8 @@ impl SessionService {
                         apply_summary = Some(summary);
                         if pending {
                             Some("pending_apply")
+                        } else if unavailable {
+                            Some("target_unavailable")
                         } else if overlay.state != OverlayState::Staged {
                             Some("stage_not_staged")
                         } else {
@@ -207,6 +215,10 @@ impl SessionService {
                     }
                 }
             };
+            if unavailable {
+                file_view = "target_unavailable";
+                bundle.filesystem = None;
+            }
         }
         let review_context = ReviewContext {
             review_id,
@@ -216,7 +228,7 @@ impl SessionService {
             execution_id: record.execution_id.clone(),
             checkpoint_id,
             workspace_generation: record.overlay.as_ref().map(|overlay| overlay.generation),
-            file_view: "staged_upper_with_external_lowers",
+            file_view,
             execution_evidence: "historical_bundle",
         };
         Ok(ReviewResponse {

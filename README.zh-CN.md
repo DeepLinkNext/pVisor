@@ -16,38 +16,60 @@
 
 </div>
 
-pVisor 兼容一组常用 Docker CLI 命令，并提供审查和接收 Agent 改动的命令。
+pVisor 让你先运行工具或 Agent，再决定保留哪些文件改动。Linux 本地脚本用 `run @host`，
+镜像容器用 `:stage` 挂载项目。暂存只控制写回，不会阻止读取或撤销外部操作。
 
 - **更好的隔离性**：每个从镜像启动的容器使用[独立的 Linux 内核](docs/src/zh/security/executor-boundaries.md)，减少 Agent 运行工具时对宿主和其他任务的影响。
 - **更节约资源**：启用[内存页共享](docs/src/zh/benchmarks/vm-memory/index.md)后，多个 Agent 使用相同的工具和库时，宿主只需为共享页保留一份副本。
 - **提速智能体应用**：[惰性镜像](docs/src/zh/benchmarks/lazy-image-startup.md)按需加载内容，Agent 不必等整个镜像下载完就能开始运行工具。
 
-在 Linux 上，用 `:stage` 挂载项目，Agent 的文件改动就不会直接写回工作区。容器退出后，用 `review` 查看差异、`apply` 接收选中的路径、`drop` 丢弃其余改动。
-
 ## 快速开始
+
+**已经会用 Docker？** 先[运行熟悉的镜像命令](#运行容器)。在 Linux 上，再试试
+[`-v ./project:/work:stage`](docs/src/zh/start/first-run.md#docker-stage)：
+镜像和脚本不用改，容器退出后再决定把哪些文件写回项目。
+
+已安装 CLI？直接[运行本地脚本](#在-linux-上审查本机工具的改动)或[运行容器](#运行容器)。
+还没安装？先看[安装指南](docs/src/zh/start/installation.md)。使用本仓库的默认
+[源码构建](docs/src/zh/start/installation.md#nightly-source)时，在仓库根目录执行
+`export PATH="$PWD/target/debug:$PATH"`，后续步骤都在同一终端完成。
+
+<details>
+<summary>只有源码和已构建的 CLI？不用 FUSE 或 VM 也能体验审查</summary>
+
+准备好当前 Unix CLI、Python 3.10+ 和 `diff`，在源码仓库根目录运行（按需替换二进制路径）：
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+```
+
+预期看到一项删除提案，以及扩大选择被拒绝。无需 VM、FUSE、账号或真实任务。
+可以在临时项目中[继续体验接受改动](examples/pvisor/02-changeset-management/README.md)。
+
+</details>
 
 ### 在 Linux 上审查本机工具的改动
 
 让 Shell 写两个文件，最后只保留问候文件。请在具备 [FUSE 和用户命名空间](docs/src/zh/start/installation.md#linux-setup)
 的 Linux x86_64 上使用交互式终端。无需 VM 镜像或模型账号。Apple Silicon 用户可以[运行容器](#运行容器)。
 
-使用[源码构建](docs/src/zh/start/installation.md#nightly-source)，或先检查现有 CLI。
-`v0.4.0` 发布源码没有 `@host`，仅凭 pip 安装成功无法确定是否支持。
+先在实际运行任务的终端检查 Host 条件：
 
 ```bash
-pvisor run --help
-pvisor apply --help
-pvisor drop --help
+pvisor doctor
 ```
 
-完整演示要求 `run` 帮助中有 `@host`、`apply` 中有 `--interactive`、`drop` 中有 `--reviewed`。
+看到 `Host checks passed` 就可以尝试下面的演示，无需 VM 固件。否则先处理未通过的检查。
+没有 `doctor`？请[核对安装路径和构建能力](docs/src/zh/start/installation.md#verify-installation)。
+`v0.4.0` 标签没有 `@host`，不能只看版本号。
+
 使用未占用的容器名（这里用 `edit-demo`）和新目录。在同一终端分段执行，遇到错误或结果不符就停止。
 
 ```bash
 mkdir pvisor-demo && cd pvisor-demo && pwd
 ```
 
-记下项目路径。`@host` 使用本机工具并暂存工作区写入：
+记下项目路径。`@host` 暂存当前工作区的写入；跨目录任务请从共同父目录启动：
 
 ```bash
 pvisor run --name edit-demo --network none @host sh -c '
@@ -71,7 +93,7 @@ pvisor apply edit-demo --interactive --path hello.txt
 ```
 
 按 `d` 查看差异。**仅在预览中**，确认目标与 `pwd` 一致，且唯一改动是新增内容为
-`Hello from pVisor` 的 `hello.txt` 后才按 `a`。否则按 `q` 退出并停止。
+`Hello from pVisor` 的 `hello.txt` 后才按 `y`。否则按 `q` 退出并停止。
 选择器中的 `a` 表示全选。
 
 写回成功后，检查项目并审查剩余改动：
@@ -82,10 +104,15 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 pvisor review edit-demo --diff
 ```
 
-预期输出 `Hello from pVisor` 和 `scratch.txt: absent`。核对全部审查结果，包括项目差异之外的改动。
-仅当剩余改动只有 `scratch.txt`
-且确定不需要它时，执行**本次审查建议的整条带 `--reviewed` 的 `pvisor drop` 命令**。
-写回前的 ID 已失效。没有建议命令或执行失败就停下并保留暂存区。丢弃成功后才释放容器名：
+预期输出 `Hello from pVisor` 和 `scratch.txt: absent`，差异里只剩 `scratch.txt`。
+以下命令会先列出本次要丢弃的全部路径，**保留 `-i`**：
+
+```bash
+pvisor drop -i edit-demo
+```
+
+确认目录正确、只列出 `scratch.txt`，且显示 `0 environment; 0 unclassified`，才输入 `y` 回车。
+直接回车取消。若有变化或命令失败，保留现场，不要去掉 `-i` 重试。丢弃成功后再释放名称：
 
 ```bash
 pvisor rm edit-demo
@@ -102,6 +129,7 @@ pvisor rm edit-demo
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
+command -v pvisor
 pvisor --version
 ```
 
@@ -117,9 +145,27 @@ pvisor run --rm alpine:3.20 echo hello
 预期输出 `hello`。命令在独立 Linux VM 中执行，退出后删除该容器。首次使用会下载镜像。
 [Docker 上手教程](https://deeplinknext.github.io/pVisor/zh/start/first-run/#docker-style)
 包含保持沙箱运行、执行后续命令、检查状态和清理的步骤。
+
+| 想做什么 | 挂载方式 | 写入何时进入宿主项目 |
+| --- | --- | --- |
+| 只读源码 | `:ro` | 不能通过该挂载写入 |
+| 直接生成文件 | `:rw` | 立即写入 |
+| 先检查再接收 | `:stage`（Linux） | 仅在 `apply` 后；用 `--name`，不加 `--rm` |
+
 当前提供实验性的 Docker 兼容命令子集，包括基于镜像的
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental)；
 不提供 Docker Engine API，也不支持完整的 Compose 规范。
+
+### 按任务选择运行环境
+
+| 目的 | 选择 | 注意事项 |
+| --- | --- | --- |
+| 在 Linux 上离线运行本地脚本，审查改动 | [`run @host`](docs/src/zh/start/first-run.md#agent-style) | 使用宿主内核，暂存工作区改动。只支持 `--network none`，无法落实所需控制时拒绝启动。 |
+| 使用独立内核，限制工具可见的宿主文件 | `run IMAGE` | 把工具装进镜像，只挂载必要目录。Linux 上需审查时用 [`:stage`](docs/src/zh/reference/cli.md#container-staged-binds)，不用 `:rw`。要让 guest 离线执行，指定 `--network none`。 |
+| 在 VM 内复用宿主工具，无需镜像 | [`run @root`](docs/src/zh/reference/cli.md#run-host-tools)（Linux x86_64/KVM） | guest 默认断网。写入会暂存，但 VM 能读取实时宿主文件，包括可读的凭据。 |
+
+暂存只控制写回，不限制读取或联网。需要远程模型时，启动前先[选择凭据和网络策略](docs/src/zh/guides/agents/index.md#controls)。
+`drop` 无法撤销 API 调用、数据库写入、费用或已合入的文件。
 
 ### 当前源码中的命令简写
 
@@ -132,10 +178,9 @@ Docker 资源查找失败时不会回退到原生任务。
 Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查找的可执行文件。
 
 使用简写前先看 `pvisor --help`，旧构建可能直接在宿主上执行命令。
-当前 `devel` 源码在 Linux x86_64/KVM 上将 **`pvisor -- COMMAND` 解释为 `pvisor run @root COMMAND`**。
-命令在 VM 中执行，默认断网，写入暂存待审查。VM 可以读取宿主上可读的文件，包括凭据。
-启动失败不会回退到宿主执行。需要交互式 Shell 时用 `run -it @root`。
-要沿用原来的宿主直写行为，请显式使用 `pvisor spawn -- COMMAND`。
+当前源码在 Linux x86_64/KVM 上将 **`pvisor -- COMMAND` 解释为 `pvisor run @root COMMAND`**。
+启动失败不会回退到宿主执行。在 `--` 前加 `--timeout` 等原生任务选项会改走 `spawn`。
+普通宿主 `spawn` 默认直写；`spawn --safe` 暂存工作区改动，但可能按程序名放行模型 API。
 
 ### 用 Agent 完成一个任务
 
@@ -145,10 +190,6 @@ Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查�
 
 > 开发者预览：Agent 免审批运行仍需验证云模型和审批行为，
 > 已有的受控客户端测试见 Agent 指南。pVisor 不会自动关闭 Agent 或 IDE 的审批。
-
-`@host` 使用 `spawn --safe` 预设，无法落实所需控制时会拒绝启动。普通 `spawn` 任务默认在宿主上直接写入工作区。
-接收或丢弃文件不会撤销远端 API 调用、数据库写入、费用，也不会撤销已经合入的文件。
-详见[安全边界](https://deeplinknext.github.io/pVisor/zh/security/)。
 
 <a id="linux-预览宿主工具与容器暂存挂载"></a>
 
@@ -169,7 +210,7 @@ pvisor review edit --diff
 pvisor apply edit --interactive --path hello.txt
 ```
 
-按 `d` 预览所选文件。进入预览后，仅在写回目标和差异与审查结果一致时按 `a`。
+按 `d` 预览所选文件。进入预览后，仅在写回目标和差异与审查结果一致时按 `y`。
 写回成功后先验证文件，再清理容器：
 
 ```bash
@@ -180,10 +221,6 @@ cat project/hello.txt && pvisor rm edit
 记录的宿主来源写回，不能接收 instance rootfs 的改动。退出后再审查；多个暂存挂载需用
 `--mount` 选择。暂存挂载不能使用 `--rm` 或混合直接可写挂载。有剩余候选时，先按需
 丢弃再删除实例。挂载选择和生命周期见[容器暂存挂载](docs/src/zh/reference/cli.md#container-staged-binds)。
-
-在 Linux x86_64/KVM 上，`main` 构建还可以用 [`pvisor run @root` 运行宿主已安装的工具](docs/src/zh/reference/cli.md#run-host-tools)，
-无需拉取镜像。它可以读取实时宿主文件系统，包括可读的凭据。用 `-v ../experiment:/:stage`
-选择暂存改动的位置。
 
 ## 执行与集成
 

@@ -5,6 +5,17 @@ use pvisor_core::overlay::{ApplyRecordState, OverlayState};
 
 const BINDING: &str = "pvisor.docker_staged_bind";
 
+/// An image selector needs an explicit, exact guest mount before stage lookup.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}; available guest targets: {targets:?}")]
+pub struct MountSelectionError {
+    reason: &'static str,
+    /// Resolved container ID for an unambiguous follow-up command.
+    pub id: String,
+    /// Staged guest destinations only, in configuration order.
+    pub targets: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ChangeState {
@@ -176,7 +187,7 @@ pub(super) fn validate_mounts(config: &mut Create) -> anyhow::Result<()> {
     );
     ensure!(
         !config.auto_remove,
-        "--rm conflicts with staged bind mounts; remove explicitly after review"
+        "--rm conflicts with staged bind mounts; omit --rm and use --name NAME. After exit: pvisor review NAME --files. Apply or discard remaining changes before pvisor rm NAME."
     );
     for mount in &mut config.mounts {
         validate_target(&mount.target)?;
@@ -287,45 +298,33 @@ impl Store {
             .enumerate()
             .filter(|(_, m)| m.staged)
             .collect();
-        let available = || {
+        let selection_error = |reason| {
             if staged.is_empty() {
-                return "no staged binds configured; only :stage binds support review/apply/drop"
-                    .to_owned();
+                return anyhow::anyhow!(
+                    "no staged binds configured; only :stage binds support review/apply/drop"
+                );
             }
-            let targets = staged
-                .iter()
-                .map(|(_, m)| format!("{:?}", m.target))
-                .collect::<Vec<_>>();
-            let mut message = format!("available guest targets: {}", targets.join(", "));
-            if let Some(path) = staged
-                .iter()
-                .filter_map(|(_, m)| m.target.to_str())
-                .find(|path| !path.chars().any(char::is_control))
-            {
-                let quoted = path.replace('\'', "'\\''");
-                message.push_str(&format!(
-                    ". Example: pvisor review {} --mount '{quoted}' --diff",
-                    instance.id
-                ));
+            MountSelectionError {
+                reason,
+                id: instance.id.clone(),
+                targets: staged.iter().map(|(_, m)| m.target.clone()).collect(),
             }
-            message
+            .into()
         };
         let (index, selected) = match mount {
             Some(target) => staged
                 .iter()
                 .copied()
                 .find(|(_, m)| m.target == target)
-                .with_context(|| {
-                    format!(
-                        "--mount must exactly name a staged bind guest target; {}",
-                        available()
-                    )
+                .ok_or_else(|| {
+                    selection_error("--mount must exactly name a staged bind guest target")
                 })?,
             None if staged.len() == 1 => staged[0],
-            None => bail!(
-                "container requires exactly one staged bind to omit --mount; {}",
-                available()
-            ),
+            None => {
+                return Err(selection_error(
+                    "container requires exactly one staged bind",
+                ));
+            }
         };
         ensure!(
             !instance.generation.is_empty(),
@@ -555,11 +554,38 @@ pub(super) struct PreviousStages {
     _partial: Vec<StagedRunLease>,
 }
 
-pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
+/// A stopped container still owns changes. The identifiers describe the
+/// blocked operation, not permission to discard or remove anything.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "container has unaccepted staged changes. Review first: pvisor review {selector} --diff. Resolve all stages before start/remove; export alone does not clear them."
+)]
+pub struct PendingStage {
+    /// Stable container identity at the failed operation.
+    pub id: String,
+    /// Catalog name at the failed operation.
+    pub name: String,
+    /// Exact guest destination for an image bind, absent for foreground tasks.
+    pub mount: Option<PathBuf>,
+    selector: String,
+}
+
+pub(super) fn require_resolved(
+    record: &RunRecord,
+    id: &str,
+    name: &str,
+    mount: Option<&Path>,
+) -> anyhow::Result<()> {
     let overlay = record.overlay.as_ref().context("missing stage overlay")?;
+    let selector = match mount.and_then(Path::to_str) {
+        Some(target) if !target.chars().any(char::is_control) => {
+            format!("{id} --mount '{}'", target.replace('\'', "'\\''"))
+        }
+        _ => id.to_owned(),
+    };
     ensure!(
         !pvisor_overlay_core::apply::has_pending_applies(overlay)?,
-        "container stage has pending apply ledger; reconcile before start/remove"
+        "container stage has pending apply ledger; do not retry or remove. Preserve the stage and target. Inspect: pvisor review {selector} --history"
     );
     if !matches!(
         overlay.state,
@@ -567,7 +593,12 @@ pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
     ) {
         ensure!(
             runtime::overlay_changes(overlay, &record.overlay_lowers)?.is_empty(),
-            "container has unaccepted staged changes; apply/drop before start/remove"
+            PendingStage {
+                id: id.into(),
+                name: name.into(),
+                mount: mount.map(Path::to_owned),
+                selector
+            }
         );
     }
     Ok(())
@@ -654,7 +685,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                 "failed admission has unexpected stage state; reconcile before start/remove"
             );
         }
-        require_resolved(&record)?;
+        require_resolved(&record, &instance.id, &instance.name, Some(&mount.target))?;
         previous._stages.push(Stage {
             record,
             _directory: directory,

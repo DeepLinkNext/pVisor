@@ -654,8 +654,23 @@ fn review_partial_apply_conflict_and_drop_preserve_accepted_and_host_changes() {
     let blocked = object(&f.run(&["--path", "skip.txt", "--dry-run", "--json"]), 3);
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(tree_snapshot(f.root.path()), before);
+    // The host edit changes the remaining proposal from an addition to a modification.
+    let stale = invoke("drop", &["--reviewed", remaining, "--json"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    // Drop takes the mutation lock even when the plan is stale.
+    let mut after = tree_snapshot(f.root.path());
+    let lock = Path::new("stage/session.lock");
+    let held = after.get_mut(lock).unwrap();
+    held.modified = before[lock].modified;
+    held.changed = before[lock].changed;
+    assert_eq!(after, before);
+    let refreshed = object(&invoke("review", &["--json"]), 0);
+    let current = refreshed["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(remaining, current);
+    assert_eq!(refreshed["filesystem"]["changes"][0]["path"], "skip.txt");
     for status in ["dropped", "already_dropped"] {
-        let dropped = object(&invoke("drop", &["--reviewed", remaining, "--json"]), 0);
+        let dropped = object(&invoke("drop", &["--reviewed", current, "--json"]), 0);
         assert_eq!(dropped["status"], status);
         assert_eq!(
             dropped["session_id"],
@@ -1033,7 +1048,62 @@ fn unresolved_source_is_one_json_error_and_diff_is_bounded_text() {
     fs::write(f.stage.join("upper/keep.txt"), b"binary\0payload").unwrap();
     let output = f.run(&["--path", "keep.txt", "--dry-run", "--diff"]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("binary (text diff unavailable)"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("pvisor apply "));
     assert_eq!(fs::read_dir(&f.target).unwrap().count(), 0);
+}
+
+#[test]
+fn printed_approval_preserves_shell_arguments_and_rejects_changed_inventory() {
+    for stale in [false, true] {
+        let f = Fixture::stopped();
+        let file = "one's $draft.txt";
+        f.observe(&[file, "other.txt", "skip.txt"]);
+        for name in [file, "other.txt", "skip.txt"] {
+            fs::write(f.stage.join("upper").join(name), "content\n").unwrap();
+        }
+        f.seal();
+        let preview = f.run(&[
+            "--path",
+            file,
+            "--path",
+            "other.txt",
+            "--include",
+            "*.txt",
+            "--exclude",
+            "skip.txt",
+            "--dry-run",
+            "--diff",
+        ]);
+        assert!(preview.status.success(), "{preview:?}");
+        let text = String::from_utf8(preview.stdout).unwrap();
+        let command = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pvisor apply "))
+            .unwrap();
+        assert!(command.contains("--approved selection-v1:"));
+        if stale {
+            fs::write(f.stage.join("upper/skip.txt"), "changed\n").unwrap();
+        }
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("exec \"$1\" apply {command}"),
+                "sh",
+                env!("CARGO_BIN_EXE_pvisor"),
+            ])
+            .current_dir(f.root.path())
+            .env("HOME", f.root.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if stale { 3 } else { 0 }),
+            "{output:?}"
+        );
+        assert_eq!(f.target.join(file).exists(), !stale);
+        assert_eq!(f.target.join("other.txt").exists(), !stale);
+        assert!(!f.target.join("skip.txt").exists());
+    }
 }
 
 #[test]
@@ -1061,6 +1131,7 @@ fn apply_diff_reports_final_file_truncation_without_false_exact_fit_warning() {
     clipped.insert(0, b'x');
     fs::write(f.stage.join("upper/keep.txt"), clipped).unwrap();
     let output = render(&args);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("pvisor apply "));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout)
             .matches("diff truncated at 262144 bytes")
@@ -1485,14 +1556,15 @@ try:
                 else:
                     assert b'[x]' not in output, bytes(output)
                     os.write(master, b'an\x1b[B\x1b[A \r'); state = 1
-            if state == 10 and b'[a] apply' in output:
+            assert b'selection-v1:' not in output and b'Selection ID:' not in output, bytes(output)
+            if state == 10 and b'[y] apply' in output:
                 rows, preview = output.rsplit(b'Enter preview, q quit', 1)[1].split(b'apply: ready', 1)
                 assert b'[~] "src"' in rows and b'[x] "src/a"' in rows and b'> [ ] "src/b"' in rows, bytes(output)
                 assert b'selected: 1' in preview and b'Added "src/a"' in preview, bytes(output)
                 assert b'required: 1' in preview and b'Added "src"' in preview.split(b'required: 1')[1], bytes(output)
                 assert b'"src/b"' not in preview and b'Would remain staged: 1' in preview, bytes(output)
                 if mode == 'tree_apply':
-                    os.write(master, b'a'); state = 5
+                    os.write(master, b'y'); state = 5
                 else:
                     output.clear(); os.write(master, b'b'); state = 11
             if state == 11 and picker_ready():
@@ -1501,54 +1573,60 @@ try:
             if state == 12 and b'Select at least one path.' in output:
                 assert output.count(b'[x]') == 3, bytes(output)
                 os.write(master, b'q'); state = 5
-            if state == 13 and b'[a] apply' in output:
+            if state == 13 and b'[y] apply' in output:
                 assert b'selected: 3' in output, bytes(output)
                 with open(os.path.join(stage, 'upper', 'src', 'c'), 'wb') as f: f.write(b'fresh\n')
-                output.clear(); os.write(master, b'a'); state = 14
-            if state == 14 and b'[a] apply' in output:
+                output.clear(); os.write(master, b'y'); state = 14
+            if state == 14 and b'[y] apply' in output:
                 assert b'plan changed' in output and b'[ ] "src/c"' in output, bytes(output)
                 preview = output.rsplit(b'apply: ready', 1)[1]
                 assert b'selected: 2' in preview and b'required: 1' in preview, bytes(output)
                 assert b'"src/c"' not in preview, bytes(output)
                 os.write(master, b'q'); state = 5
-            if state == 15 and b'[a] apply' in output:
+            if state == 15 and b'[y] apply' in output:
                 preview = output.split(b'apply: ready', 1)[1]
                 assert b'selected: 2' in preview and b'required: 0' in preview, bytes(output)
                 assert b'"src/a"' in preview and b'src/b' not in preview, bytes(output)
                 os.write(master, b'q'); state = 5
-            if state == 1 and b'[a] apply' in output:
+            if state == 1 and (b'[y] apply' in output or b'(apply blocked)' in output):
                 if mode == 'exclude_conflict':
                     assert b'blocker:' in output and b'(apply blocked)' in output, bytes(output)
                     assert b'No target changes were made (blocked during preflight)' in output, bytes(output)
-                    os.write(master, b'aq'); state = 5
+                    assert b'[y] apply' not in output, bytes(output)
+                    os.write(master, b'yq'); state = 5
                 else: assert b'selected: 1' in output, bytes(output)
                 if mode == 'exclude_conflict': pass
                 elif mode == 'refresh':
                     with open(os.path.join(stage, 'upper', 'fresh.txt'), 'wb') as f: f.write(b'fresh\n')
                     output.clear(); os.write(master, b'b'); state = 6
-                elif mode == 'apply': os.write(master, b'a'); state = 5
+                elif mode == 'apply':
+                    output.clear(); os.write(master, b'a'); state = 16
                 elif mode == 'changed':
                     with open(os.path.join(stage, 'upper', 'keep.txt'), 'wb') as f: f.write(b'changed after preview\n')
-                    output.clear(); os.write(master, b'a'); state = 3
+                    output.clear(); os.write(master, b'y'); state = 3
                 else: os.write(master, b'b'); state = 2; output.clear()
+            if state == 16 and b'[y] apply' in output:
+                assert b'Nothing applied' in output, bytes(output)
+                assert not os.path.exists(os.path.join(root, 'project', 'keep.txt')), bytes(output)
+                os.write(master, b'y'); state = 5
             if state == 2 and picker_ready():
                 os.write(master, b'q'); state = 5
             if state == 4 and b'Select at least one path.' in output:
                 output.clear(); os.write(master, b'a\r'); state = 8
-            if state == 8 and b'[a] apply' in output:
+            if state == 8 and b'[y] apply' in output:
                 assert b'selected: 1' in output and b'"skip.txt"' in output, bytes(output)
                 assert b'"keep.txt"' not in output.split(b'selected: 1', 1)[1], bytes(output)
                 os.write(master, b'q'); state = 5
-            if state == 9 and b'[a] apply' in output:
+            if state == 9 and b'[y] apply' in output:
                 assert b'selected: 1' in output and b'"skip.txt"' in output, bytes(output)
                 assert b'(apply blocked)' not in output, bytes(output)
                 assert b'"keep.txt"' not in output.split(b'selected: 1', 1)[1], bytes(output)
-                os.write(master, b'a'); state = 5
+                os.write(master, b'y'); state = 5
             if state == 6 and picker_ready() and b'"fresh.txt"' in output:
                 os.write(master, b'q'); state = 5
             if state == 7 and picker_ready():
                 os.write(master, b'q'); state = 5
-            if state == 3 and b'plan changed' in output and b'[a] apply' in output:
+            if state == 3 and b'plan changed' in output and b'[y] apply' in output:
                 assert not os.path.exists(os.path.join(root, 'project', 'keep.txt')), bytes(output)
                 os.write(master, b'q'); state = 5
         if b'RESTORED:' in output and output.endswith(b'\n'): break
@@ -1612,6 +1690,10 @@ fn real_pty_picker_partial_directory_apply_leaves_unchecked_child() {
     f.seal();
     let output = run_pty(&f, "tree_apply", 65536);
     assert!(output.contains("Remaining staged: 1"), "{output}");
+    assert!(
+        output.contains("--files") && output.contains("pvisor drop -i "),
+        "{output}"
+    );
     assert_eq!(fs::read(f.target.join("src/a")).unwrap(), b"kept\n");
     assert!(!f.target.join("src/b").exists());
     assert_eq!(fs::read(f.stage.join("upper/src/b")).unwrap(), b"pending\n");

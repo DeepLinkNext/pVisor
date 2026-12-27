@@ -216,7 +216,15 @@ pub(super) fn cp(args: Copy) -> anyhow::Result<i32> {
         copy_endpoint(&args.destination)?,
     ) {
         (Some((container, path)), None) => {
-            Store::discover()?.copy_from(container, &path, Path::new(&args.destination))?
+            let store = Store::discover()?;
+            if let Err(error) = store.copy_from(container, &path, Path::new(&args.destination)) {
+                if let Ok(selected) = store.resolve_container(container)
+                    && let Some(hint) = staged_copy_hint(&selected, &path)
+                {
+                    bail!("{error:#}\n{hint}");
+                }
+                return Err(error);
+            }
         }
         (None, Some((container, path))) => {
             Store::discover()?.copy_to(Path::new(&args.source), container, &path)?
@@ -226,14 +234,133 @@ pub(super) fn cp(args: Copy) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+pub(super) fn review_commands(selector: &str, mounts: &[docker::Mount]) -> String {
+    let command = format!("pvisor review {selector} --files");
+    if mounts.iter().filter(|m| m.staged).count() <= 1 {
+        return command;
+    }
+    let mut commands = Vec::new();
+    for mount in mounts.iter().filter(|m| m.staged) {
+        if !mount
+            .target
+            .to_str()
+            .is_some_and(|s| !s.chars().any(char::is_control))
+        {
+            return format!("pvisor inspect {selector} --format '{{{{json .Pvisor.Changes}}}}'");
+        }
+        commands.push(format!(
+            "{command} --mount {}",
+            crate::terminal::shell::quote_path(&mount.target)
+        ));
+    }
+    commands.join("\n  ")
+}
+
+fn staged_copy_hint(container: &docker::Container, path: &Path) -> Option<String> {
+    use crate::terminal::shell::quote_path;
+    let selector =
+        crate::session::stage_source::container_argument(container.name(), container.id());
+    let mut hint =
+        format!("After exit, list staged project paths: pvisor review {selector} --files");
+    let project = match container {
+        docker::Container::Staged(binding) => binding.record().ok().and_then(|r| r.workspace),
+        docker::Container::Image(i) => {
+            let mut mounts = i.config.mounts.iter().filter(|m| m.staged);
+            let first = mounts.next()?;
+            if mounts.next().is_some() {
+                let commands = review_commands(selector, &i.config.mounts);
+                return Some(format!(
+                    "After exit, review each staged mount:\n  {commands}\nUse review --details for mount-specific export commands."
+                ));
+            }
+            Some(first.target.clone())
+        }
+    };
+    if let Some(root) = project
+        && let Ok(file) = path.strip_prefix(root)
+        && !file.as_os_str().is_empty()
+        && file
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && file
+            .to_str()
+            .is_some_and(|s| !s.chars().any(char::is_control))
+    {
+        hint.push_str(&format!(
+            "\nIf listed, export to a new directory outside the project:\n  pvisor export {selector} --path={} -o ../build-results\nCheck ../build-results/files/ and manifest.json. Export keeps changes staged.",
+            quote_path(file)
+        ));
+    } else {
+        hint.push_str("\nFor a listed path, use pvisor export with --path relative to the project root and -o NEW_DIRECTORY.");
+    }
+    Some(hint)
+}
+
 pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
+    if args.interactive {
+        let [selector] = args.containers.as_slice() else {
+            bail!("rm -i requires exactly one stopped @host or @root container");
+        };
+        let container = store.resolve_container(selector)?;
+        let docker::Container::Staged(binding) = &container else {
+            bail!(
+                "rm -i only releases a stopped foreground task. For image containers, review each :stage bind separately before rm."
+            );
+        };
+        let record = binding.record()?;
+        record.require_stopped()?;
+        let code =
+            Frontend::new()?.call(SessionCommand::Drop(crate::session::status::SelectArgs {
+                release: Some((record.run_id.clone(), container.name().to_owned())),
+                selector: record.stage_dir(),
+                output_dir: pvisor::default_run_home(),
+                interactive: true,
+                reviewed: None,
+                mount: None,
+                container: None,
+                json: false,
+            }))?;
+        if code != 0 {
+            return Ok(code);
+        }
+        store.release_discarded(&record, container.name()).with_context(|| format!(
+            "Changes discarded, but name release was not confirmed. Check pvisor ps -a --no-trunc for {} before retrying rm", container.id()
+        ))?;
+        println!(
+            "Discarded remaining changes and released {}. Applied files and exports remain.",
+            container.name()
+        );
+        return Ok(0);
+    }
     batch(&args.containers, |selector| {
-        if args.retired {
-            store.remove_retired(selector)?;
+        let result = if args.retired {
+            store.remove_retired(selector)
         } else if args.force {
-            store.force_remove(selector, args.volumes)?;
+            store.force_remove(selector, args.volumes)
         } else {
-            store.remove(selector, args.volumes)?;
+            store.remove(selector, args.volumes)
+        };
+        if let Err(error) = result {
+            let Some(stage) = error.downcast_ref::<docker::PendingStage>() else {
+                return Err(error);
+            };
+            let name = crate::session::stage_source::container_argument(&stage.name, &stage.id);
+            let mut source = name.to_owned();
+            if let Some(target) = &stage.mount {
+                let Some(option) = crate::session::stage_source::mount_option(target) else {
+                    return Err(error);
+                };
+                source.push(' ');
+                source.push_str(&option);
+            }
+            let finish = if stage.mount.is_none() {
+                format!("\n  Or confirm discard and release the name together: pvisor rm -i {name}")
+            } else {
+                String::new()
+            };
+            bail!(
+                "container {name} has unaccepted staged changes. Export alone does not clear them.\n  Review first: pvisor review {source} --diff\n  Keep selected files: pvisor apply {source} --interactive\n  Discard ALL remaining changes in this stage: pvisor drop -i {source}\nAfter resolving all stages: pvisor rm {name}{finish}"
+            );
         }
         println!("{selector}");
         Ok(())

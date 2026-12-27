@@ -8,7 +8,7 @@ use super::{
     },
     execution,
     layout::{
-        resolve_execution_workspace, resolve_layout, resolve_storage_layout,
+        publish_result_file, resolve_execution_workspace, resolve_layout, resolve_storage_layout,
         validate_result_file_destination,
     },
 };
@@ -314,8 +314,10 @@ pub(super) async fn execute_config(
         landlock_only_boundary,
     );
     pvisor::startup_mark_run("cli.session_begin", &run_id);
+    let host_name = options.container.as_ref().and_then(|c| c.name.as_deref());
     let admission = options
         .container
+        .as_ref()
         .map(|launch| pvisor::docker::ContainerAdmission::reserve(&run_id, launch.name.as_deref()))
         .transpose()?
         .or(child_admission);
@@ -351,10 +353,16 @@ pub(super) async fn execute_config(
     let result = execution::wait(managed).await?;
     pvisor::startup_mark_run("cli.run_finished", &run_id);
     if let Some(path) = options.result_file {
-        pvisor::write_private_json(&path, &result)
-            .with_context(|| format!("write RunResult to {}", path.display()))?;
+        publish_result_file(&path, &result)
+            .with_context(|| format!("write RunResult to --result-file {}", path.display()))?;
     }
-    report_result(&run_id, &storage, &result, whole_root)
+    report_result(
+        &run_id,
+        &storage,
+        &result,
+        whole_root,
+        options.offline_host.then_some(host_name.unwrap_or(&run_id)),
+    )
 }
 
 fn report_result(
@@ -362,6 +370,7 @@ fn report_result(
     storage: &Path,
     result: &pvisor_core::RunResult,
     whole_root: bool,
+    host_selector: Option<&str>,
 ) -> anyhow::Result<i32> {
     let record = resolve_run(Some(Path::new(run_id)), storage)
         .with_context(|| format!("load finalized Run record for {run_id}"))?;
@@ -375,10 +384,16 @@ fn report_result(
     let bundle_path = RunBundle::path(&record.stage_dir());
     let stage_argument = crate::terminal::shell::quote_path(&record.stage_dir());
     run_log!("Run Bundle: {}", bundle_path.display());
-    if !whole_root {
+    if let Some(selector) = host_selector {
+        let name = super::stage_source::container_argument(selector, run_id);
+        run_log!("Review: pvisor review {name} --diff");
+        run_log!(
+            "To reuse the name: review → optionally export → apply or discard remaining changes → pvisor rm {name}. Export alone keeps changes staged."
+        );
+    } else if !whole_root {
         run_log!("Review: pvisor status --review {}", stage_argument);
     }
-    if bundle.filesystem.is_some() {
+    if bundle.filesystem.is_some() && host_selector.is_none() {
         if whole_root {
             run_log!("Review: pvisor review {run_id} --diff");
             run_log!(
@@ -429,6 +444,13 @@ fn launch_summary(config: &RunConfig, overlay_enabled: bool) -> String {
         "workspace writes are direct"
     };
     let network = match (config.run.executor, config.overlaynet.mode) {
+        #[cfg(target_os = "linux")]
+        (RunExecutorKind::Host, OverlayNetMode::Proxy)
+            if config.overlaynet.policy == OverlayNetPolicy::Deny
+                && config.gateway.mode == pvisor::GatewayMode::Off =>
+        {
+            "none (private network namespace, external IP denied)".to_owned()
+        }
         (RunExecutorKind::Vm, OverlayNetMode::Off) => "offline (no guest NIC)".to_owned(),
         (_, OverlayNetMode::Off) => "OverlayNet off".to_owned(),
         (_, mode) => format!("{mode:?}, policy={:?}", config.overlaynet.policy),
@@ -451,6 +473,11 @@ fn report_boundaries(
         && config.overlaynet.policy == OverlayNetPolicy::Deny;
     run_log!("{}", launch_summary(config, overlay_enabled));
     run_log!("workspace: {}", workspace.display());
+    if config.run.executor == RunExecutorKind::Host && overlay_enabled {
+        run_log!(
+            "Staged paths are relative to this workspace. For sibling directories, start in their common parent."
+        );
+    }
     run_log!("Task storage: {}", storage.display());
     match config.run.executor {
         RunExecutorKind::Host => {
@@ -666,7 +693,11 @@ mod tests {
         apply_run_options(&mut config, host).unwrap();
         let host = launch_summary(&config, true);
         assert!(host.contains("profile=Safe"));
-        assert!(host.contains("policy=Deny"));
+        if cfg!(target_os = "linux") {
+            assert!(host.contains("network=none") && !host.contains("network=Proxy"));
+        } else {
+            assert!(host.contains("policy=Deny"));
+        }
     }
 
     #[test]

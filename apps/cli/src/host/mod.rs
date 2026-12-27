@@ -25,6 +25,10 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+pub(crate) fn check_owner_executable() -> anyhow::Result<()> {
+    executable::verified_executable().map(drop)
+}
+
 fn execute(
     rt: &tokio::runtime::Runtime,
     context: &ServiceContext<'_>,

@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyArgs {
+    #[arg(skip)]
+    #[serde(skip)]
+    container: Option<super::stage_source::ContainerHint>,
     /// Container name/ID, task ID, stage directory or workspace selector; internal stage paths are refused.
     #[arg(value_name = "SOURCE")]
     pub selector: PathBuf,
@@ -39,7 +42,7 @@ pub(crate) struct ApplyArgs {
     #[arg(long, help_heading = "Scope")]
     #[serde(default)]
     pub rootfs: bool,
-    /// Apply this relative path and its descendants. Repeatable.
+    /// Select a path and descendants relative to the project root (or / for --rootfs), not the current directory. Repeatable.
     #[arg(
         long = "path",
         value_name = "RELATIVE_PATH",
@@ -55,7 +58,7 @@ pub(crate) struct ApplyArgs {
     /// Select every change in scope; exclusions remain effective.
     #[arg(long, conflicts_with_all = ["paths", "include"], help_heading = "Selection")]
     pub all: bool,
-    /// Choose paths with an interactive terminal picker.
+    /// Choose paths with a terminal picker. Press d to preview, then y to apply or q to quit.
     #[arg(long, short = 'i', conflicts_with_all = ["dry_run", "json"], help_heading = "Selection")]
     #[serde(default)]
     pub interactive: bool,
@@ -129,21 +132,24 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         return 2;
     }
     let result = (|| {
-        args.selector = crate::session::stage_source::resolve(
+        let source = crate::session::stage_source::resolve(
             Some(&args.selector),
             &args.store,
             args.mount.as_deref(),
-        )?
-        .context("apply source is required")?;
+            super::stage_source::MountHint::Select,
+        )?;
+        args.selector = source.path.context("apply source is required")?;
+        args.container = source.container;
         args.mount = None;
         if picker {
+            args.interactive = true;
             interactive(&mut args)
         } else {
             let response = if args.diff || args.json_diff {
                 preview_diff(&args, None)?
             } else {
                 let response = request(&args, args.dry_run, None)?;
-                render(&response, args.json)?;
+                render(&response, &args)?;
                 response
             };
             Ok(exit_code(&response))
@@ -213,40 +219,90 @@ fn apply_request(
 const DIFF_DISPLAY_LIMIT: usize = 512 * 1024;
 const DIFF_DISPLAY_NOTICE: &str = "diff and notices truncated at the display limit\n";
 
+#[derive(Default, serde::Serialize)]
+struct DiffSummary {
+    complete: bool,
+    skipped_files: usize,
+    truncated: bool,
+}
+
 fn preview_diff(
     args: &ApplyArgs,
     expected_plan: Option<String>,
 ) -> anyhow::Result<ApplyCommandResponse> {
     let mut text = String::new();
+    let mut summary = DiffSummary::default();
     let response = SessionService::observe_apply_preview(
         &Default::default(),
         apply_request(args, true, expected_plan),
-        |record, preview| collect_diff(record, preview, &mut text),
+        |record, preview| collect_diff(record, preview, &mut text, &mut summary),
     )?;
-    if args.json_diff && response.status == "ready" {
+    if args.json_diff && matches!(response.status.as_str(), "ready" | "no_changes") {
         #[derive(serde::Serialize)]
         struct Preview<'a> {
             #[serde(flatten)]
             response: &'a ApplyCommandResponse,
             diff: String,
+            diff_summary: DiffSummary,
         }
         if text.len() > DIFF_DISPLAY_LIMIT {
+            summary.truncated = true;
             let limit = DIFF_DISPLAY_LIMIT - DIFF_DISPLAY_NOTICE.len();
             text.truncate(crate::terminal::diff::bounded_text_prefix(text.as_bytes(), limit).len());
             text.push_str(DIFF_DISPLAY_NOTICE);
         }
+        summary.complete = !summary.truncated && summary.skipped_files == 0;
         let preview = Preview {
             response: &response,
             diff: text,
+            diff_summary: summary,
         };
         println!("{}", serde_json::to_string(&preview)?);
     } else {
-        render(&response, args.json_diff)?;
+        render(&response, args)?;
+        if !summary.truncated && summary.skipped_files == 0 {
+            print_approved_command(&response, args);
+        }
         if !args.json_diff && exit_code(&response) == 0 {
             print!("{text}");
         }
     }
     Ok(response)
+}
+
+fn print_approved_command(response: &ApplyCommandResponse, args: &ApplyArgs) {
+    use crate::terminal::shell::quote_path;
+    let Some(id) = &response.approval_id else {
+        return;
+    };
+    if args.json || args.interactive || response.status != "ready" || !response.blockers.is_empty()
+    {
+        return;
+    }
+    let stage = &response.source.stage;
+    if stage.to_str().is_none() || args.paths.iter().any(|p| p.to_str().is_none()) {
+        return;
+    }
+    let mut command = format!("pvisor apply {} --approved {id}", quote_path(stage));
+    if args.rootfs {
+        command.push_str(" --rootfs");
+    }
+    if args.all {
+        command.push_str(" --all");
+    }
+    for path in &args.paths {
+        command.push_str(&format!(" --path={}", quote_path(path)));
+    }
+    for (option, patterns) in [("include", &args.include), ("exclude", &args.exclude)] {
+        for pattern in patterns {
+            command.push_str(&format!(" --{option}={}", quote_path(Path::new(pattern))));
+        }
+    }
+    if !command.chars().any(char::is_control) {
+        println!(
+            "Only after checking the preview, apply this exact selection (changes invalidate it):\n  {command}"
+        );
+    }
 }
 
 fn exit_code(response: &ApplyCommandResponse) -> i32 {
@@ -257,8 +313,8 @@ fn exit_code(response: &ApplyCommandResponse) -> i32 {
     }
 }
 
-fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
-    if json {
+fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<()> {
+    if args.json {
         println!("{}", serde_json::to_string(response)?);
         for blocker in &response.blockers {
             eprintln!("{blocker}");
@@ -266,14 +322,19 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     println!("apply: {}", response.status);
-    println!("Source: {}", response.source.session_id);
-    println!("Stage: {}", response.source.stage.display());
+    if !args.interactive {
+        println!("Source: {}", response.source.session_id);
+        println!("Stage: {}", response.source.stage.display());
+    }
     if let Some(target) = &response.scope.target {
         println!("{} target: {}", response.scope.kind, target.display());
     }
-    if let Some(id) = &response.approval_id {
+    if !args.interactive
+        && let Some(id) = &response.approval_id
+    {
+        println!("Selection ID: {id}");
         println!(
-            "Selection ID: {id} (repeat the same selection with --approved instead of --reviewed)"
+            "Removing --dry-run alone starts a new decision. Use --approved to bind this selection."
         );
     }
     for (name, changes) in [
@@ -289,7 +350,37 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         eprintln!("blocker: {blocker}");
     }
     if let Some(execution) = &response.execution {
-        if let Some(apply_id) = &execution.apply_id {
+        if args.interactive
+            && response.status == "applied"
+            && execution.ledger_confirmed
+            && !execution.recovery_required
+            && execution.error.is_none()
+            && let (Some(inside), Some(outside)) = (
+                response.remaining.in_scope,
+                response.remaining.outside_scope,
+            )
+        {
+            println!("Apply succeeded. Verify the files; tests were not run.");
+            if inside == 0 && outside == 0 {
+                println!("No pending changes in this stage.");
+            } else {
+                let stage = args
+                    .container
+                    .as_ref()
+                    .filter(|hint| hint.mounted || !Path::new(&hint.argument).exists())
+                    .map(|hint| hint.argument.clone())
+                    .unwrap_or_else(|| crate::terminal::shell::quote_path(&response.source.stage));
+                println!(
+                    "Remaining staged: {inside} in scope, {outside} outside. Keep them for later or review before discarding:"
+                );
+                println!("  pvisor review {stage} --files");
+                println!("  pvisor drop -i {stage}");
+            }
+            return Ok(());
+        }
+        if (!args.interactive || execution.recovery_required || execution.error.is_some())
+            && let Some(apply_id) = &execution.apply_id
+        {
             println!("Apply ID: {apply_id}");
         }
         println!(
@@ -303,6 +394,9 @@ fn render(response: &ApplyCommandResponse, json: bool) -> anyhow::Result<()> {
         }
     }
     println!("{}", outcome(response));
+    if !args.diff && !args.json_diff {
+        print_approved_command(response, args);
+    }
     Ok(())
 }
 
@@ -500,11 +594,11 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
         let inventory = request(&inventory_args, true, None)?;
         args.selector = inventory.source.stage.clone();
         let Some(picker) = &inventory.picker else {
-            render(&inventory, false)?;
+            render(&inventory, args)?;
             return Ok(3);
         };
         if inventory.candidates.is_empty() {
-            render(&inventory, false)?;
+            render(&inventory, args)?;
             return Ok(exit_code(&inventory));
         }
         if let Some(target) = &inventory.scope.target {
@@ -597,27 +691,30 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
                         preview_diff(args, inventory.plan.clone())?
                     } else {
                         let preview = request(args, true, inventory.plan.clone())?;
-                        render(&preview, false)?;
+                        render(&preview, args)?;
                         preview
                     };
                     loop {
-                        println!(
-                            "[a] apply  [b] back  [d] diff  [q] quit{}",
-                            if exit_code(&preview) == 3 {
-                                " (apply blocked)"
-                            } else {
-                                ""
-                            }
-                        );
+                        let can_apply = exit_code(&preview) == 0 && preview.approval_id.is_some();
+                        if can_apply {
+                            println!("[y] apply  [b] back  [d] diff  [q] quit");
+                        } else {
+                            println!("(apply blocked)  [b] back  [q] quit");
+                        }
                         match key()? {
                             b'q' | 3 | 4 => return Ok(130),
                             b'b' => continue 'refresh,
                             b'd' if exit_code(&preview) == 0 && preview.plan.is_some() => {
                                 preview = preview_diff(args, preview.plan.clone())?;
                             }
-                            b'a' if exit_code(&preview) == 0 && preview.approval_id.is_some() => {
+                            b'a' if can_apply => {
+                                println!(
+                                    "Nothing applied. Press y to apply or b to change the selection."
+                                );
+                            }
+                            b'y' if can_apply => {
                                 let execution = request(args, false, preview.approval_id.clone())?;
-                                render(&execution, false)?;
+                                render(&execution, args)?;
                                 if execution.status == "blocked" {
                                     // Reconcile exact checks before previewing a changed tree.
                                     refresh_preview = true;
@@ -640,6 +737,7 @@ fn collect_diff(
     record: &RunRecord,
     response: &ApplyCommandResponse,
     text: &mut String,
+    summary: &mut DiffSummary,
 ) -> anyhow::Result<()> {
     use std::fmt::Write;
     let overlay = record
@@ -659,10 +757,12 @@ fn collect_diff(
     let mut remaining = 256 * 1024;
     for change in &response.selected {
         if text.len() >= DIFF_DISPLAY_LIMIT {
+            summary.truncated = true;
             text.push_str(DIFF_DISPLAY_NOTICE);
             break;
         }
         if remaining == 0 {
+            summary.truncated = true;
             text.push_str("diff truncated at 262144 bytes\n");
             break;
         }
@@ -688,6 +788,7 @@ fn collect_diff(
             Ok(vec![])
         };
         let (Ok(old), Ok(new)) = (old, new) else {
+            summary.skipped_files += 1;
             writeln!(
                 text,
                 "{:?}: content diff skipped (unsafe, unreadable, special or large file)",
@@ -696,10 +797,12 @@ fn collect_diff(
             continue;
         };
         if !crate::terminal::diff::is_text(&old) || !crate::terminal::diff::is_text(&new) {
+            summary.skipped_files += 1;
             writeln!(text, "{:?}: binary (text diff unavailable)", change.path)?;
             continue;
         }
         if old.is_empty() && new.is_empty() {
+            summary.skipped_files += 1;
             writeln!(
                 text,
                 "{:?}: metadata/symlink/directory change (no text diff)",
@@ -712,6 +815,7 @@ fn collect_diff(
         text.push_str(prefix);
         remaining -= prefix.len();
         if prefix.len() < output.len() {
+            summary.truncated = true;
             text.push_str("diff truncated at 262144 bytes\n");
             break;
         }

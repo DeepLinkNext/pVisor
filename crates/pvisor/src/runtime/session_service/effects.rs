@@ -68,6 +68,7 @@ impl SessionService {
                 overlay.state == OverlayState::Staged,
                 "drop requires a reviewable stage; check the current state"
             );
+            super::apply_command::check_comparison_roots(&record, overlay)?;
             let lowers = super::apply_command::inventory_lowers(&record, overlay);
             let changes = crate::runtime::overlay_changes(overlay, lowers)?;
             let current = super::apply_command::review_plan(&record, overlay, &changes)?;

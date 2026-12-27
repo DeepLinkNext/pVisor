@@ -371,6 +371,11 @@ Project selection maps paths and globs separately into root-overlay coordinates.
 An included directory does not implicitly select descendants; an explicit path
 does. Exclusions remain in force through dependency closure. Hardlink or
 other dependencies cannot enlarge project authority or revive excluded paths.
+Direct project execution refuses ambiguous path selections matching both the
+project root and caller subdirectory, unless an exact selection ID is confirmed.
+Missing comparison roots block preview, execution and reviewed discard. Review
+reports `file_view: target_unavailable` without a current filesystem manifest
+or approval source. Lifecycle-only status sets `writeback_checked: false`.
 
 Apply sources are Session IDs, stage directories or registered workspaces (including
 the normal-workspace owning target). `last` and omitted selectors keep their
@@ -390,7 +395,8 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
 
 - `operation = "apply"`, `mode = "preview" | "execute"`, and
   `status = "ready" | "applied" | "no_changes" | "blocked" | "error"`;
-  successful previews, including picker and zero-match previews, are `ready`;
+  successful previews are `ready` except zero-match explicit path previews
+  (`no_changes`, no approval ID);
 - `source { session_id, stage, execution_id, generation }` pins the resolved Execution;
 - `scope { kind, target }` identifies the `project` or `rootfs` authority (target
   may be null when authorization failed);
@@ -2035,6 +2041,8 @@ Neither guest rootfs writes nor bind staging authorizes writeback to host `/`;
 `Store::staged_mount_stage` resolves an instance name/ID and an optional exact
 absolute guest target (`--mount` in the CLI). Omission requires exactly one
 staged bind; direct binds and managed volumes are not review/apply/drop sources.
+For ambiguous or unmatched staged binds, `MountSelectionError` supplies the
+resolved ID and guest targets for command-specific frontend guidance.
 Resolution and shared Session operations recheck the generation binding, leases and
 completion evidence; a live instance refuses review/apply/drop.
 
@@ -2053,6 +2061,13 @@ Apparently disjoint writable paths do not establish source independence;
 disjoint read-only mounts are permitted. Host `/` and aliases with its filesystem
 identity cannot be staged sources. `stop` neither applies nor drops changes.
 Restart requires every staged bind's changes resolved and starts a new generation.
+An unresolved inventory blocks removal or restart with `docker::PendingStage`,
+which identifies the container and blocking guest mount for follow-up review.
+Foreground removal returns the same error without a mount. Pending writeback
+and unreadable evidence remain separate failures, not prompts to discard.
+After a reviewed foreground discard, `Store::release_discarded` rechecks the
+original ID, name, stage and execution before releasing the binding. Failure
+does not roll back discard or authorize removing a replacement by name.
 Unaccepted changes, pending apply or unknown completion/recovery evidence block cleanup, including
 force removal; retain records for explicit reconciliation rather than deleting
 them. Partial apply keeps remaining candidates; drop does not undo applied files.

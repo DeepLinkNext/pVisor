@@ -28,7 +28,7 @@ pvisor inspect --files ../stage-001 -- git status --short
 
 ## 分批应用
 
-在 Bash 中粘贴刚才审查过的 `apply` 建议命令中的 ID。自动化程序应从已审查的同一份 `review --json` 输出中保留 `review_context.review_id`，缺失时停止。
+分步审批时先用 `pvisor review edit --details --diff` 核对差异，再在 Bash 中粘贴该次 `apply` 建议命令中的 ID。自动化程序应从已审查的同一份 `review --json` 输出中保留 `review_context.review_id`，缺失时停止。
 
 ```bash
 read -r -p 'Review ID: ' REVIEW_ID
@@ -80,10 +80,13 @@ pvisor review edit --json
 
 ## 丢弃剩余改动
 
-部分接受成功后，在宿主上核对已写入的文件，复查**全部**剩余改动，包括项目范围外的内容。必要时用 `review --json` 查看完整清单。若已全部接受，则跳过丢弃步骤。
+部分接受后，核对宿主文件并用 `pvisor review edit --files` 复查**全部**剩余路径。
+在终端用 `pvisor drop -i edit` 确认完整清单；直接回车取消，输入 `y` 再回车丢弃。已全部接受时跳过丢弃。
+
+如果要分步审批，请在审查中显示带校验的命令：
 
 ```bash
-pvisor review edit --diff
+pvisor review edit --details --diff
 ```
 
 只有确定要丢弃所有剩余内容时，才使用 `drop` 建议命令中的**新 ID**：
@@ -93,7 +96,7 @@ read -r -p 'Remaining review ID: ' REMAINING_ID
 pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
 ```
 
-确认命令成功退出，且 `status` 为 `dropped` 或 `already_dropped` 后再删除容器。ID 不匹配或存在未完成的写回时，拒绝新的丢弃决定。若已持久化丢弃决定，重试可以继续清理，不会再次决定。兼容用法 `drop` 不带 `--reviewed` 时，直接丢弃当前剩余内容，不比对之前的审查。
+确认命令成功退出，且 `status` 为 `dropped` 或 `already_dropped` 后再删除容器。ID 不匹配或存在未完成的写回时，拒绝新的丢弃决定。若已持久化丢弃决定，重试可以继续清理，不会再次决定。普通 `drop` 在终端输入时默认询问；不带 `--reviewed` 时，重定向输入或指定 `--json` 会直接丢弃。
 
 丢弃只移除尚未应用的暂存改动，不能撤销已应用批次、网络调用或其他外部影响。想在丢弃前保留当前状态、换个思路继续，见[逻辑检查点与分叉](fork-checkpoint.md)。
 

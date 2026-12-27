@@ -28,7 +28,7 @@ Without `--stage`, `--safe` keeps workspace changes in the task store. To choose
 
 ## Apply in batches
 
-In Bash, paste the ID from the `apply` suggestion you just reviewed. For automation, retain `review_context.review_id` from that same `review --json` result. Stop if it is missing.
+For a separate approval, run `pvisor review edit --details --diff` and check that diff. In Bash, paste the ID from its `apply` suggestion. For automation, retain `review_context.review_id` from the same `review --json` result you checked. Stop if it is missing.
 
 ```bash
 read -r -p 'Review ID: ' REVIEW_ID
@@ -84,10 +84,12 @@ does not authorize automatic repair. For approval handoffs, see [CI](ci.md#appro
 
 ## Discard remaining changes
 
-After a successful partial apply, verify the accepted files on the host and inspect **all** remaining changes, including those outside the project. If necessary use `review --json` for the complete list. Skip discard if the stage is already fully applied.
+After partial apply, verify the accepted files and inspect **all** remaining paths with `pvisor review edit --files`. In a terminal, `pvisor drop -i edit` asks you to confirm that full list. Press Enter to cancel or type `y` and press Enter to discard. Skip discard if everything was applied.
+
+For a separate approval step, include the guarded command in the review:
 
 ```bash
-pvisor review edit --diff
+pvisor review edit --details --diff
 ```
 
 Only if you want to discard everything left, use the **new** ID from the `drop` suggestion:
@@ -97,7 +99,7 @@ read -r -p 'Remaining review ID: ' REMAINING_ID
 pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
 ```
 
-Check for a successful exit and `status: dropped` or `already_dropped` before removing the container. A mismatch or unresolved apply blocks a new discard. If discard was already committed, a retry can finish cleanup without making a new decision. Without `--reviewed`, legacy `drop` discards the current remainder without comparing it to a prior review.
+Check for a successful exit and `status: dropped` or `already_dropped` before removing the container. A mismatch or unresolved apply blocks a new discard. If discard was already committed, a retry can finish cleanup without making a new decision. Plain `drop` prompts on terminal input; redirected input or `--json` without `--reviewed` discards immediately.
 
 Drop removes only the staged changes that have not been applied. It cannot undo applied batches, network calls, or other external effects. To keep the current state and try another approach, see [checkpoints and forks](fork-checkpoint.md).
 

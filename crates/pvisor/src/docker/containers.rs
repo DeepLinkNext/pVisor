@@ -107,20 +107,25 @@ impl ContainerAdmission {
         let _catalog = store.as_ref().map(Store::lock).transpose()?;
         let lock = File::open(&dir)?;
         FileExt::lock_exclusive(&lock)?;
+        let conflict = || {
+            format!(
+                "container name already in use: {name}. Choose a new --name or find the existing ID with pvisor ps -a --no-trunc. Check pvisor review ID --diff before cleanup."
+            )
+        };
         if let Some(store) = store {
             ensure!(
                 !store
                     .all()?
                     .iter()
                     .any(|i| i.name == name || i.id == name || i.name == id),
-                "container name already in use: {name}"
+                conflict()
             );
         }
         ensure!(
             !bindings(&dir)?
                 .iter()
                 .any(|b| b.name == name || b.id == name || b.name == id || b.id == id),
-            "container name already in use: {name}"
+            conflict()
         );
         Ok(Self {
             _lock: lock,
@@ -302,7 +307,7 @@ impl StagedContainer {
                 .is_some_and(|o| o.state != crate::runtime::OverlayState::Active),
             "container stage has not been sealed"
         );
-        staging::require_resolved(&current)?;
+        staging::require_resolved(&current, &self.id, &self.name, None)?;
 
         // Retire only the container identity. The stage can be a user-selected
         // directory and owns independent completion and checkpoint evidence.
@@ -642,6 +647,10 @@ mod tests {
         if pending {
             let error = store.remove("worker", false).unwrap_err();
             assert!(error.to_string().contains("unaccepted"), "{error:#}");
+            let pending = error.downcast_ref::<staging::PendingStage>().unwrap();
+            assert_eq!(pending.id, run);
+            assert_eq!(pending.name, "worker");
+            assert!(pending.mount.is_none());
             assert!(store.force_remove("worker", false).is_err());
             assert_eq!(fs::read(stage.join("upper/pending")).unwrap(), b"keep");
             assert_eq!(store.resolve_container("worker").unwrap().id(), run);
@@ -652,6 +661,36 @@ mod tests {
         assert!(stage.join("completion.json").exists());
         assert_eq!(RunRecord::read(&stage).unwrap().run_id, run);
         ContainerAdmission::reserve_in(&home, &docker, &id(), Some("worker")).unwrap();
+    }
+
+    #[test]
+    fn release_discarded_never_retargets_a_reused_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("runs");
+        let docker = temp.path().join("docker");
+        let mut store = Store::open(docker.clone()).unwrap();
+        store.run_home = Some(home.clone());
+        let create = || {
+            let run = id();
+            let stage = temp.path().join(&run);
+            fs::create_dir(&stage).unwrap();
+            let admission =
+                ContainerAdmission::reserve_in(&home, &docker, &run, Some("build")).unwrap();
+            let mut record = completed(&stage, &run, "process", "rootless_process");
+            record.overlay.as_mut().unwrap().state = crate::runtime::OverlayState::Discarded;
+            record.write().unwrap();
+            admission.publish(&record).unwrap();
+            record
+        };
+        let first = create();
+        assert!(store.release_discarded(&first, "wrong").is_err());
+        store.release_discarded(&first, "build").unwrap();
+        let replacement = create();
+        assert!(store.release_discarded(&first, "build").is_err());
+        assert_eq!(
+            store.resolve_container("build").unwrap().id(),
+            replacement.run_id
+        );
     }
 
     #[test]

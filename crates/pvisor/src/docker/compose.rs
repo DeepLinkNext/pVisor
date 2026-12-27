@@ -425,6 +425,11 @@ impl Project {
                     "invalid Compose mount: {volume}"
                 );
                 ensure!(
+                    parts.get(2) != Some(&"stage"),
+                    "service {:?}: the pVisor Compose subset does not support :stage; use pvisor run -v HOST:GUEST:stage for staged writes. :ro and :rw do not stage changes",
+                    key
+                );
+                ensure!(
                     parts.len() == 2 || ["ro", "rw"].contains(&parts[2]),
                     "unsupported bind mode"
                 );

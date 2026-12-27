@@ -90,6 +90,17 @@ fn inspect_miss_and_unsupported_compose_network_have_actionable_diagnostics() {
         String::from_utf8_lossy(&output.stderr).contains("project default network"),
         "{output:?}"
     );
+    fs::write(
+        root.path().join("compose.yaml"),
+        "services:\n  web:\n    image: local\n    volumes: ['./src:/src:stage']\n",
+    )
+    .unwrap();
+    let output = run(root.path(), &["compose", "config", "--services"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(":stage") && error.contains("pvisor run"),
+        "{output:?}"
+    );
 }
 
 #[test]
@@ -315,6 +326,23 @@ fn image_collision_is_distinct_from_mount_selection_and_admission() {
     let changes = &metadata[0]["Pvisor"]["Changes"];
     assert_eq!(changes["StageCount"], 2);
     assert_eq!(changes["State"], "unknown");
+    let copy = run(&root, &["cp", "edit:/notes/result", "./result"]);
+    let hint = String::from_utf8_lossy(&copy.stderr);
+    assert!(
+        !copy.status.success() && hint.contains("pvisor review edit --files --mount /notes"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("pvisor review edit --files --mount /project"),
+        "{hint}"
+    );
+    assert!(!hint.contains("pvisor export") && !root.join("result").exists());
+    let conflict = run(&root, &["run", "--name", "edit", "fixture"]);
+    assert_eq!(conflict.status.code(), Some(125));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("already in use: edit (created)"),
+        "{conflict:?}"
+    );
     let error = run(&root, &["review", "edit"]);
     assert!(!error.status.success());
     let message = String::from_utf8_lossy(&error.stderr);
@@ -323,6 +351,29 @@ fn image_collision_is_distinct_from_mount_selection_and_admission() {
         "{message}"
     );
     assert!(!message.contains(root.to_str().unwrap()));
+    for (args, expected) in [
+        (
+            &["review", "edit", "--history", "--json"][..],
+            "--mount '/project' --history --json",
+        ),
+        (&["review", "edit", "--files"], "--mount '/project' --files"),
+        (&["status", "edit"], "status does not support --mount"),
+        (
+            &["export", "edit", "--path", "a", "-o", "out"],
+            "export does not support --mount",
+        ),
+        (
+            &["apply", "edit", "--path", "a", "--dry-run"],
+            "original command",
+        ),
+    ] {
+        let output = run(&root, args);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
     assert_eq!(
         changes["Mounts"],
         json!([

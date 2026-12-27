@@ -392,7 +392,7 @@ fn validation_and_literal_workload_options_do_not_start_a_session() {
 fn host_run_rejects_invalid_requests_before_opening_any_store() {
     for (options, expected) in [
         (&[][..], "requires a command"),
-        (&["--rm"], "--rm"),
+        (&["--rm"], "--rm is unsupported with @host"),
         (&["-d"], "--detach"),
         (&["--network=bridge"], "--network none"),
         (&["--cpus=2"], "--cpus"),
@@ -414,6 +414,13 @@ fn host_run_rejects_invalid_requests_before_opening_any_store() {
                 String::from_utf8_lossy(&output.stderr).contains(expected),
                 "{output:?}"
             );
+            if options.contains(&"--rm") {
+                let hint = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    hint.contains("review NAME --diff") && hint.contains("rm NAME"),
+                    "{hint}"
+                );
+            }
             fixture.assert_inert();
         }
     }
