@@ -43,7 +43,28 @@ pub(in crate::linux) fn exec_child() -> Result<Option<u8>> {
         return Ok(Some(0));
     }
     if mode == "compat-after-thread-exec" {
+        // SAFETY: query the replacement image's own IDs and inherited limits.
+        unsafe {
+            ensure!(libc::gettid() == libc::getpid());
+            let mut limit = mem::zeroed();
+            ok(libc::getrlimit(libc::RLIMIT_NPROC, &mut limit))?;
+            ensure!(limit.rlim_cur == 2 && limit.rlim_max == 2);
+        }
         ensure!(wait(child(|| Ok(()))?, 0)? == 0);
+        return Ok(Some(0));
+    }
+    if mode == "compat-inherited-state" {
+        inherited_state()?;
+        return Ok(Some(0));
+    }
+    if mode == "compat-signal-state" {
+        signal::after_exec()?;
+        return Ok(Some(0));
+    }
+    if mode == "compat-affinity" {
+        let cpu = env::args().nth(1).context("missing CPU")?.parse::<u32>()?;
+        ensure!(cpu < 64 && scheduler::mask()? == 1u64 << cpu);
+        ensure!(unsafe { libc::sched_getcpu() } == cpu as i32);
         return Ok(Some(0));
     }
     if mode == "compat-empty-env" {
@@ -132,6 +153,18 @@ fn exec(args: Vector, vars: Vector, status: i32) -> Result<()> {
 
 pub(super) fn register(s: &mut Suite) {
     use std::os::unix::process::CommandExt;
+    s.contract("syscall/execve/inherited-state", Scope::Portable, inherit);
+    for (name, mode, errno) in [
+        ("missing", None, libc::ENOENT),
+        ("nonexec", Some(0o600), libc::EACCES),
+        ("format", Some(0o700), libc::ENOEXEC),
+    ] {
+        s.contract(
+            format!("syscall/execve/refused-{name}"),
+            Scope::Portable,
+            move || refused(mode, errno),
+        );
+    }
     s.contract("syscall/execve/musl-argv-scan", Scope::Portable, || {
         let out = Command::new("/probe")
             .arg0("compat-scan")
@@ -207,6 +240,96 @@ pub(super) fn register(s: &mut Suite) {
         Scope::Portable,
         dumpable,
     );
+}
+
+fn inherit() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut file = tempfile::tempfile_in("/tmp")?;
+    file.write_all(b"abc")?;
+    file.seek(SeekFrom::Start(1))?;
+    let fd = file.as_raw_fd();
+    // SAFETY: the open file lives until the child is reaped. Only the child
+    // changes session and umask, and its duplicate survives exec.
+    unsafe {
+        ok(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+        let pid = child(|| {
+            let keep = owned(libc::dup(fd))?;
+            let sid = ok(libc::setsid())?;
+            ensure!(sid == libc::getpid() && libc::getpgrp() == sid);
+            ensure!(rc(libc::setsid().into()) == -i64::from(libc::EPERM));
+            env::set_current_dir("/tmp")?;
+            libc::umask(0o027);
+            Err(Command::new("/probe")
+                .arg0("compat-inherited-state")
+                .arg(sid.to_string())
+                .arg(fd.to_string())
+                .arg(keep.as_raw_fd().to_string())
+                .env_clear()
+                .env("ONLY", "replacement")
+                .exec()
+                .into())
+        })?;
+        ensure!(wait(pid, 0)? == 0);
+        ensure!(libc::fcntl(fd, libc::F_GETFD) == libc::FD_CLOEXEC);
+    }
+    ensure!(file.stream_position()? == 2 && read_once(&file, 1)? == b"c");
+    Ok(())
+}
+
+fn inherited_state() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let mut next = || -> Result<i32> { Ok(args.next().context("missing exec argument")?.parse()?) };
+    let (pid, closed, keep) = (next()?, next()?, next()?);
+    // SAFETY: fcntl checks the inherited descriptor numbers before any opens.
+    // The one-byte destination is writable throughout the read.
+    unsafe {
+        ensure!(rc(libc::fcntl(closed, libc::F_GETFD).into()) == -i64::from(libc::EBADF));
+        ensure!(libc::fcntl(keep, libc::F_GETFD) == 0);
+        ensure!(libc::getpid() == pid && libc::getsid(0) == pid && libc::getpgrp() == pid);
+        ensure!(libc::umask(0o027) == 0o027);
+        let mut byte = 0u8;
+        ensure!(libc::read(keep, ptr::from_mut(&mut byte).cast(), 1) == 1 && byte == b'b');
+    }
+    ensure!(env::current_dir()? == Path::new("/tmp"));
+    ensure!(env::vars_os().count() == 1 && env::var("ONLY")? == "replacement");
+    Ok(())
+}
+
+fn refused(mode: Option<u32>, errno: i32) -> Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    env::set_current_dir(dir.path())?;
+    if let Some(mode) = mode {
+        fs::write("candidate", b"not an executable")?;
+        fs::set_permissions("candidate", fs::Permissions::from_mode(mode))?;
+    }
+    let mut file = File::create_new("marker")?;
+    file.write_all(b"abc")?;
+    file.seek(SeekFrom::Start(1))?;
+    let fd = file.as_raw_fd();
+    let pid = std::process::id();
+    let args = [c"candidate".as_ptr(), ptr::null()];
+    let vars = [c"ONLY=replacement".as_ptr(), ptr::null()];
+    let before: Vec<_> = env::vars_os().collect();
+    // SAFETY: this case owns the fixture and both vectors are NUL-terminated.
+    // Direct execve avoids a shell fallback on ENOEXEC.
+    unsafe {
+        ok(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+        let result = rc(libc::syscall(
+            libc::SYS_execve,
+            c"candidate".as_ptr(),
+            args.as_ptr(),
+            vars.as_ptr(),
+        ));
+        ensure!(
+            result == -i64::from(errno),
+            "execve returned {result}, expected -{errno}"
+        );
+        ensure!(libc::fcntl(fd, libc::F_GETFD) == libc::FD_CLOEXEC);
+    }
+    ensure!(std::process::id() == pid && env::current_dir()? == dir.path());
+    ensure!(env::vars_os().eq(before));
+    ensure!(file.stream_position()? == 1 && read_once(&file, 3)? == b"bc");
+    Ok(())
 }
 
 fn vectors(count: usize, position: &str) -> Result<()> {

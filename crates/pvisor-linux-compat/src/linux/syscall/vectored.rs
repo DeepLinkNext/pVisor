@@ -25,6 +25,11 @@ pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/lseek/truncate-extents", Scope::Portable, extents);
     for (name, path) in [("shm", "/dev/shm"), ("tmp", "/tmp")] {
         s.contract(
+            format!("syscall/preadv2/{name}-short-read"),
+            Scope::Portable,
+            move || short_read(path),
+        );
+        s.contract(
             format!("syscall/pwritev2/{name}-flags-links"),
             Scope::Portable,
             move || flags(path),
@@ -215,6 +220,41 @@ fn pwritev2(fd: i32, count: i32, offset: i64, flags: i32) -> i64 {
     }
 }
 
+fn short_read(dir: &str) -> Result<()> {
+    let mut file = tempfile::tempfile_in(dir)?;
+    file.write_all(b"abcdef")?;
+    file.seek(SeekFrom::Start(3))?;
+    let mut alias = file.try_clone()?;
+    for (offset, count, expected, position) in [
+        (2i64, 4, b"cdef..", 3),
+        (-1, 3, b"def...", 6),
+        (-1, 0, b"......", 6),
+        (1, 5, b"bcdef.", 6),
+    ] {
+        let mut bytes = [b'.'; 6];
+        let (first, second) = bytes.split_at_mut(2);
+        let vectors = [IoSliceMut::new(first), IoSliceMut::new(second)];
+        // SAFETY: IoSliceMut is iovec-compatible and borrows disjoint live slices.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_preadv2,
+                file.as_raw_fd(),
+                vectors.as_ptr(),
+                vectors.len(),
+                offset,
+                0,
+                0,
+            )
+        };
+        ensure!(
+            n == count && &bytes == expected,
+            "offset={offset} n={n} bytes={bytes:?}"
+        );
+        ensure!(alias.stream_position()? == position);
+    }
+    Ok(())
+}
+
 fn flags(dir: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = tempfile::tempdir_in(dir)?;
@@ -305,7 +345,11 @@ fn limits(dir: &str) -> Result<()> {
         ok(libc::setrlimit(libc::RLIMIT_FSIZE, &lim))?;
     }
     ensure!(pwritev2(f.as_raw_fd(), 2, 0, libc::RWF_APPEND) == 2 && SIGNALS.load(Relaxed) == 0);
-    ensure!(f.stream_position()? == 3 && f.write(b"abcd")? == 2 && SIGNALS.load(Relaxed) == 0);
+    let mut buf = [0; 8];
+    ensure!(f.read_at(&mut buf, 0)? == 5 && &buf[..5] == b"123ab");
+    ensure!(f.stream_position()? == 3 && f.write(b"axcd")? == 2 && SIGNALS.load(Relaxed) == 0);
+    ensure!(f.stream_position()? == 5);
+    ensure!(f.read_at(&mut buf, 0)? == 5 && &buf[..5] == b"123ax");
     ensure!(
         f.write_vectored(&parts()).unwrap_err().raw_os_error() == Some(libc::EFBIG)
             && SIGNALS.load(Relaxed) == 1
@@ -318,13 +362,15 @@ fn limits(dir: &str) -> Result<()> {
         f.set_len(6).unwrap_err().raw_os_error() == Some(libc::EFBIG) && SIGNALS.load(Relaxed) == 3
     );
     ensure!(f.write(b"")? == 0 && SIGNALS.load(Relaxed) == 3);
+    ensure!(f.stream_position()? == 5 && f.metadata()?.len() == 5);
+    ensure!(f.read_at(&mut buf, 0)? == 5 && &buf[..5] == b"123ax");
     f.set_len(4)?;
     ensure!(
         f.seek(SeekFrom::Start(4))? == 4
             && f.write_vectored(&parts())? == 1
             && SIGNALS.load(Relaxed) == 3
     );
-    let mut buf = [0; 8];
+    ensure!(f.stream_position()? == 5);
     ensure!(f.read_at(&mut buf, 0)? == 5 && &buf[..5] == b"123aa");
     Ok(())
 }

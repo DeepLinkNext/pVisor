@@ -12,7 +12,11 @@ use std::{
     time::Duration,
 };
 
+mod lifecycle;
+pub(super) use lifecycle::after_exec;
+
 pub(super) fn register(s: &mut Suite) {
+    lifecycle::register(s);
     for (name, code, status) in [
         ("exit", libc::CLD_EXITED, 7),
         ("kill", libc::CLD_KILLED, SIGKILL),
@@ -22,9 +26,7 @@ pub(super) fn register(s: &mut Suite) {
             Scope::Portable,
             move || unsafe {
                 change(SIG_BLOCK, &[libc::SIGCHLD])?;
-                let mut mask = mem::zeroed();
-                ok(libc::sigemptyset(&mut mask))?;
-                ok(libc::sigaddset(&mut mask, libc::SIGCHLD))?;
+                let mask = signal_set(&[libc::SIGCHLD])?;
                 let fd = owned(libc::signalfd(
                     -1,
                     &mask,
@@ -61,7 +63,18 @@ pub(super) fn register(s: &mut Suite) {
                     libc::WEXITED | libc::WNOWAIT,
                 ))?;
                 ensure!((event.si_pid(), event.si_code, event.si_status()) == (pid, code, status));
-                wait(pid, 0)?;
+                ensure!(poll(&fd, libc::POLLIN, 0)? == 0);
+                let reaped = wait(pid, 0)?;
+                if code == libc::CLD_KILLED {
+                    ensure!(libc::WIFSIGNALED(reaped) && libc::WTERMSIG(reaped) == status);
+                } else {
+                    ensure!(libc::WIFEXITED(reaped) && libc::WEXITSTATUS(reaped) == status);
+                }
+                ensure!(
+                    rc(libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG).into())
+                        == -i64::from(libc::ECHILD)
+                );
+                ensure!(poll(&fd, libc::POLLIN, 0)? == 0);
                 Ok(())
             },
         );
@@ -130,14 +143,21 @@ fn install(sig: i32, flags: i32) -> Result<()> {
     Ok(())
 }
 
-fn change(how: i32, signals: &[i32]) -> Result<libc::sigset_t> {
+fn signal_set(signals: &[i32]) -> Result<libc::sigset_t> {
     unsafe {
         let mut mask = mem::zeroed();
-        let mut previous = mem::zeroed();
         ok(libc::sigemptyset(&mut mask))?;
         for &sig in signals {
             ok(libc::sigaddset(&mut mask, sig))?;
         }
+        Ok(mask)
+    }
+}
+
+fn change(how: i32, signals: &[i32]) -> Result<libc::sigset_t> {
+    let mask = signal_set(signals)?;
+    unsafe {
+        let mut previous = mem::zeroed();
         ensure!(libc::pthread_sigmask(how, &mask, &mut previous) == 0);
         Ok(previous)
     }

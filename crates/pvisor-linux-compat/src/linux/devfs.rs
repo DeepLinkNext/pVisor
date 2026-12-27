@@ -50,6 +50,33 @@ pub(super) fn register(s: &mut Suite) {
             Ok(json!(io::Error::last_os_error().raw_os_error()))
         });
         if matches!(name, "null" | "zero" | "full") {
+            s.contract(
+                format!("devfs/{name}/seek-and-reuse"),
+                Scope::Portable,
+                move || {
+                    use std::io::{Seek, SeekFrom};
+                    let mut f = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(format!("/dev/{name}"))?;
+                    let mut alias = f.try_clone()?;
+                    ensure!(f.seek(SeekFrom::Start(123))? == 0);
+                    if name == "full" {
+                        ensure!(f.write(b"x").unwrap_err().raw_os_error() == Some(libc::ENOSPC));
+                    } else {
+                        ensure!(f.write(b"x")? == 1);
+                    }
+                    ensure!(alias.seek(SeekFrom::End(7))? == 0);
+                    let bytes = read_once(&alias, 3)?;
+                    if name == "null" {
+                        ensure!(bytes.is_empty());
+                    } else {
+                        ensure!(bytes == [0; 3]);
+                    }
+                    ensure!(f.stream_position()? == 0);
+                    Ok(())
+                },
+            );
             s.case(
                 format!("devfs/{name}/read-16"),
                 if name == "null" {

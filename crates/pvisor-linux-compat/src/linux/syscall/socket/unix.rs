@@ -39,6 +39,11 @@ pub(super) fn register(s: &mut Suite) {
         );
         if kind != SOCK_DGRAM {
             s.contract(
+                format!("syscall/recvmsg/rights-peek-{name}"),
+                Scope::Portable,
+                move || rights_peek(kind),
+            );
+            s.contract(
                 format!("syscall/recvmsg/handoff-{name}"),
                 Scope::Portable,
                 move || {
@@ -137,6 +142,30 @@ pub(super) fn register(s: &mut Suite) {
             },
         );
     }
+}
+
+fn rights_peek(kind: i32) -> Result<()> {
+    let (sender, receiver) = Socket::pair(Domain::UNIX, kind.into(), None)?;
+    let mut original = tempfile::tempfile_in("/tmp")?;
+    original.write_all(b"abc")?;
+    original.rewind()?;
+    send(&sender, &[original.as_raw_fd()])?;
+    let peeked = receive(&receiver, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC)?;
+    ensure!(poll(&receiver, libc::POLLIN, 0)? == libc::POLLIN);
+    let received = receive(&receiver, 0)?;
+    ensure!(poll(&receiver, libc::POLLIN, 0)? == 0);
+    ensure!(peeked.as_raw_fd() != received.as_raw_fd());
+    // SAFETY: both descriptors are live and F_GETFD takes no output pointer.
+    unsafe {
+        ensure!(libc::fcntl(peeked.as_raw_fd(), libc::F_GETFD) == libc::FD_CLOEXEC);
+        ensure!(libc::fcntl(received.as_raw_fd(), libc::F_GETFD) == 0);
+    }
+    ensure!(read_once(&peeked, 1)? == b"a" && original.stream_position()? == 1);
+    drop(peeked);
+    ensure!(read_once(&original, 1)? == b"b");
+    drop(original);
+    ensure!(read_once(&received, 2)? == b"c");
+    Ok(())
 }
 
 fn dontwait(socket: &impl AsRawFd) -> Result<()> {

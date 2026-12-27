@@ -17,6 +17,19 @@ mod sync;
 pub(super) fn register(s: &mut Suite) {
     sync::register(s);
     realtime::register(s);
+    for size in [1, 7] {
+        s.contract(
+            format!("syscall/sched_setaffinity/short-mask-{size}"),
+            Scope::Portable,
+            move || short_mask(size),
+        );
+    }
+    s.contract(
+        "syscall/sched_setaffinity/exec",
+        Scope::Portable,
+        exec_affinity,
+    )
+    .cpus = 2..=64;
     for (name, thread) in [("fork", false), ("thread", true)] {
         s.contract(
             format!("syscall/sched_setaffinity/inherit-{name}"),
@@ -56,6 +69,46 @@ fn bind(tid: i32, bits: u64) -> Result<()> {
 fn cpu() -> Result<i32> {
     Ok(ok(unsafe { libc::sched_getcpu() })?)
 }
+
+fn short_mask(size: usize) -> Result<()> {
+    let original = mask()?;
+    ensure!(original & 1 != 0, "guest lacks CPU 0: {original:x}");
+    let guard = Guard::new()?;
+    // SAFETY: the mask ends exactly at the guard. Only the kernel reads
+    // the extra byte in the intentionally oversized request.
+    unsafe {
+        let bits = guard.end.sub(size);
+        bits.write_bytes(0, size);
+        bits.write(1);
+        let set = |n: usize| rc(libc::syscall(libc::SYS_sched_setaffinity, 0, n, bits));
+        let result = set(size);
+        ensure!(result == 0, "setaffinity size={size}: {result}");
+        ensure!(mask()? == 1 && cpu()? == 0);
+        bits.write(0);
+        ensure!(set(size) == -i64::from(libc::EINVAL) && mask()? == 1);
+        ensure!(set(size + 1) == -i64::from(libc::EFAULT) && mask()? == 1);
+    }
+    bind(0, original)?;
+    ensure!(mask()? == original);
+    Ok(())
+}
+
+fn exec_affinity() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let original = mask()?;
+    let (_, peer, _) = peers()?;
+    let pid = child(|| {
+        bind(0, 1 << peer)?;
+        Err(Command::new("/probe")
+            .arg0("compat-affinity")
+            .arg(peer.to_string())
+            .exec()
+            .into())
+    })?;
+    ensure!(wait(pid, 0)? == 0 && mask()? == original);
+    Ok(())
+}
+
 fn peers() -> Result<(i32, i32, i32)> {
     let own = cpu()?;
     let all = mask()?;
@@ -151,7 +204,7 @@ fn remote() -> Result<()> {
         unsafe { rc(libc::syscall(libc::SYS_sched_setaffinity, 0, 8, &empty)) }
             == -i64::from(libc::EINVAL)
     );
-    ensure!(cpu()? == own);
+    ensure!(cpu()? == own && mask()? == 1 << own);
     Ok(())
 }
 fn balance() -> Result<()> {

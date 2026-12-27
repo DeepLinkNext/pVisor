@@ -9,6 +9,18 @@ use std::sync::{Arc, mpsc};
 
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/sched_yield/peer-progress", Scope::Rngk, voluntary);
+    s.contract("syscall/futex/bitset-selection", Scope::Portable, || {
+        multi_waiter(false)
+    });
+    s.contract("syscall/futex/compare-requeue", Scope::Portable, || {
+        multi_waiter(true)
+    });
+    s.contract("syscall/futex/compare-and-block", Scope::Portable, || {
+        wake_race(false)
+    });
+    s.contract("syscall/futex/wake-deadline", Scope::Portable, || {
+        wake_race(true)
+    });
     s.contract(
         "syscall/setpriority/thread-and-fork",
         Scope::Portable,
@@ -117,6 +129,18 @@ fn priority() -> Result<()> {
 #[derive(Default)]
 struct Words([AtomicI32; 4]);
 
+fn deadline(ms: i64) -> Result<libc::timespec> {
+    let mut end = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    ok(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut end) })?;
+    end.tv_nsec += ms * 1_000_000;
+    end.tv_sec += end.tv_nsec / 1_000_000_000;
+    end.tv_nsec %= 1_000_000_000;
+    Ok(end)
+}
+
 impl Words {
     fn call(&self, i: usize, op: i32, value: i32, arg: i64, other: usize, bits: u32) -> i64 {
         // SAFETY: both aligned words are live for the call. Timed waits borrow
@@ -155,11 +179,7 @@ impl Words {
         let (send, recv) = mpsc::channel();
         let words = self.clone();
         let handle = thread::spawn(move || {
-            let mut end: libc::timespec = unsafe { mem::zeroed() };
-            ok(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut end) })?;
-            end.tv_nsec += ms * 1_000_000;
-            end.tv_sec += end.tv_nsec / 1_000_000_000;
-            end.tv_nsec %= 1_000_000_000;
+            let end = deadline(ms)?;
             let tid = unsafe { libc::gettid() };
             if !repeat {
                 send.send(tid)?;
@@ -187,6 +207,92 @@ impl Words {
         });
         (recv, handle)
     }
+}
+
+fn multi_waiter(compare: bool) -> Result<()> {
+    let words = Words::default();
+    thread::scope(|scope| -> Result<()> {
+        let (send, done) = mpsc::channel();
+        for bits in [1, 2, 3] {
+            let w = &words;
+            let tx = send.clone();
+            let end = deadline(3000)?;
+            let (ready, started) = mpsc::channel();
+            scope.spawn(move || {
+                ready.send(unsafe { libc::gettid() }).unwrap();
+                let result = w.call(0, WAIT_BIT, 0, ptr::from_ref(&end) as i64, 0, bits);
+                let _ = tx.send((bits, result));
+            });
+            // A task still entering wait can retry on the original address.
+            sleeping_waiter(&started)?;
+            words.move_one(0, 1)?;
+        }
+        drop(send);
+        let completed = || -> Result<u32> {
+            let (bits, result) = done.recv_timeout(Duration::from_secs(2))?;
+            ensure!(result == 0, "wait mask={bits} returned {result}");
+            Ok(bits)
+        };
+        if compare {
+            let transfer = |expected| words.call(1, libc::FUTEX_CMP_REQUEUE, 1, 1, 2, expected);
+            ensure!(transfer(1) == -i64::from(libc::EAGAIN));
+            ensure!(words.call(2, WAKE, 3, 0, 0, 0) == 0);
+            ensure!(transfer(0) == 2);
+            ensure!(words.call(1, WAKE, 3, 0, 0, 0) == 1);
+            ensure!(words.call(2, WAKE, 3, 0, 0, 0) == 1);
+            let mut masks = [completed()?, completed()?, completed()?];
+            masks.sort_unstable();
+            ensure!(masks == [1, 2, 3]);
+        } else {
+            let wake = |count, bits| words.call(1, WAKE_BIT, count, 0, 0, bits);
+            ensure!(wake(3, 0) == -i64::from(libc::EINVAL));
+            ensure!(wake(3, 4) == 0);
+            ensure!(wake(1, 1) == 1);
+            let first = completed()?;
+            ensure!(first & 1 != 0, "mask 1 released waiter {first}");
+            let remaining = wake(3, 1);
+            ensure!(remaining == 1, "first={first} remaining={remaining}");
+            let second = completed()?;
+            ensure!(matches!((first, second), (1, 3) | (3, 1)));
+            ensure!(wake(3, 2) == 1 && completed()? == 2);
+        }
+        for i in 0..3 {
+            ensure!(words.call(i, WAKE, 3, 0, 0, 0) == 0);
+        }
+        Ok(())
+    })
+}
+
+fn wake_race(timed: bool) -> Result<()> {
+    for round in 0..8 {
+        let w = Words::default();
+        let start = std::sync::Barrier::new(2);
+        let timeout = libc::timespec {
+            tv_sec: if timed { 0 } else { 2 },
+            tv_nsec: if timed { 20_000_000 } else { 0 },
+        };
+        let (woke, result) = thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                start.wait();
+                w.call(0, WAIT, 0, ptr::from_ref(&timeout) as i64, 0, 0)
+            });
+            start.wait();
+            if timed {
+                // Vary proximity to expiry, but never infer the winner from elapsed time.
+                thread::sleep(Duration::from_millis([0, 19, 20, 25][round % 4]));
+            } else {
+                w.0[0].store(1, SeqCst);
+            }
+            (w.call(0, WAKE, 1, 0, 0, 0), waiter.join().unwrap())
+        });
+        let missed = if timed { libc::ETIMEDOUT } else { libc::EAGAIN };
+        ensure!(
+            (woke, result) == (1, 0) || (woke, result) == (0, -i64::from(missed)),
+            "round={round} wake={woke} wait={result}"
+        );
+        ensure!(w.call(0, WAKE, 1, 0, 0, 0) == 0);
+    }
+    Ok(())
 }
 
 fn requeue(mode: &str) -> Result<()> {
