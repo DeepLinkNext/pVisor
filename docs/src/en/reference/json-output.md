@@ -122,9 +122,15 @@ Base summaries are limited to 256 KiB. Each path/destination sample is limited t
 
 Review outputs add `review_context` to the Bundle: `session_id`, `execution_id`, nullable `checkpoint_id`, `workspace_generation`, `file_view`, and `execution_evidence`. Execution evidence remains historical; the selected filesystem view is refreshed at review time, including after apply/drop. Reviewing a checkpoint selects its saved files without rerunning its workload.
 
-`review_context.review_id` is optional. Pass it to [`apply --reviewed`](cli.md#apply)
+`review_context.review_id` is optional. Pass it to [`apply --reviewed`](cli.md#apply) or `drop --reviewed`
 to check the same staged contents. Checkpoints, terminal stages and inventories
 that cannot be confirmed (for example, pending apply recovery) omit this field.
+
+After partial acceptance, obtain a new ID from the remaining inventory. A successful
+`drop --reviewed ID --json` returns `schema_version: 1`, `operation: "drop"`,
+`session_id` and `status` (`dropped` or `already_dropped`). The latter means an
+existing discard decision, not a new approval. On failure check the nonzero exit
+and stderr; never retry without the ID.
 
 All checkpoint success envelopes include `schema_version = 1`, `operation`, and `session_id`:
 

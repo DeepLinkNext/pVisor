@@ -4,21 +4,22 @@ description: Review a staged task's file changes, apply selected paths, and hand
 
 # Review and apply changes
 
-For a Linux container with a [staged project mount](../reference/cli.md#container-staged-binds) or `@host`, use `pvisor ps -a` to find its name after exit. For example, to preview changes in `src` from a container named `edit`:
+For a stopped Linux container with a [staged project mount](../reference/cli.md#container-staged-binds) or `@host`, use `pvisor ps -a --no-trunc` to find its full ID. The examples use `edit` for readability. With multiple stages, pass the same `--mount` guest path to every operation.
+
+Review the inventory and diff, accept one batch, then review what remains before deciding whether to keep or discard it. Stop other writers first. Each review ID covers the **entire stage**, not just the displayed text or the paths you plan to accept.
 
 ```bash
 pvisor review edit --diff
-pvisor apply edit --path src --dry-run --diff
 ```
 
-Use the same name instead of `last` in the batch examples below. For multiple staged mounts, add `--mount` with the exact guest path. Resolve pending changes before `pvisor rm edit`.
+For a manual decision, open `pvisor apply edit` and check the final preview, including required dependencies, before confirming. For separate commands, use the IDs below. Never refresh an ID automatically under an existing approval.
 
 For a native task, start the agent from the project directory:
 
 ```bash
-pvisor spawn --safe -- codex
-pvisor status --review last
-pvisor inspect --files last -- git status --short
+pvisor spawn --safe --stage ../stage-001 -- codex
+pvisor review ../stage-001 --diff
+pvisor inspect --files ../stage-001 -- git status --short
 ```
 
 Without `--stage`, `--safe` keeps workspace changes in the task store. To choose a location, pass `--stage PATH`, using a fresh directory outside the project for each Run.
@@ -27,11 +28,20 @@ Without `--stage`, `--safe` keeps workspace changes in the task store. To choose
 
 ## Apply in batches
 
+In Bash, paste the ID from the `apply` suggestion you just reviewed. For automation, retain `review_context.review_id` from that same `review --json` result. Stop if it is missing.
+
 ```bash
-pvisor apply last --path src
-pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
-pvisor apply last --all
+read -r -p 'Review ID: ' REVIEW_ID
+pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --dry-run --diff
 ```
+
+Only after checking the target, selected changes and required dependencies, execute the **same selection** with the **same ID**:
+
+```bash
+pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --json
+```
+
+Check the exit code, `status`, `execution` and `remaining`. A partial apply invalidates the old ID. For another batch, review again. A stale plan is a refusal, not permission to retry unguarded.
 
 Each successful batch writes to the original workspace and consumes only the changes you selected. The rest stay staged for a later apply. Opaque directories and hard-link groups that depend on each other must be selected together.
 
@@ -45,9 +55,20 @@ When `apply --json` reports `execution.recovery_required`, preserve the stage an
 
 ## Discard remaining changes
 
+After a successful partial apply, verify the accepted files on the host and inspect **all** remaining changes, including those outside the project. If necessary use `review --json` for the complete list. Skip discard if the stage is already fully applied.
+
 ```bash
-pvisor drop last
+pvisor review edit --diff
 ```
+
+Only if you want to discard everything left, use the **new** ID from the `drop` suggestion:
+
+```bash
+read -r -p 'Remaining review ID: ' REMAINING_ID
+pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
+```
+
+Check for a successful exit and `status: dropped` or `already_dropped` before removing the container. A mismatch or unresolved apply blocks a new discard. If discard was already committed, a retry can finish cleanup without making a new decision. Without `--reviewed`, legacy `drop` discards the current remainder without comparing it to a prior review.
 
 Drop removes only the staged changes that have not been applied. It cannot undo applied batches, network calls, or other external effects. To keep the current state and try another approach, see [checkpoints and forks](fork-checkpoint.md).
 
@@ -58,7 +79,7 @@ Confirm the task has stopped, then read the record in this order: outcome and ex
 ```bash
 pvisor status --review --diff ../stage-001
 pvisor inspect --files ../stage-001 -- git diff -- src
-pvisor apply ../stage-001 --path src
+pvisor apply ../stage-001 --interactive --path src
 pvisor status --review ../stage-001
 ```
 

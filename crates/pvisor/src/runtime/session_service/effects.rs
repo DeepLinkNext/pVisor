@@ -25,20 +25,55 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: DropRequest,
     ) -> anyhow::Result<MutationResponse> {
+        Self::drop_matching(context, request, None)
+    }
+
+    /// Discard the complete remaining inventory only if it matches the stopped
+    /// stage's review ID. Rechecks under the execution lease before committing
+    /// discard. A stale or unavailable review never authorizes a new decision.
+    /// As with `drop`, a committed discard may still need cleanup on retry.
+    pub fn drop_reviewed(
+        context: &ServiceContext<'_>,
+        request: DropRequest,
+        review_id: &str,
+    ) -> anyhow::Result<MutationResponse> {
+        Self::drop_matching(context, request, Some(review_id))
+    }
+
+    fn drop_matching(
+        context: &ServiceContext<'_>,
+        request: DropRequest,
+        review_id: Option<&str>,
+    ) -> anyhow::Result<MutationResponse> {
         let selected = Self::resolve(context, &request.session)?;
         let _session = lock_selected_session(context, &selected)?;
         let (mut record, _lease) = selected.lock_current()?;
         check_selected_record(&selected, &record)?;
         context.check(&record)?;
         record.require_stopped()?;
-        let mut overlay = record
+        let overlay = record
             .overlay
-            .take()
+            .as_ref()
             .context("this Session has no OverlayFS workspace")?;
-        if pvisor_overlay_core::apply::has_pending_applies(&overlay)? {
+        if pvisor_overlay_core::apply::has_pending_applies(overlay)? {
             bail!(
                 "Session {} has a pending apply; explicit reconciliation is required before drop",
                 record.run_id
+            );
+        }
+        if let Some(expected) = review_id
+            && overlay.state != OverlayState::Discarded
+        {
+            anyhow::ensure!(
+                overlay.state == OverlayState::Staged,
+                "drop requires a reviewable stage; check the current state"
+            );
+            let lowers = super::apply_command::inventory_lowers(&record, overlay);
+            let changes = crate::runtime::overlay_changes(overlay, lowers)?;
+            let current = super::apply_command::review_plan(&record, overlay, &changes)?;
+            anyhow::ensure!(
+                current == expected,
+                "drop plan changed; review all remaining changes again before discarding"
             );
         }
         let (generation, outcome) = match overlay.state {
@@ -56,10 +91,10 @@ impl SessionService {
                 MutationOutcome::Dropped,
             ),
         };
-        discard_overlay(&mut overlay)?;
+        let overlay = record.overlay.as_mut().context("missing stage")?;
+        discard_overlay(overlay)?;
         overlay.generation = generation;
         let target = overlay.target.clone();
-        record.overlay = Some(overlay);
         record
             .write()
             .context("discard committed; retry drop to publish the Run record")?;

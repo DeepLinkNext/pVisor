@@ -198,6 +198,12 @@ The ID is not an approval, a snapshot or a reservation: keep external writers
 out of the stage throughout review and apply. Target conflict checks still
 apply. Without `--reviewed`, commands resolve their source independently.
 
+After partial acceptance, review the remaining inventory again. Use the new
+`drop SOURCE --reviewed ID` suggestion only to discard **all** of it, including
+changes outside project scope. `drop --json` reports `dropped` or
+`already_dropped` on success. A pending apply blocks discard. Retrying an
+already committed discard can finish cleanup; it never undoes accepted writes.
+
 `spawn` is planned for retirement, with no removal date set. Keep it available
 for experiments, replay and plugin capability probes. The notice appears in
 help only, not in workload output. Prefer `run` for new workloads; see the

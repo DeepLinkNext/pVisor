@@ -412,6 +412,12 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
   universe, then submit explicit picker paths with its token. A changed plan
   returns blocked with the new preview rather than expanding the selection.
 
+`SessionService::drop_reviewed` verifies the current complete `review_id`
+under the execution lease before discarding the remainder. Review again after
+any partial apply. A pending apply prevents discard. If discard already
+committed, retrying resumes cleanup and reports `AlreadyDropped` rather than
+authorizing another decision. The existing `drop` API remains unguarded by ID.
+
 Rootstage project apply requires explicit launch-time opt-in: capture
 `ProjectApplyScope::capture(root)` and serialize it into RunSpec metadata key
 `pvisor.project_apply_scope`. Version 1 records an existing canonical absolute,

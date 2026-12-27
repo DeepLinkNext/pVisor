@@ -601,26 +601,54 @@ fn review_partial_apply_conflict_and_drop_preserve_accepted_and_host_changes() {
         "{text}"
     );
     f.unchanged();
+    let original = object(&invoke("review", &["--json"]), 0);
+    let id = original["review_context"]["review_id"].as_str().unwrap();
     assert_eq!(
-        object(&f.run(&["--path", "keep.txt", "--dry-run", "--json"]), 0)["status"],
+        object(
+            &f.run(&[
+                "--reviewed",
+                id,
+                "--path",
+                "keep.txt",
+                "--dry-run",
+                "--json"
+            ]),
+            0
+        )["status"],
         "ready"
     );
     f.unchanged();
-    let applied = object(&f.run(&["--path", "keep.txt", "--json"]), 0);
+    let applied = object(
+        &f.run(&["--reviewed", id, "--path", "keep.txt", "--json"]),
+        0,
+    );
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["remaining"]["in_scope"], 1);
     let review = object(&invoke("review", &["--json"]), 0);
     assert_eq!(review["filesystem"]["changes"].as_array().unwrap().len(), 1);
     assert_eq!(review["filesystem"]["changes"][0]["path"], "skip.txt");
+    let remaining = review["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, remaining);
+    let stale = invoke("drop", &["--reviewed", id, "--json"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    assert_eq!(
+        fs::read(f.stage.join("upper/skip.txt")).unwrap(),
+        b"skipped\n"
+    );
 
     fs::write(f.target.join("skip.txt"), b"host edit\n").unwrap();
     let before = tree_snapshot(f.root.path());
     let blocked = object(&f.run(&["--path", "skip.txt", "--dry-run", "--json"]), 3);
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(tree_snapshot(f.root.path()), before);
-    for _ in 0..2 {
-        let dropped = invoke("drop", &[]);
-        assert!(dropped.status.success(), "{dropped:?}");
+    for status in ["dropped", "already_dropped"] {
+        let dropped = object(&invoke("drop", &["--reviewed", remaining, "--json"]), 0);
+        assert_eq!(dropped["status"], status);
+        assert_eq!(
+            dropped["session_id"],
+            review["review_context"]["session_id"]
+        );
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
         assert_eq!(fs::read(f.target.join("skip.txt")).unwrap(), b"host edit\n");
     }

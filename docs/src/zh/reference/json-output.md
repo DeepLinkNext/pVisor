@@ -119,9 +119,14 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 
 审查输出在 Bundle 上增加 `review_context`：`session_id`、`execution_id`、可为 null 的 `checkpoint_id`、`workspace_generation`、`file_view`、`execution_evidence`。执行证据保留历史结果；所选文件视图会在审查时刷新，包括 apply/drop 之后。审查 checkpoint 选择它保存的文件，不会重跑任务。
 
-`review_context.review_id` 是可选字段。把它传给 [`apply --reviewed`](cli.md#apply)
+`review_context.review_id` 是可选字段。把它传给 [`apply --reviewed`](cli.md#apply) 或 `drop --reviewed`
 可校验暂存内容是否仍与审查时一致。检查点、已进入终态的暂存区和无法确认的改动清单
 （例如有待恢复的 apply）不返回该字段。
+
+部分接受后，应从剩余清单取得新 ID。`drop --reviewed ID --json` 成功时返回
+`schema_version: 1`、`operation: "drop"`、`session_id` 和 `status`（`dropped` 或
+`already_dropped`）。后者表示已有丢弃决定，不是新的批准。失败时检查非零退出码和
+标准错误，不要去掉 ID 重试。
 
 checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`session_id`：
 

@@ -374,6 +374,109 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
 }
 
 #[test]
+fn reviewed_batch_then_guarded_discard_preserves_the_accepted_result() {
+    let mut fixture = Fixture::new(None, Path::new("/unused"));
+    let workspace = fixture.root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fixture.record.workspace = Some(workspace.clone());
+    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.enable_overlay();
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    for name in ["keep", "discard"] {
+        fs::write(upper.join(name), name).unwrap();
+    }
+    fixture.save();
+    let call = |command: &str, flags: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .arg(command)
+            .arg(&stage)
+            .arg("--json")
+            .args(flags)
+            .env("HOME", fixture.root.path())
+            .current_dir(fixture.root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        if !success {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("drop plan changed"));
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let review = call("review", &[], true);
+    let id = review["review_context"]["review_id"].as_str().unwrap();
+    let preview = call(
+        "apply",
+        &["--reviewed", id, "--path", "keep", "--dry-run"],
+        true,
+    );
+    assert_eq!(preview["plan"], id);
+    assert_eq!(preview["selected"][0]["path"], "keep");
+    assert!(!workspace.join("keep").exists());
+    let applied = call("apply", &["--reviewed", id, "--path", "keep"], true);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["remaining"]["in_scope"], 1);
+    assert_eq!(applied["execution"]["ledger_confirmed"], true);
+    call("drop", &["--reviewed", id], false);
+    let next = call("review", &[], true);
+    assert_eq!(next["filesystem"]["changes"][0]["path"], "discard");
+    let remaining = next["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, remaining);
+    for status in ["dropped", "already_dropped"] {
+        let receipt = call("drop", &["--reviewed", remaining], true);
+        assert_eq!(receipt["status"], status);
+        assert_eq!(receipt["session_id"], next["review_context"]["session_id"]);
+    }
+    let terminal = call("review", &[], true);
+    assert_eq!(terminal["filesystem"]["state"], "discarded");
+    assert!(terminal["review_context"]["review_id"].is_null());
+    assert_eq!(fs::read(workspace.join("keep")).unwrap(), b"keep");
+    assert!(!workspace.join("discard").exists());
+}
+
+#[test]
+fn guarded_drop_rejects_an_unreviewed_addition_without_consuming_the_stage() {
+    let mut fixture = Fixture::new(None, Path::new("/unused"));
+    let workspace = fixture.root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fixture.record.workspace = Some(workspace.clone());
+    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.enable_overlay();
+    let stage = fixture.record.stage_dir();
+    let upper = stage.join("upper");
+    fs::write(upper.join("a"), "first").unwrap();
+    let reviewed = fixture.json();
+    let id = reviewed["review_context"]["review_id"].as_str().unwrap();
+    let text = fixture.review(&["--diff"]);
+    assert!(
+        text.lines().any(
+            |line| line.contains("pvisor drop ") && line.ends_with(&format!("--reviewed {id}"))
+        )
+    );
+
+    fs::write(upper.join("b"), "later").unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .arg("drop")
+        .arg(&stage)
+        .args(["--reviewed", id, "--json"])
+        .env("HOME", fixture.root.path())
+        .current_dir(fixture.root.path())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("drop plan changed"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(upper.join("a")).unwrap(), b"first");
+    assert_eq!(fs::read(upper.join("b")).unwrap(), b"later");
+    assert!(!stage.join("apply-ledger.json").exists());
+    assert_ne!(fixture.json()["review_context"]["review_id"], id);
+}
+
+#[test]
 fn empty_and_terminal_stages_do_not_offer_mutations() {
     for (state, message) in [
         ("staged", "No pending changes"),

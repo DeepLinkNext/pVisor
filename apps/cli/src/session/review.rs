@@ -446,7 +446,7 @@ pub(crate) fn review(
         println!(
             "  Only to discard ALL remaining changes in this stage, including environment changes (accepted files stay on the host):"
         );
-        println!("  pvisor drop {stage_argument}");
+        println!("  pvisor drop {stage_argument} --reviewed {id}");
     }
     Ok(())
 }

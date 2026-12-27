@@ -4,21 +4,22 @@ description: 审查暂存任务的文件改动，按路径选择性应用，并�
 
 # 审查并应用改动
 
-在 Linux 上，用[项目暂存挂载](../reference/cli.md#container-staged-binds)或 `@host` 运行容器，退出后用 `pvisor ps -a` 查找容器名。例如，预览容器 `edit` 对 `src` 的改动：
+在 Linux 上，用[项目暂存挂载](../reference/cli.md#container-staged-binds)或 `@host` 运行容器，退出后用 `pvisor ps -a --no-trunc` 查找完整 ID。示例用 `edit` 代指容器。若有多个暂存挂载，每一步都用 `--mount` 指定同一个容器内路径。
+
+先停止其他写入进程，审查清单和差异，接受一批改动，再复查剩余内容，决定保留还是丢弃。每个审查 ID 覆盖**整个暂存区**，不只包含显示的文本或打算接受的路径。
 
 ```bash
 pvisor review edit --diff
-pvisor apply edit --path src --dry-run --diff
 ```
 
-下方分批应用示例中的 `last` 也换成同一个容器名。有多个暂存挂载时，用 `--mount` 指定容器内的准确路径。处理完待接受的改动再执行 `pvisor rm edit`。
+人工选择可以用 `pvisor apply edit`，确认前核对最终预览和必要依赖。分多条命令操作时，按下文传递审查 ID。不要在已有批准下自动刷新 ID。
 
 如果使用原生任务，请在项目目录中启动 Agent：
 
 ```bash
-pvisor spawn --safe -- codex
-pvisor status --review last
-pvisor inspect --files last -- git status --short
+pvisor spawn --safe --stage ../stage-001 -- codex
+pvisor review ../stage-001 --diff
+pvisor inspect --files ../stage-001 -- git status --short
 ```
 
 不传 `--stage` 时，`--safe` 把工作区改动保留在任务存储中；需要指定位置时，用 `--stage PATH`，放在项目外，且每次 Run 使用新目录。
@@ -27,11 +28,20 @@ pvisor inspect --files last -- git status --short
 
 ## 分批应用
 
+在 Bash 中粘贴刚才审查过的 `apply` 建议命令中的 ID。自动化程序应从已审查的同一份 `review --json` 输出中保留 `review_context.review_id`，缺失时停止。
+
 ```bash
-pvisor apply last --path src
-pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
-pvisor apply last --all
+read -r -p 'Review ID: ' REVIEW_ID
+pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --dry-run --diff
 ```
+
+核对写回目标、选中改动和必要依赖后，使用**同一个 ID、同一组选择条件**执行：
+
+```bash
+pvisor apply edit --reviewed "${REVIEW_ID:?}" --path src --json
+```
+
+检查退出码、`status`、`execution` 和 `remaining`。部分接受后旧 ID 失效。下一批操作需要重新审查。计划过期时不要去掉校验重试。
 
 每个成功批次写入原工作区，只消费本次选中的改动。其余改动继续保留，之后可以再次应用。不透明目录和硬链接组存在依赖时，必须一起选择。
 
@@ -45,9 +55,20 @@ pvisor apply last --all
 
 ## 丢弃剩余改动
 
+部分接受成功后，在宿主上核对已写入的文件，复查**全部**剩余改动，包括项目范围外的内容。必要时用 `review --json` 查看完整清单。若已全部接受，则跳过丢弃步骤。
+
 ```bash
-pvisor drop last
+pvisor review edit --diff
 ```
+
+只有确定要丢弃所有剩余内容时，才使用 `drop` 建议命令中的**新 ID**：
+
+```bash
+read -r -p 'Remaining review ID: ' REMAINING_ID
+pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
+```
+
+确认命令成功退出，且 `status` 为 `dropped` 或 `already_dropped` 后再删除容器。ID 不匹配或存在未完成的写回时，拒绝新的丢弃决定。若已持久化丢弃决定，重试可以继续清理，不会再次决定。兼容用法 `drop` 不带 `--reviewed` 时，直接丢弃当前剩余内容，不比对之前的审查。
 
 丢弃只移除尚未应用的暂存改动，不能撤销已应用批次、网络调用或其他外部影响。想在丢弃前保留当前状态、换个思路继续，见[逻辑检查点与分叉](fork-checkpoint.md)。
 
@@ -58,7 +79,7 @@ pvisor drop last
 ```bash
 pvisor status --review --diff ../stage-001
 pvisor inspect --files ../stage-001 -- git diff -- src
-pvisor apply ../stage-001 --path src
+pvisor apply ../stage-001 --interactive --path src
 pvisor status --review ../stage-001
 ```
 

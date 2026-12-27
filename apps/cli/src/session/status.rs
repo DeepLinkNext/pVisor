@@ -76,6 +76,14 @@ pub(crate) struct SelectArgs {
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
+    /// Require the complete remaining inventory from the latest review, including changes outside the project.
+    #[arg(long, value_name = "ID")]
+    #[serde(default)]
+    pub reviewed: Option<String>,
+    /// Print a JSON receipt after a successful discard.
+    #[arg(long)]
+    #[serde(default)]
+    pub json: bool,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
 }
@@ -538,16 +546,33 @@ pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> an
         args.mount.is_none(),
         "drop source must be pinned before dispatch"
     );
-    let response = SessionService::drop(
-        context,
-        DropRequest {
-            session: pvisor::session_service::SessionSelection {
-                selector: Some(args.selector),
-                storage: args.output_dir,
-            },
+    let request = DropRequest {
+        session: pvisor::session_service::SessionSelection {
+            selector: Some(args.selector),
+            storage: args.output_dir,
         },
-    )?;
-    render_drop(response);
+    };
+    let response = match args.reviewed {
+        Some(id) => SessionService::drop_reviewed(context, request, &id)?,
+        None => SessionService::drop(context, request)?,
+    };
+    if args.json {
+        use pvisor::session_service::MutationOutcome;
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema_version": 1,
+                "operation": "drop",
+                "session_id": response.session_id,
+                "status": match response.outcome {
+                    MutationOutcome::Dropped => "dropped",
+                    MutationOutcome::AlreadyDropped => "already_dropped",
+                }
+            })
+        );
+    } else {
+        render_drop(response);
+    }
     Ok(())
 }
 fn render_drop(response: pvisor::session_service::MutationResponse) {
