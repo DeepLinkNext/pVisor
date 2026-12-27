@@ -40,9 +40,16 @@ def audit(root):
     )
     assert sha(Path(cfg["binary"]).read_bytes()) == inputs["binary_sha256"]
     assert sha((root / "daemon_chaos.py").read_bytes()) == inputs["driver_sha256"]
-    assert (
-        sha((root / "images/native-ubuntu.json").read_bytes()) == inputs["derived_manifest_sha256"]
-    )
+    if "catalog_sha256" in inputs:
+        catalog = (root / "images.json").read_bytes()
+        assert sha(catalog) == inputs["catalog_sha256"]
+        (image,) = json.loads(catalog)
+        assert image["id"] == cfg["image_id"] and image["cache"]["handle"] == inputs["pool_handle"]
+    else:
+        assert (
+            sha((root / "images/native-ubuntu.json").read_bytes())
+            == inputs["derived_manifest_sha256"]
+        )
     schedule = load(root / "schedule.json")
     progress = load(root / "progress.json")
     assert len(schedule) == cfg["rounds"] == progress["round"] == progress["total"]

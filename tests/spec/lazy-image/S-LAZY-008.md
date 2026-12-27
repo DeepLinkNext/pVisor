@@ -3,7 +3,7 @@
 **Origin**: New unreviewed target contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
 **Contract**: Explicit publication rejects relative/credential-bearing or
-read-only destinations. Missing ordinary images and prepared templates do not
+read-only destinations. Missing ordinary images and retired catalog options do not
 fall back to OCI. An unsupported ordinary push cannot silently use ambient
 cache configuration as an S3/filesystem destination. Root push and grouped image
 push have the same refusal behavior. No target or task is made.
@@ -17,10 +17,10 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-008 --timeout 30 <<'CASE'
 > source "$PVISOR_PROJECT_ROOT/tests/spec/lazy-image/regression/fixtures.bash"
 > pvisor image push --help > push-help
 > grep -F -- '--to' push-help
-> grep -F -- '--images-dir' push-help
+> if grep -F -- '--images-dir' push-help; then exit 1; fi
 > pvisor push --help > root-push-help
 > grep -F -- '--to' root-push-help
-> grep -F -- '--images-dir' root-push-help
+> if grep -F -- '--images-dir' root-push-help; then exit 1; fi
 > mkdir context
 > printf 'checked\n' > context/marker
 > printf 'FROM scratch\nCOPY marker /marker\n' > context/Dockerfile

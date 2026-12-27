@@ -1755,19 +1755,13 @@ trigger an OCI pull or local-pool fallback. Explicit pinned mirrors may serve
 the same publication. Former IPFS bindings fail to open and must be rebuilt
 or imported from a supported repository.
 
-`ImageRegistry` describes ordered, credential-free roots and whether each is
-authorized to resolve names. `Store::resolve_image_repository` chooses the first
-valid authorized `refs/NAME.json`, pins its publication SHA, and verifies the
-template against it. `CachedImage.mirrors` records up to seven ordered fallbacks
+`CachedImage.mirrors` records up to seven ordered fallbacks
 for that same hash-named publication; configuration changes cannot retarget
 running images. `CacheClient::from_repositories` reconstructs the same read-only
 policy outside the daemon. Source failover occurs before accepting verified
 objects/frames, including corrupt-source recovery, with five seconds per source
 and thirty seconds per mirrored read. Local/single-source contracts remain intact.
 
-`Store::publish_registry_image` adds a conditional mutable name-index commit
-after a complete immutable bundle. Uncertain acknowledgements are reconciled,
-and conflicting writers cannot silently replace an unobserved winner.
 `Store::publish_image_repository` publishes a local image plus a caller-owned
 portable launch template to an S3 prefix or `file:///ABSOLUTE/PATH` mirror staging
 directory. Dependencies precede the hash-named `image.json` visibility point.

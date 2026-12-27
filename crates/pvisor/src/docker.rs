@@ -231,37 +231,6 @@ pub struct CachedImage {
     pub mirrors: Vec<String>,
 }
 
-/// One explicitly trusted repository, in caller-defined priority order.
-/// Authentication remains in the host configuration, never these records.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImageRegistry {
-    /// Unique safe local name, 1..=128 ASCII alphanumeric/`-_.`, not leading `.`.
-    pub name: String,
-    /// Repository URL containing `refs/` and immutable publication roots.
-    pub location: String,
-    /// Whether this registry may resolve mutable image names. Defaults to true.
-    /// False means download-only: supply verified bytes, never choose a version.
-    #[serde(default = "registry_resolve_default")]
-    pub resolve: bool,
-}
-
-fn registry_resolve_default() -> bool {
-    true
-}
-
-/// Resolved immutable publication with ordered sources; later name/configuration
-/// changes cannot retarget this result or its installed images.
-pub struct ResolvedImageRepository {
-    /// SHA-256 of the portable template, without a `sha256:` prefix.
-    pub publication: String,
-    /// Configured roots with that same publication appended, in download order.
-    pub repositories: Vec<String>,
-    /// Authenticated bounded portable launch JSON. The caller owns decoding and
-    /// admission checks; successful resolution does not imply VM support.
-    pub template: Vec<u8>,
-}
-
 /// Owns a usable root directory and its lazy backend through file/VM access.
 /// Dropping it removes the published image's temporary projection.
 pub struct ImageRoot {

@@ -347,7 +347,7 @@ pvisor image inspect --format '{{.Pvisor.Source}}' alpine:lazy
 
 导入时只获取元数据，文件内容按需读取，因此需要保留发布目录或让远程源保持可用。
 替换已有本地名称时需要指定 `--refresh`，刷新失败会保留原来的绑定。
-用 `--images-dir DIR` 选择预制模板目录。向这个目录拉取时若未指定 `--from`，则使用目录中配置的镜像源。
+未指定 `--from` 时，pull 使用 OCI；`--refresh` 必须与显式来源一起使用。
 详见[共享镜像缓存指南](shared-image-cache.md)。
 
 ### 维护本地镜像池 {#image-maintenance}

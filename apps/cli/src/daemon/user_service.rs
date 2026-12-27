@@ -359,11 +359,6 @@ pub(super) fn start(options: StartOptions) -> Result<ServiceStatus> {
         services.cache_image_store = config.image_store.map(std::path::absolute).transpose()?;
     }
     if services.sandbox {
-        ensure!(
-            !services.sandbox_image.is_empty() || services.images_dir.is_some(),
-            "select at least one local image with --sandbox-image"
-        );
-        services.images_dir = services.images_dir.map(std::path::absolute).transpose()?;
         services.cgroup_root = services.cgroup_root.map(std::path::absolute).transpose()?;
     }
     let pressure = options

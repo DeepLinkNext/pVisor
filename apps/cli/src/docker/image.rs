@@ -3,7 +3,6 @@ use super::{
     format::{Format, write_table},
     query::Filters,
 };
-use crate::legacy_images::LegacyCatalog;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 
@@ -17,15 +16,7 @@ fn split_tag(reference: &str) -> (&str, &str) {
 pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
     let filters = Filters::parse(&args.filters, true)?;
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let images: Vec<(String, docker::Image)> = if let Some(directory) = args.images_dir {
-        LegacyCatalog::new(directory).list()?
-    } else {
-        Store::discover()?
-            .images()?
-            .into_iter()
-            .map(|image| (image.reference.clone(), image))
-            .collect()
-    };
+    let images = Store::discover()?.images()?;
     let mut table = (!args.quiet && format.is_none() && io::stdout().is_terminal())
         .then(|| vec![["REPOSITORY", "TAG", "IMAGE ID"].map(str::to_owned)]);
     if !args.quiet {
@@ -38,12 +29,13 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
         }
     }
     let mut ids = std::collections::BTreeSet::new();
-    for (reference, image) in images {
-        let (repository, tag) = split_tag(&reference);
+    for image in images {
+        let reference = &image.reference;
+        let (repository, tag) = split_tag(reference);
         if args
             .repository
             .as_ref()
-            .is_some_and(|filter| filter != &reference && filter != repository)
+            .is_some_and(|filter| filter != reference && filter != repository)
         {
             continue;
         }

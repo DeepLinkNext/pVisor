@@ -344,7 +344,7 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
             Some("prepare-image") => Some(
                 "pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR",
             ),
-            Some("registry") => Some("pvisor image registry"),
+            Some("registry") => Some("pvisor image pull IMAGE --from SOURCE"),
             Some("serve" | "protocol") => Some("pvisor daemon start --help"),
             Some("pressure-serve") => {
                 Some("pvisor daemon start --pressure-server --pressure-config FILE")

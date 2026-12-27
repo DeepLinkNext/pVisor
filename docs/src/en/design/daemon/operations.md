@@ -28,17 +28,20 @@ Runtime/state path absoluteness, length and persistence constraints are document
 
 An occupied v1 registry or a v2 header without the native `owner.json` marker is rejected, even with an intentionally empty map: it may still own live Podman containers. Preserve the original ownership state; use fresh native state or clean up through the old Podman daemon before switching, and never erase records/reservations or fabricate markers. Rejection and migration rules live in [storage](storage.md#migration).
 
-## Prepared image contract {#image-contract}
+## Authorized images {#image-contract}
 
 `--sandbox-image [NAME=]IMAGE` selects a local tag or ID at startup. Repeat for additional names. Sandbox requests use the selected names, never arbitrary host paths or registry pulls. Stop and restart to adopt a changed tag. Existing VMs retain their original revision.
 
 Local revisions stay in the ordinary image pool. A live lease protects each authorized revision and a durable pin protects each VM until confirmed teardown. Lazy bindings retain their remote source. Both SDKs share the same revision. OpenSandbox supplies the workload command; E2B uses `/bin/sleep infinity` with `--e2b-cpu-millis` and `--e2b-memory-mib` (defaults: 1000 and 512). See the [user guide](../../guides/daemon/index.md#install).
 
-Only legacy manifests require `native_guest: true`. The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
+The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
 
-Legacy deployments must explicitly select `--images-dir DIR` instead of `--sandbox-image`. Legacy execd/envd backends and directory roots remain unsupported. See the [runtime contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images).
+Rebuild or pull the original image instead of passing a template directory. Use an authorized alias for an existing SDK name. See the [runtime contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-authorized-images).
 
-Templates and host code are trusted inputs. ELF/digest checks do not authenticate third-party provenance. Failed preparation preserves the previous manifest. If rename or directory-sync results are uncertain, inspect published state before retrying.
+Images and host code are trusted inputs. Digests do not authenticate publishers.
+State containing a distributed `claim` is rejected. Resolve old assignments
+with the owning deployment, retain its records and use a fresh private state
+directory. Do not edit records to bypass ownership checks.
 
 ## Partial protocol profile {#api}
 
@@ -63,7 +66,7 @@ The same service also supports a partial local E2B Python SDK **2.59.0** profile
 
 ## Trust boundary {#security}
 
-Native OverlayNet supplies VM outbound networking; OpenSandbox network-policy requests remain unsupported and rejected, not deny-all egress. Trust the host account, daemon/firmware and prepared image; private state and same-UID IPC do not protect against hostile host-UID/root code. Other local users may reach loopback publications, so real service authentication and host controls remain necessary. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; these are trusted host configuration and never guest-visible. No security audit or hostile multi-user assurance is claimed.
+Native OverlayNet supplies VM outbound networking; OpenSandbox network-policy requests remain unsupported and rejected, not deny-all egress. Trust the host account, daemon/firmware and authorized image; private state and same-UID IPC do not protect against hostile host-UID/root code. Other local users may reach loopback publications, so real service authentication and host controls remain necessary. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; these are trusted host configuration and never guest-visible. No security audit or hostile multi-user assurance is claimed.
 
 ## Failure handling {#runbook}
 
@@ -81,6 +84,6 @@ Native OverlayNet supplies VM outbound networking; OpenSandbox network-policy re
 
 Conventional Rust tests cover admission, lifecycle, restart, TTL, authentication, schemas, state transitions, native IPC/cgroup identity and cleanup. Official SDK checks against real VMs cover OpenSandbox 1.1.0 and E2B Python 2.59.0 creation, concurrent sandboxes, commands, files, pause/resume, authentication and deletion. A separate restart check verifies the same VM, files and live processes across API restart.
 
-Acceptance entry points are `apps/cli/tests/opensandbox_sdk.py`, `e2b_sdk.py` and `native_sdk_restart.py`. They require an isolated daemon, prepared templates and real KVM/cgroup prerequisites; see the [crate test instructions](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#validation). Ordinary `mise run test -- pvisor-cli` does not automatically run these SDK drivers.
+Acceptance entry points are `apps/cli/tests/opensandbox_sdk.py`, `e2b_sdk.py` and `native_sdk_restart.py`. They require an isolated daemon, authorized images and real KVM/cgroup prerequisites; see the [crate test instructions](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#validation). Ordinary `mise run test -- pvisor-cli` does not automatically run these SDK drivers.
 
 Results apply to the listed core profiles. Full SDK conformance, production density, network policies and hostile multi-user security require separate validation. Historical Cluster measurements cannot substitute for current daemon evidence.

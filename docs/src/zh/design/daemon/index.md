@@ -8,10 +8,10 @@
 
 | 所有者 | 职责 | 不负责 |
 | --- | --- | --- |
-| 调用方 | 工作负载、预制镜像、输入版本、重试与业务副作用 | 从超时推断执行没有发生 |
+| 调用方 | 工作负载、授权镜像、输入版本、重试与业务副作用 | 从超时推断执行没有发生 |
 | Daemon | 本机准入、归属、意图、运行时对账、TTL、鉴权端点 | 跨主机调度或训练事务 |
 | 原生 supervisor | 嵌入 pVisor/VM、RunHandle、vCPU 控制、cgroup 身份与 guest 协议适配 | Stage/apply/checkpoint API 或自动 node 共享 |
-| 预制镜像 | 固定用户空间并选择 SDK 协议 | 替代生命周期 API 授权 |
+| 授权镜像 | 为两种 SDK 固定用户空间 | 替代生命周期 API 授权 |
 | `pvisor-guest` | 统一 PID 1、进程启动／回收、文件与控制协议 | 宿主 HTTP 鉴权或 SDK 协议适配 |
 | 原生 pVisor | Supervisor 嵌入 VM 执行；公开 Session 工作流仍独立 | 自动暴露 stage/checkpoint API |
 | 原生 node 运行时 | 独立不可变 backing 协议 | 自动 daemon 获取／共享 |
@@ -26,11 +26,11 @@ Sandbox 生命周期、不可变 backing 和活动 RAM 分别由各自的所有�
 
 创建原生 VM 前，限制单机已接受 sandbox 的资源总量。Daemon 按硬限制之和准入，不排队、不选择主机，也不从低 RSS 样本推断可用容量。
 
-OpenSandbox 创建必须在 `image.uri` 提供本机 prepared-image key、非空 argv，以及只含 `cpu` 和 `memory` 的 `resourceLimits`。CPU 接受整数／小数核或 millicore；内存接受字节及支持的十进制／二进制后缀。资源量必须为正、可精确表示，并检查溢出。可选 platform 必须与本机 Linux 架构一致。不支持的 snapshot/template、resource requests、network policy、credential proxy、secure access、volumes、镜像认证、lifecycle hooks 和非空 extensions 在原生创建前失败。环境与 metadata map 有界且经过校验。
+OpenSandbox 创建必须在 `image.uri` 提供已授权的本地镜像名、非空 argv，以及只含 `cpu` 和 `memory` 的 `resourceLimits`。CPU 接受整数／小数核或 millicore；内存接受字节及支持的十进制／二进制后缀。资源量必须为正、可精确表示，并检查溢出。可选 platform 必须与本机 Linux 架构一致。不支持的 snapshot/template、resource requests、network policy、credential proxy、secure access、volumes、镜像认证、lifecycle hooks 和非空 extensions 在原生创建前失败。环境与 metadata map 有界且经过校验。
 
 ```json
 {
-  "image": {"uri": "prepared-agent-1.1.0"},
+  "image": {"uri": "ubuntu"},
   "entrypoint": ["sleep", "600"],
   "resourceLimits": {"cpu": "500m", "memory": "256Mi"},
   "timeout": 600,
@@ -111,6 +111,6 @@ OpenSandbox 发布 44772/18080 两个逻辑端点，E2B 发布 49983。它们均
 
 压力服务有独立的验证范围，当前没有全节点内存收益保证。
 
-实现归属：`daemon/models.rs` 定义 schema 与资源校验，`daemon/store.rs` 持久化逐沙箱记录，`daemon/mod.rs` 编排准入和生命周期，`daemon/http.rs` 与 `daemon/e2b.rs` 提供两套 HTTP profile。`runtime.rs` 拥有原生 supervisor、IPC/cgroup 与 VM 归属；`native.rs`/`native/` 适配 guest 进程和文件协议；`prepared_image.rs` 发布模板；`cache_component.rs` 与 `memory_pool.rs` 监督独立组件。
+实现归属：`daemon/sandbox/models.rs` 定义 schema 与资源校验，`daemon/sandbox/store.rs` 持久化逐沙箱记录，`daemon/sandbox/mod.rs` 编排准入和生命周期，`daemon/sandbox/http.rs` 与 `daemon/sandbox/e2b.rs` 提供两套 HTTP profile。`runtime.rs` 拥有原生 supervisor、IPC/cgroup 与 VM 归属；`native.rs`/`native/` 适配 guest 进程和文件协议；`cache_component.rs` 与 `memory_pool.rs` 监督独立组件。
 
 Daemon 是 `pvisor-cli` 的私有模块。本机管理使用 `pvisor daemon`，沙箱生命周期操作使用经过认证的 HTTP 路由。详见[服务契约](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md)。

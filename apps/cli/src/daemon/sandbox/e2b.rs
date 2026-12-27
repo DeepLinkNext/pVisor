@@ -23,48 +23,10 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) enum E2bAdmission {
-    Local {
-        cpu_millis: u64,
-        memory_bytes: u64,
-    },
-    Legacy(std::path::PathBuf),
-    #[cfg(test)]
-    Disabled,
-}
-
-pub(super) fn version(protocol: &Protocol) -> &str {
+fn version(protocol: &Protocol) -> &str {
     match protocol {
         Protocol::LegacyE2b(old) => &old.envd_version,
         _ => crate::daemon::native::ENVD_VERSION,
-    }
-}
-
-pub(super) fn admission(daemon: &Daemon, name: &str) -> Result<(u64, u64, Protocol)> {
-    let unavailable = || {
-        Error(ApiError::new(
-            404,
-            "TEMPLATE_NOT_FOUND",
-            "E2B image is unavailable",
-        ))
-    };
-    if !daemon.runtime.allows_image(name) {
-        return Err(unavailable());
-    }
-    match &daemon.config.e2b {
-        E2bAdmission::Local {
-            cpu_millis,
-            memory_bytes,
-        } => Ok((*cpu_millis, *memory_bytes, Protocol::E2b)),
-        E2bAdmission::Legacy(dir) => {
-            let old = crate::daemon::runtime::legacy_image(dir, name, &daemon.config.state_dir)
-                .map_err(|_| unavailable())?
-                .e2b
-                .ok_or_else(unavailable)?;
-            Ok((old.cpu_millis, old.memory_bytes, Protocol::LegacyE2b(old)))
-        }
-        #[cfg(test)]
-        E2bAdmission::Disabled => Err(unavailable()),
     }
 }
 
@@ -174,11 +136,11 @@ fn body<T>(value: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
         .map_err(|_| bad("Invalid E2B JSON request"))
 }
 
-#[derive(Clone, serde::Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Create {
+struct Create {
     #[serde(rename = "templateID")]
-    pub(super) template: String,
+    image: String,
     timeout: Option<u64>,
     #[serde(rename = "envVars", default)]
     env: BTreeMap<String, String>,
@@ -209,9 +171,7 @@ async fn create(
     State(daemon): State<Arc<Daemon>>,
     request: std::result::Result<Json<Create>, JsonRejection>,
 ) -> Result<impl IntoResponse> {
-    let request = body(request)?.validate(daemon.config.max_timeout_seconds)?;
-    let profile = admission(&daemon, &request.template)?;
-    let validated = request.translate(profile, daemon.config.max_timeout_seconds)?;
+    let validated = body(request)?.validate(&daemon.config)?;
     // Accepted native creation persists even when the HTTP client disconnects.
     let created = tokio::spawn(async move {
         let sandbox = daemon.create_validated(validated).await?;
@@ -222,7 +182,7 @@ async fn create(
     Ok((StatusCode::CREATED, Json(wire(&created, true)?)))
 }
 impl Create {
-    pub(super) fn validate(self, maximum: u64) -> Result<Self> {
+    fn validate(self, config: &super::Config) -> Result<Validated> {
         let request = self;
         if request.auto_pause == Some(true)
             || request.auto_pause_memory == Some(false)
@@ -240,41 +200,27 @@ impl Create {
             return Err(unsupported_error());
         }
         let seconds = request.timeout.unwrap_or(300);
-        if seconds == 0 || seconds > maximum {
+        if seconds == 0 || seconds > config.max_timeout_seconds {
             return Err(bad("timeout must be positive and within the node limit"));
         }
         models::validate_map(&request.env, true)?;
         models::validate_map(&request.metadata, false)?;
-        crate::daemon::runtime::validate_sdk_name(&request.template)
+        crate::daemon::runtime::validate_sdk_name(&request.image)
             .and_then(|()| crate::sandbox_validation::validate_argv_env(&[], &request.env))
             .map_err(|_| bad("Invalid template key or environment"))?;
-        Ok(request)
-    }
-    pub(super) fn translate(
-        self,
-        resources: (u64, u64, Protocol),
-        maximum: u64,
-    ) -> Result<Validated> {
-        let request = self.validate(maximum)?;
-        let seconds = request.timeout.unwrap_or(300);
-        let (cpu_millis, memory_bytes, protocol) = resources;
-        crate::sandbox_validation::validate_resources(cpu_millis, memory_bytes)
-            .and_then(|()| protocol.check_limits(cpu_millis, memory_bytes))
-            .map_err(|_| bad("invalid E2B resources"))?;
-        let validated = Validated {
+        Ok(Validated {
             image: models::Image {
-                uri: request.template,
+                uri: request.image,
                 auth: None,
             },
             entrypoint: vec![],
             timeout: Some(seconds),
             env: request.env,
             metadata: request.metadata,
-            cpu_millis,
-            memory_bytes,
-            protocol,
-        };
-        Ok(validated)
+            cpu_millis: config.e2b_cpu_millis,
+            memory_bytes: config.e2b_memory_bytes,
+            protocol: Protocol::E2b,
+        })
     }
 }
 fn wire(record: &Record, credentials: bool) -> Result<Value> {
@@ -313,7 +259,6 @@ fn wire(record: &Record, credentials: bool) -> Result<Value> {
 }
 async fn record(daemon: &Daemon, id: &str) -> Result<Record> {
     let record = daemon.record(id).await?;
-    super::claims::require_visible(&record)?;
     if record.protocol.is_open() {
         return Err(ApiError::new(404, "SANDBOX_NOT_FOUND", "E2B sandbox does not exist").into());
     }
@@ -589,7 +534,6 @@ fn decode_component(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::daemon::contracts::{Runtime, RuntimeSpec, RuntimeState};
-    use crate::legacy_images::LegacyE2b;
     use axum::body::to_bytes;
     use std::sync::{
         Mutex,
@@ -664,10 +608,8 @@ mod tests {
                 cpu_millis: 4000,
                 memory_bytes: 4 * 512 * 1024 * 1024,
                 max_timeout_seconds: 86400,
-                e2b: E2bAdmission::Local {
-                    cpu_millis: 1000,
-                    memory_bytes: 512 * 1024 * 1024,
-                },
+                e2b_cpu_millis: 1000,
+                e2b_memory_bytes: 512 * 1024 * 1024,
             },
             |_| Ok(runtime.clone()),
         )
@@ -712,83 +654,31 @@ mod tests {
         value
     }
     #[tokio::test]
-    async fn e2b_claims_preserve_short_ttl_credentials_budget_and_restart_fences() {
-        use super::super::{claims::QueuedCreate, models::ClaimIdentity};
+    async fn short_ttl_and_credentials_survive_local_restart() {
         let dir = TempDir::new().unwrap();
         let runtime = Arc::new(Fake::default());
         let daemon = open(&dir, &runtime).await;
-        let payload = || QueuedCreate::E2b {
-            e2b_request: serde_json::from_value(json!({"templateID":"base", "timeout":30}))
-                .unwrap(),
-            profile: LegacyE2b {
-                cpu_millis: 1000,
-                memory_bytes: 512 * 1024 * 1024,
-                envd_version: "0.10.2".into(),
-            },
-        };
-        let mut identities = Vec::new();
-        for _ in 0..4 {
-            let identity = ClaimIdentity {
-                claim_id: uuid::Uuid::new_v4().to_string(),
-                home: "home".into(),
-                task_id: uuid::Uuid::new_v4().to_string(),
-                generation: 1,
-            };
-            let sandbox = daemon
-                .reserve_queued_claim(identity.clone(), payload())
-                .await
-                .unwrap();
-            assert!(sandbox.expires_at.is_none());
-            assert_eq!(
-                record(&daemon, &sandbox.id).await.err().unwrap().0.status,
-                404
-            );
-            identities.push(identity);
-        }
-        assert_eq!(daemon.capacity_usage().await.unwrap().0, 4);
-        let validated = payload().validate(86400).unwrap();
-        assert_eq!(
-            daemon.create_validated(validated).await.unwrap_err().status,
-            429
-        );
+        let app = daemon.clone().router();
+        let (status, _, created) = call(
+            &app,
+            "POST",
+            "/v2/sandboxes",
+            &[("x-api-key", KEY)],
+            Some(json!({"templateID":"base","timeout":30})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        drop(app);
         drop(daemon);
         let daemon = open(&dir, &runtime).await;
-        assert_eq!(daemon.capacity_usage().await.unwrap().0, 4);
-        let id = format!("sb-{}", identities[0].claim_id);
-        let token = daemon.record(&id).await.unwrap().endpoint_token;
-        daemon
-            .reserve_queued_claim(identities[0].clone(), payload())
-            .await
-            .unwrap();
-        assert_eq!(daemon.record(&id).await.unwrap().endpoint_token, token);
-        daemon.launch_claim(&identities[0]).await.unwrap();
+        let id = created["sandboxID"].as_str().unwrap();
+        let restored = record(&daemon, id).await.map_err(|e| e.0).unwrap();
+        assert_eq!(restored.endpoint_token, created["envdAccessToken"]);
         assert_eq!(
-            record(&daemon, &id)
-                .await
-                .map_err(|e| e.0)
-                .unwrap()
-                .endpoint_token,
-            token
+            restored.sandbox.expires_at.unwrap() - restored.sandbox.created_at,
+            Duration::seconds(30)
         );
         assert_eq!(runtime.specs.lock().unwrap().len(), 1);
-        for identity in &identities[1..] {
-            daemon.release_claim(identity).await.unwrap();
-        }
-        daemon.delete(&id).await.unwrap();
-        assert_eq!(daemon.capacity_usage().await.unwrap().0, 0);
-        drop(daemon);
-        let daemon = open(&dir, &runtime).await;
-        for identity in identities {
-            assert!(
-                daemon
-                    .reserve_queued_claim(identity.clone(), payload())
-                    .await
-                    .is_err()
-            );
-            assert!(daemon.launch_claim(&identity).await.is_err());
-        }
-        assert_eq!(runtime.specs.lock().unwrap().len(), 1);
-        assert_eq!(daemon.capacity_usage().await.unwrap().0, 0);
     }
 
     #[tokio::test]

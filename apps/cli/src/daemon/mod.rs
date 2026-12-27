@@ -8,6 +8,7 @@ mod image_maintenance;
 mod memory_pool;
 mod native;
 mod pressure;
+mod previous;
 mod runtime;
 mod sandbox;
 mod user_service;
@@ -94,7 +95,7 @@ struct Services {
     /// Serve the OpenSandbox/E2B API (Linux x86-64, KVM and delegated cgroup v2).
     #[arg(
         long = "sandbox-server",
-        requires = "cgroup_root",
+        requires_all = ["cgroup_root", "sandbox_image"],
         help_heading = "Services"
     )]
     sandbox: bool,
@@ -126,14 +127,6 @@ struct Services {
     /// Per-sandbox E2B memory for allowed images (default 512 MiB).
     #[arg(long, requires = "sandbox_image", help_heading = "Sandbox server")]
     e2b_memory_mib: Option<u64>,
-    /// Read existing native manifests only, never an implicit host catalog.
-    #[arg(
-        long,
-        hide = true,
-        requires = "sandbox",
-        conflicts_with = "sandbox_image"
-    )]
-    images_dir: Option<PathBuf>,
     /// Opt in to periodic shared image pruning with this soft storage target.
     #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     images_max_bytes: Option<u64>,
@@ -243,7 +236,6 @@ async fn serve(
         sandbox_image,
         e2b_cpu_millis,
         e2b_memory_mib,
-        images_dir,
         images_max_bytes,
         cgroup_root,
         max_sandboxes,
@@ -263,7 +255,7 @@ async fn serve(
     let stop = shutdown()?;
     tokio::pin!(stop);
     // Prepare sandbox resources before starting optional components.
-    let mut image_maintenance_images = None;
+    let mut image_store = None;
     let mut pool = None;
     let sandbox_service = if sandbox {
         validate_listen(listen, allow_insecure_listen)?;
@@ -279,15 +271,6 @@ async fn serve(
             !listen.ip().is_unspecified() || public_endpoint.is_some(),
             "wildcard listen requires an explicit public endpoint"
         );
-        let images_dir = if sandbox_image.is_empty() {
-            Some(
-                images_dir
-                    .context("select at least one local image with --sandbox-image")?
-                    .canonicalize()?,
-            )
-        } else {
-            None
-        };
         let cgroup_root = cgroup_root
             .ok_or_else(|| anyhow::anyhow!("sandbox requires --cgroup-root"))?
             .canonicalize()?;
@@ -301,21 +284,16 @@ async fn serve(
         // Bind first: local port-zero instances publish their actual
         // authority and a bind failure never starts detached services.
         let listener = tokio::net::TcpListener::bind(listen).await?;
+        let e2b_cpu_millis = e2b_cpu_millis.unwrap_or(1000);
+        let e2b_memory_bytes = e2b_memory_mib
+            .unwrap_or(512)
+            .checked_mul(1024 * 1024)
+            .context("E2B memory overflow")?;
+        crate::sandbox_validation::validate_resources(e2b_cpu_millis, e2b_memory_bytes)?;
+        let store = pvisor::docker::Store::discover()?;
         let config = Config {
-            e2b: if let Some(dir) = &images_dir {
-                sandbox::E2bAdmission::Legacy(dir.clone())
-            } else {
-                let cpu_millis = e2b_cpu_millis.unwrap_or(1000);
-                let memory_bytes = e2b_memory_mib
-                    .unwrap_or(512)
-                    .checked_mul(1024 * 1024)
-                    .context("E2B memory overflow")?;
-                crate::sandbox_validation::validate_resources(cpu_millis, memory_bytes)?;
-                sandbox::E2bAdmission::Local {
-                    cpu_millis,
-                    memory_bytes,
-                }
-            },
+            e2b_cpu_millis,
+            e2b_memory_bytes,
             state_dir: state.clone(),
             api_key: std::env::var("OPEN_SANDBOX_API_KEY")
                 .ok()
@@ -336,17 +314,9 @@ async fn serve(
                 state_dir: runtime_state.canonicalize()?,
                 owner,
                 cgroup_root,
-                legacy_dir: images_dir.clone(),
                 executable: executable.clone(),
             })?;
-            if !sandbox_image.is_empty() {
-                let store = pvisor::docker::Store::discover()?;
-                runtime.allow_images(&store, &sandbox_image)?;
-                image_maintenance_images = Some((store, None));
-            } else if let Some(dir) = images_dir {
-                image_maintenance_images =
-                    Some((pvisor::docker::Store::open(dir.join("store"))?, Some(dir)));
-            }
+            runtime.allow_images(&store, &sandbox_image)?;
             if memory_pool {
                 let (config, socket) = contracts::PoolConfig::ensure_mode(
                     &runtime_state.canonicalize()?,
@@ -358,6 +328,7 @@ async fn serve(
             Ok(runtime.with_memory_pool(pool.as_ref().map(|p| p.socket.clone())))
         })
         .await?;
+        image_store = Some(store);
         Some((daemon, listener))
     } else {
         None
@@ -398,13 +369,11 @@ async fn serve(
             .transpose()?;
     }
     let cache_endpoint = cache.as_ref().map(|cache| cache.endpoint().to_owned());
-    let image_maintenance = if let (Some((daemon, _)), Some((store, legacy_dir))) =
-        (sandbox_service.as_ref(), image_maintenance_images)
-    {
-        Some(daemon.start_image_maintenance(store, legacy_dir, images_max_bytes, cache_endpoint)?)
-    } else {
-        None
-    };
+    let image_maintenance = image_store
+        .map(|store| {
+            image_maintenance::start_image_maintenance(store, images_max_bytes, cache_endpoint)
+        })
+        .transpose()?;
     let mut maintenance = sandbox_service
         .as_ref()
         .map(|(daemon, _)| daemon.start_maintenance());
@@ -612,6 +581,8 @@ mod tests {
             "pvisor daemon",
             "start",
             "--sandbox-server",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/cg",
             "--warm-pool",
@@ -654,6 +625,8 @@ mod tests {
                 "pvisor daemon",
                 "start",
                 "--sandbox-server",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/cg",
                 "--deferred-root",
@@ -744,8 +717,8 @@ mod tests {
             "pvisor daemon",
             "start",
             "--sandbox-server",
-            "--images-dir",
-            "/images",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/groups",
             "--api-key",
@@ -765,17 +738,6 @@ mod tests {
 
     #[test]
     fn help_lists_only_public_commands_in_alphabetical_order() {
-        let registry = crate::cli::Cli::try_parse_from(["pvisor", "image", "registry", "--help"])
-            .err()
-            .unwrap()
-            .to_string();
-        let commands = registry.split_once("Available Commands:\n").unwrap().1;
-        let names: Vec<_> = commands
-            .lines()
-            .take_while(|line| !line.is_empty())
-            .map(|line| line.split_whitespace().next().unwrap())
-            .collect();
-        assert_eq!(names, ["add", "help", "list", "move", "remove"]);
         let args = ["pvisor daemon", "--help"];
         let expected = "help start status stop";
         let error = Args::try_parse_from(args).err().unwrap();
@@ -791,24 +753,20 @@ mod tests {
     }
 
     #[test]
-    fn registry_configuration_operations_parse() {
-        for args in [
-            vec!["registry"],
-            vec!["registry", "list"],
-            vec![
-                "registry",
-                "add",
-                "cdn",
-                "https://mirror.example/pvisor",
-                "--download-only",
-            ],
-            vec!["registry", "move", "cdn", "1"],
-            vec!["registry", "remove", "cdn"],
-        ] {
-            let mut command = vec!["pvisor", "image"];
-            command.extend(args);
-            assert!(crate::cli::Cli::try_parse_from(command).is_ok());
-        }
+    fn legacy_catalog_options_are_rejected() {
+        assert!(crate::cli::Cli::try_parse_from(["pvisor", "image", "registry", "list"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "pvisor daemon",
+                "start",
+                "--sandbox-server",
+                "--images-dir",
+                "/images",
+                "--cgroup-root",
+                "/groups"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -849,13 +807,15 @@ mod tests {
                 "--cgroup-root",
                 "/groups"
             ])
-            .is_ok()
+            .is_err()
         );
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
                 "start",
                 "--sandbox-server",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/groups",
                 "--images-max-bytes",
@@ -911,7 +871,6 @@ mod tests {
             Services {
                 cache: true,
                 sandbox: false,
-                images_dir: None,
                 ..
             }
         ));
@@ -932,8 +891,8 @@ mod tests {
                 "start",
                 "--cache-server",
                 "--sandbox-server",
-                "--images-dir",
-                "/images",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/groups"
             ])
@@ -944,7 +903,7 @@ mod tests {
     #[test]
     fn sandbox_options_cannot_implicitly_select_or_configure_a_disabled_component() {
         for options in [
-            vec!["--images-dir", "/images", "--cgroup-root", "/groups"],
+            vec!["--sandbox-image", "ubuntu", "--cgroup-root", "/groups"],
             vec!["--listen", "127.0.0.1:8081"],
             vec!["--public-endpoint", "example.test:8080"],
             vec!["--max-sandboxes", "2"],
@@ -992,8 +951,8 @@ mod tests {
             "pvisor daemon",
             "start",
             "--sandbox-server",
-            "--images-dir",
-            "/images",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/groups",
         ];

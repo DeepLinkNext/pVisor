@@ -1,15 +1,13 @@
-# S-LAZY-009: Prepared image commands publish and import pinned templates
+# S-LAZY-009: Standalone commands use a single ordinary image catalog
 
-**Origin**: New unreviewed prepared-template contract for [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
+**Origin**: Unreviewed single-store revision of [#161](https://github.com/DeepLinkNext/pVisor/issues/161).
 
-**Contract**: Root/grouped push publish the same prepared revision. Explicit and
-configured-registry imports preserve native/E2B template fields without reading
-data. Queries stay local. Image commands run without a daemon executable beside
-the CLI. Publishing creates no legacy visibility or CID records.
+**Contract**: Both push spellings publish the same pinned image. Explicit imports
+preserve OCI metadata and identity without reading file data. Queries stay local.
+Legacy files are neither consulted nor modified, even when the name matches.
 
-**Prerequisites**: Executable `SUBJECT_BIN`,
-Python 3, Bash and loopback sockets. The prepared fixture uses an actual native
-FROM scratch build; it does not run `image prepare` or a VM.
+**Prerequisites**: Executable `SUBJECT_BIN`, Python 3, Bash and loopback sockets.
+Uses a native FROM scratch build, no VM or separate daemon binary.
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" use S-LAZY-009 --timeout 180 <<'CASE'
@@ -21,48 +19,40 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-009 --timeout 180 <<'CASE'
 > printf 'template bytes\n' > context/payload
 > printf 'FROM scratch\nCOPY payload /payload\nLABEL role=template\n' > context/Dockerfile
 > pvisor build -t lazy:template context
-> publisher="$CASE_ROOT/publisher"
-> python3 - "$PVISOR_DOCKER_HOME" "$publisher" <<'PY'
-> import json, sys
-> from pathlib import Path
-> store, catalog = map(Path, sys.argv[1:])
-> image, = json.loads((store / 'images.json').read_text())
-> catalog.mkdir(mode=0o700)
-> template = dict(rootfs=str(store), entrypoint=[], cmd=['/bin/sleep', 'infinity'], env={'PROFILE': 'fixture'}, library_dir=None, pooled_image=image, native_guest=True)
-> (catalog / 'native.v1.json').write_text(json.dumps(template))
-> template['e2b'] = dict(cpu_millis=1500, memory_bytes=768 * 1024 * 1024, envd_version='0.10.2')
-> (catalog / 'e2b.json').write_text(json.dumps(template))
-> PY
-> for name in native.v1 e2b; do
->   pvisor push "$name" --images-dir "$publisher" --to "file://$CASE_ROOT/releases" > "$name.json"
->   pvisor image push "$name" --images-dir "$publisher" --to "file://$CASE_ROOT/releases" > repeated.json
->   cmp "$name.json" repeated.json
-> done
-> assert_absent "$publisher/.distribution/native.v1.json"
-> assert_absent "$publisher/.distribution/e2b.json"
+> publisher=$PVISOR_DOCKER_HOME
+> mkdir -p .pvisor/images/.distribution/config
+> printf 'invalid legacy record' > .pvisor/images/native.json
+> printf 'invalid legacy sources' > .pvisor/images/.distribution/config/registries.json
+> snapshot legacy .pvisor/images
+> pvisor push lazy:template --to "file://$CASE_ROOT/releases" > published.json
+> pvisor image push lazy:template --to "file://$CASE_ROOT/releases" > repeated.json
+> cmp published.json repeated.json
+> assert_absent "$publisher/.distribution"
 > assert_absent "$publisher/.ipfs"
+> assert_absent "$CASE_ROOT/releases/refs"
 > lazy_start_repository "$CASE_ROOT/releases"
-> receiver="$CASE_ROOT/receiver"
-> source_uri=$(journey_json e2b.json /source)
-> pvisor pull e2b --images-dir "$receiver" --from "$LAZY_REPOSITORY/${source_uri##*/}"
-> "$SUBJECT_BIN" image registry --images-dir "$receiver" add origin "$LAZY_REPOSITORY"
-> pvisor image pull native.v1 --images-dir "$receiver"
-> pvisor image ls --images-dir "$receiver" --format '{{.Repository}}' > names
-> printf 'e2b\nnative.v1\n' > expected-names
+> export PVISOR_DOCKER_HOME="$CASE_ROOT/receiver" PVISOR_IMAGE_STORE="$CASE_ROOT/receiver/images"
+> source_uri=$(journey_json published.json /source)
+> remote="$LAZY_REPOSITORY/${source_uri##*/}"
+> expect_refused pvisor image pull native --images-dir .pvisor/images --from "$remote"
+> expect_refused pvisor image registry --images-dir .pvisor/images add origin "$LAZY_REPOSITORY"
+> expect_refused pvisor image pull native --refresh
+> pvisor pull e2b:latest --from "$remote"
+> pvisor image pull native:latest --from "$remote"
+> pvisor image ls --format '{{.Repository}}' > names
+> printf 'e2b\nnative\n' > expected-names
 > cmp names expected-names
-> pvisor image inspect native.v1 e2b --images-dir "$receiver" > inspected.json
-> python3 - "$publisher" "$receiver" "$CASE_ROOT/requests.jsonl" <<'PY'
+> pvisor image inspect native:latest e2b:latest > inspected.json
+> python3 - "$publisher" "$PVISOR_DOCKER_HOME" "$CASE_ROOT/requests.jsonl" <<'PY'
 > import json, sys
 > from pathlib import Path
-> publisher, receiver = map(Path, sys.argv[1:3])
-> for name in ('native.v1', 'e2b'):
->     before, after = [json.loads((root / f'{name}.json').read_text()) for root in (publisher, receiver)]
->     for key in ('native_guest', 'native_e2b', 'native_opensandbox', 'e2b', 'entrypoint', 'cmd', 'env'):
->         assert before.get(key) == after.get(key), (name, key)
->     for key in ('id', 'digest', 'platform'):
->         assert before['pooled_image'][key] == after['pooled_image'][key], (name, key)
->     assert before['pooled_image']['cache']['handle'] == after['pooled_image']['cache']['handle']
->     assert before['rootfs'] != after['rootfs']
+> (before,), records = [json.loads((Path(root) / 'images.json').read_text()) for root in sys.argv[1:3]]
+> assert len(records) == 2
+> for after in records:
+>     for key in ('id', 'digest', 'platform', 'entrypoint', 'cmd', 'env'):
+>         assert before[key] == after[key], key
+>     assert before['cache']['handle'] == after['cache']['handle']
+>     assert before['cache']['location'] != after['cache']['location']
 > rows = json.load(open('inspected.json'))
 > assert len(rows) == 2 and all(row['Pvisor']['Source'].startswith('http://127.0.0.1:') for row in rows)
 > assert all(row['Config']['Labels']['role'] == 'template' for row in rows)
@@ -70,8 +60,10 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-009 --timeout 180 <<'CASE'
 > PY
 > cp "$CASE_ROOT/requests.jsonl" requests-before.jsonl
 > expect_refused pvisor image inspect missing --images-dir "$CASE_ROOT/absent"
-> pvisor image ls --images-dir "$CASE_ROOT/absent"
+> expect_refused pvisor image ls --images-dir "$CASE_ROOT/absent"
 > assert_absent "$CASE_ROOT/absent"
+> expect_refused pvisor image inspect missing
+> assert_unchanged legacy .pvisor/images
 > cmp requests-before.jsonl "$CASE_ROOT/requests.jsonl"
 > assert_absent "$PVISOR_DAEMON_HOME"
 > test -z "$(find "$PVISOR_RUN_HOME" -mindepth 1 -print)"

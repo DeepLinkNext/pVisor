@@ -65,11 +65,8 @@ pub use portable::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyRepor
 pub(crate) use portable::{export_pool, legacy_handle};
 pub(crate) use portable::{pool_usage, prune_pool, verify_pool};
 pub(crate) use repository::{
-    PublicationReference, resolve_repository, validate_name as validate_registry_name,
-    validate_registries,
-};
-pub(crate) use repository::{
     publish_repository, read_repository_config, read_repository_template, validate_destination,
+    validate_name,
 };
 mod repository;
 

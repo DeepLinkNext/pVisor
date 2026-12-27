@@ -399,8 +399,7 @@ pvisor image inspect --format '{{.Pvisor.Source}}' alpine:lazy
 
 Import fetches metadata first. Keep the publication available for on-demand file reads.
 To replace an existing local name, specify `--refresh`. A failed refresh preserves
-the previous binding. Use `--images-dir DIR` to select the prepared template catalog.
-Without `--from`, a pull into this catalog uses its configured registries.
+the previous binding. Without `--from`, pull uses OCI; `--refresh` requires an explicit source.
 See the [shared image cache guide](shared-image-cache.md).
 
 ### Maintain the local image pool {#image-maintenance}

@@ -204,7 +204,7 @@ alphabetically within each group:
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show the
 same options and examples. The same applies to nested built-in commands
-such as `pvisor help image registry list`. Each option section is sorted by
+such as `pvisor help image pull`. Each option section is sorted by
 long name. Unknown CLI options exit with 125. Missing arguments and invalid
 values retain their command-specific exit codes. Options following the
 workload boundary are passed to the workload.
@@ -872,9 +872,9 @@ escalation. Values below `-1` are rejected before contacting a container.
 | --- | --- |
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
-| `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh`, `--images-dir` |
-| `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Only `push` and `image push` accept `--images-dir` for legacy transfers. Ordinary OCI push is unsupported. |
-| `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--images-dir` |
+| `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
+| `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
+| `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
 | `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
@@ -888,7 +888,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `logs` | One container, `-f` |
 | `network` | `create --driver bridge --subnet --gateway`, `ls -q --no-trunc`, `inspect`, `rm -f` |
 | `volume` | `create [-d local] [NAME]`, `ls [-q] [--format]`, `inspect [-f/--format] NAME...`, `rm NAME...` |
-| `container inspect`, `image inspect` | Multiple selectors, `-f/--format`; default JSON array; image queries also accept `--images-dir` |
+| `container inspect`, `image inspect` | Multiple selectors, `-f/--format`; default JSON array |
 | `restart`, `wait` | Multiple container selectors; restart has `-t/--timeout` |
 | `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; files/directories in live or stopped containers, bounded below |
 
@@ -914,10 +914,8 @@ existing names require `--refresh`, and a failed refresh leaves the prior
 catalog record intact. Inspect retains its Docker array and adds
 `Pvisor.Source/ImageHandle/Digest/Platform` for remote bindings.
 
-`--images-dir DIR` explicitly selects a legacy catalog, not the ordinary image store.
-Push, pull, ls and inspect access that catalog from the `pvisor` process.
-Pull without `--from` resolves the catalog's configured image registries; ordinary
-pulls use OCI. Queries never resolve missing names. For file-level diagnostics
+Use `--from` for explicit immutable publications; ordinary pulls use OCI.
+Queries never resolve missing names. For file-level diagnostics
 use the Rust cache client. See the [lazy-image specification](../../tests/spec/lazy-image/spec.md)
 and [daemon image repositories](DAEMON.md#s3-and-httphttps-lazy-image-repositories).
 
@@ -1593,7 +1591,6 @@ semantics. These interface changes do not establish a performance result.
 - `src/features.rs`: runtime feature listing frontend; registry/settings
   remain in `pvisor::features`.
 - `src/companions.rs`: trusted same-installation companion discovery/dispatch.
-- `src/legacy_images/`: historical native manifests and explicit compatibility transfers.
 - `src/daemon/`: service commands, sandbox lifecycle,
   cache workers, pressure scheduling and detached memory pools.
 - `src/api.rs`: uniform process-entry contracts; implementations live in

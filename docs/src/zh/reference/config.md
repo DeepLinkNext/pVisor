@@ -59,7 +59,7 @@ workload-aware-memory-offloading = true
 
 | 选项 | 默认值 / 含义 |
 | --- | --- |
-| `--sandbox-image [NAME=]IMAGE` | 可重复指定，向两种 SDK 授权本地镜像。仅兼容旧清单时改用 `--images-dir PATH`。 |
+| `--sandbox-image [NAME=]IMAGE` | 必需。可重复指定，向两种 SDK 授权本地镜像。 |
 | `--e2b-cpu-millis` / `--e2b-memory-mib` | 单实例默认 1000 毫核、512 MiB |
 | `--images-max-bytes N` | 开启共享镜像池定期回收，按字节设置软目标 |
 | `--cgroup-root PATH` | 必需：可写且已委派的 cgroup v2，启用 CPU/memory/PID 与 `cgroup.kill` |

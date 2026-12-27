@@ -106,7 +106,20 @@ impl Campaign {
         )
         .canonicalize()?;
         let root = tempfile::tempdir()?;
-        fs::create_dir(root.path().join("images"))?;
+        let context = root.path().join("context");
+        fs::create_dir(&context)?;
+        fs::write(
+            context.join("Dockerfile"),
+            "FROM scratch\nCOPY marker /marker\n",
+        )?;
+        fs::write(context.join("marker"), b"no guest executable")?;
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .env("PVISOR_DOCKER_HOME", root.path().join("docker"))
+            .env_remove("PVISOR_IMAGE_STORE")
+            .args(["build", "-t", "missing-fixture:latest"])
+            .arg(context)
+            .output()?;
+        ensure!(result.status.success(), "fixture build failed: {result:?}");
         Ok(Self {
             root,
             cgroup,
@@ -134,8 +147,9 @@ impl Campaign {
                 "127.0.0.1:0",
             ])
             .args(["--max-sandboxes", "1"])
-            .arg("--images-dir")
-            .arg(self.root.path().join("images"))
+            .args(["--sandbox-image", "missing-fixture=missing-fixture:latest"])
+            .env("PVISOR_DOCKER_HOME", self.root.path().join("docker"))
+            .env_remove("PVISOR_IMAGE_STORE")
             .arg("--cgroup-root")
             .arg(&self.cgroup)
             .arg("--state")

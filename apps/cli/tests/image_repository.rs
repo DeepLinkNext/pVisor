@@ -8,14 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-#[path = "../src/legacy_images/catalog.rs"]
-#[allow(dead_code)]
-mod catalog;
-#[path = "../src/sandbox_validation.rs"]
-#[allow(dead_code)]
-mod sandbox_validation;
-use catalog::{LegacyCatalog, LegacyImage};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -24,34 +16,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-#[derive(Serialize, Deserialize)]
-enum CatalogOperation {
-    Push(String, String),
-    Pull(String, Option<String>, bool),
-    Inspect(String),
-    List,
-}
-
-#[test]
-#[ignore = "isolated subprocess helper invoked by repository integration tests"]
-fn catalog_child() -> anyhow::Result<()> {
-    let images = std::env::var_os("PVISOR_TEST_CATALOG").expect("fixture catalog");
-    let output = std::env::var_os("PVISOR_TEST_CATALOG_OUTPUT").expect("fixture output");
-    let operation = serde_json::from_str(&std::env::var("PVISOR_TEST_CATALOG_OPERATION")?)?;
-    let catalog = LegacyCatalog::new(images.into());
-    let value = match operation {
-        CatalogOperation::Push(name, destination) => catalog.push(&name, &destination)?,
-        CatalogOperation::Pull(name, source, refresh) => {
-            let image = catalog.pull(&name, source.as_deref(), refresh)?;
-            serde_json::json!({"image":name, "source":image.cache.repository, "mirrors":image.cache.mirrors})
-        }
-        CatalogOperation::Inspect(name) => catalog.inspect(&name)?,
-        CatalogOperation::List => serde_json::to_value(catalog.list()?)?,
-    };
-    std::fs::write(output, serde_json::to_vec(&value)?)?;
-    Ok(())
-}
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -75,12 +39,12 @@ impl Fixture {
             "FROM scratch\nCOPY hello /hello\nCOPY unused /unused\n",
         )
         .unwrap();
-        let pooled = pvisor::docker::build::build(
+        pvisor::docker::build::build(
             &store,
             &pvisor::docker::build::BuildOptions {
                 context,
                 file,
-                tags: vec![],
+                tags: vec!["tiny:latest".into()],
                 build_args: BTreeMap::new(),
                 target: None,
                 // Repository byte/metadata tests do not require CPU emulation.
@@ -94,23 +58,6 @@ impl Fixture {
                 quiet: true,
                 output: None,
             },
-        )
-        .unwrap();
-        let image = LegacyImage {
-            rootfs: store_root,
-            entrypoint: vec![],
-            cmd: vec![],
-            env: BTreeMap::new(),
-            library_dir: None,
-            e2b: None,
-            pooled_image: pooled,
-            native_opensandbox: false,
-            native_e2b: false,
-            native_guest: true,
-        };
-        std::fs::write(
-            images.join("tiny.json"),
-            serde_json::to_vec(&image).unwrap(),
         )
         .unwrap();
         Self {
@@ -143,6 +90,9 @@ impl Fixture {
         // dirs::cache_dir uses HOME/Library/Caches on macOS, not XDG_CACHE_HOME.
         // Keep both platform paths private so prior verified bytes cannot bypass faults.
         command.env("HOME", images.join("home"));
+        command
+            .env("PVISOR_DOCKER_HOME", images.join("store"))
+            .env_remove("PVISOR_IMAGE_STORE");
         command.env("XDG_CACHE_HOME", images.join("cache"));
         command.env("NO_PROXY", "127.0.0.1");
         command
@@ -151,70 +101,48 @@ impl Fixture {
         command
     }
 
-    fn pull(&self, server: &Server, images: &Path, source: Option<&str>, refresh: bool) -> Output {
-        self.catalog(
-            server,
-            images,
-            CatalogOperation::Pull("tiny".into(), source.map(str::to_owned), refresh),
-        )
-    }
-
-    fn registry(&self, server: &Server, images: &Path, args: &[&str]) -> Output {
+    fn pull(&self, server: &Server, images: &Path, source: &str) -> Command {
         let mut command = self.environment(server, images, env!("CARGO_BIN_EXE_pvisor"));
+        command.args(["image", "pull", "tiny:latest", "--from", source]);
         command
-            .args(["image", "registry"])
-            .arg("--images-dir")
-            .arg(images)
-            .args(args);
-        command.output().unwrap()
-    }
-
-    fn catalog(&self, server: &Server, images: &Path, operation: CatalogOperation) -> Output {
-        self.catalog_with(server, images, operation, |_| {})
-    }
-
-    fn catalog_with(
-        &self,
-        server: &Server,
-        images: &Path,
-        operation: CatalogOperation,
-        configure: impl FnOnce(&mut Command),
-    ) -> Output {
-        let capture = tempfile::NamedTempFile::new().unwrap();
-        let mut command = self.environment(server, images, std::env::current_exe().unwrap());
-        command
-            .args(["--exact", "catalog_child", "--ignored"])
-            .env("PVISOR_TEST_CATALOG", images)
-            .env("PVISOR_TEST_CATALOG_OUTPUT", capture.path())
-            .env(
-                "PVISOR_TEST_CATALOG_OPERATION",
-                serde_json::to_string(&operation).unwrap(),
-            );
-        configure(&mut command);
-        let mut output = command.output().unwrap();
-        if !output.status.success() {
-            output.stderr.extend(&output.stdout);
-        }
-        output.stdout = std::fs::read(capture.path()).unwrap();
-        output
     }
 
     fn reader(&self, server: &Server, images: &Path, cache_tag: &str) -> Command {
         let mut command = self.environment(server, images, std::env::current_exe().unwrap());
         command.args(["--exact", "repository_reader_child", "--ignored"]);
-        command.env("PVISOR_TEST_IMAGE_RECORD", images.join("tiny.json"));
         command.env("HOME", images.join(cache_tag).join("home"));
         command.env("XDG_CACHE_HOME", images.join(cache_tag));
         command
     }
 
-    fn publish(&self, server: &Server) -> Output {
-        self.catalog(
-            server,
-            &self.images,
-            CatalogOperation::Push("tiny".into(), "s3://images/releases".into()),
-        )
+    fn publish_to(&self, server: &Server, destination: &str) -> Output {
+        self.environment(server, &self.images, env!("CARGO_BIN_EXE_pvisor"))
+            .args(["image", "publish", "tiny:latest", "--to", destination])
+            .output()
+            .unwrap()
     }
+    fn publish(&self, server: &Server) -> Output {
+        self.publish_to(server, "s3://images/releases")
+    }
+}
+
+fn imported(images: &Path) -> pvisor::docker::Image {
+    let mut images = pvisor::docker::Store::open(images.join("store"))
+        .unwrap()
+        .images()
+        .unwrap();
+    assert_eq!(images.len(), 1);
+    images.pop().unwrap()
+}
+
+fn pull_ok(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Digest: sha256:")
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,19 +159,12 @@ enum Fault {
     LostWriteAck,
 }
 
-struct PublicationPause {
-    reached: std::sync::mpsc::Sender<()>,
-    resume: tokio::sync::oneshot::Receiver<()>,
-}
-
 #[derive(Default)]
 struct Data {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<(String, String, bool)>,
     fault: Option<(Fault, &'static str)>,
-    pause_publication: Option<PublicationPause>,
     injected: usize,
-    order: Option<(String, Arc<Mutex<Vec<String>>>)>,
 }
 
 struct Server {
@@ -307,22 +228,7 @@ async fn serve(State(state): State<Arc<Mutex<Data>>>, request: Request) -> Respo
     let body = to_bytes(request.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap();
-    if method == "PUT" && key.ends_with("/image.json") {
-        let pause = state.lock().unwrap().pause_publication.take();
-        if let Some(pause) = pause {
-            let _ = pause.reached.send(());
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(20), pause.resume).await,
-                Ok(Ok(()))
-            ) {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        }
-    }
     let mut data = state.lock().unwrap();
-    if let Some((name, order)) = &data.order {
-        order.lock().unwrap().push(format!("{name}:{method}:{key}"));
-    }
     data.requests.push((
         method.clone(),
         key.clone(),
@@ -477,16 +383,19 @@ fn success(output: Output) -> serde_json::Value {
 #[test]
 #[ignore = "isolated subprocess helper invoked by repository integration tests"]
 fn repository_reader_child() {
-    let path =
-        std::env::var_os("PVISOR_TEST_IMAGE_RECORD").expect("internal helper requires a fixture");
-    let image: LegacyImage = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let location = image.pooled_image.cache.repository.unwrap();
+    let image = pvisor::docker::Store::discover()
+        .unwrap()
+        .images()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let location = image.cache.repository.unwrap();
     let mut repositories = vec![location];
-    repositories.extend(image.pooled_image.cache.mirrors);
+    repositories.extend(image.cache.mirrors);
     let client = pvisor::cache::CacheClient::from_repositories(&repositories).unwrap();
     let (_, bytes) = client
         .request(pvisor::cache::Request::Read {
-            digest: image.pooled_image.cache.handle,
+            digest: image.cache.handle,
             path: b"hello".to_vec(),
             offset: 6,
             length: 4,
@@ -512,21 +421,19 @@ fn s3_publication_http_mirror_and_signed_lazy_reads() {
     let import_start = server.data.lock().unwrap().requests.len();
     for (name, repository) in [("s3-reader", source), ("http-reader", http.as_str())] {
         let images = fixture._root.path().join(name);
-        success(fixture.pull(&server, &images, Some(repository), false));
-        let installed: LegacyImage =
-            serde_json::from_slice(&std::fs::read(images.join("tiny.json")).unwrap()).unwrap();
-        assert_eq!(
-            installed.pooled_image.cache.repository.as_deref(),
-            Some(repository)
-        );
+        pull_ok(&mut fixture.pull(&server, &images, repository));
+        let installed = imported(&images);
+        assert_eq!(installed.cache.repository.as_deref(), Some(repository));
         assert!(
-            !installed.pooled_image.cache.location.exists(),
+            !installed.cache.location.exists(),
             "must not pull a complete local pool"
         );
         assert!(!images.join(".ipfs").exists());
         assert!(
             !fixture
-                .pull(&server, &images, Some(repository), false)
+                .pull(&server, &images, repository)
+                .output()
+                .unwrap()
                 .status
                 .success(),
             "never overwrite"
@@ -675,166 +582,27 @@ fn sandbox_pin_survives_ordinary_image_removal_without_rebuilding_or_retagging()
 }
 
 #[test]
-fn prepared_image_commands_retain_template_metadata_and_ignore_retired_policy() {
+fn failed_refresh_preserves_the_ordinary_binding() {
     let fixture = Fixture::new();
     let server = Server::new();
-    let path = fixture.images.join("tiny.json");
-    let mut original: LegacyImage = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    original.e2b = Some(catalog::LegacyE2b {
-        cpu_millis: 1500,
-        memory_bytes: 768 * 1024 * 1024,
-        envd_version: "0.10.2".into(),
-    });
-    original.env.insert("EXAMPLE".into(), "template".into());
-    original.cmd = vec!["/bin/sleep".into(), "infinity".into()];
-    std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
-    let before = std::fs::read(&path).unwrap();
-    let catalog = LegacyCatalog::new(fixture.images.clone());
-    assert!(catalog.pull("tiny", Some("invalid-source"), true).is_err());
-    assert_eq!(before, std::fs::read(&path).unwrap());
-    let published = success(fixture.catalog(
-        &server,
-        &fixture.images,
-        CatalogOperation::Push("tiny".into(), "s3://images/releases".into()),
-    ));
-    assert_eq!(before, std::fs::read(&path).unwrap());
-    let receiver = fixture._root.path().join("receiver");
+    let published = success(fixture.publish(&server));
     let source = published["source"].as_str().unwrap();
-    let start = server.data.lock().unwrap().requests.len();
-    success(fixture.catalog(
-        &server,
-        &receiver,
-        CatalogOperation::Pull("copy".into(), Some(source.into()), false),
-    ));
-    let imported_path = receiver.join("copy.json");
-    let installed = std::fs::read(&imported_path).unwrap();
-    let imported: LegacyImage = serde_json::from_slice(&installed).unwrap();
-    let mut expected = original;
-    expected.rootfs = receiver.join("store");
-    expected.pooled_image.cache.location = receiver.join("store/images/image-pack-v1");
-    expected.pooled_image.cache.repository = Some(source.into());
-    expected.library_dir = None;
-    assert_eq!(
-        serde_json::to_value(imported).unwrap(),
-        serde_json::to_value(expected).unwrap()
-    );
-    assert!(
-        !server.data.lock().unwrap().requests[start..]
-            .iter()
-            .any(|(_, key, _)| key.contains("/data/"))
-    );
-    let reads = server.data.lock().unwrap().requests.len();
-    let inspected =
-        success(fixture.catalog(&server, &receiver, CatalogOperation::Inspect("copy".into())));
-    assert_eq!(
-        inspected["Pvisor"]["ImageHandle"],
-        published["image_handle"]
-    );
-    assert_eq!(inspected["RepoTags"], serde_json::json!(["copy"]));
-    let listed = success(fixture.catalog(&server, &receiver, CatalogOperation::List));
-    assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(server.data.lock().unwrap().requests.len(), reads);
+    let images = fixture._root.path().join("receiver");
+    pull_ok(&mut fixture.pull(&server, &images, source));
+    let path = images.join("store/images.json");
+    let before = std::fs::read(&path).unwrap();
+    server.inject(Fault::Corrupt, "image.json");
     assert!(
         !fixture
-            .catalog(
-                &server,
-                &receiver,
-                CatalogOperation::Pull("copy".into(), Some(source.into()), false)
-            )
+            .pull(&server, &images, source)
+            .arg("--refresh")
+            .output()
+            .unwrap()
             .status
             .success()
     );
-    server.inject(Fault::Corrupt, "root.bin");
-    let fresh = fixture._root.path().join("refresh-home");
-    let failed = fixture.catalog_with(
-        &server,
-        &receiver,
-        CatalogOperation::Pull("copy".into(), Some(source.into()), true),
-        |command| {
-            command
-                .env("HOME", fresh.join("home"))
-                .env("XDG_CACHE_HOME", fresh.join("cache"));
-        },
-    );
-    assert!(!failed.status.success());
-    assert_eq!(installed, std::fs::read(&imported_path).unwrap());
-    server.data.lock().unwrap().fault = None;
-    std::fs::write(receiver.join(".distribution/copy.json"), b"invalid JSON").unwrap();
-    success(fixture.catalog(
-        &server,
-        &receiver,
-        CatalogOperation::Pull("copy".into(), Some(source.into()), true),
-    ));
-    assert_eq!(installed, std::fs::read(imported_path).unwrap());
-    let missing = fixture._root.path().join("absent");
-    assert_eq!(
-        success(fixture.catalog(&server, &missing, CatalogOperation::List)),
-        serde_json::json!([])
-    );
-    assert!(
-        !fixture
-            .catalog(
-                &server,
-                &missing,
-                CatalogOperation::Inspect("unknown".into())
-            )
-            .status
-            .success()
-    );
-    assert!(
-        !missing.exists(),
-        "queries must not create a catalog or resolve names"
-    );
-}
-
-#[test]
-fn invalid_template_refresh_leaves_the_installed_record_unchanged() {
-    let fixture = Fixture::new();
-    let server = Server::new();
-    let good = success(fixture.publish(&server));
-    let receiver = fixture._root.path().join("receiver");
-    success(fixture.pull(&server, &receiver, good["source"].as_str(), false));
-    let installed = receiver.join("tiny.json");
-    let before = std::fs::read(&installed).unwrap();
-
-    let path = fixture.images.join("tiny.json");
-    let mut template: LegacyImage = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(template.native_guest);
-    for (native, execd, envd) in [
-        (true, true, false),
-        (false, true, false),
-        (false, false, true),
-        (false, false, false),
-    ] {
-        template.native_guest = native;
-        template.native_opensandbox = execd;
-        template.native_e2b = envd;
-        std::fs::write(&path, serde_json::to_vec(&template).unwrap()).unwrap();
-        let invalid = success(fixture.publish(&server));
-        assert_ne!(invalid["source"], good["source"]);
-        let rejected = fixture.pull(&server, &receiver, invalid["source"].as_str(), true);
-        assert!(!rejected.status.success());
-        assert!(
-            String::from_utf8_lossy(&rejected.stderr).contains("exclusive pooled engine profile")
-        );
-        assert_eq!(std::fs::read(&installed).unwrap(), before);
-    }
-}
-
-#[test]
-fn older_prepared_publications_without_oci_config_remain_importable() {
-    let fixture = Fixture::new();
-    let server = Server::new();
-    let publication = success(fixture.publish(&server));
-    server
-        .data
-        .lock()
-        .unwrap()
-        .objects
-        .retain(|key, _| !key.contains("/configs/"));
-    let receiver = fixture._root.path().join("legacy-reader");
-    success(fixture.pull(&server, &receiver, publication["source"].as_str(), false));
-    assert!(receiver.join("tiny.json").exists());
+    assert!(server.data.lock().unwrap().injected > 0);
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
 #[test]
@@ -870,11 +638,7 @@ fn filesystem_export_can_be_served_by_an_ordinary_static_mirror() {
     let fixture = Fixture::new();
     let server = Server::new();
     let destination = format!("file://{}", fixture._root.path().join("mirror").display());
-    let result = success(fixture.catalog(
-        &server,
-        &fixture.images,
-        CatalogOperation::Push("tiny".into(), destination),
-    ));
+    let result = success(fixture.publish_to(&server, &destination));
     let root = PathBuf::from(
         result["source"]
             .as_str()
@@ -897,12 +661,7 @@ fn filesystem_export_can_be_served_by_an_ordinary_static_mirror() {
     }
     mirror(&root, &root, &mut server.data.lock().unwrap());
     let images = fixture._root.path().join("mirror-reader");
-    success(fixture.pull(
-        &server,
-        &images,
-        Some(&format!("{}/cdn", server.url)),
-        false,
-    ));
+    pull_ok(&mut fixture.pull(&server, &images, &format!("{}/cdn", server.url)));
     let output = fixture
         .reader(&server, &images, "mirror-cache")
         .output()
@@ -938,22 +697,22 @@ fn chaos_import_faults_fail_closed_and_recover_without_poisoning_cache() {
     {
         let images = fixture._root.path().join(format!("fault-{round}"));
         server.inject(fault, suffix);
-        let output = fixture.pull(&server, &images, Some(&http), false);
+        let output = fixture.pull(&server, &images, &http).output().unwrap();
         assert!(!output.status.success(), "{fault:?} unexpectedly accepted");
         assert!(
             server.data.lock().unwrap().injected > 0,
             "fault did not reach transport"
         );
         assert!(
-            !images.join("tiny.json").exists(),
+            !images.join("store/images.json").exists(),
             "failed import became visible"
         );
         server.data.lock().unwrap().fault = None;
-        success(fixture.pull(&server, &images, Some(&http), false));
+        pull_ok(&mut fixture.pull(&server, &images, &http));
     }
     let images = fixture._root.path().join("transient");
     server.inject(Fault::BusyOnce, "COMMIT.json");
-    success(fixture.pull(&server, &images, Some(&http), false));
+    pull_ok(&mut fixture.pull(&server, &images, &http));
 }
 
 #[test]
@@ -965,7 +724,7 @@ fn chaos_file_content_faults_are_verified_and_recover_for_both_transports() {
     let http = format!("{}/{}", server.url, s3.strip_prefix("s3://").unwrap());
     for (transport, source) in [("http", http.as_str()), ("s3", s3)] {
         let images = fixture._root.path().join(transport);
-        success(fixture.pull(&server, &images, Some(source), false));
+        pull_ok(&mut fixture.pull(&server, &images, source));
         for (round, fault) in [
             Fault::Corrupt,
             Fault::WrongRange,
@@ -989,468 +748,6 @@ fn chaos_file_content_faults_are_verified_and_recover_for_both_transports() {
             );
         }
     }
-}
-
-fn copy_registry(from: &Server, to: &Server) {
-    let objects = from.data.lock().unwrap().objects.clone();
-    let mut data = to.data.lock().unwrap();
-    for (key, bytes) in objects {
-        if let Some(key) = key.strip_prefix("images/releases/") {
-            data.objects.insert(format!("registry/{key}"), bytes);
-        }
-    }
-}
-
-#[test]
-fn publishing_an_image_named_registries_cannot_replace_registry_configuration() {
-    let fixture = Fixture::new();
-    let origin = Server::new();
-    std::fs::copy(
-        fixture.images.join("tiny.json"),
-        fixture.images.join("registries.json"),
-    )
-    .unwrap();
-    success(fixture.registry(
-        &origin,
-        &fixture.images,
-        &["add", "origin", "s3://images/releases"],
-    ));
-    let config = fixture.images.join(".distribution/config/registries.json");
-    let before = std::fs::read(&config).unwrap();
-    success(fixture.catalog(
-        &origin,
-        &fixture.images,
-        CatalogOperation::Push("registries".into(), "s3://images/releases".into()),
-    ));
-    assert_eq!(std::fs::read(config).unwrap(), before);
-    assert!(
-        origin
-            .data
-            .lock()
-            .unwrap()
-            .objects
-            .contains_key("images/releases/refs/registries.json")
-    );
-    assert!(
-        !fixture
-            .images
-            .join(".distribution/registries.json")
-            .exists()
-    );
-    let listed = success(fixture.registry(&origin, &fixture.images, &["list"]));
-    assert_eq!(listed["registries"][0]["name"], "origin");
-}
-
-#[test]
-fn configured_registry_resolves_once_and_fails_over_verified_downloads_in_order() {
-    let fixture = Fixture::new();
-    let origin = Server::new();
-    let mirror = Server::new();
-    success(fixture.registry(
-        &origin,
-        &fixture.images,
-        &["add", "origin", "s3://images/releases"],
-    ));
-    let publication = success(fixture.publish(&origin));
-    let source = publication["source"].as_str().unwrap();
-    copy_registry(&origin, &mirror);
-    let images = fixture._root.path().join("configured-reader");
-    let mirror_root = format!("{}/registry", mirror.url);
-    success(fixture.registry(
-        &origin,
-        &images,
-        &["add", "cdn", &mirror_root, "--download-only"],
-    ));
-    success(fixture.registry(&origin, &images, &["add", "origin", "s3://images/releases"]));
-    let order = Arc::new(Mutex::new(vec![]));
-    mirror.data.lock().unwrap().order = Some(("cdn".into(), order.clone()));
-    origin.data.lock().unwrap().order = Some(("origin".into(), order.clone()));
-    let result = success(fixture.pull(&origin, &images, None, false));
-    assert_eq!(result["mirrors"][0], source);
-    let trace = order.lock().unwrap().clone();
-    assert!(
-        !trace
-            .iter()
-            .any(|s| s.starts_with("cdn:") && s.contains("refs/")),
-        "download-only CDN cannot resolve names"
-    );
-    let resolved = trace
-        .iter()
-        .position(|s| s.starts_with("origin:GET:") && s.contains("refs/tiny.json"))
-        .unwrap();
-    let downloaded = trace
-        .iter()
-        .position(|s| s.starts_with("cdn:GET:") && s.ends_with("image.json"))
-        .unwrap();
-    assert!(resolved < downloaded);
-    assert!(
-        !trace.iter().any(|s| s.contains("/data/")),
-        "resolution must not download full contents"
-    );
-    for (round, fault) in [
-        Fault::Corrupt,
-        Fault::WrongRange,
-        Fault::Truncate,
-        Fault::Missing,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        order.lock().unwrap().clear();
-        mirror.inject(fault, "data/blobs/");
-        let output = fixture
-            .reader(&origin, &images, &format!("ordered-{round}"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "mirror fallback failed for {fault:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let trace = order.lock().unwrap().clone();
-        let first = trace
-            .iter()
-            .position(|s| s.starts_with("cdn:GET:") && s.contains("/data/blobs/"))
-            .unwrap();
-        let second = trace
-            .iter()
-            .position(|s| s.starts_with("origin:GET:") && s.contains("/data/blobs/"))
-            .unwrap();
-        assert!(first < second);
-        assert!(
-            !trace.iter().any(|s| s.contains("/refs/")),
-            "file reads must not re-resolve a mutable name"
-        );
-    }
-    mirror.inject(Fault::Corrupt, "data/blobs/");
-    origin.inject(Fault::Corrupt, "data/blobs/");
-    let output = fixture
-        .reader(&origin, &images, "all-corrupt")
-        .output()
-        .unwrap();
-    assert!(
-        !output.status.success(),
-        "all corrupt mirrors must fail closed"
-    );
-    origin.data.lock().unwrap().fault = None;
-    let output = fixture
-        .reader(&origin, &images, "all-corrupt")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "recovery must not be poisoned by unverified cache bytes"
-    );
-    for (round, suffix) in ["image.json", "root.bin", "index.bin"]
-        .into_iter()
-        .enumerate()
-    {
-        mirror.inject(Fault::Corrupt, suffix);
-        let metadata = fixture
-            ._root
-            .path()
-            .join(format!("metadata-mirror-{round}"));
-        success(fixture.registry(
-            &origin,
-            &metadata,
-            &["add", "cdn", &mirror_root, "--download-only"],
-        ));
-        success(fixture.registry(
-            &origin,
-            &metadata,
-            &["add", "origin", "s3://images/releases"],
-        ));
-        success(fixture.pull(&origin, &metadata, None, false));
-        assert!(
-            mirror.data.lock().unwrap().injected > 0,
-            "metadata corruption was not exercised"
-        );
-    }
-}
-
-#[test]
-fn registry_reference_commit_failure_keeps_old_name_and_lost_ack_is_reconciled() {
-    let fixture = Fixture::new();
-    let origin = Server::new();
-    let initial = success(fixture.publish(&origin));
-    let reference = origin.data.lock().unwrap().objects["images/releases/refs/tiny.json"].clone();
-    let manifest = fixture.images.join("tiny.json");
-    let mut image: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    image["cmd"] = serde_json::json!(["updated"]);
-    std::fs::write(&manifest, serde_json::to_vec(&image).unwrap()).unwrap();
-    let before = std::fs::read(&manifest).unwrap();
-    origin.inject(Fault::FailUpload, "refs/tiny.json");
-    assert!(!fixture.publish(&origin).status.success());
-    assert_eq!(
-        origin.data.lock().unwrap().objects["images/releases/refs/tiny.json"],
-        reference
-    );
-    assert_eq!(std::fs::read(manifest).unwrap(), before);
-    assert!(!fixture.images.join(".distribution/tiny.json").exists());
-    origin.inject(Fault::LostWriteAck, "refs/tiny.json");
-    let next = success(fixture.publish(&origin));
-    assert_ne!(initial["source"], next["source"]);
-    let reference: serde_json::Value = serde_json::from_slice(
-        &origin.data.lock().unwrap().objects["images/releases/refs/tiny.json"],
-    )
-    .unwrap();
-    assert_eq!(
-        reference["publication"].as_str().unwrap(),
-        next["source"].as_str().unwrap().rsplit('/').next().unwrap()
-    );
-}
-
-#[test]
-fn slower_publisher_cannot_overwrite_a_concurrent_reference_winner() {
-    let initial = Fixture::new();
-    let first = Fixture::new();
-    let second = Fixture::new();
-    let origin = Server::new();
-    let prior = success(initial.publish(&origin));
-    for (fixture, command) in [(&first, "first"), (&second, "second")] {
-        let path = fixture.images.join("tiny.json");
-        let mut image: LegacyImage =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        image.cmd = vec![command.into()];
-        std::fs::write(path, serde_json::to_vec(&image).unwrap()).unwrap();
-    }
-    let winner = std::thread::scope(|scope| {
-        let (reached, waiting) = std::sync::mpsc::channel();
-        let (resume, paused) = tokio::sync::oneshot::channel();
-        origin.data.lock().unwrap().pause_publication = Some(PublicationPause {
-            reached,
-            resume: paused,
-        });
-        let slow = scope.spawn(|| first.publish(&origin));
-        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        let fast = second.publish(&origin);
-        resume.send(()).unwrap();
-        let output = slow.join().unwrap();
-        let winner = success(fast);
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("registry reference commit failed")
-        );
-        winner
-    });
-    assert_ne!(winner["source"], prior["source"]);
-    let reference: serde_json::Value = serde_json::from_slice(
-        &origin.data.lock().unwrap().objects["images/releases/refs/tiny.json"],
-    )
-    .unwrap();
-    assert_eq!(
-        reference["publication"],
-        winner["source"]
-            .as_str()
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
-    );
-}
-
-#[test]
-fn registry_fallback_never_changes_the_selected_publication_and_failed_pull_is_atomic() {
-    let fixture = Fixture::new();
-    let origin = Server::new();
-    let first = Server::new();
-    let published = success(fixture.publish(&origin));
-    let old = published["source"].as_str().unwrap();
-    let old_hash = old.rsplit('/').next().unwrap();
-    copy_registry(&origin, &first);
-    let old_objects = origin.data.lock().unwrap().objects.clone();
-    let images = fixture._root.path().join("pinned-reader");
-    success(fixture.registry(
-        &origin,
-        &images,
-        &["add", "first", &format!("{}/registry", first.url)],
-    ));
-    success(fixture.registry(&origin, &images, &["add", "origin", "s3://images/releases"]));
-    success(fixture.pull(&origin, &images, None, false));
-    let installed = std::fs::read(images.join("tiny.json")).unwrap();
-    // Publish a new launch revision through the origin's mutable index.
-    let path = fixture.images.join("tiny.json");
-    let mut template: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    template["cmd"] = serde_json::json!(["new-release"]);
-    std::fs::write(path, serde_json::to_vec(&template).unwrap()).unwrap();
-    let new = success(fixture.publish(&origin));
-    assert_ne!(new["source"], old);
-    // The first registry still resolves A, but neither source can deliver A.
-    first
-        .data
-        .lock()
-        .unwrap()
-        .objects
-        .retain(|key, _| key.contains("/refs/"));
-    origin
-        .data
-        .lock()
-        .unwrap()
-        .objects
-        .retain(|key, _| !key.contains(&format!("/{old_hash}/")));
-    let order = Arc::new(Mutex::new(vec![]));
-    origin.data.lock().unwrap().order = Some(("origin".into(), order.clone()));
-    let output = fixture.pull(&origin, &images, None, true);
-    assert!(
-        !output.status.success(),
-        "must fail rather than silently use origin's different release"
-    );
-    assert_eq!(std::fs::read(images.join("tiny.json")).unwrap(), installed);
-    assert!(
-        !order
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|key| key.contains("/refs/")),
-        "must not re-resolve after selecting A"
-    );
-    // Restoring A makes the already installed, pinned image usable again even
-    // though origin's mutable name now identifies B.
-    {
-        let mut data = first.data.lock().unwrap();
-        for (key, bytes) in old_objects {
-            if let Some(key) = key.strip_prefix("images/releases/") {
-                data.objects.insert(format!("registry/{key}"), bytes);
-            }
-        }
-    }
-    let output = fixture
-        .reader(&origin, &images, "restored")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    order.lock().unwrap().clear();
-    success(fixture.catalog(&origin, &images, CatalogOperation::Inspect("tiny".into())));
-    assert!(order.lock().unwrap().is_empty());
-    // Explicit refresh can choose B after the higher-priority name is absent.
-    first
-        .data
-        .lock()
-        .unwrap()
-        .objects
-        .remove("registry/refs/tiny.json");
-    let refreshed = success(fixture.pull(&origin, &images, None, true));
-    assert_eq!(
-        refreshed["source"].as_str().unwrap().rsplit('/').next(),
-        new["source"].as_str().unwrap().rsplit('/').next()
-    );
-}
-
-#[test]
-fn registry_configuration_is_ordered_atomic_and_rejects_unsafe_or_duplicate_entries() {
-    let fixture = Fixture::new();
-    let server = Server::new();
-    let images = fixture._root.path().join("settings");
-    assert!(
-        success(fixture.registry(&server, &images, &["list"]))["registries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(!images.exists(), "read-only listing must not create state");
-    success(fixture.registry(
-        &server,
-        &images,
-        &["add", "first", "https://first.example/pvisor"],
-    ));
-    success(fixture.registry(&server, &images, &["add", "origin", "s3://images/releases"]));
-    let moved = success(fixture.registry(&server, &images, &["move", "origin", "1"]));
-    assert_eq!(moved["registries"][0]["name"], "origin");
-    let before = std::fs::read(images.join(".distribution/config/registries.json")).unwrap();
-    for args in [
-        vec!["add", "origin", "https://other.example/root"],
-        vec!["add", "duplicate", "https://first.example/pvisor/"],
-        vec!["add", "unsafe", "https://user:placeholder@example/root"],
-        vec!["move", "origin", "0"],
-        vec!["remove", "unknown"],
-    ] {
-        assert!(!fixture.registry(&server, &images, &args).status.success());
-        assert_eq!(
-            std::fs::read(images.join(".distribution/config/registries.json")).unwrap(),
-            before
-        );
-    }
-    let removed = success(fixture.registry(&server, &images, &["remove", "first"]));
-    assert_eq!(removed["registries"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn concurrent_registry_configuration_changes_do_not_lose_updates() {
-    let fixture = Fixture::new();
-    let server = Server::new();
-    let images = fixture._root.path().join("concurrent-settings");
-    let mut tasks = vec![];
-    for (name, location) in [("one", "s3://images/one"), ("two", "s3://images/two")] {
-        let mut command = fixture.environment(&server, &images, env!("CARGO_BIN_EXE_pvisor"));
-        command
-            .args(["image", "registry"])
-            .arg("--images-dir")
-            .arg(&images)
-            .args(["add", name, location]);
-        tasks.push(std::thread::spawn(move || command.output().unwrap()));
-    }
-    for task in tasks {
-        success(task.join().unwrap());
-    }
-    let result = success(fixture.registry(&server, &images, &["list"]));
-    let mut names: Vec<_> = result["registries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["name"].as_str().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["one", "two"]);
-    assert!(
-        server.data.lock().unwrap().requests.is_empty(),
-        "configuration must never probe the network"
-    );
-}
-
-#[test]
-fn offline_registry_is_skipped_and_explicit_publication_ignores_registry_settings() {
-    let fixture = Fixture::new();
-    let origin = Server::new();
-    let offline = Server::new();
-    let offline_url = format!("{}/registry", offline.url);
-    drop(offline);
-    let publication = success(fixture.publish(&origin));
-    let images = fixture._root.path().join("offline-reader");
-    success(fixture.registry(&origin, &images, &["add", "offline", &offline_url]));
-    success(fixture.registry(&origin, &images, &["add", "origin", "s3://images/releases"]));
-    let resolved = success(fixture.pull(&origin, &images, None, false));
-    assert_eq!(resolved["mirrors"][0], publication["source"]);
-    let output = fixture
-        .reader(&origin, &images, "offline")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    success(fixture.registry(
-        &origin,
-        &fixture.images,
-        &["add", "wrong", "s3://other-bucket/ignored"],
-    ));
-    let selected = success(fixture.publish(&origin));
-    assert_eq!(selected["source"], publication["source"]);
-    assert!(
-        !origin
-            .data
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|(_, key, _)| key.contains("other-bucket"))
-    );
 }
 
 /// Explicit special runner: stdlib Python TLS/Range server and OpenSSL create an
@@ -1566,38 +863,34 @@ server.serve_forever()
     let images = fixture._root.path().join("tls-reader");
     assert!(
         !fixture
-            .pull(&server, &images, Some(&location), false)
+            .pull(&server, &images, &location)
+            .output()
+            .unwrap()
             .status
             .success(),
         "untrusted CA accepted"
     );
-    assert!(!images.join("tiny.json").exists());
+    assert!(!images.join("store/images.json").exists());
     let mismatch = fixture._root.path().join("tls-hostname");
-    let rejected = fixture.catalog_with(
-        &server,
-        &mismatch,
-        CatalogOperation::Pull(
-            "tiny".into(),
-            Some(location.replace("127.0.0.1", "localhost")),
-            false,
-        ),
-        |command| {
-            command.env("SSL_CERT_FILE", &cert);
-        },
-    );
+    let rejected = fixture
+        .pull(
+            &server,
+            &mismatch,
+            &location.replace("127.0.0.1", "localhost"),
+        )
+        .env("SSL_CERT_FILE", &cert)
+        .output()
+        .unwrap();
     assert!(
         !rejected.status.success(),
         "hostname verification was bypassed"
     );
-    assert!(!mismatch.join("tiny.json").exists());
-    success(fixture.catalog_with(
-        &server,
-        &images,
-        CatalogOperation::Pull("tiny".into(), Some(location), false),
-        |command| {
-            command.env("SSL_CERT_FILE", &cert);
-        },
-    ));
+    assert!(!mismatch.join("store/images.json").exists());
+    pull_ok(
+        fixture
+            .pull(&server, &images, &location)
+            .env("SSL_CERT_FILE", &cert),
+    );
     let output = fixture
         .reader(&server, &images, "tls-cache")
         .env("SSL_CERT_FILE", &cert)

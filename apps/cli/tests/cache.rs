@@ -150,8 +150,8 @@ fn failed_sandbox_start_does_not_leave_a_cache_service() {
     let output = daemon()
         .args([
             "--sandbox-server",
-            "--images-dir",
-            "/nonexistent-pvisor-images",
+            "--sandbox-image",
+            "missing:test",
             "--cgroup-root",
             "/nonexistent-pvisor-cgroup",
             "--cache-listen",

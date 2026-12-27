@@ -12,7 +12,7 @@ Preflight checks perform real controller writes and KVM API calls. There is no h
 
 Pull or build a trusted linux/amd64 image locally. Authorize it with `--sandbox-image [NAME=]IMAGE`. Both SDKs use the same image. Use a short alias for a fully qualified reference. The server never pulls a missing image. Include `/bin/sh`, `/bin/sleep` and workload tools; E2B shell commands also require `/bin/bash`.
 
-Repeat the option to authorize more names. When present, the list is exclusive. Without it the server reads only existing native manifests under `--images-dir`, not the host catalog. See the [image contract](../../design/daemon/operations.md#image-contract).
+Specify at least one authorized image. Only listed names are available. The server does not scan old directories or expose the rest of the host catalog. See the [image contract](../../design/daemon/operations.md#image-contract).
 
 ## Install and start {#install}
 
@@ -104,7 +104,7 @@ asyncio.run(main())
 
 ## E2B interface {#e2b}
 
-Use the pinned official SDK for the `e2b-base` template, with a data endpoint URL that includes `/e2b`:
+Use the pinned official SDK for the `e2b-base` image alias, with a data endpoint URL that includes `/e2b`:
 
 ```bash
 pip install 'e2b==2.59.0'
@@ -152,7 +152,7 @@ Resolve execd through `GET /v1/sandboxes/{id}/endpoints/44772` and egress throug
 - The default mode provides a random, sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in the endpoint `headers`. Clients must preserve these headers; the token authorizes neither lifecycle operations nor other sandboxes.
 - Control credentials are removed before forwarding to the guest. A caller-provided guest execd access token is not replaced by the lifecycle key.
 
-OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. See the [native engine contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates) for limits.
+OpenSandbox signed endpoint expiration, arbitrary app ports, WebSocket and CONNECT are unsupported. The default native backend bounds response streams, process counts, retained output and upload size per sandbox, with explicit failures on overflow. See the [native engine contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution) for limits.
 
 Non-loopback listeners are rejected by default. Prefer TLS termination at a trusted reverse proxy with the daemon backend on loopback, and set `--public-endpoint HOST:PORT` to the external authority. Explicit `--allow-insecure-listen` permits remote plaintext binding without installing TLS. Wildcard listeners require a public endpoint; loopback `127.0.0.1:0` publishes its actual allocated port.
 
@@ -208,7 +208,7 @@ See [actual controls and physical memory](../../design/daemon/index.md#reservati
 
 Native OverlayNet provides VM egress networking. OpenSandbox network-policy requests are unsupported and rejected; a rejected request does not switch egress to deny-all.
 
-The host account, daemon/firmware and prepared images must be trusted. Private state and same-UID IPC do not stop hostile same-UID or root code. Other local users may reach loopback publications; configure service authentication and host access controls. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; those values are trusted host configuration, not guest-visible. No security-audit results exist; hostile multi-user isolation is out of scope.
+The host account, daemon/firmware and authorized images must be trusted. Private state and same-UID IPC do not stop hostile same-UID or root code. Other local users may reach loopback publications; configure service authentication and host access controls. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; those values are trusted host configuration, not guest-visible. No security-audit results exist; hostile multi-user isolation is out of scope.
 
 ## Native tasks, cache and pressure scheduling {#native}
 
@@ -222,12 +222,12 @@ The Linux pressure service accepts explicit enrollment from owners of ordinary O
 
 | Symptom | Check |
 | --- | --- |
-| Startup fails before bind | Linux x86_64/KVM, short absolute state path, trusted manifests and a real delegated cgroup v2 |
+| Startup fails before bind | Linux x86_64/KVM, short absolute state path, authorized images and a real delegated cgroup v2 |
 | A v1 registry with records lacks the native `owner.json` | Retain old state/containers; use fresh native state, or clean all sandboxes through the old Podman daemon before switching |
 | A v2 header lacks the native `owner.json`, even with an empty map | Restore the original ownership state; do not delete `records/`, reservations or forge markers |
 | State directory busy | Another daemon holds the exclusive lock; do not delete locks or state to bypass |
 | Image unavailable | Check the local tag and the `--sandbox-image` list. Pull before starting the server. |
-| SDK create never becomes ready | Check the native template, guest binding and entrypoint state |
+| SDK create never becomes ready | Check the authorized image, guest binding and entrypoint state |
 | External endpoint unreachable | TLS proxy routing, domain/protocol, `--public-endpoint` and the endpoint-provided headers |
 | Admission still full after failure/pause | Failed/uncertain/paused retain hard reservations; query and confirm deletion |
 | Expired sandbox still exists | Cleanup is best effort; check daemon uptime, the lifecycle lock and native cleanup errors |

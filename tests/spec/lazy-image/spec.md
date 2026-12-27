@@ -47,14 +47,11 @@ All push contracts below apply to both spellings; help advertises both.
 | --- | --- |
 | `image push LOCAL --to s3://BUCKET/PREFIX` | Publish the selected local image's fixed revision and dependencies |
 | `image push LOCAL --to file:///DIRECTORY` | Produce the same self-contained bundle for static serving/offline staging |
-| `image push NAME --images-dir DIR --to URI` | Select a prepared sandbox template in the existing daemon catalog explicitly |
 | `image pull LOCAL --from SOURCE` | Import a fixed S3/HTTP(S) Image Pack publication into the ordinary image catalog |
-| `image pull NAME --from SOURCE --images-dir DIR` | Import a prepared template into its existing daemon catalog |
-| `image pull NAME --images-dir DIR --refresh` | Explicitly refresh a prepared name through the configured ordered image registries |
-| `image ls/inspect ... [--images-dir DIR]` | Query the selected catalog without remote name resolution or content download |
+| `image ls/inspect ...` | Query local records without remote resolution or download |
 
-`--images-dir` selects the existing prepared-template catalog rather than the
-ordinary Docker store. Missing local sources are errors, never OCI pull or name
+`--images-dir` is rejected, including on root aliases and daemon startup.
+Missing local sources are errors, never OCI pull or name
 resolution. Snapshot the selected image revision once before upload; changing a
 local tag during upload cannot change that publication. Use the image's recorded
 platform; selecting another architecture belongs to build/pull, not conversion.
@@ -66,7 +63,7 @@ cannot redirect push. AWS credentials/region/endpoint remain host-side S3
 configuration. Invalid arguments must not create a destination or launch work.
 
 Successful explicit push writes one JSON object with `source`, `image_handle`,
-`digest` and `platform`. `source` ends in the template/descriptor's 64-character
+`digest` and `platform`. `source` ends in the descriptor's 64-character
 lowercase SHA-256 directory; new images use the immutable `pvisor-image-pack:v1:` identity.
 `digest` is the source manifest identity and `platform` is `linux/ARCH`.
 Diagnostics go to stderr. Repeated publication of the same pinned image and
@@ -77,49 +74,38 @@ extension exposes `Source`, `ImageHandle`, `Digest` and `Platform` for a remotel
 bound image; local-only images need no remote source. Querying images must not
 silently pull. Do not overload image inspect with file stat/read side effects.
 
-## Import and templates
+## Import and sandbox authorization
 
 Ordinary `image pull OCI` keeps full OCI acquisition and existing tag behavior.
 Only explicit `--from SOURCE` selects lazy publication import. SOURCE is a fixed
 S3/HTTP(S) bundle root, not an OCI registry or an incomplete shared-pool prefix.
-Without `--from`, prepared-catalog resolution is selected only by explicit
-`--images-dir`; ordinary Docker pulls never consult that registry configuration.
+Without `--from`, `--refresh` is invalid. There is no mutable template registry.
 
-Import authenticates the descriptor/template and root metadata, then installs
+Import authenticates the descriptor and root metadata, then installs
 the local reference atomically without fetching data objects. An existing name
 requires `--refresh` in this explicit import mode; failed refresh leaves its
 old record and pinned revision unchanged. An ordinary digest-qualified import
 name must match the published manifest digest. Later reads stay on that
 publication and cannot re-resolve a mutable tag to another version.
 
-Ordinary descriptors use the existing `Image` record; prepared descriptors keep
-`PreparedImage`. Catalog selection determines the descriptor contract. Bundles
-also retain the original OCI config as `configs/SHA256.json` (at most 1 MiB),
+Descriptors carry the ordinary `Image`. Bundles retain the original OCI
+config as `configs/SHA256.json` (at most 1 MiB),
 authenticated by the image config ID before local retention. This preserves
-labels, health checks, inspect fields and subsequent build defaults. Older
-prepared publications without the asset remain importable for daemon runtime;
-full OCI metadata queries then fail explicitly. Ordinary import requires it.
-
-Prepared templates preserve engine/profile flags, entrypoint, cmd, environment,
-E2B resource/version settings and the pinned image. Reject invalid launch
-profiles before updating the record. Rebind only host-local paths. The older
-catalog remains readable for deployment and transfer. New services authorize
-existing local images with `pvisor daemon start --sandbox-server --sandbox-image`.
-No arbitrary template DTO or new top-level template/cache manager is needed.
+labels, health checks, inspect fields and subsequent build defaults. The config is mandatory. Sandbox services authorize the local
+image using `--sandbox-image [NAME=]IMAGE`. The image does not select an SDK
+or carry per-sandbox resource policy. Old native manifests are not imports.
 
 ## Publication and failure invariants
 
-Both ordinary images and prepared templates share the same immutable export,
+Root and grouped commands share the same immutable export,
 integrity verification, object I/O and commit implementation. Push reads the
 local pool; it does not repull OCI or unpack a second full rootfs. It must
 retain the existing reachable-pack export checks so removed private contents
 cannot leak through unused pack slots.
 
 Complete and verify content/index dependencies before making the descriptor
-and name reference visible. Prepared publication observes the name reference
-before uploading the bundle. Conditional-write conflicts fail instead of
-overwriting an intervening publisher; reconcile lost acknowledgements using
-exact bytes/publication identity. Partial failures can leave unreferenced remote
+visible. Reconcile uncertain writes using exact bytes and immutable
+publication identity. No mutable name reference is published. Partial failures can leave unreferenced remote
 objects but cannot replace an old visible publication or alter the source
 catalog. Missing objects, corruption and authorization failures remain errors,
 not empty bytes, nonexistent guest files or OCI fallback.
@@ -143,17 +129,16 @@ launches can still select a prepared base by store and ID.
 
 | Legacy operation | Replacement |
 | --- | --- |
-| `image NAME --public --to URI` | `pvisor image push NAME --images-dir DIR --to URI` |
-| `image NAME --from SOURCE` (S3 or HTTP(S)) | `pvisor image pull NAME --images-dir DIR --from SOURCE` |
-| `image NAME --pull` | `pvisor image pull NAME --images-dir DIR --refresh` |
-| Local `image NAME` query | `pvisor image inspect NAME --images-dir DIR` |
+| `image NAME --public --to URI` | `pvisor image publish NAME --to URI` |
+| `image NAME --from SOURCE` | `pvisor image pull NAME --from SOURCE` |
+| `image NAME --pull` | `pvisor image pull NAME --from SOURCE --refresh` with a fixed source |
+| Local `image NAME` query | `pvisor image inspect NAME` |
 
 These rows refer to `pvisor daemon image`.
 
 Daemon help omits `image`. Invoking `pvisor daemon image` fails with a
 `pvisor image` migration diagnostic before creating state or starting a
-service. `image prepare` is retired; `image registry` and `daemon start/status/stop`
-remain available.
+service. `image prepare` and `image registry` are retired. `daemon start/status/stop` remain available.
 
 CID import, visibility policy and pin changes leave with the old command.
 The daemon no longer accepts `serve --ipfs`. The cache rejects the old
@@ -170,11 +155,11 @@ Push and pull ignore old per-image policy records and create none.
 | [S-LAZY-002](S-LAZY-002.md) | Image push/pull/query options, no duplicate cache tree | PASS |
 | [S-LAZY-003](S-LAZY-003.md) | Equivalent push entry points, idempotence and explicit-target selection | PASS |
 | [S-LAZY-004](S-LAZY-004.md) | Lazy HTTP import, exact data and atomic failure | PASS |
-| [S-LAZY-005](S-LAZY-005.md) | Prepared native/E2B template publication and import | PASS; amd64 prerequisite |
+| [S-LAZY-005](S-LAZY-005.md) | OCI publication, immutable identity and rejection of template selection | PASS; amd64 prerequisite |
 | [S-LAZY-006](S-LAZY-006.md) | Direct/forwarded daemon image and IPFS service retirement | PASS |
 | [S-LAZY-007](S-LAZY-007.md) | Legacy shared-pool readers, read-only behavior and corruption refusal | PASS |
 | [S-LAZY-008](S-LAZY-008.md) | Destination/source admission and no implicit S3 push | PASS |
-| [S-LAZY-009](S-LAZY-009.md) | Prepared publication, registry resolution and local queries | PASS |
+| [S-LAZY-009](S-LAZY-009.md) | Standalone publication, explicit import and local queries | PASS |
 
 Missing executables, OpenSSL or loopback service readiness fail the cases.
 Native fixtures use owned resources and real CLI processes without a VM or
