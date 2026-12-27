@@ -526,43 +526,58 @@ fn interactive_discard_rechecks_after_unlocked_confirmation() {
     fs::write(stage.join("upper/notes"), "first").unwrap();
     fixture.save();
     let script = r#"
-import os, select, subprocess, sys, time
+import errno, os, pty, select, signal, subprocess, sys, time
 from pathlib import Path
 binary, stage = sys.argv[1:]
 notes = Path(stage) / "upper/notes"
 for action, expected in [('cancel', 130), ('default', 130), ('stale', 1), ('confirm', 0)]:
-    master, slave = os.openpty()
     flags = [] if action == 'default' else ['-i']
-    child = subprocess.Popen([binary, 'drop', *flags, stage], stdin=slave, stdout=slave, stderr=slave)
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execv(binary, [binary, 'drop', *flags, stage])
+    status = None
     try:
         buf = b''
         deadline = time.monotonic()+8
-        while b'[y/N]' not in buf:
-            assert time.monotonic()<deadline and len(buf)<65536, buf
-            if select.select([master], [], [], 0.1)[0]:
-                buf += os.read(master, 4096)
-            else:
-                assert child.poll() is None, buf
-        assert b'Added notes' in buf and b'0 environment; 0 unclassified' in buf, buf
-        assert b'--reviewed' not in buf and b'first' not in buf, buf
-        if action == 'stale':
-            # Another reader must be able to acquire the stage during user input.
-            subprocess.run([binary, 'review', stage, '--files'], timeout=5, check=True, capture_output=True)
-            notes.write_text('other')
-        os.write(master, b'\n' if expected == 130 else b'y\n')
-        assert child.wait(timeout=8) == expected, (action, child.returncode, buf)
-        while select.select([master], [], [], 0)[0]:
-            buf += os.read(master, 4096)
+        answered = False
+        # Drain the controlling terminal through exit, including the final decision.
+        while status is None:
+            assert time.monotonic()<deadline and len(buf)<65536, (action, status, buf)
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b''  # Linux reports slave closure as EIO rather than EOF.
+            if not chunk:
+                exited, code = os.waitpid(pid, os.WNOHANG)
+                if exited:
+                    status = os.waitstatus_to_exitcode(code)
+                continue
+            buf += chunk
+            if answered or b'[y/N]' not in buf:
+                continue
+            assert b'Added notes' in buf and b'0 environment; 0 unclassified' in buf, buf
+            assert b'--reviewed' not in buf and b'first' not in buf, buf
+            if action == 'stale':
+                # Another reader must be able to acquire the stage during user input.
+                subprocess.run([binary, 'review', stage, '--files'], timeout=5, check=True, capture_output=True)
+                notes.write_text('other')
+            os.write(master, b'\r' if expected == 130 else b'y\r')
+            answered = True
+            deadline = time.monotonic()+8
+        assert answered and status == expected, (action, status, buf)
         if expected == 130:
             assert b'Nothing discarded' in buf and notes.read_text() == 'first', buf
         if action == 'stale':
             assert b'drop plan changed' in buf and notes.read_text() == 'other', buf
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=5)
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
         os.close(master)
-        os.close(slave)
 "#;
     let result = Command::new("python3")
         .args(["-c", script, env!("CARGO_BIN_EXE_pvisor")])
