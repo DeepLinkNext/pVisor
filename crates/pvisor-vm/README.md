@@ -4,6 +4,13 @@ Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
+On Linux, `VmConfiguration::workload_signal_port` appends a single duplex
+virtio-console port to the primary console without replacing task stdio.
+The caller transfers one Unix stream endpoint and retains its peer for
+`GuestConfig.workload_signals`. Snapshot data records the port layout, not
+the host connection. Drain the acknowledgement before capture and attach a
+new pair before restoring a machine that includes the port.
+
 pVisor 的 Rust VM 运行时。VMM、设备、架构支持和虚拟化后端在同一个 crate 中编译，对外使用统一的 Rust API。
 
 ## 实验性 Rust native kernel

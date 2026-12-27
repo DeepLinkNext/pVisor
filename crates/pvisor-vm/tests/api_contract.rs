@@ -3,6 +3,25 @@
 use pvisor_vm::api::{self, RestoreState, SnapshotState, VmBuilder, VmConfiguration};
 
 #[test]
+fn workload_signal_port_is_owned_once_and_independent_of_task_stdio() {
+    use std::os::unix::net::UnixStream;
+    let mut vm = VmBuilder::new(1, 128).unwrap();
+    let (_peer, channel) = UnixStream::pair().unwrap();
+    let result = vm.workload_signal_port(channel);
+    if cfg!(target_os = "linux") {
+        result.unwrap();
+        vm.task_stdio(0, 1, 2).unwrap();
+        let (_other, second) = UnixStream::pair().unwrap();
+        assert_eq!(
+            vm.workload_signal_port(second).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    } else {
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    }
+}
+
+#[test]
 fn deferred_root_reserves_tags_without_running_the_factory() {
     use std::io::ErrorKind;
 

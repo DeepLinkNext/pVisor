@@ -2669,6 +2669,17 @@ fn create_explicit_ports(
     Ok(ports)
 }
 
+fn workload_signal_port(socket: &crate::transport::Stream) -> Result<PortDescription, StartMicrovmError> {
+    use self::StartMicrovmError::OpenConsoleFile;
+    let fd = socket.as_raw_fd();
+    Ok(PortDescription {
+        name: pvisor_guest::api::WORKLOAD_SIGNAL_PORT.into(),
+        input: Some(port_io::input_to_raw_fd_dup(fd).map_err(|e| OpenConsoleFile(e.into()))?),
+        output: Some(port_io::output_to_raw_fd_dup(fd).map_err(|e| OpenConsoleFile(e.into()))?),
+        terminal: None,
+    })
+}
+
 fn attach_console_devices(
     vmm: &mut Vmm,
     event_manager: &mut EventManager,
@@ -2681,7 +2692,7 @@ fn attach_console_devices(
 
     let creating_implicit_console = cfg.is_none();
 
-    let ports = match cfg {
+    let mut ports = match cfg {
         None => autoconfigure_console_ports(vmm, vm_resources, None, creating_implicit_console)?,
         Some(VirtioConsoleConfigMode::Autoconfigure(autocfg)) => autoconfigure_console_ports(
             vmm,
@@ -2691,6 +2702,9 @@ fn attach_console_devices(
         )?,
         Some(VirtioConsoleConfigMode::Explicit(ports)) => create_explicit_ports(vmm, ports)?,
     };
+    if let (0, Some(socket)) = (id_number, &vm_resources.workload_signals) {
+        ports.push(workload_signal_port(socket)?);
+    }
 
     let console = Arc::new(Mutex::new(
         crate::devices::virtio::Console::new(ports).unwrap(),
@@ -2822,6 +2836,25 @@ fn attach_rng_device(
 pub mod tests {
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[test]
+    fn workload_signal_console_restores_with_a_new_peer_not_an_old_descriptor() {
+        use crate::devices::virtio::Console;
+        use std::os::unix::net::UnixStream;
+        let (mut peer, socket) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let console = Console::new(vec![workload_signal_port(&socket).unwrap()]).unwrap();
+        let saved = console.capture_state().unwrap();
+        drop(socket);
+        drop(console);
+        let (_next, fresh) = UnixStream::pair().unwrap();
+        let mut restored = Console::new(vec![workload_signal_port(&fresh).unwrap()]).unwrap();
+        restored.restore_state(&saved.state).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let mut different = workload_signal_port(&fresh).unwrap();
+        different.name = "krun-stdin".into();
+        assert!(Console::new(vec![different]).unwrap().restore_state(&saved.state).is_err());
+    }
 
     #[allow(unused)]
     fn default_guest_memory(

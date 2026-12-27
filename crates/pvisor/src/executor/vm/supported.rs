@@ -3583,6 +3583,7 @@ fn guest_config(
         control: false,
         control_ready: false,
         serial_control: false,
+        workload_signals: false,
         root_disk: None,
     }
 }

@@ -125,6 +125,18 @@ impl GuestValidation for GuestConfig {
                 return Err(invalid("guest PTY requires dimensions and a new session"));
             }
         }
+        if self.workload_signals
+            && (self.control
+                || self.serial_control
+                || !self
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.attached && p.new_session))
+        {
+            return Err(invalid(
+                "workload signals require a separate attached session without a command adapter",
+            ));
+        }
         if (self.control || self.serial_control)
             && !self
                 .process

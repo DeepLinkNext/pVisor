@@ -80,6 +80,40 @@ fn launch_json_rejects_unknown_fields_and_preserves_legacy_defaults() {
 }
 
 #[test]
+fn attached_workload_signals_leave_stdio_independent_of_command_adapters() {
+    use pvisor_guest::api::{ProcessConfig, StdinMode};
+    let mut config = launch();
+    assert!(
+        serde_json::to_value(&config)
+            .unwrap()
+            .get("workload_signals")
+            .is_none()
+    );
+    config.workload_signals = true;
+    assert!(config.validate().is_err());
+    config.process = Some(ProcessConfig {
+        new_session: true,
+        stdin: StdinMode::Pipe,
+        tty: Some([24, 80]),
+        ..Default::default()
+    });
+    assert!(config.validate().is_err());
+    config.process.as_mut().unwrap().attached = true;
+    config.validate().unwrap();
+    let restored: GuestConfig =
+        serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(restored.workload_signals && !restored.control && !restored.serial_control);
+    let process = restored.process.unwrap();
+    assert!(matches!(process.stdin, StdinMode::Pipe));
+    assert_eq!(process.tty, Some([24, 80]));
+    config.control = true;
+    assert!(config.validate().is_err());
+    config.control = false;
+    config.serial_control = true;
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn control_ready_requires_the_guest_adapter_and_defaults_off() {
     let mut config = launch();
     assert!(
