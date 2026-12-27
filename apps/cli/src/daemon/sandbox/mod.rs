@@ -2,6 +2,7 @@
 //! runtime reconciliation. No Worker placement, DAG or distributed lease.
 mod claims;
 mod e2b;
+pub(crate) use e2b::E2bAdmission;
 pub(crate) mod http;
 mod models;
 mod store;
@@ -229,6 +230,11 @@ impl Daemon {
         validated: models::Validated,
         claim: Option<models::ClaimRecord>,
     ) -> Result<Sandbox, ApiError> {
+        if !self.runtime.allows_image(&validated.image.uri) {
+            return Err(ApiError::bad_request(
+                "invalid runtime image, argv, environment or resource limits",
+            ));
+        }
         let slot = if claim.is_none() {
             self.warm_pool.get().and_then(|pool| {
                 pool.take(
@@ -237,7 +243,7 @@ impl Daemon {
                         memory_bytes: validated.memory_bytes,
                     },
                     &validated.image.uri,
-                    &validated.e2b,
+                    &validated.protocol,
                 )
             })
         } else {
@@ -276,10 +282,10 @@ impl Daemon {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             ),
-            e2b: validated.e2b,
+            protocol: validated.protocol,
             claim,
         };
-        if record.e2b.is_some() {
+        if !record.protocol.is_open() {
             // Reserved bootstrap input overrides any client-supplied value.
             record.env.insert(
                 crate::daemon::runtime::ENVD_TOKEN_ENV.into(),
@@ -311,7 +317,7 @@ impl Daemon {
             env: record.env.clone(),
             cpu_millis: record.cpu_millis,
             memory_bytes: record.memory_bytes,
-            e2b: record.e2b.clone(),
+            protocol: record.protocol.clone(),
         };
         crate::daemon::runtime::validate_spec(&spec).map_err(|_| {
             ApiError::bad_request("invalid runtime image, argv, environment or resource limits")
@@ -731,7 +737,7 @@ impl Daemon {
 
     pub(crate) async fn upstream(&self, id: &str, port: u16) -> Result<String, ApiError> {
         let record = self.record(id).await?;
-        let supported = if record.e2b.is_some() {
+        let supported = if !record.protocol.is_open() {
             port == crate::daemon::runtime::ENVD_PORT
         } else {
             matches!(port, 44772 | 18080)
@@ -948,22 +954,20 @@ impl Daemon {
     pub(super) fn router(self: Arc<Self>) -> axum::Router {
         http::router(self)
     }
-    /// Start prepared-template reclamation immediately and every six hours.
-    /// `images_dir` is the daemon template root. Its manifests and the pinned
-    /// image handles of durable sandbox records are roots, so replacing a
-    /// template cannot reclaim a revision still used by a running or recovering
-    /// sandbox. `max_bytes` is a soft target for the prepared store.
+    /// Sample usage at startup and every six hours. Shared pruning is opt-in.
     /// `cache_endpoint` enables cache-worker counters in the metrics snapshot.
     /// Returns a task handle that the caller aborts and awaits during shutdown.
     pub(super) fn start_image_maintenance(
         self: &Arc<Self>,
-        images_dir: std::path::PathBuf,
+        store: pvisor::docker::Store,
+        legacy_dir: Option<std::path::PathBuf>,
         max_bytes: Option<u64>,
         cache_endpoint: Option<String>,
     ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         crate::daemon::image_maintenance::start_image_maintenance(
-            images_dir,
+            store,
             self.store.directory().to_owned(),
+            legacy_dir,
             max_bytes,
             cache_endpoint,
         )

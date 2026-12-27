@@ -331,12 +331,19 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     }
     let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
+    if matches!(options, [group, child, ..] if group == "image" && child == "prepare") {
+        eprintln!(
+            "Use pvisor pull or pvisor build, then pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR."
+        );
+    }
     if let [group, child, ..] = options
         && group == "daemon"
     {
         let replacement = match child.to_str() {
             Some("image") => Some("pvisor image --help"),
-            Some("prepare-image") => Some("pvisor image prepare"),
+            Some("prepare-image") => Some(
+                "pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR",
+            ),
             Some("registry") => Some("pvisor image registry"),
             Some("serve" | "protocol") => Some("pvisor daemon start --help"),
             Some("pressure-serve") => {

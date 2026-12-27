@@ -329,7 +329,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
             "space argument",
             "--help",
         ],
-        vec!["image", "prepare", "--help"],
+        vec!["image", "registry", "--help"],
     ] {
         let output = Command::new(&kernel)
             .args(&args)
@@ -365,6 +365,18 @@ fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
         &["daemon", "prepare-image", "--help"],
         &["daemon", "start", "--cache"],
         &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
+        &["image", "registry", "list"],
+        &[
+            "image",
+            "publish",
+            "old",
+            "--images-dir",
+            "legacy",
+            "--to",
+            "file:///unused",
+        ],
+        &["image", "prepare", "--help"],
+        &["image", "prepare", "--name", "base", "--image", "ubuntu"],
         &["image", "prepare", "--execd", "old", "--help"],
         &["image", "prepare", "--envd", "old", "--help"],
         &["image", "prepare", "--envd-version", "0.10.2", "--help"],
@@ -377,13 +389,8 @@ fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
             .unwrap();
         assert!(!output.status.success(), "{args:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains(
-                args[if args[1] == "start" || args[1] == "prepare" {
-                    2
-                } else {
-                    1
-                }]
-            ),
+            String::from_utf8_lossy(&output.stderr)
+                .contains(args[if args[1] == "start" { 2 } else { 1 }]),
             "{args:?}: {output:?}"
         );
         assert!(!state.exists());
@@ -782,7 +789,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df help inspect ls prepare prune prune-staging publish pull push registry rm stats verify",
+            "build df help inspect ls prune prune-staging publish pull push rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
         ("volume", "create help inspect ls rm"),

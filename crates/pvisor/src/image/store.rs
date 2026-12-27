@@ -168,7 +168,86 @@ impl LocalStore {
         options: &crate::image::cache::PoolPruneOptions,
     ) -> anyhow::Result<crate::image::cache::PoolPruneReport> {
         let _lock = self.lock_file("pool-gc-v1.lock")?;
-        crate::image::cache::prune_pool(&self.pool(), roots, options)
+        let mut selected = roots.to_vec();
+        self.add_pins(&mut selected, !options.dry_run)?;
+        selected.sort_unstable();
+        selected.dedup();
+        crate::image::cache::prune_pool(&self.pool(), &selected, options)
+    }
+
+    // Platform components can include '/' in immutable handles.
+    pub(crate) fn pin_name(handle: &str) -> anyhow::Result<String> {
+        ensure!(!handle.contains('%'), "invalid image handle");
+        Ok(handle.replace('/', "%2F"))
+    }
+
+    // One lock domain per pool, even when several Docker homes share it.
+    pub(crate) fn lease_revision(&self, handle: &str) -> anyhow::Result<File> {
+        let _gc = self.lock_file("pool-gc-v1.lock")?;
+        ensure!(
+            super::cache::pool_contains_handle(&self.pool(), handle)?,
+            "missing image revision"
+        );
+        let pins = self.root.join("pins");
+        private_directory(&pins)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(pins.join(format!("live.{}", Self::pin_name(handle)?)))?;
+        ensure!(file.metadata()?.is_file(), "invalid image lease");
+        FileExt::lock_shared(&file)?;
+        Ok(file)
+    }
+
+    pub(crate) fn pinned_roots(&self, mut roots: Vec<String>) -> anyhow::Result<Vec<String>> {
+        let _gc = self.lock_file("pool-gc-v1.lock")?;
+        self.add_pins(&mut roots, false)?;
+        roots.sort_unstable();
+        roots.dedup();
+        Ok(roots)
+    }
+
+    fn add_pins(&self, roots: &mut Vec<String>, clean: bool) -> anyhow::Result<()> {
+        let pins = self.root.join("pins");
+        if !pins.try_exists()? {
+            return Ok(());
+        }
+        private_directory(&pins)?;
+        for entry in fs::read_dir(&pins)? {
+            let entry = entry?;
+            ensure!(entry.file_type()?.is_file(), "invalid image pin");
+            let name = entry.file_name();
+            let (owner, handle) = name
+                .to_str()
+                .and_then(|s| s.split_once('.'))
+                .context("invalid image pin name")?;
+            if owner == "live" {
+                let file = File::open(entry.path())?;
+                match file.try_lock_exclusive() {
+                    Ok(()) => {
+                        if clean {
+                            fs::remove_file(entry.path())?;
+                        }
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                uuid::Uuid::parse_str(owner).context("invalid image pin generation")?;
+            }
+            let handle = handle.replace("%2F", "/");
+            ensure!(
+                super::cache::pool_contains_handle(&self.pool(), &handle)?,
+                "missing pinned image revision"
+            );
+            roots.push(handle);
+        }
+        Ok(())
     }
     pub(crate) fn verify_pool(
         &self,
@@ -410,7 +489,7 @@ impl LocalStore {
         self.lock_file(&key)
     }
 
-    pub(super) fn lock_file(&self, key: &str) -> anyhow::Result<File> {
+    pub(crate) fn lock_file(&self, key: &str) -> anyhow::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)

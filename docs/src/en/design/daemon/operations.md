@@ -8,12 +8,12 @@ Platform prerequisites (Linux x86_64, `/dev/kvm`, a delegated cgroup v2 hierarch
 
 Set `OPEN_SANDBOX_API_KEY` to a protected random secret of at least 32 bytes, not argv.
 
-`start --sandbox-server` constructs `NativeRuntime` from `--images-dir` and `--cgroup-root`. It starts the runtime in independent supervisors, with internal VM dispatch before Tokio. Prepare images and the API key using the [user guide](../../guides/daemon/index.md#install), then start serving:
+`start --sandbox-server` constructs `NativeRuntime` from `--sandbox-image` and `--cgroup-root`. It starts the runtime in independent supervisors, with internal VM dispatch before Tokio. Prepare images and the API key using the [user guide](../../guides/daemon/index.md#install), then start serving:
 
 ```sh
 pvisor daemon --help
 pvisor daemon start --sandbox-server \
-  --images-dir /srv/pvi \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -30,11 +30,13 @@ An occupied v1 registry or a v2 header without the native `owner.json` marker is
 
 ## Prepared image contract {#image-contract}
 
-`image prepare` prepares a registry image in the shared compressed pool, pins its revision and atomically publishes a local template manifest. Private registry credentials come from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). Create opens that revision's lazy projection and retains its owner until VM cleanup completes. Registry pulls and complete extraction are outside creation. See the [user guide](../../guides/daemon/index.md#install) for keys, preparation commands and SDK examples.
+`--sandbox-image [NAME=]IMAGE` selects a local tag or ID at startup. Repeat for additional names. Sandbox requests use the selected names, never arbitrary host paths or registry pulls. Stop and restart to adopt a changed tag. Existing VMs retain their original revision.
 
-Templates require `native_guest: true`. The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
+Local revisions stay in the ordinary image pool. A live lease protects each authorized revision and a durable pin protects each VM until confirmed teardown. Lazy bindings retain their remote source. Both SDKs share the same revision. OpenSandbox supplies the workload command; E2B uses `/bin/sleep infinity` with `--e2b-cpu-millis` and `--e2b-memory-mib` (defaults: 1000 and 512). See the [user guide](../../guides/daemon/index.md#install).
 
-Only native guest templates can be launched or imported. Rebuild old templates from the base image rather than editing engine flags. Every manifest requires `pooled_image`, the Docker API’s fixed V2 binding; `rootfs` names its private Docker store. Standalone-rootfs manifests are rejected. Recreate them with `image prepare`; no migration or compatibility reader is provided. See the [crate contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images) for the current format.
+Only legacy manifests require `native_guest: true`. The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
+
+Legacy deployments must explicitly select `--images-dir DIR` instead of `--sandbox-image`. Legacy execd/envd backends and directory roots remain unsupported. See the [runtime contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images).
 
 Templates and host code are trusted inputs. ELF/digest checks do not authenticate third-party provenance. Failed preparation preserves the previous manifest. If rename or directory-sync results are uncertain, inspect published state before retrying.
 
@@ -57,7 +59,7 @@ Lifecycle requests use `OPEN-SANDBOX-API-KEY`. Responses carry `X-Request-ID`; e
 
 Snapshots, templates/pools, metadata mutation, hooks, network policy, credential proxy, secure access, volumes, image auth, arbitrary ports, signed endpoints, WebSocket and CONNECT are unsupported. Native VM execution is wired in the runtime; stage/apply, checkpoint/fork and offload APIs are not implemented.
 
-The same service also supports a partial local E2B Python SDK **2.59.0** profile through separate `/sandboxes`, `/v2/sandboxes` and `/e2b/*` routes. See [E2B access](../../guides/daemon/index.md#e2b) for protocol/authentication setup. Local `image prepare` preparation and SDK template-build APIs are separate interfaces.
+The same service also supports a partial local E2B Python SDK **2.59.0** profile through separate `/sandboxes`, `/v2/sandboxes` and `/e2b/*` routes. See [E2B access](../../guides/daemon/index.md#e2b) for protocol/authentication setup. SDK template builds are unsupported.
 
 ## Trust boundary {#security}
 

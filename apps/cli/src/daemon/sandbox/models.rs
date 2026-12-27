@@ -69,7 +69,7 @@ pub(super) struct Validated {
     pub(crate) metadata: BTreeMap<String, String>,
     pub(crate) cpu_millis: u64,
     pub(crate) memory_bytes: u64,
-    pub(crate) e2b: Option<crate::daemon::contracts::E2bTemplate>,
+    pub(crate) protocol: crate::daemon::contracts::Protocol,
 }
 
 impl CreateRequest {
@@ -176,7 +176,7 @@ impl CreateRequest {
             metadata: self.metadata,
             cpu_millis,
             memory_bytes,
-            e2b: None,
+            protocol: Default::default(),
         })
     }
 }
@@ -303,8 +303,12 @@ pub(super) struct Record {
     pub(crate) cpu_millis: u64,
     pub(crate) memory_bytes: u64,
     pub(crate) endpoint_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) e2b: Option<crate::daemon::contracts::E2bTemplate>,
+    #[serde(
+        default,
+        alias = "e2b",
+        skip_serializing_if = "crate::daemon::contracts::Protocol::is_open"
+    )]
+    pub(crate) protocol: crate::daemon::contracts::Protocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claim: Option<ClaimRecord>,
 }

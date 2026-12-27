@@ -1335,8 +1335,11 @@ The daemon's VM-only `NativeRuntime` embeds this crate in detached supervisor
 subprocesses. Its CLI uses explicit flags.
 The daemon API has no stage/apply or checkpoint/fork implementation. The built-in
 daemon links `pvisor` and `pvisor-core`; synchronous internal VM dispatch runs
-before Tokio. `pvisor image prepare` uses the shared Rust guest engine for both
-SDK profiles. The daemon has native validation of pinned
+before Tokio. `daemon start --sandbox-image` uses `Store::pin_local_image` to pin
+the original image revision without a build, pull or second store. Pool GC
+protects live leases and detached VM generation pins. Only confirmed teardown
+releases a generation pin. Lazy bindings retain their remote source.
+The daemon has native validation of pinned
 OpenSandbox/E2B core flows; see its README for exact coverage. Full SDK conformance
 and production density remain unvalidated.
 

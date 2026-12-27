@@ -32,6 +32,8 @@ use tokio::{
 mod e2b;
 mod opensandbox;
 
+pub(super) const ENVD_VERSION: &str = "0.10.2";
+
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) path: PathBuf,

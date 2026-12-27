@@ -225,15 +225,10 @@ fn examples(path: &str) -> &'static [&'static str] {
         "daemon start" => &[
             "--cache-server --memory-pool",
             "--pressure-server --pressure-config pressure.json",
-            "--sandbox-server --images-dir /srv/pvi --cgroup-root /sys/fs/cgroup/pvd",
+            "--sandbox-server --sandbox-image ubuntu:24.04 --cgroup-root /sys/fs/cgroup/pvd",
         ],
         "daemon stop" | "daemon status" => &[""],
-        "image registry list" => &[""],
-        "image prepare" => &["--name ubuntu --image ubuntu:24.04"],
-        "image registry" => &["list"],
-        "image registry add" => &["mirror https://mirror.example/pvisor --download-only"],
-        "image registry move" => &["mirror 1"],
-        "image registry remove" => &["mirror"],
+        "image registry" => &["--images-dir ./templates list"],
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],
@@ -280,7 +275,8 @@ fn examples(path: &str) -> &'static [&'static str] {
             "alpine:lazy --from \"$SOURCE\" --refresh",
             "base --images-dir ./templates",
         ],
-        "push" | "image push" | "image publish" => &[
+        "image publish" => &["alpine:3.20 --to file:///tmp/images"],
+        "push" | "image push" => &[
             "alpine:3.20 --to file:///tmp/images",
             "myapp:dev --to s3://my-bucket/releases",
             "base --images-dir ./templates --to gs://my-bucket/templates",

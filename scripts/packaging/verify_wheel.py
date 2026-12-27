@@ -713,7 +713,7 @@ def install_smoke(
                 cli("--help", name=name)
 
         cli("daemon", "start", "--help")
-        for command in ("prepare", "build", "pull", "push", "inspect"):
+        for command in ("registry", "build", "pull", "push", "inspect"):
             cli("image", command, "--help")
         for command in ("spawn", "replay", "rm"):
             cli(command, "--help")

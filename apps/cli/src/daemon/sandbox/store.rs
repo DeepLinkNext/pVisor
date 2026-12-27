@@ -334,7 +334,7 @@ fn validate_record(id: &str, record: &Record) -> anyhow::Result<()> {
                 && claim.request_digest.bytes().all(|b| b.is_ascii_hexdigit())
                 && claim
                     .timeout
-                    .is_none_or(|t| ((if record.e2b.is_some() { 1 } else { 60 })
+                    .is_none_or(|t| ((if !record.protocol.is_open() { 1 } else { 60 })
                         ..=365 * 24 * 60 * 60)
                         .contains(&t)),
             "invalid durable claim binding"
@@ -380,8 +380,11 @@ fn validate_record(id: &str, record: &Record) -> anyhow::Result<()> {
             ),
         }
     }
-    if let Some(profile) = &record.e2b {
-        profile.validate()?;
+    if !record.protocol.is_open() {
+        record
+            .protocol
+            .check_limits(record.cpu_millis, record.memory_bytes)?;
+        crate::sandbox_validation::validate_resources(record.cpu_millis, record.memory_bytes)?;
         let reserved = record
             .claim
             .as_ref()
@@ -391,11 +394,9 @@ fn validate_record(id: &str, record: &Record) -> anyhow::Result<()> {
             .as_ref()
             .is_some_and(|c| c.phase == super::models::ClaimPhase::Released);
         ensure!(
-            profile.cpu_millis == record.cpu_millis
-                && profile.memory_bytes == record.memory_bytes
-                && (released
-                    || record.env.get(crate::daemon::runtime::ENVD_TOKEN_ENV)
-                        == Some(&record.endpoint_token))
+            (released
+                || record.env.get(crate::daemon::runtime::ENVD_TOKEN_ENV)
+                    == Some(&record.endpoint_token))
                 && (reserved || released || record.sandbox.expires_at.is_some())
                 && record.claim.as_ref().is_none_or(|c| c.timeout.is_some()),
             "invalid E2B reservation, credential or deadline"
@@ -671,7 +672,7 @@ mod tests {
             cpu_millis: 1000,
             memory_bytes: 64 * 1024 * 1024,
             endpoint_token: "fixture-endpoint-token-at-least-32-bytes".into(),
-            e2b: None,
+            protocol: Default::default(),
             claim: None,
         }
     }
@@ -1051,17 +1052,23 @@ mod tests {
     #[test]
     fn e2b_records_bind_profile_credentials_and_deadline() {
         let mut value = record(ID);
-        value.e2b = Some(crate::daemon::contracts::E2bTemplate {
-            cpu_millis: value.cpu_millis,
-            memory_bytes: value.memory_bytes,
-            envd_version: "0.10.2".into(),
-        });
+        value.protocol =
+            crate::daemon::contracts::Protocol::LegacyE2b(crate::legacy_images::LegacyE2b {
+                cpu_millis: value.cpu_millis,
+                memory_bytes: value.memory_bytes,
+                envd_version: "0.10.2".into(),
+            });
         value.env.insert(
             crate::daemon::runtime::ENVD_TOKEN_ENV.into(),
             value.endpoint_token.clone(),
         );
         value.sandbox.expires_at = Some(Utc::now() + chrono::Duration::seconds(300));
         assert!(validate_record(ID, &value).is_ok());
+        let mut old = serde_json::to_value(&value).unwrap();
+        old["e2b"] = old.as_object_mut().unwrap().remove("protocol").unwrap();
+        let restored: Record = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.protocol, value.protocol);
+        validate_record(ID, &restored).unwrap();
         for bad in 0..4 {
             let mut corrupt = value.clone();
             match bad {
@@ -1070,7 +1077,13 @@ mod tests {
                     corrupt.env.remove(crate::daemon::runtime::ENVD_TOKEN_ENV);
                 }
                 2 => corrupt.sandbox.expires_at = None,
-                _ => corrupt.e2b.as_mut().unwrap().envd_version = "invalid".into(),
+                _ => {
+                    if let crate::daemon::contracts::Protocol::LegacyE2b(old) =
+                        &mut corrupt.protocol
+                    {
+                        old.envd_version = "invalid".into();
+                    }
+                }
             }
             assert!(validate_record(ID, &corrupt).is_err());
         }

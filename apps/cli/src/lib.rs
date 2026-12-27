@@ -23,11 +23,13 @@ mod help;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
+mod legacy_images;
+#[cfg(unix)]
 mod replay;
 #[cfg(unix)]
-mod session;
+mod sandbox_validation;
 #[cfg(unix)]
-mod templates;
+mod session;
 mod terminal;
 mod vm_check;
 // Parse the actual Windows frontend on Unix test hosts as well. This does not

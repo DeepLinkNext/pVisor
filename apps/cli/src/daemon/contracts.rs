@@ -6,7 +6,35 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub(crate) use super::memory_pool::{PoolConfig, PoolMode};
 pub(crate) use crate::daemon::runtime::NativeRuntime;
 pub(crate) use crate::daemon::sandbox::Daemon;
-pub(crate) use crate::templates::{E2bTemplate, PreparedImage};
+use crate::legacy_images::LegacyE2b;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Protocol {
+    #[default]
+    OpenSandbox,
+    E2b,
+    // Old records stored resource limits and the negotiated version under `e2b`.
+    #[serde(untagged)]
+    LegacyE2b(LegacyE2b),
+}
+
+impl Protocol {
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, Self::OpenSandbox)
+    }
+
+    pub(crate) fn check_limits(&self, cpu: u64, memory: u64) -> Result<()> {
+        if let Self::LegacyE2b(old) = self {
+            old.validate()?;
+            anyhow::ensure!(
+                old.cpu_millis == cpu && old.memory_bytes == memory,
+                "E2B template resources do not match admission"
+            );
+        }
+        Ok(())
+    }
+}
 
 /// One admitted launch; validation is required before creating native state.
 #[derive(Clone, Serialize, Deserialize)]
@@ -14,9 +42,9 @@ pub(crate) use crate::templates::{E2bTemplate, PreparedImage};
 pub(crate) struct RuntimeSpec {
     /// Canonical lowercase, nonnil sb-UUID; never reuse an admitted ID.
     pub id: String,
-    /// Trusted local prepared-image key, 1..128 ASCII alphanumeric/underscore/dot/hyphen bytes; no leading dot.
+    /// Operator-authorized local name or name:tag, never a remote pull request.
     pub image: String,
-    /// Guest argv without shell interpolation; empty selects the prepared image command.
+    /// Guest argv without shell interpolation; omitted for an idle E2B instance.
     pub entrypoint: Vec<String>,
     /// Guest environment overrides; valid POSIX keys, no NUL or reserved control names.
     /// Combined argv/environment encoding must fit 64 KiB; no host env inheritance.
@@ -28,8 +56,8 @@ pub(crate) struct RuntimeSpec {
     pub memory_bytes: u64,
     /// Selects the native E2B adapter on port 49983 instead of OpenSandbox.
     /// Omission preserves existing OpenSandbox identities across restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub e2b: Option<E2bTemplate>,
+    #[serde(default, alias = "e2b", skip_serializing_if = "Protocol::is_open")]
+    pub protocol: Protocol,
 }
 
 /// Confirmed live runtime observation; errors are distinct from absence.
@@ -63,8 +91,8 @@ pub(crate) struct NativeRuntimeConfig {
     pub owner: String,
     /// Existing delegated cgroup v2 directory with cpu/memory/pids enabled.
     pub cgroup_root: PathBuf,
-    /// Trusted local prepared-image repository; no network pull fallback.
-    pub images_dir: PathBuf,
+    /// Explicit compatibility catalog only; never consulted for ordinary images.
+    pub legacy_dir: Option<PathBuf>,
     /// Trusted daemon executable implementing the hidden command and VM reentry.
     pub executable: PathBuf,
 }
@@ -80,6 +108,7 @@ pub(crate) struct WarmPoolProfile {
 
 /// Node-wide admission, authentication and durable registry configuration.
 pub(crate) struct Config {
+    pub e2b: super::sandbox::E2bAdmission,
     /// Private, current-user-owned durable directory, exclusively locked for this owner.
     pub state_dir: PathBuf,
     /// Lifecycle secret of at least 32 bytes; authenticate ingress and keep records private.
@@ -102,6 +131,10 @@ pub(crate) struct Config {
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub(crate) trait Runtime: Send + Sync {
+    /// Check the operator's namespace before reserving capacity.
+    fn allows_image(&self, name: &str) -> bool {
+        pvisor::docker::Store::validate_image_key(name).is_ok()
+    }
     /// Check actual host capabilities before admission. Failure prevents service open.
     async fn preflight(&self) -> Result<()>;
     /// Launch once after durable admission; success confirms readiness and enforcement.
@@ -120,7 +153,4 @@ pub(crate) trait Runtime: Send + Sync {
     /// Resolve a live Running instance's authenticated HTTP loopback publication.
     /// Native supports only execd/egress or envd ports; unsupported ports error.
     async fn endpoint(&self, id: &str, port: u16) -> Result<String>;
-    /// Read a trusted local E2B template key before admission, without launching.
-    /// Unsupported backends must return an explicit error, never a fabricated profile.
-    async fn e2b_template(&self, image: &str) -> Result<E2bTemplate>;
 }

@@ -22,7 +22,7 @@ for [`doctor`](#doctor) and [`vm-check`](#vm-check), **Core changes** for
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show examples
 and options sorted by long name within each section. The same lookup works
-for nested commands such as `pvisor help image registry list`.
+for nested commands such as `pvisor help image pull`.
 An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
@@ -467,10 +467,10 @@ Feature enables apply to `spawn`, `run --feature NAME @root` and feature queries
 
 ## Daemon and cache commands {#service}
 
-`run` and `spawn` do not require a sandbox daemon. Invoke `pvisor daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
+`run` and `spawn` do not require a sandbox daemon. Invoke `pvisor daemon` directly to serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
 
 ```bash
-pvisor image prepare --help
+pvisor pull --help
 pvisor daemon start --help
 pvisor daemon start --cache-server --memory-pool
 pvisor daemon status
@@ -479,7 +479,7 @@ pvisor daemon stop
 
 `start` runs in the background. Combine `--cache-server`, `--memory-pool`, `--sandbox-server --cgroup-root DIR` and `--pressure-server --pressure-config FILE` at startup. Without flags it enables only the control endpoint. Repeating `start` reuses a compatible instance; stop and restart to change its services.
 
-Use the same absolute `--state DIR` with all three commands for a custom instance. `status` reports enabled endpoints. Release pressure reservations before `stop`; the detached memory pool and live sandbox VMs survive. See the [daemon guide](../guides/daemon/index.md) for deployment prerequisites. Use `pvisor image prepare` and `pvisor image registry` for template administration.
+Use the same absolute `--state DIR` with all three commands for a custom instance. `status` reports enabled endpoints. Release pressure reservations before `stop`; the detached memory pool and live sandbox VMs survive. See the [daemon guide](../guides/daemon/index.md) for deployment prerequisites. Authorize a local image with `--sandbox-image agent:v1` or `--sandbox-image agent=team/agent:v1`.
 
 Unknown subcommands never launch host programs. The retired commands `ctrl` and
 `service` print migration guidance. To run a program named `ctrl` explicitly,
@@ -1684,9 +1684,11 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
 images with `pvisor image publish IMAGE --to URI`.
 
-Sandbox serving automatically reclaims its prepared image store at startup and
-every six hours. `--images-max-bytes N` sets a soft target; prepared templates
-are always roots. `GET /v1/image-metrics` with the lifecycle API key returns
+Set `--images-max-bytes N` to enable periodic pruning of unreferenced shared
+image data. See [image maintenance](../guides/daemon/index.md#image-maintenance)
+for the lifetime of sandbox pins.
+
+`GET /v1/image-metrics` with the lifecycle API key returns
 pool, GC and optional cache-worker counters for controllers.
 
 VM image runs automatically probe the default socket; when the service is
